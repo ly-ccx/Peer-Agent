@@ -1,8 +1,6 @@
 //! Local SSE and project fixtures shared by Rust unit and integration tests.
 
-use peer_project_agent::{
-    NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id,
-};
+use peer_project_agent::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest};
 use peer_runtime::{
     CancellationToken,
     model::{
@@ -287,27 +285,110 @@ pub(crate) fn spawn_readme_session(
     workspace_path: &std::path::Path,
     worktree: bool,
 ) -> peer_project_agent::WorkSessionSummary {
-    host.submit_user_input(
-        workspace_id,
-        "auto-input",
-        "Check the project readme.",
-        None,
+    use peer_store::matter::v10 as db;
+    let profile = host.profiles().read(workspace_id).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    assert!(parent_id == logical || profile.agent_conversation_id.as_deref() == Some(parent_id));
+    if !host.data_home().join("llm-providers.json").exists() {
+        seed_injected_model(host.data_home());
+    }
+    host.ensure_lease(workspace_id).unwrap();
+    let input = format!("auto-{}", uuid::Uuid::new_v4());
+    host.submit_user_input(workspace_id, &input, "Check the project readme.", None)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+    let writer = k.workspace_writer_state(workspace_id).unwrap().unwrap();
+    let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
+    let fence = db::Fence {
+        workspace: workspace_id,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now,
+    };
+    let a = k
+        .claim_next_due_input(
+            db::Operation {
+                fence,
+                key: &format!("claim-{input}"),
+            },
+            &logical,
+            now + 120000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.input_id, input);
+    let turn = uuid::Uuid::new_v4().to_string();
+    k.transition_attempt(
+        db::Operation {
+            fence,
+            key: &format!("run-{input}"),
+        },
+        &a.attempt_id,
+        a.version,
+        db::Transition::Running(&turn),
     )
     .unwrap();
-    host.inputs()
-        .consume(workspace_id, parent_id, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(workspace_id, &["auto-input".to_owned()], &[], true)
-        .unwrap();
+    let session = spawn_readme_at_anchor(
+        host,
+        workspace_id,
+        &logical,
+        workspace_path,
+        worktree,
+        a.input_ref,
+        &input,
+    );
+    let c = db::ForegroundExecution {
+        fence,
+        bot: profile.registration_id.as_deref().unwrap(),
+        logical: &logical,
+        generation: k
+            .foreground_head(
+                workspace_id,
+                profile.registration_id.as_deref().unwrap(),
+                &logical,
+            )
+            .unwrap()
+            .generation,
+        attempt: &a.attempt_id,
+        turn: &turn,
+        lease_generation: a.lease_generation,
+    };
+    k.seal_foreground_reply(c,&json!({
+        "kind":"agent_reply","role":"assistant","content":"I’ve started the README research.","sources":[session.session_id],
+        "meta":{"reportFactKeys":[format!("session:{}:queued:{}",session.session_id,session.updated_at)],
+            "sessionStates":[{"sessionId":session.session_id,"status":"queued","sourceRevision":session.updated_at}]}
+    })).unwrap();
+    k.finish_foreground_reply(
+        c,
+        &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+        &[],
+    )
+    .unwrap();
+    while k
+        .commit_next_timeline_item(fence, &logical)
+        .unwrap()
+        .is_some()
+    {}
+    session
+}
+
+pub(crate) fn spawn_readme_at_anchor(
+    host: &NativeProjectHost,
+    workspace_id: &str,
+    parent_id: &str,
+    workspace_path: &std::path::Path,
+    worktree: bool,
+    anchor: String,
+    input: &str,
+) -> peer_project_agent::WorkSessionSummary {
     host.supervisor()
         .spawn_session(
             SpawnSessionRequest {
                 workspace_id: workspace_id.into(),
                 workspace_path: workspace_path.into(),
                 parent_conversation_id: parent_id.into(),
-                anchor_message_ids: vec![input_message_id("auto-input").unwrap()],
-                input_id: "auto-input".into(),
+                anchor_message_ids: vec![anchor],
+                input_id: input.into(),
                 surface: "desktop".into(),
                 title: "Check the readme".into(),
                 brief: "Check whether readme.md exists.".into(),
@@ -353,25 +434,8 @@ pub(crate) fn spawn_readme_for_natural_reply() -> String {
     )
 }
 
-pub(crate) fn seed_active_run(
-    home: &std::path::Path,
-    scope: &str,
-    thread: &str,
-    session: &str,
-    plan: &str,
-) {
-    use peer_store::matter::{MatterStore, MatterStoreResult, MatterVersions};
-    MatterStore::new(home).write(scope, |tx| -> MatterStoreResult<()> {
-        let mut doc = tx.get(thread)?;
-        let versions = MatterVersions { revision: doc["revision"].as_u64().unwrap(), brief_revision: Some(1) };
-        doc["activeRunId"] = json!(session);
-        doc["status"] = json!("waiting");
-        doc["waiting"] = json!({"reason":"Waiting for the linked Worker to resume","source":{"kind":"worker_coordination","ref":session}});
-        tx.replace(thread, versions, &doc)?;
-        tx.link_run(thread, session, 0, &json!({
-            "workspaceId":scope,"sessionId":session,"planId":plan,"state":"waiting",
-            "hostStatus":"waiting_agent","followUpEpoch":0,"role":"worker","briefRevision":1,"executionMode":"write","git":{"isolation":"worktree"}
-        }))?;
-        Ok(())
-    }).unwrap();
+pub(crate) fn seed_injected_model(home: &std::path::Path) {
+    std::fs::write(home.join("llm-providers.json"),serde_json::json!({"version":2,
+    "channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+    "models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
 }

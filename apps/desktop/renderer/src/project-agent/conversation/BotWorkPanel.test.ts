@@ -92,8 +92,8 @@ function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePr
       }
     },
     require(id: string) {
-      if (id === '../matter/MainChatReview') return { MainMatterContext: { Provider: 'provider' }, ActiveMatterContext: { Provider: 'provider' } };
-      if (id === '../state/needsYouSummary') return {};
+      if (id === '../state/useBotProjection') return { useProjection: () => undefined };
+      if (id === './ProjectionSurfaces') return {};
       if (id === "./QuietEventRow") return { QuietContext: { Provider: "provider" } };
       if (id === "./QuietInspectorView") return { useQuietInspector: () => ({}) };
       if (id === 'react/jsx-runtime') return jsxRuntime;

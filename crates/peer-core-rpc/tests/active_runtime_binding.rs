@@ -1,10 +1,10 @@
 //! `project.bot.list` and `project.bot.get` project the live thread's engine.
 
 use peer_core_rpc::{CoreServerConfig, PROTOCOL_VERSION, serve_io};
-use peer_project_agent::{BotProfileStore, CreateBotProfile};
+use peer_project_agent::{BotProfileStore, NativeProjectHost};
 use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
 use peer_runtime::CancellationToken;
-use peer_store::{ConversationStore, NewProjectConversation};
+
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 use tempfile::TempDir;
@@ -71,103 +71,48 @@ async fn spawn(data_home: &Path) -> (Client, tokio::task::JoinHandle<std::io::Re
     (client, handle)
 }
 
-fn patch(home: &Path, id: &str, edit: impl FnOnce(&mut Value)) {
-    ConversationStore::new(home)
-        .fixture_edit_metadata(id, edit)
-        .unwrap();
-}
-
 #[tokio::test]
 async fn project_bot_list_and_get_return_the_live_thread_engine() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let at = "2026-12-08T00:00:00.000Z";
-    let conversations = ConversationStore::new(&home);
-    let profiles = BotProfileStore::new(&home);
-
-    let seed = |workspace: &str, root: &str| {
-        conversations
-            .create_project_conversation(
-                &NewProjectConversation {
-                    id: Some(root),
-                    title: workspace,
-                    workspace_id: workspace,
-                    workspace_path: None,
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: at,
-                },
-                None,
-                None,
-            )
-            .unwrap();
-        profiles
-            .create(&CreateBotProfile {
-                workspace_id: workspace,
-                display_name: workspace,
-                managed: false,
-                agent_conversation_id: root,
-                avatar_salt: "",
-            })
-            .unwrap();
-    };
-
-    seed("ws-wire-codex", "conv-wire-codex-root");
-    conversations
-        .create_direct_conversation(
-            &NewProjectConversation {
-                id: Some("conv-wire-codex-tail"),
-                title: "tail",
-                workspace_id: "ws-wire-codex",
-                workspace_path: None,
-                role: "project_agent",
-                parent_conversation_id: None,
-                mode: "project_agent",
-                created_at: at,
+    let runtime = peer_runtime::manifest::RuntimeInstanceStore::new(&home);
+    let mut instance = peer_runtime::manifest::preset(
+        peer_runtime::manifest::ManifestCatalog::get("codex").unwrap(),
+    )
+    .settings;
+    instance.instance_id = "codex-default".into();
+    runtime
+        .upsert(
+            peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput {
+                expected_revision: Some(runtime.list().unwrap().revision),
+                instance,
             },
-            "conv-wire-codex-root",
-            &RuntimeBinding::default(),
-            None,
         )
         .unwrap();
-    patch(&home, "conv-wire-codex-root", |row| {
-        row["handoffDestinationId"] = json!("conv-wire-codex-tail");
-    });
-    patch(&home, "conv-wire-codex-tail", |row| {
-        row["lockedRuntime"] = json!({
-            "kind": "codex",
-            "instanceId": "codex-default",
-            "manifestId": "codex",
-            "accountScopeFingerprint": "abc",
-            "lockedAt": at
-        });
-    });
-
-    seed("ws-wire-peer", "conv-wire-peer-root");
-    patch(&home, "conv-wire-peer-root", |row| {
-        row["lockedRuntime"] = json!({
-            "kind": "peer",
-            "instanceId": "peer-builtin",
-            "manifestId": "peer",
-            "accountScopeFingerprint": "abc",
-            "lockedAt": at
-        });
-    });
-    profiles
-        .set_runtime_binding("ws-wire-codex", Some(RuntimeBinding::default()))
-        .unwrap();
-    profiles
-        .set_runtime_binding(
-            "ws-wire-peer",
-            Some(RuntimeBinding {
-                kind: RuntimeKind::Codex,
-                ..RuntimeBinding::default()
-            }),
-        )
-        .unwrap();
-
+    let profiles = BotProfileStore::new(&home);
+    let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
+    let bind = |name: &str, binding: RuntimeBinding, default: RuntimeBinding| {
+        let repo = temp.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        let (entry, p) = host.bind_workspace(&repo, Some(name)).unwrap();
+        let w = entry.workspace_id;
+        let l = host.logical_main(&p).unwrap();
+        host.ensure_lease(&w).unwrap();
+        host.set_direct_thread_runtime(&w, Some(&l), &binding)
+            .unwrap();
+        profiles.set_runtime_binding(&w, Some(default)).unwrap();
+        assert_eq!(host.logical_main(&p).unwrap(), l);
+        w
+    };
+    let external = RuntimeBinding {
+        kind: RuntimeKind::Codex,
+        instance_id: Some("codex-default".into()),
+        ..Default::default()
+    };
+    let ws_codex = bind("codex", external.clone(), RuntimeBinding::default());
+    let ws_peer = bind("peer", RuntimeBinding::default(), external);
+    host.close();
     let (mut client, server) = spawn(&home).await;
     let listed = client.call("project.bot.list", json!({})).await["result"].clone();
     assert_eq!(listed["ok"], true, "{listed}");
@@ -179,12 +124,12 @@ async fn project_bot_list_and_get_return_the_live_thread_engine() {
             .unwrap_or_else(|| panic!("missing {id}"))
     };
 
-    let codex = item("ws-wire-codex");
+    let codex = item(&ws_codex);
     assert_eq!(codex["profile"]["runtimeBinding"]["kind"], "peer");
     assert_eq!(codex["activeRuntimeBinding"]["kind"], "codex");
     assert_eq!(codex["activeRuntimeBinding"]["instanceId"], "codex-default");
     let got_codex = client
-        .call("project.bot.get", json!({ "workspaceId": "ws-wire-codex" }))
+        .call("project.bot.get", json!({ "workspaceId": &ws_codex }))
         .await["result"]
         .clone();
     assert_eq!(
@@ -192,11 +137,11 @@ async fn project_bot_list_and_get_return_the_live_thread_engine() {
         codex["activeRuntimeBinding"]
     );
 
-    let peer = item("ws-wire-peer");
+    let peer = item(&ws_peer);
     assert_eq!(peer["profile"]["runtimeBinding"]["kind"], "codex");
     assert_eq!(peer["activeRuntimeBinding"]["kind"], "peer");
     let got_peer = client
-        .call("project.bot.get", json!({ "workspaceId": "ws-wire-peer" }))
+        .call("project.bot.get", json!({ "workspaceId": &ws_peer }))
         .await["result"]
         .clone();
     assert_eq!(got_peer["item"]["activeRuntimeBinding"]["kind"], "peer");
@@ -246,21 +191,24 @@ async fn submit_input_preserves_attachment_reasons_and_public_runtime_code() {
         .as_str()
         .unwrap()
         .to_owned();
-    let conv_id = created["profile"]["agentConversationId"]
+    let conv_id = created["logicalConversationId"]
         .as_str()
-        .unwrap()
-        .to_owned();
-    let at = "2026-12-10T00:00:00Z";
-    patch(&home, &conv_id, |row| {
-        row["lockedRuntime"] = json!({
-            "kind": "codex",
-            "instanceId": "codex-default",
-            "manifestId": "codex",
-            "accountScopeFingerprint": "abc",
-            "lockedAt": at
+        .or_else(|| created["profile"]["logicalConversationId"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let bot = BotProfileStore::new(&home)
+                .read(&workspace_id)
+                .unwrap()
+                .registration_id
+                .unwrap();
+            peer_store::matter::v10::MatterKernelV10::open_live(&home)
+                .unwrap()
+                .logical_for_bot(&workspace_id, &bot)
+                .unwrap()
+                .unwrap()
         });
-    });
-
+    let changed=client.call("project.conversation.setRuntime",json!({"workspaceId":workspace_id,"conversationId":conv_id,"runtimeBinding":{"kind":"codex","instanceId":"codex-default"}})).await;
+    assert_eq!(changed["result"]["ok"], true, "{changed}");
     // 1. Tampered PNG magic bytes -> CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED (not INVALID_INPUT)
     let bad_mime = client
         .call(

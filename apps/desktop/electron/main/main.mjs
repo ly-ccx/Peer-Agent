@@ -362,6 +362,7 @@ function readyWindows() {
 }
 
 let peerCoreStartupPending = true;
+let offlineCutover = null;
 let peerCoreDisposing = false;
 const settingsStore = createSettingsStore({
   onChange: (partial) => {
@@ -504,6 +505,7 @@ const classicCoreBridge = createClassicCoreBridge({
     void trayPopoverController?.publish?.();
   },
   getClient: () => peerCoreClient,
+  getOfflineCutover: () => offlineCutover,
   computerUseHotkeyStatus: computerUseHotkey.status,
   getLocalToolHost: () => localToolHost,
   broadcast: broadcastToAllWindows,
@@ -1094,7 +1096,7 @@ const hostLeases = createHostLease({
   surface: 'desktop', hostId: randomUUID(), pid: process.pid, appVersion: app.getVersion(),
   projectAgentEnabled: () => (
     !peerCoreDisposing
-    && !peerCoreStartupPending
+    && !offlineCutover && !peerCoreStartupPending
     && !classicCoreBridge.isProjectBotHostOwnedOrPending()
   ),
   botWorkspaceIds: listBotWorkspaceIds,
@@ -4173,7 +4175,9 @@ async function startPeerCoreBridge() {
     peerCoreStartupPending = false;
     if (peerCoreClient === client) peerCoreClient = null;
     await client.dispose().catch(() => {});
-    if (!peerCoreDisposing) hostLeases.pulse();
+    if (error?.data?.code === 'offline_cutover_required') {
+      offlineCutover = { ok: false, code: 'offline_cutover_required', userVersion: error.data.userVersion };
+    } else if (!peerCoreDisposing) hostLeases.pulse();
     throw error;
   }
 }

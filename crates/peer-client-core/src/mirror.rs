@@ -1,8 +1,10 @@
+mod logical;
 use crate::{
     ApprovalReceipt, ApprovalTicket, D3Change, D3Delta, D3Entity, D3Snapshot, Error, Result,
     pairing::{decode, encode},
     valid_id,
 };
+pub use logical::*;
 use peer_protocol::{DecimalAmount, model_pricing::CostBasis, model_pricing::valid_currency};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -226,6 +228,7 @@ impl OfflineMirror {
                input BLOB NOT NULL, state BLOB NOT NULL, PRIMARY KEY(host_id, id)
              );",
         )?;
+        db.execute_batch(logical::SCHEMA)?;
         Ok(Self {
             db: Mutex::new(db),
             changes: tokio::sync::watch::channel(0).0,
@@ -759,7 +762,12 @@ fn cache(
     id: &str,
     value: &impl Serialize,
 ) -> Result<()> {
-    if !valid_id(host) || !valid_id(id) {
+    let valid_key = if kind == "d3" {
+        id.split('/').all(valid_id)
+    } else {
+        valid_id(id)
+    };
+    if !valid_id(host) || !valid_key {
         return Err(Error::Invalid);
     }
     tx.execute(

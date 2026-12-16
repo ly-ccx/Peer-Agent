@@ -1,0 +1,455 @@
+//! The supervisor consumes transient worker projections. No bound worker is
+//! published through the Classic Goal catalog or its index.
+use super::*;
+use peer_store::matter::{
+    MatterStore,
+    v10::{DispatchPreparation, WorkerCheckpoint},
+};
+fn invalid() -> ProjectError {
+    ProjectError::code("worker_preparation_conflict")
+}
+fn fields(value: &Value, names: &[&str]) -> Value {
+    Value::Object(
+        names
+            .iter()
+            .filter_map(|k| value.get(k).map(|v| ((*k).into(), v.clone())))
+            .collect(),
+    )
+}
+const SELECTION: &[&str] = &[
+    "parentConversationId",
+    "anchorMessageIds",
+    "initialAttemptId",
+    "inputId",
+    "surface",
+    "kind",
+    "workerRuntimeSelection",
+    "modelSelection",
+    "resourceTags",
+    "requiredCapabilities",
+    "priority",
+    "executionGeneration",
+    "requireIndependentVerifier",
+];
+pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError> {
+    let o = &plan["delegationOrigin"];
+    let mut resume = fields(o, SELECTION);
+    for k in [
+        "dependsOn",
+        "runtimeAdmission",
+        "runtimeSpec",
+        "runtimeOverride",
+        "contextHandoffPack",
+        "memorySnapshotId",
+        "supersedes",
+        "planApprovalId",
+        "workerConversationId",
+        "parentCoordinationMaxRounds",
+        "isolation",
+        "autoRetryCount",
+        "activeAttemptId",
+        "objectiveId",
+        "directHandoff",
+        "continueWorkerConversation",
+        "followUpPrompt",
+        "followUpDirectHandoff",
+        "pendingSteerSeq",
+        "pendingSteerEpoch",
+        "matterWaitEventId",
+        "agentWaitMessageId",
+    ] {
+        if let Some(v) = o.get(k) {
+            resume[k] = v.clone()
+        }
+    }
+    for k in ["originWorkspacePath", "successCriteria", "createdAt"] {
+        resume[k] = plan[k].clone()
+    }
+    resume["instruction"] = plan["goal"].clone();
+    let mut progress = fields(
+        o,
+        &[
+            "phase",
+            "workerTurnsUsed",
+            "workerTurnLimit",
+            "lastHeartbeatAt",
+            "lastProgressAt",
+            "supersededBy",
+        ],
+    );
+    progress["updatedAt"] = plan["updatedAt"].clone();
+    progress["runner"] = fields(
+        &plan["runner"],
+        &[
+            "status",
+            "blockedReason",
+            "waitingOnUser",
+            "verifierRuns",
+            "startedAt",
+            "endedAt",
+            "lastHeartbeatAt",
+        ],
+    );
+    progress["taskStatus"] = plan["tasks"][0]["status"].clone();
+    progress["evidenceRefs"] = plan["evidenceRefs"].clone();
+    progress["failureCode"] = plan["failure"]["code"].clone();
+    Ok(WorkerCheckpoint {
+        plan_id: plan["planId"].as_str().ok_or_else(invalid)?.into(),
+        version: plan["checkpointVersion"].as_u64().unwrap_or(0),
+        resume,
+        progress,
+    })
+}
+pub(crate) fn project(row: Value) -> Value {
+    let resume = &row["resume"];
+    let run = &row["run"];
+    let progress = &row["progress"];
+    let mut origin = resume.clone();
+    let selected = row["state"] == "committed";
+    let mode = if selected {
+        &run["executionMode"]
+    } else {
+        &resume["executionMode"]
+    };
+    let phase = match run["state"].as_str() {
+        Some("settled") if run["executionOutcome"] == "completed" => "completed",
+        Some("settled") => run["hostStatus"].as_str().unwrap_or("settled"),
+        Some("unknown") => "awaiting_outcome",
+        Some(_) => progress["phase"].as_str().unwrap_or("queued"),
+        None => row["state"].as_str().unwrap_or("blocked"),
+    };
+    let status = match phase {
+        "blocked" | "awaiting_outcome" => "paused",
+        "approved" | "queued" => "accepted",
+        "running" => "executing",
+        "result_ready" | "accepted" => "completed",
+        other => other,
+    };
+    if selected {
+        origin["requestedContract"] = row["contract"].clone();
+    }
+    origin["phase"] = json!(phase);
+    origin["depth"] = json!(1);
+    origin["anchorMessageId"] = resume["anchorMessageIds"][0].clone();
+    origin["readOnly"] = json!(mode != "write");
+    origin["matterExecutionMode"] = mode.clone();
+    origin["matterDispatchOperation"] = row["operation"].clone();
+    origin["matterBriefRevision"] = row["revision"].clone();
+    origin["attemptNo"] = row["attempt"].clone();
+    origin["followUpEpoch"] = row["epoch"].clone();
+    for k in ["sessionId", "workspaceId", "matterId"] {
+        origin[k] = row[k].clone()
+    }
+    for k in [
+        "workerTurnsUsed",
+        "workerTurnLimit",
+        "lastHeartbeatAt",
+        "lastProgressAt",
+        "supersededBy",
+    ] {
+        if let Some(v) = progress.get(k) {
+            origin[k] = v.clone()
+        }
+    }
+    if row["successor"].is_string() {
+        origin["supersededBy"] = row["successor"].clone();
+    }
+    let binding = if selected {
+        // The compatibility run document decorates the binding with the
+        // cleanup receipt. Revalidate only the original frozen binding.
+        row["binding"].clone()
+    } else {
+        json!({"requestedIsolation":resume["requestedIsolation"],"isolationDiagnostic":row["diagnostic"]})
+    };
+    let mut runner = if selected {
+        progress["runner"].clone()
+    } else {
+        json!({"status":phase,"blockedReason":row["diagnostic"]["reasonCode"]})
+    };
+    if matches!(run["state"].as_str(), Some("settled" | "unknown")) {
+        runner["status"] = json!(status);
+        runner["endedAt"] = run["endedAt"].clone();
+        if run["state"] == "unknown" {
+            origin["runtimeOutcome"] = json!("unknown");
+        }
+    }
+    let approval = resume["approvalRequired"] == true || resume["planApprovalId"].is_string();
+    let mut plan = json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":row["title"],"goal":resume["instruction"],
+        "createdAt":resume["createdAt"],"updatedAt":progress.get("updatedAt").unwrap_or(&resume["createdAt"]),
+        "originWorkspacePath":resume["originWorkspacePath"],"targetWorkspacePath":binding["executionRoot"],
+        "delegationOrigin":origin,"deliveryBinding":binding,"runner":runner,"status":status,
+        "workflowKind":if approval {"plan_approval"}else{"goal_self_driven"},
+        "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
+        "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
+        "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
+    if run["state"] == "settled"
+        && run["executionOutcome"] == "completed"
+        && run["resultId"].is_string()
+    {
+        plan["tasks"][0]["status"] = json!("completed");
+    }
+    plan["workerResultRevision"] = run["resultRevision"].clone();
+    plan["workerResultAt"] = run["resultAt"].clone();
+    if run["state"] == "settled"
+        && run["acceptance"]["resultRevision"].is_string()
+        && run["acceptance"]["resultRevision"] == run["resultRevision"]
+    {
+        plan["resultAcceptance"] = run["acceptance"].clone();
+        plan["delegationOrigin"]["phase"] = json!("accepted");
+    }
+    if row["verification"].is_object() {
+        let mut check = row["verification"].clone();
+        plan["reviewRevision"] = row["reviewRevision"].clone();
+        plan["resultId"] = row["resultId"].clone();
+        plan["delegationOrigin"]["independentVerifier"] = run["verificationStatus"].clone();
+        if let Some(receipt) = check
+            .as_object_mut()
+            .and_then(|o| o.remove("verifierReceipt"))
+            && receipt["verifierRunId"].is_string()
+        {
+            if let Some(verifier) = receipt["verifierConversationId"].as_str() {
+                plan["delegationOrigin"]["verifierConversationId"] = json!(verifier);
+            }
+            let runs = &mut plan["runner"]["verifierRuns"];
+            if !runs.is_array() {
+                *runs = json!([]);
+            }
+            if let Some(list) = runs.as_array_mut() {
+                if let Some(slot) = list
+                    .iter_mut()
+                    .find(|r| r["verifierRunId"] == receipt["verifierRunId"])
+                {
+                    *slot = receipt.clone();
+                } else {
+                    list.push(receipt.clone());
+                }
+            }
+            let passed = match run["verificationStatus"].as_str() {
+                Some("passed") => Some(true),
+                Some("rejected") => Some(false),
+                _ => None,
+            };
+            plan["verificationReport"] = json!({"passed":passed,"summary":receipt["summary"],"error":receipt["error"],"evidenceRefs":receipt["report"]["evidenceRefs"],"failedCriteria":receipt["report"]["failedCriteria"]});
+        }
+        plan["verificationV2"] = check;
+    }
+    if let Some(code) = run["failureCode"].as_str().filter(|_| phase == "failed") {
+        plan["failure"] = json!({"code":code});
+    }
+    if let Some(saved) = run.get("worktreeLifecycle") {
+        // Untrusted or obsolete snapshots confer no cleanup authority.
+        // Mutation paths reload and validate the current resource revision.
+        if super::worktree_lifecycle::project_lifecycle(&mut plan, saved).is_err() {
+            plan["worktreeCleanup"] =
+                json!({"status":"blocked","reason":"worktree_cleanup_reconciliation_required"});
+        }
+    }
+    plan
+}
+pub(super) fn worker_store(home: &Path) -> MatterStore {
+    MatterStore::new(home).with_registration(|home, w| {
+        crate::BotProfileStore::new(home)
+            .read(w)
+            .filter(|p| p.is_active() && p.workspace_id == w)
+            .and_then(|p| p.registration_id)
+    })
+}
+pub(crate) fn worker_projection(home: &Path, plan: &str) -> Result<Value, ProjectError> {
+    worker_store(home)
+        .worker_inventory(Some(plan))
+        .map_err(|_| invalid())?
+        .into_iter()
+        .next()
+        .map(project)
+        .ok_or_else(|| ProjectError::code("NOT_FOUND"))
+}
+impl SessionSupervisor {
+    pub(super) fn worker_summaries(&self) -> Vec<WorkSessionSummary> {
+        worker_store(&self.data_home)
+            .worker_inventory(None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| self.summarize(&project(r)))
+            .collect()
+    }
+    pub(super) fn park_question(
+        &self,
+        plan: &mut Value,
+        token: i64,
+        call: &str,
+        body: &Value,
+    ) -> Result<(), ProjectError> {
+        plan["delegationOrigin"]["phase"] = json!("waiting_agent");
+        plan["runner"]["status"] = json!("blocked");
+        plan["runner"]["blockedReason"] = json!("waiting_parent_agent");
+        let c = checkpoint(plan)?;
+        let scope = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let run = plan["checkpointRun"].as_str().ok_or_else(invalid)?;
+        worker_store(&self.data_home)
+            .write(scope, |tx| {
+                tx.park_worker_question(run, token, &c, call, body)
+            })
+            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))
+    }
+    pub(super) fn write_checkpoint(&self, plan: &Value) -> Result<(), ProjectError> {
+        let c = checkpoint(plan)?;
+        let scope = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let run = plan["checkpointRun"].as_str().ok_or_else(invalid)?;
+        worker_store(&self.data_home)
+            .write(scope, |tx| tx.checkpoint_worker(run, &c))
+            .map_err(|_| invalid())?;
+        Ok(())
+    }
+    pub(super) fn prepare_worker(
+        &self,
+        plan: &mut Value,
+        binding: &crate::matter::RunBinding,
+    ) -> Result<(), ProjectError> {
+        self.prepare_worker_with(plan, binding, || Ok(()))
+    }
+    pub(super) fn prepare_worker_with(
+        &self,
+        plan: &mut Value,
+        binding: &crate::matter::RunBinding,
+        publish_input: impl FnOnce() -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError> {
+        let scope = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .to_owned();
+        let session = plan["conversationId"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .to_owned();
+        let id = plan["planId"].as_str().ok_or_else(invalid)?.to_owned();
+        let attempt = plan["preparationAttempt"].as_u64().unwrap_or(0) + 1;
+        let epoch = plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or(0);
+        let mut contract = binding
+            .requested_contract
+            .clone()
+            .or_else(|| {
+                serde_json::from_value(plan["delegationOrigin"]["requestedContract"].clone()).ok()
+            })
+            .ok_or_else(invalid)?;
+        if attempt > 1 {
+            let index = self
+                .conversations
+                .read_index_snapshot()
+                .map_err(|_| invalid())?;
+            let messages = self
+                .conversations
+                .read_indexed_full_messages(&index, &session)
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            let brief = messages
+                .iter()
+                .find(|m| {
+                    m["id"] == format!("brief-{session}")
+                        && m["senderKind"] == "task_brief"
+                        && m["role"] == "user"
+                })
+                .ok_or_else(invalid)?;
+            plan["goal"] = brief["content"].clone();
+        }
+        let store = worker_store(&self.data_home);
+        let token = store
+            .write(&scope, |tx| {
+                tx.begin_worker_preparation(DispatchPreparation {
+                    matter: &binding.matter_id,
+                    operation: &binding.operation_id,
+                    session: &session,
+                    epoch,
+                    attempt,
+                    brief_revision: binding.brief_revision,
+                })
+            })
+            .map_err(|_| invalid())?;
+        publish_input()?;
+        plan["preparationAttempt"] = json!(attempt);
+        // Check before entering Git. Once materialization starts an I/O error
+        // cannot distinguish a refused checkout from a partially created branch.
+        let obstructed = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+            == "preparation_pending"
+            && std::fs::symlink_metadata(self.data_home.join("goal-plans/worktrees"))
+                .is_ok_and(|m| m.is_file());
+        if obstructed {
+            worktree::block_binding(
+                &mut plan["deliveryBinding"],
+                "prepare",
+                "worktree_root_obstructed",
+            );
+            Self::apply_isolation_result(plan);
+        }
+        let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
+        if obstructed || diagnostic["reasonCode"] == "needs-target" {
+            let keys = if obstructed {
+                vec![]
+            } else {
+                diagnostic["candidates"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .map(|v| v["repoKey"].as_str().map(str::to_owned).ok_or_else(invalid))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut selection = fields(&plan["delegationOrigin"], SELECTION);
+            selection["originWorkspacePath"] = plan["originWorkspacePath"].clone();
+            selection["createdAt"] = plan["createdAt"].clone();
+            selection["executionMode"] = json!(binding.execution_mode);
+            selection["approvalRequired"] = json!(plan["workflowKind"] == "plan_approval");
+            selection["requestedIsolation"] = plan["deliveryBinding"]["requestedIsolation"].clone();
+            selection["requestedContract"] = json!(contract);
+            store
+                .write(&scope, |tx| {
+                    if obstructed {
+                        tx.block_worktree_root(token, &id, &selection)
+                    } else {
+                        tx.block_target_selection(token, &id, &selection, &keys)
+                    }
+                })
+                .map_err(|_| invalid())?;
+            return Ok(());
+        }
+        if diagnostic["reasonCode"] == "preparation_pending" {
+            self.worktrees
+                .prepare_bound(&id, &mut plan["deliveryBinding"], false);
+            Self::apply_isolation_result(plan);
+        }
+        let b = &plan["deliveryBinding"];
+        if b["isolationDiagnostic"].is_object()
+            || !(b["executionIsolation"] == "none"
+                || (b["executionIsolation"] == "worktree" && worktree::verify_binding(b)))
+        {
+            return Err(invalid());
+        }
+        contract.resolve_binding(b);
+        if binding.execution_mode == "read_only_review" {
+            contract.kind = "review".into();
+        }
+        contract
+            .validate_delivery(b["executionIsolation"] == "worktree")
+            .map_err(|_| invalid())?;
+        if plan["status"] == "awaiting_approval" {
+            self.open_plan_approval(plan)?;
+        }
+        let mut run = json!({"sessionId":session,"attemptNo":attempt,"briefRevision":binding.brief_revision,"planId":id,
+           "executionMode":binding.execution_mode,"state":"queued","executionContract":contract,"isolation":b["executionIsolation"],
+           "git":{"worktreePath":b["worktreePath"],"isolation":b["executionIsolation"],"baseSha":b["baselineCommit"]},"deliveryBinding":b});
+        if epoch == 0 {
+            run["runId"] = json!(session);
+        }
+        let c = checkpoint(plan)?;
+        let run_key = store
+            .write(&scope, |tx| tx.reserve_prepared_worker(token, &run, &c))
+            .map_err(|_| invalid())?;
+        plan["checkpointRun"] = json!(run_key);
+        plan["checkpointVersion"] = json!(1);
+        Ok(())
+    }
+}

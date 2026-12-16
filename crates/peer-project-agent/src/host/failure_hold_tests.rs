@@ -8,6 +8,7 @@ use tempfile::tempdir;
 async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_expiry() {
     for user_trial in [true, false] {
         let home = tempdir().unwrap();
+        seed_injected_model(home.path());
         let ws = tempdir().unwrap();
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, _) = host.bind_workspace(ws.path(), Some("Limited")).unwrap();
@@ -18,13 +19,22 @@ async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_exp
                 &[json!({"eventId":"quota-event", "kind":"objective_signal"})],
             )
             .unwrap();
-        let limited = start_http_mock_server(vec![Box::new(|_| {
+        let mut script: Vec<HttpScriptHandler> = vec![Box::new(|_| {
             (
                 429,
-                "application/json\r\nRetry-After: 2",
+                "application/json\r\nRetry-After: 10",
                 json!({"error":{"type":"rate_limit","message":"Try again later"}}).to_string(),
             )
-        })]);
+        })];
+        if user_trial {
+            script.push(Box::new(|_| {
+                (200, "text/event-stream", sse_text("I’m available again."))
+            }))
+        }
+        script.push(Box::new(|_| {
+            (200, "text/event-stream", sse_text("NO_REPLY"))
+        }));
+        let limited = start_http_mock_server(script);
         let cancel = CancellationToken::new();
         let original_seq = host.inbox().read_cursor(&ws_id).seq;
         let tick = host
@@ -37,26 +47,18 @@ async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_exp
         assert_eq!(hold.consecutive_holds, 1);
         let now = crate::parse_iso_ms(&crate::now_iso()).unwrap();
         assert!(
-            (0..=2_000).contains(&(hold.hold_until_ms - now)),
+            (0..=10_000).contains(&(hold.hold_until_ms - now)),
             "{hold:?}"
         );
         assert_eq!(host.inbox().read_cursor(&ws_id).seq, original_seq);
 
-        let recovered = if user_trial {
-            start_mock_server(vec![
-                Box::new(|_| sse_text("I’m available again.")),
-                Box::new(|_| sse_text("NO_REPLY")),
-            ])
-        } else {
-            start_mock_server(vec![Box::new(|_| sse_text("NO_REPLY"))])
-        };
-        let model = mock_model(&recovered.endpoint);
+        let model = mock_model(&limited.endpoint);
         let skipped = host
             .tick_foreground(&ws_id, &model, json!({}), &cancel)
             .await
             .unwrap();
         assert_eq!(skipped.wake_turns_run, 0);
-        assert!(recovered.requests.lock().unwrap().is_empty());
+        assert_eq!(limited.requests.lock().unwrap().len(), 1);
         assert_eq!(host.inbox().read_cursor(&ws_id).seq, original_seq);
         if user_trial {
             host.submit_user_input(&ws_id, "recover-quota", "Are you available?", None)
@@ -76,13 +78,17 @@ async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_exp
         assert_eq!(tick.wake_turns_run, 1);
         assert!(host.failure_hold(&ws_id).is_none());
         assert_eq!(host.inbox().read_cursor(&ws_id).seq, original_seq + 1);
-        assert_eq!(limited.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            limited.requests.lock().unwrap().len(),
+            2 + usize::from(user_trial)
+        );
     }
 }
 
 #[tokio::test]
 async fn circuit_open_activates_failure_hold_and_pauses_subsequent_wake_drain() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![]);
@@ -155,6 +161,7 @@ async fn circuit_open_activates_failure_hold_and_pauses_subsequent_wake_drain() 
 #[tokio::test]
 async fn deterministic_http_400_does_not_open_the_provider_circuit() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![]);
@@ -214,6 +221,7 @@ async fn deterministic_http_400_does_not_open_the_provider_circuit() {
 #[tokio::test]
 async fn terminal_400_stops_the_foreground_tick_after_one_request() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![]);
@@ -253,8 +261,9 @@ async fn terminal_400_stops_the_foreground_tick_after_one_request() {
         tick.last_turn.unwrap().end,
         crate::TurnEndKind::Failed { .. }
     ));
-    let pending = host.inputs().pending_execution(&ws_id).unwrap();
-    assert!(pending.iter().any(|input| input.input_id == "new-input"));
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='new-input' AND attempt_kind='foreground' AND state='queued'").unwrap().exists([]).unwrap());
     assert!(
         host.input_failure_hold(&ws_id, &crate::matter::ConversationThreadTarget::MainChat)
             .is_none_or(|blocker| blocker.error_code != "MODEL_CIRCUIT_OPEN")
@@ -274,12 +283,14 @@ async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
         matter::{ConversationThreadTarget, MatterService},
     };
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let workspace = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
         .bind_workspace(workspace.path(), Some("Threads"))
         .unwrap();
     let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
     let matter = MatterService::new(home.path()).create_user(
         ws, "create-test-matter",
         serde_json::from_value(json!({"title": "Held Matter", "goal": "Demonstrate scoped admission", "doneMeans": "The thread replies"})).unwrap(),
@@ -304,53 +315,81 @@ async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
         matter_id,
     )
     .unwrap();
-    let rejected = start_http_mock_server(vec![Box::new(|_| {
-        (
-            401,
-            "application/json",
-            json!({"error":{"message":"Wrong credentials"}}).to_string(),
-        )
-    })]);
+    let rejected = start_http_mock_server(vec![
+        Box::new(|_| {
+            (
+                401,
+                "application/json",
+                json!({"error":{"message":"Wrong credentials"}}).to_string(),
+            )
+        }),
+        Box::new(|_| (200, "text/event-stream", sse_text("Main chat completed"))),
+        Box::new(|_| (200, "text/event-stream", sse_text("Matter recovered"))),
+    ]);
     let cancel = CancellationToken::new();
     host.tick_foreground(ws, &mock_model(&rejected.endpoint), json!({}), &cancel)
         .await
         .unwrap();
-    let key = format!("{ws}/matter/{matter_id}");
-    let held = host.failure_hold(&key).expect("Matter scoped hold");
-    assert_eq!(held.hold_until_ms, i64::MAX);
-    assert_eq!(held.reason, "auth_rejected");
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let original = || {
+        db.query_row("SELECT attempt_id,state,retryable FROM turn_attempts WHERE input_id='matter-first' AND parent_attempt_id IS NULL",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).unwrap()
+    };
+    let held = original();
+    assert_eq!(held.1, "failed");
+    assert!(held.2);
     let through = host.inbox().read_cursor(ws).seq;
     host.submit_user_input(ws, "main-next", "?", None).unwrap();
-
-    let healthy = start_mock_server(vec![Box::new(|_| sse_text("Main chat completed"))]);
-    let report = host
-        .tick_foreground(ws, &mock_model(&healthy.endpoint), json!({}), &cancel)
+    let model = mock_model(&rejected.endpoint);
+    let tick = host
+        .tick_foreground(ws, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert_eq!(report.bot_turns_run, 1);
-    assert_eq!(host.failure_hold(&key), Some(held));
-    let snapshot = host.inputs().diagnostic_snapshot(ws).unwrap();
-    assert_eq!(snapshot.cursor.as_deref(), Some("main-next"));
-    assert_eq!(snapshot.executed_cursor, None);
-    assert_eq!(snapshot.execution_depth, 1);
+    assert_eq!(tick.bot_turns_run, 1);
+    assert_eq!(
+        host.find_reply_for_input(ws, "main-next").unwrap().unwrap()["content"],
+        "Main chat completed"
+    );
+    assert_eq!(original(), held);
     assert_eq!(host.inbox().read_cursor(ws).seq, through);
-
-    host.retry_input_delivery(ws, &ConversationThreadTarget::Matter(matter_id.into()))
-        .unwrap();
-    let resumed = start_mock_server(vec![Box::new(|_| sse_text("Matter recovered"))]);
-    let report = host
-        .tick_foreground(ws, &mock_model(&resumed.endpoint), json!({}), &cancel)
+    assert_eq!(
+        host.retry_input_delivery(ws, &ConversationThreadTarget::Matter(matter_id.into()))
+            .unwrap_err()
+            .code,
+        "UPGRADE_REQUIRED"
+    );
+    assert!(host.retry_stopped_input(ws, &held.0).unwrap());
+    let tick = host
+        .tick_foreground(ws, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert_eq!(report.bot_turns_run, 1);
-    let snapshot = host.inputs().diagnostic_snapshot(ws).unwrap();
-    assert_eq!(snapshot.executed_cursor.as_deref(), Some("main-next"));
-    assert_eq!(snapshot.execution_depth, 0);
+    assert_eq!(tick.bot_turns_run, 1);
+    assert_eq!(
+        host.find_reply_for_input(ws, "matter-first")
+            .unwrap()
+            .unwrap()["content"],
+        "Matter recovered"
+    );
+    let requests = rejected.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        !requests[2]["messages"]
+            .to_string()
+            .contains("Main chat completed")
+    );
+    assert_eq!(
+        host.inputs()
+            .diagnostic_snapshot(ws)
+            .unwrap()
+            .execution_depth,
+        0
+    );
 }
 
 #[tokio::test]
 async fn delivery_requires_a_durable_recovery_barrier_for_the_current_lease() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let project = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
@@ -383,21 +422,17 @@ async fn delivery_requires_a_durable_recovery_barrier_for_the_current_lease() {
     assert!(host.prepare_input_delivery(ws).is_ok());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_input_once() {
     let home = tempdir().unwrap();
     let project = tempdir().unwrap();
-    std::fs::write(
-        home.path().join("llm-providers.json"),
-        json!({"version":2,"channels":[],"models":[]}).to_string(),
-    )
-    .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(project.path(), Some("Contention"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     host.submit_user_input(workspace, "saved-input", "Check the project", None)
         .unwrap();
     let lock = peer_store::ModelConfigStore::new(home.path())
@@ -406,56 +441,66 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
     let server = start_mock_server(vec![Box::new(|_| sse_text("The saved input ran."))]);
     let model = mock_model(&server.endpoint);
     let cancel = CancellationToken::new();
-    let mut attempts = 0;
-    for _ in 0..10 {
-        if host.has_pending_work(workspace) {
-            let error = host
-                .tick_foreground(workspace, &model, json!({}), &cancel)
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, "config_lock_busy");
-            attempts += 1;
-        }
-        tokio::time::advance(Duration::from_secs(5)).await;
-    }
-    assert_eq!(attempts, 4, "initial attempt plus three bounded retries");
-    assert!(server.requests.lock().unwrap().is_empty());
-    assert_eq!(
-        host.input_failure_hold(
-            workspace,
-            &crate::matter::ConversationThreadTarget::MainChat
-        )
-        .unwrap()
-        .error_code,
-        "config_lock_busy"
-    );
     let read_history = || {
-        host.conversations()
-            .read_committed(&conversation, None, 1024 * 1024)
-            .unwrap()
-            .history
-            .messages
+        let page = host.directory().read_conversation(
+            workspace,
+            &crate::ReadConversationOptions {
+                conversation_id: Some(conversation.clone()),
+                ..Default::default()
+            },
+        );
+        page["messages"].as_array().unwrap().clone()
     };
+    for _ in 0..4 {
+        let report = host
+            .tick_foreground(workspace, &model, json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(report.bot_turns_run, 0);
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
     let blocked = read_history();
     assert_eq!(
         blocked
             .iter()
-            .filter(|row| row["meta"]["inputAdmissionHeld"] == true)
+            .filter(|row| row["meta"]["errorCode"] == "config_lock_busy"
+                && row["meta"]["inputAdmissionHeld"] == true)
             .count(),
-        1
+        1,
+        "blocked rows: {blocked:?}"
     );
-    assert!(!blocked.iter().any(|row| row["kind"] == "agent_turn"));
-    assert!(host.inputs().has_pending(workspace));
-
+    assert!(!blocked.iter().any(|m| m["kind"] == "agent_turn"));
     lock.finish().unwrap();
+    // No execution was claimed while the model configuration was locked.
+    // The original queued attempt must resume without creating a retry.
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM turn_attempts WHERE input_id='saved-input'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "queued");
     assert!(host.has_pending_work(workspace));
-    // The loopback fixture owns network time. Restore the real clock before dispatching.
-    tokio::time::resume();
     let report = host
         .tick_foreground(workspace, &model, json!({}), &cancel)
         .await
         .unwrap();
     assert_eq!(report.bot_turns_run, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM turn_attempts WHERE input_id='saved-input'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert!(!host.has_pending_work(workspace));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     let history = read_history();
@@ -469,7 +514,8 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
     assert_eq!(
         history
             .iter()
-            .filter(|row| row["meta"]["inputAdmissionHeld"] == true)
+            .filter(|row| row["meta"]["errorCode"] == "config_lock_busy"
+                && row["meta"]["inputAdmissionHeld"] == true)
             .count(),
         1
     );
@@ -484,11 +530,12 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
 #[tokio::test]
 async fn tick_foreground_promotes_queued_matter_run_even_when_user_turn_halts_foreground() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("HaltPromote")).unwrap();
     let ws_id = &entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     host.ensure_lease(ws_id).unwrap();
 
     let service = crate::matter::MatterService::new(home.path());
@@ -512,7 +559,7 @@ async fn tick_foreground_promotes_queued_matter_run_even_when_user_turn_halts_fo
             }),
         )
         .unwrap();
-    let run_id = opened["runId"].as_str().unwrap().to_owned();
+    let run_id = opened["sessionId"].as_str().unwrap().to_owned();
 
     // User turn hits 429 usage limit -> halt_foreground = true (stopped = true).
     host.submit_user_input(ws_id, "in-429", "Status?", None)

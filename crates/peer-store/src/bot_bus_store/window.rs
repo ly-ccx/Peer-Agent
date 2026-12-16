@@ -244,3 +244,37 @@ fn mail_detail_accepts_delivery_id_only_for_participants() {
             .is_none()
     );
 }
+
+impl BotBusStore {
+    /// Verify the complete recipient batch while the isolated delivery still owns it.
+    pub(crate) fn owns_delivery_batch(
+        &self,
+        recipient: &str,
+        child: &str,
+        ids: &[String],
+    ) -> Result<bool> {
+        self.identity
+            .check_current()
+            .map_err(|_| "BUS_STORAGE_CHANGED")?;
+        let db = self
+            .connection
+            .lock()
+            .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+        let mut q = db.prepare(
+            "SELECT id,recipient,state FROM bus_deliveries WHERE conversation=? ORDER BY id",
+        )?;
+        let mut rows = q.query([child])?;
+        for id in ids {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get::<_, String>(0)? != *id
+                || row.get::<_, String>(1)? != recipient
+                || row.get::<_, String>(2)? != "delivering"
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!ids.is_empty() && rows.next()?.is_none())
+    }
+}

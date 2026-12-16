@@ -1,12 +1,12 @@
-import { MainMatterContext } from '../matter/MainChatReview';
-import { QuietRail, quietSlots } from './QuietOrchestrationDigest';
+import { useProjection } from '../state/useBotProjection';
+import { FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
 import { BOT_CONTEXT_BOUNDARY_KIND, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { TaskConversationRequest } from '../state/taskConversationState';
 import {
   formatConversationSeparator,
@@ -19,7 +19,6 @@ import { BotAvatar } from '../BotAvatar';
 import type { BotAvatarMood } from '../state/botAvatarState';
 import { MatterFailureReceipt } from '../matter/MatterFailureReceipt';
 import { MatterDeliveryCard } from '../matter/MatterDeliveryCard';
-import { withVerificationReplies } from '../state/quietFeedGrouping';
 import { VerificationReceipt } from '../matter/VerificationReceipt';
 import { ChatGate } from '../matter/DecisionGateCard';
 import { MatterCandidateReviewCard } from '../matter/MatterCandidateReviewCard';
@@ -62,7 +61,6 @@ function messageAvatarRuntime(row: BotConversationViewRow, fallback: {
 }
 
 export function BotMessageList({
-  quietFeed,
   receiptScope,
   workspaceId,
   readingIdentity = workspaceId, historyRevision,
@@ -104,7 +102,6 @@ export function BotMessageList({
   leading = null,
 }: {
   readonly workspaceId: string;
-  readonly quietFeed?: import('@peer-agent/protocol').QuietFeedPage;
   readonly receiptScope: object;
   readonly readingIdentity?: string;
   readonly historyRevision?: number;
@@ -153,7 +150,35 @@ export function BotMessageList({
   /** First item in the scroller. It moves with the thread instead of pinning above it. */
   readonly leading?: ReactNode;
 }) {
-  const rows = useMemo(() => withVerificationReplies(sourceRows, quietFeed?.items ?? []), [sourceRows, quietFeed]);
+  const projection = useProjection();
+  const snapshot = projection?.snapshot;
+  const attempts = snapshot?.attempts.filter(a => !a.supersededByAttemptId && ['failed','effect_unknown'].includes(a.state)) ?? [];
+  const receipts = snapshot?.items.filter(m => m.resultId && m.finalization.status !== 'no_reply'
+    && (m.timeline.status === 'acked' || ['failed','unknown'].includes(m.finalization.status))) ?? [];
+  const rows = useMemo(() => {
+    if (!snapshot) return sourceRows;
+    const replaced = new Set(snapshot.items.flatMap(m => m.timeline.messageId && (m.timeline.status === 'acked'
+      || m.finalization.status === 'no_reply') ? [m.timeline.messageId] : []));
+    const failedInputs = new Set(snapshot.attempts.filter(a => !a.supersededByAttemptId &&
+      (a.state === 'failed' || a.state === 'effect_unknown')).map(a => a.inputId));
+    return sourceRows.filter(row => {
+      if (row.type === 'reply') {
+        if (row.messages.length && row.messages.every(m => replaced.has(m.id))) return false;
+        // Never replace an unrelated turn, running work, or a nonempty response.
+        return !!row.activity || row.paragraphs.some(p => p.text.trim()) ||
+          !row.replyTo.some(id => failedInputs.has(id));
+      }
+      if (row.type !== 'message') return true;
+      return !replaced.has(row.message.id) && !row.message.cards.some(c =>
+        c.matterVerification || c.matterCandidateReview || c.matterRunFailure);
+    });
+  }, [sourceRows,snapshot]);
+  const author = <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
+    executorKind={executorKind} runtimeManifestId={runtimeManifestId}/><span>{label}</span></div>;
+  const input = (row: BotConversationViewRow) => row.type === 'message' && row.message.kind === 'user_input' ? row.message.inputId : undefined;
+  const inputs = new Set(rows.map(input).filter(Boolean));
+  const failures = (id?: string) => attempts.filter(a => id ? a.inputId === id : !inputs.has(a.inputId))
+    .map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>);
   const activeReplyActivity = useMemo(
     () => rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null)),
     [rows],
@@ -165,10 +190,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: rowKeys, followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
-  const mainMatters = useContext(MainMatterContext);
   const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId ?? expandedReplyThreadId });
-  const slots = useMemo(() => quietFeed && quietSlots({ rows, quietItems: quietFeed.items, activeWaits: quietFeed.activeWaits }), [rows, quietFeed]);
-  const rail = { avatar, label, workspaceId, i18n, beforeProcessToggle: scroll.holdPosition };
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };
@@ -261,7 +283,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
       {rows.length === 0 ? emptyContent : null}
-      {!rows.length && slots?.tail.length ? <QuietRail {...rail} segments={slots.tail} /> : rows.length === 0 ? (
+      {!attempts.length && !receipts.length && rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
             executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
@@ -276,7 +298,6 @@ export function BotMessageList({
           entering={!previousRows.current.keys.has(conversationRowKey(row)) && row.type === 'message'
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>
-        <QuietRail {...rail} segments={slots?.before.get(row)} />
         {conversationRowShowsAuthor(row) ? (
           <div className="bot-message-author"><BotAvatar {...messageAvatarRuntime(row, { executorKind, runtimeManifestId })} avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
@@ -304,6 +325,7 @@ export function BotMessageList({
             key={conversationRowKey(row)}
             message={row.message}
             workspaceId={workspaceId}
+            attemptFailed={attempts.some(a => a.inputId === row.message.inputId)}
             replied={replied.has(row.message.id) || Boolean(row.message.inputId && (replied.has(row.message.inputId) || replied.has(`input-${row.message.inputId}`)))}
             replyWait={row.replyWait}
             workIndex={workIndex}
@@ -331,12 +353,11 @@ export function BotMessageList({
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.kind === 'decision_gate' ? (
           (() => {
             const gatePayload = row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload;
-            if (mainMatters?.byId.get(String(gatePayload?.matterId))?.openGate?.gateId === gatePayload?.gateId) return null;
             return <ChatGate workspaceId={workspaceId} payload={gatePayload}
               i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />;
           })()
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterCandidateReview ? (
-          <MatterCandidateReviewCard matter={mainMatters?.byId.get(row.message.cards[0].matterCandidateReview.matterId)} receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
+          <MatterCandidateReviewCard receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
           <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}
             i18n={i18n} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />
@@ -399,14 +420,17 @@ export function BotMessageList({
             />;
           })()
         )}
-        {row === rows.at(-1) && <QuietRail {...rail} segments={slots?.tail} />}
+        {input(row) && failures(input(row))}
         </ConversationRowView>
       ))}
       </HandoffReceiptScope>
       {scroll.view.after > 0 ? (
         <div className="bot-thread-spacer" style={{ height: scroll.view.after }} />
       ) : null}
-      <div className="bot-thread-tail" ref={scroll.tailRef}>{trailing}</div>
+      {failures()}
+      {receipts.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
+      {projection && <ProjectionRail/>}
+      <div className="bot-thread-tail"  ref={scroll.tailRef}>{trailing}</div>
     </div>
     {showConversationLatest(detached, scroll.following, scroll.canScrollDown) ? <button type="button" className="bot-thread-latest" aria-label={i18n.t('projectAgent.chat.latest')} title={i18n.t('projectAgent.chat.latest')} onClick={scroll.followLatest}><PeerIcon name="chevronDown" size={18} /></button> : null}
     </div>

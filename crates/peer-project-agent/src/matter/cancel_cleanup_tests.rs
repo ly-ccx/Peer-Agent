@@ -1,5 +1,7 @@
 //! Matter cancellation through the native service and real temporary Git repos.
 use super::*;
+#[path = "legacy_cleanup_fixture.rs"]
+mod legacy;
 use crate::{
     NativeProjectHost,
     supervisor::isolation_tests::{commit, git, init},
@@ -132,6 +134,12 @@ impl Fixture {
         self.host
             .supervisor()
             .find_plan_by_session(&self.scope, &self.run(opened))
+            .or_else(|| {
+                self.host
+                    .supervisor()
+                    .legacy_cleanup_projection(&self.scope, &self.run(opened))
+                    .ok()
+            })
             .unwrap()
     }
 
@@ -229,8 +237,10 @@ pub(crate) fn seed_native_scope_failure(host: &NativeProjectHost, plan: &mut Val
         "identity":{"runRuntimeKind":"peer", "runId":plan_id, "attemptId":attempt},
     });
     plan["runner"] = json!({"status":"blocked", "blockedReason":"execution_outcome_unknown"});
-    assert_eq!(plan["failure"]["code"], "write_scope_changed");
-    host.supervisor().save_plan_json(plan).unwrap();
+    if plan["failure"]["code"] != "write_scope_changed" {
+        plan["delegationOrigin"]["runtimeOutcome"] = Value::Null;
+        plan["runner"] = json!({"status":"failed"});
+    }
 }
 
 #[test]
@@ -256,28 +266,31 @@ fn matter_cancel_reconciles_legacy_settled_scope_failure_without_active_run() {
             git(repo, &["worktree", "remove", tree.to_str().unwrap()]);
             git(repo, &["branch", "-D", &branch]);
         }
-        fixture
+        legacy::install(&fixture, &opened, &plan);
+        let doc = fixture
             .service
             .store
-            .write(&fixture.scope, |tx| {
-                let doc = tx.get(matter)?;
-                assert_eq!(doc["status"], "cancelled");
-                assert_eq!(doc["cancelSettling"], false);
-                for key in ["activeRunId", "cancelledRunId", "cancelCleanupRunId"] {
-                    assert!(doc[key].is_null(), "{key}");
-                }
-                let run = fixture.run(&opened);
-                let mut row = tx.run(matter, &run, 0)?;
-                row.as_object_mut().unwrap().remove("worktreePath");
-                tx.link_run(matter, &run, 0, &row)
-            })
+            .read(&fixture.scope, |r| r.unwrap().get(matter))
+            .unwrap();
+        assert_eq!(doc["status"], "cancelled");
+        assert_eq!(doc["cancelSettling"], false);
+        for key in ["activeRunId", "cancelledRunId", "cancelCleanupRunId"] {
+            assert!(doc[key].is_null(), "{key}");
+        }
+        fixture
+            .host
+            .supervisor()
+            .legacy_cleanup_projection(&fixture.scope, &fixture.run(&opened))
             .unwrap();
         let kept = fixture.cleanup(&opened, "keep-unresolved", false);
         assert_eq!(
             kept["reason"], "worktree_cleanup_reconciliation_required",
             "{kept}"
         );
-        assert!(kept["message"].as_str().unwrap().contains("force: true"));
+        assert!(
+            kept["message"].as_str().unwrap().contains("force: true"),
+            "{kept}"
+        );
         assert_eq!(tree.exists(), checkout_present);
         let forced = fixture.cleanup(&opened, "force-legacy", true);
         assert_eq!(forced["cleaned"], true, "{forced}");
@@ -394,7 +407,10 @@ fn matter_cancel_retries_interrupted_worktree_write_after_user_confirms_discard(
         kept["reason"], "worktree_cleanup_reconciliation_required",
         "{kept}"
     );
-    assert!(kept["message"].as_str().unwrap().contains("force: true"));
+    assert!(
+        kept["message"].as_str().unwrap().contains("force: true"),
+        "{kept}"
+    );
     assert_eq!(
         fs::read_to_string(tree.join("draft")).unwrap(),
         "interrupted change"
@@ -425,20 +441,19 @@ fn matter_cancel_force_preserves_unsettled_execution_and_invalid_binding() {
         fixture.cancel(&opened, "cancel-without-cleanup", false, false);
         let mut plan = fixture.plan(&opened);
         seed_native_scope_failure(&fixture.host, &mut plan, stopped);
-        let expected = if stopped {
+        if stopped {
             plan["deliveryBinding"]["executionRoot"] = json!(fixture.repo.path());
-            fixture.host.supervisor().save_plan_json(&plan).unwrap();
-            "UNSAFE_WORKTREE_PATH"
-        } else {
-            "worktree_cleanup_reconciliation_required"
-        };
-        let kept = fixture.cleanup(&opened, "force", true);
-        assert_eq!(kept["cleaned"], false, "{kept}");
-        assert_eq!(kept["reason"], expected, "{kept}");
-        assert!(kept["message"].is_string());
+        }
+        legacy::blocked(&fixture, &opened, &plan);
         assert!(tree.is_dir());
         assert!(!git(fixture.repo.path(), &["branch", "--list", &branch]).is_empty());
-        assert!(fixture.plan(&opened)["worktreeWriteRecovery"].is_null());
+        assert!(
+            fixture
+                .host
+                .supervisor()
+                .legacy_cleanup_projection(&fixture.scope, &fixture.run(&opened))
+                .is_err()
+        );
     }
 }
 
@@ -451,6 +466,7 @@ fn matter_cancel_force_preserves_an_unfinished_merge_in_target_checkout() {
     fixture.cancel(&opened, "cancel-without-cleanup", false, false);
     let mut plan = fixture.plan(&opened);
     seed_native_scope_failure(&fixture.host, &mut plan, true);
+    legacy::install(&fixture, &opened, &plan);
     let repo = fixture.repo.path();
     fs::write(tree.join("file"), "task change").unwrap();
     git(&tree, &["add", "file"]);
@@ -499,6 +515,7 @@ fn matter_cancel_force_preserves_claims_inside_a_removed_worktree() {
     fixture.cancel(&opened, "cancel-without-cleanup", false, false);
     let mut plan = fixture.plan(&opened);
     seed_native_scope_failure(&fixture.host, &mut plan, true);
+    legacy::install(&fixture, &opened, &plan);
     let file = tree.join("file");
     let mut resources = ExecutionResourceStore::open_or_initialize(fixture._home.path()).unwrap();
     let at = "2026-12-11T00:00:00.000Z";
@@ -547,7 +564,7 @@ fn matter_cancel_force_reconciles_an_interrupted_plan_with_durable_stop_proof() 
     plan["delegationOrigin"]["phase"] = json!("interrupted");
     plan["delegationOrigin"]["runtimeOutcome"] = Value::Null;
     plan["runner"] = json!({"status":"paused"});
-    fixture.host.supervisor().save_plan_json(&plan).unwrap();
+    legacy::install(&fixture, &opened, &plan);
     fs::write(tree.join("draft"), "interrupted write").unwrap();
 
     let kept = fixture.cleanup(&opened, "keep-interrupted", false);
@@ -558,7 +575,20 @@ fn matter_cancel_force_reconciles_an_interrupted_plan_with_durable_stop_proof() 
     assert!(tree.join("draft").exists());
     let forced = fixture.cleanup(&opened, "force-interrupted", true);
     assert_eq!(forced["branchDeleted"], true, "{forced}");
-    assert_eq!(fixture.plan(&opened)["status"], "cancelled");
+    let closed = fixture.plan(&opened);
+    assert_eq!(closed["status"], "failed");
+    assert_eq!(closed["worktreeWriteRecovery"]["disposition"], "discard");
+    assert_eq!(closed["legacyInterrupted"], false);
+    assert_eq!(
+        fixture
+            .service
+            .store
+            .read(&fixture.scope, |r| r
+                .unwrap()
+                .get(matter_id(&opened).unwrap()))
+            .unwrap()["status"],
+        "cancelled"
+    );
     fixture.assert_removed(&tree, &branch);
 }
 
@@ -578,8 +608,9 @@ fn matter_cancel_legacy_cleanup_receipt_only_retires_branch_at_frozen_base() {
         fixture.cancel(&opened, "cancel-without-cleanup", false, false);
         git(repo, &["worktree", "remove", tree.to_str().unwrap()]);
         let mut plan = fixture.plan(&opened);
+        seed_native_scope_failure(&fixture.host, &mut plan, true);
         plan["worktreeCleanup"] = json!({"status":"cleaned", "discarded":true});
-        fixture.host.supervisor().save_plan_json(&plan).unwrap();
+        legacy::install(&fixture, &opened, &plan);
         let cleanup = fixture.cleanup(&opened, "force-old-receipt", true);
         assert_eq!(cleanup["cleaned"], true, "{cleanup}");
         assert_eq!(cleanup["branchDeleted"], !committed, "{cleanup}");
@@ -698,8 +729,9 @@ fn matter_cancel_recovers_legacy_prior_worktree_path_after_manual_directory_remo
     fixture.fail(&opened);
     fs::remove_dir_all(&tree).unwrap();
     let mut plan = fixture.plan(&opened);
+    seed_native_scope_failure(&fixture.host, &mut plan, true);
     crate::worktree::block_binding(&mut plan["deliveryBinding"], "verify", "worktree_missing");
-    fixture.host.supervisor().save_plan_json(&plan).unwrap();
+    legacy::install(&fixture, &opened, &plan);
 
     let cleanup = fixture.cleanup(&opened, "remove-stale-registration", false);
     assert_eq!(cleanup["branchDeleted"], true, "{cleanup}");
@@ -745,14 +777,10 @@ fn matter_cancel_leaves_a_foreign_branch_with_a_peer_task_prefix() {
     let foreign = "PeerAgent/task/user-work-0000000000000000";
     git(repo, &["branch", foreign]);
     let mut plan = fixture.plan(&opened);
+    seed_native_scope_failure(&fixture.host, &mut plan, true);
     plan["deliveryBinding"]["branch"] = json!(foreign);
     plan["deliveryBinding"]["taskBranch"] = json!(foreign);
-    fixture.host.supervisor().save_plan_json(&plan).unwrap();
-
-    let cleanup = fixture.cleanup(&opened, "leave-foreign-branch", true);
-    assert_eq!(cleanup["cleaned"], true, "{cleanup}");
-    assert_eq!(cleanup["branchDeleted"], false, "{cleanup}");
-    assert_eq!(cleanup["branchReason"], "not_managed_branch", "{cleanup}");
+    legacy::blocked(&fixture, &opened, &plan);
     assert!(!git(repo, &["branch", "--list", foreign]).is_empty());
     assert!(!git(repo, &["branch", "--list", &original]).is_empty());
 }

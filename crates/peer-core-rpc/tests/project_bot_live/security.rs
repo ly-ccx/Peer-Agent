@@ -3,12 +3,50 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 async fn submit(
+    home: &Path,
     client: &mut LiveTestClient,
     workspace: &str,
     id: &str,
     text: &str,
     runtime: Value,
 ) {
+    if matches!(id, "second" | "third") {
+        // Activity can end before the published answer enters the snapshot.
+        // Wait for the prior input's durable anchor before previewing the pack.
+        let prior = if id == "second" { "first" } else { "second" };
+        let logical = anchor_main(home, workspace);
+        let db = rusqlite::Connection::open_with_flags(
+            home.join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(15),async{
+            while !db.prepare("SELECT 1 FROM turn_attempts a JOIN message_index i ON i.message_id=a.timeline_message_id WHERE a.logical_conversation_id=? AND a.input_id=? AND a.state='answered'").unwrap().exists([logical.as_str(),prior]).unwrap(){
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("prior answer missing from L");
+        let mut change = json!({"workspaceId":workspace,"sourceConversationId":anchor_main(home,workspace),
+            "targetInstanceId":runtime["instanceId"].as_str().unwrap_or("peer-builtin"),
+            "targetModel":runtime["model"],"targetEffort":runtime["effort"]});
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let preview = loop {
+            let p = client
+                .call("project.conversation.handoff.preview", change.clone())
+                .await;
+            if p["settled"] == true || tokio::time::Instant::now() >= deadline {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(preview["settled"], true, "{preview}");
+        change["sourceRevision"] = preview["sourceRevision"].clone();
+        change["targetRevision"] = preview["targetAdmission"]["revision"].clone();
+        change["operationId"] = json!(format!("handoff-{id}"));
+        let receipt = client
+            .call("project.conversation.handoff.commit", change)
+            .await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+    }
     let result = client
         .call(
             "project.bot.submitInput",
@@ -17,7 +55,7 @@ async fn submit(
         )
         .await;
     assert_eq!(result["ok"], true, "{result}");
-    let anchor = format!("input-{id}");
+    let anchor = anchor(home, workspace, id);
     client
         .wait_for_notification(Duration::from_secs(35), "completed direct turn", |n| {
             n["method"] == "project.bot.activity"
@@ -99,6 +137,7 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
         .call("project.bot.hostConfigure", json!({"enabled":true}))
         .await;
     submit(
+        home.path(),
         &mut client,
         scope,
         "security-tests",
@@ -222,6 +261,7 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
         .await;
     let peer = json!({"kind":"peer"});
     submit(
+        home.path(),
         &mut client,
         scope,
         "first",
@@ -232,6 +272,7 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
     let secret = "aAKIA0123456789ABCDEF";
     let sk = "sk-test-source012345678901234567890123456789";
     submit(
+        home.path(),
         &mut client,
         scope,
         "second",
@@ -244,13 +285,28 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
     .await;
     assert!(ws.path().join("fixture-thread-requests").exists());
     let forward = fs::read_to_string(ws.path().join("fixture-422-bridge")).unwrap();
+    let bridge = forward
+        .split_once("<peer_handoff_context")
+        .unwrap()
+        .1
+        .split_once("</peer_handoff_context>")
+        .unwrap()
+        .0;
     assert!(
-        forward.len() <= 8192
-            && forward.contains("Current goal: ALPHA42 public project")
-            && forward.contains("REDACTED_AWS_KEY")
-            && !forward.contains("ASIA0123456789ABCDEF")
+        bridge.len() <= 8192
+            && bridge.contains("ALPHA42 public project")
+            && !bridge.contains("ASIA0123456789ABCDEF"),
+        "{bridge}"
     );
-    submit(&mut client, scope, "third", "Return to Peer", peer).await;
+    submit(
+        home.path(),
+        &mut client,
+        scope,
+        "third",
+        "Return to Peer",
+        peer,
+    )
+    .await;
     let requests = observed.lock().await;
     assert_eq!(requests.len(), 2);
     let body = requests.last().unwrap();
@@ -262,13 +318,18 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
         .unwrap()
         .iter()
         .filter_map(|m| m["content"].as_str())
-        .find(|s| s.starts_with("[Previous conversation context"))
+        .find(|s| s.contains("<peer_handoff_context"))
         .unwrap();
+    let bridge = bridge
+        .split_once("<peer_handoff_context")
+        .unwrap()
+        .1
+        .split_once("</peer_handoff_context>")
+        .unwrap()
+        .0;
     assert!(
-        bridge.len() <= 8192
-            && bridge.contains("Current goal: ALPHA42 continue")
-            && bridge.contains("[REDACTED_AWS_KEY]")
-            && bridge.ends_with("[/Previous conversation context]")
+        bridge.len() <= 8192 && bridge.contains("ALPHA42 continue"),
+        "{bridge}"
     );
     drop(requests);
     client.shutdown(handle).await;

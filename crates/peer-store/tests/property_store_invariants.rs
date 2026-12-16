@@ -146,7 +146,18 @@ proptest! {
         stale in 1u64..4,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(dir.path());
+        const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
+        let home = dir.path();
+        let mut kernel = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let host = peer_store::HostIdentity::new("test-host",peer_store::HostSurface::Tui,std::process::id(),"fixture").unwrap();
+        peer_store::HostLeaseStore::new(home).acquire("scope",&host,now).unwrap();
+        kernel.register_bot("scope",BOT).unwrap();
+        let state = kernel.workspace_writer_state("scope").unwrap().unwrap();
+        kernel.acquire_or_renew_workspace_lease("scope",host.host_id(),Some(state.generation),now,600_000).unwrap();
+        drop(kernel);
+        let open = || MatterStore::new(home).with_registration(|_, _| Some(BOT.to_owned()));
+        let store = open();
         let ids = ["first", "second"];
         store.write("scope", |tx| {
             for id in ids {
@@ -183,11 +194,11 @@ proptest! {
                         created_at: AT.into(),
                     },
                 )?;
-                tx.enqueue(id, "edit", "delivery_card", &req)?;
+                tx.publish_card(id, "edit", "delivery", &req)?;
                 Ok::<_, MatterStoreError>(doc)
             })
             .unwrap();
-        let again = MatterStore::new(dir.path());
+        let again = open();
         let replay = again
             .mutate::<MatterStoreError>("scope", "edit", &req, |_| panic!("replay ran command"))
             .unwrap();
@@ -201,7 +212,7 @@ proptest! {
         prop_assert!(matches!(conflict, MatterStoreError::OperationConflict));
         let failed = again
             .write("scope", |tx| {
-                tx.enqueue(id, "edit", "rejected", &req)?;
+                tx.publish_card(id, "edit", "decision_gate", &req)?;
                 tx.replace(
                     id,
                     MatterVersions {
@@ -217,16 +228,20 @@ proptest! {
             MatterStoreError::RevisionConflict { revision: 2, .. }
         );
         prop_assert!(rejected);
-        let (edited, other, outbox) = again
+        let (edited, other) = again
             .read("scope", |r| {
                 let r = r.unwrap();
-                Ok::<_, MatterStoreError>((r.get(id)?, r.get(ids[1 - selected])?, r.outbox(8)?))
+                Ok::<_, MatterStoreError>((r.get(id)?, r.get(ids[1 - selected])?))
             })
             .unwrap();
         prop_assert_eq!(edited, updated.receipt);
         prop_assert_eq!(&other["revision"], &json!(1));
-        prop_assert_eq!(outbox.len(), 1);
-        prop_assert_eq!(&outbox[0].activity_id, "edit");
+        let db = rusqlite::Connection::open_with_flags(home.join(peer_store::matter::MATTER_DATABASE),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (count,kind,activity,body):(i64,String,String,String)=db.query_row(
+            "SELECT count(*),entity_kind,entity_id,json_extract(payload_json,'$.card') FROM timeline_outbox",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        prop_assert_eq!((count,kind.as_str(),activity.as_str()),(1,"delivery","edit"));
+        prop_assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),req);
     }
 }
 

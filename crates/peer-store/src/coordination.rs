@@ -14,6 +14,7 @@ use std::{
 mod erasure;
 mod initialize;
 mod read_model;
+pub use read_model::retain_independent_coordination;
 mod replay;
 mod write;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,13 +266,46 @@ impl CoordinationStore {
         project: bool,
     ) -> Result<Arc<CoordinationSnapshot>, CoordinationError> {
         let storage = Storage::new(&self.lease, cancel)?;
+        Self::read_source(
+            storage,
+            self.replay_cache.as_ref(),
+            reducer,
+            erasure_recovery,
+            project,
+        )
+    }
+    /// Raw state is confined to offline extraction and erasure. No cache or lease is created.
+    pub fn offline_snapshot(
+        proof: &crate::matter::v10::cutover::OfflineIsolation,
+        workspace: &str,
+        reducer: &impl CoordinationReducer,
+    ) -> Result<CoordinationSnapshot, CoordinationError> {
+        let snapshot = Self::read_source(
+            Storage::offline(proof, workspace)?,
+            None,
+            reducer,
+            false,
+            false,
+        )?;
+        if snapshot.state["revision"].as_u64() != Some(snapshot.durable_head_revision) {
+            return Err(CoordinationError::HeadPending);
+        }
+        Ok(Arc::unwrap_or_clone(snapshot))
+    }
+    fn read_source(
+        storage: Storage<'_>,
+        replay_cache: Option<&Mutex<ReplayCache>>,
+        reducer: &impl CoordinationReducer,
+        erasure_recovery: bool,
+        project: bool,
+    ) -> Result<Arc<CoordinationSnapshot>, CoordinationError> {
         storage.guard()?;
         if !erasure_recovery && storage.exists(Self::ERASURE_INTENT)? {
             return Err(CoordinationError::HeadPending);
         }
         let metadata_before = tokens(&storage, METADATA_PATHS)?;
         let mut cache = (project && !erasure_recovery)
-            .then(|| self.replay_cache.as_ref()?.lock().ok())
+            .then(|| replay_cache?.lock().ok())
             .flatten();
         // The physical writer barrier is part of the authority, even on a cache hit.
         let mut resume = None;
@@ -535,6 +569,92 @@ mod tests {
             result["revision"] = row["revision"].clone();
             Ok(result)
         }
+    }
+
+    #[test]
+    fn mixed_journal_verifies_the_full_chain_but_only_exposes_independent_requests() {
+        struct Model;
+        impl CoordinationReducer for Model {
+            fn reduce(&self, state: &Value, row: &Value) -> Result<Value, &'static str> {
+                let mut next = state.clone();
+                next["revision"] = row["revision"].clone();
+                next["events"][row["key"].as_str().unwrap()] = row["body"].clone();
+                Ok(next)
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let owner =
+            HostIdentity::new("fixture", HostSurface::Tui, std::process::id(), "mixed").unwrap();
+        let AcquireLease::Acquired { token, .. } = HostLeaseStore::new(home.path())
+            .acquire("ws", &owner, 1000)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let project = token.workspace_dir().unwrap().to_owned();
+        let mut baseline = fs::File::create(project.join("coordination.jsonl")).unwrap();
+        for (revision, key, body) in [
+            (
+                1,
+                "task",
+                json!({"binding":{"matterId":"m","sessionId":"worker"}}),
+            ),
+            (2, "independent", json!({"sessionId":"session"})),
+        ] {
+            writeln!(baseline,"{}",json!({"schemaVersion":1,"revision":revision,"kind":"fixture","key":key,"body":body})).unwrap();
+        }
+        drop(baseline);
+        let mut store = CoordinationStore::new(token);
+        store.initialize(&Model, None).unwrap();
+        let snap = store.read(&Model, None).unwrap();
+        assert_eq!(snap.state["revision"], 2);
+        assert_eq!(
+            snap.state["events"],
+            json!({"independent":{"sessionId":"session"}})
+        );
+        assert!(matches!(
+            store.append(
+                &snap,
+                &json!({"kind":"fixture","key":"task","body":{"matterId":"m"}}),
+                1001,
+                &Model,
+                None
+            ),
+            Err(CoordinationError::Invalid)
+        ));
+        let after = store
+            .append(
+                &snap,
+                &json!({"kind":"fixture","key":"second","body":{"sessionId":"session2"}}),
+                1002,
+                &Model,
+                None,
+            )
+            .unwrap();
+        assert_eq!(after.state["revision"], 3);
+        assert!(after.state["events"]["task"].is_null());
+        assert_eq!(after.state["events"]["second"]["sessionId"], "session2");
+        store.into_lease().release().unwrap();
+        let before = fs::read(project.join("coordination-v2/head.json")).unwrap();
+        crate::matter::MatterStore::new(home.path())
+            .create_legacy_fixture()
+            .unwrap();
+        let isolated =
+            crate::matter::v10::cutover::OfflineIsolation::acquire(home.path(), true, true, true)
+                .unwrap();
+        let all = CoordinationStore::offline_snapshot(&isolated, "ws", &Model).unwrap();
+        assert_eq!(all.state["events"]["task"]["binding"]["matterId"], "m");
+        assert_eq!(all.hash, after.hash);
+        assert_eq!(
+            before,
+            fs::read(project.join("coordination-v2/head.json")).unwrap()
+        );
+        fs::write(
+            project.join("coordination-v2/segments/000000000001.jsonl"),
+            b"{}\n",
+        )
+        .unwrap();
+        assert!(CoordinationStore::offline_snapshot(&isolated, "ws", &Model).is_err());
     }
 
     #[test]

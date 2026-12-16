@@ -136,6 +136,7 @@ fn vnext_projection_legacy_anchors() {
             bot_id: "bot".into(),
         };
         let reg = Registration {
+            logical_conversation_id: uuid::Uuid::new_v4().to_string(),
             legacy_scope: None,
             scope: scope.clone(),
             chain: vec!["root".into()],
@@ -157,6 +158,7 @@ fn vnext_projection_legacy_anchors() {
             };
             fs::write(&path, format!("{row}\n")).unwrap();
             files.push(SourceFile {
+                ordinal_base: 0,
                 scope: scope.clone(),
                 bound_to: Some(scope.clone()),
                 kind,
@@ -187,7 +189,7 @@ fn vnext_projection_legacy_anchors() {
         .unwrap();
         let mut k = Kernel::open_isolated(&root).unwrap();
         k.verify_and_mark(&src, 200).unwrap();
-        let l = digest(json!(["logical", "w", "bot"]).to_string());
+        let l = src.registrations[0].logical_conversation_id.clone();
         let main = projection::Main {
             workspace: "w",
             bot: "bot",
@@ -210,8 +212,14 @@ fn vnext_projection_legacy_anchors() {
         ));
         assert_ne!(anchor("a"), anchor("b"));
         let reader = open_read_only(&root.join("legacy_archive")).unwrap();
+        for limit in [0, 201] {
+            assert!(matches!(
+                projection::read_archived_matter(&reader, main, "m", None, None, limit),
+                Err(super::super::VNextError::Incompatible)
+            ));
+        }
         assert_eq!(
-            projection::read_archived_matter(&reader, main, "m", None)
+            projection::read_archived_matter(&reader, main, "m", None, None, 50)
                 .unwrap()
                 .messages[0]["text"],
             "M"
@@ -375,6 +383,85 @@ fn vnext_projection_legacy_finalization_never_exports_raw_diagnostics() {
             assert!(!json!(p).to_string().contains("private"));
         } else {
             assert!(failure.is_none())
+        }
+    }
+}
+
+#[test]
+fn finalization_routes_only_once_to_authorized_main_across_engines_and_outcomes() {
+    for engine in ["peer", "codex", "claude_code", "acp"] {
+        for outcome in ["completed", "cancelled", "failed"] {
+            let (dir, k, l) = fixture(engine);
+            let mut h = VNextHost {
+                kernel: k,
+                hook: (),
+            };
+            let facts = db::Evidence {
+                outcome,
+                ..evidence()
+            };
+            let result = h.settle(op("settled"), R, facts).unwrap();
+            let ctx = claim(&mut h.kernel, &l, 100);
+            let stale = Target {
+                run: Run {
+                    epoch: 0,
+                    ..SETTLED
+                },
+                ..target()
+            };
+            assert!(
+                h.finish(
+                    op("stale"),
+                    stale,
+                    &ctx,
+                    &Files,
+                    Reply::Summary("wrong generation")
+                )
+                .is_err()
+            );
+            assert!(
+                h.finish(op("blank"), target(), &ctx, &Files, Reply::Summary(" "))
+                    .is_err()
+            );
+            assert!(h.flush(F, &l).unwrap().is_none());
+            let reply = if outcome == "cancelled" {
+                Reply::NoReply
+            } else {
+                Reply::Summary("signed conclusion")
+            };
+            h.finish(op("finish"), target(), &ctx, &Files, reply)
+                .unwrap();
+            assert!(
+                h.finish(
+                    op("duplicate"),
+                    target(),
+                    &ctx,
+                    &Files,
+                    Reply::Summary("second")
+                )
+                .is_err()
+            );
+            let anchor = h.flush(F, &l).unwrap();
+            drop(h);
+            let mut k = Kernel::open_isolated(dir.path()).unwrap();
+            assert!(k.commit_next_timeline_item(F, &l).unwrap().is_none());
+            assert_eq!(snap(&k, &l).results[0].result_id, result);
+            assert!(
+                k.read_conversation_window("w", "bot", "m", None, 20)
+                    .is_err()
+            );
+            let page = k
+                .read_conversation_window("w", "bot", &l, None, 20)
+                .unwrap();
+            if outcome == "cancelled" {
+                assert!(anchor.is_none() && page.messages.is_empty());
+            } else {
+                assert_eq!(page.messages.len(), 1);
+                let msg = &page.messages[0];
+                assert_eq!(msg["id"], anchor.unwrap());
+                assert_eq!(msg["entityId"], result);
+                assert_eq!(msg["payload"]["summary"], "signed conclusion");
+            }
         }
     }
 }

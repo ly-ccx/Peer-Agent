@@ -3,29 +3,36 @@ use std::collections::HashMap;
 
 #[cfg(unix)]
 async fn wait_for_worker_review(home: &Path, scope: &str, matter: &str) {
-    // Settling the Worker releases its lease atomically but also queues a
-    // separate Lead turn. Handoff guards that conversation independently.
-    let store = peer_store::matter::MatterStore::new(home);
-    let conversations = peer_store::ConversationStore::new(home);
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20),async {
         loop {
-            let pending = store.read(scope, |read| read.unwrap().outbox(100)).unwrap();
-            if !pending
-                .iter()
-                .any(|item| item.matter_id == matter && item.kind == "wake_matter_thread")
-                && conversations
-                    .read_conversation_execution(matter)
-                    .is_ok_and(|run| run.is_none_or(|execution| execution.permits_new_run()))
-            {
-                break;
-            }
+            if db.prepare("SELECT 1 FROM matter_results r JOIN worker_mailbox m ON m.run_id=r.run_id AND m.epoch=r.epoch AND m.kind='settled'
+                WHERE r.workspace_id=? AND r.matter_id=? AND m.state='acked' AND r.finalization_status IN ('completed','no_reply') AND r.timeline_delivery_status IN ('none','acked') ORDER BY r.ended_at DESC LIMIT 1").unwrap().exists([scope,matter]).unwrap(){break;}
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("Matter {matter} wake and Lead execution did not settle before the next scenario")
+    }).await.unwrap_or_else(|_|{
+        let rows:String=db.query_row("SELECT json_group_array(json_array(r.state,res.verification_status,res.finalization_status,res.timeline_delivery_status,b.kind,b.state)) FROM matter_runs r LEFT JOIN matter_results res USING(run_id) LEFT JOIN worker_mailbox b USING(run_id) WHERE r.matter_id=?",[matter],|r|r.get(0)).unwrap();
+        panic!("Missing settled Worker review for {matter}: {rows}")
     });
+}
+
+fn bound_plan(home: &Path, run: &Value) -> Value {
+    let plan_id = run["planId"].as_str().unwrap();
+    assert!(
+        !home
+            .join("goal-plans")
+            .join(format!("{plan_id}.json"))
+            .exists()
+    );
+    let plan = peer_project_agent::SessionSupervisor::new(home, None)
+        .read_plan(plan_id)
+        .unwrap();
+    assert_eq!(plan["checkpointRun"], run["runId"]);
+    plan
 }
 
 #[cfg(unix)]
@@ -167,8 +174,8 @@ async fn exercise_matter_workers(large_index: bool) {
                     json!({"instanceId":instance})
                 };
                 let write = instance == "fixture-acp" && task.contains("write the fixture");
-                return call("dispatch-run-matter", "dispatch_matter_run", json!({
-                    "matterId":matter["target"]["matterId"],"revision":matter["revision"],
+                return call("dispatch-run-matter", "matter_start_run", json!({
+                    "matterId":matter["target"]["matterId"],"operationId":format!("start-{}",matter["target"]["matterId"].as_str().unwrap()),"expectedRevision":matter["revision"],
                     "run":{"executionMode":if write {"write"} else {"read_only_review"},
                            "instruction":task,"isolation":"worktree","requireIndependentVerifier":true,
                            "requiredCapabilities":if write {vec!["local.file.edit"]} else {Vec::new()},
@@ -338,18 +345,15 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         let limit = if large_index { 90 } else { 18 };
         let detail = wait_for_matter_with_limit(&mut client, scope, id, limit, |detail| {
             detail["runs"][0]["state"] == "settled"
+                && detail["runs"][0]["verificationStatus"] != "pending"
         })
         .await;
         let run = &detail["runs"][0];
-        if run["runtimeIdentity"].is_null() {
-            let plan = fs::read_to_string(
-                home.path()
-                    .join("goal-plans")
-                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
-            )
-            .unwrap_or_default();
-            panic!("Worker did not reach runtime admission: {run}; plan: {plan}");
-        }
+        let plan = bound_plan(home.path(), run);
+        assert!(
+            !run["runtimeIdentity"].is_null(),
+            "missing runtime identity: {plan}"
+        );
         assert_eq!(
             run["runtimeIdentity"]["runtimeInstanceId"], instance,
             "{run}"
@@ -365,15 +369,6 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
                     .to_owned()
             )
         );
-        let plan: Value = serde_json::from_str(
-            &fs::read_to_string(
-                home.path()
-                    .join("goal-plans")
-                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
-            )
-            .unwrap(),
-        )
-        .unwrap();
         assert_eq!(
             run["hostStatus"], "verification_failed",
             "{run}; delivery diagnostic: {}",
@@ -844,7 +839,10 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
                 "cleanup-433" => name == "matter_cancel",
                 "direct-proof" => name == "read_file",
                 "worker-write" => name == "write_file",
-                "dispatch-run-matter" | "item-381-start" => name == "dispatch_matter_run",
+                "worker-commit" => name == "commit_task_changes",
+                "dispatch-run-matter" | "item-381-start" => {
+                    matches!(name, "dispatch_matter_run" | "matter_start_run")
+                }
                 "item-381-handoff" => name == "matter_handoff_run",
                 "item-381-accept" => {
                     name == "matter_resolve"
@@ -970,6 +968,27 @@ async fn wait_for_matter_with_limit(
     }
 }
 
+async fn wait_for_answered(home: &Path, main: &str, input: &str) {
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (state,phase):(String,String)=db.query_row("SELECT a.state,s.phase FROM turn_attempts a JOIN foreground_execution_state s USING(attempt_id) WHERE a.input_id=? AND a.logical_conversation_id=?",[input,main],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if state == "answered" {
+            assert_eq!(phase, "closed");
+            break;
+        }
+        assert!(
+            state == "running" && tokio::time::Instant::now() < deadline,
+            "{state} {phase}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forgery() {
     let home = TempDir::new().unwrap();
@@ -1063,7 +1082,20 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         )
         .await;
     let scope = bot["profile"]["workspaceId"].as_str().unwrap();
-    let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let logical = |scope: &str| {
+        db.query_row(
+            "SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
+            [scope],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let main = logical(scope);
     client
         .call(
             "project.bot.hostConfigure",
@@ -1096,17 +1128,11 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         )
         .await;
     let foreign_scope = foreign_bot["profile"]["workspaceId"].as_str().unwrap();
-    let sources = peer_store::ConversationStore::new(home.path());
-    for (id, source_scope, conversation) in [
-        ("rejected-main-proof", scope, main),
-        (
-            "rejected-foreign-proof",
-            foreign_scope,
-            foreign_bot["profile"]["agentConversationId"]
-                .as_str()
-                .unwrap(),
-        ),
+    for (id, source_scope) in [
+        ("rejected-main-proof", scope),
+        ("rejected-foreign-proof", foreign_scope),
     ] {
+        let conversation = logical(source_scope);
         assert_eq!(client.call("project.bot.submitInput", json!({
             "workspaceId":source_scope,"inputId":id,"text":format!("Read proof.txt once in this chat. Test identity: {id}.")
         })).await["ok"], true);
@@ -1118,36 +1144,11 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         .await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let reference = loop {
-            let read = sources.fold_committed(
-                conversation,
-                || None,
-                |value, row, _| {
-                    if row["kind"] != "direct_tool_step" {
-                        return Ok(());
-                    }
-                    for segment in row["segments"].as_array().into_iter().flatten() {
-                        let result = &segment["result"];
-                        if result["capabilityId"] == "local.file.read"
-                            && result["status"] == "success"
-                            && result["output"]["path"] == "proof.txt"
-                        {
-                            *value = peer_protocol::collect_tool_result_evidence_refs(
-                                segment["toolCallId"].as_str(),
-                                result,
-                            )
-                            .unwrap()
-                            .into_iter()
-                            .find(|reference| reference.starts_with("tool-result://"));
-                        }
-                    }
-                    Ok(())
-                },
-            );
+            let read=db.query_row("SELECT seg.value->>'toolCallId' FROM foreground_execution_records r, json_each(r.record_json,'$.segments') seg WHERE r.logical_conversation_id=? AND r.record_json->>'kind'='direct_tool_step' AND seg.value->>'$.result.capabilityId'='local.file.read' AND seg.value->>'$.result.status'='success' AND seg.value->>'$.result.output.path'='proof.txt'",[&conversation],|r|r.get::<_,String>(0));
             match read {
-                Ok((Some(reference), _)) => break reference,
-                // A lock-free read can cross a daemon append before its index commit.
-                Ok((None, _)) | Err(peer_store::StoreError::CommitUncertain) => {}
-                Err(error) => panic!("main tool Evidence read failed for {id}: {error}"),
+                Ok(call) => break format!("tool-result://{call}"),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => panic!("evidence: {e}"),
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1167,14 +1168,20 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     assert_eq!(client.call("project.bot.submitInput", json!({
         "workspaceId":scope,"inputId":"direct-dossier","text":"Please record the direct proof in a Matter."
     })).await["ok"], true);
-    let result = wait_for_matter(&mut client, scope, "#1", |result| {
+    let created = wait_for_matter(&mut client, scope, "#1", |r| {
+        r["matter"]["matterId"].is_string()
+    })
+    .await;
+    let target = &created["matter"]["matterId"];
+    assert_eq!(client.call("project.bot.submitInput",json!({"workspaceId":scope,"matterId":target,"inputId":"direct-check","text":"Read proof.txt, review the evidence and deliver."})).await["ok"],true);
+    let result = wait_for_matter_with_limit(&mut client, scope, "#1", 60, |result| {
         result["matter"]["status"] == "delivered"
     })
     .await;
     assert_eq!(result["matter"]["originChatId"], main);
     assert_eq!(
         result["matter"]["originMessageId"],
-        input_message_id("direct-dossier").unwrap()
+        db.query_row("SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id='direct-dossier'",[&main],|r|r.get::<_,String>(0)).unwrap()
     );
     assert_eq!(result["matter"]["doneMeans"][0]["status"], "met");
     assert_eq!(result["runs"], json!([]));
@@ -1192,17 +1199,25 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
             .any(|request| tool_output(request, "direct-forge").is_some())
     );
     let id = result["matter"]["matterId"].as_str().unwrap().to_owned();
-    let store = peer_store::ConversationStore::new(home.path());
+    assert_eq!(
+        result["matter"]["delivery"]["review"]["candidateVersion"]["kind"],
+        "direct"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM memory_delivery_candidates WHERE matter_id=?",
+            [&id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
     let cards = || {
-        store
-            .fold_committed(main, Vec::new, |cards, row, _| {
-                if row["card"] == "matter_delivery" && row["matterId"] == id {
-                    cards.push(row);
-                }
-                Ok(())
-            })
+        let mut stmt=db.prepare("SELECT payload_json FROM timeline_outbox WHERE target_logical_conversation_id=? AND entity_kind='delivery' AND purpose='card' AND payload_json->>'matterId'=? AND state='acked' AND EXISTS (SELECT 1 FROM message_index i WHERE i.message_id=timeline_outbox.deterministic_message_id AND i.payload_digest=timeline_outbox.payload_digest)").unwrap();
+        stmt.query_map([&main, &id], |row| row.get::<_, String>(0))
             .unwrap()
-            .0
+            .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+            .collect::<Vec<_>>()
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while cards().is_empty() {
@@ -1226,6 +1241,7 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
                 row["activityId"] == card["activityId"] && row["kind"] == "matter_delivered"
             })
     );
+    wait_for_answered(home.path(), &main, "direct-check").await;
     client.shutdown(handle).await;
 
     let (mut restarted, handle) =
@@ -1246,6 +1262,40 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     );
     assert_eq!(cards().len(), 1);
     restarted.shutdown(handle).await;
+    // Against this isolated, stopped fixture, verify a stale snapshot cannot
+    // authorize even the real tool triplet that just passed review.
+    let refs = vec![
+        result["matter"]["delivery"]["evidenceRefs"][0]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    let store = peer_store::matter::MatterStore::new(home.path()).with_registration(|home, w| {
+        peer_project_agent::BotProfileStore::new(home)
+            .read(w)?
+            .registration_id
+    });
+    let available = || {
+        store
+            .read(scope, |r| r.unwrap().task_tool_steps(&id, &refs))
+            .is_ok_and(|v| v.len() == 1)
+    };
+    assert!(available());
+    let fixture =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    fixture
+        .execute(
+            "UPDATE matters SET brief_revision=brief_revision+1 WHERE matter_id=?",
+            [&id],
+        )
+        .unwrap();
+    assert!(!available());
+    fixture.execute("UPDATE matters SET brief_revision=brief_revision-1,brief_json=json_set(brief_json,'$.deliveryHistory',json('[{}]')) WHERE matter_id=?",[&id]).unwrap();
+    assert!(!available());
+    fixture.execute("UPDATE matters SET brief_json=json_set(brief_json,'$.deliveryHistory',json('[]')) WHERE matter_id=?",[&id]).unwrap();
+    assert!(available());
+    fixture.execute("INSERT INTO foreground_boundaries SELECT ?1,coalesce(max(generation),0)+1,'rotate-test',1,'reset',NULL,'reset-test','test',1 FROM foreground_boundaries WHERE logical_conversation_id=?1",[&main]).unwrap();
+    assert!(!available());
     stop.cancel();
 }
 
@@ -1290,20 +1340,6 @@ fn tool_available(body: &Value, name: &str) -> bool {
         .any(|tool| tool["function"]["name"] == name)
 }
 
-fn envelope(body: &Value, tag: &str) -> Option<Value> {
-    body["messages"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find_map(|message| {
-            let (_, remaining) = message["content"]
-                .as_str()?
-                .split_once(&format!("<{tag}>"))?;
-            let (value, _) = remaining.split_once(&format!("</{tag}>"))?;
-            serde_json::from_str(value).ok()
-        })
-}
-
 fn git(workspace: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -1321,6 +1357,27 @@ fn git(workspace: &Path, args: &[&str]) -> String {
 
 #[tokio::test]
 async fn adr147_isolated_run_decision_review_acceptance_delivery() {
+    async fn wait_for_matter(
+        client: &mut super::persistent_workspace::WorkspaceDaemon,
+        scope: &str,
+        id: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let d = client
+                .rpc(
+                    "project.matter.get",
+                    json!({"workspaceId":scope,"matterId":id}),
+                )
+                .await;
+            if predicate(&d) {
+                return d;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{d}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
     let remote = TempDir::new().unwrap();
@@ -1335,16 +1392,14 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
     let head = git(workspace.path(), &["rev-parse", "HEAD"]);
     let index = git(workspace.path(), &["ls-files", "--stage"]);
     let dirty = git(workspace.path(), &["status", "--porcelain"]);
-    let interrupt_accepted_wake = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let interrupt_in_model = Arc::clone(&interrupt_accepted_wake);
     let (endpoint, observed, stop) = dossier_model(move |body| {
         if tool_available(body, "request_parent_input") {
             let history = body["messages"].to_string();
-            if history.contains("Recorded user decision") {
+            if history.contains("Recorded user decision: Choice 5") {
                 if let Some(receipt) = tool_output(body, "worker-write") {
                     assert_ne!(receipt["ok"], false, "{receipt}");
                     if let Some(commit) = tool_output(body, "worker-commit") {
-                        assert!(commit["commitSha"].is_string(), "{commit}");
+                        assert!(commit["output"]["commitSha"].is_string() || commit["commitSha"].is_string(), "{commit}");
                         return sse_text_response("I wrote result.txt with choice 5 and checked the result.");
                     }
                     return call("worker-commit", "commit_task_changes", json!({"paths":["result.txt"],"message":"Record choice"}));
@@ -1362,6 +1417,22 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
                 })).collect::<Vec<_>>(),
             }));
         }
+        if tool_available(body,"emit_decision_gate"){
+            assert!(tool_available(body,"answer_worker"));
+            return call("escalate","emit_decision_gate",json!({"questions":[{"questionId":"choice","prompt":"Which option should be written?","options":(1..=5).map(|n|json!({"id":format!("choice-{n}"),"label":format!("Choice {n}"),"recommended":n==1})).collect::<Vec<_>>(),"allowFreeText":false}]}))
+        }
+        if body["messages"].to_string().contains("Summarize the recorded decision") {return sse_text_response("Decision recorded.");}
+        if body["messages"].to_string().contains("Write a concise final receipt"){
+            assert!(!tool_available(body,"update_matter") && !tool_available(body,"matter_resolve"));
+            return sse_text_response("Worker finished. Review the result.");
+        }
+        if !body["messages"].to_string().contains("Delegate a verifiable isolated file write") && tool_available(body,"read_file") && live_matter_context(body).is_none() && !tool_available(body,"create_matter"){
+            if let Some(proof)=tool_output(body,"direct-proof"){
+                assert!(proof.to_string().contains("Recorded choice 5"),"{proof}");
+                return sse_text_response(&json!({"passed":true,"summary":"Verified recorded choice.","failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":proof["evidenceRefs"]}).to_string())
+            }
+            return call("check-result","read_file",json!({"path":"result.txt"}));
+        }
         if let Some(ctx) = live_matter_context(body) {
             if let Some(delivered) = tool_output(body, "direct-deliver") {
                 assert_eq!(delivered["status"], "delivered", "{delivered}");
@@ -1371,40 +1442,8 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
                 assert_eq!(result["ok"], true, "{result}");
                 return sse_text_response("The Worker completed the isolated file and I verified its indexed write Evidence.");
             }
-            if let Some(result) = tool_output(body, "run-escalate") {
-                assert_eq!(result["ok"], true, "{result}");
-                return sse_text_response("NO_REPLY");
-            }
-            if let Some(result) = tool_output(body, "run-answer") {
-                assert_eq!(result["ok"], true, "{result}");
-                return sse_text_response("NO_REPLY");
-            }
-            if let Some(answer) = envelope(body, "user_decision_receipt") {
-                if !tool_available(body, "message_session") {
-                    return call("activate-operations", "activate_skill_pack", json!({"pack":"session_ops"}));
-                }
-                return call("run-answer", "message_session", json!({
-                    "sessionId":answer["sessionId"],
-                    "intent":"answer","text":"Write the verified user choice 5.",
-                    "requestId":answer["requestId"],"expectedRequestRevision":answer["revision"],
-                    "receiptId":answer["receipt"]["receiptId"],"chosenOptionId":"choice-5"
-                }));
-            }
-            if let Some(question) = envelope(body, "worker_question") {
-                if !tool_available(body, "escalate_worker_question") {
-                    return call("activate-operations", "activate_skill_pack", json!({"pack":"session_ops"}));
-                }
-                return call("run-escalate", "escalate_worker_question", json!({
-                    "requestId":question["requestId"],"expectedRevision":question["revision"],
-                    "reason":"product_ambiguity","parentRationale":"The user owns the choice of file content.",
-                    "recommendedOptionId":"choice-1"
-                }));
-            }
             if let Some(run) = ctx["runs"].as_array().and_then(|runs| runs.first()) {
                 if run["hostStatus"] == "accepted" {
-                    if interrupt_in_model.swap(false, Ordering::SeqCst) {
-                        return String::new();
-                    }
                     return call("close-run-matter", "update_matter", json!({
                         "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
                         "patch":{"status":"delivered","delivery":{"summary":"Verified recorded choice 5 in the isolated Run. The Worker mentioned #123 in prose.","reviewId":ctx["review"]["reviewId"]}}
@@ -1414,6 +1453,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
                     let proof = run["evidenceCatalog"].as_array().into_iter().flatten()
                         .find(|entry| entry["toolName"] == "write_file" && entry["evidenceRef"].as_str().is_some_and(|value| value.starts_with("tool-result://")))
                         .expect("Run exposes its real indexed write evidence");
+                    let independent=run["evidenceCatalog"].as_array().unwrap().iter().find(|e|e["toolName"]=="read_file").expect("independent verifier evidence");
                     for probe in ["rejected-epoch", "rejected-revision", "rejected-waiver"] {
                         if let Some(result) = tool_output(body, probe) {
                             assert_eq!(result["ok"], false, "{probe}: {result}");
@@ -1439,7 +1479,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
                     return call("review-run-matter", "update_matter", json!({
                         "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
                         "patch":{"review":{"candidate":{"sessionId":run["sessionId"],"followUpEpoch":run["followUpEpoch"],"resultRevision":run["resultRevision"]},
-                            "criteria":[{"criterionId":"matter","status":"met","evidenceRefs":[proof["evidenceRef"]],"summary":"The isolated file write contains the selected fifth option."}]}}
+                            "criteria":[{"criterionId":"matter","status":"met","evidenceRefs":[proof["evidenceRef"],independent["evidenceRef"]],"summary":"The isolated file write contains the selected fifth option."}]}}
                     }));
                 }
             }
@@ -1453,7 +1493,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
             assert_eq!(created["ok"], true, "{created}");
             return call("dispatch-run-matter", "dispatch_matter_run", json!({
                 "matterId":created["matterId"], "revision":created["revision"],
-                "run":{"executionMode":"write","instruction":"Ask which of five choices to write, then write result.txt in the isolated checkout.","requiredCapabilities":["local.file.write"],"isolation":"worktree"}
+                "run":{"executionMode":"write","instruction":"Ask which of five choices to write, then write result.txt in the isolated checkout.","requiredCapabilities":["local.file.write"],"isolation":"worktree","requireIndependentVerifier":true}
             }));
         }
         call("create-run-matter", "create_matter", json!({"brief":{
@@ -1462,10 +1502,13 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         }}))
     }).await;
 
-    let (mut client, handle) =
-        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
+    let mut client = super::persistent_workspace::WorkspaceDaemon::start(
+        home.path(),
+        Some(make_test_loader(endpoint.clone())),
+    )
+    .await;
     let bot = client
-        .call(
+        .rpc(
             "project.bot.create",
             json!({
                 "path":workspace.path(),"name":"ADR 147 isolated","startFamiliarize":false
@@ -1473,7 +1516,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         )
         .await;
     let scope = bot["profile"]["workspaceId"].as_str().unwrap();
-    let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let main = anchor_main(home.path(), scope);
     let policies = PolicyStore::new(home.path());
     let now = peer_project_agent::now_iso();
     policies
@@ -1484,7 +1527,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .update_existing(scope, policy.revision, LocalAccessLevel::FullLocal, &now)
         .unwrap();
     let updated = client
-        .call(
+        .rpc(
             "project.profile.update",
             json!({
                 "workspaceId":scope,"planApproval":"never"
@@ -1493,84 +1536,70 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .await;
     assert_eq!(updated["ok"], true, "{updated}");
     client
-        .call(
+        .rpc(
             "project.bot.hostConfigure",
             json!({"enabled":true,"heartbeatIntervalMs":60}),
         )
         .await;
-    assert_eq!(client.call("project.bot.submitInput", json!({
+    assert_eq!(client.rpc("project.bot.submitInput", json!({
         "workspaceId":scope,"inputId":"isolated-dossier","text":"Delegate a verifiable isolated file write. Ask me which of five choices to use."
     })).await["ok"], true);
     let waiting = wait_for_matter(&mut client, scope, "#1", |detail| {
-        detail["matter"]["needsYouDecision"]["options"]
+        detail["matter"]["openGate"]["questions"][0]["options"]
             .as_array()
-            .is_some_and(|items| items.len() == 5)
+            .is_some_and(|q| q.len() == 5)
     })
     .await;
     let id = waiting["matter"]["matterId"].as_str().unwrap();
-    let decision = &waiting["matter"]["needsYouDecision"];
-    let request = json!({
-        "workspaceId":scope,"matterId":id,"inputId":"choice-five",
-        "answer":{"requestId":decision["requestId"],"decisionRevision":decision["coordinationRevision"],"optionId":"choice-5"}
-    });
+    let gate = &waiting["matter"]["openGate"];
+    let request = json!({"version":1,"workspaceId":scope,"matterId":id,"operationId":"choice-five","gateId":gate["gateId"],"expectedVersion":gate["version"],"expectedMatterVersion":gate["expectedMatterVersion"],"answers":[{"questionId":"choice","optionId":"choice-5"}]});
     let mut stale = request.clone();
-    stale["answer"]["decisionRevision"] = json!(0);
+    stale["expectedVersion"] = json!(0);
     assert_eq!(
-        client.call("project.matter.answer_decision", stale).await["code"],
+        client.rpc("project.matter.answer_gate", stale).await["code"],
         "INVALID_INPUT"
     );
     let answer = client
-        .call("project.matter.answer_decision", request.clone())
+        .rpc("project.matter.answer_gate", request.clone())
         .await;
     assert_eq!(answer["ok"], true, "{answer}");
+    let mut replay = answer.clone();
+    replay["replayed"] = json!(true);
     assert_eq!(
         client
-            .call("project.matter.answer_decision", request.clone())
+            .rpc("project.matter.answer_gate", request.clone())
             .await,
-        answer
+        replay
     );
     let mut conflict = request;
-    conflict["answer"]["optionId"] = json!("choice-4");
+    conflict["answers"][0]["optionId"] = json!("choice-4");
     assert_eq!(
-        client
-            .call("project.matter.answer_decision", conflict)
-            .await["code"],
-        "OPERATION_CONFLICT"
+        client.rpc("project.matter.answer_gate", conflict).await["code"],
+        "IDEMPOTENCY_CONFLICT"
     );
+    wait_for_worker_review(home.path(), scope, id).await;
+    assert_eq!(client.rpc("project.bot.submitInput",json!({"workspaceId":scope,"matterId":id,"inputId":"review-on-L","text":"Review the isolated result."})).await["ok"],true);
     let accepted = wait_for_matter(&mut client, scope, id, |detail| {
         detail["runs"][0]["acceptance"]["acceptedAt"].is_string()
     })
     .await;
     let acceptance = accepted["runs"][0]["acceptance"].clone();
     assert_eq!(acceptance["acceptedBy"], "policy");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while interrupt_accepted_wake.load(Ordering::SeqCst) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the post-acceptance wake was never sent"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    client.shutdown(handle).await;
-    let models = home
-        .path()
-        .join("project-runtime")
-        .join(scope)
-        .join(".read-models");
-    let pointer = models.join("coordination-current.json");
-    let accepted_pointer = fs::read(&pointer).unwrap();
-    let accepted_model: Value = serde_json::from_slice(&accepted_pointer).unwrap();
-    let accepted_db = models.join(accepted_model["file"].as_str().unwrap());
-    let accepted_index = fs::read(&accepted_db).unwrap();
-
-    let (mut client, handle) =
-        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    assert_ne!(accepted["matter"]["status"], "delivered");
+    wait_for_answered(home.path(), &main, "review-on-L").await;
+    client.shutdown().await;
+    let mut client = super::persistent_workspace::WorkspaceDaemon::start(
+        home.path(),
+        Some(make_test_loader(endpoint)),
+    )
+    .await;
     client
-        .call(
+        .rpc(
             "project.bot.hostConfigure",
             json!({"enabled":true,"heartbeatIntervalMs":60}),
         )
         .await;
+    assert_eq!(client.rpc("project.bot.submitInput",json!({"workspaceId":scope,"matterId":id,"inputId":"deliver-on-L","text":"Deliver the verified review."})).await["ok"],true);
     let delivered = wait_for_matter(&mut client, scope, id, |detail| {
         detail["matter"]["status"] == "delivered"
     })
@@ -1579,20 +1608,21 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
     assert_eq!(matter["originChatId"], main);
     assert_eq!(
         matter["originMessageId"],
-        input_message_id("isolated-dossier").unwrap()
+        anchor(home.path(), scope, "isolated-dossier")
     );
     assert_eq!(matter["doneMeans"][0]["status"], "met");
     assert_eq!(matter["delivery"]["acceptance"], acceptance);
+    wait_for_answered(home.path(), &main, "deliver-on-L").await;
     let run = &delivered["runs"][0];
     let session = client
-        .call(
+        .rpc(
             "project.bot.getSession",
             json!({
                 "sessionId":run["sessionId"],"detail":"report"
             }),
         )
         .await;
-    let history = client.call("project.bot.listSessions", json!({
+    let history = client.rpc("project.bot.listSessions", json!({
         "workspaceId":scope,"scope":"history","query":"Write chosen option","foldMatterOwners":true,"limit":1
     })).await;
     assert_eq!(history["totalCount"], 1, "{history}");
@@ -1631,40 +1661,26 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .iter()
         .find(|item| item["kind"] == "decision_answered")
         .unwrap();
-    assert_eq!(answered["body"], "Choice 5");
-    assert_eq!(
-        answered["payload"]["userDecisionReceipt"]["receiptId"],
-        answer["answerReceiptId"]
-    );
-    assert_eq!(answered["payload"]["options"].as_array().unwrap().len(), 5);
-    assert_eq!(answered["payload"]["backfeedState"], "observed");
-
-    let store = peer_store::ConversationStore::new(home.path());
+    assert_eq!(answered["payload"]["gateId"], gate["gateId"]);
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM worker_question_gates g JOIN worker_mailbox a ON a.run_id=g.run_id AND a.epoch=g.epoch AND a.reply_to_seq=g.question_seq WHERE g.gate_id=? AND a.kind='answer' AND a.state='acked' AND a.payload_json->>'answer'='Choice 5'",[gate["gateId"].as_str().unwrap()],|r|r.get::<_,i64>(0)).unwrap(),1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        let (cards, _) = store
-            .fold_committed(main, Vec::new, |cards, row, _| {
-                if row["card"] == "matter_delivery" && row["matterId"] == id {
-                    cards.push(row);
-                }
-                Ok(())
-            })
-            .unwrap();
-        if let Some(card) = cards.first() {
-            assert_eq!(cards.len(), 1);
-            assert!(items.iter().any(|item| item["kind"] == "matter_delivered"
-                && item["activityId"] == card["activityId"]));
+        let cards=db.query_row("SELECT count(*) FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest WHERE t.target_logical_conversation_id=? AND t.entity_kind='delivery' AND t.purpose='card' AND t.payload_json->>'matterId'=? AND t.state='acked'",[main.as_str(),id],|r|r.get::<_,i64>(0)).unwrap();
+        if cards > 0 {
+            assert_eq!(cards, 1);
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "main chat delivery card was missing"
-        );
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
+    drop(db);
     let mut page = client
-        .call(
+        .rpc(
             "project.matter.get",
             json!({
                 "workspaceId":scope,"matterId":id,"page":{"activityLimit":1}
@@ -1674,7 +1690,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .clone();
     let snapshot = page["snapshotSeq"].clone();
     let watermarks = page["watermarks"].clone();
-    let comment = client.call("project.matter.comment", json!({
+    let comment = client.rpc("project.matter.comment", json!({
         "workspaceId":scope,"matterId":id,"operationId":"late-comment","body":"After the snapshot"
     })).await;
     assert_eq!(comment["ok"], true, "{comment}");
@@ -1684,7 +1700,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         let Some(cursor) = page["nextCursor"].as_str() else {
             break;
         };
-        let detail = client.call("project.matter.get", json!({
+        let detail = client.rpc("project.matter.get", json!({
             "workspaceId":scope,"matterId":id,"page":{"activityCursor":cursor,"activityLimit":1}
         })).await;
         assert_eq!(detail["ok"], true, "{detail}");
@@ -1717,11 +1733,11 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .find(|item| item["kind"] == "diff")
         .unwrap();
     let opened = client
-        .call("project.matter.resolve_deliverable", resolve(file))
+        .rpc("project.matter.resolve_deliverable", resolve(file))
         .await;
     assert_eq!(opened["text"], "Recorded choice 5", "{opened}");
     let opened = client
-        .call("project.matter.resolve_deliverable", resolve(diff))
+        .rpc("project.matter.resolve_deliverable", resolve(diff))
         .await;
     assert!(
         opened["text"]
@@ -1730,7 +1746,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         "{opened}"
     );
     let available = client
-        .call("project.matter.resolve_deliverable", resolve(worktree_item))
+        .rpc("project.matter.resolve_deliverable", resolve(worktree_item))
         .await;
     assert_eq!(available["path"], worktree.to_str().unwrap(), "{available}");
     let result_file = worktree.join("result.txt");
@@ -1738,7 +1754,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
     fs::rename(&result_file, &original).unwrap();
     fs::write(&result_file, "Recorded choice 5").unwrap();
     let replaced = client
-        .call("project.matter.resolve_deliverable", resolve(file))
+        .rpc("project.matter.resolve_deliverable", resolve(file))
         .await;
     assert_eq!(replaced["code"], "FILE_IDENTITY_CHANGED", "{replaced}");
     fs::remove_file(&result_file).unwrap();
@@ -1759,7 +1775,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         ],
     );
     let drift = client
-        .call("project.matter.resolve_deliverable", resolve(branch))
+        .rpc("project.matter.resolve_deliverable", resolve(branch))
         .await;
     assert_eq!(drift["code"], "GIT_BRANCH_DRIFTED", "{drift}");
     git(
@@ -1767,7 +1783,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         &["worktree", "remove", "--force", worktree.to_str().unwrap()],
     );
     let unavailable = client
-        .call("project.matter.resolve_deliverable", resolve(worktree_item))
+        .rpc("project.matter.resolve_deliverable", resolve(worktree_item))
         .await;
     assert_eq!(unavailable["code"], "WORKTREE_MISSING", "{unavailable}");
     assert_eq!(git(workspace.path(), &["rev-parse", "HEAD"]), head);
@@ -1775,18 +1791,23 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
     assert_eq!(git(workspace.path(), &["status", "--porcelain"]), dirty);
     assert_eq!(git(remote.path(), &["show-ref"]), remote_refs);
 
-    assert!(observed.lock().await.iter().any(|body| {
-        body["messages"]
-            .to_string()
-            .contains("Recorded user decision")
-    }));
-    client.shutdown(handle).await;
+    assert!(
+        observed
+            .lock()
+            .await
+            .iter()
+            .any(|body| { body["messages"].to_string().contains("Choice 5") })
+    );
+    client.shutdown().await;
 
-    // Recreate the publication gap using the real pre-close index and the
-    // post-close journal head. The published index already covers the answer.
-    assert_ne!(fs::read(&pointer).unwrap(), accepted_pointer);
-    fs::write(accepted_db, accepted_index).unwrap();
-    fs::write(pointer, accepted_pointer).unwrap();
+    // A broken non-task index cannot affect the bound mailbox projection.
+    let models = home
+        .path()
+        .join("project-runtime")
+        .join(scope)
+        .join(".read-models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("coordination-current.json"), b"corrupt").unwrap();
     let query = peer_protocol::CoordinationLogQuery {
         workspace_id: scope.to_owned(),
         session_id: None,
@@ -1795,12 +1816,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         before_cursor: None,
         limit: None,
     };
-    assert_eq!(
-        peer_project_agent::coordination_log(home.path(), &query)
-            .unwrap_err()
-            .code,
-        "coordination_read_recovering"
-    );
+    peer_project_agent::coordination_log(home.path(), &query).unwrap();
     let detail = peer_project_agent::matter::MatterService::new(home.path())
         .get(scope, id, &Default::default())
         .unwrap();
@@ -1810,7 +1826,7 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         .iter()
         .find(|item| item["kind"] == "decision_answered")
         .unwrap();
-    assert_eq!(answered["payload"]["backfeedState"], "observed");
+    assert_eq!(answered["payload"]["gateId"], gate["gateId"]);
     stop.cancel();
 }
 
@@ -2057,6 +2073,14 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         );
     }
     let (endpoint, observed, stop) = dossier_model(move |body| {
+        if tool_available(body,"emit_decision_gate"){
+            return call("escalate-422","emit_decision_gate",json!({"questions":[{"questionId":"action","prompt":"Continue the blocked task?","options":[{"id":"go","label":"REPLY-422-canary","recommended":true},{"id":"stop","label":"Do not continue","recommended":false}],"allowFreeText":false}]}));
+        }
+        if body["messages"].to_string().contains("Summarize the recorded decision"){return sse_text_response("Decision recorded.")}
+        if body["messages"].to_string().contains("Write a concise final receipt"){
+            assert!(!tool_available(body,"matter_resolve"));
+            return sse_text_response("Worker finished. Review the report.");
+        }
         if !git_workspace && tool_available(body, "request_parent_input") {
             if let Some(result) = tool_output(body, "worker-write") {
                 assert_ne!(result["ok"], false, "{result}");
@@ -2093,8 +2117,8 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 && history.contains(&format!("Start the {scenario} source Run."))
                 && tool_output(body, "item-381-start").is_none()
             {
-                return call("item-381-start", "dispatch_matter_run", json!({
-                    "matterId":id,"revision":matter["revision"],"run":{
+                return call("item-381-start", "matter_start_run", json!({
+                    "matterId":id,"operationId":format!("start-{}",id.as_str().unwrap()),"expectedRevision":matter["revision"],"run":{
                         "deliveryContract":if scenario == "non-Git" {"research_report"} else {"code_patch"},
                         "executionMode":"write","instruction":if scenario == "non-Git" {"Write the non-Git canary in place."} else {"Fail the source Run without reporting."},
                         "isolation":if scenario == "non-Git" {"none"} else {"worktree"},"requireIndependentVerifier":true,
@@ -2113,7 +2137,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                     "targetRuntime":{"instanceId":"fixture-matter-acp"},
                 }));
             }
-            if history.contains(&format!("Accept {scenario} fixture result now."))
+            if scenario!="automatic" && history.contains(&format!("Accept {scenario} fixture result now."))
                 && matter["status"] != "delivered" && matter["lifecycleState"] != "done"
                 && tool_output(body, "item-381-accept").is_none()
             {
@@ -2234,6 +2258,17 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         )
         .await;
     let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+    if git_workspace {
+        let policies = PolicyStore::new(home.path());
+        let now = peer_project_agent::now_iso();
+        policies
+            .initialize(LocalAccessLevel::FullLocal, &now, None)
+            .unwrap();
+        let policy = policies.read_or_register(scope, &now).unwrap();
+        policies
+            .update_existing(scope, policy.revision, LocalAccessLevel::FullLocal, &now)
+            .unwrap();
+    }
     client
         .call(
             "project.bot.hostConfigure",
@@ -2268,6 +2303,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             d["runs"][0]["hostStatus"] == "failed"
         })
         .await;
+        wait_for_worker_review(home.path(), scope, id).await;
         let old = failed["runs"][0]["sessionId"].as_str().unwrap();
         let source_question = format!("item-386-source-question-{scenario}");
         let store = peer_store::matter::MatterStore::new(home.path());
@@ -2305,7 +2341,8 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             "surface":"desktop","text":format!("Handoff {scenario} now.")
         })).await;
         assert_eq!(handoff["ok"], true, "{handoff}");
-        let result = wait_for_matter(&mut client, scope, id, |d| {
+        // Includes a fresh checkout, ACP process, Git commit and independent verifier.
+        let result = wait_for_matter_with_limit(&mut client, scope, id, 60, |d| {
             d["runs"][0]["sessionId"]
                 .as_str()
                 .is_some_and(|run| run != old)
@@ -2384,61 +2421,49 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 scenario == "automatic"
             );
             assert!(checkout.join("handoff-canary.txt").is_file());
-            let branch = run["git"]["taskBranch"].as_str().unwrap();
+            let branch = run["deliveryBinding"]["taskBranch"].as_str().unwrap();
             let report = service
                 .matter_read(scope, &json!({"matterId":id,"includeReport":true}))
                 .unwrap();
             assert!(report["reportContent"].as_str().unwrap().contains(branch));
             assert_eq!(report["diffSummary"]["filesChanged"], 1);
         }
-        let activities = peer_store::matter::MatterStore::new(home.path())
-            .read(scope, |read| read.unwrap().activities(id, 0, 100))
-            .unwrap();
-        let wake_sources: Vec<_> = activities
-            .iter()
-            .filter(|item| {
-                if scenario == "blocked" {
-                    item.payload["runId"] == session
-                        && item.payload["wakeKind"] == "matter_question"
-                } else {
-                    item.kind == "run_settled"
-                        && item.payload["sessionId"] == session
-                        && item.payload["hostStatus"] == "result_ready"
-                }
-            })
-            .collect();
-        assert_eq!(wake_sources.len(), 1, "{activities:?}");
-        let wake_id = format!("matter-wake-{}", wake_sources[0].activity_id);
         let conversations = peer_store::ConversationStore::new(home.path());
-        tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                let history = match conversations.read_execution_history(id) {
-                    Ok(history) => history,
-                    Err(peer_store::StoreError::CommitUncertain) => {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        continue;
-                    }
-                    Err(error) => panic!("read committed Matter wake history: {error}"),
-                };
-                let acknowledgements = history
-                    .history
-                    .messages
-                    .iter()
-                    .filter(|row| {
-                        row["meta"]["matterWakeEventIds"]
-                            .as_array()
-                            .is_some_and(|ids| ids.iter().any(|id| id == &wake_id))
-                    })
-                    .count();
-                if acknowledgements > 0 {
-                    assert_eq!(acknowledgements, 1, "duplicate parent wake for {scenario}");
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
+        let decision = wait_for_matter(&mut client, scope, id, |d| {
+            if scenario == "blocked" {
+                d["matter"]["openGate"].is_object()
+            } else {
+                d["runs"][0]["finalizationStatus"] == "completed"
+                    && d["runs"][0]["timelineDeliveryStatus"] == "acked"
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("parent did not acknowledge the {scenario} wake"));
+        .await;
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let kind = if scenario == "blocked" {
+            "question"
+        } else {
+            "settled"
+        };
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM worker_mailbox WHERE run_id=? AND kind=? AND state='acked'",
+                [run["runId"].as_str().unwrap(), kind],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{id}.jsonl"))
+                .exists()
+        );
         if scenario == "blocked" {
             let reply = client
                 .call(
@@ -2479,13 +2504,13 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 .await;
             assert_eq!(still_waiting["runs"][0]["hostStatus"], "waiting_agent");
             assert_eq!(still_waiting["matter"]["waitingOn"], "parent_bot");
-            let reply = client.call("project.bot.submitInput", json!({
-                "workspaceId":scope,"matterId":id,"inputId":"answer-input-422","surface":"desktop",
-                "text":format!("ANSWER-422 {}",open[0]["eventId"].as_str().unwrap())
-            })).await;
-            assert_eq!(reply["ok"], true, "{reply}");
+            let gate = &still_waiting["matter"]["openGate"];
+            service.owner_gate("project.matter.answer_gate",&json!({"version":1,"workspaceId":scope,"matterId":id,"operationId":"owner-422","gateId":gate["gateId"],"expectedVersion":gate["version"],"expectedMatterVersion":gate["expectedMatterVersion"],"answers":[{"questionId":"action","optionId":"go"}]})).unwrap();
             let resumed = wait_for_matter(&mut client, scope, id, |d| {
-                d["runs"][0]["followUpEpoch"] == 1 && d["runs"][0]["state"] == "settled"
+                d["runs"][0]["followUpEpoch"] == run["followUpEpoch"]
+                    && d["runs"][0]["runId"] == run["runId"]
+                    && d["runs"][0]["state"] == "settled"
+                    && d["runs"][0]["verificationStatus"] != "pending"
             })
             .await;
             assert_eq!(resumed["runs"][0]["sessionId"], session);
@@ -2497,82 +2522,21 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 fs::read_to_string(checkout.join("reply-received.txt")).unwrap(),
                 "REPLY-422-canary"
             );
-        } else if scenario == "automatic" {
-            let delivered = wait_for_matter(&mut client, scope, id, |detail| {
-                detail["matter"]["status"] == "delivered"
-            })
-            .await;
-            assert_eq!(delivered["matter"]["doneMeans"][0]["status"], "met");
-            let main = bot["profile"]["agentConversationId"].as_str().unwrap();
-            tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let observed = conversations.fold_committed(
-                        main,
-                        || (0, 0),
-                        |counts, row, _| {
-                            if row["matterId"] == id && row["card"] == "matter_delivery" {
-                                counts.0 += 1;
-                            }
-                            if row["cards"][0]["matterId"] == id
-                                && row["card"] == "matter_candidate_review"
-                            {
-                                counts.1 += 1;
-                            }
-                            Ok(())
-                        },
-                    );
-                    match observed {
-                        Ok((counts, _)) if counts.0 > 0 => {
-                            assert_eq!(counts, (1, 0));
-                            break;
-                        }
-                        Ok(_) | Err(peer_store::StoreError::CommitUncertain) => {}
-                        Err(error) => panic!("read committed delivery cards: {error}"),
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("a closure performed during review has only a delivery receipt");
-            accepted_checkout = Some((id.to_owned(), checkout.to_owned()));
         } else {
-            let plan = peer_store::GoalStore::new(home.path())
-                .read_plan_snapshot(run["planId"].as_str().unwrap())
-                .unwrap()
-                .unwrap();
+            let plan = bound_plan(home.path(), run);
             assert_eq!(plan["delegationOrigin"]["independentVerifier"], "passed");
-            let awaiting = wait_for_matter(&mut client, scope, id, |detail| {
-                detail["matter"]["candidateReview"]["phase"] == "awaiting_confirmation"
-            })
-            .await;
-            assert!(awaiting["matter"]["candidateReview"]["replyMessageId"].is_string());
-            assert!(awaiting["matter"]["review"].is_null());
-            let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+            assert_eq!(
+                decision["matter"]["candidateReview"]["phase"], "awaiting_confirmation",
+                "{decision}"
+            );
+            assert!(decision["matter"]["review"].is_null());
+            assert_ne!(decision["matter"]["status"], "delivered");
+            let reply_id = decision["runs"][0]["replyMessageId"].as_str().unwrap();
+            let main = anchor_main(home.path(), scope);
             let count_cards = |kind: &str| {
-                conversations
-                    .fold_committed(
-                        main,
-                        || 0,
-                        |count, row, _| {
-                            if row["card"] == kind
-                                && (row["matterId"] == id || row["cards"][0]["matterId"] == id)
-                            {
-                                *count += 1;
-                            }
-                            Ok(())
-                        },
-                    )
-                    .unwrap()
-                    .0
+                db.query_row("SELECT count(*) FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest WHERE t.target_logical_conversation_id=? AND t.state='acked' AND CASE WHEN ?='matter_delivery' THEN t.entity_kind='delivery' AND t.purpose='card' AND t.payload_json->>'matterId'=? ELSE t.deterministic_message_id=? END",rusqlite::params![main,kind,id,reply_id],|r|r.get::<_,i64>(0)).unwrap()
             };
-            tokio::time::timeout(Duration::from_secs(8), async {
-                while count_cards("matter_candidate_review") == 0 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("the Lead's text disposition must reach the main chat");
-            assert_eq!(count_cards("matter_candidate_review"), 1);
+            assert_eq!(count_cards("result"), 1);
             let accept = client.call("project.bot.submitInput", json!({
                 "workspaceId":scope, "matterId":id, "inputId":format!("item-381-accept-{scenario}"),
                 "surface":"desktop", "text":format!("Accept {scenario} fixture result now.")
@@ -2593,7 +2557,10 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             .await
             .expect("the verified closure must reach the main chat");
             assert_eq!(count_cards("matter_delivery"), 1);
-            assert_eq!(count_cards("matter_candidate_review"), 1);
+            if scenario == "automatic" {
+                accepted_checkout = Some((id.to_owned(), checkout.to_owned()));
+            }
+            assert_eq!(count_cards("result"), 1);
         }
         assert!(
             peer_store::ExecutionResourceStore::open_or_initialize(home.path())
@@ -2621,6 +2588,9 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
 
         let policies = PolicyStore::new(home.path());
         let now = peer_project_agent::now_iso();
+        policies
+            .initialize(LocalAccessLevel::FullLocal, &now, None)
+            .unwrap();
         let policy = policies.read_or_register(scope, &now).unwrap();
         policies
             .update_existing(scope, policy.revision, LocalAccessLevel::FullLocal, &now)

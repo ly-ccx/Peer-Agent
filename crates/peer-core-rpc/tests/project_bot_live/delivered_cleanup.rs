@@ -4,6 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 
 fn respond(body: &Value) -> String {
     let messages = body["messages"].to_string();
+    if messages.contains("Write a concise final receipt") {
+        assert!(!tool_available(body, "matter_resolve"));
+        return sse_text_response("The Worker finished. Review its report.");
+    }
     if let Some((_, rest)) = messages.split_once("CLEANUP-433 ") {
         let id = rest.chars().take(36).collect::<String>();
         if tool_output(body, "cleanup-433").is_none() {
@@ -22,8 +26,8 @@ fn respond(body: &Value) -> String {
         {
             return call(
                 "dispatch-run-matter",
-                "dispatch_matter_run",
-                json!({"matterId":id,"revision":matter["revision"],"run":{
+                "matter_start_run",
+                json!({"matterId":id,"operationId":format!("start-{}",id.as_str().unwrap()),"expectedRevision":matter["revision"],"run":{
                     "executionMode":"write","instruction":"Resume Item 381 explicit scenario and commit before submission.",
                     "isolation":"worktree","requireIndependentVerifier":true,"runtimeSpec":{"instanceId":"fixture-matter-acp"}
                 }}),
@@ -133,6 +137,7 @@ async fn check(restart: bool, workbench: bool) {
     let sent=daemon.rpc("project.bot.submitInput",json!({"workspaceId":ws,"matterId":id,"inputId":"start-433","surface":"desktop","text":"Start the fixture."})).await;
     assert_eq!(sent["ok"], true, "{sent}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut requested = false;
     let detail = loop {
         let d = daemon
             .rpc(
@@ -140,6 +145,15 @@ async fn check(restart: bool, workbench: bool) {
                 json!({"workspaceId":ws,"matterId":id}),
             )
             .await;
+        if !requested
+            && d["runs"][0]["finalizationStatus"] == "completed"
+            && d["runs"][0]["timelineDeliveryStatus"] == "acked"
+        {
+            assert_ne!(d["matter"]["status"], "delivered");
+            let accept=daemon.rpc("project.bot.submitInput",json!({"workspaceId":ws,"matterId":id,"inputId":"accept-433","text":"Review and deliver the verified checkout."})).await;
+            assert_eq!(accept["ok"], true, "{accept}");
+            requested = true;
+        }
         if d["matter"]["lifecycleState"] == "done" {
             break d;
         }
@@ -151,15 +165,15 @@ async fn check(restart: bool, workbench: bool) {
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
     wait_for_worker_review(home, &ws, id).await;
+    // The business receipt can precede the terminal execution record. Do not
+    // shut down a still-running foreground attempt during the restart test.
+    wait_for_answered(home, &anchor_main(home, &ws), "accept-433").await;
     let run = &detail["runs"][0];
     let checkout = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
-    let branch = run["git"]["taskBranch"].as_str().unwrap();
+    let branch = run["deliveryBinding"]["taskBranch"].as_str().unwrap();
     let head = git(checkout, &["rev-parse", "HEAD"]);
     assert!(git(checkout, &["status", "--porcelain"]).is_empty());
-    let plan = peer_store::GoalStore::new(home)
-        .read_plan_snapshot(run["planId"].as_str().unwrap())
-        .unwrap()
-        .unwrap();
+    let plan = bound_plan(home, run);
     let verifier = plan["delegationOrigin"]["verifierConversationId"]
         .as_str()
         .unwrap();

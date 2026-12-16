@@ -96,7 +96,7 @@ type FreezeWorker<'a> =
     dyn FnMut(&RuntimeFrozenIdentity, &str) -> Result<(), &'static str> + Send + 'a;
 
 pub struct WorkerEpisode<'a, 'host> {
-    pub tools: &'a mut DirectTurnToolExecutor<'host>,
+    pub tools: Option<&'a mut DirectTurnToolExecutor<'host>>,
     pub identity: RuntimeFrozenIdentity,
     pub transcript: HarnessTranscript,
     pub prompt: &'a str,
@@ -113,12 +113,29 @@ pub enum WorkerCompletion {
     Cancelled,
 }
 
+async fn drive_episode<T>(
+    tools: Option<&mut DirectTurnToolExecutor<'_>>,
+    engine: impl std::future::Future<Output = T>,
+) -> T {
+    match tools {
+        Some(tools) => drive_managed_engine(tools, engine).await,
+        None => engine.await,
+    }
+}
 impl WorkerTransport<'_> {
     pub async fn run(
         &self,
         bridge: &WorkerBridge,
         episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
+        if episode.transcript.is_task() != episode.tools.is_none()
+            || (episode.tools.is_none()
+                && (self.resume.is_some()
+                    || self.permissions != RuntimePermissionTranslator::ReadOnly
+                    || super::launch_resources::control_endpoint().is_some()))
+        {
+            return Err("runtime_authority_changed");
+        }
         let (authority, cancel) = (episode.authority, episode.cancel);
         let mut pending = Box::pin(async {
             let mut clock = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -197,7 +214,7 @@ impl WorkerTransport<'_> {
                         driver.cancel_turn().await?;
                         return Ok(WorkerCompletion::Cancelled);
                     },
-                    event = drive_managed_engine(episode.tools, driver.drive(CodexOperation::Next)) => event?,
+                    event = drive_episode(episode.tools.as_deref_mut(), driver.drive(CodexOperation::Next)) => event?,
                 };
                 match event {
                     CodexObservation::Completed { status, .. } => {
@@ -215,7 +232,7 @@ impl WorkerTransport<'_> {
                     }
                     CodexObservation::Approval { ticket, item, .. } => {
                         if let Some(event) = bridge
-                            .review(driver, episode.tools, ticket, item, episode.cancel)
+                            .review(driver, episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?, ticket, item, episode.cancel)
                             .await?
                         {
                             Self::observe_codex_tool(event, episode.observe);
@@ -227,7 +244,7 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        let reusable = codex_lease_reusable(&run);
+        let reusable = episode.tools.is_some() && codex_lease_reusable(&run);
         lease.finish(reusable).await?;
         run
     }
@@ -273,6 +290,8 @@ impl WorkerTransport<'_> {
             } => result?,
         };
         apply_claude_binding(&mut episode.identity, self.binding);
+        let task = episode.transcript.is_task();
+        let mut streamed = String::new();
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
             ClaudeObservation::Thinking { text, .. } => {
@@ -305,9 +324,18 @@ impl WorkerTransport<'_> {
                 .start(episode.identity, episode.transcript, episode.prompt, &[])
                 .await?;
             loop {
-                match drive_managed_engine(episode.tools, driver.next(episode.cancel)).await? {
+                match drive_episode(episode.tools.as_deref_mut(), driver.next(episode.cancel))
+                    .await?
+                {
                     ClaudeObservation::Completed { success, result } => {
-                        if let Some(text) = result {
+                        // A structured task reply may be sent as deltas and again
+                        // as the complete result. Admit exactly one consistent value.
+                        if task && !streamed.is_empty() {
+                            if result.as_ref().is_some_and(|r| r.trim() != streamed.trim()) {
+                                return Ok(WorkerCompletion::Failed);
+                            }
+                            observe(ClaudeObservation::Text(streamed));
+                        } else if let Some(text) = result {
                             observe(ClaudeObservation::Text(text));
                         }
                         return Ok(if success {
@@ -316,11 +344,20 @@ impl WorkerTransport<'_> {
                             WorkerCompletion::Failed
                         });
                     }
+                    ClaudeObservation::Text(text) if task => {
+                        if streamed.len().saturating_add(text.len()) > 65536 {
+                            return Err("task_turn_reply_too_large");
+                        }
+                        streamed.push_str(&text);
+                    }
                     ClaudeObservation::Approval(request) => {
                         bridge
                             .review(
                                 &mut driver,
-                                episode.tools,
+                                episode
+                                    .tools
+                                    .as_deref_mut()
+                                    .ok_or("task_turn_tools_denied")?,
                                 *request,
                                 episode.cancel,
                                 episode.authority,
@@ -392,7 +429,7 @@ impl WorkerTransport<'_> {
                         driver.cancel().await?;
                         return Ok(WorkerCompletion::Cancelled);
                     },
-                    event = drive_managed_engine(episode.tools, driver.next()) => event?,
+                    event = drive_episode(episode.tools.as_deref_mut(), driver.next()) => event?,
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
@@ -404,7 +441,10 @@ impl WorkerTransport<'_> {
                         for event in bridge
                             .review(
                                 driver,
-                                episode.tools,
+                                episode
+                                    .tools
+                                    .as_deref_mut()
+                                    .ok_or("task_turn_tools_denied")?,
                                 request,
                                 self.permissions.generic_acp(),
                                 episode.cancel,
@@ -420,7 +460,7 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        let reusable = codex_lease_reusable(&run);
+        let reusable = episode.tools.is_some() && codex_lease_reusable(&run);
         lease.finish(reusable).await?;
         run
     }

@@ -36,7 +36,7 @@ impl ContentProof {
 }
 pub(crate) struct Storage<'a> {
     directory: PathBuf,
-    lease: &'a LeaseToken,
+    lease: Option<&'a LeaseToken>,
     cancelled: Option<&'a AtomicBool>,
 }
 impl<'a> Storage<'a> {
@@ -47,15 +47,38 @@ impl<'a> Storage<'a> {
         Ok(Self {
             directory: fs::canonicalize(lease.directory()?)
                 .map_err(|_| FenceError::Store(StoreError::ReadFailed))?,
-            lease,
+            lease: Some(lease),
             cancelled,
         })
+    }
+    pub(crate) fn offline(
+        proof: &'a crate::matter::v10::cutover::OfflineIsolation,
+        workspace: &str,
+    ) -> Result<Self, FenceError> {
+        if !crate::valid_id(workspace, true) {
+            return Err(FenceError::Invalid);
+        }
+        let directory = proof.home().join("project-runtime").join(workspace);
+        if directory.canonicalize().map_err(|_| FenceError::Invalid)? != directory {
+            return Err(FenceError::Invalid);
+        }
+        Ok(Self {
+            directory,
+            lease: None,
+            cancelled: None,
+        })
+    }
+    fn writable(&self) -> Result<(), FenceError> {
+        self.lease.ok_or(FenceError::Invalid)?;
+        self.guard()
     }
     pub fn guard(&self) -> Result<(), FenceError> {
         if self.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(StoreError::Cancelled.into());
         }
-        if !self.lease.holds()? {
+        if let Some(lease) = self.lease
+            && !lease.holds()?
+        {
             return Err(StoreError::LeaseOwnershipLost.into());
         }
         Ok(())
@@ -168,6 +191,7 @@ impl<'a> Storage<'a> {
         crate::platform::sync_dir(path).map_err(|_| FenceError::Store(StoreError::ReadFailed))
     }
     fn create_dir(&self, relative: &str, new_only: bool) -> Result<(), FenceError> {
+        self.writable()?;
         self.guard()?;
         let path = self.path(relative)?;
         #[cfg(not(unix))]
@@ -201,6 +225,7 @@ impl<'a> Storage<'a> {
         temp: NamedTempFile,
         expected: Option<files::FileIdentity>,
     ) -> Result<(), FenceError> {
+        self.writable()?;
         temp.as_file()
             .sync_all()
             .map_err(|_| StoreError::ReadFailed)?;
@@ -229,6 +254,7 @@ impl<'a> Storage<'a> {
         value: &Value,
         allowed: &[Option<&Value>],
     ) -> Result<(), FenceError> {
+        self.writable()?;
         self.guard()?;
         let path = self.path(relative)?;
         let before = files::identity(&path)?;
@@ -246,12 +272,14 @@ impl<'a> Storage<'a> {
         self.persist(relative, temp, before)
     }
     pub fn empty(&self, relative: &str) -> Result<(), FenceError> {
+        self.writable()?;
         let path = self.path(relative)?;
         let temp = NamedTempFile::new_in(path.parent().ok_or(FenceError::Invalid)?)
             .map_err(|_| StoreError::ReadFailed)?;
         self.persist(relative, temp, None)
     }
     pub fn copy(&self, source: &str, target: &str, max: u64) -> Result<(), FenceError> {
+        self.writable()?;
         self.guard()?;
         let Some((mut file, before)) = self.file(source, max)? else {
             return Err(FenceError::Changed);
@@ -280,6 +308,7 @@ impl<'a> Storage<'a> {
         self.persist(target, temp, None)
     }
     pub fn rename(&self, source: &str, target: &str) -> Result<(), FenceError> {
+        self.writable()?;
         self.guard()?;
         let from = self.path(source)?;
         let to = self.path(target)?;

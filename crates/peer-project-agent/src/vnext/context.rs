@@ -20,6 +20,20 @@ pub struct Target<'a> {
 }
 /// Source is host-owned and resolves only authorized, task-bound references.
 pub trait Source {
+    /// Live sources resolve these under the current profile and policy, on
+    /// both admission and commit. Isolated snapshots carry their own binding.
+    fn runtime_policy(&self, _: Target<'_>, contract: &Value) -> Result<(String, u64)> {
+        Ok((
+            contract["runtimeIdentity"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| incomplete("runtime", "missing"))?
+                .into(),
+            contract["permissionVersion"]
+                .as_u64()
+                .ok_or_else(|| incomplete("permission", "missing"))?,
+        ))
+    }
     fn read(&self, target: Target<'_>, id: &str) -> Result<Vec<u8>>;
     fn summary(&self, _: Target<'_>) -> Result<Option<String>> {
         Ok(None)
@@ -83,7 +97,7 @@ pub fn select(
     let m = &a.matter;
     let run = &a.run;
     if run.version != r.version
-        || m.active_run_id.as_deref() != Some(r.run)
+        || !a.current_slot
         || m.brief_revision != run.brief_revision
         || m.status == "cancelled"
     {
@@ -108,6 +122,7 @@ pub fn select(
     };
     let contract: Value =
         serde_json::from_str(&run.contract_json).map_err(|_| Error::Incompatible)?;
+    let (runtime_identity, permission_version) = src.runtime_policy(t, &contract)?;
     let identity = Identity {
         workspace_id: m.scope.clone(),
         bot_id: m.owner_bot_id.clone(),
@@ -121,14 +136,8 @@ pub fn select(
         result_id: snap.result.as_ref().map(|v| v.result_id.clone()),
         mail_seq: t.mail_seq,
         writer_generation: snap.generation,
-        runtime_identity: contract["runtimeIdentity"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| incomplete("runtime", "missing"))?
-            .into(),
-        permission_version: contract["permissionVersion"]
-            .as_u64()
-            .ok_or_else(|| incomplete("permission", "missing"))?,
+        runtime_identity,
+        permission_version,
     };
     let mut facts = vec![
         json!([
@@ -144,21 +153,31 @@ pub fn select(
     ];
     let mut omitted = BTreeMap::new();
     let mut attachments = vec![];
+    let mut registered = snap.artifact_digests;
     if let Some(refs) = contract.get("artifacts") {
         for (id, expected) in refs.as_object().ok_or(Error::Incompatible)? {
-            let bytes = src.read(t, id).map_err(|e| match e {
-                Error::SourceMissing => incomplete(id, "missing"),
-                other => other,
-            })?;
-            if digest(&bytes) != *expected {
+            let sha = expected.as_str().ok_or(Error::Incompatible)?;
+            if registered
+                .insert(id.clone(), sha.into())
+                .is_some_and(|old| old != sha)
+            {
                 return Err(incomplete(id, "digest mismatch"));
             }
-            let body = String::from_utf8(bytes).map_err(|_| incomplete(id, "encoding"))?;
-            if body.trim().is_empty() {
-                return Err(incomplete(id, "empty"));
-            }
-            attachments.push((id.clone(), body));
         }
+    }
+    for (id, expected) in &registered {
+        let bytes = src.read(t, id).map_err(|e| match e {
+            Error::SourceMissing => incomplete(id, "missing"),
+            other => other,
+        })?;
+        if digest(&bytes) != *expected {
+            return Err(incomplete(id, "digest mismatch"));
+        }
+        let body = String::from_utf8(bytes).map_err(|_| incomplete(id, "encoding"))?;
+        if body.trim().is_empty() {
+            return Err(incomplete(id, "empty"));
+        }
+        attachments.push((id.clone(), body));
     }
     let mut history = BTreeMap::<i64, Vec<_>>::new();
     for h in &snap.history {

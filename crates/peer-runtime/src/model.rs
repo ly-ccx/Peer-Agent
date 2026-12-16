@@ -214,6 +214,15 @@ impl NativeModel {
     pub fn provider_id(&self) -> &str {
         self.provider_id.as_deref().unwrap_or(&self.provider)
     }
+    /// The loader records modelProviderId (catalog entry), whereas a caller
+    /// injecting a model without a catalog id supplies its channel directly.
+    pub fn matches_catalog_route(&self, channel: &str, entry: Option<&str>, model: &str) -> bool {
+        self.model_id() == model
+            && match self.provider_id.as_deref() {
+                Some(id) => id == entry.unwrap_or(channel),
+                None => self.provider == channel,
+            }
+    }
     /// Stable routing identity for local checkpoints, not an authentication token.
     pub fn checkpoint_route(&self) -> String {
         format!(

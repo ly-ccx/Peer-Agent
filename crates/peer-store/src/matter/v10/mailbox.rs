@@ -21,9 +21,8 @@ pub enum Retry {
 impl Run<'_> {
     pub(super) fn check(self, db: &Connection, w: &str) -> Result<String> {
         db.query_row(
-            "SELECT r.state FROM matter_runs r JOIN matters m USING(matter_id) WHERE r.scope=? AND
-              r.matter_id=? AND r.run_id=? AND r.epoch=? AND r.version=? AND m.active_run_id=r.run_id AND
-              m.brief_revision=r.brief_revision",
+            "SELECT r.state FROM authorized_run_slots r WHERE r.scope=? AND
+              r.matter_id=? AND r.run_id=? AND r.epoch=? AND r.version=?",
             params![w, self.matter, self.run, self.epoch, self.version],
             |r| r.get(0),
         )
@@ -84,6 +83,40 @@ impl Run<'_> {
     }
 }
 impl MatterKernelV10 {
+    /// A Worker may retry the same tool call after the first question moved its
+    /// run to waiting. Compare the immutable mail identity before another CAS.
+    pub fn worker_mail_receipt(
+        &self,
+        op: Operation,
+        run: Run,
+        kind: &str,
+        body: &Value,
+    ) -> Result<Option<String>> {
+        let tx = self.db.unchecked_transaction()?;
+        op.fence.check(&tx)?;
+        run.check(&tx, op.fence.workspace)?;
+        let receipt = tx
+            .query_row(
+                "SELECT seq, matter_id=? AND run_id=? AND epoch=? AND kind=? AND fingerprint=?
+            FROM worker_mailbox WHERE idempotency_key=?",
+                params![
+                    run.matter,
+                    run.run,
+                    run.epoch,
+                    kind,
+                    hash(body.to_string().as_bytes()),
+                    op.scoped()
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        match receipt {
+            Some((seq, true)) => Ok(Some(seq.to_string())),
+            Some((_, false)) => Err(Error::OperationConflict),
+            None => Ok(None),
+        }
+    }
+
     pub fn post_question(
         &mut self,
         op: Operation,
@@ -204,10 +237,10 @@ impl MatterKernelV10 {
                 }
                 let gate = id();
                 db.execute(
-                    "INSERT INTO decision_gates VALUES(?,?,?,?,'autonomous_retry_limit','[{\"id\":\"continue\",\"question\":\"Continue?\"}]','open',NULL,?,?,?,1)",
+                    "INSERT INTO decision_gates VALUES(?,?,?,?,'autonomous_retry_limit','[{\"questionId\":\"continue\",\"prompt\":\"Continue?\",\"options\":[],\"allowFreeText\":true}]','open',NULL,?,?,?,1)",
                     params![gate, f.workspace, r.matter, revision, r.run, f.now, f.now],
                 )?;
-                let body = json!({"gate":gate});
+                let body = json!({"gate":gate,"matterId":r.matter,"createdAt":crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?});
                 r.mail(db, op, "escalation", None, &body)?;
                 v10_timeline::enqueue(db, f, &l, "gate", &gate, "escalation", &body)?;
                 Ok(gate)
@@ -241,5 +274,78 @@ impl MatterKernelV10 {
                 Ok(owner_event.into())
             },
         )
+    }
+}
+
+impl MatterKernelV10 {
+    /// A failed model preparation never impersonates a Worker answer.
+    pub fn fail_question_turn(
+        &mut self,
+        op: Operation,
+        r: Run,
+        lease: Lease,
+        uncertain: bool,
+    ) -> Result<String> {
+        if lease.owner != op.fence.owner {
+            return Err(Error::Fenced);
+        }
+        self.write_tx(op,"question_turn_failed",Some(r.matter),(r,lease,uncertain),|db|{
+            if r.check(db,op.fence.workspace)?!="waiting"{return Err(Error::Conflict)}
+            let now=op.fence.now;
+            one(db.execute("UPDATE worker_mailbox SET state=CASE WHEN ? THEN 'unknown' WHEN attempts>=3 THEN 'dead_letter' ELSE 'pending' END,
+                lease_owner=NULL,lease_until=NULL,version=version+1,lease_generation=lease_generation+1,next_due_at=?
+                WHERE run_id=? AND epoch=? AND seq=? AND kind='question' AND state='leased' AND lease_until>?
+                AND lease_owner=? AND lease_generation=? AND version=?",
+                params![uncertain,now.checked_add(1000).ok_or(Error::Invalid)?,r.run,r.epoch,lease.seq,now,lease.owner,lease.generation,lease.version])?)?;
+            Ok(lease.seq.to_string())
+        })
+    }
+}
+
+impl crate::matter::MatterRead<'_> {
+    /// Independent workers have no row here. Use the registered owner, never a
+    /// plan filename or caller-supplied conversation, to select the reader.
+    pub fn coordination_matter(
+        &self,
+        session: &str,
+    ) -> crate::matter::MatterStoreResult<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT matter_id FROM matter_runs WHERE scope=? AND session_id=? LIMIT 1",
+                params![self.scope, session],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn coordination_count(
+        &self,
+        bot: &str,
+        matter: &str,
+        session: Option<&str>,
+        epoch: Option<u64>,
+    ) -> crate::matter::MatterStoreResult<u64> {
+        self.matter_logical_parent(bot, matter)?;
+        Ok(self.db.query_row("SELECT count(*) FROM worker_mailbox b JOIN matter_runs r USING(matter_id,run_id,epoch) WHERE r.scope=?1 AND r.matter_id=?2 AND (?3 IS NULL OR r.session_id=?3) AND (?4 IS NULL OR b.epoch=?4) AND b.kind!='settled'",params![self.scope,matter,session,epoch],|r|r.get(0))?)
+    }
+    pub fn coordination_page(
+        &self,
+        bot: &str,
+        matter: &str,
+        session: Option<&str>,
+        epoch: Option<u64>,
+        before: u64,
+        limit: u16,
+    ) -> crate::matter::MatterStoreResult<Vec<Value>> {
+        self.matter_logical_parent(bot, matter)?;
+        let mut q=self.db.prepare("WITH mail AS (
+           SELECT row_number() OVER (ORDER BY b.rowid) position,r.session_id,b.* FROM worker_mailbox b JOIN matter_runs r USING(matter_id,run_id,epoch)
+           WHERE r.scope=?1 AND r.matter_id=?2 AND (?3 IS NULL OR r.session_id=?3) AND (?4 IS NULL OR b.epoch=?4) AND b.kind!='settled')
+           SELECT position,run_id,session_id,epoch,seq,kind,reply_to_seq,created_at,payload_json,state FROM mail WHERE position<?5 ORDER BY position DESC LIMIT ?6")?;
+        let rows=q.query_map(params![self.scope,matter,session,epoch,before,limit.min(51)],|r|{
+            let raw:String=r.get(8)?;
+            Ok(json!({"position":r.get::<_,u64>(0)?,"run":r.get::<_,String>(1)?,"session":r.get::<_,String>(2)?,"epoch":r.get::<_,u64>(3)?,"seq":r.get::<_,i64>(4)?,"kind":r.get::<_,String>(5)?,"reply":r.get::<_,Option<i64>>(6)?,"at":r.get::<_,i64>(7)?,"body":serde_json::from_str::<Value>(&raw).unwrap_or_default(),"state":r.get::<_,String>(9)?}))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

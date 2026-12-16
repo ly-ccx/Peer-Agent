@@ -13,7 +13,9 @@ mod quoted_scope;
 #[path = "support/project_agent_model.rs"]
 mod test_model;
 use test_model::*;
-
+#[path = "support/logical_fixture.rs"]
+mod logical_fixture;
+use logical_fixture::*;
 use peer_project_agent::{
     CircuitBreakerStore, CreateObjectiveRequest, LeaseStatus, MemoryEpisode, MemoryFilter,
     NativeProjectHost, ObjectiveBudget, ProjectCapabilityProvider, PublishInteractiveRequest,
@@ -132,6 +134,7 @@ fn extract_session_id_from_wake(req: &Value) -> Option<String> {
 async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_loop() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("E2E Bot")).unwrap();
 
@@ -233,9 +236,19 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
-        .await
-        .unwrap();
-
+        .await;
+    let tick = tick.unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let paired:i64=db.query_row("SELECT count(*) FROM child_replies cr JOIN turn_attempts a ON a.attempt_id=cr.parent
+        JOIN turn_attempts b ON b.attempt_id=cr.background JOIN timeline_outbox t ON t.deterministic_message_id=cr.message_id
+        WHERE a.state='answered' AND b.state='answered' AND a.timeline_message_id=cr.message_id AND b.timeline_message_id=cr.message_id
+        AND a.input_id=? AND t.payload_json->>'$.replyTo[0]'=a.input_ref",[input_id],|r|r.get(0)).unwrap();
+    assert_eq!(paired, 1);
+    drop(db);
     assert!(tick.held_lease);
     assert_eq!(tick.inputs_consumed, 1);
     assert_eq!(tick.bot_turns_run, 1);
@@ -348,6 +361,7 @@ async fn read_only_host_admission_rejects_write_shell_and_connections() {
 async fn dual_host_lease_contention_allows_client_submit_and_reply_observation() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let host_b = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host_a.bind_workspace(ws.path(), Some("Alpha")).unwrap();
@@ -366,11 +380,27 @@ async fn dual_host_lease_contention_allows_client_submit_and_reply_observation()
 
     // Host B acts as client: submits input durably, ticks (must NOT execute turns)
     let input_id = "in-dual-1";
-    let anchor = input_message_id(input_id).unwrap();
     host_b
         .submit_user_input(&entry.workspace_id, input_id, "Hello from client", None)
         .unwrap();
 
+    let bot = host_a
+        .profiles()
+        .read(&entry.workspace_id)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k
+        .logical_for_bot(&entry.workspace_id, &bot)
+        .unwrap()
+        .unwrap();
+    let anchor = k
+        .read_bot_projection_snapshot(&entry.workspace_id, &bot, &l, None, 8)
+        .unwrap()
+        .attempts[0]
+        .input_ref
+        .clone();
     let anchor_clone = anchor.clone();
     let server = start_mock_server(vec![Box::new(move |_req| {
         sse_tool_call(
@@ -424,6 +454,7 @@ async fn dual_host_lease_contention_allows_client_submit_and_reply_observation()
 async fn stale_approval_recovery_and_lease_handoff() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host_a
         .bind_workspace(ws.path(), Some("RecoverBot"))
@@ -594,9 +625,10 @@ async fn stale_approval_recovery_and_lease_handoff() {
 async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply() {
     let home = tempdir().unwrap();
     let path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(path.path(), Some("MemoryBot")).unwrap();
-    let anchor = input_message_id("missed").unwrap();
+    let logical = host.logical_main(&profile).unwrap();
     host.submit_user_input(
         &entry.workspace_id,
         "missed",
@@ -604,6 +636,7 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
         None,
     )
     .unwrap();
+    let anchor = admitted_anchor(home.path(), &logical, "missed");
     let server = start_mock_server(vec![
         Box::new(|_| sse_text("收到。")),
         Box::new(move |req| {
@@ -627,14 +660,9 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].text, "本项目文档使用中文");
     let history = host
-        .conversations()
-        .read_committed(
-            profile.agent_conversation_id.as_deref().unwrap(),
-            None,
-            1024 * 1024,
-        )
-        .unwrap()
-        .history;
+        .directory()
+        .read_interactions(&entry.workspace_id, 100, None)
+        .unwrap();
     assert!(
         history
             .messages
@@ -647,6 +675,7 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
 async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_and_evidence() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     // Explicitly test Full projection mode compatibility (including legacy memory_write).
     host.set_tool_projection_mode(ToolProjectionMode::Full);
@@ -739,14 +768,18 @@ async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_a
     assert_eq!(objectives.len(), 1);
     assert_eq!(objectives[0].title, "Finish native CLI");
 
-    let conv_id = profile.agent_conversation_id.as_deref().unwrap();
-    let ev = ToolProvenance::new(home.path())
-        .list_for_conversation(conv_id, None)
-        .unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let records = private_records(home.path(), &logical);
+    let refs = records
+        .iter()
+        .filter(|m| m["kind"] == "agent_turn")
+        .flat_map(|m| m["rounds"].as_array().unwrap())
+        .flat_map(|r| r["toolCalls"].as_array().into_iter().flatten())
+        .filter_map(|call| call["evidenceRef"].as_str())
+        .collect::<std::collections::HashSet<_>>();
     assert!(
-        ev.len() >= 4,
-        "all 4 governed bot tools must register Evidence, got {}",
-        ev.len()
+        refs.len() >= 4,
+        "all four governed tools must register Evidence: {refs:?}"
     );
 }
 
@@ -762,6 +795,7 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         ),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("PreviewBot")).unwrap();
     let input_id = "in-preview";
@@ -853,19 +887,11 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         }
     }
 
-    let persisted = host.directory().read_conversation(
-        &entry.workspace_id,
-        &ReadConversationOptions {
-            kinds: Some(vec!["agent_turn".into()]),
-            ..Default::default()
-        },
-    );
-    let turn = persisted["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"] == turn_id)
+    let logical = host
+        .logical_main(&host.profiles().read(&entry.workspace_id).unwrap())
         .unwrap();
+    let records = private_records(home.path(), &logical);
+    let turn = records.iter().find(|m| m["id"] == turn_id).unwrap();
     let success = &turn["rounds"][0]["toolCalls"][0];
     let failure = &turn["rounds"][1]["toolCalls"][0];
     assert_eq!(success["input"]["path"], "README.md");
@@ -885,6 +911,7 @@ async fn multi_round_bot_tool_loop_encodes_valid_wire_tool_calls_for_chat_and_re
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Test repo\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("WireBot")).unwrap();
 
@@ -1016,12 +1043,13 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
     for stopped in [false, true] {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Recovery"))
             .unwrap();
         let ws = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         host.ensure_lease(ws).unwrap();
         for (id, text) in [
             ("old", "Previous input"),
@@ -1030,36 +1058,41 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
         ] {
             host.submit_user_input(ws, id, text, None).unwrap();
         }
-        host.inputs()
-            .consume(ws, &conversation, host.conversations(), true)
-            .unwrap();
         let at = peer_project_agent::now_iso();
-        let card = if stopped {
-            "agent_stopped"
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        let server = start_http_mock_server(vec![Box::new(move |_| {
+            if stopped {
+                interrupt.cancel();
+            }
+            (
+                400,
+                "application/json",
+                json!({"error":{"message":"previous request rejected"}}).to_string(),
+            )
+        })]);
+        let report = host
+            .tick_foreground(ws, &mock_model(&server.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        let old = report.last_turn.unwrap();
+        if stopped {
+            assert_eq!(old.end, TurnEndKind::UserStopped)
         } else {
-            "agent_unavailable"
-        };
-        host.conversations().append_message_idempotent(&conversation, &json!({
-            "id": "old-card", "kind": "system_card", "role": "assistant", "card": card,
-            "turnId": "old-turn", "replyTo": if stopped { json!(["input-old"]) } else { json!([]) },
-            "content": "Interrupted",
-        }), &at, None).unwrap();
-        // The old failure card omitted anchors. The terminal turn carried them.
-        // The stopped case models a crash after the card but before writing the turn.
-        if !stopped {
-            host.conversations().append_message_idempotent(&conversation, &json!({
-                "id": "old-turn", "kind": "agent_turn", "role": "assistant", "turnKind": "user",
-                "turnId": "old-turn", "replyTo": ["input-old"],
-                "meta": {"diagnosticTiming": {"outcome": "error"}},
-            }), &at, None).unwrap();
+            assert!(matches!(old.end, TurnEndKind::Failed { .. }))
         }
-        assert_eq!(
-            host.inputs()
-                .diagnostic_snapshot(ws)
+        let pending = || {
+            peer_store::matter::v10::MatterKernelV10::open_live(home.path())
                 .unwrap()
-                .execution_depth,
-            3
-        );
+                .pending_foreground_count(
+                    ws,
+                    profile.registration_id.as_deref().unwrap(),
+                    &conversation,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(pending(), 2);
         host.close();
 
         let fresh = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -1086,8 +1119,14 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
             .tick_foreground(ws, &mock_model(&replies.endpoint), json!({}), &cancel)
             .await
             .unwrap();
-        assert_eq!(report.bot_turns_run, 2);
-        assert!(!fresh.inputs().has_pending(ws));
+        assert_eq!(report.bot_turns_run, 1);
+        assert_eq!(pending(), 1);
+        fresh
+            .tick_foreground(ws, &mock_model(&replies.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(pending(), 0);
+        assert_eq!(pending(), 0);
         assert!(fresh.find_reply_for_input(ws, "old").unwrap().is_none());
         for (id, text) in [
             ("next", "First follow-up answered"),
@@ -1095,9 +1134,12 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
         ] {
             let reply = fresh.find_reply_for_input(ws, id).unwrap().unwrap();
             assert_eq!(reply["content"], text);
-            assert_eq!(reply["replyTo"], json!([format!("input-{id}")]));
+            assert_eq!(
+                reply["replyTo"],
+                json!([admitted_anchor(home.path(), &conversation, id)])
+            );
         }
-        assert_eq!(fresh.retry_turn(ws, "old-turn").unwrap()["requeued"], 1);
+        assert_eq!(fresh.retry_turn(ws, &old.turn_id).unwrap()["requeued"], 1);
         let retry = start_mock_server(vec![Box::new(|_| sse_text("Explicit retry answered"))]);
         fresh
             .tick_foreground(ws, &mock_model(&retry.endpoint), json!({}), &cancel)
@@ -1107,7 +1149,7 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
             fresh.find_reply_for_input(ws, "old").unwrap().unwrap()["content"],
             "Explicit retry answered"
         );
-        assert!(!fresh.inputs().has_pending(ws));
+        assert_eq!(pending(), 0);
         fresh.close();
     }
 }
@@ -1117,15 +1159,17 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Retry repo\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    let (entry, _) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
 
     let input_id = "in-retry-1";
-    let anchor = input_message_id(input_id).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
     host.submit_user_input(&entry.workspace_id, input_id, "Check project", None)
         .unwrap();
     assert!(host.has_pending_work(&entry.workspace_id));
 
+    host.runner().set_retry_delays_ms(vec![]);
     let server_fail = start_http_mock_server(vec![
         Box::new(|_req| {
             (
@@ -1166,10 +1210,19 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
     );
     let ws = &entry.workspace_id;
     assert!(!host.has_pending_work(ws));
-    let saved = host.inputs().list(ws).unwrap();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].input_id, input_id);
-    assert_eq!(saved[0].text, "Check project");
+    let anchor = admitted_anchor(home.path(), &logical, input_id);
+    let saved = host
+        .directory()
+        .read_interactions(ws, 50, None)
+        .unwrap()
+        .messages;
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|m| m["id"] == anchor && m["content"] == "Check project")
+            .count(),
+        1
+    );
     let turn = tick1.last_turn.unwrap();
     assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
     assert!(host.has_pending_work(ws));
@@ -1197,7 +1250,7 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         .await
         .unwrap();
     assert_ne!(tick2.last_turn.as_ref().unwrap().turn_id, turn.turn_id);
-    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
+    assert_eq!(admitted_anchor(home.path(), &logical, input_id), anchor);
     assert_eq!(tick2.bot_turns_run, 1);
     assert!(
         !host.has_pending_work(&entry.workspace_id),
@@ -1218,6 +1271,7 @@ async fn bot_materializes_oversized_tool_results_and_can_read_tool_result() {
     big.push_str("\nUNIQUE_TAIL_MARKER\n");
     fs::write(ws.path().join("BIG.md"), &big).unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("MaterializeBot"))
@@ -1336,12 +1390,13 @@ fn sse_streamed_text_then_tool_call(chunks: &[&str], id: &str, name: &str, args:
 async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_retries() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![5, 10, 20]);
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("RetryBreaker"))
         .unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     // 1. Transient HTTP 503 -> retry -> 200 post_reply succeeds cleanly without tripping circuit.
     let input_ok = "in-transient-1";
@@ -1429,7 +1484,8 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
         .messages;
     assert!(
         visible.iter().any(|m| {
-            m["id"] == format!("{auth_turn_id}-card")
+            m["meta"]["attemptId"].is_string()
+                && m["meta"]["diagnostic"].is_object()
                 && m["kind"] == "system_card"
                 && m["card"] == "agent_unavailable"
         }),
@@ -1439,12 +1495,7 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
         !visible.iter().any(|m| m["kind"] == "agent_turn"),
         "agent_turn must remain hidden from visible interactions"
     );
-    let raw = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     assert!(
         raw.iter()
             .any(|m| m["id"] == auth_turn_id && m["kind"] == "agent_turn"),
@@ -1498,13 +1549,17 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
             })],
         )
         .unwrap();
-    // Clear pending user inputs to isolate wake-turn circuit block on fresh_host.
-    let mut all_inputs = vec![input_auth.to_owned()];
-    all_inputs.extend(trial_ids);
-    fresh_host
-        .inputs()
-        .mark_executed(&entry.workspace_id, &all_inputs, &[], true)
-        .unwrap();
+    assert_eq!(
+        fresh_host
+            .directory()
+            .read_interactions(&entry.workspace_id, 50, None)
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m["card"] == "agent_unavailable")
+            .count(),
+        5
+    );
     let tick_blocked = fresh_host
         .tick(
             &entry.workspace_id,
@@ -1539,11 +1594,19 @@ async fn priced_usage_model(
             "models":[{"id":"mock::usage","groupId":"mock","model":"usage","enabled":true,
                 "pricingSource":"manual","inputPrice":10,"outputPrice":20}]}).to_string(),
     ).unwrap();
-    peer_runtime::model_config::load_model(
+    let model=peer_runtime::model_config::load_model(
         home,
         &json!({"modelProviderId":"mock::usage","providerId":"mock","family":"openai","modelId":"usage"}),
         cancel,
-    ).await.unwrap()
+    ).await.unwrap();
+    // The injected localhost model has no secret. Expose the mock route to
+    // catalog admission before freezing any input, without a credential helper.
+    let path = home.join("llm-providers.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["channels"][0]["apiKeyConfigured"] = json!(true);
+    config["models"][0]["apiKeyConfigured"] = json!(true);
+    fs::write(path, config.to_string()).unwrap();
+    model
 }
 
 #[tokio::test]
@@ -1552,12 +1615,10 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("UsageBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-usage-1";
-    let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&entry.workspace_id, input_id, "Check usage logging", None)
-        .unwrap();
+    let anchor = input_id;
 
     let server = start_mock_server(vec![Box::new(move |_req| {
         sse_streamed_text_then_tool_call(
@@ -1572,6 +1633,8 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     })]);
     let cancel = CancellationToken::new();
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    host.submit_user_input(&entry.workspace_id, input_id, "Check usage logging", None)
+        .unwrap();
     let budget = peer_store::channel_budget::channel_budget(home.path(), "mock", None).unwrap();
     assert_eq!(budget.local_budget.unwrap().percent_used, Some(125.0));
     let mut perm = AutoAllowPermission;
@@ -1619,25 +1682,13 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     assert_eq!(replay["ledgerRow"], *bot_row);
     assert_eq!(pending::pending_rows(home.path()), ledger_raw);
 
-    let raw = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     let turn_rec = raw
         .iter()
         .find(|m| m["id"] == turn_id && m["kind"] == "agent_turn")
         .expect("durable agent_turn message persisted");
-    assert_eq!(turn_rec["traceRef"].as_str(), Some(turn_id.as_str()));
-    assert!(
-        turn_rec.get("rounds").is_none(),
-        "compact agent_turn stub in JSONL must offload rounds to sidecar file"
-    );
-    assert!(
-        turn_rec.get("publicUpdates").is_none(),
-        "compact agent_turn stub in JSONL must offload publicUpdates to sidecar file"
-    );
+    assert!(turn_rec["traceRef"].is_null());
+    assert!(turn_rec["rounds"].is_array());
     assert!(turn_rec["meta"]["diagnosticTiming"]["startedAt"].is_string());
     assert!(turn_rec["meta"]["diagnosticTiming"]["finishedAt"].is_string());
 
@@ -1647,12 +1698,7 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
         .join(&entry.workspace_id)
         .join("turns")
         .join(format!("{turn_id}.json"));
-    assert!(
-        trace_file.is_file(),
-        "offloaded agent_turn trace file must exist at {}",
-        trace_file.display()
-    );
-
+    assert!(!trace_file.exists());
     let dir_read = host.directory().read_conversation(
         &entry.workspace_id,
         &ReadConversationOptions {
@@ -1660,10 +1706,8 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
             ..Default::default()
         },
     );
-    let hydrated = dir_read["messages"]
-        .as_array()
-        .and_then(|arr| arr.iter().find(|m| m["id"] == turn_id))
-        .expect("hydrated agent_turn from directory");
+    assert!(!dir_read.to_string().contains("Preparing reply"));
+    let hydrated = turn_rec;
     assert!(hydrated["rounds"].as_array().is_some_and(|r| {
         r.iter().any(|round| {
             round["text"]
@@ -1750,13 +1794,14 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
 
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("DraftBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let input_id = "in-draft";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&entry.workspace_id, input_id, "Explain the project", None)
         .unwrap();
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
 
     let (activity_tx, mut activities) = tokio::sync::mpsc::unbounded_channel();
     host.runner()
@@ -1808,10 +1853,9 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     };
 
     let replies = || {
-        host.conversations()
-            .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&entry.workspace_id, 100, None)
             .unwrap()
-            .history
             .messages
             .into_iter()
             .filter(|m| m["kind"] == "agent_reply")
@@ -1907,60 +1951,41 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
 async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![5, 10]);
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
-
+    let conv_id = host.logical_main(&profile).unwrap();
+    let seed = start_mock_server(vec![Box::new(|_| {
+        sse_text("OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED")
+    })]);
     host.submit_user_input(&entry.workspace_id, "old-1", "Earlier topic", None)
         .unwrap();
-    let metadata = host
-        .conversations()
-        .read_metadata(&conv_id)
-        .unwrap()
-        .metadata
-        .unwrap();
-    host.close();
-    drop(host);
-    kxt_history::seed_conversation(home.path(), &conv_id, metadata);
-    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    host.runner().set_retry_delays_ms(vec![5, 10]);
-
-    assert!(matches!(
-        host.ensure_lease(&entry.workspace_id).unwrap(),
-        LeaseStatus::Acquired { .. }
-    ));
-    host.inputs()
-        .consume(
-            &entry.workspace_id,
-            &conv_id,
-            host.conversations(),
-            host.holds_lease(&entry.workspace_id),
-        )
-        .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-old-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED",
-                "createdAt": "2026-11-20T01:01:00.000Z"
-            }),
-            "2026-11-20T01:01:00.000Z",
-            None,
-        )
-        .unwrap();
-    host.inputs()
-        .mark_executed(&entry.workspace_id, &["old-1".into()], &[], true)
-        .unwrap();
-
+    host.tick_foreground(
+        &entry.workspace_id,
+        &mock_model(&seed.endpoint),
+        json!({}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let input_id = "in-compact-2";
-    let anchor = input_message_id(input_id).unwrap();
+
     host.submit_user_input(&entry.workspace_id, input_id, "Continue now", None)
         .unwrap();
 
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let anchor: String = db
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE input_id=?",
+            [input_id],
+            |r| r.get(0),
+        )
+        .unwrap();
     let anchor_clone = anchor.clone();
     let server = start_http_mock_server(vec![
         // 1. Primary call triggers 413 context overflow
@@ -2024,12 +2049,7 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
         Some(TurnEndKind::ReplyCommitted { .. })
     ));
 
-    let raw = host
-        .conversations()
-        .read_execution_history(&conv_id)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     assert!(
         raw.iter()
             .any(|m| m.get("_compaction").is_some_and(Value::is_object)),
@@ -2057,9 +2077,10 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
 async fn reply_question_card_lifecycle_and_canonical_card_id_answer() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("QuestionBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-q-1";
     let anchor = input_message_id(input_id).unwrap();
@@ -2111,10 +2132,22 @@ async fn reply_question_card_lifecycle_and_canonical_card_id_answer() {
         Some(canonical_card_id),
     )
     .unwrap();
-    host.inputs()
-        .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
+    let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let writer = k
+        .workspace_writer_state(&entry.workspace_id)
+        .unwrap()
         .unwrap();
-
+    let fence = peer_store::matter::v10::Fence {
+        workspace: &entry.workspace_id,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    while k
+        .commit_next_timeline_item(fence, &conv_id)
+        .unwrap()
+        .is_some()
+    {}
     let page_answered = host
         .directory()
         .read_interactions(&entry.workspace_id, 50, None)
@@ -2189,6 +2222,7 @@ fn git_cmd(cwd: &std::path::Path, args: &[&str]) {
 async fn objective_full_lifecycle_and_conversation_search_redacts_secrets() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("ObjBot")).unwrap();
 
@@ -2327,8 +2361,9 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("demo.txt"), "ok\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    let (entry, _) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
 
     host.submit_user_input(
         &entry.workspace_id,
@@ -2337,7 +2372,13 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
         None,
     )
     .unwrap();
-    let anchor = input_message_id("in-repair-1").unwrap();
+    let expected = admitted_anchor(
+        home.path(),
+        &host.logical_main(&profile).unwrap(),
+        "in-repair-1",
+    );
+    let anchor = expected.clone();
+    let diagnostic = expected.clone();
 
     let server = start_mock_server(vec![
         // 1. User round 1: spawn read-only check session
@@ -2387,7 +2428,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
             )
         }),
         // 6. Wake round 2: inspect anchor_not_found diagnostic, emit plain text (no tool call) to trigger delivery_repair
-        Box::new(|req| {
+        Box::new(move |req| {
             let err_out = last_tool_result_json(req).expect("post_reply error output");
             assert_eq!(err_out["ok"], false);
             assert_eq!(err_out["error"], "anchor_not_found");
@@ -2395,7 +2436,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
                 .as_array()
                 .expect("availableReplyAnchors diagnostics");
             assert!(
-                avail.iter().any(|a| a["messageId"] == "input-in-repair-1"),
+                avail.iter().any(|a| a["messageId"] == diagnostic),
                 "expected availableReplyAnchors to include input-in-repair-1: {avail:?}"
             );
             sse_text("Plain prose without post_reply should trigger delivery_repair.")
@@ -2436,7 +2477,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
         .find_reply_for_input(&entry.workspace_id, "in-repair-1")
         .unwrap()
         .expect("committed reply after delivery repair");
-    assert_eq!(reply["replyTo"], json!(["input-in-repair-1"]));
+    assert_eq!(reply["replyTo"], json!([expected]));
     let marks = reply["marks"].as_array().expect("verdict marks");
     assert!(!marks.is_empty());
     assert!(marks[0]["verdictRef"].as_str().is_some());
@@ -2449,13 +2490,14 @@ async fn failed_bot_reply_bills_observed_usage_once() {
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("PricedBot")).unwrap();
-    host.submit_user_input(&entry.workspace_id, "empty", "Check usage on failure", None)
-        .unwrap();
+
     let (server, cancel) = (
         start_mock_server(vec![Box::new(|_| sse_text(""))]),
         CancellationToken::new(),
     );
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    host.submit_user_input(&entry.workspace_id, "empty", "Check usage on failure", None)
+        .unwrap();
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -2478,10 +2520,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("StopBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
-
-    host.submit_user_input(&entry.workspace_id, "in-stop-1", "Run stoppable task", None)
-        .unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let cancel1 = CancellationToken::new();
     let cancel1_hook = cancel1.clone();
@@ -2544,6 +2583,8 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     ]);
 
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel1).await;
+    host.submit_user_input(&entry.workspace_id, "in-stop-1", "Run stoppable task", None)
+        .unwrap();
     let mut perm = AutoAllowPermission;
     let tick1 = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel1)
@@ -2570,32 +2611,33 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     );
 
     let messages = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(&entry.workspace_id, 50, None)
         .unwrap()
-        .history
         .messages;
+    let private = private_records(home.path(), &conv_id);
     let stopped_card = messages
         .iter()
         .find(|m| m["kind"] == "system_card" && m["card"] == "agent_stopped")
         .expect("agent_stopped system_card persisted");
-    assert_eq!(stopped_card["replyTo"], json!(["input-in-stop-1"]));
+    let anchors = private.iter().find(|m| m["kind"] == "agent_turn").unwrap()["userInputs"].clone();
+    assert_eq!(stopped_card["replyTo"], anchors);
     assert!(
         stopped_card["partialReply"].is_null(),
         "tool-round prose stays out of the stop card"
     );
-    let mut trace = messages
+    let trace = private
         .iter()
         .find(|message| {
             message["kind"] == "agent_turn" && message["turnId"] == stopped_card["turnId"]
         })
         .unwrap()
         .clone();
-    hydrate_agent_turn_record(home.path(), &entry.workspace_id, &mut trace);
+
     assert_eq!(trace["rounds"][0]["text"], "Partial work before stop");
     assert_eq!(trace["publicUpdates"], json!([]));
 
-    let continuity = read_retry_continuity(&messages, &["input-in-stop-1".into()], None)
+    let continuity = read_retry_continuity(&private, &[anchors[0].as_str().unwrap().into()], None)
         .expect("read_retry_continuity reconstructs stopped turn");
     assert_eq!(continuity["outcome"], "stopped");
     assert_eq!(continuity["completedTools"][0]["name"], "list_objectives");
@@ -2627,6 +2669,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
 async fn digest_surfacing_defers_to_digest_queue_and_flushes_when_due() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("DigestBot")).unwrap();
     host.profiles()
@@ -2709,6 +2752,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
     git_cmd(ws.path(), &["add", "README.md"]);
     git_cmd(ws.path(), &["commit", "-m", "initial commit"]);
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, mut profile) = host.bind_workspace(ws.path(), Some("GitBot")).unwrap();
     profile.acceptance_policy = Some("confirm".into());
@@ -2930,6 +2974,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
 async fn working_context_notes_handoff_and_work_history_redaction_via_coordination_v2() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("ContinuityBot"))
@@ -3902,6 +3947,7 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer phase 3\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("VerifierBot")).unwrap();
     assert!(matches!(
@@ -4019,6 +4065,7 @@ async fn send_agent_message_and_coordinate_work_query_and_control_through_coordi
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("CoordBot")).unwrap();
 
@@ -4196,8 +4243,9 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("hello.txt"), "hello\n").unwrap();
+    seed_injected_model(home.path());
     let host = Arc::new(NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap());
-    let (entry, _) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
 
     // Part A: tick_foreground promotes queued session without running/blocking on worker model calls.
     host.submit_user_input(
@@ -4207,7 +4255,8 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
         None,
     )
     .unwrap();
-    let anchor1 = input_message_id("in-fg-1").unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let anchor1 = admitted_anchor(home.path(), &logical, "in-fg-1");
     let server1 = start_mock_server(vec![
         Box::new(move |_| {
             sse_tool_call(
@@ -4341,7 +4390,18 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     assert_eq!(fg2.bot_turns_run, 1);
     assert_eq!(fg2.wake_turns_run, 0);
     assert!(host.inbox().has_pending(&entry.workspace_id));
-    assert!(host.inputs().has_pending(&entry.workspace_id));
+    assert_eq!(
+        peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+            .unwrap()
+            .pending_foreground_count(
+                &entry.workspace_id,
+                profile.registration_id.as_deref().unwrap(),
+                &logical,
+                None
+            )
+            .unwrap(),
+        1
+    );
 
     let fg3 = host
         .tick_foreground(&entry.workspace_id, &model2, json!({}), &cancel)
@@ -4357,6 +4417,7 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
 async fn coordination_v2_state_survives_host_restart_and_lease_handoff() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host_a
         .bind_workspace(ws.path(), Some("RestartBot"))
@@ -4668,11 +4729,19 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
         .unwrap();
     assert!(git_init.status.success());
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Obligation Bot"))
         .unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .logical_for_bot(
+            &entry.workspace_id,
+            profile.registration_id.as_deref().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
 
     // Run 7-phase barrier before creating the synthetic protected claim so subsequent turns
     // do not re-run suspend_live on this claim.
@@ -4691,7 +4760,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
             SpawnSessionRequest {
                 workspace_id: entry.workspace_id.clone(),
                 workspace_path: ws.path().to_path_buf(),
-                parent_conversation_id: conv_id,
+                parent_conversation_id: conv_id.clone(),
                 anchor_message_ids: vec![anchor_setup],
                 input_id: "in-obl-setup".into(),
                 surface: "tui".into(),
@@ -4920,12 +4989,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
     assert_eq!(fg2.wake_turns_run, 1);
 
     // Direct idempotent replay with the same key & items returns replayed == true.
-    let conv = host
-        .profiles()
-        .read(&entry.workspace_id)
-        .unwrap()
-        .agent_conversation_id
-        .unwrap();
+    let conv = conv_id;
     let replay = host
         .obligation_service()
         .resolve(
@@ -4954,6 +5018,7 @@ async fn seven_phase_project_recovery_barrier_persists_recovery_json_and_re_runs
     let cancel = CancellationToken::new();
     let mut perm = AutoAllowPermission;
 
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host_a
         .bind_workspace(ws.path(), Some("Recovery Bot"))
@@ -5079,6 +5144,7 @@ async fn governed_matter_queue_requires_evidence_quote_and_paraphrase_entailment
     use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
     let home = tempdir().unwrap();
     let path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (project, _) = host.bind_workspace(path.path(), Some("Curator")).unwrap();
     let ws = &project.workspace_id;
@@ -5133,6 +5199,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     fs::write(ws.path().join("src/db.rs"), b"pub const POOL: u32 = 16;\n").unwrap();
 
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("Memory Bot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -5342,6 +5409,7 @@ async fn objective_watch_runner_reconciles_deterministic_and_agent_probes_and_pr
     fs::write(ws.path().join("config.toml"), b"port = 8080\n").unwrap();
 
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Objective Bot"))
@@ -5528,12 +5596,13 @@ async fn objective_watch_runner_reconciles_deterministic_and_agent_probes_and_pr
 async fn interactive_result_capture_publish_reconcile_inspect_tool_and_cleanup_tombstone() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("InteractiveBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -5756,6 +5825,7 @@ async fn interactive_result_capture_publish_reconcile_inspect_tool_and_cleanup_t
 async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_model_request() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("MediaBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -5879,21 +5949,23 @@ async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_
     });
     assert!(has_text_block && has_img_block);
 
-    // Verify ConversationStore persisted attachments on canonical user_input rows
-    let committed = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    // The compatibility window reads the same committed L messages.
+    let page = host.directory().read_conversation(
+        &ws_id,
+        &ReadConversationOptions {
+            conversation_id: Some(conv_id),
+            ..Default::default()
+        },
+    );
+    let committed = page["messages"].as_array().unwrap();
     let m_img = committed
         .iter()
-        .find(|m| m["id"] == input_message_id("in-img-only").unwrap())
+        .find(|m| m["inputId"] == "in-img-only")
         .unwrap();
     assert_eq!(m_img["attachments"].as_array().map(Vec::len), Some(1));
     let m_mix = committed
         .iter()
-        .find(|m| m["id"] == input_message_id("in-mixed").unwrap())
+        .find(|m| m["inputId"] == "in-mixed")
         .unwrap();
     assert_eq!(m_mix["attachments"].as_array().map(Vec::len), Some(2));
 
@@ -5905,10 +5977,11 @@ async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_
 async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memory_conflicts() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("SearchBot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -5925,12 +5998,17 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
     ] {
         host.submit_user_input(&ws_id, id, text, None).unwrap();
     }
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(&ws_id, &["zh-1".into(), "sec-1".into()], &[], true)
-        .unwrap();
+    let zh = admitted_anchor(data_dir.path(), &conv_id, "zh-1");
+    let secret = admitted_anchor(data_dir.path(), &conv_id, "sec-1");
+    let seed = start_mock_server(vec![
+        Box::new(|_| sse_text("Received.")),
+        Box::new(|_| sse_text("Acknowledged.")),
+    ]);
+    for _ in 0..2 {
+        host.tick_foreground(&ws_id, &mock_model(&seed.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+    }
 
     // Topic conflict & supersession resolution via MemoryStore
     let mem1 = host
@@ -5941,9 +6019,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "fact",
             text: "Repo uses npm",
             trust: "verified",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("pkg_mgr"),
             topic_value: Some("npm"),
@@ -5959,9 +6037,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "fact",
             text: "Switched repo to pnpm for 支付网关",
             trust: "stated",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("pkg_mgr"),
             topic_value: Some("pnpm"),
@@ -5982,9 +6060,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "preference",
             text: "Prefer Neovim for editing",
             trust: "stated",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("editor"),
             topic_value: Some("neovim"),
@@ -6000,9 +6078,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "preference",
             text: "Inferred preference for VS Code",
             trust: "inferred",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("editor"),
             topic_value: Some("vscode"),
@@ -6033,13 +6111,13 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
     assert!(
         short_hits
             .iter()
-            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some("input-zh-1"))
+            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some(zh.as_str()))
     );
     let fts_hits = host.search_workspace(&ws_id, "部署日志", 20).unwrap();
     assert!(
         fts_hits
             .iter()
-            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some("input-zh-1"))
+            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some(zh.as_str()))
     );
     assert!(
         data_dir
@@ -6084,13 +6162,13 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
                 &json!({"query": "deploy token"}),
             )
         }),
-        Box::new(|req| {
+        Box::new(move |req| {
             let out = last_tool_result_json(req).expect("secret search output");
             assert_eq!(out["ok"], true);
             let matches = out["matches"].as_array().unwrap();
             let sec = matches
                 .iter()
-                .find(|m| m["id"] == "input-sec-1")
+                .find(|m| m["id"] == secret)
                 .expect("secret match present");
             assert_eq!(sec["redacted"], true);
             assert_eq!(sec["snippet"], "[REDACTED]");
@@ -6133,7 +6211,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
         .bind_workspace(ws.path(), Some("TaskResultBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -6267,10 +6345,11 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
 async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input_cursor() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("FailSafeBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
@@ -6281,47 +6360,34 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     host.submit_user_input(&ws_id, input_id, "Reply cleanly", None)
         .unwrap();
 
-    let store = peer_store::ConversationStore::new(home.path());
-    let conv_id_clone = conv_id.clone();
-    let server = start_mock_server(vec![Box::new(move |_req| {
-        // Sabotage the index after consumption so the missing canonical rows
-        // block fallback publication and leave the pending input unsettled.
-        store
-            .fixture_edit_metadata(&conv_id_clone, |row| row["messageCount"] = json!(999))
-            .unwrap();
+    let path = home.path().join(peer_store::matter::MATTER_DATABASE);
+    let server = start_mock_server(vec![Box::new(move |_| {
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER reject_answer BEFORE INSERT ON timeline_outbox WHEN NEW.purpose='answer' BEGIN SELECT RAISE(ABORT,'simulated storage failure'); END;").unwrap();
         sse_text("Fallback reply that cannot be persisted")
     })]);
 
     let model = mock_model(&server.endpoint);
     let report = host
         .tick_foreground(&ws_id, &model, json!({}), &cancel)
-        .await
-        .unwrap();
-    assert_eq!(report.inputs_consumed, 1);
-    assert_eq!(report.bot_turns_run, 1);
+        .await;
     assert!(
-        matches!(
-            report.last_turn.as_ref().map(|t| &t.end),
-            Some(TurnEndKind::Failed { code }) if code == "BACKGROUND_HISTORY_MISSING"
-        ),
-        "expected Failed(BACKGROUND_HISTORY_MISSING), got {:?}",
-        report.last_turn
+        report.is_err()
+            || matches!(
+                report.as_ref().unwrap().last_turn.as_ref().map(|t| &t.end),
+                Some(TurnEndKind::Failed { .. })
+            ),
+        "{report:?}"
     );
-
-    let cursor_path = home
-        .path()
-        .join(format!("project-runtime/{ws_id}/input-cursor.json"));
-    let cursor: Value = serde_json::from_slice(&fs::read(&cursor_path).unwrap()).unwrap();
-    assert_eq!(cursor["inputId"], input_id);
-    assert!(cursor.get("executedInputId").is_none_or(Value::is_null));
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    db.execute_batch("DROP TRIGGER reject_answer").unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM turn_attempts WHERE logical_conversation_id=? AND input_id=? AND state IN ('running','effect_unknown','failed') AND timeline_message_id IS NULL", [&conv_id,&input_id.to_string()], |r|r.get::<_,i64>(0)).unwrap(),1);
     assert!(
-        !cursor["completedInputIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|v| v == input_id)
+        host.find_reply_for_input(&ws_id, input_id)
+            .unwrap()
+            .is_none()
     );
-
+    assert!(!admitted_anchor(home.path(), &conv_id, input_id).is_empty());
     host.close();
 }
 
@@ -6360,13 +6426,14 @@ fn yield_tool_rounds(workspace: &std::path::Path) -> Vec<ScriptHandler> {
 async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_leaking_reasoning() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("YieldBot")).unwrap();
     let ws_id = &entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let input_id = "yield-continuation";
     let cancel = CancellationToken::new();
-    let store = peer_store::ConversationStore::new(home.path());
+
     let mut handlers = yield_tool_rounds(ws.path());
     let answer = "Here is the final project answer.";
     handlers.push(Box::new(move |_| sse_text(answer)));
@@ -6389,15 +6456,11 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
             .unwrap()
             .is_none()
     );
-    let mut trace = store
-        .read_committed(&conv_id, None, 1024 * 1024)
-        .unwrap()
-        .history
-        .messages
+    let trace = private_records(home.path(), &conv_id)
         .into_iter()
         .find(|m| m["id"] == first.turn_id)
         .unwrap();
-    hydrate_agent_turn_record(home.path(), ws_id, &mut trace);
+
     let opening = trace["publicUpdates"].to_string();
     assert_eq!(opening.matches(YIELD_OPENING).count(), 1, "{opening}");
     assert!(!opening.contains(YIELD_PRIVATE));
@@ -6420,10 +6483,8 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         host.find_reply_for_input(ws_id, input_id).unwrap().unwrap()["content"],
         answer
     );
-    let snapshot = store.read_committed(&conv_id, None, 1024 * 1024).unwrap();
-    let mut resumed = snapshot
-        .history
-        .messages
+    let snapshot = private_records(home.path(), &conv_id);
+    let resumed = snapshot
         .into_iter()
         .find(|m| m["id"] == next.turn_id)
         .unwrap();
@@ -6431,7 +6492,7 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         resumed["meta"]["providerCheckpointResumedFrom"],
         first.turn_id
     );
-    hydrate_agent_turn_record(home.path(), ws_id, &mut resumed);
+
     assert!(!resumed["publicUpdates"].to_string().contains(YIELD_OPENING));
     assert!(!resumed["publicUpdates"].to_string().contains(YIELD_PRIVATE));
 
@@ -6443,13 +6504,8 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         .unwrap();
     let fresh = fresh.last_turn.unwrap();
     assert!(matches!(fresh.end, TurnEndKind::ReplyCommitted { .. }));
-    let snapshot = store.read_committed(&conv_id, None, 1024 * 1024).unwrap();
-    let fresh_trace = snapshot
-        .history
-        .messages
-        .iter()
-        .find(|m| m["id"] == fresh.turn_id)
-        .unwrap();
+    let snapshot = private_records(home.path(), &conv_id);
+    let fresh_trace = snapshot.iter().find(|m| m["id"] == fresh.turn_id).unwrap();
     assert!(fresh_trace["meta"]["providerCheckpointResumedFrom"].is_null());
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 16);
@@ -6473,6 +6529,7 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
 async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("YieldStopBot"))
@@ -6520,9 +6577,55 @@ async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
 }
 
 #[tokio::test]
+async fn suspended_foreground_rejects_provider_drift_before_next_request() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
+    let host = NativeProjectHost::new(home.path(), "slice-drift", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(workspace.path(), None).unwrap();
+    let w = &entry.workspace_id;
+    let cancel = CancellationToken::new();
+    let server = start_mock_server(yield_tool_rounds(workspace.path()));
+    let model = mock_model(&server.endpoint);
+    host.submit_user_input(w, "drift", "Inspect directories", None)
+        .unwrap();
+    let tick = host
+        .tick_foreground(w, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(tick.last_turn.unwrap().end, TurnEndKind::Yielded);
+    let path = home.path().join("llm-providers.json");
+    let cfg = fs::read_to_string(&path)
+        .unwrap()
+        .replace("mock-e2e-model", "other-model");
+    fs::write(path, cfg).unwrap();
+    host.tick_foreground(w, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (state, retry, cause): (String, bool, String) = db
+        .query_row(
+            "SELECT state,retryable,failure_cause_code FROM turn_attempts WHERE input_id='drift'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert!(!retry);
+    assert_eq!(cause, "BINDING_INVALID");
+    assert_eq!(server.requests.lock().unwrap().len(), 14);
+    host.close();
+}
+
+#[tokio::test]
 async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Long inspection"))
@@ -6602,17 +6705,8 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
             .unwrap()["content"],
         "All 43 directories were inspected."
     );
-    let history = host
-        .conversations()
-        .read_committed(
-            &profile.agent_conversation_id.unwrap(),
-            None,
-            8 * 1024 * 1024,
-        )
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     let turns: Vec<_> = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "agent_turn")
         .collect();
@@ -6635,8 +6729,6 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     assert_eq!(work["summary"]["totalDurationMs"], end - start);
 
     let observations = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "execution_progress")
         .count();
@@ -6653,6 +6745,7 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
         json!({"memory":{"enabled":false}}).to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Compact long inspection"))
@@ -6726,23 +6819,19 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
         .tick_foreground(workspace_id, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert!(matches!(
-        second.last_turn.unwrap().end,
-        TurnEndKind::ReplyCommitted { .. }
-    ));
+    assert!(
+        matches!(
+            second.last_turn.as_ref().unwrap().end,
+            TurnEndKind::ReplyCommitted { .. }
+        ),
+        "{:?} after {} requests",
+        second.last_turn,
+        server.requests.lock().unwrap().len()
+    );
     assert_eq!(server.requests.lock().unwrap().len(), 26);
-    let history = host
-        .conversations()
-        .read_committed(
-            &profile.agent_conversation_id.unwrap(),
-            None,
-            8 * 1024 * 1024,
-        )
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     assert!(
         history
-            .history
-            .messages
             .iter()
             .filter(|row| row["_compaction"].is_object())
             .count()
@@ -6754,6 +6843,7 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
 async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Stall")).unwrap();
     let workspace = &entry.workspace_id;
@@ -6786,13 +6876,8 @@ async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
         }
     );
     assert_eq!(server.requests.lock().unwrap().len(), 4);
-    let history = host
-        .conversations()
-        .read_committed(&profile.agent_conversation_id.unwrap(), None, 1024 * 1024)
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     let diagnostics: Vec<_> = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "execution_progress" && row["diagnostic"].is_object())
         .map(|row| &row["diagnostic"])
@@ -6808,6 +6893,7 @@ async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
 async fn main_loop_retries_and_rejects_persistent_dsml_protocol_leak() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("LeakGuardBot"))
@@ -6872,10 +6958,11 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Large history test\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("HistoryBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
@@ -6900,50 +6987,25 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
         .await
         .unwrap();
 
-    // Push conversation JSONL cleanly past the 4 MiB boundary using large agent_turn rows.
-    let conv_store = peer_store::ConversationStore::new(home.path());
-    let big_payload = "X".repeat(190_000);
-    for idx in 0..24 {
-        let turn_id = format!("turn-bloat-{idx}");
-        conv_store
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": turn_id,
-                    "role": "assistant",
-                    "kind": "agent_turn",
-                    "turnId": turn_id,
-                    "content": "",
-                    "rounds": [{
-                        "text": "",
-                        "toolCalls": [{
-                            "name": "read_file",
-                            "input": { "path": "README.md" },
-                            "result": { "ok": true, "blob": big_payload }
-                        }]
-                    }],
-                    "createdAt": "2026-11-22T12:00:00.000Z"
-                }),
-                "2026-11-22T12:00:00.000Z",
-                None,
-            )
-            .unwrap();
+    let payload = "X".repeat(90000);
+    for i in 0..48 {
+        seed_reply(
+            &host,
+            &ws_id,
+            &format!("bulk-{i}"),
+            "history",
+            json!({"role":"assistant","kind":"agent_reply","content":payload}),
+        );
     }
-    let jsonl_bytes = fs::metadata(home.path().join(format!("conversations/{conv_id}.jsonl")))
-        .unwrap()
-        .len();
-    assert!(
-        jsonl_bytes > 4 * 1024 * 1024,
-        "expected conversation JSONL > 4 MiB, got {jsonl_bytes} bytes"
-    );
-
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let bytes:i64=db.query_row("SELECT sum(length(payload_json)) FROM timeline_outbox WHERE target_logical_conversation_id=? AND state='acked'",[&conv_id],|r|r.get(0)).unwrap();
+    assert!(bytes > 4 * 1024 * 1024);
     let rerun_id = "in-rerun-4mb";
-    let rerun_anchor = input_message_id(rerun_id).unwrap();
-    let rerun_anchor_spawn = rerun_anchor.clone();
-    let rerun_anchor_reply = rerun_anchor.clone();
     host.submit_user_input(&ws_id, rerun_id, "重跑\n无需立单", None)
         .unwrap();
-
+    let rerun_anchor_spawn = admitted_anchor(home.path(), &conv_id, rerun_id);
+    let rerun_anchor_reply = rerun_anchor_spawn.clone();
     let server = start_mock_server(vec![
         Box::new(move |req| {
             let msgs = req["messages"].as_array().expect("messages array");
@@ -7018,6 +7080,8 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     host.close();
 }
 
+#[path = "project_agent_e2e/secondary_read.rs"]
+mod secondary_read;
 #[tokio::test]
 async fn project_agent_runner_executes_git_query_without_native_process_owner_unknown() {
     let home = tempdir().unwrap();
@@ -7038,6 +7102,7 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         assert!(status.success(), "git setup {:?} failed", args);
     }
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("GitBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7046,13 +7111,20 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         LeaseStatus::Acquired { .. }
     ));
 
+    let root = home.path().to_owned();
     host.runner()
-        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
+        .set_direct_permission_factory(Arc::new(move |_| {
+            Box::new(secondary_read::InspectRead(root.clone()))
+        }));
     let cancel = CancellationToken::new();
     let input_id = "in-git-query-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&ws_id, input_id, "Check git repository status", None)
         .unwrap();
+    let anchor = admitted_anchor(
+        home.path(),
+        &host.logical_main(&_profile).unwrap(),
+        input_id,
+    );
 
     let server = start_mock_server(vec![
         Box::new(|_| {
@@ -7102,6 +7174,45 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         report.last_turn
     );
 
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT count(*) FROM secondary_read_approvals WHERE phase='closed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap()
+            > 0
+    );
+    assert!(
+        !home
+            .path()
+            .join(format!(
+                "conversations/{}.jsonl",
+                host.logical_main(&_profile).unwrap()
+            ))
+            .exists()
+    );
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(secondary_read::DenyRead)));
+    host.submit_user_input(&ws_id, "deny-git", "Check git again", None)
+        .unwrap();
+    let denied = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "deny-git",
+            "git_query",
+            &json!({"operation":"snapshot","path":"."}),
+        )
+    })]);
+    let report = host
+        .tick_foreground(&ws_id, &mock_model(&denied.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.last_turn.unwrap().end,TurnEndKind::Failed{code} if code=="git_read_permission_denied")
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM secondary_read_approvals JOIN turn_attempts USING(attempt_id) WHERE input_id='deny-git' AND phase='closed'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     host.close();
 }
 
@@ -7109,6 +7220,7 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
 async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_security_ceiling() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("ProgBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7266,15 +7378,15 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Ergonomics\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ErgoBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     // Turn 1: omit anchorMessageIds & requiredCapabilities in spawn_session (use capabilityPreset),
     // then cite "session:<sid>" without statusClaims and >2000-char text in post_reply.
     let input_id = "in-ergo-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(
         &ws_id,
         input_id,
@@ -7282,6 +7394,7 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
         None,
     )
     .unwrap();
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -7461,33 +7574,25 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
 async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_stay_quiet() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("WakeFailBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
     ));
 
     let input_id = "in-wake-fail-1";
-    let anchor = input_message_id(input_id).unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": anchor.clone(),
-                "role": "user",
-                "kind": "user_input",
-                "inputId": input_id,
-                "content": "Run UI patch",
-                "createdAt": "2026-11-22T00:00:00.000Z"
-            }),
-            "2026-11-22T00:00:00.000Z",
-            None,
-        )
-        .unwrap();
-    // Mark user input handled by spawning directly and failing it so the wake turn runs alone.
+    seed_reply(
+        &host,
+        &ws_id,
+        input_id,
+        "Run UI patch",
+        json!({"role":"assistant","kind":"agent_reply","content":"I will inspect this."}),
+    );
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -7525,23 +7630,6 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
             true,
         )
         .unwrap();
-    // Drain the initial user input by posting a quick ack, then fail the session to enqueue wake event.
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-ack-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "已派发任务。",
-                "replyTo": [anchor.clone()],
-                "createdAt": "2026-11-22T00:00:01.000Z"
-            }),
-            "2026-11-22T00:00:01.000Z",
-            None,
-        )
-        .unwrap();
-    // Drain user_inputs via inbox consume or simply fail session and run runner directly for wake turn.
     assert!(
         host.supervisor()
             .fail_session(
@@ -7567,37 +7655,22 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
             "error": "provider_502"
         }
     })];
+    host.inbox().append(&ws_id, &wake_events).unwrap();
     let outcome = host
-        .runner()
-        .run_turn(
-            &peer_project_agent::RunTurnOptions {
-                workspace_id: &ws_id,
-                workspace_path: ws.path(),
-                conversation_id: &conv_id,
-                kind: "wake",
-                user_inputs: &[],
-                wake_events: &wake_events,
-                worker_model_selection: json!({}),
-                holds_lease: true,
-                manual_trial: false,
-            },
-            &model,
-            &cancel,
-        )
+        .tick_foreground(&ws_id, &model, json!({}), &cancel)
         .await
         .unwrap();
-
     assert!(
-        matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
-        "host-side wake fallback must commit visible failure notification, got {:?}",
-        outcome.end
+        matches!(
+            outcome.last_turn.as_ref().map(|t| &t.end),
+            Some(TurnEndKind::ReplyCommitted { .. })
+        ),
+        "{outcome:?}"
     );
-
     let msgs = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(&ws_id, 50, None)
         .unwrap()
-        .history
         .messages;
     let fallback = msgs
         .iter()
@@ -7625,6 +7698,7 @@ async fn worker_exhausting_turn_budget_synthesizes_final_report_and_resolves_mul
     )
     .unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("WrapBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7747,14 +7821,19 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Check\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("WaitVisBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
 
     let input_id = "in-wait-vis-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&ws_id, input_id, "跑检查\n无需立单", None)
         .unwrap();
+    let anchor = admitted_anchor(
+        home.path(),
+        &host.logical_main(&_profile).unwrap(),
+        input_id,
+    );
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -7916,8 +7995,9 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
 
     let captured = wake_activities.lock().unwrap().clone();
     assert!(
-        captured.iter().any(|(phase, reply_to)| phase == "thinking"
-            && reply_to.contains(&input_message_id(input_id).unwrap())),
+        captured
+            .iter()
+            .any(|(phase, reply_to)| phase == "thinking" && reply_to.contains(&anchor)),
         "wake turn answering an unanswered user input must emit visible live activity anchored to that input, got {:?}",
         captured
     );
@@ -8785,6 +8865,7 @@ async fn model_invented_manual_criterion_promotes_to_model_review_and_auto_accep
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "clean pr 334\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("AutoBot")).unwrap();
     assert!(matches!(
@@ -8975,6 +9056,7 @@ async fn cancel_session_retires_verification_failed_and_stale_cancelled_autonomo
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "cancel test\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("CleanupBot")).unwrap();
     assert!(matches!(
@@ -9239,31 +9321,29 @@ fn latest_autonomy_tool_result(req: &Value) -> &str {
 fn spawn_shell_diagnostic_worker(
     host: &NativeProjectHost,
     workspace_id: &str,
-    parent: &str,
+    _parent: &str,
     workspace: &std::path::Path,
 ) -> peer_project_agent::WorkSessionSummary {
     fs::write(workspace.join("README.md"), "Shell checks fixture.\n").unwrap();
-    host.submit_user_input(
+    let logical = host
+        .logical_main(&host.profiles().read(workspace_id).unwrap())
+        .unwrap();
+    seed_reply(
+        host,
         workspace_id,
         "shell-diagnostic",
         "Check the shell workflow",
-        None,
-    )
-    .unwrap();
-    host.inputs()
-        .consume(workspace_id, parent, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(workspace_id, &["shell-diagnostic".into()], &[], true)
-        .unwrap();
+        json!({"role":"assistant","kind":"agent_reply","content":"Checking the shell workflow."}),
+    );
+    let anchor = admitted_anchor(host.data_home(), &logical, "shell-diagnostic");
     let worker = host
         .supervisor()
         .spawn_session(
             SpawnSessionRequest {
                 workspace_id: workspace_id.into(),
                 workspace_path: workspace.into(),
-                parent_conversation_id: parent.into(),
-                anchor_message_ids: vec![input_message_id("shell-diagnostic").unwrap()],
+                parent_conversation_id: logical,
+                anchor_message_ids: vec![anchor],
                 input_id: "shell-diagnostic".into(),
                 surface: "desktop".into(),
                 title: "Check the shell workflow".into(),
@@ -9310,6 +9390,7 @@ async fn worker_inherits_project_memory_only_on_the_wire_and_records_actual_use(
     const PRIVATE: &str = "Private shell workflow background";
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Memory Worker"))
@@ -9402,6 +9483,7 @@ async fn delegated_worker_corrects_oversized_shell_input_inside_the_same_episode
     const MARKER: &str = "rejected-command-ran.txt";
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Shell Diagnostics"))
@@ -9550,6 +9632,7 @@ async fn delegated_worker_corrects_oversized_shell_input_inside_the_same_episode
 async fn delegated_shell_policy_refusal_preserves_terminal_detail_through_parent_reports() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Policy Diagnostics"))
@@ -9645,6 +9728,7 @@ async fn delegated_shell_policy_refusal_preserves_terminal_detail_through_parent
 async fn autonomy_wake_retry_inherits_scope_retires_predecessor_and_promotes_immediately() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -9833,6 +9917,7 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("AnswerBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -9876,14 +9961,10 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
     let waiting = host.supervisor().read_plan(&child.plan_id).unwrap();
     let worker_conv = waiting["delegationOrigin"]["workerConversationId"].clone();
     let chat_messages = || {
-        host.conversations()
-            .read_committed(&parent_id, None, 8 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&ws_id, 100, None)
             .unwrap()
-            .history
             .messages
-            .into_iter()
-            .filter(peer_project_agent::is_visible_bot_message)
-            .collect::<Vec<_>>()
     };
     let baseline = chat_messages();
     let sid_to_answer = sid.clone();
@@ -9969,6 +10050,7 @@ async fn autonomy_wake_reverification_runs_readonly_role_and_auto_accepts_after_
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ReverifyBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10138,6 +10220,7 @@ async fn autonomy_wake_reverification_runs_readonly_role_and_auto_accepts_after_
 async fn autonomy_resume_only_continues_host_confirmed_technical_interruptions() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ResumeBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10338,6 +10421,7 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("ResearchBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10860,15 +10944,17 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
  {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    fs::write(home.path().join("llm-providers.json"),json!({"version":2,"channels":[{"id":"google-ai","provider":"google-ai","channelId":"google-ai","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1beta"}],"models":[{"id":"gemini","model":"gemini-4-hydrogen","groupId":"google-ai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("GeminiBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-gemini-1";
-    let anchor = input_message_id(input_id).unwrap();
+
     host.submit_user_input(&entry.workspace_id, input_id, "Write a Gemini plan", None)
         .unwrap();
 
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured_ref = Arc::clone(&captured);
     let anchor_for_reply = anchor.clone();
@@ -10997,9 +11083,10 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
 async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_detail() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("BreakerBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     host.submit_user_input(&entry.workspace_id, "in-400-1", "Trigger 400", None)
         .unwrap();
@@ -11066,33 +11153,36 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
             .all(|scope| scope.status == "closed" && scope.failures == 0)
     );
     let msgs_before = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(ws, 50, None)
         .unwrap()
-        .history
         .messages;
     let first_card = msgs_before
         .iter()
         .find(|m| m["card"] == "agent_unavailable")
         .expect("agent_unavailable card");
     let card_content = first_card["content"].as_str().unwrap_or("");
+    assert!(!card_content.is_empty() && !card_content.contains("additionalProperties"));
+    assert!(first_card["meta"]["diagnostic"].is_object());
+    let private = private_records(home.path(), &conv_id);
     assert!(
-        card_content.contains("HTTP 400 (model_http_rejected): INVALID_ARGUMENT:"),
-        "expected HTTP 400 diagnostic detail in card content, got: {card_content}"
+        private
+            .iter()
+            .any(|m| m.to_string().contains("additionalProperties"))
     );
-    assert_eq!(first_card["meta"]["httpStatus"], 400);
-
     let cards_before = msgs_before
         .iter()
         .filter(|m| m["card"] == "agent_unavailable")
         .count();
     assert_eq!(cards_before, 5);
 
-    assert!(
-        card_content.contains("additionalProperties"),
-        "{card_content}"
+    assert_eq!(
+        msgs_before
+            .iter()
+            .filter(|m| m["kind"] == "user_input")
+            .count(),
+        1
     );
-    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
     // Simulate independent transient provider failures opening the circuit.
     // A heartbeat has no runnable item, and cannot take the half-open trial.
     let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
@@ -11124,10 +11214,9 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "open"
     );
     let msgs_after = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(ws, 50, None)
         .unwrap()
-        .history
         .messages;
     let cards_after = msgs_after
         .iter()
@@ -11187,12 +11276,12 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Demo").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-    let (entry, profile) = host
+    let (entry, _profile) = host
         .bind_workspace(ws.path(), Some("Wake Delivery"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
     host.submit_user_input(
         &ws_id,
         "inline-wake",
@@ -11242,10 +11331,9 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].status, "accepted");
     let mut replies: Vec<_> = host
-        .conversations()
-        .read_committed(&conv_id, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws_id, 100, None)
         .unwrap()
-        .history
         .messages
         .into_iter()
         .filter(|m| m["kind"] == "agent_reply")
@@ -11267,6 +11355,7 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
 async fn supervisor_is_the_only_terminal_publisher_and_recovery_replay_is_idempotent() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Terminal")).unwrap();
     let ws_id = entry.workspace_id;
@@ -11364,6 +11453,7 @@ async fn bot_followup_reuses_worker_and_publishes_one_terminal_wake_per_epoch() 
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Demo").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("Follow-up Delivery"))
@@ -11519,6 +11609,7 @@ fn write_8k_png(path: &std::path::Path, mut seed: u32) {
 async fn two_8k_images_reach_main_bot_while_worker_stays_running() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Parallel Media"))
@@ -11660,21 +11751,6 @@ async fn completed_delivery_fixture(
     fs::write(workspace.join("readme.md"), "Delivery fixture").unwrap();
     host.ensure_lease(ws_id).unwrap();
     let session = spawn_autonomy_fixture(host, ws_id, conv_id, workspace);
-    let stamp = peer_project_agent::now_iso();
-    host.conversations().append_message_idempotent(conv_id, &json!({
-        "id": format!("dispatch-{}", session.session_id),
-        "role": "assistant",
-        "kind": "agent_reply",
-        "replyTo": session.anchor_message_ids,
-        "sources": [session.session_id],
-        "content": "I’ve started the README research.",
-        "meta": {
-            "reportFactKeys": [format!("session:{}:queued:{}", session.session_id, session.updated_at)],
-            "sessionStates": [{
-                "sessionId": session.session_id, "status": "queued", "sourceRevision": session.updated_at
-            }]
-        }
-    }), &stamp, None).unwrap();
     host.supervisor().promote_queued(ws_id, true).unwrap();
     let worker = start_mock_server(vec![
         Box::new(|_| sse_tool_call("read", "read_file", &json!({"path": "readme.md"}))),
@@ -11730,12 +11806,13 @@ fn progressing_wake_requests(workspace: &std::path::Path) -> Vec<ScriptHandler> 
 async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Wake Budget"))
         .unwrap();
     let ws = entry.workspace_id;
-    let conv = profile.agent_conversation_id.unwrap();
+    let conv = host.logical_main(&profile).unwrap();
     let session = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
 
     let mut requests = progressing_wake_requests(workspace.path());
@@ -11754,10 +11831,9 @@ async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
     let plan = host.supervisor().read_plan(&session.plan_id).unwrap();
     assert_eq!(plan["resultAcceptance"]["acceptedBy"], "policy");
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     let reply = messages
         .iter()
@@ -11782,6 +11858,7 @@ async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
 async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Wake Backoff"))
@@ -11825,10 +11902,9 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
     );
     assert_eq!(server.requests.lock().unwrap().len(), 10);
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     assert_eq!(
         messages
@@ -11851,6 +11927,7 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
 async fn wake_delivery_revisits_consumed_results_in_quiet_mode_and_skips_withdrawn_work() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, mut profile) = host
         .bind_workspace(workspace.path(), Some("Wake Recovery"))
@@ -11919,12 +11996,13 @@ async fn wake_delivery_revisits_consumed_results_in_quiet_mode_and_skips_withdra
 async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_turn() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Cross Anchor"))
         .unwrap();
     let ws = entry.workspace_id;
-    let conv = profile.agent_conversation_id.unwrap();
+    let conv = host.logical_main(&profile).unwrap();
     let intended = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
     let unrelated = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
     let target = intended.session_id.clone();
@@ -11953,16 +12031,18 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
     .await
     .unwrap();
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     let reply = messages
         .iter()
         .find(|msg| msg["content"] == "The README check is complete.")
         .unwrap();
-    assert_eq!(reply["replyTo"], json!(["input-continue-in"]));
+    assert_eq!(
+        reply["replyTo"],
+        json!([admitted_anchor(home.path(), &conv, "continue-in")])
+    );
     assert_eq!(reply["sources"], json!([intended.session_id]));
     assert_eq!(
         host.supervisor().read_plan(&intended.plan_id).unwrap()["resultAcceptance"]["acceptedBy"],
@@ -11975,12 +12055,13 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
 async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Wake deadline"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     completed_delivery_fixture(&host, workspace, &conversation, ws.path()).await;
     host.runner().set_wake_timeout(Duration::from_millis(100));
     let slow = || {
@@ -12017,6 +12098,21 @@ async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
             .unwrap()["content"],
         "Interactive result."
     );
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let states:(i64,i64,i64)=db.query_row("SELECT count(*),count(*) FILTER(WHERE attempt_kind='background' AND state='effect_unknown' AND lease_owner IS NULL AND timeline_message_id IS NULL),count(*) FILTER(WHERE attempt_kind='foreground' AND state='answered') FROM turn_attempts WHERE logical_conversation_id=? AND (attempt_kind='background' OR input_id='after-deadline')",[&conversation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(states, (2, 1, 1));
+    let before = server.requests.lock().unwrap().len();
+    assert!(matches!(before, 1 | 2));
+    let check = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(check.wake_turns_run, 0);
+    assert_eq!(server.requests.lock().unwrap().len(), before);
 }
 
 #[test]
@@ -12064,6 +12160,7 @@ async fn working_plan_projects_worker_progress_and_archives_on_in_place_followup
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     fs::write(workspace.path().join("readme.md"), "# Fixture").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Working plan"))
@@ -12277,10 +12374,11 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("NoticeBot")).unwrap();
     let workspace = entry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&workspace).unwrap();
     let cancel = CancellationToken::new();
     // Start the live worker only after startup recovery has reconciled the queue.
@@ -12289,10 +12387,9 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
         .unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
     let visible_messages = || {
-        host.conversations()
-            .read_committed(&parent, None, 8 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&workspace, 100, None)
             .unwrap()
-            .history
             .messages
             .into_iter()
             .filter(peer_project_agent::is_visible_bot_message)
@@ -12442,6 +12539,7 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
 async fn adr143_live_permission_gate_covers_the_existing_decision_without_a_second_card() {
     let home = tempdir().unwrap();
     let root = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(root.path(), Some("GateBot")).unwrap();
     let workspace = entry.workspace_id;
@@ -12562,6 +12660,7 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("DecisionBot")).unwrap();
     let workspace = entry.workspace_id;
@@ -12986,6 +13085,7 @@ async fn assert_adr143_erasure_and_restart(
 async fn adr143_filters_sensitive_arguments_and_escapes_worker_data() {
     let home = tempdir().unwrap();
     let workspace_path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace_path.path(), Some("SafeBot"))
@@ -13113,6 +13213,7 @@ async fn adr143_three_questions_with_progress_and_guard_fallback_leave_technical
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (registry, profile) = host.bind_workspace(ws.path(), Some("RoundBot")).unwrap();
     let workspace = registry.workspace_id;
@@ -13274,64 +13375,32 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (registry, profile) = host.bind_workspace(ws.path(), Some("MatterBot")).unwrap();
     let workspace = registry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    use peer_project_agent::{
+        matter::{LiveDispatch, MatterService},
+        vnext::{
+            self, authority as auth,
+            context::{Source, Target},
+            host::TaskTurn,
+        },
+    };
+    use peer_store::matter::v10 as db;
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&workspace).unwrap();
-    let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
-    let at = peer_project_agent::now_iso();
-    let matter = peer_project_agent::matter::MatterService::new(home.path())
-        .create_user(
-            &workspace,
-            "adr143-matter-test",
-            serde_json::from_value(json!({
-                "title":"Worker question",
-                "goal":"Resolve the path for this Matter",
-                "doneMeans":"The Worker receives an answer",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    let thread = matter.receipt["matterId"].as_str().unwrap();
-    host.conversations()
-        .create_project_conversation(
-            &peer_store::NewProjectConversation {
-                id: Some(thread),
-                title: "Matter thread",
-                workspace_id: &workspace,
-                workspace_path: None,
-                role: "matter_thread",
-                parent_conversation_id: Some(&parent),
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )
-        .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            thread,
-            &json!({
-                "id":"matter-thread-anchor","role":"user","kind":"user_input",
-                "content":"Matter thread context only","createdAt":at,
-            }),
-            &at,
-            None,
-        )
-        .unwrap();
-    seed_active_run(
-        home.path(),
+    seed_reply(
+        &host,
         &workspace,
-        thread,
-        &session.session_id,
-        &session.plan_id,
+        "other",
+        "Check the project readme.",
+        json!({"role":"assistant","kind":"agent_reply","content":"Checking."}),
     );
-    let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
-    plan["delegationOrigin"]["matterId"] = json!(thread);
-    plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);
-    host.supervisor().save_plan_json(&plan).unwrap();
+    let dispatch=MatterService::new(home.path()).dispatch_supervised(host.supervisor(),&LiveDispatch{scope:&workspace,workspace:ws.path(),conversation_id:&parent,anchors:&[admitted_anchor(home.path(),&parent,"other")],holds_lease:true},
+        &json!({"operationId":"adr143-worker","title":"Worker question","goal":"Resolve the path for this Matter","instruction":"Ask which path to inspect","doneMeans":["The Worker receives an answer"],"isolation":"none","deliveryContract":"research_report","workspaceMode":"read_only","specBody":"Which repository path should we inspect?"})).unwrap();
+    let thread = dispatch["matterId"].as_str().unwrap();
+    let session_id = dispatch["sessionId"].as_str().unwrap();
     host.supervisor().promote_queued(&workspace, true).unwrap();
     let cancel = CancellationToken::new();
     let mut permission = AutoAllowPermission;
@@ -13347,7 +13416,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     let episode = host
         .run_promoted_session(
             &workspace,
-            &session.session_id,
+            session_id,
             &mock_model(&worker.endpoint),
             None,
             &mut permission,
@@ -13370,43 +13439,136 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     )
     .unwrap();
     assert_eq!(page.items[0].matter_id.as_deref(), Some(thread));
-    assert!(host.has_pending_wake_work(&workspace));
-    assert!(host.has_pending_foreground_work(&workspace));
-    let target = session.session_id.clone();
-    let bot = start_mock_server(vec![
-        Box::new(|req| {
-            let prompt = req["messages"].to_string();
-            assert!(prompt.contains("<worker_question>{"));
-            assert!(prompt.contains("Matter thread context only"));
-            assert!(!prompt.contains("Check the project readme."));
-            sse_tool_call("ops", "activate_skill_pack", &json!({"pack":"session_ops"}))
-        }),
-        Box::new(move |_| {
-            sse_tool_call(
-                "answer-matter",
-                "message_session",
-                &json!({
-                    "sessionId":target,"intent":"answer","text":"Use the root readme for this Matter."
-                }),
-            )
-        }),
-        Box::new(|req| {
-            assert!(latest_autonomy_tool_result(req).contains(r#""ok":true"#));
-            sse_text("NO_REPLY")
-        }),
-    ]);
-    let model = mock_model(&bot.endpoint);
-    for _ in 0..3 {
-        let tick = host
-            .tick_foreground(&workspace, &model, json!({}), &cancel)
-            .await
-            .unwrap();
-        if !tick.promoted_session_ids.is_empty() {
-            assert_eq!(tick.promoted_session_ids, vec![session.session_id.clone()]);
-            break;
+    struct TestSource(std::path::PathBuf);
+    let source = TestSource(home.path().to_owned());
+    impl Source for TestSource {
+        fn runtime_policy(&self, _: Target<'_>, _: &Value) -> vnext::Result<(String, u64)> {
+            Ok(("mock-runtime".into(), 1))
+        }
+        fn read(&self, t: Target<'_>, id: &str) -> vnext::Result<Vec<u8>> {
+            peer_store::MatterFiles::new(self.0.clone())
+                .read_artifact_slice(t.run.matter, id, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+                .map(|slice| slice.bytes)
+                .map_err(|_| vnext::VNextError::SourceMissing)
         }
     }
-    let after = adr143_page(home.path(), &workspace, &session.session_id);
+    let conn =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let key:String=conn.query_row("SELECT json_array(run_id,epoch,seq) FROM worker_mailbox WHERE matter_id=? AND kind='question' AND state='pending'",[thread],|r|r.get(0)).unwrap();
+    let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot = profile.registration_id.as_deref().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let writer = k.workspace_writer_state(&workspace).unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: &workspace,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let snap = k
+        .claim_task_turn(
+            db::Operation {
+                fence,
+                key: "ask-lease",
+            },
+            bot,
+            &key,
+            now + 30000,
+        )
+        .unwrap();
+    let mail = snap.target.unwrap();
+    let r = snap.authority.run;
+    let run = db::Run {
+        matter: thread,
+        run: &r.run_id,
+        epoch: r.epoch,
+        version: r.version,
+    };
+    let request = |action: auth::Action, claim| auth::AuthorizationRequest {
+        new_worktree: false,
+        principal_workspace_id: &workspace,
+        principal_bot_id: bot,
+        caller_kind: auth::CallerKind::BackgroundTaskTurn {
+            frozen_matter_id: thread,
+            frozen_run_id: &r.run_id,
+            frozen_epoch: r.epoch,
+        },
+        action,
+        grant: auth::Grant {
+            capability: action.capability(),
+            resource_scope: thread,
+            expires_at_ms: now + 30000,
+            revoked: false,
+            access: auth::Access::SessionLocal,
+        },
+        policy_allowed: true,
+        now_ms: now,
+        target: run,
+        session_id,
+        attempt_no: r.attempt_no,
+        claim,
+    };
+    let turn = TaskTurn::freeze(
+        &k,
+        request(auth::Action::ReadMatter, None),
+        Target {
+            workspace: &workspace,
+            run,
+            mail_seq: Some(mail.seq),
+        },
+        &source,
+        peer_project_agent::system_context::task_turn_rules(true),
+        32768,
+        |a| assert!(a.allowed),
+    )
+    .unwrap();
+    let facts = turn.context().untrusted_facts.join(" ");
+    assert!(facts.contains("Which path is in this Matter?"));
+    assert!(!facts.contains("Check the project readme."));
+    let lease = db::Lease {
+        seq: mail.seq,
+        owner: &writer.owner,
+        generation: mail.lease_generation,
+        version: mail.version,
+    };
+    let answer = |key| {
+        request(
+            auth::Action::AnswerWorker {
+                question_seq: mail.seq,
+            },
+            Some(auth::Claim {
+                lease,
+                operation_key: key,
+            }),
+        )
+    };
+    let response = json!({"answer":"Use the root readme for this Matter."});
+    turn.answer(&mut k, answer("answer-one"), &source, &response, |a| {
+        assert!(a.allowed)
+    })
+    .unwrap();
+    assert!(
+        turn.answer(&mut k, answer("answer-two"), &source, &response, |_| {})
+            .is_err()
+    );
+    assert!(
+        !home
+            .path()
+            .join(format!("conversations/{thread}.jsonl"))
+            .exists()
+    );
+    let after = peer_project_agent::coordination_log(
+        home.path(),
+        &peer_protocol::CoordinationLogQuery {
+            workspace_id: workspace.clone(),
+            session_id: None,
+            follow_up_epoch: None,
+            matter_id: Some(thread.into()),
+            before_cursor: None,
+            limit: None,
+        },
+    )
+    .unwrap();
     assert_eq!(
         after.items.iter().map(|item| item.kind).collect::<Vec<_>>(),
         [

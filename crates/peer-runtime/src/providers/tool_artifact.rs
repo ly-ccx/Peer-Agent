@@ -35,12 +35,11 @@ fn char_count(bytes: &[u8]) -> Result<u64, HostError> {
         .map_err(|_| HostError("artifact_invalid"))
 }
 fn count_artifact_chars(
-    home: &Path,
+    store: &Reader,
     conversation: &str,
     reference: &ToolArtifactRef,
     cancel: &CancellationToken,
 ) -> Result<u64, HostError> {
-    let store = ToolArtifactStore::new(home);
     let mut offset = 0u64;
     let mut total = 0u64;
     let mut carry = Vec::new();
@@ -80,8 +79,29 @@ fn count_artifact_chars(
     }
     Ok(total)
 }
-pub(crate) fn present_artifact_read(
-    home: &Path,
+struct Reader<'a>(
+    &'a Path,
+    Option<&'a peer_store::matter::v10::ForegroundSession>,
+);
+impl Reader<'_> {
+    fn read_window(
+        &self,
+        c: &str,
+        r: &ToolArtifactRef,
+        offset: u64,
+        len: usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<peer_store::ToolArtifactWindow, peer_store::ToolArtifactError> {
+        if let Some(f) = self.1 {
+            f.read_artifact(r, offset, len, cancel)
+                .map_err(|_| peer_store::ToolArtifactError::Invalid)
+        } else {
+            ToolArtifactStore::new(self.0).read_window(c, r, offset, len, cancel)
+        }
+    }
+}
+fn present_artifact_read(
+    store: Reader,
     conversation: &str,
     reference: &ToolArtifactRef,
     offset: u64,
@@ -91,7 +111,7 @@ pub(crate) fn present_artifact_read(
     if reference.conversation_id != conversation {
         return Err(HostError("artifact_invalid"));
     }
-    let window = ToolArtifactStore::new(home)
+    let window = store
         .read_window(conversation, reference, offset, length, &|| {
             cancel.is_cancelled()
         })
@@ -110,7 +130,7 @@ pub(crate) fn present_artifact_read(
     let total_chars = if window.offset == 0 && window.bytes.len() as u64 == window.total_bytes {
         char_count(&window.bytes)?
     } else {
-        count_artifact_chars(home, conversation, reference, cancel)?
+        count_artifact_chars(&store, conversation, reference, cancel)?
     };
     Ok(json!({
         "content": content,
@@ -202,7 +222,7 @@ impl PreparedEffect for ReadArtifact {
             let task = tokio::task::spawn_blocking(move || -> Result<Value, HostError> {
                 runtime.block_on(port.check())?;
                 let output = present_artifact_read(
-                    &home,
+                    Reader(&home, call.foreground.as_ref()),
                     &conversation,
                     &reference,
                     offset,
@@ -278,8 +298,15 @@ mod tests {
 
         let read = |offset: u64, requested: Option<u64>| {
             let length = bounded_read_length(requested.map(Value::from).as_ref()).unwrap();
-            let page = present_artifact_read(root.path(), "c", &reference, offset, length, &cancel)
-                .unwrap();
+            let page = present_artifact_read(
+                Reader(root.path(), None),
+                "c",
+                &reference,
+                offset,
+                length,
+                &cancel,
+            )
+            .unwrap();
             let envelope = json!({"status": "success", "output": page});
             let published = publish_tool_output(
                 ("read_tool_result", "local.tool-result.read"),
@@ -355,7 +382,15 @@ mod tests {
             original
         );
         assert!(
-            present_artifact_read(root.path(), "foreign", &reference, 0, 4096, &cancel,).is_err()
+            present_artifact_read(
+                Reader(root.path(), None),
+                "foreign",
+                &reference,
+                0,
+                4096,
+                &cancel,
+            )
+            .is_err()
         );
     }
 }

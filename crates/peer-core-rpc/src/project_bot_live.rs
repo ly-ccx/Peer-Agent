@@ -277,27 +277,13 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };
     if params["separateThread"] == true {
-        let target = match params.get("targetInstanceId") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_str() {
-                Some(id) => Some(id),
-                None => return Ok(ok_fail("INVALID_INPUT")),
-            },
-        };
-        let result = ctx
-            .project_host
-            .host()
-            .create_direct_thread(workspace, target)
-            .unwrap_or_else(conversation_runtime_error);
-        if result["ok"] == true {
-            ctx.project_host.emit_conversation_changed(workspace, None);
-            ctx.project_host.emit_changed(vec![workspace.to_owned()]);
-        }
-        return Ok(result);
+        // A caller expecting an independent transcript must not reset the live L.
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
     }
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {
             if result.created {
+                ctx.project_host.emit_changed(vec![workspace.to_owned()]);
                 ctx.project_host.emit_conversation_changed(workspace, None);
             }
             let mut reply = json!(result);
@@ -851,6 +837,12 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     if !is_valid_workspace_id(workspace_id) {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    if let Some(id) = params["conversationId"].as_str()
+        && (params["matterId"].is_string()
+            || crate::project_bot_read::is_physical_matter(ctx, workspace_id, id))
+    {
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
+    }
     let runtime_override = match params.get("runtimeOverride") {
         None => None,
         Some(value) => {
@@ -1056,16 +1048,35 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
-    let input_result = match matter_id {
-        Some(id) => {
-            host.submit_matter_input_with_runtime(&input_request, id, runtime_override.as_ref())
+    if let Some(id) = matter_id {
+        if params["inputId"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            return Ok(ok_fail("INVALID_INPUT_ID"));
         }
-        None => host.submit_conversation_input(
+        let expected = match &params["expectedVersion"] {
+            Value::Null => None,
+            v if v.is_i64() => v.as_i64(),
+            _ => return Ok(ok_fail("INVALID_INPUT")),
+        };
+        return match host.submit_bound_input(
             &input_request,
-            conversation_id,
+            id,
             runtime_override.as_ref(),
-        ),
-    };
+            expected,
+        ) {
+            Ok(input) => {
+                ctx.project_host
+                    .emit_conversation_changed(workspace_id, None);
+                ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+                Ok(json!({"ok":true,"input":input,"delivery":"queued"}))
+            }
+            Err(err) => Ok(ok_fail(err.code)),
+        };
+    }
+    let input_result =
+        host.submit_conversation_input(&input_request, conversation_id, runtime_override.as_ref());
     let input = match input_result {
         Ok(i) => i,
         Err(err) => {
@@ -1287,7 +1298,13 @@ pub async fn handle_verify_session(ctx: &ServerContext, params: Value) -> Result
     }
     match ctx
         .project_host
-        .verify_session_now(workspace_id, session_id, focus)
+        .verify_session_now(
+            workspace_id,
+            session_id,
+            focus,
+            params["operationId"].as_str(),
+            params["expectedVersion"].as_i64(),
+        )
         .await
     {
         Ok(result) => Ok(json!({
@@ -1436,12 +1453,12 @@ pub async fn handle_request_claim_closure(
     }
 
     let svc = host.obligation_service();
+    let Ok(parent_conv_id) = host.logical_main(&profile) else {
+        return Ok(ok_fail("obligation_unavailable"));
+    };
     if let Some(claim_id) = claim_id {
-        let Some(parent) = profile.agent_conversation_id.as_deref() else {
-            return Ok(ok_fail("obligation_unavailable"));
-        };
         let requested = match svc
-            .request_legacy_claim_closure(workspace_id, parent, claim_id)
+            .request_legacy_claim_closure(workspace_id, &parent_conv_id, claim_id)
             .await
         {
             Ok(value) => value,
@@ -1499,20 +1516,6 @@ pub async fn handle_request_claim_closure(
     if allowed.contains(&"acknowledge_unknown") {
         actions.push(json!("acknowledge_unknown"));
     }
-    let parent_conv_id = item["parentConversationId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            host.profiles()
-                .read(workspace_id)
-                .and_then(|p| p.agent_conversation_id)
-        })
-        .unwrap_or_default();
-    if parent_conv_id.is_empty() {
-        return Ok(ok_fail("obligation_unavailable"));
-    }
-
     let requested = match svc
         .request_authorization(
             workspace_id,
@@ -1666,6 +1669,33 @@ async fn decide_approval_legacy(
         return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
     }
     let direct = ApprovalStore::is_project_turn(&current);
+    if direct
+        && let Some(l) = current["conversationId"].as_str()
+        && let Some(bot) = peer_project_agent::BotProfileStore::new(data_home)
+            .read(workspace_id)
+            .and_then(|p| p.registration_id)
+    {
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(data_home) else {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        };
+        if k.logical_for_bot(workspace_id, &bot)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(l)
+            && !k
+                .approval_live(
+                    workspace_id,
+                    l,
+                    current["turnId"].as_str().unwrap_or_default(),
+                    approval_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .unwrap_or(false)
+        {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        }
+    }
     if direct
         && current["capabilityId"] == "local.project.concierge.create"
         && (params["decision"] == "reject"

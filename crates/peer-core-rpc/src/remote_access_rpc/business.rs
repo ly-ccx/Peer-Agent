@@ -52,6 +52,21 @@ impl RemoteAccess {
         self.grant_active(grant)?;
         let core = self.core()?;
         match request {
+            RemoteRequest::LogicalSnapshotV2 {
+                workspace_id,
+                sources,
+                cursor,
+            } => {
+                let ctx = core.context_for_client(0);
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    super::projection::logical_snapshot(&ctx, workspace_id, sources, cursor)
+                })
+                .await
+                .map_err(|_| Code::HostUnreachable)?
+                .map_err(core_error)?;
+                self.grant_active(grant)?;
+                Ok(RemoteResponse::LogicalSnapshotV2(Box::new(snapshot)))
+            }
             RemoteRequest::Sync { after_seq }
             | RemoteRequest::SyncDelta {
                 since_event_seq: after_seq,
@@ -597,20 +612,15 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
 }
 
 fn confirm_direct_stop(home: &std::path::Path, conversation: &str, attempt_id: &str) -> bool {
-    let store = peer_store::ConversationStore::new(home);
+    let Ok(kernel) = peer_store::matter::v10::MatterKernelV10::open_live(home) else {
+        return false;
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(300);
     loop {
-        if let Ok(Some(execution)) = store.read_conversation_execution(conversation) {
-            if execution.identity.stream_id != attempt_id {
-                return false;
-            }
-            match execution.phase {
-                peer_protocol::ConversationExecutionPhase::Stopped => {
-                    return execution.stop.is_some();
-                }
-                peer_protocol::ConversationExecutionPhase::RecoveryRequired => return false,
-                _ => {}
-            }
+        match kernel.foreground_stopped(conversation, attempt_id) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
         }
         if std::time::Instant::now() >= deadline {
             return false;

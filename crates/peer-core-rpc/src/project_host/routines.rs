@@ -546,15 +546,18 @@ impl ProjectHostRuntime {
             .read_strict(owner)?
             .filter(|profile| profile.is_active())
             .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
-        let conversation = profile
-            .agent_conversation_id
-            .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
-        let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.host.conversations().append_message_idempotent(&conversation, &json!({
-            "id":format!("routine-reply-{}",run.id), "role":"assistant","kind":"agent_reply",
-            "content":text, "createdAt":at, "memorySourceOrigin":peer_protocol::memory::MemorySourceOrigin::DaemonRoutine,
-            "memorySourceAdmission":"blocked","meta":{"routineId":run.routine_id,"runId":run.id,"routineConversationId":run.conversation_id},
-        }), &at, None)?;
+        let conversation = self.host.logical_main(&profile)?;
+        self.host.lifecycle_anchor(
+            &profile,
+            peer_store::matter::v10::LifecycleAnchor::Routine {
+                routine: &run.routine_id,
+                run: &run.id,
+                conversation: run.conversation_id.as_deref().ok_or_else(|| {
+                    peer_project_agent::ProjectError::code("ROUTINE_REPLY_UNAVAILABLE")
+                })?,
+            },
+            text,
+        )?;
         self.emit_conversation_changed(owner, Some(&conversation));
         Ok(())
     }

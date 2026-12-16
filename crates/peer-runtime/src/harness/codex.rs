@@ -338,6 +338,33 @@ struct PendingApproval {
     deadline: Instant,
     proposed: Value,
 }
+impl PendingApproval {
+    fn identity(&self, thread: &str, turn: &str) -> Result<String, &'static str> {
+        let digest=peer_protocol::approval_args_digest(&json!({"protocol":"codex","thread":thread,"turn":turn,"ticket":self.ticket.to_string(),"rpc":self.rpc_id,"item":self.proposed["id"],"type":self.proposed["type"]})).map_err(|_|"runtime_invalid_permission")?;
+        Ok(format!("codex-{digest}"))
+    }
+}
+#[test]
+fn codex_approval_binds_every_wire_identity() {
+    let mut pending = PendingApproval {
+        ticket: uuid::Uuid::new_v4(),
+        rpc_id: json!(8),
+        deadline: Instant::now(),
+        proposed: json!({"id":"item","type":"fileChange"}),
+    };
+    let key = pending.identity("thread", "turn").unwrap();
+    assert!(key.starts_with("codex-"));
+    assert_ne!(key, pending.identity("another", "turn").unwrap());
+    assert_ne!(key, pending.identity("thread", "another").unwrap());
+    pending.rpc_id = json!("8");
+    assert_ne!(key, pending.identity("thread", "turn").unwrap());
+    pending.rpc_id = json!(8);
+    pending.proposed["id"] = json!("other");
+    assert_ne!(key, pending.identity("thread", "turn").unwrap());
+    pending.proposed["id"] = json!("item");
+    pending.ticket = uuid::Uuid::new_v4();
+    assert_ne!(key, pending.identity("thread", "turn").unwrap());
+}
 pub struct CodexAppServerHarness {
     cli: ManagedCli,
     cwd: PathBuf,
@@ -805,6 +832,34 @@ impl CodexAppServerHarness {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn approval_identity(
+        &self,
+        ticket: uuid::Uuid,
+        item: &Value,
+    ) -> Result<String, &'static str> {
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|p| {
+                p.ticket == ticket
+                    && p.proposed == *item
+                    && p.deadline > Instant::now()
+                    && !p.rpc_id.is_null()
+            })
+            .ok_or("runtime_approval_missing")?;
+        let thread = self
+            .thread
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("runtime_approval_missing")?;
+        let turn = self
+            .turn
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("runtime_approval_missing")?;
+        pending.identity(thread, turn)
     }
 
     pub(super) fn direct_approval_deadline(&self) -> Option<Instant> {

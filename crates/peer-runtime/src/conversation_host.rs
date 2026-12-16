@@ -468,6 +468,7 @@ pub use peer_protocol::runtime_harness::{DelegatedCriterionFact, DelegatedTaskCo
 /// One Host instance owns the bounded live registry across ordinary sessions.
 /// Discovery is read-only. A dropped runner stays unknown, never implicitly idle.
 pub struct NativeConversationRuntime {
+    foreground: Option<peer_store::matter::v10::ForegroundSession>,
     home: PathBuf,
     live: ExecutionRegistry,
     access: ConversationAccess,
@@ -477,6 +478,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
         String,
@@ -530,13 +532,29 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            foreground: None,
+            worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
             parent_notice: None,
         }
     }
+    pub fn with_foreground_session(
+        mut self,
+        foreground: Option<peer_store::matter::v10::ForegroundSession>,
+    ) -> Self {
+        self.foreground = foreground;
+        self
+    }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
         self.capability_overrides = overrides;
+        self
+    }
+    pub fn with_worker_launch(
+        mut self,
+        proof: Option<peer_store::matter::v10::WorkerLaunch>,
+    ) -> Self {
+        self.worker_launch = proof;
         self
     }
     pub fn with_worker_runtime(

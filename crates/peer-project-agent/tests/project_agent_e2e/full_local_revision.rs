@@ -16,6 +16,7 @@ use peer_store::{ApprovalStore, PolicyStore};
 use std::sync::{Arc, Mutex};
 
 struct RecordedPermission {
+    home: std::path::PathBuf,
     prompts: Arc<Mutex<Vec<Value>>>,
     allow: bool,
 }
@@ -26,6 +27,9 @@ impl PermissionInput for RecordedPermission {
         prompt: Value,
         _: &'a CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalPermissionDecision> + 'a>> {
+        if prompt["reasonCode"] == "hook_ask" {
+            check_hook_fences(&self.home);
+        }
         self.prompts.lock().unwrap().push(prompt);
         let allow = self.allow;
         Box::pin(async move {
@@ -51,12 +55,13 @@ impl Fixture {
     fn open(level: LocalAccessLevel, allow: bool) -> Self {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Revision Bot"))
             .unwrap();
         let workspace_id = entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         PolicyStore::new(home.path())
             .initialize(level, &peer_project_agent::now_iso(), None)
             .unwrap();
@@ -69,10 +74,12 @@ impl Fixture {
         );
         host.ensure_lease(&workspace_id).unwrap();
         let prompts = Arc::new(Mutex::new(Vec::new()));
+        let data_home = home.path().to_owned();
         let recorded = Arc::clone(&prompts);
         host.runner()
             .set_direct_permission_factory(Arc::new(move |_| {
                 Box::new(RecordedPermission {
+                    home: data_home.clone(),
                     prompts: Arc::clone(&recorded),
                     allow,
                 })
@@ -127,7 +134,7 @@ impl Fixture {
             json!({
                 "hooks": {"PreToolUse": [{
                     "id": "review-page",
-                    "command": format!(r#"printf '%s\n' '{{"decision":"{decision}"}}'"#),
+                    "command": format!(r#"echo ran >> '{}'; printf '%s\n' '{{"decision":"{decision}"}}'"#,hooks.join("executions").display()),
                     "match": {"capabilityId": "local.page.update"}
                 }]}
             })
@@ -202,19 +209,14 @@ impl Fixture {
     }
 
     fn grant_reason(&self, tool: &str) -> String {
-        let messages = self
-            .host
-            .conversations()
-            .read_committed(&self.conversation, None, 4 * 1024 * 1024)
-            .unwrap()
-            .history
-            .messages;
+        let messages = private_records(self.home.path(), &self.conversation);
         let row = messages
             .iter()
             .find(|row| {
-                row["segments"]
-                    .as_array()
-                    .is_some_and(|segments| segments.iter().any(|segment| segment["tool"] == tool))
+                row["permissionGrants"][0]["reason"].is_string()
+                    && row["segments"].as_array().is_some_and(|segments| {
+                        segments.iter().any(|segment| segment["tool"] == tool)
+                    })
             })
             .unwrap_or_else(|| panic!("missing tool row for {tool}"));
         row["permissionGrants"][0]["reason"]
@@ -367,6 +369,10 @@ async fn full_local_page_update_keeps_pre_tool_hooks() {
             .await;
         assert_ne!(output["ok"], true, "{decision} {output}");
         assert_eq!(fixture.page_content(&page_id), (revision, "Before".into()));
+        assert_eq!(
+            fs::read_to_string(fixture.home.path().join("hooks/executions")).unwrap(),
+            "ran\n"
+        );
         if decision == "deny" {
             assert!(fixture.prompts().is_empty(), "{:?}", fixture.prompts());
             assert_eq!(fixture.grant_reason("update_page"), "hook_denied");
@@ -432,4 +438,72 @@ async fn ask_before_local_routine_change_still_reviews() {
         "approved_once_in_tui"
     );
     fixture.assert_settled("create_routine");
+}
+
+// Exercise copies of the real parked grant so the main fixture also proves
+// the original owner can finish without running the hook again.
+fn check_hook_fences(home: &std::path::Path) {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        v10::{Fence, ForegroundExecution, MatterKernelV10},
+    };
+    let source = rusqlite::Connection::open(home.join(MATTER_DATABASE)).unwrap();
+    for case in ["surrender", "takeover", "unfinished", "missing_observation"] {
+        let isolated = tempdir().unwrap();
+        let path = isolated.path().join(MATTER_DATABASE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        source
+            .execute("VACUUM INTO ?", [path.to_str().unwrap()])
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (w, owner, generation, until): (String, String, i64, i64) = db
+            .query_row(
+                "SELECT workspace_id,owner,generation,lease_until FROM workspace_writer",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let (l,bot,attempt,turn,lease,call,id):(String,String,String,String,i64,String,String)=db.query_row(
+          "SELECT logical_conversation_id,bot_id,attempt_id,p.turn_id,a.lease_generation,p.tool_call_id,p.approval_id FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) JOIN logical_conversations USING(logical_conversation_id) WHERE p.phase='parked' AND reissuable=0",
+          [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
+        let mut k = MatterKernelV10::open_live(isolated.path()).unwrap();
+        let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
+        let fence = Fence {
+            workspace: &w,
+            owner: &owner,
+            generation,
+            now,
+        };
+        match case {
+            "surrender" => k.yield_approvals(fence).unwrap(),
+            "takeover" => {
+                k.acquire_or_renew_workspace_lease(&w, "next", Some(generation), until + 1, 1000)
+                    .unwrap();
+            }
+            _ => {
+                let execution = ForegroundExecution {
+                    fence,
+                    bot: &bot,
+                    logical: &l,
+                    generation: 0,
+                    attempt: &attempt,
+                    turn: &turn,
+                    lease_generation: lease,
+                };
+                let mutation = if case == "unfinished" {
+                    "json_set(coordination_json,'$.handles[0].state','active')"
+                } else {
+                    "json_remove(coordination_json,'$.handles[0].metadata.nativeHook.observation')"
+                };
+                db.execute(
+                    &format!("UPDATE foreground_execution_state SET coordination_json={mutation}"),
+                    [],
+                )
+                .unwrap();
+                assert!(k.resume_approval(execution, &call, &id).is_err());
+            }
+        }
+        assert!(!k.approval_live(&w, &l, &turn, &id, now).unwrap());
+        assert_eq!(db.query_row("SELECT count(*) FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) WHERE p.phase='unknown' AND a.state='effect_unknown' AND retryable=0 AND approval_id=?",[id],|r|r.get::<_,i64>(0)).unwrap(),1,"{case}");
+    }
 }

@@ -243,7 +243,7 @@ fn project_work(
                 target: WorkTarget::Matter(id.to_owned()),
                 number: row["number"].as_u64(),
                 title: text(&row["title"]).to_owned(),
-                status: status.to_owned(),
+                status: row["lifecycleState"].as_str().unwrap_or(status).to_owned(),
                 when: relative(when, now, zh),
             },
         ));
@@ -805,18 +805,35 @@ impl MatterPanel {
         } else {
             runs.first().map_or_else(String::new, |run| run.git.clone())
         };
-        let history = MatterService::new(host.data_home())
-            .thread_history(workspace, &self.matter_id, None, 40)
-            .unwrap_or_default();
+        let history = host.directory().read_conversation(
+            workspace,
+            &peer_project_agent::ReadConversationOptions {
+                limit: Some(100),
+                latest: true,
+                ..Default::default()
+            },
+        );
+        let logical = &history["logicalConversationId"];
+        let anchors = entries(&history["messages"])
+            .filter(|row| row["matterId"] == self.matter_id)
+            .filter_map(|row| row["id"].as_str())
+            .collect::<std::collections::HashSet<_>>();
         let thread = entries(&history["messages"])
+            .filter(|row| {
+                logical.is_string()
+                    && row["conversationId"] == *logical
+                    && (row["matterId"] == self.matter_id
+                        || entries(&row["replyTo"])
+                            .any(|v| v.as_str().is_some_and(|id| anchors.contains(id))))
+            })
             .filter(|row| matches!(row["kind"].as_str(), Some("agent_reply" | "user_input")))
             .map(super::bot_message)
             .collect();
         self.detail = MatterDetail {
             history_anchor: self.activity_anchor.clone(),
-            source: doc["matter"]["source"]["chatId"]
+            source: doc["matter"]["source"]["originGroupChatId"]
                 .as_str()
-                .or(doc["matter"]["source"]["originGroupChatId"].as_str())
+                .or(logical.as_str())
                 .map(str::to_owned),
             deliverables: entries(&matter["deliverables"])
                 .map(|d| {
@@ -936,7 +953,7 @@ impl MatterPanel {
                 host.ensure_lease(workspace),
                 Ok(peer_project_agent::LeaseStatus::Acquired { .. })
             ) {
-                let result=write_matter(host,workspace,"project.bot.submitInput",json!({"matterId":self.matter_id,"surface":"tui","inputId":operation,"text":body})).await;
+                let result=write_matter(host,workspace,"project.bot.submitInput",json!({"matterId":self.matter_id,"surface":"tui","inputId":operation,"operationId":operation,"text":body})).await;
                 if result["ok"] != true {
                     return Err(text(&result["code"]).into());
                 }

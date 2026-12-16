@@ -93,7 +93,7 @@ impl TurnHistory {
         }
     }
 
-    fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
+    pub(super) fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
         let meta = &row["meta"];
         if let Ok(trace) = serde_json::from_value(meta["workTrace"].clone()) {
             return Some(trace);
@@ -316,6 +316,48 @@ impl TurnHistory {
     }
 }
 
+pub(super) fn logical_history(
+    t: &super::logical::LogicalTurn,
+    anchors: &[String],
+    inputs: &[ProjectInput],
+    progress: &str,
+    allow_public_observation_replies: bool,
+) -> Result<TurnHistory, crate::ProjectError> {
+    let mut history = TurnHistory {
+        progress_key: progress.to_owned(),
+        allow_public_observation_replies,
+        ..TurnHistory::new(inputs)
+    };
+    let deferred = HashSet::new();
+    let rows = t.history(inputs.first())?;
+    // Resolve only the quoted fact outside the model window, never its surrounding history.
+    if let Some(id) = inputs.first().and_then(|i| i.quote_refs.first())
+        && !rows.iter().any(|m| m["id"] == *id)
+        && let Some(m) = t.quoted_fact(id)?
+    {
+        history.quoted_messages.observe(&m, || {
+            m["meta"]["crossProjectObservation"] != true && !anchors.contains(id)
+        });
+    }
+    for m in rows {
+        let bytes = m.to_string().len();
+        history.observe(m, bytes, anchors, &deferred);
+    }
+    history
+        .model_rows
+        .extend(history.boundary.take().map(|(_, marker)| marker));
+    history
+        .model_rows
+        .extend(history.live.drain(..).map(|(row, _)| row));
+    if history.foreign_runtime {
+        for user in &mut history.users {
+            if !anchors.contains(&user.message_id) {
+                user.text.clear()
+            }
+        }
+    }
+    Ok(history)
+}
 pub(super) fn read_turn_history(
     store: &ConversationStore,
     id: &str,

@@ -73,6 +73,23 @@ pub(crate) fn archive(
 pub(crate) fn archive_with_check(
     home: &Path,
     conversation: &str,
+    result: Value,
+    kind: ToolOutputKind,
+    policy: ArchivePolicy,
+    interrupted: &impl Fn() -> bool,
+) -> Result<Value, &'static str> {
+    archive_scoped(
+        (home, None),
+        conversation,
+        result,
+        kind,
+        policy,
+        interrupted,
+    )
+}
+pub(crate) fn archive_scoped(
+    (home, session): (&Path, Option<&peer_store::matter::v10::ForegroundSession>),
+    conversation: &str,
     mut result: Value,
     kind: ToolOutputKind,
     policy: ArchivePolicy,
@@ -89,9 +106,19 @@ pub(crate) fn archive_with_check(
     let is_file = kind == ToolOutputKind::FileRead && output["content"].is_string();
     let (reference, mut replacement) = if is_file {
         let content = output["content"].as_str().unwrap();
-        let r = store
-            .publish_utf8(conversation, content, interrupted)
-            .map_err(|e| e.code())?;
+        let r = if let Some(f) = session {
+            f.publish_artifact(
+                result["toolCallId"].as_str().ok_or("artifact_invalid")?,
+                output,
+                is_file,
+                interrupted,
+            )
+            .map_err(|_| "artifact_unavailable")?
+        } else {
+            store
+                .publish_utf8(conversation, content, interrupted)
+                .map_err(|e| e.code())?
+        };
         let mut v = json!({"kind":"local_file_ref","tool":"read_file","path":output["path"],"chars":content.encode_utf16().count(),"bytes":output["bytes"],"contentHash":output["contentHash"],"preview":preview(content),"truncated":content.encode_utf16().count()>PREVIEW});
         for name in ["start_line", "end_line", "total_lines"] {
             if let Some(value) = output.get(name) {
@@ -100,9 +127,19 @@ pub(crate) fn archive_with_check(
         }
         (r, v)
     } else {
-        let r = store
-            .publish_json(conversation, output, interrupted)
-            .map_err(|e| e.code())?;
+        let r = if let Some(f) = session {
+            f.publish_artifact(
+                result["toolCallId"].as_str().ok_or("artifact_invalid")?,
+                output,
+                is_file,
+                interrupted,
+            )
+            .map_err(|_| "artifact_unavailable")?
+        } else {
+            store
+                .publish_json(conversation, output, interrupted)
+                .map_err(|e| e.code())?
+        };
         (
             r,
             json!({"kind":"local_tool_result_ref","chars":encoded.encode_utf16().count(),"preview":preview(&encoded),"truncated":true}),

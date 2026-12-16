@@ -86,7 +86,6 @@ pub(super) struct ExternalTurnInput {
     pub(super) reply_to: Vec<String>,
     pub(super) intake_digest: String,
     pub(super) wake_event_ids: Vec<String>,
-    pub(super) matter_wake_event_ids: Vec<String>,
     pub(super) is_wake: bool,
 }
 
@@ -229,36 +228,15 @@ impl ProjectAgentRunner {
                 .iter()
                 .filter_map(|event| event["eventId"].as_str().map(str::to_owned))
                 .collect();
-            let matter_wake_event_ids: Vec<String> = opts
-                .wake_events
-                .iter()
-                .filter(|event| event["matterOutboxId"].is_number())
-                .filter_map(|event| event["eventId"].as_str().map(str::to_owned))
-                .collect();
-            let matter_retry_attempt = opts
-                .wake_events
-                .iter()
-                .filter(|event| event["matterOutboxId"].is_number())
-                .filter_map(|event| event["payload"]["wakeRetry"]["attempts"].as_u64())
-                .max()
-                .filter(|attempts| *attempts > 0);
-            let wake_hash = if let Some(attempt) = matter_retry_attempt.filter(|_| retry.is_none())
-            {
-                crate::sha256_json(&json!([
-                    "wake",
-                    opts.conversation_id,
-                    &wake_event_ids,
-                    format!("matter-wake-retry-{attempt}")
-                ]))
-            } else {
-                crate::sha256_json(&json!([
-                    "wake",
-                    opts.conversation_id,
-                    &wake_event_ids,
-                    retry
-                ]))
-            };
-            let turn_id = format!("turn-{wake_hash}");
+            let wake_hash = crate::sha256_json(&json!([
+                "wake",
+                opts.conversation_id,
+                &wake_event_ids,
+                retry
+            ]));
+            let turn_id = super::logical::current(opts.conversation_id)
+                .map(|t| t.turn)
+                .unwrap_or_else(|| format!("turn-{wake_hash}"));
             let intake_digest = crate::sha256_json(&json!({
                 "kind": "wake",
                 "anchors": [],
@@ -279,7 +257,11 @@ impl ProjectAgentRunner {
                 }
                 if let Some(sid) = session_id {
                     parts.push(format!("sessionId={sid}"));
-                    if let Ok(report) = self.supervisor.read_report(opts.workspace_id, sid) {
+                    if super::logical::current(opts.conversation_id)
+                        .is_some_and(|t| t.isolated_wake)
+                    {
+                        parts.push(format!("status={}", event["payload"]["status"]));
+                    } else if let Ok(report) = self.supervisor.read_report(opts.workspace_id, sid) {
                         parts.push(format!("title={}", report.summary.title));
                         parts.push(format!("status={}", report.summary.status));
                         parts.push(format!("verdict={}", report.verdict_outcome));
@@ -349,7 +331,6 @@ impl ProjectAgentRunner {
                 reply_to: Vec::new(),
                 intake_digest,
                 wake_event_ids,
-                matter_wake_event_ids,
                 is_wake: true,
             });
         }
@@ -358,8 +339,15 @@ impl ProjectAgentRunner {
             .first()
             .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?
             .clone();
-        let turn_id = super::user_attempt_turn_id(opts.conversation_id, &input.input_id, retry);
-        let anchor = format!("input-{}", input.input_id);
+        let (turn_id, anchor) = if let Some(t) = super::logical::current(opts.conversation_id) {
+            t.check()?;
+            (t.turn, t.input_ref)
+        } else {
+            (
+                super::user_attempt_turn_id(opts.conversation_id, &input.input_id, retry),
+                format!("input-{}", input.input_id),
+            )
+        };
         let intake_digest =
             crate::sha256_json(&json!({"kind": "user", "anchors": [&anchor], "events": []}));
         Ok(ExternalTurnInput {
@@ -368,7 +356,6 @@ impl ProjectAgentRunner {
             reply_to: vec![anchor],
             intake_digest,
             wake_event_ids: Vec::new(),
-            matter_wake_event_ids: Vec::new(),
             is_wake: false,
         })
     }
@@ -563,17 +550,22 @@ impl ProjectAgentRunner {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
-        let meta = store
-            .read_metadata(opts.conversation_id)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::external_conversation_owned(
-            &profile,
-            opts.conversation_id,
-            &meta,
-        ) {
-            return Err(ProjectError::code("runtime_scope_mismatch"));
-        }
+        let logical = super::logical::current(opts.conversation_id);
+        if let Some(t) = &logical {
+            t.check()?;
+        } else {
+            let meta = store
+                .read_metadata(opts.conversation_id)?
+                .metadata
+                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+            if !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            ) {
+                return Err(ProjectError::code("runtime_scope_mismatch"));
+            }
+        };
         let workspace = opts
             .workspace_path
             .canonicalize()
@@ -581,30 +573,45 @@ impl ProjectAgentRunner {
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let policy = access.snapshot().map_err(|err| ProjectError::code(err.0))?;
         let still_admitted = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &epoch)
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
         let turn_id = prepared_input.turn_id.clone();
-        let transcript = HarnessTranscript::new(
-            &self.data_home,
-            opts.conversation_id,
-            opts.workspace_id,
-            None,
-            HarnessRole::Direct,
-        );
-        let existing_intake = store
-            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
-        let previous = existing_intake
-            .history
-            .messages
-            .iter()
-            .find_map(|row| row.get("runtimeIdentity"))
-            .cloned()
-            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-            .transpose()
-            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let transcript = {
+            let transcript = HarnessTranscript::new(
+                &self.data_home,
+                opts.conversation_id,
+                opts.workspace_id,
+                None,
+                HarnessRole::Direct,
+            );
+            if let Some(t) = logical.clone() {
+                transcript.with_foreground(move |m| t.transport(m))
+            } else {
+                transcript
+            }
+        };
+        let previous = if logical.is_some() {
+            None
+        } else {
+            let existing_intake = store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            existing_intake
+                .history
+                .messages
+                .iter()
+                .find_map(|row| row.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
+        };
         if previous.is_some()
             && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
         {
@@ -637,7 +644,7 @@ impl ProjectAgentRunner {
         // not invalidate a previously opened Codex thread.
         let settings = &instance.instance.settings;
         let config_fingerprint =
-            crate::runtime_binding::instance_account_fingerprint(instance, &workspace);
+            crate::runtime_binding::registered_account_fingerprint(instance, &workspace);
         let instance_id = &settings.instance_id;
         let legacy_account = instance_id == "codex-default"
             && settings.binary_path.is_none()
@@ -674,7 +681,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter: None,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -753,11 +760,14 @@ impl ProjectAgentRunner {
             let mut allowlist: Vec<String> = CodexApprovalBridge::capabilities().into();
             let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
             external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
             let approval_cancel = cancel.child_token();
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                 .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                     |factory| factory(opts.workspace_id));
+            if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
+                port=Box::new(direct_recovery::ExternalPermissionPort{logical:t.clone(),port});
+            }
             let mut direct = None;
             let run = async {
                 let opened = tokio::select! {
@@ -1001,7 +1011,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: vec![],
             messaged_session_ids: vec![],
             coordination_event_ids: prepared.wake_event_ids.clone(),
-            matter_wake_pending: false,
             matter_changes: vec![],
             tool_calls: 0,
             evidenced_results: vec![],
@@ -1067,6 +1076,7 @@ impl ProjectAgentRunner {
                 facts
             })
             .filter(|facts| facts.as_object().is_some_and(|fields| !fields.is_empty()));
+        let mut private_diagnostic = None;
         let (phase, end, hold) = match result {
             Ok(()) => {
                 let mut meta = json!({
@@ -1078,10 +1088,8 @@ impl ProjectAgentRunner {
                 if !prepared.wake_event_ids.is_empty() {
                     meta["wakeEventIds"] = json!(prepared.wake_event_ids);
                 }
-                if !prepared.matter_wake_event_ids.is_empty() {
-                    meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
-                }
-                store.append_message_idempotent(
+                super::logical::record(
+                    &store,
                     opts.conversation_id,
                     &json!({
                         "id": reply_id,
@@ -1141,13 +1149,22 @@ impl ProjectAgentRunner {
                 if let Some(facts) = &diagnostic {
                     meta["diagnostic"] = facts.clone();
                 }
-                store.append_message_idempotent(opts.conversation_id, &json!({
-                    "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
-                    "turnId":turn,"turnKind":turn_kind,"replyTo":prepared.reply_to,"content":message,"createdAt":at,
-                    "meta":meta,
-                    "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
-                        "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
-                }), &at, None)?;
+                if super::logical::current(opts.conversation_id).is_some() {
+                    private_diagnostic = Some(message.clone());
+                }
+                super::logical::record(
+                    &store,
+                    opts.conversation_id,
+                    &json!({
+                        "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
+                        "turnId":turn,"turnKind":turn_kind,"replyTo":prepared.reply_to,"content":message,"createdAt":at,
+                        "meta":meta,
+                        "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
+                            "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
+                    }),
+                    &at,
+                    None,
+                )?;
                 (phase, end, hold)
             }
         };
@@ -1169,25 +1186,32 @@ impl ProjectAgentRunner {
         }
         let mut turn_meta = json!({
             "diagnosticTiming": diagnostic_timing,
+            "externalFailureCode": match &end {TurnEndKind::Failed{code}=>Some(code),_=>None},
             "runtimeIdentity": frozen,
             "runtimeResumeDiagnostic": content.resume_diagnostic,
             "runtimeContextUsage": content.context_usage,
         });
+        if let Some(detail) = private_diagnostic {
+            turn_meta["externalFailureDetail"] = json!(detail);
+        }
         if let Some(facts) = diagnostic {
             turn_meta["diagnostic"] = facts;
         }
         if phase == "done" && !prepared.wake_event_ids.is_empty() {
             turn_meta["wakeEventIds"] = json!(prepared.wake_event_ids);
         }
-        if !prepared.matter_wake_event_ids.is_empty() {
-            turn_meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
-        }
-        store.append_message_idempotent(opts.conversation_id, &json!({
-            "id":turn,"turnId":turn,"turnKind":turn_kind,"kind":"agent_turn","role":"assistant","content":"",
-            "createdAt":at,"replyTo":prepared.reply_to,"runtimeIdentity":frozen,
-            "meta":turn_meta,
-            "rounds":[{"toolCalls":content.steps}],
-        }), &at, None)?;
+        super::logical::record(
+            &store,
+            opts.conversation_id,
+            &json!({
+                "id":turn,"turnId":turn,"turnKind":turn_kind,"kind":"agent_turn","role":"assistant","content":"",
+                "createdAt":at,"replyTo":prepared.reply_to,"runtimeIdentity":frozen,
+                "meta":turn_meta,
+                "rounds":[{"toolCalls":content.steps}],
+            }),
+            &at,
+            None,
+        )?;
         self.update_activity(opts.workspace_id, |activity| {
             activity.phase = phase.into();
             activity.reply_text = clip_utf8_bytes(reply, MAX_STREAM_TEXT_BYTES).into();
@@ -1203,7 +1227,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: matter_effects.spawned_session_ids,
             messaged_session_ids: matter_effects.messaged_session_ids,
             coordination_event_ids: prepared.wake_event_ids.clone(),
-            matter_wake_pending: false,
             matter_changes: matter_effects.matter_changes,
             tool_calls: content.visible_count,
             evidenced_results: vec![],
@@ -1399,7 +1422,7 @@ mod tests {
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(ws.path(), Some("Codex Bot")).unwrap();
         let workspace_id = entry.workspace_id;
-        let conversation_id = profile.agent_conversation_id.unwrap();
+        let conversation_id = host.logical_main(&profile).unwrap();
         let runner = host.runner();
 
         let mut content = TurnContent::default();
@@ -1521,7 +1544,17 @@ mod tests {
             manual_trial: false,
             worker_model_selection: Value::Null,
         };
-        let prepared = runner.prepare_external_turn_input(&opts, None).unwrap();
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-1",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&opts, None))
+            .unwrap();
         let frozen = RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "local:codex".into(),
@@ -1538,22 +1571,24 @@ mod tests {
             turn_id: prepared.turn_id.clone(),
             attempt_id: prepared.turn_id.clone(),
         };
-        let outcome = runner
-            .settle_external_turn(&opts, &frozen, &prepared, "reply-1", &mut content, Ok(()))
+        let outcome = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &opts,
+                    &frozen,
+                    &prepared,
+                    "reply-1",
+                    &mut content,
+                    Ok(()),
+                )
+            })
             .unwrap();
         assert!(matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }));
         assert_eq!(outcome.tool_calls, 3);
         assert!(!outcome.halt_foreground);
 
-        let history = ConversationStore::new(home.path())
-            .read_committed(&conversation_id, None, 1024 * 1024)
-            .unwrap()
-            .history
-            .messages;
-        let turn_row = history
-            .iter()
-            .find(|row| row["kind"] == "agent_turn" && row["turnId"] == prepared.turn_id)
-            .unwrap();
+        let turn_row = ctx.saved_fixture();
         assert!(
             turn_row["meta"]["diagnosticTiming"]["durationMs"]
                 .as_u64()
@@ -1592,8 +1627,16 @@ mod tests {
             worker_model_selection: Value::Null,
         };
         let mut fail_content = TurnContent::default();
-        let fail_prepared = runner
-            .prepare_external_turn_input(&fail_opts, None)
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-2",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let fail_prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&fail_opts, None))
             .unwrap();
         let fail_frozen = RuntimeFrozenIdentity {
             run_id: fail_prepared.turn_id.clone(),
@@ -1601,15 +1644,20 @@ mod tests {
             attempt_id: fail_prepared.turn_id.clone(),
             ..frozen.clone()
         };
-        let failed = runner
-            .settle_external_turn(
-                &fail_opts,
-                &fail_frozen,
-                &fail_prepared,
-                "reply-fail",
-                &mut fail_content,
-                Err(ProjectError::code("codex_turn_failed")),
-            )
+        let failed = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &fail_opts,
+                    &fail_frozen,
+                    &fail_prepared,
+                    "reply-fail",
+                    &mut fail_content,
+                    Err(ProjectError::code("codex_turn_failed")),
+                )
+            })
+            .unwrap();
+        ctx.end_external(peer_store::matter::v10::ExternalExit::Unconfirmed)
             .unwrap();
         assert!(matches!(failed.end, TurnEndKind::Failed { .. }));
         assert!(failed.failure_hold.is_none());
@@ -1618,9 +1666,15 @@ mod tests {
             "ordinary non-hold external failure must not halt queued inputs"
         );
 
-        // Auth failure produces AuthRejected hold and halts foreground
+        // The unconfirmed exit fences this conversation. Test the independent
+        // AuthRejected signal on a fresh Bot with no unresolved effects.
+        let ws = tempfile::tempdir().unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Auth Bot")).unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = host.logical_main(&profile).unwrap();
         let mut auth_input = input.clone();
         auth_input.input_id = "in-3".into();
+        auth_input.workspace_id = workspace_id.clone();
         let auth_opts = RunTurnOptions {
             workspace_id: &workspace_id,
             workspace_path: ws.path(),
@@ -1633,8 +1687,16 @@ mod tests {
             worker_model_selection: Value::Null,
         };
         let mut auth_content = TurnContent::default();
-        let auth_prepared = runner
-            .prepare_external_turn_input(&auth_opts, None)
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-3",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let auth_prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&auth_opts, None))
             .unwrap();
         let auth_frozen = RuntimeFrozenIdentity {
             run_id: auth_prepared.turn_id.clone(),
@@ -1642,15 +1704,18 @@ mod tests {
             attempt_id: auth_prepared.turn_id.clone(),
             ..frozen
         };
-        let auth_failed = runner
-            .settle_external_turn(
-                &auth_opts,
-                &auth_frozen,
-                &auth_prepared,
-                "reply-auth",
-                &mut auth_content,
-                Err(ProjectError::code("codex_unauthorized")),
-            )
+        let auth_failed = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &auth_opts,
+                    &auth_frozen,
+                    &auth_prepared,
+                    "reply-auth",
+                    &mut auth_content,
+                    Err(ProjectError::code("codex_unauthorized")),
+                )
+            })
             .unwrap();
         assert!(matches!(
             auth_failed.failure_hold,
@@ -1661,34 +1726,73 @@ mod tests {
 
     #[test]
     fn only_successful_external_turns_commit_bot_wake_ids() {
-        let home = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host.bind_workspace(ws.path(), Some("Wake Bot")).unwrap();
-        let conversation = profile.agent_conversation_id.unwrap();
-        let runner = host.runner();
-        let events = [
-            json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
-            json!({"eventId":"matter-wake-m","matterOutboxId":1,"kind":"matter_wake"}),
-        ];
-        let opts = RunTurnOptions {
-            workspace_id: &entry.workspace_id,
-            workspace_path: ws.path(),
-            conversation_id: &conversation,
-            kind: "wake",
-            user_inputs: &[],
-            wake_events: &events,
-            holds_lease: true,
-            manual_trial: false,
-            worker_model_selection: Value::Null,
-        };
         for (phase, result) in [
             ("error", Err(ProjectError::code("codex_rate_limit"))),
             ("stopped", Err(ProjectError::code("CANCELLED"))),
             ("done", Ok(())),
         ] {
-            let prepared = runner
-                .prepare_external_turn_input(&opts, Some(phase))
+            let home = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir().unwrap();
+            let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+            let (entry, profile) = host.bind_workspace(ws.path(), Some("Wake Bot")).unwrap();
+            let conversation = host.logical_main(&profile).unwrap();
+            let runner = host.runner();
+            let events = [
+                json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
+                json!({"eventId":"notice","kind":"session_ended"}),
+            ];
+            let opts = RunTurnOptions {
+                workspace_id: &entry.workspace_id,
+                workspace_path: ws.path(),
+                conversation_id: &conversation,
+                kind: "wake",
+                user_inputs: &[],
+                wake_events: &events,
+                holds_lease: true,
+                manual_trial: false,
+                worker_model_selection: Value::Null,
+            };
+            use peer_store::matter::v10 as db;
+            host.ensure_lease(&entry.workspace_id).unwrap();
+            let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+            let writer = k
+                .workspace_writer_state(&entry.workspace_id)
+                .unwrap()
+                .unwrap();
+            let fence = db::Fence {
+                workspace: &entry.workspace_id,
+                owner: host.host_id(),
+                generation: writer.generation,
+                now: chrono::Utc::now().timestamp_millis(),
+            };
+            let bot = profile.registration_id.as_deref().unwrap();
+            let db::BackgroundClaim::New { attempt, turn } = k
+                .claim_background(
+                    fence,
+                    bot,
+                    &conversation,
+                    0,
+                    &["wait-wake-w".into(), "notice".into()],
+                    &"a".repeat(64),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            let ctx = crate::runner::logical::LogicalTurn::for_background(
+                home.path(),
+                fence,
+                bot,
+                &conversation,
+                0,
+                attempt,
+                turn,
+            )
+            .unwrap();
+            let prepared = ctx
+                .clone()
+                .scoped(|| runner.prepare_external_turn_input(&opts, Some(phase)))
                 .unwrap();
             let frozen = serde_json::from_value(json!({
                 "runRuntimeKind":RuntimeKind::Codex,"runtimeInstanceId":"local:codex",
@@ -1699,27 +1803,20 @@ mod tests {
                 reply: "ready".into(),
                 ..Default::default()
             };
-            runner
-                .settle_external_turn(
-                    &opts,
-                    &frozen,
-                    &prepared,
-                    "wake-reply",
-                    &mut content,
-                    result,
-                )
+            ctx.clone()
+                .scoped(|| {
+                    runner.settle_external_turn(
+                        &opts,
+                        &frozen,
+                        &prepared,
+                        "wake-reply",
+                        &mut content,
+                        result,
+                    )
+                })
                 .unwrap();
-            let messages = ConversationStore::new(home.path())
-                .read_committed(&conversation, None, 1024 * 1024)
-                .unwrap()
-                .history
-                .messages;
-            let turn = messages
-                .iter()
-                .find(|m| m["kind"] == "agent_turn" && m["turnId"] == prepared.turn_id)
-                .unwrap();
+            let turn = ctx.saved_fixture();
             assert_eq!(turn["meta"]["diagnosticTiming"]["outcome"], phase);
-            assert_eq!(turn["meta"]["matterWakeEventIds"], json!(["matter-wake-m"]));
             if phase == "done" {
                 assert_eq!(turn["meta"]["wakeEventIds"], json!(prepared.wake_event_ids));
             } else {
@@ -1748,9 +1845,8 @@ mod tests {
                 }
             }),
             json!({
-                "eventId": "ev-matter-2",
-                "kind": "matter_wake",
-                "matterOutboxId": 42,
+                "eventId": "notice-2",
+                "kind": "session_ended",
                 "payload": {
                     "summary": "Review completed."
                 }
@@ -1770,8 +1866,7 @@ mod tests {
         let prepared = runner.prepare_external_turn_input(&opts, None).unwrap();
         assert!(prepared.is_wake);
         assert!(prepared.reply_to.is_empty());
-        assert_eq!(prepared.wake_event_ids, vec!["ev-worker-1", "ev-matter-2"]);
-        assert_eq!(prepared.matter_wake_event_ids, vec!["ev-matter-2"]);
+        assert_eq!(prepared.wake_event_ids, vec!["ev-worker-1", "notice-2"]);
         assert!(prepared.input.text.contains("sess-worker-1"));
         assert!(
             !prepared

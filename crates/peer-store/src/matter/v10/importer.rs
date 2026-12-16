@@ -9,6 +9,8 @@ use std::{
 };
 #[derive(Clone, Serialize)]
 pub struct Registration {
+    /// Allocated once in the trusted registration snapshot, before import.
+    pub logical_conversation_id: String,
     /// Explicit v9 scope. Otherwise match the registered workspace or bot key.
     pub legacy_scope: Option<String>,
     pub scope: ArchiveScope,
@@ -18,6 +20,8 @@ pub struct Registration {
 }
 #[derive(Clone, Serialize)]
 pub struct SourceFile {
+    /// Number of distinct messages preceding this physical segment, excluding aliases.
+    pub ordinal_base: i64,
     pub scope: ArchiveScope,
     pub bound_to: Option<ArchiveScope>,
     pub kind: ArchiveRecordKind,
@@ -131,17 +135,48 @@ fn linked(reg: &Registration, files: &[SourceFile]) -> bool {
                 && !reg.chain.contains(&f.conversation)
         })
 }
-pub(super) fn logical(s: &ArchiveScope) -> String {
-    hash(
-        json!(["logical", s.workspace_id, s.bot_id])
-            .to_string()
-            .as_bytes(),
-    )
+impl SnapshotSource {
+    /// A resumed import must use the alias recorded by the first committed batch.
+    pub(super) fn bound_snapshot<'a>(
+        &'a self,
+        db: &Connection,
+    ) -> Result<std::borrow::Cow<'a, Self>> {
+        let mut snapshot = std::borrow::Cow::Borrowed(self);
+        let mut lookup=db.prepare("SELECT m.new_id FROM legacy_map m JOIN logical_conversations l
+            ON m.workspace_id=l.workspace_id AND m.old_key=l.bot_id AND m.new_id=l.logical_conversation_id
+            WHERE m.workspace_id=? AND m.old_key=? AND m.kind='conversation' AND m.disposition='mapped'")?;
+        for (i, r) in self.registrations.iter().enumerate() {
+            let mapped: Option<String> = lookup
+                .query_row(params![r.scope.workspace_id, r.scope.bot_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(l) = mapped
+                && l != r.logical_conversation_id
+            {
+                snapshot.to_mut().registrations[i].logical_conversation_id = l;
+            }
+        }
+        Ok(snapshot)
+    }
+    pub(super) fn logical(&self, scope: &ArchiveScope) -> Result<&str> {
+        self.registrations
+            .iter()
+            .find(|r| &r.scope == scope)
+            .map(|r| r.logical_conversation_id.as_str())
+            .ok_or(Error::Unknown)
+    }
 }
-fn stage(db: &Connection, path: &Path, f: &SourceFile, e: &ArchiveEntry) -> Result<()> {
+fn stage(
+    db: &Connection,
+    logical: &str,
+    path: &Path,
+    f: &SourceFile,
+    e: &ArchiveEntry,
+) -> Result<()> {
     let mut insert = db.prepare_cached("INSERT INTO history VALUES(?,?,?,?,?,?,?,?)")?;
     let mut prev = None;
-    for line in BufReader::new(File::open(path)?).lines() {
+    for (index, line) in BufReader::new(File::open(path)?).lines().enumerate() {
         let line = line?;
         let m: Value = serde_json::from_str(&line)?;
         let time = m["message_created_at_utc_ms"]
@@ -153,8 +188,9 @@ fn stage(db: &Connection, path: &Path, f: &SourceFile, e: &ArchiveEntry) -> Resu
                     .map(|t| t.timestamp_millis())
             })
             .ok_or(Error::Unknown)?;
-        let ordinal = m["original_ordinal"]
-            .as_i64()
+        let ordinal = m
+            .get("original_ordinal")
+            .map_or_else(|| f.ordinal_base.checked_add(index as i64), Value::as_i64)
             .filter(|o| *o >= 0 && prev.is_none_or(|p| p < *o))
             .ok_or(Error::Unknown)?;
         prev = Some(ordinal);
@@ -168,7 +204,7 @@ fn stage(db: &Connection, path: &Path, f: &SourceFile, e: &ArchiveEntry) -> Resu
             return Err(Error::Unknown);
         }
         insert.execute(params![
-            logical(&f.scope),
+            logical,
             time,
             f.conversation,
             ordinal,
@@ -192,7 +228,7 @@ CREATE INDEX temp.ordinals ON history(l,c,o);
 CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof TEXT,state TEXT);")?;
     let mut physical = BTreeMap::new();
     for (f, e) in src.files.iter().zip(entries) {
-        let l = logical(&f.scope);
+        let l = src.logical(&f.scope).ok();
         let registration = src.registrations.iter().find(|r| r.scope == f.scope);
         let key = json!([f.scope, f.kind, f.legacy_key, f.path]).to_string();
         let direct = matches!(f.kind, Root | H | Sibling);
@@ -208,6 +244,7 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         let state = if f.bound_to.is_none()
             || registration.is_none()
             || f.expected_digest.as_ref().is_some_and(|d| *d != e.digest)
+            || f.ordinal_base < 0
             || f.generation < 0
         {
             "unknown"
@@ -223,15 +260,7 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         {
             "unknown"
         } else if let Some(old) = physical.get(&f.physical_id) {
-            if old
-                == &(
-                    l.clone(),
-                    &f.conversation,
-                    &e.digest,
-                    e.bytes,
-                    e.line_boundary,
-                )
-            {
+            if old == &(l, &f.conversation, &e.digest, e.bytes, e.line_boundary) {
                 "alias"
             } else {
                 db.execute(
@@ -243,15 +272,9 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         } else {
             physical.insert(
                 &f.physical_id,
-                (
-                    l.clone(),
-                    &f.conversation,
-                    &e.digest,
-                    e.bytes,
-                    e.line_boundary,
-                ),
+                (l, &f.conversation, &e.digest, e.bytes, e.line_boundary),
             );
-            match stage(db, &archive.join(&e.digest), f, e) {
+            match stage(db, l.ok_or(Error::Unknown)?, &archive.join(&e.digest), f, e) {
                 Ok(()) => "mapped",
                 Err(Error::Invalid | Error::Unknown) => "unknown",
                 Err(e) => return Err(e),
@@ -371,25 +394,54 @@ pub fn import_snapshot(
     root: &Path,
     opt: &ImportOptions,
 ) -> Result<ImportProgress> {
-    if opt.max_segment_messages == 0 || src.registrations.is_empty() {
+    fs::create_dir_all(root)?;
+    import_guarded(src, root, opt, cutover::writer_guard(root)?)
+}
+
+pub(super) fn import_guarded(
+    src: &SnapshotSource,
+    root: &Path,
+    opt: &ImportOptions,
+    guard: File,
+) -> Result<ImportProgress> {
+    if opt.max_segment_messages == 0 || (src.registrations.is_empty() && src.database.is_none()) {
         return Err(Error::Invalid);
     }
     let mut scopes = BTreeSet::new();
+    let mut logical_ids = BTreeSet::new();
     for r in &src.registrations {
-        if !scopes.insert(&r.scope) || r.scope.workspace_id.is_empty() || r.scope.bot_id.is_empty()
+        let uuid = uuid::Uuid::parse_str(&r.logical_conversation_id).map_err(|_| Error::Invalid)?;
+        if uuid.get_version_num() != 4
+            || uuid.to_string() != r.logical_conversation_id
+            || !logical_ids.insert(uuid)
+            || !scopes.insert(&r.scope)
+            || r.scope.workspace_id.is_empty()
+            || r.scope.bot_id.is_empty()
         {
             return Err(Error::Invalid);
         }
     }
     let archive = root.join("legacy_archive");
     fs::create_dir_all(&archive)?;
-    let _guard = cutover::writer_guard(root)?;
+
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(root.join("migration.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
+    let candidate = root.canonicalize()?.join("candidate.sqlite");
+    let bound = if candidate.try_exists()? {
+        let db = Connection::open_with_flags(
+            &candidate,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        version(&db)?;
+        src.bound_snapshot(&db)?
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    };
+    let src = bound.as_ref();
     let source_db = src
         .database
         .as_ref()
@@ -443,7 +495,7 @@ pub fn import_snapshot(
             Some(&src.registrations),
         )?
     }
-    let mut k = MatterKernelV10::open_isolated(root)?;
+    let mut k = MatterKernelV10::open_guarded(root, &dest, guard)?;
     let mut progress = ImportProgress {
         snapshot_id: snapshot_id.clone(),
         complete: false,
@@ -455,7 +507,7 @@ pub fn import_snapshot(
     for r in &src.registrations {
         let s = &r.scope;
         let w = &s.workspace_id;
-        let l = logical(s);
+        let l = src.logical(s)?.to_owned();
         tx.execute(
             "INSERT OR IGNORE INTO workspace_writer VALUES(?,1,'migration',0,'paused',0)",
             [w],
@@ -464,6 +516,17 @@ pub fn import_snapshot(
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w, s.bot_id, l])? {
             return Err(Error::Conflict);
         }
+        tx.execute(
+            "INSERT OR IGNORE INTO legacy_map VALUES(?,'conversation',?,?,?,?,'mapped')",
+            params![
+                w,
+                s.bot_id,
+                l,
+                hash(s.bot_id.as_bytes()),
+                json!({"root":r.chain.first()}).to_string()
+            ],
+        )?;
+        if !tx.prepare("SELECT 1 FROM legacy_map WHERE workspace_id=? AND kind='conversation' AND old_key=? AND new_id=? AND disposition='mapped'")?.exists(params![w,s.bot_id,l])? {return Err(Error::Conflict);}
         tx.execute(
             "INSERT OR IGNORE INTO data_migration_markers VALUES(?,10,?,?,'0',?,'copying',1,?)",
             params![w, l, snapshot_id, snapshot_id, opt.now_ms],
@@ -479,7 +542,7 @@ pub fn import_snapshot(
             matters USING(matter_id)", [])?;
     tx.commit()?;
     for s in scopes {
-        let l = logical(s);
+        let l = src.logical(s)?.to_owned();
         let w = &s.workspace_id;
         let (_lock, dir) = v10_timeline::locked(root, &l)?;
         loop {
@@ -516,7 +579,9 @@ pub fn import_snapshot(
                 tx.execute("INSERT INTO
             conversation_segments(logical_conversation_id,segment_no,segment_id,manifest_ref,first_seq,state)
             VALUES(?,?,?,'manifest',?,'active')", params![l, no, id(), first])?;
+                super::legacy_window::seal_ranges(&tx, w, &l)?;
                 import_facts(&tx, s, &archive, src, &entries)?;
+                receipts::reconcile(&tx, s, &l, opt.now_ms)?;
             } else {
                 tx.execute(
                     "UPDATE logical_conversations SET next_seq=? WHERE logical_conversation_id=?",
@@ -541,4 +606,8 @@ pub fn import_snapshot(
     Ok(progress)
 }
 mod facts;
+mod physical;
+mod queue;
+mod receipts;
 use facts::import_facts;
+pub use physical::{conversation_index, conversation_sources};

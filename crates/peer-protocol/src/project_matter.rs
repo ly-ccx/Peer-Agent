@@ -412,7 +412,10 @@ pub fn derive_matter_lifecycle(
     }
     if latest.is_some_and(|run| {
         run["nextAction"] == "retry-isolation"
-            || run["blockReason"] == "needs-target"
+            || matches!(
+                run["blockReason"].as_str(),
+                Some("needs-target" | "worktree_root_obstructed")
+            )
             || run["failureCode"] == "needs-target"
             || run["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "needs-target"
     }) {

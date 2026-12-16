@@ -1,0 +1,368 @@
+//! A failed input retains its original provider even after a context reset.
+//! Native sessions, tools, history and drafts never cross the admission boundary.
+use super::*;
+use peer_project_agent::vnext::{
+    self, VNextError as Error,
+    host::{fault, prepare},
+    scheduler::{Commit, Job},
+};
+use peer_protocol::{projection::FailureSubjectV1, runtime_harness::RuntimeKind};
+use peer_store::matter::v10 as db;
+
+struct Turn {
+    rt: Arc<ProjectHostRuntime>,
+    item: db::DueItem,
+    writer: db::WorkspaceWriterState,
+    epoch: String,
+    a: db::ClaimedTurnAttempt,
+    interrupted: Option<usize>,
+}
+type Outcome = Result<Option<String>, Option<FailureFacts>>;
+impl Turn {
+    fn fence(&self, now: i64) -> db::Fence<'_> {
+        db::Fence {
+            workspace: &self.item.workspace_id,
+            owner: &self.writer.owner,
+            generation: self.writer.generation,
+            now,
+        }
+    }
+    fn current(&self) -> bool {
+        self.rt.is_enabled()
+            && self
+                .rt
+                .host
+                .holds_lease_generation(&self.item.workspace_id, &self.epoch)
+    }
+    fn read(&self, k: &db::MatterKernelV10, now: i64) -> Result<db::ClaimedInput, Cause> {
+        if !self.current() {
+            return Err(Cause::AdmissionDenied);
+        }
+        let input = k
+            .claimed_input(self.fence(now), &self.item.bot_id, &self.item.key, &self.a)
+            .map_err(|_| Cause::BindingInvalid)?
+            .ok_or(Cause::BindingInvalid)?;
+        self.rt
+            .host
+            .revalidate_input(&self.item.workspace_id, &input.admission)
+            .map_err(|cause| {
+                if input.continuation {
+                    Cause::BindingInvalid
+                } else {
+                    cause
+                }
+            })?;
+        Ok(input)
+    }
+    fn start(&mut self, turn: &str) -> Result<db::ClaimedInput, Cause> {
+        let mut k = db::MatterKernelV10::open_live(&self.rt.data_home)
+            .map_err(|_| Cause::AdmissionDenied)?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let input = self.read(&k, now)?;
+        k.transition_attempt(
+            db::Operation {
+                key: &format!("start:{}:{}", self.a.attempt_id, self.a.lease_generation),
+                fence: self.fence(now),
+            },
+            &self.a.attempt_id,
+            self.a.version,
+            db::Transition::Running(turn),
+        )
+        .map_err(|_| Cause::AdmissionDenied)?;
+        self.a.version += 1;
+        Ok(input)
+    }
+    async fn execute(&mut self, input: db::ClaimedInput, cancel: &CancellationToken) -> Outcome {
+        let failure = |c| Some(fault(c, ()));
+        let binding = &input.admission.binding;
+        let peer = if binding.kind == RuntimeKind::Peer {
+            let profile = self
+                .rt
+                .host
+                .profiles()
+                .read(&self.item.workspace_id)
+                .ok_or_else(|| failure(Cause::ProfileMissing))?;
+            let sel = peer_runtime::model_catalog::resolve_harness_model(
+                &self.rt.data_home,
+                "project_agent",
+                profile.model_policy.as_ref(),
+                binding,
+            )
+            .map_err(|_| failure(Cause::ModelMismatch))?;
+            let mut loaded = None;
+            prepare(
+                cancel.clone(),
+                MODEL_PREPARATION_TIMEOUT,
+                &sel.entry.model_id,
+                async {
+                    let (model, provider) = self
+                        .rt
+                        .prepare_role_model(
+                            &self.item.workspace_id,
+                            "project_agent",
+                            Some(binding),
+                            true,
+                            cancel,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            RoleLoadFailure::Model(f) => f,
+                            RoleLoadFailure::Runtime(_) => fault(Cause::AdmissionDenied, ()),
+                        })?;
+                    if provider.as_ref() != Some(&sel.entry.provider_id) {
+                        return Err(fault(Cause::ModelMismatch, ()));
+                    }
+                    let name = model.model_id().to_owned();
+                    loaded = Some(model);
+                    Ok(name)
+                },
+            )
+            .await
+            .map_err(Some)?;
+            Some(loaded.ok_or_else(|| failure(Cause::ModelLoadFailed))?)
+        } else {
+            None
+        };
+        if cancel.is_cancelled() {
+            return Err(failure(Cause::AdmissionDenied));
+        }
+        let turn = input
+            .reissue_turn
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let checked = self.start(&turn).map_err(failure)?;
+        if !checked.isolated && (checked.matter.is_none() || peer.is_some()) {
+            use peer_project_agent::runner::{LogicalInputTurn, TurnEndKind};
+            let worker_selection = self
+                .rt
+                .worker_selection_json(&self.item.workspace_id, cancel)
+                .await;
+            let verifier = self
+                .rt
+                .verifier_model(&self.item.workspace_id, cancel)
+                .await;
+            let token = LogicalInputTurn {
+                fence: self.fence(chrono::Utc::now().timestamp_millis()),
+                bot: &self.item.bot_id,
+                logical: &self.item.key,
+                claim: &self.a,
+                turn: &turn,
+                worker_selection,
+            };
+            let result = self
+                .rt
+                .host
+                .run_logical_input(token, peer.as_ref(), verifier.as_ref(), cancel)
+                .await
+                .map_err(|_| None)?;
+            // Non-Peer outcomes have already been fenced by run_logical_input.
+            if checked.admission.binding.kind != RuntimeKind::Peer {
+                return Ok(None);
+            }
+            return match result.end {
+                TurnEndKind::ReplyCommitted { .. }
+                | TurnEndKind::Yielded
+                | TurnEndKind::AwaitingChildren { .. }
+                | TurnEndKind::UserStopped => Ok(None),
+                TurnEndKind::Failed { code }
+                    if code == "model_stream_incomplete"
+                        || (result.tool_calls > 0 && code == "model_http_rejected") =>
+                {
+                    self.interrupted = Some(result.tool_calls);
+                    Err(failure(Cause::Unknown))
+                }
+                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen if result.tool_calls == 0 => {
+                    Err(failure(Cause::Unknown))
+                }
+                _ => Err(None),
+            };
+        }
+        let claim = db::InputTransport {
+            workspace: self.item.workspace_id.clone(),
+            bot: self.item.bot_id.clone(),
+            logical: self.item.key.clone(),
+            matter: checked.matter.clone(),
+            attempt: self.a.attempt_id.clone(),
+            turn,
+            version: self.a.version,
+            generation: self.writer.generation,
+            lease_generation: self.a.lease_generation,
+        };
+        let authority = || {
+            self.current()
+                && self
+                    .rt
+                    .host
+                    .revalidate_input(&self.item.workspace_id, &input.admission)
+                    .is_ok()
+        };
+        vnext::input::execute_isolated(
+            &self.rt.data_home,
+            &checked,
+            claim,
+            peer.as_ref(),
+            &authority,
+            cancel,
+        )
+        .await
+        .map(Some)
+        .map_err(|cause| cause.map(|c| fault(c, ())))
+    }
+    fn finish(self, k: &mut db::MatterKernelV10, now: i64, outcome: Outcome) -> vnext::Result<()> {
+        if !self.current() {
+            return Err(Error::StaleEpoch);
+        }
+        let key = format!("input-finish:{}", self.a.attempt_id);
+        let op = db::Operation {
+            fence: self.fence(now),
+            key: &key,
+        };
+        match outcome {
+            Ok(None) => {}
+            _ if let Some(version) =
+                k.sealed_attempt_version(op.fence, &self.item.key, &self.a)? =>
+            {
+                k.transition_attempt(
+                    op,
+                    &self.a.attempt_id,
+                    version,
+                    db::Transition::EffectUnknown,
+                )?;
+            }
+            Ok(Some(text)) if self.read(k, now).is_ok() => {
+                k.commit_turn_answer(op, &self.item.bot_id, &self.item.key, &self.a, &text)?;
+            }
+            Err(Some(f)) => {
+                let retry = f.default_retryable()
+                    && !matches!(f.cause, Cause::ModelMismatch | Cause::BindingInvalid);
+                let failure = f
+                    .bind(
+                        FailureSubjectV1::Attempt {
+                            attempt_id: self.a.attempt_id.clone(),
+                        },
+                        None,
+                        retry,
+                        true,
+                    )
+                    .map_err(|_| Error::Incompatible)?;
+                k.transition_attempt(
+                    op,
+                    &self.a.attempt_id,
+                    self.a.version,
+                    self.interrupted
+                        .map_or(db::Transition::Failed(&failure), |n| {
+                            db::Transition::Interrupted(&failure, n)
+                        }),
+                )?;
+            }
+            _ => {
+                k.transition_attempt(
+                    op,
+                    &self.a.attempt_id,
+                    self.a.version,
+                    db::Transition::EffectUnknown,
+                )?;
+            }
+        }
+        self.rt
+            .emit_conversation_changed(&self.item.workspace_id, Some(&self.item.key));
+        self.rt.emit_changed(vec![self.item.workspace_id]);
+        Ok(())
+    }
+}
+pub(super) fn claim(
+    rt: Arc<ProjectHostRuntime>,
+    k: &mut db::MatterKernelV10,
+    item: db::DueItem,
+    now: i64,
+    cancel: CancellationToken,
+    writer: db::WorkspaceWriterState,
+    epoch: String,
+) -> vnext::Result<Job> {
+    let f = db::Fence {
+        workspace: &item.workspace_id,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let (head, target) = k
+        .queued_target(&item.workspace_id, &item.bot_id, &item.key)?
+        .ok_or(Error::Conflict)?;
+    if let Some(m) = target
+        && rt.host.is_candidate_review_active(&item.workspace_id, &m)
+    {
+        rt.host.preempt_candidate_review(&item.workspace_id, &m);
+        return Err(Error::Conflict);
+    }
+    if let Some((id, admission)) =
+        k.queued_foreground(&item.workspace_id, &item.bot_id, &item.key)?
+        && id == head
+        && admission.binding.kind == RuntimeKind::Peer
+    {
+        if matches!(
+            peer_store::ModelConfigStore::new(&rt.data_home)
+                .begin(Duration::ZERO, None)
+                .and_then(|lock| lock.finish()),
+            Err(peer_store::StoreError::LockBusy)
+        ) {
+            k.configuration_hold(f, &item.bot_id, &item.key, &head)?;
+            rt.block_delivery(
+                &item.workspace_id,
+                InputDeliveryStage::Model,
+                "config_lock_busy",
+            );
+            // Hold the scheduler slot, never a model or SQLite lease.
+            return Ok(Box::pin(async move {
+                tokio::select! {_=cancel.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+                Box::new(|_: &mut db::MatterKernelV10, _| Ok(())) as Commit
+            }));
+        }
+        rt.clear_delivery_blocker(&item.workspace_id, &[InputDeliveryStage::Model]);
+    }
+    let a = k
+        .claim_queued_attempt(
+            db::Operation {
+                fence: f,
+                key: &uuid::Uuid::new_v4().to_string(),
+            },
+            &item.key,
+            now + 120_000,
+            Some(&head),
+        )?
+        .ok_or(Error::Conflict)?;
+    let mut turn = Turn {
+        rt: rt.clone(),
+        item,
+        writer,
+        epoch,
+        interrupted: None,
+        a,
+    };
+    rt.emit_conversation_changed(&turn.item.workspace_id, Some(&turn.item.key));
+    let input = turn.read(k, now);
+    let (send, receive) = oneshot::channel();
+    rt.spawner
+        .spawn(move |guard| {
+            tokio::task::spawn_local(async move {
+                let _guard = guard;
+                let outcome = match input {
+                    Ok(input) => turn.execute(input, &cancel).await,
+                    Err(code) => Err(Some(fault(code, ()))),
+                };
+                let _ = send.send((turn, outcome));
+            });
+        })
+        .map_err(|_| Error::Interrupted)?;
+    Ok(Box::pin(async move {
+        let result = receive.await;
+        let commit: Commit = Box::new(move |k, now| {
+            // A lost runner leaves its own attempt fenced until lease expiry.
+            // Restarting the scheduler here would abort other Bots’ live jobs.
+            let Ok((turn, outcome)) = result else {
+                return Ok(());
+            };
+            turn.finish(k, now, outcome)
+        });
+        commit
+    }))
+}

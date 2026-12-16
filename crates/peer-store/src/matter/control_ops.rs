@@ -15,9 +15,32 @@ pub struct Ticket {
     principal: String,
     operation: String,
     fingerprint: String,
+    method: String,
 }
 
 impl MatterStore {
+    fn control_transaction<T>(
+        &self,
+        scope: &str,
+        method: &str,
+        command: impl FnOnce(&Connection) -> MatterStoreResult<T>,
+    ) -> MatterStoreResult<T> {
+        if matches!(
+            method,
+            "bus.send"
+                | "bus.reply"
+                | "host_lease_request"
+                | "host_lease_release"
+                | "bus_broadcast"
+        ) {
+            // These receipts refer exclusively to independently authorized bus
+            // effects. They cannot touch Matter revisions or schedule a turn.
+            self.kernel()?.bus_receipt(command)
+        } else {
+            self.write(scope, |tx| command(tx.db))
+        }
+    }
+
     pub fn admit_control(
         &self,
         scope: &str,
@@ -41,12 +64,12 @@ impl MatterStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        self.write(scope, |tx| {
-            let inserted=tx.db.execute("INSERT INTO control_operations VALUES (?1,?2,?3,?4,?5,'pending',?6,NULL,?7) ON CONFLICT(scope,principal,operation_id) DO NOTHING",params![scope,principal,operation,method,hash,subject,chrono::Utc::now().timestamp_millis()])?;
+        self.control_transaction(scope,method, |tx| {
+            let inserted=tx.execute("INSERT INTO control_operations VALUES (?1,?2,?3,?4,?5,'pending',?6,NULL,?7) ON CONFLICT(scope,principal,operation_id) DO NOTHING",params![scope,principal,operation,method,hash,subject,chrono::Utc::now().timestamp_millis()])?;
             if inserted==1 {
-                return Ok(Admission::Execute(Ticket{scope:scope.into(),principal:principal.into(),operation:operation.into(),fingerprint:hash}))
+                return Ok(Admission::Execute(Ticket{scope:scope.into(),method:method.into(),principal:principal.into(),operation:operation.into(),fingerprint:hash}))
             }
-            let (existing, receipt):(String,Option<String>)=tx.db.query_row("SELECT fingerprint,receipt_json FROM control_operations WHERE scope=?1 AND principal=?2 AND operation_id=?3",params![scope,principal,operation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (existing, receipt):(String,Option<String>)=tx.query_row("SELECT fingerprint,receipt_json FROM control_operations WHERE scope=?1 AND principal=?2 AND operation_id=?3",params![scope,principal,operation],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if existing!=hash {return Err(MatterStoreError::OperationConflict)}
             match receipt {
                 Some(v)=>Ok(Admission::Replay(decode(&v)?)),
@@ -57,8 +80,8 @@ impl MatterStore {
 
     /// Release only a pending intent whose effect was definitively rejected.
     pub fn abort_control(&self, ticket: Ticket) -> MatterStoreResult<()> {
-        self.write(&ticket.scope, |tx| {
-            let deleted = tx.db.execute(
+        self.control_transaction(&ticket.scope, &ticket.method, |tx| {
+            let deleted = tx.execute(
                 "DELETE FROM control_operations
                  WHERE scope=?1 AND principal=?2 AND operation_id=?3
                    AND fingerprint=?4 AND state='pending'",
@@ -82,8 +105,8 @@ impl MatterStore {
         } else {
             "unknown"
         };
-        self.write(&ticket.scope,|tx|{
-            if tx.db.execute("UPDATE control_operations SET state=?5,receipt_json=?6,updated_at_ms=?7 WHERE scope=?1 AND principal=?2 AND operation_id=?3 AND fingerprint=?4 AND state='pending'",
+        self.control_transaction(&ticket.scope,&ticket.method,|tx|{
+            if tx.execute("UPDATE control_operations SET state=?5,receipt_json=?6,updated_at_ms=?7 WHERE scope=?1 AND principal=?2 AND operation_id=?3 AND fingerprint=?4 AND state='pending'",
                 params![ticket.scope,ticket.principal,ticket.operation,ticket.fingerprint,state,receipt.map(encode).transpose()?,chrono::Utc::now().timestamp_millis()])?!=1{
                 return Err(MatterStoreError::OperationConflict)
             }
@@ -138,7 +161,7 @@ mod tests {
     #[test]
     fn abort_only_releases_the_matching_pending_intent() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = super::super::tests::live(home.path(), &["ws"]);
         let start =
             |principal, body| store.admit_control("ws", principal, "op", "bus.send", None, &body);
         let ticket = |principal, body| {
@@ -167,6 +190,7 @@ mod tests {
                 principal: t.principal.clone(),
                 operation: t.operation.clone(),
                 fingerprint: t.fingerprint.clone(),
+                method: t.method.clone(),
             };
             store.settle_control(t, receipt.as_ref()).unwrap();
             assert!(matches!(
@@ -181,7 +205,7 @@ mod tests {
     #[test]
     fn scoped_replay_or_unknown_after_restart() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = super::super::tests::live(home.path(), &["a"]);
         let start = |who, body| {
             MatterStore::new(home.path()).admit_control("a", who, "k", "bus.send", None, &body)
         };

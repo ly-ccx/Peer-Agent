@@ -55,6 +55,7 @@ use std::{
 
 mod approval_recovery;
 pub(crate) mod autonomy;
+pub(crate) mod checkpoint;
 mod coordination_erasure;
 mod followup;
 mod isolation;
@@ -65,6 +66,7 @@ mod external_verifier;
 mod external_worker;
 pub(crate) mod gate;
 mod runtime_identity;
+mod terminal;
 mod verification;
 mod worker_fence;
 mod worktree_lifecycle;
@@ -703,7 +705,6 @@ pub struct SessionSupervisor {
     transitions: Arc<Mutex<()>>,
     worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
     cleanup_previews: Mutex<worktree::workbench::Previews>,
-    thread_retry_after: Mutex<HashMap<String, i64>>,
     parent_coordination: Option<Arc<crate::CoordinationHub>>,
     verifying_sessions: Mutex<HashMap<String, verification::ActiveVerification>>,
     interactive_bridge: RwLock<Option<Arc<dyn InteractiveContentBridge>>>,
@@ -1211,13 +1212,56 @@ impl SessionSupervisor {
 
     /// Reads the combined user message text for one or more anchor message IDs
     /// in a parent project-agent conversation.
+    fn registered_bot_parent(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<(String, String)>, ProjectError> {
+        let Some(profile) = self.profiles.read_strict(workspace)? else {
+            return Ok(None);
+        };
+        let Some(bot) = profile.registration_id.as_deref() else {
+            return Ok(None);
+        };
+        if !profile.is_active() {
+            return Err(ProjectError::code("BOT_NOT_BOUND"));
+        }
+        let logical = peer_store::matter::MatterStore::new(&self.data_home)
+            .read(workspace, |r| {
+                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .registered_logical(bot)
+            })
+            .map_err(|_| ProjectError::code("BOT_NOT_BOUND"))?;
+        Ok(Some((bot.to_owned(), logical)))
+    }
+
     pub(crate) fn anchor_text_for_ids(
         &self,
+        workspace: &str,
         parent_conv_id: &str,
         anchor_ids: &[String],
     ) -> String {
         if parent_conv_id.is_empty() || anchor_ids.is_empty() {
             return String::new();
+        }
+        match self.registered_bot_parent(workspace) {
+            Ok(Some((bot, l))) if l == parent_conv_id => {
+                let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                else {
+                    return String::new();
+                };
+                let Ok(snapshot) = k.interaction_snapshot(workspace, &bot, &l, None) else {
+                    return String::new();
+                };
+                return anchor_ids
+                    .iter()
+                    .filter_map(|id| snapshot.message(id).ok())
+                    .filter_map(|row| crate::vnext::conversation::message(workspace, row))
+                    .filter_map(|m| m["content"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            Err(_) => return String::new(),
+            _ => {}
         }
         let Ok(msgs) = crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
         else {
@@ -1265,25 +1309,12 @@ impl SessionSupervisor {
         if ids.is_empty() {
             return String::new();
         }
+        let workspace = origin["workspaceId"].as_str().unwrap_or("");
+        if !matches!(self.registered_bot_parent(workspace), Ok(None)) {
+            return self.anchor_text_for_ids(workspace, parent_conv_id, &ids);
+        }
         if let Some(cache) = parent_anchors {
             let map = cache.entry(parent_conv_id.to_owned()).or_insert_with(|| {
-                let workspace = origin["workspaceId"].as_str().unwrap_or("");
-                if self
-                    .profiles
-                    .read(workspace)
-                    .filter(BotProfile::is_active)
-                    .is_some_and(|profile| {
-                        profile.agent_conversation_id.as_deref() == Some(parent_conv_id)
-                    })
-                    && let Ok(reader) = self.conversations.interaction_reader(
-                        workspace,
-                        parent_conv_id,
-                        crate::bot_interactions::project,
-                    )
-                    && let Ok(anchors) = reader.anchor_texts()
-                {
-                    return anchors;
-                }
                 crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
                     .ok()
                     .map(|msgs| {
@@ -1303,7 +1334,7 @@ impl SessionSupervisor {
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
-            self.anchor_text_for_ids(parent_conv_id, &ids)
+            self.anchor_text_for_ids(workspace, parent_conv_id, &ids)
         }
     }
 
@@ -1624,7 +1655,6 @@ impl SessionSupervisor {
             transitions: Arc::new(Mutex::new(())),
             worker_episodes: Mutex::default(),
             cleanup_previews: Mutex::default(),
-            thread_retry_after: Mutex::default(),
             parent_coordination: None,
             verifying_sessions: Mutex::new(HashMap::new()),
             interactive_bridge: RwLock::new(None),
@@ -1760,9 +1790,20 @@ impl SessionSupervisor {
     }
 
     pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
-        let path = self.plan_file(plan_id);
-        let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
-        serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))
+        Self::load_current_plan(&self.data_home, plan_id, &self.plan_file(plan_id))
+    }
+
+    fn load_current_plan(home: &Path, plan_id: &str, path: &Path) -> Result<Value, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return checkpoint::worker_projection(home, plan_id);
+        }
+        let raw = fs::read_to_string(path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
+        let plan: Value =
+            serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+        if !plan["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        Ok(plan)
     }
 
     pub fn save_plan_json(&self, plan: &Value) -> Result<(), ProjectError> {
@@ -1771,6 +1812,13 @@ impl SessionSupervisor {
     }
 
     fn write_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string()
+            || plan["planId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("plan-matter-"))
+        {
+            return self.write_checkpoint(plan);
+        }
         let plan_id = plan["planId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1848,6 +1896,12 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn all_delegated_summaries(&self) -> Vec<WorkSessionSummary> {
+        let mut all = self.classic_summaries();
+        all.retain(|s| s.matter_id.is_none());
+        all.extend(self.worker_summaries());
+        all
+    }
+    fn classic_summaries(&self) -> Vec<WorkSessionSummary> {
         let Some(cur_index_stamp) = peer_store::SourceRevision::read(&self.index_file())
             .ok()
             .filter(|s| !s.is_missing())
@@ -1975,6 +2029,15 @@ impl SessionSupervisor {
     /// Canonical writes publish both by replacement. Direct command lookups
     /// continue through the supervisor's existing fresh reads.
     pub fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+        let mut all = self.projected_classic_summaries();
+        let workers = self.worker_summaries();
+        if !workers.is_empty() || all.iter().any(|s| s.matter_id.is_some()) {
+            Arc::make_mut(&mut all).retain(|s| s.matter_id.is_none());
+            Arc::make_mut(&mut all).extend(workers);
+        }
+        all
+    }
+    fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,
@@ -2015,7 +2078,7 @@ impl SessionSupervisor {
         {
             return Arc::clone(summaries);
         }
-        let summaries = Arc::new(self.all_delegated_summaries());
+        let summaries = Arc::new(self.classic_summaries());
         if let Some(before) = before.filter(|v| stamp().as_ref() == Some(v))
             && summaries.len() <= 4096
         {
@@ -2033,6 +2096,9 @@ impl SessionSupervisor {
         plan_id: &str,
         lifecycle_only: bool,
     ) -> Result<Arc<Value>, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return checkpoint::worker_projection(&self.data_home, plan_id).map(Arc::new);
+        }
         type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
@@ -2060,6 +2126,9 @@ impl SessionSupervisor {
         } else {
             self.read_plan(plan_id)?
         };
+        if !value["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let cache_bytes = if lifecycle_only {
             // A legacy plan can also have large tasks or runner fields.
             serde_json::to_vec(&value).map_or(u64::MAX, |bytes| bytes.len() as u64)
@@ -2150,6 +2219,9 @@ impl SessionSupervisor {
         self.list_sessions(workspace_id)
             .into_iter()
             .filter_map(|summary| {
+                if summary.matter_id.is_some() {
+                    return self.read_plan(&summary.plan_id).ok();
+                }
                 let large = fs::symlink_metadata(self.plan_file(&summary.plan_id))
                     .ok()?
                     .len()
@@ -2495,6 +2567,9 @@ impl SessionSupervisor {
         plan: &mut Value,
         initiated_by: &str,
     ) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            return self.persist_matter_terminal(plan, None);
+        }
         let origin = &plan["delegationOrigin"];
         let workspace = origin["workspaceId"]
             .as_str()
@@ -2582,6 +2657,31 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        let mut req = req;
+        if let Some((_, l)) = self.registered_bot_parent(&req.workspace_id)? {
+            let profile = self
+                .profiles
+                .read(&req.workspace_id)
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            if req.parent_conversation_id == l
+                || Some(&req.parent_conversation_id) == profile.agent_conversation_id.as_ref()
+            {
+                req.parent_conversation_id = l;
+            } else if self
+                .conversations
+                .read_metadata(&req.parent_conversation_id)?
+                .metadata
+                .is_none_or(|m| {
+                    m["workspaceId"] != req.workspace_id
+                        || !matches!(
+                            m["role"].as_str(),
+                            Some("work_session" | "group_speaker" | "routine_run" | "bus_delivery")
+                        )
+                })
+            {
+                return Err(ProjectError::code("OUT_OF_SCOPE"));
+            }
+        }
         self.spawn_session_impl(req, None, None, None, None, handoff)
     }
 
@@ -2589,30 +2689,22 @@ impl SessionSupervisor {
         &self,
         scope: &str,
         target: &str,
-        invoking: &str,
+        _invoking: &str,
     ) -> Result<String, ProjectError> {
-        if target != invoking {
-            return Ok(invoking.to_owned());
-        }
+        use peer_store::matter::{MatterStore, MatterStoreError};
         let invalid = || ProjectError::code("coordination_binding_invalid");
-        let profile = self
+        let bot = self
             .profiles
-            .read(scope)
+            .read_strict(scope)?
             .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
             .ok_or_else(invalid)?;
-        let store = peer_store::ConversationStore::new(&self.data_home);
-        let parent =
-            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                store.read_metadata(id).ok()?.metadata
+        MatterStore::new(&self.data_home)
+            .read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?
+                    .matter_logical_parent(&bot, target)
             })
-            .ok_or_else(invalid)?;
-        if parent == target
-            || !crate::runtime_binding::authorized_main_conversation(&store, &profile, &parent)
-                .map_err(|_| invalid())?
-        {
-            return Err(invalid());
-        }
-        Ok(parent)
+            .map_err(|_| invalid())
     }
 
     pub(crate) fn spawn_matter_session(
@@ -2769,7 +2861,11 @@ impl SessionSupervisor {
         }
         let at = now_iso();
 
-        let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
+        let plan_id = format!(
+            "plan-{}{}",
+            if matter.is_some() { "matter-" } else { "" },
+            uuid::Uuid::new_v4()
+        );
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
@@ -3050,8 +3146,6 @@ impl SessionSupervisor {
             origin["parentConversationId"] = json!(dispatch.binding.parent_conversation_id);
             if let Some(matter_id) = &dispatch.binding.matter_id {
                 origin["matterId"] = json!(matter_id);
-                origin["matterThreadConversationId"] =
-                    json!(dispatch.binding.target_conversation_id);
             }
         }
         let snapshot_admission = snapshot.and_then(|(id, epoch)| {
@@ -3129,20 +3223,30 @@ impl SessionSupervisor {
             let reason = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"].clone();
             plan["runner"] = json!({"status":"blocked","blockedReason":reason});
         }
-        self.write_plan(&plan)?;
+        if let Some((binding, _)) = &matter {
+            self.prepare_worker(&mut plan, binding)?;
+        } else {
+            self.write_plan(&plan)?;
+            if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending"
+            {
+                self.worktrees
+                    .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
+                self.publish_isolation_result(&mut plan)?;
+            } else if !blocked {
+                self.open_plan_approval(&plan)?;
+            }
+        }
         drop(snapshot_admission);
-
-        if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending" {
-            self.worktrees
-                .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
-            self.publish_isolation_result(&mut plan)?;
-        } else if !blocked {
-            self.open_plan_approval(&plan)?;
+        if plan["preparationAttempt"].is_u64() && plan["checkpointRun"].is_null() {
+            return Ok(self.summarize(&plan));
         }
         self.finish_parent_dispatch(&mut plan)?;
 
         // A predecessor only leaves the current list after its successor is durable.
-        if let Some(ref old_sid) = req.supersedes
+        // Bound predecessors are immutable. Only the activated kernel
+        // successor relation may retire them in a session projection.
+        if matter.is_none()
+            && let Some(ref old_sid) = req.supersedes
             && let Some(mut old_plan) = self.find_plan_by_session(&req.workspace_id, old_sid)
             && fresh_followup_attachments.is_none()
             && (retry.is_some()
@@ -3156,13 +3260,17 @@ impl SessionSupervisor {
 
         let all_plans = self.list_workspace_plans(&req.workspace_id);
         let _ = self.scheduler.reconcile(&req.workspace_id, &all_plans);
-        self.emit_event(
+        if plan["delegationOrigin"]["matterId"].is_null() {
+            self.emit_event(
             &req.workspace_id,
             "session_spawned",
             &session_id,
             json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
-        if let Some(handoff) = runtime_handoff {
+        }
+        if let Some(handoff) = runtime_handoff
+            && plan["delegationOrigin"]["matterId"].is_null()
+        {
             self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
                 "sourceSessionId":handoff.source_session, "sourceAttemptId":handoff.pack.source_attempt_id,
                 "sourceRuntimeInstanceId":handoff.pack.source_runtime_instance_id,
@@ -3194,9 +3302,6 @@ impl SessionSupervisor {
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
-        for plan in &mut all_plans {
-            let _ = self.heal_orphaned_handoff_repair_locked(workspace_id, plan);
-        }
         all_plans.retain(|plan| {
             !matches!(
                 plan["delegationOrigin"]["phase"].as_str(),
@@ -3226,12 +3331,14 @@ impl SessionSupervisor {
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
                 self.write_plan(&plan)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_running",
-                    sid,
-                    json!({"planId": plan["planId"]}),
-                );
+                if plan["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_running",
+                        sid,
+                        json!({"planId": plan["planId"]}),
+                    );
+                }
             }
         }
         Ok(outcome)
@@ -3398,6 +3505,9 @@ impl SessionSupervisor {
         {
             return Ok(false);
         }
+        let before_launch = plan["delegationOrigin"]["phase"] == "queued"
+            && plan["delegationOrigin"]["runtimeAdmission"].is_null()
+            && !self.has_live_episode(plan);
         let at = now_iso();
         plan["status"] = json!("failed");
         plan["updatedAt"] = json!(at);
@@ -3412,6 +3522,9 @@ impl SessionSupervisor {
             "message": failure.detail,
             "at": at,
         });
+        if before_launch && plan["delegationOrigin"]["matterId"].is_string() {
+            plan["failure"]["launchRejected"] = json!(true);
+        }
         use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
         let preparation = failure.preparation.or_else(|| {
             denied.map(|_| FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied))
@@ -3742,13 +3855,14 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
+        let mut worker_lease = None;
         let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
-                workspace_id,
-                session_id,
+                (workspace_id, session_id),
+                &mut worker_lease,
                 permission,
                 cancel,
                 &owns_lease,
@@ -4109,7 +4223,22 @@ impl SessionSupervisor {
             };
             let mailbox = ConversationStore::new(&self.data_home);
             let plan_path = self.plan_file(&plan_id);
-            let scoped_plan_path = plan_path.clone();
+            let plan_home = self.data_home.clone();
+            let current_id = plan_id.clone();
+            let expected_run = plan["checkpointRun"].clone();
+            let read_current = move || {
+                let current = Self::load_current_plan(&plan_home, &current_id, &plan_path)
+                    .map_err(|_| {
+                        peer_runtime::capability::CapabilityError("delegation_plan_unavailable")
+                    })?;
+                if current["checkpointRun"] != expected_run {
+                    return Err(peer_runtime::capability::CapabilityError(
+                        "session_state_changed",
+                    ));
+                }
+                Ok(current)
+            };
+            let read_inputs = read_current.clone();
             let mailbox_id = plan["conversationId"]
                 .as_str()
                 .unwrap_or(session_id)
@@ -4191,12 +4320,7 @@ impl SessionSupervisor {
                     )
                 })
                 .with_delegated_inputs(move |after| {
-                    let plan: Value = fs::read(&plan_path)
-                        .ok()
-                        .and_then(|data| serde_json::from_slice(&data).ok())
-                        .ok_or(peer_runtime::capability::CapabilityError(
-                            "delegation_plan_unavailable",
-                        ))?;
+                    let plan = read_inputs()?;
                     let origin = &plan["delegationOrigin"];
                     if origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
                         || origin["executionGeneration"] != input_generation
@@ -4262,10 +4386,7 @@ impl SessionSupervisor {
                 }
                 runtime = runtime.with_delegated_action_gate(move || {
                     use peer_runtime::capability::CapabilityError;
-                    let current: Value = fs::read(&scoped_plan_path)
-                        .ok()
-                        .and_then(|data| serde_json::from_slice(&data).ok())
-                        .ok_or(CapabilityError("delegation_plan_unavailable"))?;
+                    let current = read_current()?;
                     let origin = &current["delegationOrigin"];
                     if current["deliveryBinding"] != binding
                         || origin["executionGeneration"] != generation
@@ -4350,6 +4471,7 @@ impl SessionSupervisor {
                     }
                 }
             }
+            worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
                     &ConversationOptions {
@@ -4566,12 +4688,14 @@ impl SessionSupervisor {
                 updated["runner"]["status"] = json!("running");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_resumed",
-                    session_id,
-                    json!({"planId": plan_id}),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_resumed",
+                        session_id,
+                        json!({"planId": plan_id}),
+                    );
+                }
                 return Ok(outcome);
             }
             let turns_used = updated["delegationOrigin"]["workerTurnsUsed"]
@@ -4589,7 +4713,13 @@ impl SessionSupervisor {
                 }
                 let question = &outcome.stop["parentQuestion"];
                 if self.parent_coordination.is_some() {
-                    self.commit_worker_question(&mut updated, question)?;
+                    self.commit_worker_question(
+                        &mut updated,
+                        question,
+                        worker_lease
+                            .as_ref()
+                            .and_then(external_worker::WorkerRunLease::token),
+                    )?;
                     return Ok(outcome);
                 }
                 updated["delegationOrigin"]["agentWaitMessageId"] = question["id"].clone();
@@ -4598,16 +4728,18 @@ impl SessionSupervisor {
                 updated["runner"]["blockedReason"] = json!("waiting_parent_agent");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "worker_question",
-                    session_id,
-                    json!({
-                        "planId": plan_id,
-                        "requestId": question["id"],
-                        "question": question["text"],
-                    }),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "worker_question",
+                        session_id,
+                        json!({
+                            "planId": plan_id,
+                            "requestId": question["id"],
+                            "question": question["text"],
+                        }),
+                    );
+                }
                 return Ok(outcome);
             }
             let mut final_status = match outcome.status {
@@ -4766,7 +4898,23 @@ impl SessionSupervisor {
                         &owns_lease,
                     )?;
                     self.write_plan(&updated)?;
-                    let started = updated.clone();
+                    let started = if updated["checkpointRun"].is_string() {
+                        // A bound checkpoint is a narrow projection, not the transient verifier input.
+                        let saved = self.read_plan(&plan_id)?;
+                        if saved["checkpointRun"] != updated["checkpointRun"]
+                            || saved["checkpointVersion"].as_u64()
+                                != updated["checkpointVersion"]
+                                    .as_u64()
+                                    .and_then(|v| v.checked_add(1))
+                            || saved["runner"]["verifierRuns"] != updated["runner"]["verifierRuns"]
+                        {
+                            return Err(ProjectError::code("session_state_changed"));
+                        }
+                        updated["checkpointVersion"] = saved["checkpointVersion"].clone();
+                        saved
+                    } else {
+                        updated.clone()
+                    };
                     drop(transition.take());
                     self.verify_plan(
                         &mut updated,
@@ -4881,12 +5029,23 @@ impl SessionSupervisor {
                 }
             }
             let _transition = transition;
-            self.persist_terminal_transition(&mut updated, "worker")?;
+            if updated["delegationOrigin"]["matterId"].is_string() {
+                let token = worker_lease
+                    .as_ref()
+                    .and_then(external_worker::WorkerRunLease::token);
+                self.persist_matter_terminal(&mut updated, token)?;
+            } else {
+                self.persist_terminal_transition(&mut updated, "worker")?;
+            }
         }
         Ok(outcome)
     }
 
     fn complete_worker_plan(plan: &mut Value, refs: HashSet<String>) {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            plan["workerResultRevision"] = json!(uuid::Uuid::new_v4().to_string());
+            plan["workerResultAt"] = json!(now_iso());
+        }
         plan["status"] = json!("completed");
         plan["updatedAt"] = json!(now_iso());
         plan["delegationOrigin"]["phase"] = json!("completed");
@@ -5140,28 +5299,6 @@ impl SessionSupervisor {
         )
     }
 
-    /// Replay the exact acceptance already committed by the Matter ledger.
-    pub(crate) fn apply_matter_acceptance(
-        &self,
-        candidate: &Value,
-        acceptance: &Value,
-    ) -> Result<(), ProjectError> {
-        let _transition = self.transition_lock()?;
-        let plan_id = candidate["planId"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        let mut plan = self.read_plan(plan_id)?;
-        if plan == *candidate
-            && !plan["resultAcceptance"]["acceptedAt"].is_string()
-            && acceptance["resultRevision"] == plan["updatedAt"]
-        {
-            plan["resultAcceptance"] = acceptance.clone();
-            plan["delegationOrigin"]["phase"] = json!("accepted");
-            self.write_plan(&plan)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn settle_reported_revision(
         &self,
         workspace_id: &str,
@@ -5177,6 +5314,130 @@ impl SessionSupervisor {
             None,
             holds_lease,
             Some(revision),
+        )
+    }
+
+    fn evaluate_result_policy(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        plan: &mut Value,
+        reported: bool,
+        user_confirm: bool,
+        independent_verifier: Option<&str>,
+    ) -> (AcceptanceDecision, String) {
+        let evidence = self.indexed_evidence_refs_for_plan(plan);
+        let profile = self.profiles.read(workspace_id);
+        let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            self.objective_acceptance_policy(workspace_id, oid)
+        } else if profile
+            .as_ref()
+            .is_some_and(|p| p.acceptance_policy_str() == "confirm")
+        {
+            "confirm"
+        } else {
+            "auto"
+        };
+        let read_only = plan["delegationOrigin"]["readOnly"] == true;
+        let changed_files = self.session_changed_files(plan);
+        let anchor_text = self.resolve_plan_anchor_text(plan, None);
+        let pending_manual_ids: Vec<String> = plan["successCriteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let cid = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(plan, cid))
+                    .then(|| cid.to_owned())
+            })
+            .collect();
+        let manual_pending = !pending_manual_ids.is_empty();
+        let verifier_state = independent_verifier
+            .map(str::to_owned)
+            .or_else(|| {
+                plan["delegationOrigin"]["independentVerifier"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                if read_only {
+                    "not_required".to_owned()
+                } else {
+                    "missing".to_owned()
+                }
+            });
+
+        // Explicit local-user confirmation of a result_ready session also confirms any
+        // pending `manual` DoD criteria once all mechanical/verifier gates have passed.
+        if user_confirm
+            && manual_pending
+            && verifier_state != "failed"
+            && crate::acceptance::evaluate_mechanical_close_gate(plan, &evidence).0
+        {
+            let confirmed_at = now_iso();
+            let mut confirmations = plan["manualConfirmations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            confirmations.push(json!({
+                "confirmationId": format!("confirm-result:{session_id}:{confirmed_at}"),
+                "kind": "manual_dod",
+                "decision": "approve",
+                "criterionIds": pending_manual_ids,
+                "confirmedBy": "user",
+                "decidedAt": confirmed_at,
+            }));
+            plan["manualConfirmations"] = Value::Array(confirmations);
+        }
+
+        let decision = decide_session_acceptance(
+            &AcceptanceFacts {
+                plan,
+                session_id,
+                evidence_index: &evidence,
+                host_authority: HostAuthorityFacts {
+                    independent_verifier: Some(verifier_state.clone()),
+                    verifier_model: plan["delegationOrigin"]["verifierModel"]
+                        .as_str()
+                        .map(str::to_owned),
+                    same_family_as_worker: plan["delegationOrigin"]["sameFamilyAsWorker"].as_bool(),
+                },
+                policy,
+                reported,
+                read_only,
+                changed_files,
+                manual_criteria_pending: manual_pending,
+                external_side_effects: false,
+                irreversible: false,
+                out_of_scope_write: false,
+                anchor_text: &anchor_text,
+                verification_below_floor: false,
+            },
+            user_confirm,
+        );
+
+        (decision, verifier_state)
+    }
+
+    pub(crate) fn reviewed_acceptance(
+        &self,
+        workspace: &str,
+        session: &str,
+        plan: &Value,
+    ) -> Option<Value> {
+        if derive_session_status(plan) != "result_ready"
+            || !plan["workerResultRevision"].is_string()
+        {
+            return None;
+        }
+        let (decision, _) =
+            self.evaluate_result_policy(workspace, session, &mut plan.clone(), true, false, None);
+        let by = decision.accepted_by?;
+        Some(
+            json!({"acceptedAt":now_iso(),"acceptedBy":by,"verdictRef":decision.verdict_ref,"mode":decision.mode,"resultRevision":plan["workerResultRevision"]}),
         )
     }
 
@@ -5217,99 +5478,14 @@ impl SessionSupervisor {
         {
             self.bind_browser_review(&mut plan, &worker)?;
         }
-        let evidence = self.indexed_evidence_refs_for_plan(&plan);
-        let profile = self.profiles.read(workspace_id);
-        let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        {
-            self.objective_acceptance_policy(workspace_id, oid)
-        } else if profile
-            .as_ref()
-            .is_some_and(|p| p.acceptance_policy_str() == "confirm")
-        {
-            "confirm"
-        } else {
-            "auto"
-        };
-        let read_only = plan["delegationOrigin"]["readOnly"] == true;
-        let changed_files = self.session_changed_files(&plan);
-        let anchor_text = self.resolve_plan_anchor_text(&plan, None);
-        let pending_manual_ids: Vec<String> = plan["successCriteria"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                let cid = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(&plan, cid))
-                    .then(|| cid.to_owned())
-            })
-            .collect();
-        let manual_pending = !pending_manual_ids.is_empty();
-        let verifier_state = independent_verifier
-            .map(str::to_owned)
-            .or_else(|| {
-                plan["delegationOrigin"]["independentVerifier"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| {
-                if read_only {
-                    "not_required".to_owned()
-                } else {
-                    "missing".to_owned()
-                }
-            });
-
-        // Explicit local-user confirmation of a result_ready session also confirms any
-        // pending `manual` DoD criteria once all mechanical/verifier gates have passed.
-        if user_confirm
-            && manual_pending
-            && verifier_state != "failed"
-            && crate::acceptance::evaluate_mechanical_close_gate(&plan, &evidence).0
-        {
-            let confirmed_at = now_iso();
-            let mut confirmations = plan["manualConfirmations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            confirmations.push(json!({
-                "confirmationId": format!("confirm-result:{session_id}:{confirmed_at}"),
-                "kind": "manual_dod",
-                "decision": "approve",
-                "criterionIds": pending_manual_ids,
-                "confirmedBy": "user",
-                "decidedAt": confirmed_at,
-            }));
-            plan["manualConfirmations"] = Value::Array(confirmations);
-        }
-
-        let mut decision = decide_session_acceptance(
-            &AcceptanceFacts {
-                plan: &plan,
-                session_id,
-                evidence_index: &evidence,
-                host_authority: HostAuthorityFacts {
-                    independent_verifier: Some(verifier_state.clone()),
-                    verifier_model: plan["delegationOrigin"]["verifierModel"]
-                        .as_str()
-                        .map(str::to_owned),
-                    same_family_as_worker: plan["delegationOrigin"]["sameFamilyAsWorker"].as_bool(),
-                },
-                policy,
-                reported,
-                read_only,
-                changed_files,
-                manual_criteria_pending: manual_pending,
-                external_side_effects: false,
-                irreversible: false,
-                out_of_scope_write: false,
-                anchor_text: &anchor_text,
-                verification_below_floor: false,
-            },
+        let (mut decision, verifier_state) = self.evaluate_result_policy(
+            workspace_id,
+            session_id,
+            &mut plan,
+            reported,
             user_confirm,
+            independent_verifier,
         );
-
         let already_accepted = plan["resultAcceptance"]["acceptedAt"].as_str().is_some();
         if !already_accepted
             && derive_session_status(&plan) == "result_ready"
@@ -5336,23 +5512,37 @@ impl SessionSupervisor {
                 "mode": decision.mode,
             });
             if plan["delegationOrigin"]["matterId"].is_string() {
-                plan["resultAcceptance"]["resultRevision"] = plan["updatedAt"].clone();
+                plan["resultAcceptance"]["resultRevision"] = plan["workerResultRevision"].clone();
             }
             if plan["status"].as_str() == Some("completed") {
                 plan["delegationOrigin"]["phase"] = json!("accepted");
             }
             plan["updatedAt"] = json!(at);
-            self.write_plan(&plan)?;
-            self.emit_event(
-                workspace_id,
-                "session_verified",
-                session_id,
-                json!({
-                    "planId": plan_id,
-                    "verdict": decision.verdict.outcome,
-                    "acceptedBy": by,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_string() {
+                let run = plan["checkpointRun"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("RUN_CLOSED"))?;
+                checkpoint::worker_store(&self.data_home)
+                    .write(workspace_id, |tx| {
+                        tx.accept_worker_result(run, &plan["resultAcceptance"])
+                    })
+                    .map_err(|_| ProjectError::code("RUN_CLOSED"))?;
+            } else {
+                self.write_plan(&plan)?;
+            }
+
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    workspace_id,
+                    "session_verified",
+                    session_id,
+                    json!({
+                        "planId": plan_id,
+                        "verdict": decision.verdict.outcome,
+                        "acceptedBy": by,
+                    }),
+                );
+            }
         }
         Ok(decision)
     }
@@ -5941,42 +6131,6 @@ impl SessionSupervisor {
         Ok(self.summarize(&plan))
     }
 
-    /// The caller holds the supervisor transition lock across lease reclamation
-    /// and passes the current plan used to classify the expired lease.
-    pub(crate) fn settle_expired_matter_lease(
-        &self,
-        mut plan: Value,
-        expiry: peer_store::matter::RunLeaseExpiry,
-    ) -> Result<(), ProjectError> {
-        use peer_store::matter::RunLeaseExpiry;
-        if plan["delegationOrigin"]["phase"] != "running" {
-            return Ok(());
-        }
-        match expiry {
-            RunLeaseExpiry::Unstarted => {
-                let error = ProjectError::from(
-                    peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged,
-                );
-                self.fail_plan(
-                    &mut plan,
-                    WorkerFailure {
-                        preparation: None,
-                        code: error.code,
-                        detail: &error.detail,
-                        diagnostic: error.matter_failure.as_deref(),
-                    },
-                    None,
-                )?;
-            }
-            RunLeaseExpiry::Interrupted => {
-                external_worker::mark_unknown(&mut plan);
-                self.write_plan(&plan)?;
-            }
-            RunLeaseExpiry::Live => {}
-        }
-        Ok(())
-    }
-
     /// Startup recovery for an owned workspace: marks orphaned `open` approvals as `stale`/`expired`,
     /// reconciles scheduler queue, and runs native plan recovery on interrupted delegated plans.
     pub async fn recover_workspace(
@@ -5988,8 +6142,6 @@ impl SessionSupervisor {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        let matter_service = crate::matter::MatterService::new(&self.data_home);
-        let _ = matter_service.reclaim_expired_runs(self, workspace_id);
         let at = now_iso();
         let summaries = self.list_sessions(workspace_id);
         let mut plans = Vec::new();
@@ -6038,10 +6190,6 @@ impl SessionSupervisor {
                         continue;
                     }
                     *plan = self.read_plan(plan_id)?;
-                }
-                if self.heal_orphaned_handoff_repair_locked(workspace_id, plan)? {
-                    recovered += 1;
-                    continue;
                 }
                 let event = &plan["delegationOrigin"]["terminalEvent"];
                 if event["kind"] == "session_ended" && event["workspaceId"] == workspace_id {
@@ -6109,7 +6257,6 @@ pub(crate) mod isolation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CreateBotProfile;
     use tempfile::tempdir;
 
     #[test]
@@ -6269,35 +6416,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let convs = ConversationStore::new(dir.path());
-        let at = now_iso();
-        let parent = convs
-            .create_project_conversation(
-                &NewProjectConversation {
-                    id: None,
-                    title: "Main Bot",
-                    workspace_id: "ws-1",
-                    workspace_path: ws.to_str(),
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: &at,
-                },
-                None,
-                None,
-            )
-            .unwrap();
-        let parent_id = parent["id"].as_str().unwrap().to_owned();
-        let profiles = BotProfileStore::new(dir.path());
-        let (mut prof, _) = profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-1",
-                display_name: "Main Bot",
-                managed: false,
-                agent_conversation_id: &parent_id,
-                avatar_salt: "",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(dir.path(), "test", Some(4)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let scope = &entry.workspace_id;
+        let parent_id = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
         prof.plan_approval = Some("writes".into());
         profiles.save(prof).unwrap();
 
@@ -6305,7 +6428,7 @@ mod tests {
         let spawned = sup
             .spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-1".into(),
+                    workspace_id: scope.clone(),
                     workspace_path: ws,
                     parent_conversation_id: parent_id,
                     anchor_message_ids: vec!["input-1".into()],
@@ -6345,7 +6468,7 @@ mod tests {
         let aid = spawned.approval_id.clone().unwrap();
 
         // Approval and queueing must not start execution timing.
-        let approved = sup.decide_plan_approval("ws-1", &aid, true, true).unwrap();
+        let approved = sup.decide_plan_approval(scope, &aid, true, true).unwrap();
         assert_eq!(approved.phase, "queued");
         let project = || {
             crate::session_projection::get_session_projected(dir.path(), &spawned.session_id, None)
@@ -6366,7 +6489,7 @@ mod tests {
             sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
             *frozen_worker
         );
-        let promoted = sup.promote_queued("ws-1", true).unwrap();
+        let promoted = sup.promote_queued(scope, true).unwrap();
         assert_eq!(promoted.start, vec![spawned.session_id.clone()]);
 
         let running = project();
@@ -6386,7 +6509,7 @@ mod tests {
         assert_eq!(active.started_at.as_deref(), Some(started_at));
 
         let cancelled = sup
-            .control_session("ws-1", &spawned.session_id, "cancel", "user_stop", true)
+            .control_session(scope, &spawned.session_id, "cancel", "user_stop", true)
             .unwrap();
         assert_eq!(cancelled.status, "cancelled");
         let saved = sup.read_plan(&spawned.plan_id).unwrap();
@@ -6397,7 +6520,7 @@ mod tests {
         assert_eq!(origin["terminalEvent"]["payload"]["initiatedBy"], "user");
         assert!(
             sup.inbox
-                .list_recent("ws-1", 50)
+                .list_recent(scope, 50)
                 .iter()
                 .any(|event| event["eventId"] == origin["terminalEvent"]["eventId"])
         );
@@ -6475,25 +6598,19 @@ mod tests {
         .unwrap();
         let ws = home.join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let profiles = BotProfileStore::new(home);
-        let (mut prof, _) = profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-311",
-                display_name: "Main Bot",
-                managed: false,
-                agent_conversation_id: "conv-parent",
-                avatar_salt: "",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(home, "test", Some(2)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let parent = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
         prof.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
         profiles.save(prof).unwrap();
         let sup = SessionSupervisor::new(home, Some(2));
         let spawn = |title: &str, selection: Value| {
             sup.spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-311".into(),
+                    workspace_id: entry.workspace_id.clone(),
                     workspace_path: ws.clone(),
-                    parent_conversation_id: "conv-parent".into(),
+                    parent_conversation_id: parent.clone(),
                     anchor_message_ids: vec!["input-1".into()],
                     input_id: "1".into(),
                     surface: "desktop".into(),
@@ -7032,18 +7149,10 @@ mod tests {
 
         let sup = SessionSupervisor::new(dir.path(), Some(1));
         let rows = sup.list_bot_sessions("ws-m");
-        assert_eq!(rows.len(), 4);
-
-        let m_ready = rows.iter().find(|r| r.session_id == "s-m-ready").unwrap();
-        assert!(m_ready.matter_owner.is_some());
-        assert_eq!(m_ready.status, "result_ready");
-        assert_eq!(m_ready.result_confirmation_required, Some(false));
-        assert!(!m_ready.completion_review_required);
-
-        let m_dod = rows.iter().find(|r| r.session_id == "s-m-dod").unwrap();
-        assert!(m_dod.matter_owner.is_some());
-        assert!(!m_dod.completion_review_required);
-        assert_ne!(m_dod.result_confirmation_required, Some(true));
+        // Neither unregistered bound file can manufacture a session. The real
+        // v10 pair is covered by matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags.
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.iter().any(|r| r.session_id.starts_with("s-m-")));
 
         let p_ready = rows.iter().find(|r| r.session_id == "s-p-ready").unwrap();
         assert!(p_ready.matter_owner.is_none());

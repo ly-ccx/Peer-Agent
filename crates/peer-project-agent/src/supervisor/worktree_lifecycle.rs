@@ -6,6 +6,9 @@ mod card;
 mod claims;
 mod delivery;
 mod gc;
+mod legacy;
+mod resources;
+pub(super) use resources::project_lifecycle;
 mod review;
 
 pub use gc::{DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, WorktreeGcSweepReport};
@@ -260,9 +263,9 @@ impl SessionSupervisor {
             && matches!(plan["status"].as_str(), Some("failed" | "cancelled"))
             && session_execution_ended(plan)
             && self.native_worker_stop_confirmed(plan)?;
-        let interrupted = plan["status"] == "interrupted";
+        let interrupted = plan["status"] == "interrupted" || plan["legacyInterrupted"] == true;
         let stopped_interruption = interrupted
-            && origin["phase"] == "interrupted"
+            && (origin["phase"] == "interrupted" || plan["legacyInterrupted"] == true)
             && (pending || plan["runner"]["blockedReason"].is_null())
             && origin["runtimeOutcome"] != "unknown"
             && self.native_worker_stop_confirmed(plan)?;
@@ -449,6 +452,7 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.load_worktree_state(&mut plan)?;
         self.authorize_plan(&plan)?;
         let Some(accepted_at) = plan["resultAcceptance"]["acceptedAt"].as_str() else {
             return Ok(stop(
@@ -526,7 +530,7 @@ impl SessionSupervisor {
             let mut receipt = Self::merge_receipt(&plan, &outcome);
             worktree::diagnose(binding, &mut receipt);
             plan["deliveryHandoff"] = receipt;
-            self.write_plan(&plan)?;
+            self.persist_worktree_state(&mut plan, None)?;
             return Ok(outcome);
         }
         let before = binding["expectedTargetTip"]
@@ -558,7 +562,7 @@ impl SessionSupervisor {
             Err(outcome) => {
                 plan["deliveryHandoff"] = Self::merge_receipt(&plan, &outcome);
                 plan["updatedAt"] = json!(now_iso());
-                self.write_plan(&plan)?;
+                self.persist_worktree_state(&mut plan, None)?;
                 return Ok(outcome);
             }
         };
@@ -606,7 +610,7 @@ impl SessionSupervisor {
         plan["deliveryHandoff"] = receipt.clone();
         if receipt["status"] == "reconciling" {
             plan["worktreeOperation"]["mergeProcessStopped"] = json!(true);
-            self.write_plan(&plan)?;
+            self.persist_worktree_state(&mut plan, None)?;
             self.protect_worktree_operation(&plan)?;
         } else {
             self.finish_worktree_operation(&mut plan, &receipt)?;
@@ -680,13 +684,15 @@ impl SessionSupervisor {
         discard: bool,
         matter: Option<MatterCleanup<'_>>,
     ) -> Result<Option<Value>, ProjectError> {
-        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
-            return if matter.is_some() {
-                Ok(None)
-            } else {
-                Err(ProjectError::code("NOT_FOUND"))
-            };
+        let mut plan = match self.find_plan_by_session(workspace_id, session_id) {
+            Some(mut plan) => {
+                self.load_worktree_state(&mut plan)?;
+                plan
+            }
+            None if matter.is_some() => self.legacy_cleanup_projection(workspace_id, session_id)?,
+            None => return Err(ProjectError::code("NOT_FOUND")),
         };
+        self.recheck_legacy_cleanup(&plan)?;
         self.authorize_plan(&plan)?;
         let retiring_branch = matter
             .as_ref()
@@ -821,7 +827,9 @@ impl SessionSupervisor {
                 &handle,
                 plan_id,
                 target.retire_branch,
-                target.directory_identity,
+                plan["legacyDirectoryIdentity"]
+                    .as_str()
+                    .or(target.directory_identity),
                 previous_tip,
                 None,
             )?
@@ -926,10 +934,11 @@ impl SessionSupervisor {
         if cleanup.force_target.is_some() {
             self.check_force_cleanup_target(handle)?;
         }
+        self.recheck_legacy_cleanup(plan)?;
         let result = self.worktrees.cleanup(handle, &cleanup);
         if result != Ok(true) {
             plan["worktreeCleanup"] = json!({"status":"reconciling", "reason":"worktree_cleanup_reconciliation_required", "updatedAt":now_iso()});
-            self.write_plan(plan)?;
+            self.persist_worktree_state(plan, None)?;
             self.protect_worktree_operation(plan)?;
             return Err(ProjectError::code(
                 "worktree_cleanup_reconciliation_required",
@@ -987,6 +996,7 @@ impl SessionSupervisor {
         workspace_id: &str,
         plan: &mut Value,
     ) -> Result<bool, ProjectError> {
+        self.load_worktree_state(plan)?;
         if self.authorize_plan(plan).is_err() {
             return Ok(true);
         }
@@ -1082,7 +1092,7 @@ impl SessionSupervisor {
                     } else {
                         if plan["deliveryHandoff"]["status"] != "reconciling" {
                             plan["deliveryHandoff"] = receipt;
-                            self.write_plan(plan)?;
+                            self.persist_worktree_state(plan, None)?;
                         }
                         self.protect_worktree_operation(plan)?;
                     }
@@ -1151,7 +1161,7 @@ impl SessionSupervisor {
                 plan["runner"]["status"] = json!("blocked");
                 plan["runner"]["blockedReason"] = json!(WORKTREE_WRITE_RECONCILIATION);
                 plan["updatedAt"] = json!(now_iso());
-                self.write_plan(plan)?;
+                self.persist_worktree_state(plan, None)?;
                 return Ok(true);
             }
             if worker_started {
@@ -1159,7 +1169,7 @@ impl SessionSupervisor {
                 plan["delegationOrigin"]["phase"] = json!("queued");
                 plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
                 plan["updatedAt"] = json!(now_iso());
-                self.write_plan(plan)?;
+                self.persist_worktree_state(plan, None)?;
                 return Ok(true);
             }
         }
@@ -1381,6 +1391,7 @@ impl SessionSupervisor {
         if current.id != preview.tree_id || current.version != preview.version {
             return Err(conflict());
         }
+        self.load_worktree_state(&mut plan)?;
         self.authorize_plan(&plan)?;
         let policy = preview.snapshot["policy"].as_str().ok_or_else(conflict)?;
         let force = p["force"] == true;
@@ -1457,7 +1468,8 @@ impl SessionSupervisor {
             verified_receipt: None,
         };
         plan["worktreeOperation"] = json!(operation);
-        self.write_plan(&plan).map_err(|_| unknown())?;
+        self.persist_worktree_state(&mut plan, None)
+            .map_err(|_| unknown())?;
         if !self.reserve_worktree_operation(&plan, &[&h.worktree_path, &common])? {
             self.finish_worktree_operation(
                 &mut plan,

@@ -482,6 +482,7 @@ mod collaboration_rpc {
         let host = NativeProjectHost::new(home.path(), "rpc", Some(1)).unwrap();
         let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
         let workspace = entry.workspace_id;
+        host.ensure_lease(&workspace).unwrap();
         let opened = MatterService::new(home.path())
             .matter_dispatch(
                 &workspace,
@@ -564,7 +565,7 @@ mod collaboration_rpc {
             .unwrap();
         let workspace = entry.workspace_id.clone();
         host.ensure_lease(&workspace).unwrap();
-        let parent = profile.agent_conversation_id.expect("parent conversation");
+        let parent = host.logical_main(&profile).unwrap();
         let service = MatterService::new(home.path());
         let anchors = vec!["anchor-1".to_owned()];
         let turn = peer_project_agent::matter::LiveDispatch {

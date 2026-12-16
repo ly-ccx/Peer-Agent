@@ -794,6 +794,7 @@ impl Host<'_> {
         let conversation = self.identity.conversation_id.clone();
         let tool_name = name.clone();
         let tool_capability = capability.clone();
+        let foreground = self.store.foreground().cloned();
         // A scoped control caller has its own response budget and cannot use
         // the native model's archive reader. The journal still receives the
         // same archived result, including its immutable content reference.
@@ -804,15 +805,28 @@ impl Host<'_> {
         let task = tokio::task::spawn_blocking(move || {
             let shell_start =
                 background.then(|| crate::providers::background_start_fields(&result));
-            let mut result = publish_tool_output(
-                (&tool_name, &tool_capability),
-                &home,
-                &conversation,
-                result,
-                kind,
-                ArchivePolicy::LargeOnly,
-                &CancellationToken::new(),
-            )?;
+            let mut result = if foreground.is_some()
+                && !crate::tool_result_content::skips_archive(&tool_name, &tool_capability)
+            {
+                crate::tool_result_content::archive_scoped(
+                    (&home, foreground.as_ref()),
+                    &conversation,
+                    result,
+                    kind,
+                    ArchivePolicy::LargeOnly,
+                    &|| false,
+                )?
+            } else {
+                publish_tool_output(
+                    (&tool_name, &tool_capability),
+                    &home,
+                    &conversation,
+                    result,
+                    kind,
+                    ArchivePolicy::LargeOnly,
+                    &CancellationToken::new(),
+                )?
+            };
             crate::providers::restore_background_start_fields(&mut result, shell_start)
                 .map_err(|error| error.0)?;
             Ok::<_, &'static str>(result)
@@ -861,6 +875,9 @@ impl Host<'_> {
         .into_iter()
         .next()
         .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        if let Some(f) = self.store.foreground() {
+            f.evidence(&call_id, evidence_ref.as_deref())?;
+        }
         if let Some(error) = hook_unproven {
             return Err(error);
         }

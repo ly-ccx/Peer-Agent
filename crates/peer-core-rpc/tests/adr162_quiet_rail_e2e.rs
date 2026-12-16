@@ -76,17 +76,100 @@ impl Core {
     }
 }
 
-fn append(host: &NativeProjectHost, conv: &str, row: Value) {
-    host.conversations()
-        .append_message_idempotent(conv, &row, row["createdAt"].as_str().unwrap(), None)
-        .unwrap();
+fn append(host: &NativeProjectHost, w: &str, row: Value) -> String {
+    use peer_store::matter::v10 as db;
+    let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+    let bot = host.profiles().read(w).unwrap().registration_id.unwrap();
+    let l = k.logical_for_bot(w, &bot).unwrap().unwrap();
+    let writer = k.workspace_writer_state(w).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let fence = db::Fence {
+        workspace: w,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let generation = k.foreground_head(w, &bot, &l).unwrap().generation;
+    let input = row["id"].as_str().unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339(row["createdAt"].as_str().unwrap())
+        .unwrap()
+        .timestamp_millis();
+    match row["kind"].as_str().unwrap() {
+        "user_input" => {
+            let a = k
+                .admit_foreground(db::ForegroundSubmission {
+                    workspace: w,
+                    bot: &bot,
+                    logical: &l,
+                    generation,
+                    input,
+                    text: row["content"].as_str().unwrap(),
+                    question: None,
+                    admission: None,
+                    now: at,
+                })
+                .unwrap();
+            k.transition_attempt(
+                db::Operation {
+                    fence,
+                    key: &format!("cancel-{input}"),
+                },
+                &a,
+                1,
+                db::Transition::Cancelled,
+            )
+            .unwrap();
+        }
+        "agent_reply" => {
+            k.enqueue_digest(fence,&bot,&l,&json!({"id":format!("digest:{w}:2026-01-01"),"kind":"agent_reply","role":"assistant","content":row["content"],"createdAt":row["createdAt"],"meta":{"digestDate":"2026-01-01","surfacing":"digest"}})).unwrap();
+        }
+        "agent_turn" => {
+            let db::BackgroundClaim::New { attempt, turn } = k
+                .claim_background(
+                    fence,
+                    &bot,
+                    &l,
+                    generation,
+                    &[input.to_owned()],
+                    &"a".repeat(64),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            let c = db::ForegroundExecution {
+                fence,
+                bot: &bot,
+                logical: &l,
+                generation,
+                attempt: &attempt,
+                turn: &turn,
+                lease_generation: 1,
+            };
+            let mut m = row;
+            m["turnId"] = json!(turn);
+            m["id"] = json!(turn);
+            m["quietSummary"] = json!({"schemaVersion":1,"disposition":"quiet_settled","durationMs":1,"commandCount":0,"toolCount":0,"triggerKind":"timer"});
+            k.record_foreground_execution(c, &m, &[]).unwrap();
+            k.end_background(c, db::BackgroundEnd::Silent).unwrap();
+            return turn;
+        }
+        _ => panic!(),
+    }
+    let mut id = None;
+    while let Some(next) = k.commit_next_timeline_item(fence, &l).unwrap() {
+        id = Some(next)
+    }
+    id.unwrap()
 }
 
 fn bind(host: &NativeProjectHost, root: &Path, name: &str) -> (String, String) {
     let repo = root.join(name);
     std::fs::create_dir(&repo).unwrap();
     let (ws, p) = host.bind_workspace(&repo, Some(name)).unwrap();
-    (ws.workspace_id, p.agent_conversation_id.unwrap())
+    host.ensure_lease(&ws.workspace_id).unwrap();
+    (ws.workspace_id, host.logical_main(&p).unwrap())
 }
 
 async fn deliver(home: &Path, host: &NativeProjectHost, peer: &str, id: &str) -> (Value, String) {
@@ -185,14 +268,20 @@ fn dispatch(home: &Path, id: &str) -> EventWait {
         "updatedAt":at, "lastEffectiveChangeAt":at
     });
     MatterStore::new(home)
+        .with_registration(|home, w| {
+            peer_project_agent::BotProfileStore::new(home)
+                .read(w)?
+                .registration_id
+        })
         .write::<_, MatterStoreError>(id, |tx| {
             tx.create("m504", document)?;
             let run = json!({
-                "sessionId":"worker504", "state":"settled", "followUpEpoch":0,
+                "sessionId":"worker504", "state":"running", "followUpEpoch":0,
                 "role":"worker", "executionMode":"write"
             });
             tx.link_run("m504", "worker504", 0, &run)?;
-            for kind in ["run_dispatched", "run_settled"] {
+            {
+                let kind = "run_dispatched";
                 let mut activity = Activity {
                     activity_id: kind.into(),
                     seq: 0,
@@ -208,6 +297,38 @@ fn dispatch(home: &Path, id: &str) -> EventWait {
             tx.arm_wait(&wait)
         })
         .unwrap();
+    use peer_store::matter::v10::{Evidence, Fence, MatterKernelV10, Operation, Run};
+    let now = chrono::Utc::now().timestamp_millis();
+    let lease = MatterStore::new(home)
+        .acquire_worker_run_lease(id, "m504", "worker504", 0, now)
+        .unwrap();
+    let mut k = MatterKernelV10::open_live(home).unwrap();
+    let writer = k.workspace_writer_state(id).unwrap().unwrap();
+    k.settle_run(
+        Operation {
+            key: "settle-504",
+            fence: Fence {
+                workspace: id,
+                owner: &writer.owner,
+                generation: writer.generation,
+                now,
+            },
+        },
+        Run {
+            matter: "m504",
+            run: "worker504",
+            version: 1,
+            epoch: 0,
+        },
+        Evidence {
+            report_digest: "report-504",
+            commit: None,
+            evidence_refs: vec!["CI".into()],
+            outcome: "completed",
+            lease_token: lease.fencing_token,
+        },
+    )
+    .unwrap();
     wait
 }
 
@@ -241,15 +362,15 @@ async fn mail_to_reply_and_cold_read() {
     let (id, conv) = bind(&host, root.path(), "main_bot");
     let (peer, _) = bind(&host, root.path(), "落潮");
     let (other, _) = bind(&host, root.path(), "outsider_bot");
-    append(
+    let user = append(
         &host,
-        &conv,
+        &id,
         json!({"id":"user","role":"user","kind":"user_input","content":"继续推进 #504，等 CI 结束告诉我结果","createdAt":now_iso()}),
     );
     let (mail, child_turn) = Box::pin(deliver(home.path(), &host, &peer, &id)).await;
     let first = core.read(&id, json!({})).await;
     assert_eq!(first["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(first["messages"][0]["id"], "user");
+    assert_eq!(first["messages"][0]["id"], user);
     assert_eq!(kinds(&first), ["cross_bot_mail", "silent_turn"], "{first}");
     let inbound = &items(&first)[0]["payload"];
     assert_eq!(inbound["direction"], "inbound");
@@ -274,22 +395,25 @@ async fn mail_to_reply_and_cold_read() {
             .unwrap()
             .contains("[redacted]")
     );
-    let raw = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
-    assert!(!raw.iter().any(|r| r["kind"] == "agent_reply"));
-    assert_eq!(
-        raw.iter().find(|r| r["id"] == turn).unwrap()["quietSummary"],
-        *summary
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM bus_quiet_sources"), 1);
+    assert_eq!(count("SELECT count(*) FROM timeline_outbox"), 1);
+    assert_eq!(count("SELECT count(*) FROM turn_attempts"), 1);
+    assert!(
+        !home
+            .path()
+            .join("conversations")
+            .join(format!("{conv}.jsonl"))
+            .exists()
     );
-    assert_eq!(raw.len(), 2);
-    assert!(!json!(raw).to_string().contains(SECRET));
+    assert!(!first.to_string().contains(&child_turn));
+    assert!(!first.to_string().contains(SECRET));
     for key in ["rounds", "traceRef", "meta", "userInputs", "replyTo"] {
-        assert!(raw[1].get(key).is_none(), "{key}");
+        assert!(silent.get(key).is_none(), "{key}");
     }
+    drop(db);
     let wait = dispatch(home.path(), &id);
     let armed = core.read(&id, json!({})).await;
     assert_eq!(armed["quietFeedStatus"], "full");
@@ -333,7 +457,7 @@ async fn mail_to_reply_and_cold_read() {
     }
     append(
         &host,
-        &conv,
+        &id,
         json!({"id":"reply","turnId":"visible","kind":"agent_reply","role":"assistant","content":reply,"createdAt":now_iso()}),
     );
     let done = core.read(&id, conditional).await;
@@ -418,9 +542,80 @@ async fn mail_to_reply_and_cold_read() {
             .await;
         assert_eq!(rejected, json!({"ok":false,"code":"NOT_FOUND"}));
     }
-    let thread = cold.read(&id, json!({"matterId":"m504"})).await;
+    let thread = cold
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":id,"matterId":"m504","includeQuietFeed":true}),
+        )
+        .await;
+    assert_eq!(thread["code"], "HistoricalSourceUnavailable");
     assert!(thread.get("quietFeed").is_none() && thread.get("quietFeedStatus").is_none());
+    let scope = |tid: &str| json!({"workspaceId":id,"target":{"kind":"silent_turn","turnId":tid}});
+    let private = cold
+        .call("project.bot.readQuietItemDetail", scope(&child_turn))
+        .await;
+    assert_eq!(private["code"], "NOT_FOUND");
+    let detail = cold
+        .call("project.bot.readQuietItemDetail", scope(turn))
+        .await;
+    assert!(detail["detail"]["traceRef"].is_null());
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let child: String = db
+        .query_row(
+            "SELECT child_id FROM bus_quiet_sources WHERE public_id=?",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!detail.to_string().contains(&child));
+    assert!(
+        db.execute("UPDATE bus_quiet_sources SET private_turn='forged'", [])
+            .is_err()
+    );
+    drop(db);
     cold.stop().await;
+    let bus = home.path().join("coordination/bot-bus.sqlite");
+    std::fs::write(&bus, b"not a sqlite database").unwrap();
+    let mut isolated = Core::start(home.path()).await;
+    let page = isolated.read(&id, json!({})).await;
+    assert_eq!(page["quietFeed"]["degradedSources"], json!(["bus"]));
+    assert!(items(&page).iter().any(|e| e["payload"] == *silent));
+    assert_eq!(
+        isolated
+            .call("project.bot.readQuietItemDetail", scope(turn))
+            .await,
+        detail
+    );
+    let file = home
+        .path()
+        .join("conversations")
+        .join(format!("{child}.jsonl"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let modified = text.replace("bot_bus_mail", "forged_source");
+    assert_ne!(text, modified);
+    std::fs::write(&file, &modified).unwrap();
+    let damaged = isolated.read(&id, json!({})).await;
+    assert!(
+        damaged["quietFeed"]["degradedSources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("turns")),
+        "{damaged}"
+    );
+    assert!(
+        !items(&damaged)
+            .iter()
+            .any(|e| e["payload"]["turnId"] == turn)
+    );
+    assert_eq!(
+        isolated
+            .call("project.bot.readQuietItemDetail", scope(turn))
+            .await["code"],
+        "NOT_FOUND"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), modified);
+    isolated.stop().await;
 }
 
 fn wake(id: &str, at: &str) -> Value {
@@ -433,21 +628,26 @@ async fn adjacent_pages_partition_the_boundary_and_only_tail_has_live_waits() {
     let root = tempfile::tempdir().unwrap();
     let mut core = Core::start(home.path()).await;
     let host = core.engine.project_host.host();
-    let (id, conv) = bind(host, root.path(), "pages");
+    let (id, _) = bind(host, root.path(), "pages");
+    let mut users = vec![];
+    let mut silent = vec![];
     for n in 0..4 {
         let at = format!("2026-01-01T00:00:0{n}.000Z");
-        append(
+        users.push(append(
             host,
-            &conv,
+            &id,
             json!({"id":format!("u{n}"),"kind":"user_input","role":"user","content":format!("question {n}"),"createdAt":at}),
-        );
-        append(host, &conv, wake(&format!("s{n}"), &at));
+        ));
+        silent.push(format!(
+            "turn:{}",
+            append(host, &id, wake(&format!("s{n}"), &at))
+        ));
     }
     dispatch(home.path(), &id);
     let tail = core.read(&id, json!({"limit":2})).await;
     assert_eq!(tail["messages"].as_array().unwrap().len(), 2, "{tail}");
     let before = &tail["messages"][0]["id"];
-    assert_eq!(before, "u2");
+    assert_eq!(before, &users[2]);
     let history = core.read(&id, json!({"limit":10,"before":before})).await;
     assert_eq!(history["quietFeed"]["activeWaits"], json!([]));
     assert_eq!(
@@ -464,16 +664,24 @@ async fn adjacent_pages_partition_the_boundary_and_only_tail_has_live_waits() {
     assert_eq!(a.len(), items(&history).len());
     assert_eq!(b.len(), items(&tail).len());
     assert!(a.is_disjoint(&b));
-    assert!(b.contains("turn:s2"));
+    assert!(b.contains(&silent[2]));
+    let settlement = items(&tail)
+        .iter()
+        .chain(items(&history))
+        .find(|v| v["payload"]["kind"] == "worker_delivery")
+        .unwrap();
+    assert_eq!(settlement["payload"]["sessionId"], "worker504");
+    let activity = settlement["id"].as_str().unwrap();
+    assert!(activity.starts_with("activity:"));
     assert_eq!(
         a.union(&b).cloned().collect::<BTreeSet<_>>(),
         [
-            "turn:s0",
-            "turn:s1",
-            "turn:s2",
-            "turn:s3",
+            silent[0].as_str(),
+            &silent[1],
+            &silent[2],
+            &silent[3],
             "activity:run_dispatched",
-            "activity:run_settled"
+            activity
         ]
         .map(String::from)
         .into()
@@ -486,14 +694,14 @@ async fn corrupt_bus_preserves_messages_turns_matters_and_waits() {
     let root = tempfile::tempdir().unwrap();
     let mut core = Core::start(home.path()).await;
     let host = core.engine.project_host.host();
-    let (id, conv) = bind(host, root.path(), "degraded");
+    let (id, _) = bind(host, root.path(), "degraded");
     let at = now_iso();
     append(
         host,
-        &conv,
+        &id,
         json!({"id":"q","role":"user","kind":"user_input","content":"progress","createdAt":at}),
     );
-    append(host, &conv, wake("w", &at));
+    append(host, &id, wake("w", &at));
     fire(home.path(), dispatch(home.path(), &id));
     let baseline = core.read(&id, json!({})).await;
     assert_eq!(

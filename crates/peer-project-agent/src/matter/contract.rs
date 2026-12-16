@@ -64,6 +64,16 @@ pub(super) fn required_delivery<'de, D: serde::Deserializer<'de>>(
     DeliveryContract::deserialize(d).map(Some)
 }
 impl ExecutionContract {
+    pub(crate) fn resolve_binding(&mut self, binding: &Value) {
+        self.target_repo = binding["repoKey"].as_str().map(str::to_owned);
+        self.base_ref = binding["baselineCommit"].as_str().map(str::to_owned);
+        self.isolation = if binding["executionIsolation"] == "worktree" {
+            Isolation::Worktree
+        } else {
+            Isolation::None
+        };
+        self.delivery_contract = Some(self.delivery());
+    }
     pub fn delivery(&self) -> DeliveryContract {
         self.delivery_contract.unwrap_or(
             if self.read_only && matches!(self.kind.as_str(), "research" | "review") {
@@ -189,7 +199,7 @@ fn readonly_inheritance() {
     assert!(serde_json::from_value::<ExecutionContract>(wire).is_err());
 }
 
-pub(super) const REPORT_FORMAT: &str = "For research_report and conditional_fix include a JSON object in a ```peer-delivery or ```json fenced block in report.md. Multiline JSON is supported. Use nonempty string fields. research_report requires scope, method, evidence, counterexamples and uncovered (explicit none or explain why). conditional_fix requires reproduction, environment, expected, actual, evidence and conclusion (no_defect, defect_fixed, defect_blocked with blocker and nextAction, or incomplete). For code_patch write clear Markdown describing changes and test results. The host checks Git and Evidence. If provided, commit must match HEAD.";
+pub(crate) const REPORT_FORMAT: &str = "For research_report and conditional_fix include a JSON object in a ```peer-delivery or ```json fenced block in report.md. Multiline JSON is supported. Use nonempty string fields. research_report requires scope, method, evidence, counterexamples and uncovered (explicit none or explain why). conditional_fix requires reproduction, environment, expected, actual, evidence and conclusion (no_defect, defect_fixed, defect_blocked with blocker and nextAction, or incomplete). For code_patch write clear Markdown describing changes and test results. The host checks Git and Evidence. If provided, commit must match HEAD.";
 
 #[test]
 fn delivery_admission_matrix() {

@@ -1,6 +1,5 @@
 use super::*;
 use crate::{NativeProjectHost, SessionSupervisor};
-use peer_store::ConversationStore;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -21,6 +20,7 @@ impl Fixture {
         let host = NativeProjectHost::new(home.path(), "supersession", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
         let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
         let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
         let opened = service
@@ -79,17 +79,82 @@ impl Fixture {
             .unwrap()
     }
 
+    fn kernel(
+        &self,
+    ) -> (
+        peer_store::matter::v10::MatterKernelV10,
+        peer_store::matter::v10::Fence<'_>,
+        String,
+    ) {
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(self.home.path()).unwrap();
+        let bot = self
+            .host
+            .profiles()
+            .read(&self.scope)
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let logical = k.logical_for_bot(&self.scope, &bot).unwrap().unwrap();
+        let f = crate::vnext::actions::acquire_fence(
+            &self.host,
+            &mut k,
+            crate::vnext::projection::Main {
+                workspace: &self.scope,
+                bot: &bot,
+                logical: &logical,
+            },
+            None,
+        )
+        .unwrap();
+        (
+            k,
+            peer_store::matter::v10::Fence {
+                workspace: &self.scope,
+                owner: self.host.host_id(),
+                generation: f.generation,
+                now: f.now,
+            },
+            bot,
+        )
+    }
+    fn consume(&self, run: &str, seq: i64, text: &str) {
+        let (mut k, fence, bot) = self.kernel();
+        let key = json!([run, 0, seq]).to_string();
+        let op = peer_store::matter::v10::Operation { fence, key: &key };
+        let receipt = k.consume_worker_answer(op, &bot, &key).unwrap();
+        assert_eq!(k.consume_worker_answer(op, &bot, &key).unwrap(), receipt);
+        let plan = self.plan(run);
+        assert_eq!(plan["delegationOrigin"]["phase"], "queued");
+        assert_eq!(plan["delegationOrigin"]["followUpPrompt"], text);
+        assert_eq!(
+            plan["delegationOrigin"]["executionGeneration"],
+            serde_json::from_str::<Value>(&receipt).unwrap()["executionGeneration"]
+        );
+    }
     fn waiting(&self, run: &str) {
-        let mut plan = self.plan(run);
-        plan["delegationOrigin"]["phase"] = json!("waiting_agent");
-        plan["runner"]["status"] = json!("blocked");
-        plan["runner"]["blockedReason"] = json!("waiting_parent_agent");
-        self.supervisor().save_plan_json(&plan).unwrap();
-        self.pump();
+        let lease = self
+            .service
+            .store
+            .acquire_worker_run_lease(&self.scope, &self.matter, run, 0, now_ms())
+            .unwrap();
+        let plan = self.plan(run);
+        self.service
+            .store
+            .write(&self.scope, |tx| {
+                let mut checkpoint = tx
+                    .worker_checkpoint(plan["planId"].as_str().unwrap())?
+                    .unwrap();
+                let call = tx.open_worker_question(&self.matter, run, 0)?.unwrap();
+                checkpoint.resume["matterWaitEventId"] = json!(call);
+                checkpoint.progress["phase"] = json!("waiting_agent");
+                checkpoint.progress["runner"] =
+                    json!({"status":"blocked","blockedReason":"waiting_parent_agent"});
+                tx.park_worker_question(run, lease.fencing_token, &checkpoint, &call, &json!({}))
+            })
+            .unwrap();
         assert_eq!(self.detail()["runs"][0]["hostStatus"], "waiting_agent");
         assert_eq!(self.document()["waiting"]["source"]["ref"], run);
     }
-
     fn fail(&self, run: &str) {
         assert!(
             self.supervisor()
@@ -156,6 +221,40 @@ impl Fixture {
 }
 
 #[test]
+fn bound_log_ignores_unavailable_shared_chain_and_uses_parked_mailbox() {
+    let f = Fixture::new();
+    f.question("journal-bound");
+    f.waiting(&f.run);
+    let runtime = f.home.path().join("project-runtime").join(&f.scope);
+    let marker = runtime.join(peer_store::CoordinationStore::ERASURE_INTENT);
+    std::fs::write(&marker, b"independent journal unavailable").unwrap();
+    for session in [false, true] {
+        let page = crate::coordination_log(
+            f.home.path(),
+            &peer_protocol::CoordinationLogQuery {
+                workspace_id: f.scope.clone(),
+                session_id: session.then(|| f.run.clone()),
+                matter_id: (!session).then(|| f.matter.clone()),
+                limit: Some(1),
+                before_cursor: None,
+                follow_up_epoch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.high_watermark, "1");
+        assert_eq!(
+            page.items[0].kind,
+            peer_protocol::CoordinationExchangeKind::Question
+        );
+        assert_eq!(page.items[0].matter_id.as_ref(), Some(&f.matter));
+    }
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"independent journal unavailable"
+    );
+}
+
+#[test]
 fn handoff_clears_worker_wait_without_a_reply() {
     let fixture = Fixture::new();
     let question = fixture.question("source-question");
@@ -180,26 +279,8 @@ fn fresh_dispatch_clears_the_failed_run_question() {
     assert_eq!(fixture.open()[0]["eventId"], question["eventId"]);
     fixture.assert_lifecycle("waiting_input", json!("parent_bot"));
 
-    let op = Operation {
-        scope: &fixture.scope,
-        id: "fresh-dispatch",
-        actor: Actor::Host,
-        memory_refs: &[],
-    };
-    let mut turn = crate::provider::TurnExecutionState {
-        holds_lease: true,
-        workspace_id: fixture.scope.clone(),
-        workspace_path: fixture.workspace.path().to_owned(),
-        conversation_id: fixture.parent.clone(),
-        current_input_anchors: vec!["redispatch-input".to_owned()],
-        ..Default::default()
-    };
-    let result = fixture.service.dispatch_run(
-        fixture.supervisor(), &mut turn, &op, &fixture.matter,
-        current_versions(&fixture.document()),
-        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
-    ).unwrap();
-    let run = &result.receipt["run"]["sessionId"];
+    let result = fresh_dispatch(&fixture);
+    let run = &result["run"]["sessionId"];
     assert_ne!(run, &json!(fixture.run));
     assert_eq!(fixture.detail()["runs"][0]["sessionId"], *run);
     assert!(fixture.open().is_empty());
@@ -222,6 +303,11 @@ fn stale_reply_and_revision_are_audit_only() {
     fixture.fail(&fixture.run);
     let next = fixture.handoff();
     let run = next["runId"].as_str().unwrap();
+    fixture
+        .service
+        .store
+        .acquire_worker_run_lease(&fixture.scope, &fixture.matter, run, 0, now_ms())
+        .unwrap();
     let mut plan = fixture.plan(run);
     plan["status"] = json!("executing");
     plan["delegationOrigin"]["phase"] = json!("running");
@@ -296,25 +382,7 @@ fn reply_to_waiting_replacement_still_queues_input_in_the_same_run() {
         .unwrap();
     assert!(reply["staleRunReply"].is_null());
     assert!(fixture.open().is_empty());
-    let plan = fixture.plan(run);
-    assert_eq!(plan["delegationOrigin"]["phase"], "queued");
-    assert_eq!(plan["delegationOrigin"]["pendingSteerSeq"], 1);
-    let messages = ConversationStore::new(fixture.home.path())
-        .read_committed(run, None, 64 * 1024)
-        .unwrap()
-        .history
-        .messages;
-    assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message["kind"] == "user_correction"
-                && message["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Cover the empty input."))
-            .count(),
-        1
-    );
+    fixture.consume(run, 2, "Cover the empty input.");
     let question = fixture.question("implicit-question");
     fixture.waiting(run);
     let reply = fixture
@@ -339,7 +407,7 @@ fn reply_to_waiting_replacement_still_queues_input_in_the_same_run() {
         .unwrap()
         .unwrap();
     assert_eq!(json!(stored.reply_to_event_id), question["eventId"]);
-    assert_eq!(fixture.plan(run)["delegationOrigin"]["pendingSteerSeq"], 2);
+    fixture.consume(run, 4, "Keep the existing defaults.");
     assert!(fixture.open().is_empty());
 }
 
@@ -480,25 +548,12 @@ fn historical_sqlite_handoff_clears_stale_worker_wait_on_read() {
 
 fn seed_resumable_worker_checkpoint(fixture: &Fixture, run: &str) {
     use peer_protocol::{ConversationStopObservation, NativeProcessRecorder};
-    use peer_store::{NewConversation, NewConversationExecution};
+    use peer_store::NewConversationExecution;
 
     let at = "2026-12-11T00:00:00.000Z";
     let store = fixture.host.conversations();
     let mut plan = fixture.plan(run);
-    let worker = store
-        .create(
-            &NewConversation {
-                title: "Resumable worker",
-                workspace_path: plan["targetWorkspacePath"]
-                    .as_str()
-                    .or_else(|| plan["originWorkspacePath"].as_str()),
-                mode: "chat",
-                created_at: at,
-            },
-            None,
-        )
-        .unwrap();
-    let worker_id = worker["id"].as_str().unwrap().to_owned();
+    let worker_id = run.to_owned();
     let history = store.read_committed(&worker_id, None, 1024 * 1024).unwrap();
     let owner = NativeProcessRecorder {
         boot_id: "test-boot".into(),
@@ -508,7 +563,7 @@ fn seed_resumable_worker_checkpoint(fixture: &Fixture, run: &str) {
         acquired_at: at.into(),
     };
     let (mut token, _) = store
-        .claim_conversation_execution(
+        .claim_worker_tool_execution(
             &history,
             &NewConversationExecution {
                 stream_id: "worker-stream",
@@ -516,14 +571,14 @@ fn seed_resumable_worker_checkpoint(fixture: &Fixture, run: &str) {
                 owner: &owner,
                 attribution: &json!({
                     "id":"worker-stream", "streamId":"worker-stream", "at":at,
-                    "modelProviderId":"test::test", "model":"test", "role":"chat",
+                    "modelProviderId":"test::test", "model":"test", "role":"work_session","workspaceId":fixture.scope,
                     "runId":plan["planId"], "attemptId":"attempt-0",
                     "runtimeKind":"peer", "runtimeInstanceId":"peer-builtin", "source":"peer_provider",
                 }),
                 selected_model: None,
                 at,
             },
-            None,
+            &fixture.scope, plan["delegationOrigin"]["parentConversationId"].as_str().unwrap(),
         )
         .unwrap();
     store.stop_conversation_admission(&mut token, at).unwrap();
@@ -547,11 +602,74 @@ fn seed_resumable_worker_checkpoint(fixture: &Fixture, run: &str) {
 
     plan["delegationOrigin"]["workerConversationId"] = json!(worker_id);
     plan["delegationOrigin"]["matterWaitEventId"] = Value::Null;
-    plan["status"] = json!("completed");
-    plan["delegationOrigin"]["phase"] = json!("result_ready");
-    plan["runner"]["status"] = json!("completed");
-    plan["runner"]["blockedReason"] = Value::Null;
     fixture.supervisor().save_plan_json(&plan).unwrap();
+}
+
+fn finish_execution(fixture: &Fixture, unknown: bool) {
+    use peer_store::matter::v10 as db;
+    let lease = fixture
+        .service
+        .store
+        .acquire_worker_run_lease(&fixture.scope, &fixture.matter, &fixture.run, 0, now_ms())
+        .unwrap();
+    let (mut k, fence, _) = fixture.kernel();
+    let op = |key| db::Operation { key, fence };
+    let r = db::Run {
+        matter: &fixture.matter,
+        run: &lease.run_id,
+        epoch: 0,
+        version: 2,
+    };
+    if unknown {
+        k.retain_unknown_execution(op("stop-unknown"), r).unwrap();
+        return;
+    }
+    let result = k
+        .settle_run(
+            op("settle"),
+            r,
+            db::Evidence {
+                report_digest: "report-digest",
+                commit: None,
+                evidence_refs: vec!["report".into()],
+                outcome: "completed",
+                lease_token: lease.fencing_token,
+            },
+        )
+        .unwrap();
+    let r = db::Run { version: 3, ..r };
+    k.record_verification(
+        op("verify"),
+        r,
+        &result,
+        1,
+        "passed",
+        &json!({"report":"report-digest"}),
+    )
+    .unwrap();
+    let claim = k
+        .claim_finalization(op("finalize"), r, &result, 2, fence.now + 10000)
+        .unwrap();
+    let [seq, generation, version]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+    k.commit_finalization(
+        op("close"),
+        r,
+        &result,
+        3,
+        db::Lease {
+            owner: fence.owner,
+            seq,
+            generation,
+            version,
+        },
+        &db::Conclusion {
+            status: "no_reply",
+            summary: None,
+            error: None,
+            action: None,
+        },
+    )
+    .unwrap();
 }
 
 fn run_lease_state(home: &Path, matter_id: &str, run_id: &str, epoch: u64) -> Option<String> {
@@ -565,93 +683,19 @@ fn run_lease_state(home: &Path, matter_id: &str, run_id: &str, epoch: u64) -> Op
 }
 
 #[test]
-fn handoff_supervised_settles_unsettled_prior_runs_and_admits_promotion() {
-    for mode in ["queued", "running", "waiting", "multi_epoch_unsettled"] {
+fn handoff_supervised_settles_parked_or_unstarted_runs_and_admits_promotion() {
+    for mode in ["queued", "waiting"] {
         let fixture = Fixture::new();
-        fixture.host.ensure_lease(&fixture.scope).unwrap();
-        // Acquire the epoch-0 worker lease while epoch 0 is queued (before transitioning to waiting
-        // or linking a later epoch), matching the real runtime admission lifecycle.
-        let lease_epoch = 0;
-        fixture
-            .service
-            .store
-            .acquire_worker_run_lease(
-                &fixture.scope,
-                &fixture.matter,
-                &fixture.run,
-                lease_epoch,
-                now_ms(),
-            )
-            .unwrap();
-        match mode {
-            "queued" => {}
-            "running" => {
-                let mut plan = fixture.plan(&fixture.run);
-                plan["status"] = json!("executing");
-                plan["delegationOrigin"]["phase"] = json!("running");
-                plan["runner"]["status"] = json!("running");
-                fixture.supervisor().save_plan_json(&plan).unwrap();
-                fixture
-                    .service
-                    .with_doc(&fixture.scope, &fixture.matter, |tx, _| {
-                        let mut prior = tx.run(&fixture.matter, &fixture.run, 0)?;
-                        prior["state"] = json!("running");
-                        prior["hostStatus"] = json!("running");
-                        tx.link_run(&fixture.matter, &fixture.run, 0, &prior)?;
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            "waiting" => {
-                let _ = fixture.question("waiting-before-handoff");
-                fixture.waiting(&fixture.run);
-            }
-            "multi_epoch_unsettled" => {
-                // Reproduce the Matter #17 state: epoch 0 remained unsettled while epoch 1 was queued.
-                fixture
-                    .service
-                    .with_doc(&fixture.scope, &fixture.matter, |tx, _| {
-                        let mut epoch0 = tx.run(&fixture.matter, &fixture.run, 0)?;
-                        epoch0["state"] = json!("running");
-                        epoch0["hostStatus"] = json!("running");
-                        tx.link_run(&fixture.matter, &fixture.run, 0, &epoch0)?;
-                        let mut epoch1 = epoch0.clone();
-                        epoch1["followUpEpoch"] = json!(1);
-                        epoch1["state"] = json!("queued");
-                        epoch1["hostStatus"] = json!("queued");
-                        tx.link_run(&fixture.matter, &fixture.run, 1, &epoch1)?;
-                        Ok(())
-                    })
-                    .unwrap();
-                let mut plan = fixture.plan(&fixture.run);
-                plan["delegationOrigin"]["followUpEpoch"] = json!(1);
-                plan["delegationOrigin"]["phase"] = json!("queued");
-                fixture.supervisor().save_plan_json(&plan).unwrap();
-            }
-            _ => unreachable!(),
+        if mode == "waiting" {
+            fixture.question("prior-question");
+            fixture.waiting(&fixture.run);
         }
-        assert_eq!(
-            run_lease_state(
-                fixture.home.path(),
-                &fixture.matter,
-                &fixture.run,
-                lease_epoch
-            )
-            .as_deref(),
-            Some("active"),
-            "{mode}"
-        );
-
         let handed = fixture.handoff();
         let next_run = handed["runId"].as_str().unwrap().to_owned();
         assert_ne!(next_run, fixture.run, "{mode}");
 
         // Without calling pump(), all prior epochs of the old run must already be settled in SQLite.
-        let expected_prior_epochs: &[u64] = if mode == "multi_epoch_unsettled" {
-            &[0, 1]
-        } else {
-            &[0]
-        };
+        let expected_prior_epochs: &[u64] = &[0];
         fixture
             .service
             .read(&fixture.scope, |read| {
@@ -675,17 +719,23 @@ fn handoff_supervised_settles_unsettled_prior_runs_and_admits_promotion() {
             })
             .unwrap();
         assert_eq!(
-            run_lease_state(
-                fixture.home.path(),
-                &fixture.matter,
-                &fixture.run,
-                lease_epoch
-            )
-            .as_deref(),
-            Some("released"),
+            run_lease_state(fixture.home.path(), &fixture.matter, &fixture.run, 0).as_deref(),
+            (mode == "waiting").then_some("released"),
             "{mode}"
         );
 
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(fixture.home.path()).unwrap();
+        let prior = k
+            .read_task_turn_context(&fixture.scope, &fixture.matter, &fixture.run, 0, None, 16)
+            .unwrap();
+        if mode == "waiting" {
+            let result = prior.result.unwrap();
+            assert_eq!(result.execution_outcome, "cancelled");
+            assert_eq!(result.verification_status, "skipped");
+            assert_eq!(result.finalization_status, "superseded");
+        } else {
+            assert!(prior.result.is_none());
+        }
         let next_plan = fixture.plan(&next_run);
         assert!(
             fixture
@@ -707,21 +757,57 @@ fn handoff_supervised_settles_unsettled_prior_runs_and_admits_promotion() {
 }
 
 #[test]
+fn handoff_supervised_rejects_unproven_running_stop_and_retains_original_slot() {
+    let f = Fixture::new();
+    f.service
+        .store
+        .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
+        .unwrap();
+    let result = f.service.handoff_supervised(
+        f.supervisor(),
+        &f.retry_turn(),
+        &json!({
+            "matterId":f.matter,"operationId":"refuse","brief":"Do not run a second worker."
+        }),
+    );
+    assert!(
+        matches!(result,Err(MatterError::RuntimeRejected(ref e)) if e.code=="HANDOFF_BLOCKED_UNKNOWN_OUTCOME"),
+        "{result:?}"
+    );
+    assert_eq!(f.document()["activeRunId"], f.run);
+    assert_eq!(f.detail()["runs"][0]["state"], "unknown");
+    assert_eq!(f.detail()["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        run_lease_state(f.home.path(), &f.matter, &f.run, 0).as_deref(),
+        Some("active")
+    );
+}
+
+#[test]
 fn handoff_supervised_rejects_unknown_sqlite_run_without_cancelling() {
     for mode in ["sqlite_unknown", "meta_unknown"] {
         let fixture = Fixture::new();
         fixture.host.ensure_lease(&fixture.scope).unwrap();
         if mode == "sqlite_unknown" {
-            fixture
-                .service
-                .with_doc(&fixture.scope, &fixture.matter, |tx, _| {
-                    let mut prior = tx.run(&fixture.matter, &fixture.run, 0)?;
-                    prior["state"] = json!("unknown");
-                    prior["hostStatus"] = json!("interrupted");
-                    tx.link_run(&fixture.matter, &fixture.run, 0, &prior)?;
-                    Ok(())
-                })
+            use peer_store::matter::v10::{Operation, Run};
+            let (mut k, fence, _) = fixture.kernel();
+            let a = k
+                .resolve_run_authority(&fixture.scope, &fixture.run, 0, 1)
+                .unwrap()
                 .unwrap();
+            k.retain_unknown_execution(
+                Operation {
+                    fence,
+                    key: "unknown",
+                },
+                Run {
+                    matter: &fixture.matter,
+                    run: &a.run.run_id,
+                    epoch: 0,
+                    version: a.run.version,
+                },
+            )
+            .unwrap();
         } else {
             let mut meta = fixture.service.meta(&fixture.matter, &fixture.run);
             meta["unknownOutcome"] = json!(true);
@@ -766,18 +852,12 @@ fn handoff_supervised_rejects_unknown_sqlite_run_without_cancelling() {
 }
 
 #[test]
-fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promotion() {
+fn deliver_run_message_requires_settlement_then_admits_successor() {
     // 1. revision_request without matterWaitEventId advancing epoch 0 -> 1 in place.
     {
         let fixture = Fixture::new();
-        fixture.host.ensure_lease(&fixture.scope).unwrap();
         seed_resumable_worker_checkpoint(&fixture, &fixture.run);
-        fixture
-            .service
-            .store
-            .acquire_worker_run_lease(&fixture.scope, &fixture.matter, &fixture.run, 0, now_ms())
-            .unwrap();
-        assert!(fixture.plan(&fixture.run)["delegationOrigin"]["matterWaitEventId"].is_null());
+        finish_execution(&fixture, false);
 
         let receipt = fixture
             .service
@@ -798,6 +878,8 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
 
         let updated = fixture.plan(&fixture.run);
         assert_eq!(updated["delegationOrigin"]["followUpEpoch"], 1);
+        assert_ne!(updated["checkpointRun"], fixture.run);
+        assert_eq!(fixture.document()["activeRunId"], updated["checkpointRun"]);
         assert_eq!(updated["delegationOrigin"]["phase"], "queued");
 
         fixture
@@ -806,7 +888,7 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
                 let read = read.unwrap();
                 let prior = read.run(&fixture.matter, &fixture.run, 0)?;
                 assert_eq!(prior["state"], "settled", "{prior}");
-                assert_eq!(prior["hostStatus"], "result_ready", "{prior}");
+                assert_eq!(prior["executionOutcome"], "completed", "{prior}");
                 assert!(prior["endedAt"].is_string(), "{prior}");
                 let next = read.run(&fixture.matter, &fixture.run, 1)?;
                 assert_eq!(next["state"], "queued", "{next}");
@@ -835,24 +917,9 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
     // 2. reply without matterWaitEventId advancing epoch 0 -> 1 on a finished run.
     {
         let fixture = Fixture::new();
-        fixture.host.ensure_lease(&fixture.scope).unwrap();
         let question = fixture.question("question-before-complete");
         seed_resumable_worker_checkpoint(&fixture, &fixture.run);
-        fixture
-            .service
-            .with_doc(&fixture.scope, &fixture.matter, |tx, _| {
-                let mut prior = tx.run(&fixture.matter, &fixture.run, 0)?;
-                prior["state"] = json!("running");
-                prior["hostStatus"] = json!("result_ready");
-                tx.link_run(&fixture.matter, &fixture.run, 0, &prior)?;
-                Ok(())
-            })
-            .unwrap();
-        fixture
-            .service
-            .store
-            .acquire_worker_run_lease(&fixture.scope, &fixture.matter, &fixture.run, 0, now_ms())
-            .unwrap();
+        finish_execution(&fixture, false);
 
         let receipt = fixture
             .service
@@ -873,6 +940,8 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
 
         let updated = fixture.plan(&fixture.run);
         assert_eq!(updated["delegationOrigin"]["followUpEpoch"], 1);
+        assert_ne!(updated["checkpointRun"], fixture.run);
+        assert_eq!(fixture.document()["activeRunId"], updated["checkpointRun"]);
         assert_eq!(updated["delegationOrigin"]["phase"], "queued");
         fixture
             .service
@@ -902,17 +971,7 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
     // 3. revision_request without checkpoint falls back to started_fresh (next_session != run_id).
     {
         let fixture = Fixture::new();
-        fixture.host.ensure_lease(&fixture.scope).unwrap();
-        let mut plan = fixture.plan(&fixture.run);
-        plan["status"] = json!("completed");
-        plan["delegationOrigin"]["phase"] = json!("result_ready");
-        plan["runner"]["status"] = json!("completed");
-        fixture.supervisor().save_plan_json(&plan).unwrap();
-        fixture
-            .service
-            .store
-            .acquire_worker_run_lease(&fixture.scope, &fixture.matter, &fixture.run, 0, now_ms())
-            .unwrap();
+        finish_execution(&fixture, false);
 
         let receipt = fixture
             .service
@@ -968,18 +1027,8 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
     // 4. unknown prior epoch must stay rejected with RUN_CLOSED and never lose unknown state.
     {
         let fixture = Fixture::new();
-        fixture.host.ensure_lease(&fixture.scope).unwrap();
         seed_resumable_worker_checkpoint(&fixture, &fixture.run);
-        fixture
-            .service
-            .with_doc(&fixture.scope, &fixture.matter, |tx, _| {
-                let mut prior = tx.run(&fixture.matter, &fixture.run, 0)?;
-                prior["state"] = json!("unknown");
-                prior["hostStatus"] = json!("interrupted");
-                tx.link_run(&fixture.matter, &fixture.run, 0, &prior)?;
-                Ok(())
-            })
-            .unwrap();
+        finish_execution(&fixture, true);
 
         let refused = fixture.service.post_supervised(
             fixture.supervisor(),
@@ -1148,14 +1197,24 @@ fn restart_unknown_preserves_claim_and_reservation() {
     ));
     let lease = run_lease_state(f.home.path(), &f.matter, &f.run, 0);
     assert!(lease.is_some());
-    f.service
-        .with_doc(&f.scope, &f.matter, |tx, _| {
-            let mut row = tx.run(&f.matter, &f.run, 0)?;
-            row["state"] = json!("unknown");
-            tx.link_run(&f.matter, &f.run, 0, &row)?;
-            Ok(())
-        })
+    let (mut k, fence, _) = f.kernel();
+    let a = k
+        .resolve_run_authority(&f.scope, &f.run, 0, 1)
+        .unwrap()
         .unwrap();
+    k.retain_unknown_execution(
+        peer_store::matter::v10::Operation {
+            fence,
+            key: "uncertain-stop",
+        },
+        peer_store::matter::v10::Run {
+            matter: &f.matter,
+            run: &a.run.run_id,
+            epoch: 0,
+            version: a.run.version,
+        },
+    )
+    .unwrap();
     let service = MatterService::new(f.home.path());
     assert!(
         service
@@ -1219,7 +1278,11 @@ fn upgrade_requires_owner_fresh_diff_and_new_root() {
             .handoff_supervised(f.supervisor(), &turn, &args)
             .is_err()
     );
-    assert!(f.service.upgrade_request(&f.host, &f.scope, &args).is_err());
+    let other = NativeProjectHost::new(f.home.path(), "non-owner", Some(1)).unwrap();
+    assert!(matches!(
+        f.service.upgrade_request(&other, &f.scope, &args),
+        Err(MatterError::Rejected("owner_lease_required"))
+    ));
     f.host.ensure_lease(&f.scope).unwrap();
     let preview = f.service.upgrade_request(&f.host, &f.scope, &args).unwrap();
     assert_eq!(preview["from"]["read_only"], true);
@@ -1315,7 +1378,7 @@ fn ambiguous_upgrade_leaves_old_lease_meta_and_plan_untouched() {
 }
 
 #[test]
-fn thread_handoff_uses_direct_tail() {
+fn thread_handoff_uses_registered_logical_parent_after_legacy_tail() {
     let f = Fixture::new();
     let turn = LiveDispatch {
         scope: &f.scope,
@@ -1339,11 +1402,15 @@ fn thread_handoff_uses_direct_tail() {
     let next = handoff().unwrap();
     let plan = f.plan(next["runId"].as_str().unwrap());
     crate::supervisor::parent_coordination::assert_matter_target(&plan, &f.matter);
-    assert_eq!(plan["delegationOrigin"]["parentConversationId"], tail);
+    let parent = &plan["delegationOrigin"]["parentConversationId"];
+    assert_ne!(parent, tail);
     assert_eq!(
-        plan["delegationOrigin"]["matterThreadConversationId"],
-        f.matter
+        *parent,
+        f.supervisor()
+            .matter_parent(&f.scope, &f.matter, &f.parent)
+            .unwrap()
     );
+    assert!(plan["delegationOrigin"]["matterThreadConversationId"].is_null());
 }
 
 #[test]
@@ -1354,9 +1421,11 @@ fn thread_handoff_refuses_invalid_parent_before_stopping() {
     let report = peer_store::MatterFiles::new(f.home.path())
         .write_run_report(&f.matter, &f.run, 1, "Original report")
         .unwrap();
-    ConversationStore::new(f.home.path())
-        .fixture_edit_metadata(&f.parent, |row| row["workspaceId"] = json!("foreign"))
-        .unwrap();
+    let path = crate::BotProfileStore::new(f.home.path()).profile_file(&f.scope);
+    let original = std::fs::read(&path).unwrap();
+    let mut profile: Value = serde_json::from_slice(&original).unwrap();
+    profile["registrationId"] = json!(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
     let turn = LiveDispatch {
         scope: &f.scope,
         workspace: f.workspace.path(),
@@ -1372,6 +1441,8 @@ fn thread_handoff_refuses_invalid_parent_before_stopping() {
     assert!(
         matches!(result,Err(MatterError::RuntimeRejected(e)) if e.code=="coordination_binding_invalid")
     );
+    assert!(f.supervisor().list_workspace_plans(&f.scope).is_empty());
+    std::fs::write(&path, original).unwrap();
     assert_eq!(f.document(), doc);
     assert_eq!(f.plan(&f.run), plan);
     assert_eq!(f.supervisor().list_workspace_plans(&f.scope).len(), 1);
@@ -1421,6 +1492,7 @@ impl Fixture {
 #[test]
 fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
     let f = Fixture::new();
+    finish_execution(&f, false);
     f.publish_diff(1, 0);
     assert_eq!(f.revise("revision-1", "parent_bot")["ok"], true);
     let next = f.handoff();
@@ -1440,10 +1512,9 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
                     memory_refs: &[],
                 };
                 let activity = op.record(tx, &doc, "status_changed", "", json!({}))?;
-                tx.enqueue(
+                tx.notify_task(
                     &f.matter,
                     &activity.activity_id,
-                    "wake_matter_thread",
                     &json!({"status":status,"resultRevision":"candidate"}),
                 )?;
             }
@@ -1451,11 +1522,22 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
         })
         .unwrap();
     let due = || {
-        f.service
-            .due_candidate_review_matter_ids(&f.scope, i64::MAX)
+        use peer_store::matter::v10::*;
+        MatterKernelV10::open_live(f.home.path())
             .unwrap()
+            .peek_next_due_work(
+                i64::MAX,
+                &DueScheduleFilter {
+                    sources: Some(vec![DueKind::Mail]),
+                    task_turns_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .ready_items
     };
-    assert_eq!(due(), vec![f.matter.clone()]);
+    // A notice that merely looks like a candidate cannot authorize a model turn.
+    assert!(due().is_empty());
     let handoff = || {
         f.service.handoff_supervised(f.supervisor(),&f.retry_turn(),&json!({"operationId":"handoff-4","matterId":f.matter,"brief":"Continue reviewing."})).unwrap()
     };
@@ -1471,12 +1553,27 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
     );
     assert_eq!(count(), before);
     assert!(due().is_empty());
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(f.home.path()).unwrap();
+    let bot = f
+        .host
+        .profiles()
+        .read(&f.scope)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let l = k.logical_for_bot(&f.scope, &bot).unwrap().unwrap();
+    let snapshot = k
+        .read_bot_projection_snapshot(&f.scope, &bot, &l, None, 100)
+        .unwrap();
     assert!(
-        f.service
-            .outbox(&f.scope)
-            .unwrap()
+        snapshot
+            .mailbox
             .iter()
-            .any(|item| item.payload["status"] == "other")
+            .any(|m| m.kind == "notice" && m.payload_json.contains("other"))
+            || snapshot
+                .timeline
+                .iter()
+                .any(|m| m.payload_json.contains("other"))
     );
     let doc = f.document();
     assert_eq!(doc["activeRunId"], next["runId"]);
@@ -1715,4 +1812,197 @@ fn live_delivery_replay_conflict_and_illegal_patch_precede_effects() {
         f.plan(opened["runId"].as_str().unwrap())["status"],
         "cancelled"
     );
+}
+
+fn fresh_dispatch(fixture: &Fixture) -> Value {
+    let op = Operation {
+        scope: &fixture.scope,
+        id: "fresh-dispatch",
+        actor: Actor::Host,
+        memory_refs: &[],
+    };
+    let mut turn = crate::provider::TurnExecutionState {
+        holds_lease: true,
+        workspace_id: fixture.scope.clone(),
+        workspace_path: fixture.workspace.path().to_owned(),
+        conversation_id: fixture.parent.clone(),
+        current_input_anchors: vec!["redispatch-input".to_owned()],
+        ..Default::default()
+    };
+    let result = fixture.service.dispatch_run(
+        fixture.supervisor(), &mut turn, &op, &fixture.matter,
+        current_versions(&fixture.document()),
+        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
+    ).unwrap();
+    result.receipt
+}
+
+#[test]
+fn reconcile_runs_keeps_prior_settlement_across_auto_gc_while_successor_waits() {
+    use peer_store::matter::v10::MaintenanceWriter;
+    let f = Fixture::new();
+    f.question("prior");
+    f.waiting(&f.run);
+    let second = f.handoff()["runId"].as_str().unwrap().to_owned();
+    f.fail(&second);
+    let third = fresh_dispatch(&f)["run"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.question("latest");
+    f.waiting(&third);
+    let read = |id: &str| {
+        f.service
+            .store
+            .read(&f.scope, |r| r.unwrap().run(&f.matter, id, 0))
+            .unwrap()
+    };
+    let before = f.detail();
+    let prior = read(&f.run);
+    let (k, _, _) = f.kernel();
+    let ctx = k
+        .read_task_turn_context(&f.scope, &f.matter, &f.run, 0, None, 0)
+        .unwrap();
+    let resources = ctx.resources.unwrap();
+    let mut data: Value = serde_json::from_str(&resources.resource_json).unwrap();
+    data["worktreeLifecycle"]["worktreeCleanup"] = json!({"reason":"auto_gc","status":"cleaned"});
+    MaintenanceWriter::open_live(f.home.path())
+        .unwrap()
+        .update_run_resource(
+            &f.run,
+            resources.resource_revision,
+            "cleaned",
+            "auto_gc",
+            &data,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        f.pump();
+        let after = f.detail();
+        assert_eq!(after["activities"], before["activities"]);
+        assert_eq!(after["matter"]["revision"], before["matter"]["revision"]);
+        assert_eq!(after["matter"]["activeRunId"], third);
+        let cleaned = read(&f.run);
+        assert!(prior["resultId"].is_string());
+        for k in ["endedAt", "resultId", "resultRevision", "hostStatus"] {
+            assert_eq!(prior[k], cleaned[k]);
+        }
+        assert_eq!(cleaned["liveIsolationLost"], true);
+        assert_eq!(
+            cleaned["deliveryBinding"]["worktreeCleanup"]["reason"],
+            "auto_gc"
+        );
+        assert_eq!(read(&second)["hostStatus"], "failed");
+        assert_eq!(read(&third)["hostStatus"], "waiting_agent");
+    }
+}
+
+#[test]
+fn reconcile_runs_updates_worker_events_quietly_without_status_changed_spam() {
+    use peer_protocol::runtime_harness::WorkerEvent;
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let lease = store
+        .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
+        .unwrap();
+    let before = f.detail();
+    let seq = || {
+        f.kernel()
+            .0
+            .workspace_writer_state(&f.scope)
+            .unwrap()
+            .unwrap()
+            .projection_seq
+    };
+    let start = seq();
+    let emit = |token, event: WorkerEvent<'_>| {
+        store.write(&f.scope, |tx| tx.worker_progress(&f.run, 0, token, &event))
+    };
+    assert!(
+        emit(
+            lease.fencing_token + 1,
+            WorkerEvent::Text { preview: "stale" }
+        )
+        .is_err()
+    );
+    assert_eq!(seq(), start);
+    emit(
+        lease.fencing_token,
+        WorkerEvent::Text {
+            preview: "Inspecting reconcile_runs",
+        },
+    )
+    .unwrap();
+    for (idx, (name, state)) in [("run_command", "running"), ("edit_file", "completed")]
+        .into_iter()
+        .enumerate()
+    {
+        emit(
+            lease.fencing_token,
+            WorkerEvent::Tool {
+                step_id: "step",
+                name,
+                state,
+            },
+        )
+        .unwrap();
+        let detail = f.detail();
+        let events = detail["runs"][0]["workerEvents"].as_array().unwrap();
+        assert_eq!(events.len(), idx + 2);
+        assert_eq!(events[0]["preview"], "Inspecting reconcile_runs");
+        assert_eq!(events[idx + 1]["name"], name);
+        assert_eq!(events[idx + 1]["state"], state);
+        assert_eq!(before["matter"]["revision"], detail["matter"]["revision"]);
+        assert_eq!(before["activities"], detail["activities"]);
+        let current = seq();
+        assert_eq!(current, start + idx as i64 + 2);
+        assert_eq!(current, seq());
+    }
+}
+
+#[test]
+fn reconcile_runs_records_previous_state_and_host_status_on_real_transition() {
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let initial = f.detail()["activities"].as_array().unwrap().len();
+    store
+        .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
+        .unwrap();
+    let plan = f.plan(&f.run);
+    let plan_id = plan["planId"].as_str().unwrap();
+    let first = f.detail();
+    assert!(first["runs"][0].get("previousState").is_none());
+    assert!(first["runs"][0].get("from").is_none());
+    for phase in ["running", "verifying", "verifying"] {
+        store
+            .write(&f.scope, |tx| {
+                let mut c = tx.worker_checkpoint(plan_id)?.unwrap();
+                c.progress["phase"] = json!(phase);
+                tx.checkpoint_worker(&f.run, &c)
+            })
+            .unwrap();
+    }
+    let detail = f.detail();
+    assert_eq!(detail["runs"][0]["hostStatus"], "verifying");
+    let mut events = detail["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] == "status_changed" && v["payload"]["previousState"].is_string())
+        .collect::<Vec<_>>();
+    events.sort_by_key(|e| e["seq"].as_u64());
+    assert_eq!(detail["activities"].as_array().unwrap().len(), initial + 2);
+    assert_eq!(events.len(), 2);
+    for (event, (from, to)) in events
+        .iter()
+        .zip([("queued", "running"), ("running", "verifying")])
+    {
+        let payload = &event["payload"];
+        for k in ["previousState", "previousHostStatus", "from"] {
+            assert_eq!(payload[k], from)
+        }
+        assert_eq!(payload["state"], "running");
+        assert_eq!(payload["to"], to);
+        assert_eq!(payload["hostStatus"], to);
+    }
 }

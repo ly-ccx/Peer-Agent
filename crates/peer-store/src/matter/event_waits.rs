@@ -190,7 +190,7 @@ impl MatterRead<'_> {
         self.require_waits()?;
         let mut q = self.db.prepare(
             "SELECT payload_json FROM bot_wait_outbox
-             WHERE scope=?1 AND state IN ('pending','dispatched') ORDER BY rowid",
+             WHERE scope=?1 AND state IN ('pending','dispatched') AND EXISTS(SELECT 1 FROM event_waits w WHERE w.scope=?1 AND w.wait_id=bot_wait_outbox.wait_id AND w.matter_id IS NULL) ORDER BY rowid",
         )?;
         q.query_map([self.scope], |r| r.get::<_, String>(0))?
             .map(|r| decode(&r?))
@@ -306,14 +306,11 @@ impl MatterWrite<'_> {
              WHERE scope=?1 AND matter_id=?2 AND status='armed'",
             params![self.scope, id, at],
         )?;
-        self.db.execute(
-            "UPDATE matter_outbox SET state='settled',
-                 payload_json=json_set(payload_json,'$.suppressed','matter_closed')
-             WHERE matter_id=?2 AND kind='wake_matter_thread' AND state<>'settled'
-               AND json_extract(payload_json,'$.waitId') IN
-                   (SELECT wait_id FROM event_waits WHERE scope=?1 AND matter_id=?2)",
-            params![self.scope, id],
-        )?;
+        if self.version == 10 {
+            self.db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=?2 AND kind='notice' AND state IN ('pending','leased') AND payload_json->>'waitId' IN (SELECT wait_id FROM event_waits WHERE scope=?1 AND matter_id=?2)",params![self.scope,id])?;
+            // Preserve the assigned sequence. The appender commits a tombstone instead of a notice.
+            super::v10::suppress_wait_notices(self.db, self.scope, id)?;
+        }
         Ok(())
     }
     pub fn enqueue_bot_wait(&self, w: &EventWait, payload: &Value) -> MatterStoreResult<()> {
@@ -336,7 +333,7 @@ impl MatterWrite<'_> {
         Ok(())
     }
     pub fn mark_bot_wake(&self, event_id: &str, state: &str) -> MatterStoreResult<()> {
-        self.db.execute("UPDATE bot_wait_outbox SET state=?3 WHERE scope=?1 AND event_id=?2 AND state IN ('pending','dispatched')",
+        self.db.execute("UPDATE bot_wait_outbox SET state=?3 WHERE scope=?1 AND event_id=?2 AND state IN ('pending','dispatched') AND EXISTS(SELECT 1 FROM event_waits w WHERE w.scope=?1 AND w.wait_id=bot_wait_outbox.wait_id AND w.matter_id IS NULL)",
             params![self.scope,event_id,state])?;
         Ok(())
     }
@@ -389,12 +386,12 @@ mod tests {
     fn v5_is_read_only_until_concurrent_migration_preserves_the_unknown_operation() {
         let (_home, store) = v5();
         assert!(matches!(
-            store.read("ws", |tx| tx.unwrap().armed_wait_count("m")),
+            store.offline_read("ws", |tx| tx.unwrap().armed_wait_count("m")),
             Err(MatterStoreError::Schema { found: 5, .. })
         ));
         std::thread::scope(|s| {
             for _ in 0..4 {
-                s.spawn(||store.write("ws",|tx|->MatterStoreResult<()>{
+                s.spawn(||store.offline_write("ws",|tx|->MatterStoreResult<()>{
                 assert_eq!(tx.armed_wait_count("m")?,0);
                 assert_eq!(tx.db.query_row("SELECT state FROM control_operations
                 WHERE operation_id='op'",[],|r|r.get::<_,String>(0))?,"unknown");
@@ -408,7 +405,7 @@ mod tests {
         let db = store.connect(true).unwrap().unwrap();
         db.execute_batch("DROP TABLE wait_deliveries;").unwrap();
         assert!(matches!(
-            store.read("ws", |tx| tx.unwrap().armed_wait_count("m")),
+            store.offline_read("ws", |tx| tx.unwrap().armed_wait_count("m")),
             Err(MatterStoreError::Schema { .. })
         ));
         db.pragma_update(None, "user_version", 99).unwrap();
@@ -430,13 +427,13 @@ mod tests {
         assert!(db.prepare("SELECT * FROM event_waits").is_err());
         db.execute_batch("DROP TABLE bot_wait_outbox").unwrap();
         let digest = "a".repeat(64);
-        let aborted = store.write("ws", |tx| -> MatterStoreResult<()> {
+        let aborted = store.offline_write("ws", |tx| -> MatterStoreResult<()> {
             assert!(tx.receive_wait_delivery("source", "delivery", &digest, 1)?);
             Err(MatterStoreError::Unavailable)
         });
         assert!(aborted.is_err());
         store
-            .write("ws", |tx| -> MatterStoreResult<()> {
+            .offline_write("ws", |tx| -> MatterStoreResult<()> {
                 assert!(tx.receive_wait_delivery("source", "delivery", &digest, 1)?);
                 assert!(!tx.receive_wait_delivery("source", "delivery", &"b".repeat(64), 2)?);
                 assert!(!tx.receive_wait_delivery("source", "replay", &digest, 3)?);
@@ -449,7 +446,7 @@ mod tests {
 #[test]
 fn quiet_wait_windows_are_scoped_half_open_and_limited() {
     let home = tempfile::tempdir().unwrap();
-    let store = MatterStore::new(home.path());
+    let store = super::tests::live(home.path(), &["bot"]);
     store
         .write::<_, MatterStoreError>("bot", |tx| {
             let mut w = EventWait {

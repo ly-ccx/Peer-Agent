@@ -100,6 +100,7 @@ pub type EffectFuture = Pin<Box<dyn Future<Output = EffectOutcome> + Send>>;
 /// Host-issued correlation facts, never an execution grant. All actual effects
 /// require a live response from the separately bound EffectAdmission port.
 pub struct ProviderCall {
+    pub(crate) foreground: Option<peer_store::matter::v10::ForegroundSession>,
     conversation: String,
     tool_call: String,
     started_at: String,
@@ -112,6 +113,7 @@ impl ProviderCall {
             conversation: conversation.into(),
             tool_call: tool_call.into(),
             started_at: started_at.into(),
+            foreground: None,
             browser_owner: None,
             goal_runner: None,
         }

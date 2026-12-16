@@ -39,7 +39,7 @@ pub(super) fn changed(home: &Path, ws: &str, receipt: &Value) {
             .as_str()
             .zip(receipt["matterRevision"].as_u64())
             .map(|(s, r)| (s.into(), r)),
-        wake: matches!(w["status"].as_str(), Some("expired" | "fired")),
+        wake: w["matterId"].is_null() && matches!(w["status"].as_str(), Some("expired" | "fired")),
     });
 }
 type Locks = HashMap<(PathBuf, String), Weak<Mutex<()>>>;
@@ -61,20 +61,24 @@ pub(super) fn process_exit(home: PathBuf, ws: String, generation: String, confir
     let commit = move || {
         let lock = sequence(&home, &ws);
         let Ok(_guard) = lock.lock() else { return };
-        let result = store(&home).write(&ws, |tx| -> StoreResult<Vec<_>> {
-            let mut changes = vec![];
-            for w in tx.waits(None, Some("armed"), Some(&generation), 0, -1)? {
-                if w.kind == "process_exit" {
-                    let end = if confirmed {
-                        End::Fire(json!({"reason":"process_exit"}))
-                    } else {
-                        End::Fail
-                    };
-                    changes.push(finish(tx, w, end, HostClock.now_ms())?);
+        let result = store(&home).write(
+            &ws,
+            registration(&home, &ws).as_deref(),
+            |tx| -> StoreResult<Vec<_>> {
+                let mut changes = vec![];
+                for w in tx.waits(None, Some("armed"), Some(&generation), 0, -1)? {
+                    if w.kind == "process_exit" && tx.can_process(&w) {
+                        let end = if confirmed {
+                            End::Fire(json!({"reason":"process_exit"}))
+                        } else {
+                            End::Fail
+                        };
+                        changes.push(finish(tx, w, end, HostClock.now_ms())?);
+                    }
                 }
-            }
-            Ok(changes)
-        });
+                Ok(changes)
+            },
+        );
         match result {
             Ok(changes) => publish(&home, &ws, changes),
             Err(_) => ready(&home, &ws),
@@ -99,9 +103,7 @@ pub fn reconcile(
     clock: &dyn Clock,
 ) -> StoreResult<Option<i64>> {
     let db = store(home);
-    let armed = db.read(ws, |tx| {
-        tx.map_or(Ok(vec![]), |r| r.waits(None, Some("armed"), None, 0, -1))
-    })?;
+    let armed = db.armed(ws, None)?;
     let mut next = None;
     let now = clock.now_ms();
     let mut pending = vec![];
@@ -135,48 +137,32 @@ pub fn reconcile(
 }
 fn complete(home: &Path, w: &EventWait, end: End, clock: &dyn Clock) -> StoreResult<()> {
     let ws = &w.bot_id;
-    let change = store(home).write(ws, |tx| -> StoreResult<_> {
-        let actual = tx.wait(&w.wait_id)?;
-        if actual.status != "armed" || actual.version != w.version {
-            return Ok(None);
-        }
-        finish(tx, actual, end, clock.now_ms()).map(Some)
-    })?;
+    let change = store(home).write(
+        ws,
+        registration(home, ws).as_deref(),
+        |tx| -> StoreResult<_> {
+            let actual = tx.wait(&w.wait_id)?;
+            if actual.status != "armed" || actual.version != w.version {
+                return Ok(None);
+            }
+            finish(tx, actual, end, clock.now_ms()).map(Some)
+        },
+    )?;
     if let Some(c) = change {
         publish(home, ws, vec![c]);
     }
     Ok(())
 }
 
-fn observed(home: &Path, target: &str, events: &[Value]) -> StoreResult<HashSet<String>> {
-    let (seen, _) = peer_store::ConversationStore::new(home)
-        .fold_committed(target, HashSet::new, |seen, row, _| {
-            // Older external turns also stamped wake IDs on failed attempts.
-            let meta = &row["meta"];
-            let committed = row["kind"] == "agent_reply"
-                || (row["kind"] == "agent_turn"
-                    && meta["errorCode"].is_null()
-                    && !matches!(
-                        meta["diagnosticTiming"]["outcome"].as_str(),
-                        Some("error" | "stopped")
-                    ));
-            if !committed {
-                return Ok(());
-            }
-            for id in meta["wakeEventIds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if events.iter().any(|e| e["eventId"] == id) {
-                    seen.insert(id.to_owned());
-                }
-            }
-            Ok(())
-        })
-        .map_err(|_| Error::Unavailable)?;
-    Ok(seen)
+fn observed(home: &Path, ws: &str, target: &str, events: &[Value]) -> StoreResult<HashSet<String>> {
+    let bot = registration(home, ws).ok_or(Error::Unavailable)?;
+    let ids = events
+        .iter()
+        .filter_map(|e| e["eventId"].as_str())
+        .collect::<Vec<_>>();
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .and_then(|k| k.observed_waits(ws, &bot, target, &ids))
+        .map_err(|_| Error::Unavailable)
 }
 pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> {
     let home = host.data_home();
@@ -185,15 +171,13 @@ pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> 
     if events.is_empty() {
         return Ok(false);
     }
-    let Some(target) = host
-        .profiles()
-        .read(ws)
-        .filter(|p| p.is_active())
-        .and_then(|p| p.agent_conversation_id)
-    else {
+    let Some(profile) = host.profiles().read(ws).filter(|p| p.is_active()) else {
         return Ok(false);
     };
-    let seen = observed(home, &target, &events)?;
+    let target = host
+        .logical_main(&profile)
+        .map_err(|_| Error::Unavailable)?;
+    let seen = observed(home, ws, &target, &events)?;
     let mut wake = false;
     for event in &events {
         let id = event["eventId"].as_str().ok_or(Error::Invalid)?;
@@ -211,7 +195,9 @@ pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> 
             wake = true;
             "dispatched"
         };
-        db.write(ws, |tx| tx.mark_bot_wake(id, state))?;
+        db.write(ws, registration(home, ws).as_deref(), |tx| {
+            tx.mark_bot_wake(id, state)
+        })?;
     }
     Ok(wake)
 }
@@ -231,43 +217,36 @@ pub(crate) fn recheck(
         // Only the main inbox uses wakeEventIds. A cancelled Matter can have
         // no conversation at all if it was closed before its first wake.
         let seen = if events.iter().any(|e| e["botWaitId"].is_string()) {
-            observed(home, target, events)?
+            observed(home, ws, target, events)?
         } else {
             HashSet::new()
         };
-        store(home).write(ws, |tx| -> StoreResult<()> {
-            let pending = tx.bot_wakes()?;
-            for id in &seen {
-                tx.mark_bot_wake(id, "settled")?;
-            }
-            let active = if events
-                .iter()
-                .any(|e| e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string())
-            {
-                !matches!(
-                    tx.get(target)?["status"].as_str(),
-                    Some("cancelled" | "delivered")
-                )
-            } else {
-                false
-            };
-            events.retain(|e| {
-                if e["botWaitId"].is_string() {
-                    return e["targetConversationId"] == target
-                        && pending.iter().any(|v| {
-                            v["eventId"] == e["eventId"]
-                                && v["payload"] == e["payload"]
-                                && v["targetConversationId"] == target
-                        })
-                        && !seen.contains(e["eventId"].as_str().unwrap_or_default());
+        store(home).write(
+            ws,
+            registration(home, ws).as_deref(),
+            |tx| -> StoreResult<()> {
+                let pending = tx.bot_wakes()?;
+                for id in &seen {
+                    tx.mark_bot_wake(id, "settled")?;
                 }
-                if e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string() {
-                    return active;
-                }
-                true
-            });
-            Ok(())
-        })
+                events.retain(|e| {
+                    if e["botWaitId"].is_string() {
+                        return e["targetConversationId"] == target
+                            && pending.iter().any(|v| {
+                                v["eventId"] == e["eventId"]
+                                    && v["payload"] == e["payload"]
+                                    && v["targetConversationId"] == target
+                            })
+                            && !seen.contains(e["eventId"].as_str().unwrap_or_default());
+                    }
+                    if e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string() {
+                        return false;
+                    }
+                    true
+                });
+                Ok(())
+            },
+        )
     };
     check().map_err(|_| crate::ProjectError::code("WAIT_RECEIPT_UNAVAILABLE"))
 }

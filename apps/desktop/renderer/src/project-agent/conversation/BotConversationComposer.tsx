@@ -1,3 +1,4 @@
+import { useProjection } from '../state/useBotProjection';
 import { bindingForRuntime, findRuntime, runtimeSelectable } from '../../settings/runtimeDirectoryState';
 import { probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -196,6 +197,7 @@ export function BotConversationComposer({
   const runtimeReady = row ? runtimeSelectable(row) : !requestedRuntime;
   const imageUnsupported = runtimeKind !== 'peer'
     && resolveRuntimeImageInputSupport(runtimeKind, row?.probe?.capabilities, row?.probe?.routingModels) === false;
+  const projection = useProjection();
   const awaitingModel = runtimePending || !threadRuntime || (runtimeKind === 'peer' ? Boolean(waitingForModel) : !runtimeReady);
   const probeId = row && row.manifest.category !== 'builtin' && row.source !== 'catalog' && !row.probe ? row.instance.instanceId : undefined;
   useEffect(() => {
@@ -322,6 +324,7 @@ export function BotConversationComposer({
       predictionVersion={predictionVersion}
       predictionEligible={predictionEligible && runtimeKind === 'peer'}
       ready={statusState.ready}
+      sendLocked={!!projection && (!projection.snapshot || !!projection.blocked || projection.notice === 'offline')}
       gitEnabled={!isGlobalBotProfile(profile)}
       waitingForModel={awaitingModel}
       label={label}

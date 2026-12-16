@@ -53,22 +53,12 @@ impl MatterKernelV10 {
                 )?;
                 return Err(Error::EvidenceConflict);
             }
-            let state = r.check(db, f.workspace)?;
-            if !matches!(state.as_str(), "running" | "waiting" | "stopping") {
-                return Err(Error::Conflict);
-            }
-            one(db.execute(
-                "UPDATE matter_run_leases SET state='released',updated_at=? WHERE run_id=? AND matter_id=? AND
-                  follow_up_epoch=? AND fencing_token=? AND state='active' AND heartbeat_at_ms+ttl_ms>?",
-                params![f.now, r.run, r.matter, r.epoch, evidence.lease_token, f.now],
-            )?)?;
-            one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
-              AND state=?", params![f.now, r.run, r.version, state])?)?;
-            let result = id();
-            db.execute("INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,verification_json,finalization_status,timeline_delivery_status)
- SELECT ?,scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,?,ended_at,?,'pending','{}','pending','none' FROM matter_runs WHERE run_id=?", params![result, digest, evidence.outcome, r.run])?;
-            r.mail(db, op, "settled", None, &json!({"result":result}))?;
-            Ok(result)
+            // Freeze the exact indexed references covered by the result digest
+            // before closing this run. A failed lease or slot CAS rolls both back.
+            db.execute("UPDATE worker_checkpoints SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
+                WHERE run_id=? AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=worker_checkpoints.run_id AND h.plan_id=worker_checkpoints.plan_id)",
+                params![json!(evidence.evidence_refs).to_string(),f.now,r.run])?;
+            r.settle(db,op,&digest,evidence.outcome,evidence.lease_token,"pending")
         });
         match result {
             Err(Error::Replay(original)) => Ok(original),
@@ -91,17 +81,8 @@ impl MatterKernelV10 {
             (r, result, version, status, review),
             |db| {
                 r.check(db, op.fence.workspace)?;
-                let audit = id();
-                one(db.execute("INSERT INTO review_history SELECT
-                  ?,result_id,review_revision,verification_status,verification_json FROM matter_results WHERE
-                  result_id=? AND run_id=? AND version=?", params![audit, result, r.run, version])?)?;
-                one(db.execute(
-                    "UPDATE matter_results SET
-                      verification_status=?,verification_json=?,review_revision=review_revision+1,version=version+1
-                      WHERE result_id=? AND run_id=? AND version=?",
-                    params![status, review.to_string(), result, r.run, version],
-                )?)?;
-                Ok(audit)
+                if !db.prepare("SELECT 1 FROM matter_results t WHERE t.result_id=? AND t.run_id=? AND NOT EXISTS(SELECT 1 FROM review_leases WHERE result_id=t.result_id AND state!='completed')")?.exists(params![result,r.run])?{return Err(Error::Fenced)}
+                record_review(db,result,version,status,review)
             },
         )
     }
@@ -167,6 +148,8 @@ impl MatterKernelV10 {
                 }
                 match c.status {
                     "failed" | "unknown" => {
+                        db.execute("INSERT INTO finalization_failures(result_id,version,error_json,recorded_at) VALUES(?,?,?,?)",
+                            params![result,version,serde_json::to_string(&c.error)?,f.now])?;
                         // Only known failures are eligible for automatic retry. Attempts count claims.
                         let due = f.now.checked_add(1000).ok_or(Error::Invalid)?;
                         one(db.execute(
@@ -190,7 +173,7 @@ impl MatterKernelV10 {
                         "result",
                         result,
                         "reply",
-                        &json!({"summary":c.summary.ok_or(Error::Invalid)?}),
+                        &json!({"summary":c.summary.ok_or(Error::Invalid)?,"createdAt":crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?}),
                     )?)
                 } else {
                     None
@@ -230,13 +213,13 @@ impl MatterKernelV10 {
             one(db.execute(
                 "UPDATE matter_results SET finalization_status='pending',finalization_error_json=NULL,
                    needs_user_action_kind=NULL,needs_user_action_json=NULL,version=version+1
-                 WHERE result_id=? AND run_id=? AND version=? AND finalization_status IN ('failed','unknown')",
+                 WHERE result_id=? AND run_id=? AND version=? AND finalization_status='failed'",
                 params![result,r.run,version],
             )?)?;
             one(db.execute(
                 "UPDATE worker_mailbox SET state='pending',attempts=0,next_due_at=?,lease_owner=NULL,
                    lease_until=NULL,lease_generation=lease_generation+1,version=version+1
-                 WHERE run_id=? AND epoch=? AND kind='settled' AND state IN ('pending','dead_letter','unknown')",
+                 WHERE run_id=? AND epoch=? AND kind='settled' AND state IN ('pending','dead_letter')",
                 params![f.now,r.run,r.epoch],
             )?)?;
             Ok(result.into())
@@ -270,4 +253,68 @@ impl MatterKernelV10 {
             )
         })
     }
+}
+
+impl Run<'_> {
+    pub(super) fn settle(
+        self,
+        db: &Connection,
+        op: Operation,
+        digest: &str,
+        outcome: &str,
+        lease_token: i64,
+        verification: &str,
+    ) -> Result<String> {
+        let f = op.fence;
+        let r = self;
+        let state = r.check(db, f.workspace)?;
+        if !matches!(state.as_str(), "running" | "waiting" | "stopping") {
+            return Err(Error::Conflict);
+        }
+        one(db.execute(
+                "UPDATE matter_run_leases SET state='released',updated_at=? WHERE run_id=? AND matter_id=? AND
+                  follow_up_epoch=? AND fencing_token=? AND state='active' AND heartbeat_at_ms+ttl_ms>?",
+                params![f.now, r.run, r.matter, r.epoch, lease_token, f.now],
+            )?)?;
+        self.finish_released(db, op, digest, outcome, verification, &state)
+    }
+    pub(super) fn finish_released(
+        self,
+        db: &Connection,
+        op: Operation,
+        digest: &str,
+        outcome: &str,
+        verification: &str,
+        state: &str,
+    ) -> Result<String> {
+        let r = self;
+        let f = op.fence;
+        one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
+              AND state=?", params![f.now, r.run, r.version, state])?)?;
+        let result = id();
+        db.execute("INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,verification_json,finalization_status,timeline_delivery_status)
+ SELECT ?,scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,?,ended_at,?,?,'{}','pending','none' FROM matter_runs WHERE run_id=?", params![result, digest, outcome, verification, r.run])?;
+        r.mail(db, op, "settled", None, &json!({"result":result}))?;
+        Ok(result)
+    }
+}
+
+pub(super) fn record_review(
+    db: &Connection,
+    result: &str,
+    version: i64,
+    status: &str,
+    review: &Value,
+) -> Result<String> {
+    let audit = id();
+    one(db.execute("INSERT INTO review_history SELECT
+                  ?,result_id,review_revision,verification_status,verification_json FROM matter_results WHERE
+                  result_id=? AND version=?", params![audit, result, version])?)?;
+    one(db.execute(
+                    "UPDATE matter_results SET
+                      verification_status=?,verification_json=?,review_revision=review_revision+1,version=version+1
+                      WHERE result_id=? AND version=?",
+                    params![status, review.to_string(), result, version],
+                )?)?;
+    Ok(audit)
 }

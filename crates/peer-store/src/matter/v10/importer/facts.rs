@@ -216,7 +216,7 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             id,
-            logical(s),
+            db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?",params![s.workspace_id,s.bot_id],|r|r.get::<_,String>(0))?,
             text(v, "inputId")?,
             text(v, "inputRef")?,
             id,
@@ -232,6 +232,8 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
             v["turn"].as_str()
         ],
     )?;
+    // An old locator is not authority to send its contents to a newly configured engine.
+    super::super::attempts::save_admission(db, &id, None)?;
     Ok(id)
 }
 fn journal(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<String> {
@@ -314,6 +316,7 @@ pub(super) fn import_facts(
     src: &SnapshotSource,
     entries: &[ArchiveEntry],
 ) -> Result<()> {
+    let queue = queue::QueueProof::load(db, s, archive, src, entries)?;
     let mut facts = vec![];
     for (f, e) in src.files.iter().zip(entries).filter(|(f, e)| {
         e.authorized
@@ -364,6 +367,9 @@ pub(super) fn import_facts(
             {
                 journal(db, s, &v, &key)
             }
+            Queue if let Some(q) = &queue => {
+                q.normalized(&v).and_then(|row| attempt(db, s, &row, &key))
+            }
             Queue if v["conversationKind"] == "direct" => attempt(db, s, &v, &key),
             ExecutionEvidence => execution(db, s, &v),
             AliasEvidence => alias(db, s, &v, archive),
@@ -392,7 +398,11 @@ pub(super) fn import_facts(
                 key,
                 mapped,
                 hash(line.as_bytes()),
-                v.to_string(),
+                if kind == Queue {
+                    json!({"locator":key,"digest":hash(line.as_bytes())}).to_string()
+                } else {
+                    v.to_string()
+                },
                 state
             ],
         )?;

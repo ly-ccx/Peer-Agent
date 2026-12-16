@@ -209,6 +209,11 @@ impl ConversationStore {
         &self,
         id: &str,
     ) -> Result<(Option<ConversationExecution>, Value), StoreError> {
+        if let Some(f) = &self.foreground {
+            let (_, run, meta) = f.view(id)?;
+            return Ok((run, meta));
+        }
+
         let meta = self
             .read_metadata(id)?
             .metadata
@@ -252,6 +257,63 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
+        if let Some(f) = &self.foreground {
+            return (|| {
+                let id = &expected.history.conversation_id;
+                let (_, prior, meta) = f.view(id)?;
+                if prior.is_some()
+                    || f.surrendered()?.as_ref().map(|(run, _, _)| run) != recovery_from
+                    || meta["workspaceId"] != workspace
+                    || intent.engine != "peer-native"
+                    || !timestamp(intent.at)
+                {
+                    return Err(StoreError::ExecutionChanged);
+                }
+                let run = ConversationExecution {
+                    schema_version: 1,
+                    identity: ConversationExecutionIdentity {
+                        conversation_id: id.clone(),
+                        stream_id: intent.stream_id.into(),
+                    },
+                    engine: intent.engine.into(),
+                    owner: intent.owner.clone(),
+                    revision: 1,
+                    phase: Phase::Active,
+                    pending_tools: vec![],
+                    handles: vec![],
+                    usage: None,
+                    unknown_usage: false,
+                    attribution: intent.attribution.clone(),
+                    usage_committed: true,
+                    stop: None,
+                    updated_at: intent.at.into(),
+                };
+
+                let after = f.publish(&run, expected)?;
+                let token = ConversationExecutionToken {
+                    directory: self.directory.clone(),
+                    identity: run.identity,
+                    owner: run.owner,
+                    revision: 1,
+                    recovery_control: None,
+                    recovery_directory: None,
+                };
+                Ok((
+                    token,
+                    ConversationMetadataPublication {
+                        conversation: id.clone(),
+                        content_revision: expected.history.content_revision,
+                        before: expected.source_only(),
+                        after,
+                    },
+                ))
+            })()
+            .map_err(|error| ConversationClaimFailure {
+                error,
+                cleanup: None,
+            });
+        }
+
         self.claim_execution(
             expected,
             intent,
@@ -481,6 +543,43 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
         change: impl FnOnce(&mut ConversationExecution, &HistorySnapshot) -> Result<(), StoreError>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
+        if let Some(f) = &self.foreground {
+            let id = &token.identity.conversation_id;
+            let (before, run, _) = f.view(id)?;
+            let mut run = run.ok_or(StoreError::ExecutionChanged)?;
+            if !timestamp(at)
+                || run.identity != token.identity
+                || run.owner != token.owner
+                || run.revision != token.revision
+                || token.directory != self.directory
+            {
+                return Err(StoreError::ExecutionChanged);
+            }
+            // The native usage acknowledgement can be a no-op after a proven
+            // stop. Never reopen a closed private recorder just to bump revision.
+            let stopped = run.permits_new_run().then(|| run.clone());
+            change(&mut run, &before)?;
+            if stopped.as_ref() == Some(&run) {
+                return Ok(ConversationMetadataPublication {
+                    conversation: id.clone(),
+                    content_revision: before.history.content_revision,
+                    after: f.view(id)?.0,
+                    before,
+                });
+            }
+
+            run.revision += 1;
+            run.updated_at = at.into();
+            let after = f.publish(&run, &before)?;
+            token.revision = run.revision;
+            return Ok(ConversationMetadataPublication {
+                conversation: id.clone(),
+                content_revision: before.history.content_revision,
+                before,
+                after,
+            });
+        }
+
         token.check_recovery_directory()?;
         if !timestamp(at) || self.write_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
@@ -1013,12 +1112,19 @@ impl ConversationStore {
             Ok(())
         })
     }
+    fn usage_directory(&self) -> Result<std::path::PathBuf, StoreError> {
+        if self.foreground.is_some() {
+            Ok(self.directory.clone())
+        } else {
+            self.write_directory()
+        }
+    }
     pub fn commit_conversation_usage(
         &self,
         token: &ConversationExecutionToken,
     ) -> Result<ConversationUsageReceipt, StoreError> {
         token.check_recovery_directory()?;
-        if self.write_directory()? != token.directory {
+        if self.usage_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
         }
         let (run, meta) =
@@ -1067,7 +1173,7 @@ impl ConversationStore {
         at: &str,
     ) -> Result<ConversationMetadataPublication, StoreError> {
         self.mutate_execution(token, at, None, |run, _| {
-            if self.write_directory()? != receipt.directory
+            if self.usage_directory()? != receipt.directory
                 || run.owner != receipt.owner
                 || run.identity != receipt.identity
                 || run.usage != receipt.usage

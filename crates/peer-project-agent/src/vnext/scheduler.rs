@@ -73,6 +73,10 @@ pub fn open_breakers(
 }
 /// Claims are synchronous. Jobs own no store reference and return a fenced CAS.
 pub trait Dispatcher {
+    fn schedule_filter(&self) -> db::DueScheduleFilter {
+        db::DueScheduleFilter::default()
+    }
+
     /// Active bindings come from the current runtime configuration, never from the renderer.
     fn bindings(&self) -> &[BreakerBinding] {
         &[]
@@ -117,7 +121,10 @@ impl UnifiedScheduler {
         stop: CancellationToken,
     ) -> Result<()> {
         use db::DueKind::*;
-        let mut flight = InFlight::default();
+        let mut flight = InFlight {
+            slots: d.schedule_filter(),
+            ..Default::default()
+        };
         let mut woke = false;
         let mut last = None;
         loop {
@@ -129,6 +136,15 @@ impl UnifiedScheduler {
             notified.as_mut().enable();
             let now = clock.wall_ms();
             self.counters.scheduler_polls.fetch_add(1, Relaxed);
+            let mut lent = Vec::new();
+            for key in &flight.pending {
+                if key.1 == Lane::Foreground && k.foreground_lent(&key.2)? {
+                    lent.push(key.clone());
+                }
+            }
+            for key in lent {
+                flight.release(key);
+            }
             flight.slots.open_breaker_bots = open_breakers(k, d.bindings(), now)?;
             for bot in &flight.slots.busy_foreground_bots {
                 if d.single_concurrency(bot) {
@@ -214,7 +230,7 @@ impl InFlight {
         let single = d.single_concurrency(&bot);
         let lane = match item.kind {
             db::DueKind::Input => Foreground,
-            db::DueKind::Mail => Background,
+            db::DueKind::Mail | db::DueKind::Gate => Background,
             _ => Lane::Other(std::mem::discriminant(&item.kind)),
         };
         let key = (bot.clone(), lane, item.key.clone());
@@ -252,7 +268,9 @@ impl InFlight {
     }
 
     fn release(&mut self, key: Key) {
-        self.pending.remove(&key);
+        if !self.pending.remove(&key) {
+            return;
+        }
         let (bot, kind, _) = key;
         match kind {
             Lane::Foreground => {

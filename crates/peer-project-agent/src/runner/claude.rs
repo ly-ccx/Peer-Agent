@@ -83,17 +83,22 @@ impl ProjectAgentRunner {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
-        let meta = store
-            .read_metadata(opts.conversation_id)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::external_conversation_owned(
-            &profile,
-            opts.conversation_id,
-            &meta,
-        ) {
-            return Err(ProjectError::code("runtime_scope_mismatch"));
-        }
+        let logical = super::logical::current(opts.conversation_id);
+        if let Some(t) = &logical {
+            t.check()?;
+        } else {
+            let meta = store
+                .read_metadata(opts.conversation_id)?
+                .metadata
+                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+            if !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            ) {
+                return Err(ProjectError::code("runtime_scope_mismatch"));
+            }
+        };
         let workspace = opts
             .workspace_path
             .canonicalize()
@@ -101,21 +106,28 @@ impl ProjectAgentRunner {
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let policy = access.snapshot().map_err(|err| ProjectError::code(err.0))?;
         let still_admitted = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &epoch)
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
         let turn_id = prepared_input.turn_id.clone();
         let reply_id = format!("{turn_id}-reply");
         let transcript = || {
-            HarnessTranscript::new(
+            let transcript = HarnessTranscript::new(
                 &self.data_home,
                 opts.conversation_id,
                 opts.workspace_id,
                 None,
                 HarnessRole::Direct,
-            )
+            );
+            if let Some(t) = logical.clone() {
+                transcript.with_foreground(move |m| t.transport(m))
+            } else {
+                transcript
+            }
         };
         let settings = &selection.instance.instance.settings;
         let legacy = settings.instance_id == "claude-code-default"
@@ -127,23 +139,29 @@ impl ProjectAgentRunner {
             &settings.instance_id
         };
         let fingerprint =
-            crate::runtime_binding::instance_account_fingerprint(&selection.instance, &workspace);
+            crate::runtime_binding::registered_account_fingerprint(&selection.instance, &workspace);
         let same_instance = |identity: &RuntimeFrozenIdentity| {
             identity.run_runtime_kind == RuntimeKind::ClaudeCode
                 && identity.runtime_instance_id == runtime_id
                 && identity.instance_config_fingerprint.as_deref() == Some(&fingerprint)
         };
-        let intake = store
-            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
-        let previous = intake
-            .history
-            .messages
-            .iter()
-            .find_map(|row| row.get("runtimeIdentity"))
-            .cloned()
-            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-            .transpose()
-            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let previous = if logical.is_some() {
+            None
+        } else {
+            let intake = store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            intake
+                .history
+                .messages
+                .iter()
+                .find_map(|row| row.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
+        };
         if previous.is_some()
             && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
         {
@@ -196,7 +214,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter: None,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -324,7 +342,7 @@ impl ProjectAgentRunner {
                     &mut allowlist,
                     &mut providers,
                 );
-                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
                 let approval_cancel = cancel.child_token();
                 let done = CancellationToken::new();
                 let mut port = self
@@ -336,10 +354,13 @@ impl ProjectAgentRunner {
                         || Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                         |factory| factory(opts.workspace_id),
                     );
+                if let Some(t) = logical.as_ref().filter(|t| !t.input_ref.is_empty()) {
+                    port = Box::new(direct_recovery::ExternalPermissionPort { logical:t.clone(), port });
+                }
                 let attempt_turn_id = frozen.attempt_id.clone();
                 let mut host = None;
                 let run = async {
-                    if attempt == 0 {
+                    {
                         direct_recovery::record_intake(
                             &store,
                             opts,
@@ -523,26 +544,8 @@ impl ProjectAgentRunner {
                         Err(err) => Err(err),
                     },
                 };
-                if attempt == 0
-                    && resume.is_some()
-                    && content.reply.is_empty()
-                    && content.streamed.is_empty()
-                    && content.visible_count == 0
-                    && let Err(err) = &attempt_outcome
-                    && claude_resume_recoverable(err)
-                    && still_admitted()
-                {
-                    resume = None;
-                    frozen.attempt_id = format!("{turn_id}-resume-fallback");
-                    content = TurnContent {
-                        resume_diagnostic: Some("runtime_claude_resume_fallback"),
-                        ..TurnContent::default()
-                    };
-                    if let Some(bridged) = fallback_prompt.take() {
-                        prompt = bridged;
-                    }
-                    continue;
-                }
+                // A result naming a missing session is still an untrusted response
+                // to a dispatched prompt. Only connection setup above may fall back.
                 return attempt_outcome;
             }
             Err(ProjectError::code("claude_turn_failed"))
@@ -702,7 +705,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn claude_resume_fallback_injects_context_bridge_and_stop_preserves_cancelled() {
+    async fn claude_resume_fallback_never_replays_dispatched_input_and_stop_preserves_cancelled() {
         use peer_protocol::{
             runtime_harness::RuntimeBinding, runtime_manifest::RuntimeInstanceUpsertInput,
         };
@@ -758,12 +761,12 @@ for raw in sys.stdin:
         if isinstance(content, str) and "HANG_FOR_STOP" in content:
             time.sleep(30)
             sys.exit(0)
-        if "--resume" in args and "11111111-2222-3333-4444-555555555555" in args:
+        if "--resume" in args:
             print(json.dumps({{
                 "type": "result",
                 "subtype": "error_during_execution",
                 "is_error": True,
-                "result": "No conversation found with session ID 11111111-2222-3333-4444-555555555555"
+                "result": "No conversation found with session ID "+sid
             }}), flush=True)
             sys.exit(0)
         print(json.dumps({{
@@ -813,7 +816,7 @@ for raw in sys.stdin:
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(ws.path(), Some("Claude Bot")).unwrap();
         let workspace_id = entry.workspace_id;
-        let conversation_id = profile.agent_conversation_id.unwrap();
+        let conversation_id = host.logical_main(&profile).unwrap();
         let binding = RuntimeBinding {
             kind: RuntimeKind::ClaudeCode,
             instance_id: Some("claude-code-default".into()),
@@ -821,176 +824,87 @@ for raw in sys.stdin:
             effort: Some("high".into()),
             ..Default::default()
         };
-        host.profiles()
-            .set_runtime_binding(&workspace_id, Some(binding.clone()))
+        host.ensure_lease(&workspace_id).unwrap();
+        host.set_direct_thread_runtime(&workspace_id, None, &binding)
             .unwrap();
-        let selection = crate::host::DirectRuntimeSelection::explicit(
-            home.path(),
-            "claude-code-default",
-            binding.model.clone(),
-            binding.effort.clone(),
+        let model = crate::test_model::mock_model("http://127.0.0.1:1");
+        let cancel = CancellationToken::new();
+        host.submit_user_input(
+            &workspace_id,
+            "old",
+            "Previous user decision: keep API backward compatible.",
+            None,
         )
         .unwrap();
-        let fp = crate::runtime_binding::instance_account_fingerprint(
-            &selection.instance,
-            &ws.path().canonicalize().unwrap(),
-        );
-        let at = "2026-12-10T00:00:00.000Z";
-        let prior_identity = RuntimeFrozenIdentity {
-            run_runtime_kind: RuntimeKind::ClaudeCode,
-            runtime_instance_id: "claude-code-default".into(),
-            manifest_id: Some("claude_code".into()),
-            instance_config_fingerprint: Some(fp),
-            model: Some("claude-sonnet-4-5".into()),
-            effort: Some("high".into()),
-            profile_revision: None,
-            model_provider_id: None,
-            account_scope: None,
-            account_usage_revision: None,
-            worktree_id: None,
-            run_id: "turn-old".into(),
-            turn_id: "turn-old".into(),
-            attempt_id: "turn-old".into(),
-        };
-        let conv_store = ConversationStore::new(home.path());
-        conv_store
-            .append_message_idempotent(
-                &conversation_id,
-                &json!({
-                    "id": "input-old",
-                    "role": "user",
-                    "kind": "user_input",
-                    "inputId": "old",
-                    "content": "Previous user decision: keep API backward compatible.",
-                    "createdAt": at,
-                }),
-                at,
-                None,
-            )
-            .unwrap();
-        conv_store
-            .append_message_idempotent(
-                &conversation_id,
-                &json!({
-                    "id": "dispatch-old",
-                    "role": "assistant",
-                    "kind": "direct_tool_step",
-                    "content": "",
-                    "turnId": "turn-old",
-                    "runtimeIdentity": prior_identity,
-                    "runtimeProtocol": {
-                        "phase": "terminal",
-                        "status": "completed",
-                        "sessionId": "11111111-2222-3333-4444-555555555555",
-                    },
-                    "createdAt": at,
-                }),
-                at,
-                None,
-            )
-            .unwrap();
-
-        host.ensure_lease(&workspace_id).unwrap();
-        let input = ProjectInput {
-            input_id: "heal-1".into(),
-            runtime_override: None,
-            locked_runtime: None,
-            workspace_id: workspace_id.clone(),
-            thread_target: crate::matter::ConversationThreadTarget::MainChat,
-            memory_proposal_epoch: None,
-            memory_source_origin: Default::default(),
-            surface: "test".into(),
-            text: "Please continue now.".into(),
-            anchor_refs: Vec::new(),
-            quote_refs: Vec::new(),
-            task_refs: Vec::new(),
-            attachment_refs: Vec::new(),
-            attachments: None,
-            resource_feedback: None,
-            created_at: now_iso(),
-            memory_source_admission: None,
-            answer_to: None,
-            history_ref: None,
-            history_snapshot_id: None,
-            history_confirmed: None,
-        };
-        let opts = RunTurnOptions {
-            workspace_id: &workspace_id,
-            workspace_path: ws.path(),
-            conversation_id: &conversation_id,
-            kind: "user",
-            user_inputs: std::slice::from_ref(&input),
-            wake_events: &[],
-            holds_lease: true,
-            manual_trial: false,
-            worker_model_selection: Value::Null,
-        };
-        let cancel = CancellationToken::new();
-        let outcome = host
-            .runner()
-            .run_claude_turn(&opts, &selection, &Default::default(), &cancel)
+        let prior = host
+            .tick_foreground(&workspace_id, &model, json!({}), &cancel)
             .await
             .unwrap();
         assert!(
-            matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
-            "expected resume fallback recovery, got {:?}",
-            outcome.end
+            matches!(
+                prior.last_turn.as_ref().map(|o| &o.end),
+                Some(TurnEndKind::ReplyCommitted { .. })
+            ),
+            "{:?}",
+            prior.last_turn
         );
-        let history = conv_store
-            .read_committed(&conversation_id, None, 1024 * 1024)
+        host.submit_user_input(&workspace_id, "heal-1", "Please continue now.", None)
+            .unwrap();
+        let outcome = host
+            .tick_foreground(&workspace_id, &model, json!({}), &cancel)
+            .await
             .unwrap()
-            .history
+            .last_turn
+            .unwrap();
+        assert!(matches!(outcome.end, TurnEndKind::Failed { .. }));
+        let history = host
+            .directory()
+            .read_interactions(&workspace_id, 100, None)
+            .unwrap()
             .messages;
         let reply = history
             .iter()
-            .find(|row| row["kind"] == "agent_reply" && row["turnId"] == outcome.turn_id)
+            .find(|row| {
+                row["kind"] == "agent_reply"
+                    && row["turnId"] == prior.last_turn.as_ref().unwrap().turn_id
+            })
             .unwrap();
         assert_eq!(reply["content"], "Recovered on fresh Claude session.");
-        assert_eq!(
-            reply["meta"]["runtimeResumeDiagnostic"],
-            "runtime_claude_resume_fallback"
-        );
         assert_eq!(reply["meta"]["runtimeContextUsage"]["inputTokens"], 120);
+        assert!(
+            !history
+                .iter()
+                .any(|row| row["kind"] == "agent_reply" && row["turnId"] == outcome.turn_id)
+        );
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("No conversation found")
+        );
         let log = std::fs::read_to_string(&log_path).unwrap();
         assert!(log.contains("\"--model\", \"claude-sonnet-4-5\""), "{log}");
         assert!(log.contains("\"--effort\", \"high\""), "{log}");
-        assert!(log.contains("[Previous conversation context"), "{log}");
+        assert!(log.contains("\"--resume\""), "{log}");
+        assert_eq!(log.matches("Please continue now.").count(), 1);
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id='heal-1' AND retryable=0 AND state='effect_unknown'").unwrap().exists([&conversation_id]).unwrap());
 
-        // Part B: Stop mid-turn preserves TurnEndKind::UserStopped and finishes activity cleanly
-        let stop_input = ProjectInput {
-            input_id: "stop-1".into(),
-            runtime_override: None,
-            locked_runtime: None,
-            workspace_id: workspace_id.clone(),
-            thread_target: crate::matter::ConversationThreadTarget::MainChat,
-            memory_proposal_epoch: None,
-            memory_source_origin: Default::default(),
-            surface: "test".into(),
-            text: "HANG_FOR_STOP".into(),
-            anchor_refs: Vec::new(),
-            quote_refs: Vec::new(),
-            task_refs: Vec::new(),
-            attachment_refs: Vec::new(),
-            attachments: None,
-            resource_feedback: None,
-            created_at: now_iso(),
-            memory_source_admission: None,
-            answer_to: None,
-            history_ref: None,
-            history_snapshot_id: None,
-            history_confirmed: None,
-        };
-        let stop_opts = RunTurnOptions {
-            workspace_id: &workspace_id,
-            workspace_path: ws.path(),
-            conversation_id: &conversation_id,
-            kind: "user",
-            user_inputs: std::slice::from_ref(&stop_input),
-            wake_events: &[],
-            holds_lease: true,
-            manual_trial: false,
-            worker_model_selection: Value::Null,
-        };
+        // An unknown attempt fences this L. Exercise stop on a clean registration.
+        let stop_ws = tempfile::tempdir().unwrap();
+        let (entry, profile) = host
+            .bind_workspace(stop_ws.path(), Some("Stop Bot"))
+            .unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&workspace_id).unwrap();
+        host.set_direct_thread_runtime(&workspace_id, None, &binding)
+            .unwrap();
+        host.submit_user_input(&workspace_id, "stop-1", "HANG_FOR_STOP", None)
+            .unwrap();
         let stop_cancel = CancellationToken::new();
         let trigger = stop_cancel.clone();
         tokio::spawn(async move {
@@ -998,10 +912,19 @@ for raw in sys.stdin:
             trigger.cancel();
         });
         let stopped = host
-            .runner()
-            .run_claude_turn(&stop_opts, &selection, &Default::default(), &stop_cancel)
+            .tick_foreground(&workspace_id, &model, json!({}), &stop_cancel)
             .await
+            .unwrap()
+            .last_turn
             .unwrap();
+        assert!(!host.retry_stopped_input(&workspace_id, "stop-1").unwrap());
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let state:String=db.query_row("SELECT state FROM turn_attempts WHERE logical_conversation_id=? AND input_id='stop-1' AND retryable=0 AND NOT EXISTS(SELECT 1 FROM foreground_user_stops)",[&conversation_id],|r|r.get(0)).unwrap();
+        assert_eq!(state, "effect_unknown");
         assert!(
             matches!(stopped.end, TurnEndKind::UserStopped),
             "expected UserStopped, got {:?}",

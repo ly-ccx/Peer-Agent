@@ -394,7 +394,7 @@ export function BotListShell({
   const activeMatter = scopedView?.kind === 'matter' ? scopedView.matter
     : scopedView?.kind === 'task' ? scopedView.matterRun?.matter ?? null : null;
   const selectedRun = scopedView?.kind === 'task' ? scopedView.matterRun?.run : undefined;
-  const matterRead = useMatterDetail(opened?.workspaceId ?? null, activeMatter?.matterId ?? null);
+  const matterRead = useMatterDetail(opened?.workspaceId ?? null, activeMatter?.matterId ?? null, Boolean(opened?.logicalConversationId));
   const [replyTarget, setReplyTarget] = useState<{ matterId: string; id: string }>();
   const matterTarget = matterRead.value?.matter ?? activeMatter;
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
@@ -897,6 +897,12 @@ export function BotListShell({
   const headerRuntime = opened && liveAvatar?.workspaceId === opened.workspaceId
     ? liveAvatar
     : catalogRuntime(opened ?? { profile: { kind: 'global' } });
+  if (list.cutover !== undefined) return <main className="projection-card" role="status">
+    <strong>{isZh ? '需要离线升级本地数据' : 'Offline data upgrade required'}</strong>
+    <p>{isZh ? '检测到旧版本地数据。请先退出应用，完成离线迁移后重新打开。原文件已保留。' :
+      'Older local data detected. Quit and complete the offline migration before reopening. Original files have been preserved.'}</p>
+    <small>{isZh ? '数据版本' : 'Data version'} {list.cutover}</small>
+  </main>;
   return (
     <BotChannelProvider entries={runtimeDirectory.entries}><ResourceWorkspaceOpenMirror openRef={resourceOpenRef} onOpen={closeInspector} /><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
@@ -1159,7 +1165,7 @@ export function BotListShell({
               conversationId={opened.profile.agentConversationId ?? null} />}
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
               <div className="bot-main-stage-convo">
-                <BotConversation
+                <BotConversation botId={opened.botId} logicalConversationId={opened.logicalConversationId}
                   activeRuntimeBinding={opened.activeRuntimeBinding}
                   onAvatarRuntime={onAvatarRuntime}
                   workIndex={work.index}

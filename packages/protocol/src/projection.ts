@@ -1,4 +1,3 @@
-// Offline wire contracts. No RPC registration.
 type Guard<T> = (v: unknown) => v is T;
 type Infer<G> = G extends Guard<infer T> ? T : never;
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -227,3 +226,32 @@ export const isReadProjectionV1Response = shape({
   nextCursor: str,
 });
 export type ReadProjectionV1Response = Infer<typeof isReadProjectionV1Response>;
+
+declare module './project.ts' {
+  interface BotListItem {
+    readonly botId?: string;
+    readonly logicalConversationId?: string;
+  }
+}
+export type ProjectionScope = Pick<ReadProjectionV1Request, 'workspaceId' | 'botId' | 'logicalConversationId'>;
+export type ProjectionActionCommand = ProjectionScope & {
+  actionId: string; operationId: string; expectedVersion: number; answers?: unknown;
+};
+export type ProjectionActionResponse =
+  | {status: 'committed'; receipt: unknown}
+  | {status: 'pending_reconciliation'; reason: string};
+export type ResolveLegacyDeepLinkRequest = ProjectionScope & {
+  sourceConversationId: string; messageId: string; originalOrdinal?: number;
+};
+export type ResolveLegacyDeepLinkResponse = {
+  logicalConversationId: string; seq: number; messageId: string; segmentNo: number; sourceProvenance: unknown;
+};
+export type ReadArchivedMatterRequest = ProjectionScope & {
+  matterId: string; messageId?: string; cursor?: string; limit?: number;
+};
+export type ReadArchivedMatterResponse = {messages: Record<string, unknown>[]; nextCursor?: string | null};
+export type OfflineCutoverRequired = {ok: false; code: 'offline_cutover_required'; userVersion: number};
+export type ProjectionRpcResult<T> = T | OfflineCutoverRequired | {
+  ok: false; code: 'HistoricalSourceUnavailable' | 'QuarantinedUnknown' | 'PermissionDenied' | 'VERSION_CONFLICT'
+    | 'INVALID_INPUT' | 'UPGRADE_REQUIRED' | 'UNAVAILABLE' | 'PROJECT_AGENT_DISABLED';
+};

@@ -42,3 +42,16 @@ WITH retries AS (
 UPDATE matters AS m SET retry_total=(SELECT count(*) FROM history WHERE matter_id=m.matter_id),
  retry_idle=(SELECT count(*) FROM history WHERE matter_id=m.matter_id AND seq>coalesce(
  (SELECT max(seq) FROM history WHERE matter_id=m.matter_id AND next_code IS NOT NULL AND code IS NOT next_code),0));
+
+-- Old dispatch rows are intent, never proof that starting or stopping is safe.
+INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+ SELECT m.scope,'legacy-migration','legacy-control-'||o.id,o.kind,
+ sha256(json_array(o.kind,o.matter_id,o.activity_id,o.payload_json)),
+ CASE WHEN o.state='pending' THEN 'pending' ELSE 'unknown' END,
+ m.matter_id,NULL,m.changed_at
+ FROM legacy.matter_outbox o JOIN matters m USING(matter_id)
+ WHERE o.kind IN ('dispatch_run','stop_run') AND o.state!='settled';
+INSERT INTO memory_delivery_candidates
+ SELECT o.activity_id,o.matter_id,o.payload_json,
+ CASE WHEN o.state IN ('pending','settled') THEN o.state ELSE 'unknown' END
+ FROM legacy.matter_outbox o JOIN matters m USING(matter_id) WHERE o.kind='memory_delivery_candidate';

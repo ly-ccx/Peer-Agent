@@ -25,7 +25,7 @@ impl MatterService {
         };
         let transition = supervisor.transition_lock_for_matter()?;
         let mut persisted_event = None;
-        let mut accepted_candidate = None;
+
         let commit = self.mutate(&op, &json!(["resolve_reviewed_candidate", args]), |tx| {
             let mut doc = checked(
                 tx,
@@ -79,9 +79,8 @@ impl MatterService {
                     result_revision: revision.to_owned(),
                 };
                 let candidate = MatterReviewCandidate::Run(version);
-                let live = supervisor
-                    .find_plan_by_session(scope, session_id)
-                    .ok_or_else(stale_candidate)?;
+                let live =
+                    projection::run_plan_snapshot(tx, scope, &run).ok_or_else(stale_candidate)?;
                 if live["delegationOrigin"]["matterId"] != id {
                     return Err(MatterError::Rejected("CROSS_MATTER_FORBIDDEN"));
                 }
@@ -105,7 +104,7 @@ impl MatterService {
                 self.record_candidate_closure_review(
                     tx, &op, &mut doc, &facts, &candidate, args, summary,
                 )?;
-                let previous = live.clone();
+
                 let mut live = live;
                 if !live["resultAcceptance"]["acceptedAt"].is_string() {
                     live["resultAcceptance"] = json!({
@@ -118,7 +117,7 @@ impl MatterService {
                     epoch,
                     live["resultAcceptance"].clone(),
                 ));
-                accepted_candidate = Some((previous, live["resultAcceptance"].clone()));
+
                 plan = Some(live);
             }
             let request = DeliveryRequest {
@@ -159,10 +158,11 @@ impl MatterService {
             )?;
             doc["latestSeq"] = json!(event.seq);
             if let Some((session, epoch, acceptance)) = acceptance {
-                let mut run = tx.run(id, &session, epoch)?;
-                run["acceptance"] = acceptance;
-                run["hostStatus"] = json!("accepted");
-                tx.link_run(id, &session, epoch, &run)?;
+                let run = tx.run(id, &session, epoch)?;
+                tx.accept_worker_result(
+                    run["runId"].as_str().ok_or_else(stale_candidate)?,
+                    &acceptance,
+                )?;
             }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
@@ -177,9 +177,6 @@ impl MatterService {
         drop(transition);
         if let Some(event) = persisted_event {
             self.mirror_event(id, &event);
-        }
-        if let Some((candidate, acceptance)) = accepted_candidate {
-            let _ = supervisor.apply_matter_acceptance(&candidate, &acceptance);
         }
         Ok(commit.receipt)
     }

@@ -37,7 +37,7 @@ pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
 pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
-pub(crate) use host::is_candidate_review_wake;
+
 pub(crate) mod memory;
 mod projection;
 pub(crate) use projection::matter_run_engine;
@@ -636,9 +636,48 @@ fn current_versions(doc: &Value) -> MatterVersions {
 }
 
 impl MatterService {
+    #[cfg(test)]
+    pub(crate) fn fixture(home: &Path, ws: &str) -> Self {
+        use peer_store::{HostIdentity, HostLeaseStore, HostSurface, matter::v10::MatterKernelV10};
+        let (profile, _) = crate::BotProfileStore::new(home)
+            .create(&crate::profile::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "Matter fixture",
+                managed: false,
+                agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
+                avatar_salt: "fixture",
+            })
+            .unwrap();
+        let mut k = MatterKernelV10::open_live(home).unwrap();
+        k.register_bot(ws, profile.registration_id.as_deref().unwrap())
+            .unwrap();
+        let lease = HostLeaseStore::new(home);
+        let now = chrono::Utc::now().timestamp_millis();
+        let host =
+            HostIdentity::new("fixture", HostSurface::Tui, std::process::id(), "test").unwrap();
+        lease.acquire(ws, &host, now).unwrap();
+        let owner = lease.inspect(ws).unwrap().unwrap();
+        let state = k.workspace_writer_state(ws).unwrap().unwrap();
+        k.acquire_or_renew_workspace_lease(
+            ws,
+            &owner.host_id,
+            Some(state.generation),
+            now,
+            600_000,
+        )
+        .unwrap();
+        Self::new(home)
+    }
     pub fn new(home: &Path) -> Self {
         Self {
-            store: MatterStore::new(home).with_revision_hook(crate::orchestration::revision),
+            store: MatterStore::new(home)
+                .with_registration(|home, w| {
+                    crate::BotProfileStore::new(home)
+                        .read(w)
+                        .filter(|p| p.is_active() && p.workspace_id == w)
+                        .and_then(|p| p.registration_id)
+                })
+                .with_revision_hook(crate::orchestration::revision),
             home: home.to_owned(),
         }
     }
@@ -747,16 +786,17 @@ impl MatterService {
                 return spec_files::duplicate_spec(tx, &existing, body);
             }
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
-            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
+            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor)
+                && tx.logical_input_origin(source)?.as_ref() == Some(&chat)
+            {
                 doc["originChatId"] = json!(chat);
                 doc["originMessageId"] = json!(source);
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
             if doc["originChatId"].is_string() {
-                tx.enqueue(
+                tx.notify_task(
                     matter_id(&doc)?,
                     &activity.activity_id,
-                    "wake_matter_thread",
                     &json!({"wakeKind":"matter_created", "sourceMessageId":doc["originMessageId"]}),
                 )?;
             }
@@ -873,11 +913,6 @@ impl MatterService {
             .as_ref()
             .map(|_| supervisor.transition_lock_for_matter())
             .transpose()?;
-        let delivery_fact = input
-            .delivery
-            .as_ref()
-            .filter(|request| request.review_id.is_none())
-            .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
         let commit = self.mutate(
             &op,
             &json!([
@@ -888,6 +923,13 @@ impl MatterService {
                 input
             ]),
             |tx| {
+                // mutate checks the original operation fingerprint before this
+                // point, so a previously committed legacy receipt remains replayable.
+                if input.delivery.as_ref().is_some_and(|d| {
+                    d.review_id.is_none() && (d.session_id.is_some() || d.follow_up_epoch.is_some())
+                }) {
+                    return Err(MatterError::Rejected("UPGRADE_REQUIRED"));
+                }
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
                 if input.status != Some(Status::Delivered) && tx.has_dispatch_intent(id)? {
@@ -996,11 +1038,15 @@ impl MatterService {
                             }
                             let request = input.delivery.as_ref().ok_or_else(invalid)?;
                             let delivery = if request.review_id.is_some() {
+                                if doc["review"]["candidateVersion"]["kind"] == "direct" {
+                                    let Actor::MainBot(source) = op.actor else {
+                                        return Err(invalid());
+                                    };
+                                    tx.require_direct_command(id, source)?;
+                                }
                                 self.review_delivery(supervisor, tx, &mut doc, request)?
                             } else {
-                                let fact = delivery_fact
-                                    .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
-                                execution::authorize_delivery(tx, &doc, request, fact)?
+                                execution::waived_delivery(tx, &doc, request)?
                             };
                             last = Some(Self::record_delivery(
                                 &op,
@@ -1174,10 +1220,9 @@ impl MatterService {
                 doc["latestSeq"] = json!(event.seq);
             }
             let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
-            tx.enqueue(
+            tx.notify_task(
                 id,
                 &activity.activity_id,
-                "wake_matter_thread",
                 &json!({
                     "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
                 }),
@@ -1325,7 +1370,8 @@ impl MatterService {
             |tx| {
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
-                tx.settle_matter_wakes(id)?;
+                tx.cancel_pending_notices(id)?;
+                tx.cancel_blocked_preparations(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);
@@ -1338,7 +1384,7 @@ impl MatterService {
                         reason,
                         json!({"cancelSettling":true}),
                     )?;
-                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    tx.request_stop(id, &activity.activity_id)?;
                     activity
                 } else {
                     finalize_cancel(&mut doc)?;
@@ -1474,7 +1520,7 @@ fn verify_brief_change(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod property_input_and_delivery;

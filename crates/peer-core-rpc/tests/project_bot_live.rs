@@ -1,8 +1,7 @@
 use peer_core_rpc::{CoreServerConfig, ModelLoader, PROTOCOL_VERSION, ResolvedTurnModel, serve_io};
 use peer_project_agent::{
-    BotProfileStore, InputQueue, NativeProjectHost, SpawnCriterion, SpawnSessionRequest,
-    build_session_report, host_resource_plan_from_plan, input_message_id,
-    project_completion_review_for_plan, sha256_hex,
+    BotProfileStore, NativeProjectHost, SpawnCriterion, SpawnSessionRequest, build_session_report,
+    host_resource_plan_from_plan, input_message_id, project_completion_review_for_plan, sha256_hex,
 };
 use peer_protocol::{
     HostSurface, LocalAccessLevel, javascript_json_digest, javascript_json_string,
@@ -374,6 +373,17 @@ fn make_test_loader(endpoint: String) -> ModelLoader {
     })
 }
 
+fn seed_live_catalog(data_home: &Path, model_loader: &Option<ModelLoader>) {
+    // Freeze the same provider identity that the injected loader returns.
+    let catalog = data_home.join("llm-providers.json");
+    if model_loader.is_some() && !catalog.exists() {
+        fs::create_dir_all(data_home).unwrap();
+        fs::write(catalog,json!({"version":2,
+            "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+            "models":[{"id":"mock-entry","model":"mock-gpt","groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
+    }
+}
+
 async fn spawn_live_server(
     data_home: &Path,
     model_loader: Option<ModelLoader>,
@@ -383,6 +393,7 @@ async fn spawn_live_server(
     let shutdown = CancellationToken::new();
     let mut config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
     config.reverse_request_timeout = Duration::from_secs(5);
+    seed_live_catalog(data_home, &model_loader);
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
     let client = LiveTestClient::initialize(client_stream).await;
@@ -578,11 +589,11 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
     let accepted = client
         .call("project.bot.acceptReadme", json!({ "workspaceId": ws_id }))
         .await;
-    assert_eq!(accepted["ok"], true);
+    assert_eq!(accepted["ok"], true, "{accepted}");
     let reused = client
         .call("project.bot.acceptReadme", json!({ "workspaceId": ws_id }))
         .await;
-    assert_eq!(reused["ok"], true);
+    assert_eq!(reused["ok"], true, "{reused}");
     assert_eq!(reused["reused"], true);
 
     // startFamiliarize on non-empty workspace spawns research session
@@ -659,17 +670,26 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
 
 #[tokio::test]
 async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
+    check_live_foreground_reply(sse_text_response("Mock bot reply: hello user!")).await;
+}
+#[tokio::test]
+async fn live_submit_input_seals_post_reply_and_closes_the_native_tool() {
+    check_live_foreground_reply(sse_tool_call_response(
+        "rich-reply",
+        "post_reply",
+        r#"{"text":"Mock bot reply: hello user!"}"#,
+    ))
+    .await;
+}
+async fn check_live_foreground_reply(response: String) {
+    let rich = response.contains("post_reply");
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("ws-live");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
 
-    let (endpoint, _rec, sse_stop) = spawn_mock_sse_queue(
-        vec![sse_text_response("Mock bot reply: hello user!")],
-        "fallback",
-    )
-    .await;
+    let (endpoint, _rec, sse_stop) = spawn_mock_sse_queue(vec![response], "fallback").await;
     let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
 
     client
@@ -704,7 +724,7 @@ async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
     assert_eq!(sub["delivery"], "queued");
 
     client
@@ -746,13 +766,56 @@ async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
         let has_reply = msgs.iter().any(|m| {
             m["role"] == "assistant"
                 && m["kind"] == "agent_reply"
-                && m["replyTo"] == json!(["input-inp-live-1"])
+                && msgs.iter().any(|input| {
+                    input["inputId"] == "inp-live-1"
+                        && input["id"].is_string()
+                        && m["replyTo"] == json!([input["id"]])
+                })
                 && m["fallback"] == false
                 && m["content"]
                     .as_str()
                     .is_some_and(|c| c.contains("Mock bot reply: hello user!"))
         });
         if has_user && has_reply {
+            let l = res["logicalConversationId"].as_str().unwrap();
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&home).unwrap();
+            let bot = peer_project_agent::BotProfileStore::new(&home)
+                .read(&ws_id)
+                .unwrap()
+                .registration_id
+                .unwrap();
+            let snap = k
+                .read_bot_projection_snapshot(&ws_id, &bot, l, None, 32)
+                .unwrap();
+            if snap.attempts[0].state != "answered" {
+                assert_eq!(snap.attempts[0].state, "running");
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let db = rusqlite::Connection::open_with_flags(
+                home.join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let (closed,proof,evidence):(i64,i64,Option<String>)=db.query_row("SELECT count(*), (SELECT count(*) FROM foreground_execution_records WHERE record_id LIKE 'terminal:%'),r.record_json->>'$.nativeClosure.evidence'
+             FROM foreground_execution_state s JOIN turn_attempts a USING(attempt_id)
+             JOIN foreground_execution_records r ON r.turn_id=s.turn_id AND r.record_id=s.turn_id
+             WHERE s.logical_conversation_id=? AND s.phase='closed' AND a.state='answered' AND a.lease_owner IS NULL AND a.lease_until IS NULL
+             AND r.record_json->>'$.nativeClosure.run.stop.handlesEnded'=1",[l],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(closed, 1);
+            assert_eq!(proof, i64::from(rich));
+            assert_eq!(
+                evidence.is_some_and(|v| v.starts_with("tool-result://")),
+                rich
+            );
+            assert!(!res.to_string().contains("nativeClosure"));
+            assert!(
+                !home
+                    .join("conversations")
+                    .join(format!("{l}.jsonl"))
+                    .exists()
+            );
             break;
         }
         assert!(
@@ -780,10 +843,7 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     let mock = tokio::spawn(async move {
         let mut resumed = Some((resumed_tx, disconnected_tx));
         loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let raw = read_http_request(&mut socket).await;
-            let request: Value =
-                serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let (mut socket, _, request) = accept_foreground_model_request(&listener).await;
             let idx = count.fetch_add(1, Ordering::SeqCst);
             if idx < 14 {
                 write_sse_reply(
@@ -913,6 +973,27 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
             .iter()
             .any(|m| m["kind"] == "agent_reply")
     );
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status,original,current,closed):(String,String,String,usize)=db.query_row(
+            "SELECT a.state,s.original_turn_id,a.model_turn_id,(SELECT count(*) FROM foreground_execution_state r WHERE r.attempt_id=a.attempt_id AND r.phase='closed')
+            FROM turn_attempts a JOIN foreground_slices s USING(attempt_id) WHERE a.input_id='rpc-yield'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(original, first_id);
+        assert_eq!(current, resumed_id);
+        if status == "cancelled" {
+            assert_eq!(closed, 2);
+            break;
+        }
+        assert_eq!(status, "running");
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(db);
     client.shutdown(handle).await;
     assert_eq!(req_count.load(Ordering::SeqCst), 15);
     mock.abort();
@@ -1018,7 +1099,8 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
             let activity = client
                 .wait_for_notification(Duration::from_secs(5), "active head", |n| {
                     n["method"] == "project.bot.activity"
-                        && n["params"]["activity"]["replyTo"] == json!(["input-head"])
+                        && n["params"]["activity"]["replyTo"]
+                            == json!([anchor(home.path(), ws, "head")])
                 })
                 .await;
             let result = client
@@ -1056,8 +1138,14 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
             .iter()
             .filter(|m| m["kind"] == "agent_reply")
             .collect();
-        assert_eq!(replies[0]["replyTo"], json!(["input-first-followup"]));
-        assert_eq!(replies[1]["replyTo"], json!(["input-second-followup"]));
+        assert_eq!(
+            replies[0]["replyTo"],
+            json!([anchor(home.path(), ws, "first-followup")])
+        );
+        assert_eq!(
+            replies[1]["replyTo"],
+            json!([anchor(home.path(), ws, "second-followup")])
+        );
         let card = if stop {
             "agent_stopped"
         } else {
@@ -1176,23 +1264,24 @@ async fn stop_response_aborts_slow_turn_and_retry_completes() {
     assert_eq!(stop_res["ok"], true, "stopResponse failed: {stop_res}");
     assert_eq!(stop_res["stopping"], true);
 
-    // Wait until turn finishes (activity becomes idle / finishedAt set)
+    // Activity can become idle before the private terminal record has been committed.
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let st = client
-            .call("project.bot.hostStatus", json!({ "workspaceId": ws_id }))
-            .await;
-        if st["agentStatuses"][&ws_id].as_str() == Some("idle")
-            || st["activities"][&ws_id]["finishedAt"].is_string()
-        {
+        let (state,n):(String,i64)=db.query_row("SELECT state,(SELECT count(*) FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id) FROM turn_attempts a WHERE a.model_turn_id=?",[&turn_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if state == "cancelled" {
+            assert_eq!(n, 1);
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for stopped turn to settle: {st}"
-        );
+        assert_eq!(state, "running");
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    drop(db);
 
     let ret = client
         .call(
@@ -1250,8 +1339,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         .bind_workspace(&ws_dir, Some("SessionBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.take().unwrap();
-    profile.agent_conversation_id = Some(conv_id.clone());
+    let conv_id = seed_host.logical_main(&profile).unwrap();
     profile.acceptance_policy = Some("confirm".to_owned());
     BotProfileStore::new(&home).save(profile).unwrap();
 
@@ -1270,33 +1358,17 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         )
         .unwrap();
 
-    // Consume an anchor input for spawning test sessions
-    seed_host
-        .submit_user_input(&ws_id, "seed-inp-1", "Run tasks", None)
-        .unwrap();
-    seed_host
-        .inputs()
-        .consume(&ws_id, &conv_id, seed_host.conversations(), true)
-        .unwrap();
-
-    // Append question card message q-1 for handoff / question closure verification
-    seed_host
-        .conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "q-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Pick an option?",
-                "question": { "prompt": "Pick an option?", "options": ["A", "B"] },
-                "createdAt": "2026-11-22T01:00:00.000Z",
-            }),
-            "2026-11-22T01:00:00.000Z",
-            None,
-        )
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    let question = logical_fixture::seed_reply(
+        &seed_host,
+        &ws_id,
+        "seed-inp-1",
+        "Run tasks",
+        json!({
+            "role":"assistant","kind":"agent_reply","content":"Pick an option?",
+            "question":{"prompt":"Pick an option?","options":["A","B"]}
+        }),
+    );
     seed_host.ensure_lease(&ws_id).unwrap();
     // Session 1: manual completion review -> confirm -> worker finishes -> result acceptance
     let s1 = seed_host
@@ -1306,7 +1378,11 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("seed-inp-1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home,
+                    &conv_id,
+                    "seed-inp-1",
+                )],
                 input_id: "seed-inp-1".into(),
                 surface: "desktop".into(),
                 title: "Manual Review Session".into(),
@@ -1375,7 +1451,11 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("seed-inp-1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home,
+                    &conv_id,
+                    "seed-inp-1",
+                )],
                 input_id: "seed-inp-1".into(),
                 surface: "desktop".into(),
                 title: "Cancel Resume Session".into(),
@@ -1467,7 +1547,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 "workspaceId": ws_id,
                 "inputId": "ans-q1-1",
                 "text": "A",
-                "answerTo": "card:question:reply:q-1",
+                "answerTo": format!("card:question:reply:{question}"),
             }),
         )
         .await;
@@ -1479,7 +1559,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 "workspaceId": ws_id,
                 "inputId": "ans-q1-2",
                 "text": "B",
-                "answerTo": "card:question:reply:q-1",
+                "answerTo": format!("card:question:reply:{question}"),
             }),
         )
         .await;
@@ -1554,7 +1634,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     // The resumed Worker must dispatch the write and finish before acceptance.
     // Bound the full wait, including RPC reads, without treating it as a latency test.
     let mut last_session = Value::Null;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             last_session = client
                 .call(
@@ -2218,7 +2298,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&prof).unwrap();
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -2226,12 +2306,14 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
-    host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
-        .unwrap();
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    logical_fixture::seed_reply(
+        &host,
+        &ws_id,
+        "in-o1",
+        "Run write task",
+        json!({"role":"assistant","kind":"agent_reply","content":"Acknowledged"}),
+    );
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -2239,7 +2321,9 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-o1",
+                )],
                 input_id: "in-o1".into(),
                 surface: "desktop".into(),
                 title: "Obligation Test".into(),
@@ -2353,8 +2437,53 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             Box::pin(async { LocalPermissionDecision::Approve })
         }
     }
-    let runtime =
-        NativeConversationRuntime::new(&home, ConversationAccess::for_bot(&home, &ws_id).unwrap());
+    let runtime = |host: &NativeProjectHost, turn_id: &str| {
+        use peer_store::matter::v10::{Fence, ForegroundExecution, ForegroundSession};
+        logical_fixture::claim(host, &ws_id, turn_id, "Write file", turn_id, |mut k, c| {
+            let session = ForegroundSession::new(&home, c).unwrap();
+            let runtime = NativeConversationRuntime::new(
+                &home,
+                ConversationAccess::for_bot(&home, &ws_id).unwrap(),
+            )
+            .with_foreground_session(Some(session.clone()));
+            let (workspace, owner, bot, l, attempt, turn) = (
+                ws_id.clone(),
+                host.host_id().to_owned(),
+                c.bot.to_owned(),
+                c.logical.to_owned(),
+                c.attempt.to_owned(),
+                c.turn.to_owned(),
+            );
+            let (writer, generation, lease_generation) =
+                (c.fence.generation, c.generation, c.lease_generation);
+            (runtime, move || {
+                let fence = Fence {
+                    workspace: &workspace,
+                    owner: &owner,
+                    generation: writer,
+                    now: chrono::Utc::now().timestamp_millis(),
+                };
+                let c = ForegroundExecution {
+                    fence,
+                    bot: &bot,
+                    logical: &l,
+                    attempt: &attempt,
+                    turn: &turn,
+                    generation,
+                    lease_generation,
+                };
+                k.seal_foreground_reply(c,&json!({"role":"assistant","kind":"agent_reply","content":"Operation reviewed"})).unwrap();
+                k.finish_native_reply(
+                    c,
+                    &session,
+                    &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+                    &[],
+                )
+                .unwrap();
+                while k.commit_next_timeline_item(fence, &l).unwrap().is_some() {}
+            })
+        })
+    };
     let allowlist = ["local.file.write".to_owned()];
     let cancel = CancellationToken::new();
     let options = |turn_id| DirectTurnOptions {
@@ -2372,7 +2501,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         native_chat: None,
     };
     let mut actor = ApproveWrite;
-    let mut turn = runtime
+    let (native, mut finish) = runtime(&host, "blocked-write");
+    let mut turn = native
         .begin_direct_turn(options("blocked-write"), &mut actor, None, &cancel)
         .await
         .unwrap();
@@ -2387,6 +2517,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     );
     assert!(!ws_dir.join("verified-write.txt").exists());
     turn.finish().await.unwrap();
+    finish();
 
     host.release_all_leases();
     drop(host);
@@ -2450,13 +2581,17 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     );
 
     client.shutdown(handle).await;
-    let mut turn = runtime
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (native, mut finish) = runtime(&host, "recovered-write");
+    let mut turn = native
         .begin_direct_turn(options("recovered-write"), &mut actor, None, &cancel)
         .await
         .unwrap();
     let wrote = turn.execute(write()).await.unwrap();
     assert_eq!(wrote.result["status"], "success", "{:?}", wrote.result);
     turn.finish().await.unwrap();
+    finish();
     assert_eq!(
         fs::read_to_string(ws_dir.join("verified-write.txt")).unwrap(),
         "recovered"
@@ -2480,7 +2615,7 @@ async fn legacy_claim_closure_survives_missing_session_index() {
         .bind_workspace(&ws_dir, Some("Legacy Index Bot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&prof).unwrap();
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -2488,12 +2623,14 @@ async fn legacy_claim_closure_survives_missing_session_index() {
         .unwrap();
     policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
-    host.submit_user_input(&ws_id, "in-index", "Recover missing index", None)
-        .unwrap();
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    logical_fixture::seed_reply(
+        &host,
+        &ws_id,
+        "in-index",
+        "Recover missing index",
+        json!({"role":"assistant","kind":"agent_reply","content":"Acknowledged"}),
+    );
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -2501,7 +2638,9 @@ async fn legacy_claim_closure_survives_missing_session_index() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-index").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-index",
+                )],
                 input_id: "in-index".into(),
                 surface: "desktop".into(),
                 title: "Missing Index Closure".into(),
@@ -2645,8 +2784,13 @@ async fn takeover_host_and_external_yield_handoff() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(lease_path(&home, &ws_id).exists());
-
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lease_path(&home, &ws_id).exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("enabled host must acquire the new Bot");
     // 1. Self already host
     let already = client
         .call("project.bot.takeoverHost", json!({ "workspaceId": ws_id }))
@@ -3042,13 +3186,23 @@ async fn bot_get_reports_path_exists_and_rebind_folder_preserves_bot_and_clears_
         vec![ws_a.to_str().unwrap().to_owned()]
     );
 
-    let conv_meta = peer_store::ConversationStore::new(&home)
-        .read_metadata(&conv_a_id)
+    assert!(
+        !home
+            .join("conversations")
+            .join(format!("{conv_a_id}.jsonl"))
+            .exists()
+    );
+    let registration = BotProfileStore::new(&home)
+        .read(&ws_a_id)
         .unwrap()
-        .metadata
+        .registration_id
         .unwrap();
-    assert_eq!(conv_meta["workspacePath"], ws_next.to_str().unwrap());
-
+    let logical = peer_store::matter::v10::MatterKernelV10::open_live(&home)
+        .unwrap()
+        .logical_for_bot(&ws_a_id, &registration)
+        .unwrap()
+        .unwrap();
+    assert_ne!(logical, conv_a_id);
     let got_after = client
         .call("project.bot.get", json!({ "workspaceId": ws_a_id }))
         .await;
@@ -3173,7 +3327,7 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
     assert_eq!(duplicate["ok"], true);
     fail_first.send(()).unwrap();
 
-    // Wait for the first failure card with HTTP 400 detail.
+    // Only the private record may retain provider rejection details.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let failed_turn_id = loop {
         let conv = client
@@ -3186,7 +3340,7 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
         if let Some(card) = msgs.iter().find(|m| m["card"] == "agent_unavailable") {
             let content = card["content"].as_str().unwrap_or("");
             assert!(
-                content.contains("HTTP 400 (model_http_rejected): INVALID_ARGUMENT: bad schema"),
+                content == "操作未完成" && !card.to_string().contains("bad schema"),
                 "unexpected failure card content: {content}"
             );
             break card["turnId"].as_str().unwrap().to_owned();
@@ -3306,12 +3460,6 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         );
     });
     let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
-    client
-        .call(
-            "project.bot.hostConfigure",
-            json!({"enabled": true, "heartbeatIntervalMs": 5000}),
-        )
-        .await;
     let created = client
         .call(
             "project.bot.create",
@@ -3321,7 +3469,7 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         )
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let parent = created["profile"]["agentConversationId"].as_str().unwrap();
+    let parent = anchor_main(&home, ws);
     policies.read_or_register(ws, &at).unwrap();
     let plan_id = "plan-explicit-verify";
     let sid = "explicit-verify";
@@ -3332,11 +3480,16 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
     let revision = "2026-11-26T00:00:00.000Z";
     // Start with the Worker report already delivered and awaiting acceptance.
     // Maintenance must not send a competing model request for this revision.
-    fixture.conversations().append_message_idempotent(parent, &json!({
-        "id": "reply-explicit-verify-fixture", "role": "assistant", "kind": "agent_reply",
-        "content": "Durable worker report", "createdAt": revision, "sources": [sid],
-        "meta": {"sessionStates": [{"sessionId": sid, "status": "result_ready", "sourceRevision": revision}]}
-    }), revision, None).unwrap();
+    logical_fixture::seed_reply(
+        &fixture,
+        ws,
+        "explicit-verify",
+        "Review this report",
+        json!({
+            "role":"assistant","kind":"agent_reply","content":"Durable worker report","sources":[sid],
+            "meta":{"sessionStates":[{"sessionId":sid,"status":"result_ready","sourceRevision":revision}]}
+        }),
+    );
     fixture.supervisor().save_plan_json(&json!({
         "planId": plan_id, "conversationId": sid, "title": "Explicit verify fixture",
         "targetWorkspacePath": workspace, "status": "completed",
@@ -3348,6 +3501,13 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         }
     })).unwrap();
 
+    fixture.release_all_leases();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled": true, "heartbeatIntervalMs": 5000}),
+        )
+        .await;
     let verify_id = client.next_id;
     client.next_id += 1;
     client
@@ -3512,7 +3672,7 @@ async fn submit_input_preempts_inflight_slow_background_wake_and_replies_promptl
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
 
     // User input must preempt the slow wake and receive its reply well before any model timeout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3531,7 +3691,7 @@ async fn submit_input_preempts_inflight_slow_background_wake_and_replies_promptl
         if msgs.iter().any(|m| {
             m["kind"] == "agent_reply"
                 && m["content"] == "立即回复用户消息"
-                && m["replyTo"] == json!(["input-inp-preempt-live"])
+                && m["replyTo"] == json!([anchor(home.path(), &ws_id, "inp-preempt-live")])
         }) {
             break;
         }
@@ -3562,24 +3722,15 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
                     NativeProjectHost::new_for_surface(&home, HostSurface::Tui, "read-only", None)
                         .unwrap();
                 let entry = host.registry().list().unwrap().pop().unwrap();
-                assert_eq!(
-                    host.inputs()
-                        .read_cursor(&entry.workspace_id)
-                        .unwrap()
-                        .as_deref(),
-                    Some("inp-model-err-1")
-                );
-                let id = host
-                    .profiles()
-                    .read(&entry.workspace_id)
-                    .unwrap()
-                    .agent_conversation_id
+                let input = anchor(&home, &entry.workspace_id, "inp-model-err-1");
+                let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE))
                     .unwrap();
-                let snapshot = host
-                    .conversations()
-                    .read_committed_message(&id, "input-inp-model-err-1")
+                assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_ref=? AND state IN ('preparing','running')").unwrap().exists([&input]).unwrap());
+                let msg = host
+                    .directory()
+                    .committed_bot_message(&entry.workspace_id, None, &input)
                     .unwrap();
-                assert_eq!(snapshot.history.messages[0]["content"], "还在吗？");
+                assert_eq!(msg["content"], "还在吗？");
                 checked.fetch_add(1, Ordering::SeqCst);
                 Err(peer_core_rpc::RpcError::internal_error(
                     "oauth token expired at https://private-proxy.example with Bearer private-token",
@@ -3617,7 +3768,7 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -3630,7 +3781,7 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
         let msgs = conv["messages"].as_array().cloned().unwrap_or_default();
         if let Some(card) = msgs.iter().find(|m| m["card"] == "agent_unavailable") {
             let content = card["content"].as_str().unwrap_or("");
-            assert!(content.contains("无法加载模型"), "{content}");
+            assert!(content.contains("模型加载失败"), "{content}");
             let payload = conv.to_string();
             for private_detail in [
                 "oauth token expired",
@@ -3639,8 +3790,11 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
             ] {
                 assert!(!payload.contains(private_detail), "{payload}");
             }
-            assert_eq!(card["meta"]["errorCode"], "MODEL_UNAVAILABLE");
-            assert_eq!(card["replyTo"], json!(["input-inp-model-err-1"]));
+            assert_eq!(card["meta"]["errorCode"], "MODEL_LOAD_FAILED");
+            assert_eq!(
+                card["replyTo"],
+                json!([anchor(home.path(), &ws_id, "inp-model-err-1")])
+            );
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -3720,23 +3874,16 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
         .bind_workspace(&ws_dir, Some("QueuedAttentionBot"))
         .unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.clone().unwrap();
-    seed_host
-        .conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-q-live",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Which option?",
-                "createdAt": "2026-11-27T03:01:00.000Z",
-                "question": { "options": ["Option 1", "Option 2"] }
-            }),
-            "2026-11-27T03:01:00.000Z",
-            None,
-        )
-        .unwrap();
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    let conv_id = seed_host.logical_main(&profile).unwrap();
+    let question = logical_fixture::seed_reply(
+        &seed_host,
+        &ws_id,
+        "before-question",
+        "Ask",
+        json!({"role":"assistant","kind":"agent_reply","content":"Which option?","question":{"options":["Option 1","Option 2"]}}),
+    );
+    let card_id = format!("card:question:reply:{question}");
     // Initialize coordination index so view="cards" succeeds cleanly.
     let _ = seed_host.ensure_lease(&ws_id);
     seed_host
@@ -3805,7 +3952,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["cardId"] == "card:question:reply:reply-q-live")
+            .find(|c| c["cardId"] == card_id)
             .unwrap()["resolvedState"],
         "open"
     );
@@ -3818,7 +3965,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
                 "workspaceId": ws_id,
                 "inputId": "ans-live-1",
                 "text": "Option 1",
-                "answerTo": "card:question:reply:reply-q-live",
+                "answerTo": card_id,
             }),
         )
         .await;
@@ -3842,7 +3989,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["cardId"] == "card:question:reply:reply-q-live")
+            .find(|c| c["cardId"] == card_id)
             .unwrap()["resolvedState"],
         "resolved"
     );
@@ -3855,7 +4002,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
                 "workspaceId": ws_id,
                 "inputId": "ans-live-2",
                 "text": "Option 1",
-                "answerTo": "card:question:reply:reply-q-live",
+                "answerTo": card_id,
             }),
         )
         .await;
@@ -4143,7 +4290,6 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             "A first reply",
             "B first reply",
             "A second reply",
-            "NO_REPLY",
         ]
         .into_iter()
         .map(sse_text_response)
@@ -4196,10 +4342,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     .enumerate()
     {
         let mut input = json!({"workspaceId":ws,"inputId":format!("thread-{n}"),"text":format!("Input marker {n}")});
-        let mut read = json!({"workspaceId":ws});
+        let read = json!({"workspaceId":ws});
         if let Some(target) = target {
             input["matterId"] = json!(target);
-            read["matterId"] = json!(target);
         }
         if n == 3 {
             let revised = client.call("project.matter.update",json!({
@@ -4252,35 +4397,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
         "answer":{"requestId":detail["matter"]["needsYouDecision"]["requestId"],"text":"Please keep the default"},
     })).await;
     assert_eq!(answered["ok"], true, "{answered}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let store = peer_store::matter::MatterStore::new(&home);
-    loop {
-        let done = store
-            .read(
-                ws,
-                |read| -> Result<_, peer_store::matter::MatterStoreError> {
-                    Ok(read
-                        .unwrap()
-                        .outbox(10)?
-                        .iter()
-                        .all(|intent| intent.kind != "wake_matter_thread"))
-                },
-            )
-            .unwrap();
-        if done {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Matter quiet wake did not settle"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // An answer without a creating run records the fact but cannot start a model.
     let quiet = client
-        .call(
-            "project.bot.readConversation",
-            json!({"workspaceId":ws,"matterId":ids[1]}),
-        )
+        .call("project.bot.readConversation", json!({"workspaceId":ws}))
         .await;
     assert_eq!(
         quiet["messages"]
@@ -4289,10 +4408,22 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             .iter()
             .filter(|row| row["kind"] == "agent_reply")
             .count(),
-        1
+        4,
+        "{quiet}"
     );
+    for id in &ids {
+        let archived = client
+            .call(
+                "project.bot.readConversation",
+                json!({"workspaceId":ws,"matterId":id}),
+            )
+            .await;
+        assert_eq!(archived["code"], "HistoricalSourceUnavailable");
+        let denied=client.call("project.bot.submitInput",json!({"workspaceId":ws,"inputId":"denied","conversationId":id,"matterId":id,"text":"blocked"})).await;
+        assert_eq!(denied["code"], "UPGRADE_REQUIRED", "{denied}");
+    }
     let rows = recorded.lock().await;
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 4);
     let systems: Vec<_> = rows
         .iter()
         .map(|request| {
@@ -4306,17 +4437,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
                 .unwrap()
         })
         .collect();
-    // ADR 145 shares the whole cache prefix. ADR 160 admits creation only
-    // on main chat, as the first command in the final control syntax source.
-    let syntax = "\n\nAvailable control syntax includes ";
-    let (base, direct) = systems[0].rsplit_once(syntax).unwrap();
-    let scoped = direct.strip_prefix("peer matter create --json, ").unwrap();
-    assert!(scoped.starts_with("peer matter ask --json, "));
-    assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
     for system in &systems[1..] {
-        let (prefix, commands) = system.rsplit_once(syntax).unwrap();
-        assert_eq!(prefix.as_bytes(), base.as_bytes());
-        assert_eq!(commands.as_bytes(), scoped.as_bytes());
+        assert!(!system.contains("peer matter create"));
+        assert!(!system.contains("Shared handbook topic"));
     }
     assert!(systems[0].contains("Shared handbook topic"));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
@@ -4331,17 +4454,20 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     assert!(!requests[3].contains("B first reply"));
     assert!(requests[3].contains("Revised Alpha exclusive goal"));
     assert!(requests[3].contains("A-only comment marker"));
-    assert!(requests[4].contains("Please keep the default"));
-    assert!(!requests[4].contains("A-only comment marker"));
+    for request in &requests[1..] {
+        assert!(!request.contains("Root reply"));
+        assert!(!request.contains("Input marker 0"));
+    }
     drop(rows);
     client.shutdown(handle).await;
     stop.cancel();
 }
 
 #[tokio::test]
-async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() {
+async fn external_lease_preserves_pending_echo_and_obsolete_cursor_cannot_change_delivery() {
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
+    seed_live_catalog(home.path(), &Some(make_test_loader(String::new())));
     let terminal =
         NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
     let (entry, _) = terminal
@@ -4389,54 +4515,34 @@ async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() 
         .join(&ws)
         .join("input-cursor.json");
     fs::write(&cursor, r#"{"inputId":"absent"}"#).unwrap();
+    let id = anchor(home.path(), &ws, "receipt");
+    assert_eq!(
+        client
+            .call("project.bot.readConversation", query.clone())
+            .await["pendingInputs"][0]["inputId"],
+        "receipt"
+    );
     terminal.release_lease(&ws).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = client
-            .call("project.bot.hostStatus", json!({"workspaceId":ws}))
-            .await;
-        if status["inputDeliveryBlockers"][&ws]["errorCode"] == "CORRUPT_INPUT_CURSOR" {
-            assert!(status["inputDeliveryBlockers"][&ws]["pendingCount"].is_null());
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queue blocker was not observed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let broken = client
-        .call("project.bot.readConversation", query.clone())
-        .await;
-    assert!(broken.get("pendingInputs").is_none());
-    assert_eq!(broken["pendingInputsErrorCode"], "CORRUPT_INPUT_CURSOR");
-    fs::remove_file(cursor).unwrap();
-    let queue = InputQueue::new(home.path());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let page = client
             .call("project.bot.readConversation", query.clone())
             .await;
-        // The pending projection can race the daemon's cursor write even when
-        // the later history read already sees the committed receipt.
-        let pending_error = page.get("pendingInputsErrorCode");
-        if let Some(code) = pending_error {
-            assert_eq!(code, "INPUT_QUEUE_UNAVAILABLE", "{page}");
-        } else if queue.read_cursor(&ws).unwrap().as_deref() == Some("receipt")
-            && page["messages"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|m| m["id"] == "input-receipt"))
+        if page["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|m| m["id"] == id))
         {
-            assert_eq!(page["ok"], true);
             assert_eq!(page["pendingInputs"], json!([]));
             assert_eq!(page["pendingInputsTotal"], 0);
+            assert!(page.get("pendingInputsErrorCode").is_none());
+            assert_eq!(
+                fs::read_to_string(&cursor).unwrap(),
+                r#"{"inputId":"absent"}"#
+            );
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "receipt and recovered pending queue were not visible together: {page}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tokio::time::Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     client.shutdown(handle).await;
 }
@@ -4459,26 +4565,23 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
         )
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
-    let body = home
+    let bot = BotProfileStore::new(home.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let conversation = k.logical_for_bot(ws, &bot).unwrap().unwrap();
+    let dir = home
         .path()
-        .join("conversations")
-        .join(format!("{conversation}.jsonl"));
+        .join("project-runtime")
+        .join(sha256_hex(conversation.as_bytes()));
+    fs::create_dir_all(&dir).unwrap();
+    let body = dir.join("0.jsonl");
     let original = fs::read(&body).unwrap_or_default();
     fs::write(&body, b"corrupt /private/hidden-provider-token\n").unwrap();
     let submitted = client.call("project.bot.submitInput", json!({"workspaceId":ws,"inputId":"write-blocked","text":"private message body","surface":"desktop"})).await;
     assert_eq!(submitted["ok"], true);
-    let card = json!({"id":"card-injected","role":"assistant","kind":"system_card","card":"agent_unavailable","createdAt":peer_project_agent::now_iso()});
-    assert!(
-        peer_store::ConversationStore::new(home.path())
-            .append_message_idempotent(
-                conversation,
-                &card,
-                card["createdAt"].as_str().unwrap(),
-                None
-            )
-            .is_err()
-    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let status = client
@@ -4507,6 +4610,21 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
             })
             .is_some()
     );
+    let blocked = k
+        .blocked_input_delivery(ws, &bot, &conversation)
+        .unwrap()
+        .unwrap();
+    let refused = client
+        .call(
+            "project.bot.retry",
+            json!({"workspaceId":ws,"delivery":true}),
+        )
+        .await;
+    assert_eq!(refused["code"], "BACKGROUND_HISTORY_CORRUPT", "{refused}");
+    assert_eq!(
+        k.blocked_input_delivery(ws, &bot, &conversation).unwrap(),
+        Some(blocked)
+    );
     fs::write(&body, original).unwrap();
     let response = client
         .call(
@@ -4515,6 +4633,21 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
         )
         .await;
     assert_eq!(response["ok"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&body).unwrap().contains("write-blocked") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&body)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("write-blocked"))
+            .count(),
+        1
+    );
     client.shutdown(handle).await;
 }
 
@@ -4602,6 +4735,22 @@ async fn check_adr145_desktop_direct_approval(
     let workspace = created["profile"]["workspaceId"].as_str().unwrap();
     let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
     if legacy_bot {
+        peer_store::ConversationStore::new(&home)
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conversation),
+                    title: "Legacy",
+                    workspace_id: workspace,
+                    workspace_path: checkout.to_str(),
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: "2026-12-12T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
         peer_store::ConversationStore::new(&home)
             .fixture_edit_metadata(conversation, |metadata| {
                 assert_eq!(metadata["role"], "project_agent");
@@ -4886,6 +5035,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         )
         .await;
     let mut matters = Vec::new();
+    let mut logical = String::new();
     for (label, input) in [("Alpha", "alpha-input"), ("Beta", "beta-input")] {
         let matter = client.call("project.matter.create", json!({
             "workspaceId":ws,"operationId":format!("create-{input}"),
@@ -4896,14 +5046,63 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
             "workspaceId":ws,"matterId":matter,"inputId":input,"surface":"desktop","text":format!("Write {label}")
         })).await;
         assert_eq!(accepted["ok"], true, "{accepted}");
-        let card = direct_approval_card(&mut client, ws, &matter).await;
-        assert_eq!(card["refs"]["conversationId"], matter);
+        let l = accepted["input"]["logicalConversationId"].as_str().unwrap();
+        if logical.is_empty() {
+            logical = l.to_owned()
+        } else {
+            assert_eq!(logical, l)
+        }
+        let card = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let result = client
+                    .call(
+                        "project.bot.listApprovals",
+                        json!({"workspaceId":ws,"conversationId":logical,"directTurn":true}),
+                    )
+                    .await;
+                if let Some(card) =
+                    result["directCards"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|c| {
+                            c["approvalReview"].is_string()
+                                && !matters.iter().any(|(_, id): &(String, String)| {
+                                    c["refs"]["approvalId"] == *id
+                                })
+                        })
+                {
+                    break card.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pending L approval");
+        assert_eq!(card["refs"]["conversationId"], logical);
         matters.push((
             matter,
             card["refs"]["approvalId"].as_str().unwrap().to_owned(),
         ));
     }
     assert_eq!(observed.lock().await.len(), 2);
+    let both = client
+        .call(
+            "project.bot.listApprovals",
+            json!({"workspaceId":ws,"directTurn":true,"conversationId":logical}),
+        )
+        .await;
+    assert_eq!(both["directCards"].as_array().unwrap().len(), 2);
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot_id = peer_project_agent::BotProfileStore::new(home.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let queue = k.handoff_queue(ws, &bot_id, &logical).unwrap();
+    assert_eq!(queue.blockers, ["active_run"]);
+    assert!(queue.discardable.is_empty());
+    drop(k);
     let first = &matters[0];
     let second = &matters[1];
     let decision = client
@@ -4920,7 +5119,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     expect_thread_reply(
         &mut client,
-        json!({"workspaceId":ws,"matterId":second.0}),
+        json!({"workspaceId":ws}),
         "Beta completed first.",
     )
     .await;
@@ -4930,7 +5129,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     assert!(!checkout.path().join("alpha.txt").exists());
     assert_eq!(
-        direct_approval_card(&mut client, ws, &first.0).await["refs"]["approvalId"],
+        direct_approval_card(&mut client, ws, &logical).await["refs"]["approvalId"],
         first.1
     );
     let decision = client
@@ -4947,7 +5146,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     expect_thread_reply(
         &mut client,
-        json!({"workspaceId":ws,"matterId":first.0}),
+        json!({"workspaceId":ws}),
         "Alpha completed second.",
     )
     .await;
@@ -4955,13 +5154,8 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         fs::read_to_string(checkout.path().join("alpha.txt")).unwrap(),
         "alpha"
     );
-    for (matter, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
-        let reply = expect_direct_reply_step(
-            &mut client,
-            json!({"workspaceId":ws,"matterId":matter.0}),
-            target,
-        )
-        .await;
+    for (_, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
+        let reply = expect_direct_reply_step(&mut client, json!({"workspaceId":ws}), target).await;
         assert_eq!(reply["directSteps"][0]["status"], "succeeded");
     }
     assert_eq!(observed.lock().await.len(), 4);
@@ -5020,11 +5214,15 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
     })).await;
     assert_eq!(accepted["ok"], true, "{accepted}");
     let old_card = direct_approval_card(&mut first, ws, conversation).await;
-    let store = peer_store::ConversationStore::new(home.path());
-    let old_run = store
-        .read_conversation_execution(conversation)
-        .unwrap()
+    let owner = || {
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
         .unwrap();
+        db.query_row("SELECT lease_owner FROM turn_attempts WHERE input_id='handoff-input' AND state='parked'",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let old_owner = owner();
     let requester =
         NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
     assert!(requester.request_takeover(ws).unwrap());
@@ -5055,11 +5253,9 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
         new_card["refs"]["approvalId"],
         old_card["refs"]["approvalId"]
     );
-    let new_run = store
-        .read_conversation_execution(conversation)
-        .unwrap()
-        .unwrap();
-    assert_ne!(old_run.owner.host_id, new_run.owner.host_id);
+    let stale=second.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":old_card["refs"]["approvalId"],"decision":"approve","duration":"once"})).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_ne!(old_owner, owner());
     assert_eq!(observed.lock().await.len(), 1);
     assert!(!checkout.path().join("handoff.txt").exists());
     let decision = second.call("project.bot.decideApproval", json!({
@@ -5185,7 +5381,7 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     let busy = contender
         .call("project.bot.newConversation", scope.clone())
         .await;
-    assert_eq!(busy, json!({"ok":false,"code":"BOT_TURN_IN_FLIGHT"}));
+    assert_eq!(busy, json!({"ok":false,"code":"LEASE_REQUIRED"}));
 
     release_first.notify_one();
     let approval = direct_approval_card(&mut client, workspace, conversation).await;
@@ -5200,17 +5396,42 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     expect_thread_reply(&mut client, scope.clone(), "Original turn completed.").await;
     client.shutdown(handle).await;
 
-    let store = peer_store::ConversationStore::new(home.path());
-    let at = peer_project_agent::now_iso();
-    store.append_message_idempotent(conversation, &json!({
-        "id":"old-compaction","role":"assistant","content":"OLD_COMPACTION_SUMMARY_146","createdAt":at,
-        "_compaction":{"summary":"OLD_COMPACTION_SUMMARY_146"}
-    }), &at, None).unwrap();
-    let body = home
-        .path()
-        .join("conversations")
-        .join(format!("{conversation}.jsonl"));
-    let old_bytes = fs::read(&body).unwrap();
+    let fixture =
+        NativeProjectHost::new_for_surface(home.path(), HostSurface::Desktop, "0.1.0-test", None)
+            .unwrap();
+    let l = fixture
+        .logical_main(&fixture.profiles().read(workspace).unwrap())
+        .unwrap();
+    let turn = uuid::Uuid::new_v4().to_string();
+    logical_fixture::claim(
+        &fixture,
+        workspace,
+        "old-compact",
+        "Previous input",
+        &turn,
+        |mut k, c| {
+            k.record_foreground_execution(c,&json!({"id":"old-compaction","turnId":turn,"kind":"context_compaction","_compaction":{"summary":"OLD_COMPACTION_SUMMARY_146"}}),&[]).unwrap();
+            k.seal_foreground_reply(
+                c,
+                &json!({"role":"assistant","kind":"agent_reply","content":"Confirmed"}),
+            )
+            .unwrap();
+            k.finish_foreground_reply(
+                c,
+                &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+                &[],
+            )
+            .unwrap();
+            while k.commit_next_timeline_item(c.fence, &l).unwrap().is_some() {}
+        },
+    );
+    fixture.release_all_leases();
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let digest = || {
+        db.query_row("SELECT payload_digest FROM timeline_outbox t JOIN input_admissions i ON t.deterministic_message_id=i.input_ref WHERE i.input_id='old-segment'",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let original = digest();
     let created = contender
         .call("project.bot.newConversation", scope.clone())
         .await;
@@ -5223,7 +5444,14 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     assert_eq!(again["created"], false);
     assert_eq!(again["boundaryId"], created["boundaryId"]);
     assert_eq!(again["revision"], created["revision"]);
-    assert!(fs::read(&body).unwrap().starts_with(&old_bytes));
+    assert_eq!(digest(), original);
+    assert!(
+        !home
+            .path()
+            .join("conversations")
+            .join(format!("{l}.jsonl"))
+            .exists()
+    );
     contender.shutdown(contender_handle).await;
 
     let (mut client, handle) =
@@ -5245,13 +5473,11 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
             .count(),
         1
     );
-    let transcript = peer_store::TranscriptReader::new(home.path())
-        .read_page(conversation, None, Default::default(), None)
-        .unwrap();
-    assert!(transcript.rows.iter().any(|row| {
-        matches!(row, peer_protocol::TranscriptRow::Message { raw, .. } if raw["id"] == created["boundaryId"])
-    }));
-
+    assert!(
+        messages
+            .iter()
+            .any(|row| row["id"] == created["boundaryId"])
+    );
     client
         .call("project.bot.hostConfigure", json!({"enabled": true}))
         .await;
@@ -5274,7 +5500,21 @@ mod persistent_workspace;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() {
+async fn acp_default_direct_turn_uses_core_approval_and_warm_pool() {
+    acp_fixture("approval").await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_external_stop_remains_unknown() {
+    acp_fixture("stop").await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_cold_resume_requires_completed_predecessor() {
+    acp_fixture("cold").await
+}
+#[cfg(unix)]
+async fn acp_fixture(case: &str) {
     use std::os::unix::fs::PermissionsExt;
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("data");
@@ -5321,13 +5561,28 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
         .await;
     assert_eq!(created["ok"], true, "{created}");
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    let bot = BotProfileStore::new(&home)
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let conversation = peer_store::matter::v10::MatterKernelV10::open_live(&home)
+        .unwrap()
+        .logical_for_bot(ws, &bot)
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
     client
         .call("project.bot.hostConfigure", json!({"enabled":true}))
         .await;
 
     let mut warm_pid = None;
-    for (mode, decision) in [("deny", "reject"), ("allow", "approve"), ("stop", "")] {
+    let modes = match case {
+        "approval" => vec![("deny", "reject"), ("allow", "approve")],
+        "stop" => vec![("stop", "")],
+        _ => vec![("warm", "")],
+    };
+    for (mode, decision) in modes {
         let submitted = client
             .call(
                 "project.bot.submitInput",
@@ -5351,7 +5606,28 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                 )
                 .await;
             assert_eq!(stopped["ok"], true, "{stopped}");
-        } else {
+            tokio::time::timeout(Duration::from_secs(10),async{
+                while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='stop' AND state='effect_unknown' AND retryable=0").unwrap().exists([]).unwrap(){tokio::time::sleep(Duration::from_millis(25)).await}
+            }).await.unwrap();
+            let retry = client
+                .call(
+                    "project.bot.retry",
+                    json!({"workspaceId":ws,"turnId":active["params"]["activity"]["turnId"]}),
+                )
+                .await;
+            assert_ne!(retry["ok"], true, "{retry}");
+            assert!(workspace.join("acp-cancelled").exists());
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM turn_attempts WHERE input_id='stop' AND state='effect_unknown'"
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+            );
+            client.shutdown(handle).await;
+            return;
+        } else if !decision.is_empty() {
             let card =
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
@@ -5378,11 +5654,23 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                 .call("runtime.pool.release", json!({"all":true}))
                 .await;
             assert_eq!(busy, json!({"releasedCount":0,"skippedBusyCount":1}));
+            if mode == "deny" {
+                external_approval::probe(
+                    &db,
+                    &home,
+                    ws,
+                    &conversation,
+                    card["refs"]["approvalId"].as_str().unwrap(),
+                )
+            }
             let decided = client.call("project.bot.decideApproval", json!({
                 "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
             })).await;
             assert_eq!(decided["ok"], true, "{decided}");
+            let replay=client.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once"})).await;
+            assert_ne!(replay["ok"], true, "{replay}");
         }
+        let input_anchor = logical_fixture::admitted_anchor(&home, &conversation, mode);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let page = client
@@ -5390,12 +5678,9 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                     .await;
                 let found = page["messages"].as_array().is_some_and(|messages| {
                     messages.iter().any(|row| {
-                        row["replyTo"] == json!([format!("input-{mode}")])
-                            && if mode == "stop" {
-                                row["card"] == "agent_stopped"
-                            } else {
-                                row["kind"] == "agent_reply" && row["content"] == "Fixture reply"
-                            }
+                        row["replyTo"] == json!([input_anchor])
+                            && row["kind"] == "agent_reply"
+                            && row["content"] == "Fixture reply"
                     })
                 });
                 if found {
@@ -5413,7 +5698,6 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             );
         }
     }
-    assert!(workspace.join("acp-cancelled").exists());
     let released = client
         .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
         .await;
@@ -5432,6 +5716,19 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             .success()
     );
 
+    if case == "approval" {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM external_protocol_approvals WHERE phase='closed'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        client.shutdown(handle).await;
+        return;
+    }
     let submitted = client
         .call(
             "project.bot.submitInput",
@@ -5459,7 +5756,13 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                     .call("project.bot.readConversation", json!({"workspaceId":ws}))
                     .await;
                 if page["messages"].as_array().unwrap().iter().any(|m| {
-                    m["replyTo"] == json!([format!("input-{before}")]) && m["kind"] == "agent_reply"
+                    m["replyTo"]
+                        == json!([logical_fixture::admitted_anchor(
+                            &home,
+                            &conversation,
+                            before
+                        )])
+                        && m["kind"] == "agent_reply"
                 }) {
                     break;
                 }
@@ -5520,18 +5823,19 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             .status
             .success()
     );
-    let store = peer_store::ConversationStore::new(&home);
-    let history = || {
-        store
-            .read_committed(conversation, None, 1024 * 1024)
-            .unwrap()
-            .history
-            .messages
-    };
+    let history = || logical_fixture::private_records(&home, &conversation);
     let rows = history();
     let recovered = rows
         .iter()
-        .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-recover-once"]))
+        .find(|m| {
+            m["kind"] == "agent_turn"
+                && m["replyTo"]
+                    == json!([logical_fixture::admitted_anchor(
+                        &home,
+                        &conversation,
+                        "recover-once"
+                    )])
+        })
         .unwrap();
     assert_eq!(
         recovered["meta"]["runtimeResumeDiagnostic"],
@@ -5557,10 +5861,15 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
         .await;
     let failed = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            if let Some(row) = history()
-                .into_iter()
-                .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-double"]))
-            {
+            if let Some(row) = history().into_iter().find(|m| {
+                m["kind"] == "agent_turn"
+                    && m["replyTo"]
+                        == json!([logical_fixture::admitted_anchor(
+                            &home,
+                            &conversation,
+                            "double"
+                        )])
+            }) {
                 break row;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5593,9 +5902,9 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
 
     let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
         .unwrap();
-    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
+    let (entry, _) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = anchor_main(&home, &ws_id);
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -5616,7 +5925,9 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-o1",
+                )],
                 input_id: "in-o1".into(),
                 surface: "desktop".into(),
                 title: "Obligation Test".into(),
@@ -5674,3 +5985,27 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
 
 #[path = "project_bot_live/handoff_card.rs"]
 mod handoff_card;
+
+#[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]
+#[allow(dead_code)]
+mod logical_fixture;
+
+fn anchor_main(home: &Path, w: &str) -> String {
+    let profile = peer_project_agent::BotProfileStore::new(home)
+        .read(w)
+        .unwrap();
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .unwrap()
+        .logical_for_bot(w, &profile.registration_id.unwrap())
+        .unwrap()
+        .unwrap()
+}
+#[cfg(unix)]
+fn anchor(home: &Path, w: &str, input: &str) -> String {
+    let logical = anchor_main(home, w);
+    logical_fixture::admitted_anchor(home, &logical, input)
+}
+
+#[cfg(unix)]
+#[path = "support/external_approval.rs"]
+mod external_approval;

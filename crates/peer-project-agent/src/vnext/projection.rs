@@ -457,18 +457,24 @@ pub fn read(
     let mut attempts = vec![];
     for a in &s.attempts {
         let id = &a.attempt_id;
-        let st = state(&a.state)?;
+        // Private execution-slot phases are still one unfinished user turn in V1.
+        let st = match a.state.as_str() {
+            "waiting_children" | "suspended" | "parked" => AttemptState::Running,
+            other => state(other)?,
+        };
         let mut ids = vec![];
         let replacement = a
             .superseded_by_attempt_id
             .as_ref()
             .and_then(|id| s.attempts.iter().find(|x| x.attempt_id == *id));
-        if replacement.is_none() && matches!(st, AttemptState::Failed | AttemptState::EffectUnknown)
+        if replacement.is_none()
+            && (matches!(st, AttemptState::Failed | AttemptState::EffectUnknown)
+                || (st == AttemptState::Cancelled && a.retryable != 0))
         {
             let subject = ActionSubject::Attempt {
                 attempt_id: id.clone(),
             };
-            let mut act = if st == AttemptState::Failed {
+            let mut act = if st != AttemptState::EffectUnknown {
                 action(
                     subject,
                     id,
@@ -498,7 +504,10 @@ pub fn read(
             attempt_id: id.clone(),
             parent_attempt_id: a.parent_attempt_id.clone(),
             superseded_by_attempt_id: a.superseded_by_attempt_id.clone(),
-            replacement_state: replacement.map(|x| x.state.clone()),
+            replacement_state: replacement.map(|x| match x.state.as_str() {
+                "waiting_children" | "suspended" | "parked" => "running".into(),
+                _ => x.state.clone(),
+            }),
             state: st,
             version: a.version as u64,
             failure: (st == AttemptState::Failed)
@@ -568,8 +577,17 @@ pub fn read_archived_matter(
     main: Main<'_>,
     matter: &str,
     message: Option<&str>,
+    cursor: Option<&str>,
+    limit: usize,
 ) -> Result<db::legacy_archive::LegacyThreadPage> {
     use db::legacy_archive::*;
+    if !(1..=200).contains(&limit) {
+        return Err(Error::Incompatible);
+    }
+    let cursor = cursor
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| Error::Incompatible)?;
     reader
         .read_legacy_matter_thread(
             &ArchiveScope {
@@ -578,8 +596,8 @@ pub fn read_archived_matter(
             },
             matter,
             message,
-            None,
-            1,
+            cursor,
+            limit,
         )
         .map_err(|e| match e {
             ArchiveError::Unauthorized => Error::PermissionDenied,

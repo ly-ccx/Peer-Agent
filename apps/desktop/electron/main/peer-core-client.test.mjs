@@ -925,3 +925,24 @@ test('daemon transport shares one PID with a second client and peer bots --json,
     home.cleanup();
   }
 });
+
+for (const transport of ['stdio','daemon']) {
+  test('v9 startup refuses migration without restart or transport fallback on '+transport, async t => {
+    const home = makeTempDataHome();
+    t.after(home.cleanup);
+    const db = path.join(home.dir,'project-runtime','matters.sqlite');
+    mkdirSync(path.dirname(db),{recursive:true});
+    const header = Buffer.alloc(100);
+    header.write('SQLite format 3\0');
+    header.writeUInt32BE(9,60);
+    writeFileSync(db,header);
+    let launches = 0;
+    const client = createPeerCoreClient({binaryPath:resolveTestBinary(),transport,dataHome:home.dir,
+      fallbackToStdio:true,logger:{},spawnImpl:(...args)=>{launches++;return spawn(...args);}});
+    try {
+      for (let n=0;n<2;n++) await assert.rejects(client.start(),{data:{code:'offline_cutover_required',userVersion:9}});
+      assert.equal(launches,1);
+      assert.deepEqual(readFileSync(db),header);
+    } finally { await client.dispose(); }
+  });
+}

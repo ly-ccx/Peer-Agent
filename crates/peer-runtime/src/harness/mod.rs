@@ -54,6 +54,7 @@ pub use launch_resources::{
 };
 mod process;
 pub use process::{WorkerProcesses, worker_process_identity};
+pub mod task;
 mod transcript;
 pub mod worker;
 use cli_resolve::EngineCli;

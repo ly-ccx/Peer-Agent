@@ -23,6 +23,13 @@ const CHANNELS = [
   'project-agent:read-input-draft',
   'project-agent:write-input-draft',
   'project-agent:matter',
+  'project-agent:read-projection-v1',
+  'project-agent:retry-attempt',
+  'project-agent:reopen-finalization',
+  'project-agent:answer-decision-gate',
+  'project-agent:reconcile-effect-unknown',
+  'project-agent:resolve-legacy-deep-link',
+  'project-agent:read-archived-matter',
   'project-agent:read-conversation',
   'project-agent:read-quiet-item-detail',
   'project-agent:read-input-image',
@@ -77,6 +84,13 @@ function harness() {
       submitInput: port('submit-input'),
       readInputDraft: port('read-input-draft'),
       writeInputDraft: port('write-input-draft'),
+      readProjectionV1: port('read-projection-v1'),
+      retryAttempt: port('retry-attempt'),
+      reopenFinalization: port('reopen-finalization'),
+      answerDecisionGate: port('answer-decision-gate'),
+      reconcileEffectUnknown: port('reconcile-effect-unknown'),
+      resolveLegacyDeepLink: port('resolve-legacy-deep-link'),
+      readArchivedMatter: port('read-archived-matter'),
       readConversation: port('read-conversation'),
       readQuietItemDetail: port('read-quiet-item-detail'),
       matter: port('matter'),
@@ -294,4 +308,34 @@ test('all delivery choices keep operation identity and cleanup intent on the ded
     assert.deepEqual(calls[i], ['act-handoff-card', request]);
   }
   assert.equal(calls.length, 4);
+});
+
+test('projection ports enforce scope, page bounds and safe structured RPC failures', async () => {
+  const calls = [];
+  const fail = data => { throw Object.assign(new Error('private details'), {data}); };
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      projectBotList: async () => fail({code:'offline_cutover_required',userVersion:9,stderr:'private'}),
+      projectBotGet: async () => ({ok:true,item:{workspaceId:'w',botId:'b',logicalConversationId:'L'}}),
+      projectBotReadProjectionV1: async q => { calls.push(q); return {logicalConversationId:'L'}; },
+      projectBotReadArchivedMatter: async q => { calls.push(q); return {messages:[],nextCursor:null}; },
+      projectBotRetryAttempt: async () => fail({code:'VERSION_CONFLICT',path:'private'}),
+    },
+  });
+  const handlers = new Map();
+  createProjectAgentIpcRegistrations({projectAgent:service})[0].register({handle:(k,fn)=>handlers.set(k,fn)});
+  const call = (key,q) => handlers.get('project-agent:'+key)({},q);
+  const scope = {workspaceId:'w',botId:'b',logicalConversationId:'L'};
+  assert.deepEqual(await call('list',{}),{ok:false,code:'offline_cutover_required',userVersion:9});
+  assert.equal((await call('get',{workspaceId:'w'})).item.logicalConversationId,'L');
+  for (const q of [{...scope,limit:513,locale:'en'},{...scope,locale:'zh',limit:1,workspaceId:'../x'},
+    {...scope,limit:1,locale:'zh',path:'unexpected'}]) assert.equal((await call('read-projection-v1',q)).code,'INVALID_INPUT');
+  for (const limit of [0,201,1.5]) assert.equal((await call('read-archived-matter',{...scope,matterId:'m',limit})).code,'INVALID_INPUT');
+  assert.equal(calls.length,0);
+  await call('read-projection-v1',{...scope,limit:512,locale:'zh'});
+  await call('read-archived-matter',{...scope,matterId:'m',limit:200,cursor:'50'});
+  assert.equal(calls.length,2);
+  assert.deepEqual(await call('retry-attempt',{...scope,actionId:'a',expectedVersion:1,operationId:'o'}),{ok:false,code:'VERSION_CONFLICT'});
 });

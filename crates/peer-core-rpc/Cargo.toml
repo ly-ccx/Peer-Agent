@@ -36,6 +36,8 @@ uuid = { version = "=1.18.1", features = ["v4"] }
 socket2 = "0.6"
 
 [dev-dependencies]
+peer-store = { path = "../peer-store", features = ["test-fixtures"] }
+rusqlite = "=0.37.0"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 peer-client-core = { path = "../peer-client-core", features = ["test-fixtures"] }

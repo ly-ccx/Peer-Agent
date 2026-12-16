@@ -51,6 +51,31 @@ impl ProjectTestClient {
     }
 }
 
+fn migrate_profile_history(home: &std::path::Path) {
+    peer_store::matter::MatterStore::new(home)
+        .create_legacy_fixture()
+        .unwrap();
+    let guard = peer_store::matter::v10::cutover::OfflineIsolation::acquire(home, true, true, true)
+        .unwrap();
+    peer_project_agent::vnext::offline::migrate(&guard).unwrap();
+}
+fn historical_anchor(home: &std::path::Path, w: &str, source: &str, id: &str) -> String {
+    use peer_store::matter::v10::{LegacyAnchorResolution, MatterKernelV10};
+    let bot = peer_project_agent::BotProfileStore::new(home)
+        .read(w)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = MatterKernelV10::open_live(home).unwrap();
+    let LegacyAnchorResolution::Resolved {
+        deterministic_message_id,
+        ..
+    } = k.resolve_legacy_anchor(w, &bot, source, id, None).unwrap()
+    else {
+        panic!("missing {id}")
+    };
+    deterministic_message_id
+}
 async fn spawn_server(
     data_home: &Path,
 ) -> (
@@ -740,6 +765,7 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42, 43, 44];
     fs::write(&png_path, &png_bytes).unwrap();
 
+    migrate_profile_history(&home);
     let (mut client, server_handle) = spawn_server(&home).await;
 
     // Archive hist-conv-archived so listHistory skips it.
@@ -1133,7 +1159,10 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
         .clone();
     assert_eq!(mark1["ok"], true);
     assert_eq!(mark1["changed"], true);
-    assert_eq!(mark1["messageId"], "bot-msg-1");
+    assert_eq!(
+        mark1["messageId"],
+        historical_anchor(&home, &ws_id, &bot_conv_id, "bot-msg-1")
+    );
     assert_eq!(mark1["at"], "2026-11-20T01:00:00.000Z");
 
     let mark2 = client
@@ -1143,25 +1172,39 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     assert_eq!(mark2["ok"], true);
     assert_eq!(mark2["changed"], false);
 
-    conv_store
-        .append_classic_message(
-            &bot_conv_id,
-            &json!({
-                "id": "bot-msg-2",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Follow-up summary",
-                "createdAt": "2026-11-20T02:00:00.000Z",
-            }),
+    let host = peer_project_agent::NativeProjectHost::new(&home, "append", Some(1)).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    let profile = host.profiles().read(&ws_id).unwrap();
+    let mut k = peer_store::matter::v10::MatterKernelV10::open_live(&home).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let writer = k.workspace_writer_state(&ws_id).unwrap().unwrap();
+    let fence = peer_store::matter::v10::Fence {
+        workspace: &ws_id,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let next = k
+        .lifecycle_anchor(
+            fence,
+            profile.registration_id.as_deref().unwrap(),
+            &logical,
+            peer_store::matter::v10::LifecycleAnchor::Welcome,
+            "Follow-up summary",
         )
         .unwrap();
+    while k
+        .commit_next_timeline_item(fence, &logical)
+        .unwrap()
+        .is_some()
+    {}
     let mark3 = client
         .call("project.bot.markRead", json!({ "workspaceId": ws_id }))
         .await["result"]
         .clone();
     assert_eq!(mark3["ok"], true);
     assert_eq!(mark3["changed"], true);
-    assert_eq!(mark3["messageId"], "bot-msg-2");
+    assert_eq!(mark3["messageId"], next);
 
     // 4. project.bot.listApprovals
     let all_approvals = client.call("project.bot.listApprovals", json!({})).await["result"].clone();
@@ -1446,6 +1489,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         })
         .unwrap();
 
+    migrate_profile_history(&home);
     // Seed Lease, InputQueue, Inbox, Approval, Objective + WatchState
     let lease_store = HostLeaseStore::new(&home);
     let host_ident = HostIdentity::new("host-ops-1", HostSurface::Desktop, 4242, "0.1.0").unwrap();
@@ -2081,6 +2125,7 @@ async fn project_bot_list_attention_get_search_items_and_obligation_grants_round
         )
         .unwrap();
 
+    migrate_profile_history(&home);
     let (mut client, server_handle) = spawn_server(&home).await;
 
     // 1. project.bot.list
@@ -2407,6 +2452,7 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
     )
     .unwrap();
 
+    migrate_profile_history(home);
     let (mut client, server_handle) = spawn_server(home).await;
 
     // 1. project.bot.listSessions
@@ -2453,11 +2499,12 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
         .await["result"]
         .clone();
     assert_eq!(conv_def["ok"], true);
+    let reply_id = historical_anchor(home, &ws_id, &conv_id, "r-1");
     let r1 = conv_def["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["id"] == "r-1")
+        .find(|m| m["id"] == reply_id)
         .unwrap();
     assert_eq!(r1["meta"]["sessionStates"][0]["sessionId"], "sess-rpc-1");
 
@@ -2487,12 +2534,12 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
     let conv_proc = client
         .call(
             "project.bot.readConversation",
-            json!({ "workspaceId": ws_id, "processFor": "r-1" }),
+            json!({ "workspaceId": ws_id, "processFor": reply_id }),
         )
         .await["result"]
         .clone();
     assert_eq!(conv_proc["ok"], true);
-    assert_eq!(conv_proc["processMessageId"], "r-1");
+    assert_eq!(conv_proc["processMessageId"], reply_id);
     assert_eq!(conv_proc["messages"].as_array().unwrap().len(), 2);
 
     // 4. Missing coordination index breaks default/cards, but view: "interactions" stays isolated!
@@ -2535,12 +2582,13 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
 }
 
 #[tokio::test]
-async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
+async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_read_projection_v1() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&workspace).unwrap();
+    fs::write(home.join("llm-providers.json"),json!({"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
     let seed = peer_project_agent::NativeProjectHost::new(&home, "test", None).unwrap();
     let (entry, _) = seed.bind_workspace(&workspace, Some("Matter Bot")).unwrap();
     let ws = entry.workspace_id;
@@ -2624,10 +2672,78 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
             json!({"workspaceId":ws,"matterId":id,"inputId":"thread-a","text":"One last note"}),
         )
         .await;
+    let bound = &input["result"]["input"];
+    assert_eq!(bound["matterId"], id, "{input}");
+    let logical = bound["logicalConversationId"].as_str().unwrap();
+    let replay = client
+        .call(
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"matterId":id,"inputId":"thread-a","text":"One last note"}),
+        )
+        .await;
+    assert_eq!(replay["result"]["input"], *bound, "{replay}");
+    let listed = client.call("project.bot.list", json!({})).await;
+    let row = listed["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["workspaceId"] == ws)
+        .unwrap();
+    assert_eq!(row["logicalConversationId"], logical);
+    let page = client.call("project.bot.readProjectionV1",json!({"workspaceId":ws,"botId":row["botId"],"logicalConversationId":logical,"locale":"en","limit":50})).await;
+    let projection = &page["result"];
+    assert_eq!(projection["schemaVersion"], 1, "{page}");
+    assert_eq!(projection["logicalConversationId"], logical);
+    for key in ["generation", "snapshotSeq", "segmentNo"] {
+        assert!(projection[key].is_u64(), "{page}");
+    }
     assert_eq!(
-        input["result"]["input"]["threadTarget"]["matterId"], id,
-        "{input}"
+        projection["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["attemptId"] == bound["attemptId"])
+            .count(),
+        1,
+        "{page}"
     );
+    let legacy=tokio::time::timeout(std::time::Duration::from_secs(8),async {
+        loop{
+            let page=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","includeQuietFeed":true})).await;
+            assert_eq!(page["result"]["ok"],true,"{page}");
+            if page["result"]["messages"].as_array().is_some_and(|rows|rows.iter().any(|m|m["inputId"]=="thread-a")){break page["result"].clone()}
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(legacy["logicalConversationId"], logical);
+    assert!(legacy["quietFeed"].is_object());
+    let rows = legacy["messages"].as_array().unwrap();
+    let original = rows.iter().find(|m| m["inputId"] == "thread-a").unwrap();
+    assert_eq!(original["content"], "One last note");
+    assert_eq!(original["matterId"], id);
+    let history=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","before":original["id"]})).await;
+    assert!(
+        history["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["id"] != original["id"])
+    );
+    let detached=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","includeQuietFeed":true,"detached":true})).await;
+    assert!(detached["result"].get("quietFeed").is_none());
+    let physical = client.call("project.bot.submitInput",json!({"workspaceId":ws,"matterId":id,"conversationId":"physical-m","inputId":"physical","text":"No direct write"})).await;
+    assert_eq!(physical["result"]["code"], "UPGRADE_REQUIRED");
+    let archived = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":ws,"matterId":id}),
+        )
+        .await;
+    assert_eq!(
+        archived["result"]["code"], "HistoricalSourceUnavailable",
+        "{archived}"
+    );
+    assert!(!home.join("conversations/physical-m.jsonl").exists());
     let cancel = client.call("project.matter.cancel",json!({"workspaceId":ws,"matterId":id,"operationId":"cancel","revision":4,"reason":"User cancelled"})).await;
     assert_eq!(cancel["result"]["status"], "cancelled");
     let scope = client
@@ -3178,69 +3294,55 @@ async fn browser_capsules_recheck_identity_hashes_and_grants_on_single_and_batch
 }
 
 #[tokio::test]
-async fn new_direct_thread_persists_the_active_conversation_and_refreshes_the_bot_list() {
+async fn separate_thread_is_rejected_without_changing_profile_or_history() {
     let home = TempDir::new().unwrap();
     let checkout = home.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
+    // Seed before the subscription starts so a create notification cannot race the rejection.
+    let seed = peer_project_agent::NativeProjectHost::new(home.path(), "seed", None).unwrap();
+    let workspace = seed
+        .bind_workspace(&checkout, Some("peer-dev"))
+        .unwrap()
+        .0
+        .workspace_id;
+    drop(seed);
     let (mut client, server) = spawn_server(home.path()).await;
-    let created = client
-        .call(
-            "project.bot.create",
-            json!({
-                "workspacePath": checkout,
-                "displayName": "peer-dev",
-                "startFamiliarize": false,
-            }),
-        )
-        .await;
-    assert_eq!(created["result"]["ok"], true, "{created}");
-    let workspace = created["result"]["workspaceId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let root = created["result"]["profile"]["agentConversationId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let home = home.path();
+    let profile = home.join("projects").join(&workspace).join("profile.json");
+    let snapshot = || {
+        let dir = home.join("conversations");
+        if !dir.exists() {
+            return (fs::read(&profile).unwrap(), Vec::new());
+        }
+        let mut files = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect::<Vec<_>>();
+        files.sort();
+        (fs::read(&profile).unwrap(), files)
+    };
+    let before = snapshot();
     client.notifications.clear();
-    let thread = client
-        .call(
-            "project.bot.newConversation",
-            json!({ "workspaceId": workspace, "separateThread": true }),
-        )
-        .await;
-    assert_eq!(thread["result"]["ok"], true, "{thread}");
-    let new_id = thread["result"]["conversationId"].as_str().unwrap();
-    assert_ne!(new_id, root);
-    let got = client
-        .call("project.bot.get", json!({ "workspaceId": workspace }))
-        .await;
-    assert_eq!(got["result"]["ok"], true, "{got}");
-    assert_eq!(got["result"]["profile"]["agentConversationId"], root);
-    assert_eq!(got["result"]["profile"]["activeConversationId"], new_id);
-    assert_eq!(
-        got["result"]["item"]["profile"]["activeConversationId"],
-        new_id
-    );
-    let listed = client.call("project.bot.list", json!({})).await;
-    let row = listed["result"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["workspaceId"] == workspace)
-        .unwrap();
-    assert_eq!(row["profile"]["agentConversationId"], root);
-    assert_eq!(row["profile"]["activeConversationId"], new_id);
-    let notified = client.notifications.iter().any(|notice| {
-        notice["method"] == "project.bot.changed"
-            && notice["params"]["workspaceIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == &workspace))
-    });
+    for target in [Value::Null, json!("codex-default")] {
+        let thread = client
+            .call(
+                "project.bot.newConversation",
+                json!({
+                   "workspaceId":workspace,"separateThread":true,"targetInstanceId":target
+                }),
+            )
+            .await;
+        assert_eq!(thread["result"]["code"], "UPGRADE_REQUIRED", "{thread}");
+        assert_eq!(thread["result"]["ok"], false);
+        assert_eq!(before, snapshot());
+    }
     assert!(
-        notified,
-        "bot list was not refreshed: {:?}",
-        client.notifications
+        !client
+            .notifications
+            .iter()
+            .any(|n| n["method"] == "project.bot.changed")
     );
     let shutdown = client.call("core.shutdown", json!({})).await;
     assert_eq!(shutdown["result"]["ok"], true);

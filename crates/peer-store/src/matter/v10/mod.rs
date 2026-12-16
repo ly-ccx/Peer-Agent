@@ -1,21 +1,67 @@
-//! ADR 163 isolated host. No public SQL handle or application callback crosses this boundary.
+//! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
+mod worker_launch;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+pub use worker_launch::WorkerLaunch;
 mod attempts;
+mod background;
+mod bus_quiet;
+pub use background::*;
+mod approvals;
+mod children;
+mod external_approvals;
+mod foreground_state;
+mod secondary_reads;
+mod slices;
+pub use foreground_state::{ForegroundSession, SettledForegroundProcess};
+mod direct_evidence;
+mod external_exit;
+mod foreground_records;
+pub use external_exit::ExternalExit;
+pub use foreground_records::*;
+mod foreground_queue;
+pub use foreground_queue::*;
+mod foreground;
+mod handoff;
+pub use handoff::HandoffQueue;
+mod gates;
+pub use foreground::{ForegroundHead, FrozenRuntime};
+pub use gates::GateLease;
+mod compat;
+mod effects;
+mod preparation;
+mod progress;
+mod repair;
+pub use preparation::{DispatchPreparation, PreparedWorker, WorkerCheckpoint};
+pub use repair::RepairCard;
+mod waits;
+pub(super) use waits::suppress_wait_notices;
+pub use waits::{WaitLedger, WaitTransaction};
 mod bindings;
+mod continuation;
+mod legacy_resource;
 mod mailbox;
 mod maintenance;
+pub use legacy_resource::LegacyResource;
+mod memory;
+pub use memory::MemoryDelivery;
 mod results;
+mod reverify;
+pub use reverify::*;
+mod termination;
+mod transport;
+pub use termination::{HostTermination, TerminationKind};
+pub use transport::{GateTransport, InputTransport, TaskTransport, TransportClaim};
 #[cfg(test)]
 mod tests;
 mod upgrade;
 mod v10_timeline;
 pub use attempts::*;
 pub use mailbox::*;
-pub use maintenance::MaintenanceWriter;
+pub use maintenance::{MaintenanceWriter, WorktreeCard};
 pub use results::*;
 pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;
@@ -31,6 +77,7 @@ pub enum Error {
     Conflict,
     Invalid,
     Unknown,
+    UnknownOutboxKind(String),
     Replay(String),
     EvidenceConflict,
     DigestConflict,
@@ -65,7 +112,10 @@ fn hash(bytes: &[u8]) -> String {
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
-fn version(db: &Connection) -> Result<()> {
+fn valid_registration(bot: &str) -> bool {
+    uuid::Uuid::parse_str(bot).is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == bot)
+}
+pub(super) fn version(db: &Connection) -> Result<()> {
     let n = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if n != 10 {
         return Err(Error::Version(n));
@@ -128,7 +178,66 @@ impl MatterKernelV10 {
         if !path.try_exists()? {
             upgrade_v9_to_v10_candidate(None, &path)?;
         }
-        let db = upgrade::connect(&path)?;
+        Self::open_guarded(root, &path, guard)
+    }
+
+    /// Hold the version guard through service drain, even between connections.
+    pub fn service_guard(data_home: &Path) -> Result<std::fs::File> {
+        Ok(Self::open_live(data_home)?._guard)
+    }
+
+    /// Only initialize an absent live database. Existing pre-v10 stores require offline cutover.
+    pub fn open_live(data_home: &Path) -> Result<Self> {
+        let path = data_home.join(super::MATTER_DATABASE);
+        let root = path.parent().ok_or(Error::Invalid)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(root)?;
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err(Error::Invalid);
+        }
+        // Local startup tasks can race the first schema commit. Serialize
+        // just initialization and header admission. The cross-process
+        // upgrade lock remains nonblocking and is never retried.
+        static INITIALIZING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+        if path.try_exists()? {
+            let _ready = INITIALIZING.read().map_err(|_| Error::Fenced)?;
+            let admitted = super::MatterStore::new(data_home)
+                .admitted_path()
+                .map_err(|_| Error::Invalid)?;
+            cutover::require_live_header(&admitted)?;
+        } else {
+            let _initializing = INITIALIZING.write().map_err(|_| Error::Fenced)?;
+            if !path.try_exists()? {
+                let exclusive = cutover::Cutover::acquire(root)?;
+                if path.try_exists()? {
+                    return Err(Error::Conflict);
+                }
+                cutover::clean(&path)?;
+                if root.join("cutover-manifest.json").try_exists()?
+                    || root.join("v9.backup").try_exists()?
+                {
+                    return Err(Error::Conflict);
+                }
+                upgrade_v9_to_v10_candidate(None, &path)?;
+                exclusive.finish_initialization()?;
+            }
+        }
+        let guard = cutover::writer_guard(root)?;
+        super::MatterStore::new(data_home)
+            .admitted_path()
+            .map_err(|_| Error::Invalid)?;
+        cutover::require_live_header(&path)?;
+        Self::open_guarded(root, &path, guard)
+    }
+
+    fn open_guarded(root: &Path, path: &Path, guard: std::fs::File) -> Result<Self> {
+        let db = upgrade::connect(path)?;
         upgrade::validate(&db)?;
         // REPLACE implicitly deletes its conflicting row. Recursive triggers cover that
         // path too. Only the separately opened erasure transaction may remove history.
@@ -147,6 +256,63 @@ impl MatterKernelV10 {
             _guard: guard,
         })
     }
+    pub fn installed_registration(&self, workspace: &str, root: &str) -> Result<String> {
+        if self.db.path().map(Path::new).and_then(Path::file_name)
+            != Some(std::ffi::OsStr::new("matters.sqlite"))
+            || root.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut stmt=self.db.prepare("SELECT old_key FROM legacy_map m JOIN logical_conversations l
+            ON l.workspace_id=m.workspace_id AND l.bot_id=m.old_key AND l.logical_conversation_id=m.new_id
+            WHERE m.workspace_id=? AND m.kind='conversation' AND m.disposition='mapped' AND m.proof_json->>'root'=? LIMIT 2")?;
+        let mut rows = stmt.query(params![workspace, root])?;
+        let bot: String = rows.next()?.ok_or(Error::Unknown)?.get(0)?;
+        if rows.next()?.is_some() || !valid_registration(&bot) {
+            return Err(Error::Conflict);
+        }
+        Ok(bot)
+    }
+
+    pub fn logical_workspace(&self, logical: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT workspace_id FROM logical_conversations WHERE logical_conversation_id=?",
+                [logical],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
+    }
+
+    /// Host admission for a newly registered Bot. Existing workspace ownership is preserved.
+    pub fn register_bot(&mut self, workspace: &str, bot: &str) -> Result<String> {
+        if workspace.is_empty() || !valid_registration(bot) {
+            return Err(Error::Invalid);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx)?;
+        tx.execute("INSERT OR IGNORE INTO workspace_writer(workspace_id,generation,owner,lease_until,mode) VALUES(?,1,'registration',0,'active')",[workspace])?;
+        if let Some(l)=tx.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?",params![workspace,bot],|r|r.get(0)).optional()? {return Ok(l);}
+        if !tx
+            .prepare("SELECT 1 FROM workspace_writer WHERE workspace_id=? AND mode='active'")?
+            .exists([workspace])?
+        {
+            return Err(Error::Fenced);
+        }
+        let l = id();
+        tx.execute("INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id) VALUES(?,?,?)",params![l,workspace,bot])?;
+        tx.execute("INSERT INTO conversation_segments(logical_conversation_id,segment_no,segment_id,manifest_ref,first_seq,state) VALUES(?,0,?,'manifest',1,'active')",params![l,id()])?;
+        tx.commit()?;
+        Ok(l)
+    }
+
     /// Isolated fixture admission only. Never replace an existing owner.
     pub fn initialize_workspace(&mut self, f: Fence<'_>, until: i64, bot: &str) -> Result<String> {
         let tx = self
@@ -211,18 +377,33 @@ impl MatterKernelV10 {
                 "UPDATE matters SET activity_seq=activity_seq+1 WHERE matter_id=? AND scope=?",
                 params![m, f.workspace],
             )?)?;
+            let mut activity = json!({"ref":receipt});
+            if method == "claim_finalization"
+                || (method == "claim_task_turn" && receipt == "settled")
+            {
+                let mut q=tx.prepare("SELECT run_id,epoch,lease_generation FROM worker_mailbox WHERE matter_id=? AND kind='settled' AND state='leased' LIMIT 2")?;
+                let mut rows = q.query([m])?;
+                let row = rows.next()?.ok_or(Error::Conflict)?;
+                activity["runId"] = json!(row.get::<_, String>(0)?);
+                activity["epoch"] = json!(row.get::<_, i64>(1)?);
+                activity["leaseGeneration"] = json!(row.get::<_, i64>(2)?);
+                if rows.next()?.is_some() {
+                    return Err(Error::Conflict);
+                }
+            }
             tx.execute(
                 "INSERT INTO
                   matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind)
                   SELECT ?,matter_id,activity_seq,?,'host','',?,?,?,? FROM matters WHERE matter_id=?",
                 params![
                     id(),
-                    if method == "settle" {
-                        "run_settled"
-                    } else {
-                        "comment"
+                    match method {
+                        "settle" | "settle_without_report" => "run_settled",
+                        "reservation_cancelled" => "cancelled",
+                        "reservation_failed" | "execution_unknown" => "status_changed",
+                        _ => "comment",
                     },
-                    json!({"ref":receipt}).to_string(),
+                    activity.to_string(),
                     op.key,
                     crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
                     method,
@@ -317,6 +498,7 @@ impl MatterKernelV10 {
 }
 
 mod breakers;
+pub mod legacy_window;
 mod projection;
 mod scheduler;
 pub use breakers::*;

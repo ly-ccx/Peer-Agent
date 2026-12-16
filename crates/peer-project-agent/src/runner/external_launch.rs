@@ -141,6 +141,14 @@ impl ExternalTurn<'_> {
         } else {
             None
         };
+        if matches!(self.role, HarnessRole::Direct)
+            && let Some(t) = super::logical::current(self.conversation)
+        {
+            if cancel.is_cancelled() {
+                return Err(ProjectError::code("CANCELLED"));
+            }
+            t.external_launch()?;
+        }
         let mut launch = ExternalLaunchResources::prepare(
             ExternalGatewayRequest {
                 home: self.home,
@@ -158,9 +166,12 @@ impl ExternalTurn<'_> {
         .map_err(ProjectError::code)?;
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
-        let mcp = instance.manifest().capabilities.mcp_injection;
+        let isolated = super::logical::current(self.conversation).is_some_and(|t| t.isolated_wake);
+        let mcp = !isolated && instance.manifest().capabilities.mcp_injection;
         let base_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
-        let matter_summary = self.render_external_matter_context();
+        let matter_summary = (!isolated)
+            .then(|| self.render_external_matter_context())
+            .flatten();
         let context_note = compose_context_note(base_note, matter_summary.as_deref());
         let observe = |launch| ObservedLaunch {
             launch,
@@ -332,6 +343,7 @@ impl ExternalTurn<'_> {
             .await
             .map_err(ProjectError::code)?;
         let provider = ExternalControlProvider {
+            logical: super::logical::current(self.conversation),
             workspace_id: self.workspace.into(),
             conversation_id: self.conversation.into(),
             root: self.root.to_owned(),
@@ -339,7 +351,7 @@ impl ExternalTurn<'_> {
             matter_id: self.matter.map(str::to_owned),
             run_id,
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global,
             steward: self.steward.clone(),
             matter_host,
@@ -504,14 +516,17 @@ pub(crate) struct ControlProjection {
 }
 
 impl ControlProjection {
-    pub(crate) fn bind_worker_spec(
-        &mut self,
-        revision: u64,
-        sha: &str,
-        authority: Option<(u64, i64)>,
-    ) {
+    pub(crate) fn bind_worker_spec(&mut self, revision: u64, sha: &str) {
         self.provider.spec_binding = Some((revision, sha.to_owned()));
-        self.provider.delivery_authority = authority;
+    }
+
+    // The provider is cloned during reserved preflight. Publish the execution
+    // fence to those exact projections once, after winning the lease CAS.
+    pub(crate) fn bind_worker_lease(&self, epoch: u64, token: i64) -> Result<(), ProjectError> {
+        self.provider
+            .delivery_authority
+            .set((epoch, token))
+            .map_err(|_| ProjectError::code("LEASE_REQUIRED"))
     }
 
     pub(crate) fn has_matter_submit(&self) -> bool {
@@ -588,6 +603,7 @@ mod tests {
         let (record, _) = host
             .bind_workspace(workspace_dir.path(), Some("Peer Dev"))
             .unwrap();
+        host.ensure_lease(&record.workspace_id).unwrap();
         let service = MatterService::new(home.path());
         for i in 1..=9 {
             let title = format!(

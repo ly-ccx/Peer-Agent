@@ -83,10 +83,9 @@ impl MatterService {
                     json!({"status":doc["status"], "waitingOn":doc["waitingOn"]}),
                 )?;
                 if doc["status"] == "in_progress" {
-                    tx.enqueue(
+                    tx.notify_task(
                         id,
                         &activity.activity_id,
-                        "wake_matter_thread",
                         &json!({"wakeKind":"matter_wait_source", "source":{"kind":"external"}}),
                     )?;
                 }
@@ -261,14 +260,15 @@ impl MatterService {
             require_active(&doc)?;
             let mut blockers = self.closing_blockers(tx, &doc, true)?;
             let activity = if let Some(reason) = force_reason {
-                tx.settle_matter_wakes(id)?;
+                tx.cancel_pending_notices(id)?;
+                tx.cancel_blocked_preparations(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
                 let audit = json!({"forceReason":reason, "closingBlockers":blockers, "cancelSettling":settling});
                 let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
                 if settling {
-                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    tx.request_stop(id, &activity.activity_id)?;
                 } else {
                     finalize_cancel(&mut doc)?;
                 }
@@ -293,7 +293,7 @@ impl MatterService {
                         result => result?,
                     }
                 } else {
-                    execution::authorize_delivery(tx, &doc, &request, None)?
+                    execution::waived_delivery(tx, &doc, &request)?
                 };
                 let activity = Self::record_delivery(&op, tx, &mut doc, &summary, delivery)?;
                 set_state(&mut doc, Status::Delivered, None)?;
@@ -393,24 +393,16 @@ impl MatterService {
     ) -> Result<Activity> {
         doc["delivery"] = delivery.clone();
         let id = matter_id(doc)?;
-        tx.settle_matter_wakes(id)?;
+        tx.cancel_pending_notices(id)?;
+        tx.cancel_blocked_preparations(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
-        tx.enqueue(
-            id,
-            &activity.activity_id,
-            "emit_delivery_light_card",
-            &delivery,
-        )?;
-        if delivery["evidenceRefs"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
+        tx.publish_card(id, &activity.activity_id, "delivery", &delivery)?;
+        if delivery["review"]["candidateVersion"]["kind"] != "direct"
+            && delivery["evidenceRefs"]
+                .as_array()
+                .is_some_and(|refs| !refs.is_empty())
         {
-            tx.enqueue(
-                id,
-                &activity.activity_id,
-                "memory_delivery_candidate",
-                &delivery,
-            )?;
+            tx.queue_memory_delivery(id, &activity.activity_id, &delivery)?;
         }
         Ok(activity)
     }

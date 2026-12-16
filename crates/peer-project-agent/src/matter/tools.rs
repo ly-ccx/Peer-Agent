@@ -6,6 +6,64 @@ pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
 pub(crate) const FORCE_CLEANUP_REVIEW: &str =
     "Force-delete the managed worktree and discard its uncommitted changes.";
 
+pub(crate) fn bound_capability(id: &str) -> bool {
+    matches!(
+        id,
+        "local.file.read"
+            | "local.file.list"
+            | "local.file.search"
+            | "local.file.write"
+            | "local.file.edit"
+            | "local.git.query"
+            | "local.shell.exec"
+            | "local.shell.stop"
+            | "local.web.fetch"
+            | "local.web.search"
+            | "local.delegation.post_reply"
+            | "local.matter.matter_dispatch"
+            | "local.matter.update_matter"
+            | "local.matter.matter_read"
+            | "local.matter.matter_post"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve"
+            | "local.matter.matter_ask"
+            | "local.matter.matter_spec_write"
+            | "local.matter.handoff_run"
+            | CANCEL_CAPABILITY
+    )
+}
+
+pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool {
+    fn matches_target(id: &str, v: &Value) -> bool {
+        match v {
+            Value::Object(o) => o.iter().all(|(k, x)| match k.as_str() {
+                "matterId" | "matter_id" => x == id,
+                _ => matches_target(id, x),
+            }),
+            Value::Array(a) => a.iter().all(|x| matches_target(id, x)),
+            _ => true,
+        }
+    }
+    if capability == "local.matter.matter_dispatch" && start_request(args).is_err() {
+        return false;
+    }
+    if capability == "local.matter.update_matter" {
+        let Some(patch) = args["patch"].as_object() else {
+            return false;
+        };
+        if !(patch.len() == 1 && (patch.contains_key("review") || patch.contains_key("linkPr"))
+            || patch.len() == 2
+                && args["patch"]["status"] == "delivered"
+                && args["patch"]["delivery"]["reviewId"].is_string())
+        {
+            return false;
+        }
+    }
+    bound_capability(capability)
+        && (!capability.starts_with("local.matter.") || args["matterId"] == id)
+        && matches_target(id, args)
+}
+
 pub(crate) const CAPABILITIES: [&str; 14] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
@@ -58,6 +116,56 @@ pub(crate) fn explicitly_without_matter(text: &str) -> bool {
                 | "不要创建任务书"
         )
     })
+}
+
+const DISPATCH: &str = "local.matter.matter_dispatch";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartRequest {
+    operation_id: String,
+    matter_id: String,
+    expected_revision: u64,
+    run: execution::Dispatch,
+}
+fn start_request(args: &Value) -> Result<StartRequest> {
+    let req: StartRequest = parse(args.clone())?;
+    validate_key(&req.operation_id)?;
+    if req.expected_revision == 0
+        || req.matter_id.is_empty()
+        || ["sessionId", "expectedEpoch", "reviewCommit"]
+            .iter()
+            .any(|k| args["run"].get(k).is_some())
+    {
+        return Err(invalid());
+    }
+    Ok(req)
+}
+pub(crate) fn projected_manifests(bound: bool) -> Vec<(String, Value)> {
+    let mut all = manifests();
+    if bound {
+        let mut run = all
+            .iter()
+            .find(|(name, _)| name == "dispatch_matter_run")
+            .unwrap()
+            .1["inputSchema"]["properties"]["run"]
+            .clone();
+        for key in ["sessionId", "expectedEpoch", "reviewCommit"] {
+            run["properties"].as_object_mut().unwrap().remove(key);
+        }
+        all.retain(|(name, _)| name != "dispatch_matter_run");
+        let (name, manifest) = all
+            .iter_mut()
+            .find(|(_, m)| m["capabilityId"] == DISPATCH)
+            .unwrap();
+        *name = "matter_start_run".into();
+        manifest["displayName"] = json!(name);
+        manifest["description"] = json!(
+            "Start the first Worker on the current pending Matter. Use its exact revision and a stable operationId. This cannot create or reopen a Matter or replace a prior run."
+        );
+        manifest["inputSchema"] = json!({"type":"object","additionalProperties":false,"required":["matterId","expectedRevision","operationId","run"],"properties":{"matterId":{"type":"string","minLength":1},"expectedRevision":{"type":"integer","minimum":1},"operationId":{"type":"string","minLength":1,"maxLength":160},"run":run}});
+    }
+    all
 }
 
 pub(crate) fn manifests() -> Vec<(String, Value)> {
@@ -232,6 +340,49 @@ impl MatterService {
         args: &Value,
         control_key: Option<&str>,
     ) -> Result<Value> {
+        if let Some((id, _)) = state.logical.as_ref().and_then(|t| t.task.as_ref())
+            && !bound_arguments(id, capability, args)
+        {
+            return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+        }
+        if capability == DISPATCH
+            && let Some(t) = state.logical.clone().filter(|t| t.task.is_some())
+        {
+            let req = start_request(args)?;
+            let (id, brief) = t.task.as_ref().ok_or_else(invalid)?;
+            t.check().map_err(MatterError::RuntimeRejected)?;
+            if !state.holds_lease
+                || t.logical != state.conversation_id
+                || t.turn != state.turn_id
+                || t.token().fence.workspace != state.workspace_id
+                || state.matter.source.as_ref() != Some(&t.input_ref)
+                || &req.matter_id != id
+            {
+                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+            }
+            let scope = state.workspace_id.clone();
+            let auth = state.matter.clone();
+            self.admits_memory(&auth.memory_refs)?;
+            let op = Operation {
+                scope: &scope,
+                id: &req.operation_id,
+                actor: Actor::MainBot(&t.input_ref),
+                memory_refs: &auth.memory_refs,
+            };
+            let versions = MatterVersions {
+                revision: req.expected_revision,
+                brief_revision: Some(*brief),
+            };
+            let result = self.dispatch_run(supervisor, state, &op, id, versions, req.run)?;
+            if !result.replay {
+                state.matter.target = Some((
+                    id.clone(),
+                    result.receipt["revision"].as_u64().ok_or_else(invalid)?,
+                ));
+                state.matter_changes.push(result.receipt.clone());
+            }
+            return Ok(result.receipt);
+        }
         let string = |name| args[name].as_str().ok_or_else(invalid);
         if matches!(
             capability,
@@ -325,7 +476,7 @@ impl MatterService {
                 .origin_chat_id
                 .as_deref()
                 .filter(|chat| *chat == state.conversation_id)
-                .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
+                .map(str::to_owned);
             let group_origin = authorization.group_origin.as_ref();
             if let Some(group) = group_origin
                 && !crate::group_chat::GroupChatOrchestrator::new(&self.home).admits_matter_source(
@@ -496,5 +647,83 @@ impl MatterService {
             &input,
             Some(key),
         )
+    }
+}
+
+#[test]
+fn single_matter_authority_denies_unscoped_legacy_and_cross_target_calls() {
+    let update = "local.matter.update_matter";
+    assert!(bound_arguments(
+        "m",
+        update,
+        &json!({"matterId":"m","patch":{"review":{"candidate":{"kind":"direct"}}}})
+    ));
+    for patch in [
+        json!({"status":"delivered"}),
+        json!({"brief":{"goal":"replace"}}),
+        json!({"review":{"matterId":"foreign"}}),
+        json!({"delivery":{"reviewId":"x"},"status":"delivered","decision":{}}),
+    ] {
+        assert!(!bound_arguments(
+            "m",
+            update,
+            &json!({"matterId":"m","patch":patch})
+        ));
+    }
+    for capability in [
+        "local.matter.create_matter",
+        "local.matter.matter_create",
+        "local.matter.matter_dispatch",
+        "local.matter.read_matter",
+        "local.matter.list_matters",
+    ] {
+        assert!(!bound_arguments("m", capability, &json!({"matterId":"m"})));
+    }
+    for capability in [
+        "local.matter.matter_read",
+        "local.matter.matter_post",
+        "local.matter.handoff_run",
+    ] {
+        assert!(bound_arguments("m", capability, &json!({"matterId":"m"})));
+        for args in [
+            json!({}),
+            json!({"matterId":"other"}),
+            json!({"matterId":"m","refs":[{"matter_id":"other"}]}),
+        ] {
+            assert!(!bound_arguments("m", capability, &args));
+        }
+    }
+}
+
+#[test]
+fn first_run_schema_rejects_creation_and_successor_fields() {
+    let input = json!({"matterId":"m","operationId":"op","expectedRevision":1,"run":{"instruction":"Check","executionMode":"read_only_research"}});
+    assert!(bound_arguments("m", DISPATCH, &input));
+    assert!(!bound_arguments("other", DISPATCH, &input));
+    assert!(!bound_arguments(
+        "m",
+        "local.matter.dispatch_matter_run",
+        &input
+    ));
+    for key in [
+        "title",
+        "goal",
+        "specBody",
+        "brief",
+        "patch",
+        "target",
+        "name",
+        "sessionId",
+        "expectedEpoch",
+        "reviewCommit",
+        "matter_id",
+        "unknown",
+    ] {
+        let mut flat = input.clone();
+        flat[key] = json!("injected");
+        assert!(!bound_arguments("m", DISPATCH, &flat));
+        let mut nested = input.clone();
+        nested["run"][key] = json!(null);
+        assert!(!bound_arguments("m", DISPATCH, &nested));
     }
 }

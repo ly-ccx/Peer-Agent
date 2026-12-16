@@ -125,44 +125,54 @@ pub(super) fn outcome(w: &EventWait) -> Option<String> {
         .map(|s| clean(s, 180))
 }
 fn executor(info: &Value) -> QuietActorRef {
-    let selection = &info["delegationOrigin"]["workerRuntimeSelection"];
-    let identity = &info["runtimeIdentity"];
-    let name = [
-        &selection["manifestId"],
-        &identity["manifestId"],
-        &identity["runRuntimeKind"],
-        &selection["binding"]["kind"],
-        &identity["binding"]["kind"],
-    ]
-    .into_iter()
-    .find_map(Value::as_str)
-    .or_else(|| {
-        [
-            "executor",
-            "executorKind",
-            "agent",
-            "provider",
-            "runtime",
-            "backend",
-            "engine",
-        ]
-        .iter()
-        .find_map(|k| info[k].as_str().or_else(|| info[k]["kind"].as_str()))
-    })
-    .unwrap_or("peer")
-    .to_ascii_lowercase();
-    let key = [
-        "codex",
-        "claude",
-        "antigravity",
-        "opencode",
-        "gemini",
-        "acp",
-    ]
-    .into_iter()
-    .find(|k| name.contains(k))
-    .unwrap_or("peer");
-    actor("executor", key, key)
+    let manifest = &info["delegationOrigin"]["workerRuntimeSelection"]["manifestId"];
+    match manifest
+        .as_str()
+        .or_else(|| info["runtimeIdentity"]["manifestId"].as_str())
+        .or_else(|| info["engine"].as_str())
+    {
+        Some("codex") => actor("executor", "codex", "Codex"),
+        Some("claude_code") => actor("executor", "claude_code", "Claude Code"),
+        Some("opencode") => actor("executor", "opencode", "OpenCode"),
+        Some("gemini_cli") => actor("executor", "gemini_cli", "Gemini CLI"),
+        Some("peer") => actor("executor", "peer", "Peer"),
+        _ => actor("executor", "worker", "Worker"),
+    }
+}
+
+// The old wire format only has a single summary field. Keep the business
+// meaning from the projection, including the distinction between failure and
+// missing verification. Never display a raw executor phase as the summary.
+fn legacy_summary(number: u64, kind: &str, run: &Value) -> String {
+    use peer_protocol::projection::{
+        FinalizationState as F, ProjectionOutcome as O, ProjectionStatus as V, TimelineState as T,
+    };
+    let outcome = match kind {
+        "failed" => Some(O::Failed),
+        "cancelled" | "run_cancelled" => Some(O::Cancelled),
+        "interrupted" => Some(O::Interrupted),
+        "completed" | "needs_review" | "accepted" | "run_accepted" | "result_ready"
+        | "succeeded" | "delivered" => Some(O::Completed),
+        "session_ended" | "run_settled" | "partial" => Some(O::Unknown),
+        _ => None,
+    };
+    let (outcome, verification) = match text(run, "hostStatus") {
+        "verification_failed" => (Some(O::Completed), V::Rejected),
+        "cancelled" => (Some(O::Cancelled), V::Unknown),
+        "interrupted" => (Some(O::Interrupted), V::Unknown),
+        "failed" => (Some(O::Failed), V::Unknown),
+        "result_ready" => (Some(O::Completed), V::Pending),
+        _ => (outcome, V::Pending),
+    };
+    let finalization = match text(&run["finalizationState"], "kind") {
+        "failed" => F::Failed,
+        "unknown" => F::Unknown,
+        "completed" => F::Completed,
+        _ => F::Pending,
+    };
+    crate::vnext::projection::semantic(number, outcome, verification, finalization, T::None)
+        .1
+        .zh
 }
 fn pr_number(s: &str) -> Option<u64> {
     static PR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -219,7 +229,9 @@ impl Worker {
                     target_title,
                     outcome: match kind {
                         "failed" | "partial" | "needs_review" => kind,
-                        "result_ready" => "needs_review",
+                        "result_ready" | "completed" | "run_settled" | "session_ended" => {
+                            "needs_review"
+                        }
                         _ => "succeeded",
                     }
                     .into(),
@@ -433,24 +445,17 @@ impl QuietFeedProjector<'_> {
                 }
                 (k, _) => k,
             };
+            let summary = legacy_summary(doc["number"].as_u64().ok_or(())?, kind, p);
             let body = [
                 a.body.as_str(),
                 text(p, "summary"),
                 text(p, "failureSummary"),
                 text(p, "blockReason"),
                 text(&p["delivery"], "summary"),
-                text(p, "phase"),
-                status,
             ]
             .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if kind == "run_dispatched" {
-                    text(&doc, "goal")
-                } else {
-                    kind
-                }
-            });
+            .find(|s| !s.trim().is_empty() && *s != kind && *s != status && *s != text(p, "phase"))
+            .unwrap_or(&summary);
             let session_id = p["sessionId"].as_str().map(str::to_owned);
             let worker = Worker {
                 matter_id: Some(id.into()),
@@ -592,7 +597,8 @@ impl QuietFeedProjector<'_> {
                 .as_str()
                 .or_else(|| plan["result"]["summary"].as_str())
                 .or_else(|| plan["summary"].as_str())
-                .unwrap_or(&s.phase);
+                .filter(|body| !body.trim().is_empty() && *body != s.phase && *body != s.status)
+                .unwrap_or(&s.title);
             let (rank, payload) = worker.payload(&s.status, body, None);
             out.push(item(
                 format!("session:{}:{at}", s.session_id),
@@ -625,4 +631,19 @@ fn milestones_require_the_exact_committed_reply() {
     doc["candidateReview"]["phase"] = "accepted".into();
     doc["status"] = "cancelled".into();
     assert!(review_milestone(&doc, &reply).is_none());
+}
+
+#[test]
+fn missing_executor_or_phase_never_invents_a_success() {
+    let run = json!({"phase":"completed","provider":"codex-looking-name","hostStatus":"verification_failed"});
+    assert_eq!(executor(&run).display_name, "Worker");
+    assert_eq!(legacy_summary(58, "failed", &run), "#58 核对未通过");
+    assert_eq!(
+        legacy_summary(58, "run_settled", &json!({})),
+        "#58 执行结果待对账"
+    );
+    assert_eq!(
+        legacy_summary(58, "completed", &json!({})),
+        "#58 执行结束，待核对"
+    );
 }

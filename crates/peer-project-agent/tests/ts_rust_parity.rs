@@ -1,9 +1,9 @@
 use peer_project_agent::{
-    BotProfileStore, ConversationSearchDocument, ConversationSearchIndex, CreateBotProfile,
-    InteractiveResultStore, MemoryItem, PublishInteractiveRequest, STALL_WINDOW_MS,
-    SameCauseAssessment, StallAssessment, WatchSessionFacts, assess_same_cause, assess_stall,
-    build_cleanup_expected_digest, collect_conversation_search_documents, memory_conflict_decision,
-    normalize_user_upload, stable_failure_class,
+    ConversationSearchDocument, ConversationSearchIndex, InteractiveResultStore, MemoryItem,
+    PublishInteractiveRequest, STALL_WINDOW_MS, SameCauseAssessment, StallAssessment,
+    WatchSessionFacts, assess_same_cause, assess_stall, build_cleanup_expected_digest,
+    collect_conversation_search_documents, memory_conflict_decision, normalize_user_upload,
+    stable_failure_class,
 };
 use peer_protocol::interactive_result::{
     InteractiveAvailability, InteractiveOwner, InteractiveResultReference, InteractiveResultSource,
@@ -24,18 +24,30 @@ fn golden(raw: &str) -> Value {
 fn ts_rust_parity_interactive_results_cross_read_write_and_cleanup() {
     let dir = tempdir().unwrap();
     let data_home = dir.path();
-    let ws_id = "ws-parity-1";
-    let conv_id = "conv-parity-1";
-
-    BotProfileStore::new(data_home)
-        .create(&CreateBotProfile {
-            workspace_id: ws_id,
-            display_name: "Parity Bot",
-            agent_conversation_id: conv_id,
-            managed: false,
-            avatar_salt: "ws-parity-1",
-        })
+    let checkout = tempdir().unwrap();
+    let host = peer_project_agent::NativeProjectHost::new(data_home, "parity", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(checkout.path(), Some("Parity Bot"))
         .unwrap();
+    let ws_id = entry.workspace_id.as_str();
+    let logical = host.logical_main(&profile).unwrap();
+    let conv_id = logical.as_str();
+    // Keep the original TS payload, content digest and receipts. Only its
+    // owner coordinates are rebound to this isolated live registration.
+    let operation = |w: &str, l: &str| {
+        peer_protocol::interactive_result::interactive_json_digest(
+            &json!([{"workspaceId":w,"conversationId":l},"conv-worker-ts","call-ts-pub-1"]),
+        )
+        .unwrap()
+    };
+    let scoped = |raw: &str| {
+        raw.replace("ws-parity-1", ws_id)
+            .replace("conv-parity-1", conv_id)
+            .replace(
+                &operation("ws-parity-1", "conv-parity-1"),
+                &operation(ws_id, conv_id),
+            )
+    };
 
     let store = InteractiveResultStore::new(data_home);
     let owner = InteractiveOwner {
@@ -96,9 +108,9 @@ fn ts_rust_parity_interactive_results_cross_read_write_and_cleanup() {
         .join("interactive-results/store.sqlite");
     rusqlite::Connection::open(database)
         .unwrap()
-        .execute_batch(include_str!("fixtures/legacy/publication.sql"))
+        .execute_batch(&scoped(include_str!("fixtures/legacy/publication.sql")))
         .unwrap();
-    let ts_write = golden(include_str!("fixtures/legacy/publication.json"));
+    let ts_write = golden(&scoped(include_str!("fixtures/legacy/publication.json")));
     let ts_ref: InteractiveResultReference =
         serde_json::from_value(ts_write["reference"].clone()).unwrap();
     let rust_read_ts = read_interactive_result(data_home, &ts_ref).unwrap();

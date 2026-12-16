@@ -12,6 +12,11 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
+pub(crate) fn non_chat_delivery(id: &str) -> bool {
+    matches!(id, "suppressed" | "silent") || id.starts_with("digest:")
+}
+pub(crate) mod logical;
+pub use logical::LogicalInputTurn;
 mod external_control;
 #[cfg(test)]
 mod external_failure_tests;
@@ -135,7 +140,6 @@ pub struct AgentTurnOutcome {
     pub spawned_session_ids: Vec<String>,
     pub(crate) messaged_session_ids: Vec<String>,
     pub(crate) coordination_event_ids: Vec<String>,
-    pub(crate) matter_wake_pending: bool,
     pub matter_changes: Vec<Value>,
     pub tool_calls: usize,
     pub evidenced_results: Vec<String>,
@@ -154,10 +158,6 @@ impl AgentTurnOutcome {
 
     pub fn has_in_thread_failure_card(&self) -> bool {
         self.failure_card_in_thread
-    }
-
-    pub fn has_pending_matter_wake(&self) -> bool {
-        self.matter_wake_pending
     }
 }
 
@@ -394,6 +394,14 @@ impl ProjectAgentRunner {
 
     /// Override ACP wall-clock turn timeout and idle-without-event timeout
     /// (primarily for deterministic fast tests).
+    pub fn acp_task_deadline(&self) -> std::time::Duration {
+        self.acp_turn_timeout
+            .lock()
+            .ok()
+            .and_then(|v| *v)
+            .unwrap_or(std::time::Duration::from_secs(85))
+            .min(std::time::Duration::from_secs(85))
+    }
     pub fn set_acp_turn_timeouts(
         &self,
         turn_timeout: Option<std::time::Duration>,
@@ -431,10 +439,8 @@ impl ProjectAgentRunner {
             .ok()
             .and_then(|slot| slot.clone())
             .is_some_and(|factory| factory(workspace).supports_project_creation_review());
-        let main_conversation_id = BotProfileStore::new(&self.data_home)
-            .read(workspace)
-            .and_then(|profile| profile.agent_conversation_id)
-            .unwrap_or_default();
+        let main_conversation_id =
+            global_tools::registered_main(&self.data_home, workspace).unwrap_or_default();
         let routine_hooks = self
             .routine_hooks
             .lock()
@@ -654,7 +660,7 @@ impl ProjectAgentRunner {
         }
     }
 
-    fn set_activity_phase(
+    pub(crate) fn set_activity_phase(
         &self,
         workspace_id: &str,
         phase: &str,
@@ -972,6 +978,22 @@ impl ProjectAgentRunner {
             meta["inputAutoRetryHeld"] = json!(true);
         }
         let at = now_iso();
+        if let Some(t) = logical::current(ctx.conversation_id) {
+            if http_status.is_some() {
+                let _=t.private(&json!({"kind":"execution_progress","id":format!("provider-failure-{}",ctx.turn_id),"turnId":ctx.turn_id,"diagnostic":meta}));
+            }
+            t.model_rejected.store(
+                code == "model_http_rejected"
+                    && matches!(
+                        http_status,
+                        Some(400 | 401 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504)
+                    ),
+                Ordering::Release,
+            );
+            return TurnEndKind::Failed {
+                code: code.to_owned(),
+            };
+        }
         let card = ctx.conv_store.append_message_idempotent(
             ctx.conversation_id,
             &json!({
@@ -1061,7 +1083,7 @@ impl Drop for TrialGuard<'_> {
     }
 }
 
-fn has_durable_matter_wake(events: &[Value]) -> bool {
+fn retired_outbox_input(events: &[Value]) -> bool {
     events
         .iter()
         .any(|event| event["matterOutboxId"].is_number())
@@ -1074,11 +1096,7 @@ fn should_settle_quiet_wake_empty_response(
     total_tool_calls: usize,
     wake_events: &[Value],
 ) -> bool {
-    if turn_kind != "wake"
-        || error_code != "model_empty_response"
-        || cancelled
-        || has_durable_matter_wake(wake_events)
-    {
+    if turn_kind != "wake" || error_code != "model_empty_response" || cancelled {
         return false;
     }
     if total_tool_calls > 0 {
@@ -2572,6 +2590,12 @@ impl ProjectAgentRunner {
                                 return Err(ModelError::new("native_capability_inventory_changed"));
                             }
                         }
+                        if memory.matter.is_some() {
+                            logical::current(conversation_id)
+                                .ok_or_else(|| ModelError::new("MATTER_CONTEXT_UNAVAILABLE"))?
+                                .check()
+                                .map_err(|_| ModelError::new("MATTER_CONTEXT_UNAVAILABLE"))?;
+                        }
                         if let Some(id) = memory.matter.as_deref()
                             && crate::matter::MatterService::new(&self.data_home)
                                 .safe_item(workspace_id, id)
@@ -2927,22 +2951,29 @@ impl ProjectAgentRunner {
         } else {
             json!({"memoryFree":false,"memoryEpoch":memory.epoch,"refs":memory.memory_refs})
         };
-        conv_store
-            .append_message_idempotent(
-                conversation_id,
-                &json!({
-                    "id": compact_id,
-                    "role": "user",
-                    "content": summary,
-                    "createdAt": at,
-                    "_compaction": marker,
-                    "meta":{"compactionSource":source},
-                }),
-                &at,
-                None,
+        if let Some(t) = logical::current(conversation_id) {
+            t.private(
+                &json!({"id":compact_id,"kind":"context_compaction","turnId":t.turn,"createdAt":at,
+                "_compaction":marker,"meta":{"compactionSource":source}}),
             )
             .map_err(|_| ModelError::new("compaction_marker_unsettled"))?;
-
+        } else {
+            conv_store
+                .append_message_idempotent(
+                    conversation_id,
+                    &json!({
+                        "id": compact_id,
+                        "role": "user",
+                        "content": summary,
+                        "createdAt": at,
+                        "_compaction": marker,
+                        "meta":{"compactionSource":source},
+                    }),
+                    &at,
+                    None,
+                )
+                .map_err(|_| ModelError::new("compaction_marker_unsettled"))?;
+        }
         *compaction_epoch = next_epoch;
         live_messages.drain(compact.clone());
         committed_ids.drain(compact);
@@ -3134,10 +3165,16 @@ impl ProjectAgentRunner {
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let conv_store = ConversationStore::new(&self.data_home);
+        let logical = logical::current(opts.conversation_id);
         let current_input_anchors: Vec<String> = opts
             .user_inputs
             .iter()
-            .map(|input| format!("input-{}", input.input_id))
+            .map(|input| {
+                logical.as_ref().map_or_else(
+                    || format!("input-{}", input.input_id),
+                    |t| t.input_ref.clone(),
+                )
+            })
             .collect();
         let wake_event_ids = if opts.kind == "wake" && opts.user_inputs.is_empty() {
             crate::inbox::wake_event_ids(opts.wake_events).unwrap_or_default()
@@ -3193,6 +3230,7 @@ impl ProjectAgentRunner {
         };
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let runtime = NativeConversationRuntime::new(&self.data_home, access)
+            .with_foreground_session(logical.as_ref().map(|t| t.session.clone()))
             .with_capability_overrides(overrides);
         let intake_digest = crate::sha256_json(&json!({
             "kind":opts.kind, "anchors":current_input_anchors, "events":wake_event_ids,
@@ -3201,6 +3239,15 @@ impl ProjectAgentRunner {
         let mut recovered_approval = None;
         let turn_id = match if cancel.is_cancelled() {
             None
+        } else if let Some(t) = &logical {
+            direct_recovery::surrendered(
+                &t.session,
+                &runtime,
+                opts,
+                model,
+                &current_input_anchors,
+                &host_epoch,
+            )?
         } else {
             direct_recovery::observe_previous(
                 &conv_store,
@@ -3247,7 +3294,6 @@ impl ProjectAgentRunner {
                     spawned_session_ids: vec![],
                     messaged_session_ids: vec![],
                     coordination_event_ids: vec![],
-                    matter_wake_pending: false,
                     matter_changes: vec![],
                     tool_calls: 0,
                     evidenced_results: Vec::new(),
@@ -3258,6 +3304,7 @@ impl ProjectAgentRunner {
                     halt_foreground: false,
                 });
             }
+            None if logical.is_some() => logical.as_ref().unwrap().turn.clone(),
             None => match (opts.kind, opts.user_inputs, retry_attempt) {
                 ("user", [input], Some((_, token))) => {
                     user_attempt_turn_id(opts.conversation_id, &input.input_id, Some(token))
@@ -3273,23 +3320,23 @@ impl ProjectAgentRunner {
             &current_input_anchors,
         )
         .map_err(ProjectError::code)?;
-        let conversation_metadata = conv_store
-            .read_metadata(opts.conversation_id)
-            .ok()
-            .and_then(|snapshot| snapshot.metadata);
+        let conversation_metadata = if logical.is_some() {
+            Some(json!({"role":"project_agent","workspaceId":opts.workspace_id}))
+        } else {
+            conv_store
+                .read_metadata(opts.conversation_id)
+                .ok()
+                .and_then(|snapshot| snapshot.metadata)
+        };
         let owned_conversation = conversation_metadata
             .as_ref()
             .filter(|meta| meta["workspaceId"] == opts.workspace_id);
-        let thread = owned_conversation
-            .filter(|meta| meta["role"] == "matter_thread")
-            .map(|_| opts.conversation_id.to_owned());
+        let bound = logical.as_ref().and_then(|t| t.task.as_ref());
+        let thread = bound.map(|(id, _)| id.clone());
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let matter_context = thread
-            .as_deref()
-            .map(|id| {
-                matter
-                    .turn_context(opts.workspace_id, id)
-                    .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
+        let matter_context = bound
+            .map(|(id, brief)| {
+                crate::vnext::input::task_context(&self.data_home, opts.workspace_id, id, *brief)
             })
             .transpose()?;
         let requested = opts
@@ -3326,13 +3373,18 @@ impl ProjectAgentRunner {
         let admission = if cancel.is_cancelled() {
             Ok(None)
         } else if direct_reissue.is_some() {
-            let snapshot = conv_store.read_committed_message(
-                opts.conversation_id,
-                &direct_recovery::intake_id(&turn_id),
-            )?;
-            let identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity> = snapshot
-                .history
-                .messages
+            let messages = if let Some(t) = &logical {
+                vec![t.private_intake(&intake_digest)?]
+            } else {
+                conv_store
+                    .read_committed_message(
+                        opts.conversation_id,
+                        &direct_recovery::intake_id(&turn_id),
+                    )?
+                    .history
+                    .messages
+            };
+            let identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity> = messages
                 .iter()
                 .find_map(|m| m.get("runtimeIdentity"))
                 .cloned()
@@ -3415,7 +3467,8 @@ impl ProjectAgentRunner {
                         let content =
                             "代理熔断保护生效中，暂时无法处理这条消息。请稍后再试，或点击重试。";
                         let at = now_iso();
-                        let card = conv_store.append_message_idempotent(
+                        let card = logical::record(
+                            &conv_store,
                             opts.conversation_id,
                             &json!({
                                 "id": format!("{turn_id}-card"),
@@ -3460,7 +3513,6 @@ impl ProjectAgentRunner {
                         spawned_session_ids: vec![],
                         messaged_session_ids: vec![],
                         coordination_event_ids: vec![],
-                        matter_wake_pending: false,
                         matter_changes: vec![],
                         tool_calls: 0,
                         evidenced_results: Vec::new(),
@@ -3481,7 +3533,7 @@ impl ProjectAgentRunner {
         let mut activity_preview_budget = PreviewBudget::default();
         let conv_dir = self.data_home.join("conversations");
         let conv_file = conv_dir.join(format!("{}.jsonl", opts.conversation_id));
-        if !conv_file.exists() && conversation_metadata.is_some() {
+        if logical.is_none() && !conv_file.exists() && conversation_metadata.is_some() {
             let _ = std::fs::create_dir_all(&conv_dir);
             let _ = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -3497,7 +3549,15 @@ impl ProjectAgentRunner {
             .map(|input| input.input_id.as_str())
             .collect();
         // Queue receipts for deferred inputs cannot enter this turn's context.
-        let selected = if history_allowed {
+        let mut selected = if let Some(t) = &logical {
+            history::logical_history(
+                t,
+                &current_input_anchors,
+                opts.user_inputs,
+                &intake_digest,
+                global,
+            )?
+        } else if history_allowed {
             history::read_turn_history(
                 &conv_store,
                 opts.conversation_id,
@@ -3514,27 +3574,29 @@ impl ProjectAgentRunner {
         } else {
             history::TurnHistory::new(opts.user_inputs)
         };
+        if opts.kind == "user"
+            && let Some(t) = &logical
+            && let Some(row) = t.previous_slice()?
+        {
+            selected.yielded_trace = selected.project_yielded_trace(&row);
+            selected.yield_row = Some(row);
+        }
         let quote_scope = selected.quoted_messages.resolve(
             &self.supervisor,
             opts.workspace_id,
             opts.conversation_id,
             history_allowed
-                && owned_conversation.is_some_and(|meta| {
-                    matches!(
-                        meta["role"].as_str(),
-                        Some("project_agent" | "matter_thread")
-                    )
-                }),
+                && owned_conversation
+                    .is_some_and(|meta| matches!(meta["role"].as_str(), Some("project_agent"))),
         );
         let mut valid_user_ids = selected.user_ids;
         let answered_user_ids = selected.answered_ids;
         let mut prior_report_fact_keys = selected.report_keys;
         let mut user_anchor_candidates = selected.users;
-        for inp in opts.user_inputs {
-            let anchor_id = format!("input-{}", inp.input_id);
+        for (inp, anchor_id) in opts.user_inputs.iter().zip(&current_input_anchors) {
             if valid_user_ids.insert(anchor_id.clone()) {
                 user_anchor_candidates.push(UserAnchorCandidate {
-                    message_id: anchor_id,
+                    message_id: anchor_id.clone(),
                     input_id: Some(inp.input_id.clone()),
                     text: inp.text.clone(),
                 });
@@ -3625,9 +3687,13 @@ impl ProjectAgentRunner {
 
         let supervisor = Arc::clone(&self.supervisor);
         let workspace = opts.workspace_id.to_owned();
-        let sessions = read_context("roster", move || supervisor.list_sessions(&workspace))
-            .await
-            .unwrap_or_default();
+        let sessions = if thread.is_some() {
+            Vec::new()
+        } else {
+            read_context("roster", move || supervisor.list_sessions(&workspace))
+                .await
+                .unwrap_or_default()
+        };
         let unanswered_wake_anchors: Vec<String> = if opts.kind == "wake" {
             let wake_sids: HashSet<&str> = opts
                 .wake_events
@@ -3659,12 +3725,7 @@ impl ProjectAgentRunner {
             Vec::new()
         };
 
-        let visible_activity = opts.kind == "user"
-            || !unanswered_wake_anchors.is_empty()
-            || opts
-                .wake_events
-                .iter()
-                .any(crate::matter::is_candidate_review_wake);
+        let visible_activity = opts.kind == "user" || !unanswered_wake_anchors.is_empty();
         if visible_activity {
             let activity_reply_to = if opts.kind == "user" {
                 current_input_anchors.clone()
@@ -3721,7 +3782,8 @@ impl ProjectAgentRunner {
         } else {
             Vec::new()
         };
-        let memory_enabled = crate::memory::proposal::available(&initial_memory);
+        let memory_enabled =
+            thread.is_none() && crate::memory::proposal::available(&initial_memory);
         let mut unreported_anchor_sessions = Vec::new();
         for s in &sessions {
             if s.status != "result_ready" {
@@ -3754,16 +3816,48 @@ impl ProjectAgentRunner {
             .await
             .unwrap_or_default()
         };
-        let retry_continuity = read_retry_continuity_in(
-            Some(&self.data_home),
-            Some(opts.workspace_id),
-            &selected.retry_rows,
-            &current_input_anchors,
-            Some(&turn_id),
-        );
+        let interrupted = match &logical {
+            Some(t) if opts.kind == "user" => t.previous_interruption()?.filter(|row| {
+                row["meta"]["userStopped"] != true
+                    || row["meta"]["stoppedRoute"] == json!(model.checkpoint_route())
+            }),
+            _ => None,
+        };
+        let explicit_retry_turn = interrupted
+            .as_ref()
+            .and_then(|m| m["turnId"].as_str())
+            .or(explicit_retry_turn);
+        let retry_continuity = if let Some(row) = &interrupted {
+            read_retry_continuity_in(
+                None,
+                None,
+                std::slice::from_ref(row),
+                &current_input_anchors,
+                Some(&turn_id),
+            )
+        } else {
+            read_retry_continuity_in(
+                Some(&self.data_home),
+                Some(opts.workspace_id),
+                &selected.retry_rows,
+                &current_input_anchors,
+                Some(&turn_id),
+            )
+        };
 
         let has_yielded_slice = yielded.is_some();
         let yield_count = yielded.map_or(0, |(_, count)| count);
+        let private_checkpoint = if let (Some(t), Some(previous)) = (&logical, explicit_retry_turn)
+            && opts.kind == "wake"
+        {
+            t.background_checkpoint(previous)?
+        } else {
+            selected
+                .yield_row
+                .as_ref()
+                .or(interrupted.as_ref())
+                .and_then(|m| serde_json::from_value(m["providerCheckpoint"].clone()).ok())
+        };
         let resumed = (|| {
             let previous = if let Some((previous, _)) = yielded {
                 previous
@@ -3779,8 +3873,11 @@ impl ProjectAgentRunner {
                 explicit_retry_turn
                     .filter(|target| !wake_event_ids.is_empty() && !target.is_empty())?
             };
-            let checkpoint =
-                read_provider_checkpoint(&self.data_home, opts.workspace_id, previous)?;
+            let checkpoint = if logical.is_some() {
+                private_checkpoint?
+            } else {
+                read_provider_checkpoint(&self.data_home, opts.workspace_id, previous)?
+            };
             if !checkpoint.matches(model, opts.conversation_id, &current_input_anchors)
                 || checkpoint.wake_event_ids != wake_event_ids
             {
@@ -3912,9 +4009,10 @@ impl ProjectAgentRunner {
                 has_working_context,
                 has_agent_messages: !agent_messages.is_empty(),
                 has_peer_bots: false,
-                has_legacy_matters: thread.is_some(),
+                has_legacy_matters: false,
                 wants_unbound_session: crate::matter::tools::explicitly_without_matter(&user_text),
-                wants_legacy_matter: crate::skill_packs::user_requests_legacy_matter(&user_text),
+                wants_legacy_matter: thread.is_none()
+                    && crate::skill_packs::user_requests_legacy_matter(&user_text),
                 wants_browser: crate::skill_packs::user_requests_browser(&user_text)
                     || attached_turn.is_some(),
             };
@@ -3994,7 +4092,18 @@ impl ProjectAgentRunner {
             let conversation = opts.conversation_id.to_owned();
             let workspace = opts.workspace_path.to_owned();
             let anchors = current_input_anchors.clone();
+            let scoped = thread.is_some();
             tokio::task::spawn_blocking(move || {
+                if scoped {
+                    return LoadedBotHistory {
+                        continuity_summary: None,
+                        continuity_memory_free: false,
+                        continuity_refs: Vec::new(),
+                        compaction_epoch: 0,
+                        committed_message_ids: Vec::new(),
+                        live_messages: Vec::new(),
+                    };
+                }
                 if !selected.foreign_runtime {
                     return load_bot_history(&home, &ws, &conversation, &msgs);
                 }
@@ -4152,7 +4261,7 @@ impl ProjectAgentRunner {
             .collect();
         let context_id = format!(
             "{}:{}:{}",
-            opts.conversation_id,
+            thread.as_deref().unwrap_or(opts.conversation_id),
             model.provider(),
             model.model_id()
         );
@@ -4167,6 +4276,7 @@ impl ProjectAgentRunner {
             .iter()
             .any(|input| input.surface == "remote");
         let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
+            let include_memory = include_memory && thread.is_none();
             let prior = self.context_tracker.prior(&context_id, epoch);
             crate::system_context::assemble_thread_context(
                 &ProjectAgentContextInput {
@@ -4182,7 +4292,11 @@ impl ProjectAgentRunner {
                     omitted_memories: if include_memory { omitted_memories } else { 0 },
                     memories: if include_memory { &memories } else { &[] },
                     sessions: if group_context { &[] } else { &sessions },
-                    objectives: if group_context { &[] } else { &objectives },
+                    objectives: if group_context || thread.is_some() {
+                        &[]
+                    } else {
+                        &objectives
+                    },
                     current_input_anchors: &current_input_anchors,
                     wake_events: opts.wake_events,
                     continuity_summary: continuity,
@@ -4247,7 +4361,7 @@ impl ProjectAgentRunner {
             compaction_epoch,
             continuity_memory_free,
         );
-        let catalog = if group_context {
+        let catalog = if group_context || thread.is_some() {
             Value::Null
         } else {
             matter
@@ -4280,6 +4394,7 @@ impl ProjectAgentRunner {
         };
 
         let turn_state = Arc::new(Mutex::new(TurnExecutionState {
+            logical: logical.clone(),
             workspace_id: opts.workspace_id.to_owned(),
             workspace_path: opts.workspace_path.to_path_buf(),
             conversation_id: opts.conversation_id.to_owned(),
@@ -4315,14 +4430,6 @@ impl ProjectAgentRunner {
                 .map(str::to_owned)
                 .collect(),
             wake_reports: Arc::new(wake_reports),
-            matter_review_wake_ids: opts
-                .wake_events
-                .iter()
-                .filter(|event| event["payload"]["candidateReview"].is_object())
-                .filter_map(|event| event["eventId"].as_str())
-                .filter(|id| coordination_event_ids.iter().any(|seen| seen == *id))
-                .map(str::to_owned)
-                .collect(),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
             memory_inputs: opts
@@ -4339,7 +4446,15 @@ impl ProjectAgentRunner {
                         && isolated.is_none()
                         && thread.is_none()
                 })
-                .filter_map(|i| Some((crate::input_message_id(&i.input_id).ok()?, i.text.clone())))
+                .filter_map(|i| {
+                    Some((
+                        logical
+                            .as_ref()
+                            .map(|t| t.input_ref.clone())
+                            .or_else(|| crate::input_message_id(&i.input_id).ok())?,
+                        i.text.clone(),
+                    ))
+                })
                 .collect(),
             learned_refs: Vec::new(),
             learned_anchors: HashSet::new(),
@@ -4458,10 +4573,10 @@ impl ProjectAgentRunner {
                 .iter()
                 .all(|input| matches!(input.surface.as_str(), "desktop" | "tui" | "quick_chat"))
             && direct_reissue.is_none()
-            && let Some(main_conversation_id) = profile
-                .as_ref()
-                .and_then(|profile| profile.agent_conversation_id.clone())
-            && (main_conversation_id == opts.conversation_id || thread.is_some())
+            && logical.as_ref().is_some_and(|t| t.task.is_none())
+            && let Some(main_conversation_id) =
+                global_tools::registered_main(&self.data_home, opts.workspace_id)
+            && main_conversation_id == opts.conversation_id
         {
             providers.push(Box::new(global_tools::GlobalTools {
                 home: self.data_home.clone(),
@@ -4478,6 +4593,7 @@ impl ProjectAgentRunner {
         }
         let pending_approval = Arc::new(Mutex::new(None));
         let mut permission = direct_recovery::ContinuationPermission {
+            logical: logical.clone(),
             port: permission_port,
             pending: Arc::clone(&pending_approval),
         };
@@ -4543,6 +4659,17 @@ impl ProjectAgentRunner {
             }
             if group_context {
                 capabilities.push("local.interaction.request_user_input".into());
+            }
+            if thread.is_some() {
+                // The bound review command is filtered again at dispatch. Creation,
+                // arbitrary patches and unscoped dossier tools remain unavailable.
+                let review = "local.matter.update_matter";
+                if registered_project_tools.iter().any(|id| id == review)
+                    && !capabilities.iter().any(|id| id == review)
+                {
+                    capabilities.push(review.into());
+                }
+                capabilities.retain(|id| crate::matter::tools::bound_capability(id));
             }
             capabilities
         };
@@ -5168,6 +5295,9 @@ impl ProjectAgentRunner {
                     .command_preview
                     .as_deref()
                     .or(trace.target_summary.as_deref());
+                if let Some(t) = &logical {
+                    t.check()?;
+                }
                 self.record_activity_tool_start(
                     opts.workspace_id,
                     &call_id,
@@ -5275,7 +5405,8 @@ impl ProjectAgentRunner {
                     }
                     Ok(receipt) => {
                         let handoff = if let Some((facts, receipt)) = receipt {
-                            conv_store.append_message_idempotent(
+                            logical::record(
+                                &conv_store,
                                 opts.conversation_id,
                                 &json!({
                                     "id":handoff_id,
@@ -5744,7 +5875,7 @@ impl ProjectAgentRunner {
                 if decision != ProgressDecision::Continue {
                     row["diagnostic"] = progress.diagnostic();
                 }
-                conv_store.append_message_idempotent(opts.conversation_id, &row, &at, None)?;
+                logical::record(&conv_store, opts.conversation_id, &row, &at, None)?;
                 pending_progress_reminder = decision == ProgressDecision::Remind;
                 if decision == ProgressDecision::Stalled {
                     final_end = self.record_turn_failure_with_detail(
@@ -5994,7 +6125,7 @@ impl ProjectAgentRunner {
                 message_id: msg_id.clone(),
             };
             if visible_activity {
-                if msg_id == "suppressed" || msg_id == "silent" || msg_id.starts_with("digest:") {
+                if non_chat_delivery(&msg_id) {
                     self.dispose_activity(opts.workspace_id);
                 } else {
                     self.set_activity_phase(opts.workspace_id, "done", None, true);
@@ -6158,7 +6289,8 @@ impl ProjectAgentRunner {
 
         // Persist durable hidden agent_turn process record for diagnostics and replay.
         let finished_at = now_iso();
-        if matches!(final_end, TurnEndKind::UserStopped) && !observed_projects {
+        if logical.is_none() && matches!(final_end, TurnEndKind::UserStopped) && !observed_projects
+        {
             let raw_partial = if !live_partial.is_empty() {
                 live_partial
             } else {
@@ -6216,11 +6348,15 @@ impl ProjectAgentRunner {
             TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen => "error",
             TurnEndKind::Preempted => "preempted",
             TurnEndKind::UserStopped => "stopped",
-            TurnEndKind::Yielded if cooperative_yield => "yielded",
+            TurnEndKind::Yielded
+                if cooperative_yield || (opts.kind == "wake" && logical.is_some()) =>
+            {
+                "yielded"
+            }
             _ => "done",
         };
         let quiet_summary = (matches!(&final_end, TurnEndKind::QuietSettled { .. })
-            || matches!(&final_end,TurnEndKind::ReplyCommitted{message_id} if message_id=="silent"))
+            || matches!(&final_end,TurnEndKind::ReplyCommitted{message_id} if non_chat_delivery(message_id)))
         .then(|| {
             crate::quiet_feed::summarize(
                 &rounds_record,
@@ -6252,31 +6388,32 @@ impl ProjectAgentRunner {
         if !model_trace.spans.is_empty() {
             diagnostic_timing["modelSpans"] = json!(model_trace.spans);
         }
-        let trace_offloaded = self
-            .supervisor
-            .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
-                write_agent_turn_trace(
-                    &self.data_home,
-                    opts.workspace_id,
-                    &turn_id,
-                    &rounds_record,
-                    &public_updates,
-                    &diagnostic_timing,
-                    provider_checkpoint
-                        .as_ref()
-                        .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
-                )
-            })
-            .unwrap_or_else(|| {
-                rounds_record.clear();
-                public_updates.clear();
-                false
-            });
+        let trace_offloaded = logical.is_none()
+            && self
+                .supervisor
+                .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
+                    write_agent_turn_trace(
+                        &self.data_home,
+                        opts.workspace_id,
+                        &turn_id,
+                        &rounds_record,
+                        &public_updates,
+                        &diagnostic_timing,
+                        provider_checkpoint
+                            .as_ref()
+                            .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    rounds_record.clear();
+                    public_updates.clear();
+                    false
+                });
         if !trace_offloaded && !coordination_sources.is_empty() {
             rounds_record.clear();
             public_updates.clear();
         }
-        if outcome_label == "yielded" && !trace_offloaded {
+        if outcome_label == "yielded" && !trace_offloaded && logical.is_none() {
             final_end =
                 self.record_turn_failure(&failure_ctx, "yield_checkpoint_write_failed", cancel);
             diagnostic_timing["outcome"] =
@@ -6335,7 +6472,7 @@ impl ProjectAgentRunner {
                 prior.previous_turn_id.clone(),
             ));
         }
-        if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield {
+        if outcome_label == "yielded" {
             meta["yieldCount"] = json!(yield_count + 1);
         }
         if let Some(previous) = resumed_from {
@@ -6370,30 +6507,6 @@ impl ProjectAgentRunner {
                 meta["wakeEventIds"] = json!(markers);
             }
         }
-        let matter_wake = thread.is_some() && opts.kind == "wake";
-        if matter_wake {
-            if cancel.is_cancelled()
-                || !matches!(
-                    final_end,
-                    TurnEndKind::ReplyCommitted { .. }
-                        | TurnEndKind::QuietSettled { .. }
-                        | TurnEndKind::AwaitingChildren { .. }
-                )
-            {
-                coordination_event_ids.clear();
-            }
-            let committed_candidate_reply = matches!(&final_end, TurnEndKind::ReplyCommitted { message_id }
-                if message_id.starts_with("reply-"));
-            let wake_markers: Vec<_> = coordination_event_ids
-                .iter()
-                .filter(|id| {
-                    !committed_candidate_reply || !snapshot.matter_review_wake_ids.contains(id)
-                })
-                .collect();
-            if !wake_markers.is_empty() {
-                meta["matterWakeEventIds"] = json!(wake_markers);
-            }
-        }
         let mut agent_turn_msg = json!({
             "id": turn_id,
             "role": "assistant",
@@ -6425,37 +6538,62 @@ impl ProjectAgentRunner {
         }
         // A durable transcript append can block the foreground reactor while it
         // flushes to disk, delaying the model connection's cancellation cleanup.
-        let bus_parent = isolated
-            .filter(|ctx| ctx.bus_origin.is_some())
-            .and_then(|_| profile.as_ref()?.agent_conversation_id.clone())
-            .filter(|id| {
-                owned_conversation.is_some_and(|meta| {
-                    meta["role"] == "bus_delivery" && meta["parentConversationId"] == *id
-                })
-            });
-        let recorded = {
+        let recorded = if let Some(t) = &logical {
+            let interrupted = opts.kind == "user"
+                && matches!(&final_end,TurnEndKind::Failed{code} if code=="model_stream_incomplete");
+            if interrupted
+                || (matches!(opts.kind, "wake" | "user")
+                    && t.model_rejected.load(Ordering::Acquire))
+            {
+                agent_turn_msg["meta"][if interrupted {
+                    "streamInterrupted"
+                } else {
+                    "modelRejected"
+                }] = json!(true);
+                if let Some(checkpoint) = provider_checkpoint.as_ref()
+                    && checkpoint.canonical_messages().is_some()
+                    && serde_json::to_vec(checkpoint)
+                        .is_ok_and(|bytes| bytes.len() as u64 <= provider_checkpoint::MAX_BYTES)
+                    && agent_turn_msg["rounds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|r| r["toolCalls"].as_array().into_iter().flatten())
+                        .all(|c| {
+                            matches!(
+                                c["capabilityId"].as_str(),
+                                Some("local.delegation.get_session" | "local.file.read")
+                            ) && c["dispatchOutcome"] != "unknown"
+                        })
+                {
+                    agent_turn_msg["providerCheckpoint"] = json!(checkpoint);
+                }
+            }
+            if cooperative_yield && outcome_label == "yielded" {
+                agent_turn_msg["providerCheckpoint"] = json!(provider_checkpoint);
+            }
+            if matches!(final_end, TurnEndKind::UserStopped) {
+                agent_turn_msg["meta"]["userStopped"] = json!(true);
+                agent_turn_msg["meta"]["stoppedRoute"] = json!(model.checkpoint_route());
+            }
+            if let TurnEndKind::AwaitingChildren { session_ids } = &final_end {
+                agent_turn_msg["meta"]["waitingChildren"] = json!(session_ids);
+            }
+            t.private(&agent_turn_msg)?;
+            true
+        } else {
             let home = self.data_home.clone();
             let conversation = opts.conversation_id.to_owned();
             let at = finished_at.clone();
             tokio::task::spawn_blocking(move || {
                 let store = ConversationStore::new(&home);
-                let committed = store
+                store
                     .append_message_idempotent(&conversation, &agent_turn_msg, &at, None)
-                    .is_ok();
-                if committed && let Some(parent) = bus_parent {
-                    crate::quiet_feed::publish_bus_summary(&store, &parent, &agent_turn_msg, &at);
-                }
-                committed
+                    .is_ok()
             })
             .await
             .unwrap_or(false)
         };
-        if matter_wake && !recorded {
-            coordination_event_ids.clear();
-        }
-        let matter_wake_pending = matter_wake
-            && coordination_event_ids.is_empty()
-            && has_durable_matter_wake(opts.wake_events);
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield && !recorded {
             final_end = self.record_turn_failure(&failure_ctx, "yield_record_write_failed", cancel);
             self.set_activity_phase(
@@ -6549,7 +6687,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: snapshot.spawned_session_ids,
             messaged_session_ids: snapshot.messaged_session_ids,
             coordination_event_ids,
-            matter_wake_pending,
             matter_changes: snapshot.matter_changes,
             tool_calls: total_tool_calls,
             evidenced_results,
@@ -7467,18 +7604,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_response_does_not_observe_a_matter_outbox_event_after_tools() {
+    fn old_outbox_events_are_ineligible_for_background_admission() {
         for kind in ["matter_run_accepted", "matter_run_gate_settled"] {
-            let events = [json!({"kind": kind, "matterOutboxId": 1})];
-            for tool_calls in [0, 1] {
-                assert!(!should_settle_quiet_wake_empty_response(
-                    "wake",
-                    "model_empty_response",
-                    false,
-                    tool_calls,
-                    &events,
-                ));
-            }
+            assert!(retired_outbox_input(&[
+                json!({"kind":kind,"matterOutboxId":1})
+            ]));
         }
     }
 }

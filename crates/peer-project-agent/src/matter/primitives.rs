@@ -179,7 +179,7 @@ impl MatterService {
             .ok_or_else(invalid)?
             .to_owned();
         let run_id = run_id_for(request.operation_id);
-        let session_id = format!("s-{run_id}");
+        let session_id = run_id.clone();
         let files = MatterFiles::new(&self.home);
         let spec = render_spec(&request, frozen.delivery());
         let written = files.write_spec(&matter_id, 1, &spec).map_err(file_error)?;
@@ -213,12 +213,12 @@ impl MatterService {
             .map_err(file_error)?;
         self.with_doc(scope, &matter_id, |tx, doc| {
             activate_run(doc, &run_id)?;
-            tx.link_run(
-                &matter_id,
-                &session_id,
-                0,
-                &run_document(execution_mode, "running", "running", &session_id, &run_id),
-            )?;
+            tx.link_run(&matter_id, &session_id, 0, &{
+                let mut row =
+                    run_document(execution_mode, "running", "running", &session_id, &run_id);
+                row["executionContract"] = json!(frozen);
+                row
+            })?;
             Ok(())
         })?;
         self.append_event(
@@ -550,7 +550,21 @@ impl MatterService {
                 false
             };
             if is_run_message {
-                payload["resume"] = json!(!stale);
+                let parked =
+                    kind == "reply" && !stale && doc["waiting"]["releasedToken"].is_number();
+                if parked {
+                    if !matches!(role, "owner" | "parent_bot") {
+                        return Err(invalid());
+                    }
+                    tx.answer_parked_question(
+                        id,
+                        active.ok_or_else(invalid)?,
+                        &target.as_ref().ok_or_else(invalid)?.event_id,
+                        operation,
+                        body,
+                    )?;
+                }
+                payload["resume"] = json!(!stale && !parked);
                 if stale {
                     run_id = target.as_ref().and_then(|target| target.run_id.clone());
                     payload["staleRunReply"] = json!(true);
@@ -659,31 +673,9 @@ impl MatterService {
                 }
                 doc["status"] = json!("in_progress");
                 doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
-                if let Some(run) = &run_id {
-                    let mut meta = self.meta(id, run);
-                    let session = meta["sessionId"].as_str().unwrap_or(run).to_owned();
-                    let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
-                    let fact = tx.run_by_identity(id, run, Some(&session))?;
-                    let is_unknown = meta["unknownOutcome"] == true
-                        || fact.as_ref().is_some_and(|fact| fact["state"] == "unknown");
-                    if !is_unknown {
-                        meta["closed"] = json!(false);
-                        let epoch = fact
-                            .as_ref()
-                            .and_then(|fact| fact["followUpEpoch"].as_u64())
-                            .or_else(|| meta["epoch"].as_u64())
-                            .unwrap_or(0);
-                        let mut fact = fact.unwrap_or_else(|| {
-                            run_document(&mode, "running", "running", &session, run)
-                        });
-                        fact["state"] = json!("running");
-                        fact["hostStatus"] = json!("running");
-                        tx.link_run(id, &session, epoch, &fact)?;
-                        MatterFiles::new(&self.home)
-                            .write_run_meta(id, run, &meta.to_string())
-                            .map_err(file_error)?;
-                    }
-                }
+                // A revision request is intent only. It cannot reopen a settled
+                // execution, claim a reservation, or erase an unknown outcome.
+                // Only the authorized follow-up preparation can publish a successor.
             }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
@@ -692,7 +684,7 @@ impl MatterService {
         if appended {
             self.mirror_event(id, &event);
         }
-        if kind == "question" {
+        if kind == "question" && !event.blocking {
             self.note_parent_attention(
                 scope,
                 id,
@@ -1049,21 +1041,6 @@ impl MatterService {
             return Err(MatterError::Rejected("MATTER_EVIDENCE_REQUIRED"));
         }
         let run_id = self.active_run_id(scope, id)?;
-        let cancelled_run = if outcome == "cancelled" {
-            run_id.as_deref().map(|rid| {
-                let meta = self.meta(id, rid);
-                let session_id = meta["sessionId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(rid)
-                    .to_owned();
-                let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
-                let epoch = meta["epoch"].as_u64().unwrap_or(0);
-                (rid, session_id, mode, epoch)
-            })
-        } else {
-            None
-        };
         let delivered = doc["status"] == "delivered" || doc["lifecycleState"] == "done";
         if delivered && !(matter_cancel && cleanup) {
             return Err(MatterError::Rejected("ALREADY_TERMINAL"));
@@ -1097,8 +1074,8 @@ impl MatterService {
                     doc.as_object_mut()
                         .ok_or_else(invalid)?
                         .remove("activeRunId");
-                    if let Some((run_id, session_id, mode, epoch)) = cancelled_run.as_ref() {
-                        link_cancelled_run(tx, id, session_id, *epoch, mode, run_id, summary)?;
+                    if let Some(active) = run_id.as_deref() {
+                        tx.detach_settled_run(id, active)?;
                     }
                 }
                 Ok(())
@@ -1250,7 +1227,7 @@ impl MatterService {
             self.release_active_lease(scope, id, Some(previous));
         }
         let run_id = format!("h{}", &crate::sha256_hex(operation.as_bytes())[..20]);
-        let session_id = format!("s-{run_id}");
+        let session_id = run_id.clone();
         let files = MatterFiles::new(&self.home);
         let written = files
             .write_run_brief(id, &run_id, brief)
@@ -1970,10 +1947,9 @@ impl MatterService {
                 "",
                 json!({"wakeKind": wake_kind, "runId": run_id}),
             )?;
-            tx.enqueue(
+            tx.notify_task(
                 id,
                 &activity.activity_id,
-                "wake_matter_thread",
                 &json!({"sessionId": run_id, "wakeKind": wake_kind}),
             )?;
             Ok(())
@@ -2208,6 +2184,7 @@ impl MatterService {
                     worker_model_selection: Value::Null,
                 },
                 RunBinding {
+                    requested_contract: Some(contract.get().clone()),
                     matter_id: matter_id.clone(),
                     operation_id: request.operation_id.to_owned(),
                     brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),
@@ -2297,7 +2274,6 @@ impl MatterService {
         let prior = plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or_default();
-        let prior_status = crate::supervisor::derive_session_status(&plan);
         let prior_unknown = self.read(scope, |read| {
             let Some(read) = read else {
                 return Ok(false);
@@ -2311,9 +2287,10 @@ impl MatterService {
         if prior_unknown || self.meta(matter_id, &run_id)["unknownOutcome"] == true {
             return Err(MatterError::Rejected("RUN_CLOSED"));
         }
-        let binding =
+        let mut binding =
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
+        binding.operation_id = format!("followup:{matter_id}:{event_id}");
         let mut text = format!(
             "{}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree.",
             event.body
@@ -2359,52 +2336,20 @@ impl MatterService {
                 .find_plan_by_session(scope, next_session)
                 .ok_or(MatterStoreError::NotFound)?;
             self.with_doc(scope, matter_id, |tx, doc| {
-                // Retire the replaced prior epoch atomically with linking its
-                // successor so execution_admitted never sees two active writers.
-                match tx.run(matter_id, &run_id, prior) {
-                    Ok(mut previous) => {
-                        if previous["state"] == "unknown" {
-                            return Err(MatterError::Rejected("RUN_CLOSED"));
-                        }
-                        if !matches!(previous["state"].as_str(), Some("settled" | "cancelled")) {
-                            let settled_at = now();
-                            previous["state"] = json!("settled");
-                            if matches!(
-                                prior_status.as_str(),
-                                "result_ready" | "accepted" | "failed" | "cancelled" | "superseded"
-                            ) {
-                                previous["hostStatus"] = json!(prior_status);
-                            } else if next_session != &run_id {
-                                previous["hostStatus"] = json!("superseded");
-                            }
-                            if previous.get("endedAt").is_none_or(Value::is_null) {
-                                previous["endedAt"] = json!(settled_at);
-                            }
-                            previous["updatedAt"] = json!(settled_at);
-                            tx.link_run(matter_id, &run_id, prior, &previous)?;
-                        }
-                        tx.release_settled_run_lease(matter_id, &run_id, prior, now_ms())?;
-                    }
-                    Err(MatterStoreError::NotFound) => {}
-                    Err(error) => return Err(error.into()),
+                // A follow-up cannot settle the previous execution or manufacture
+                // a stop receipt. Both are preconditions of the preparation CAS.
+                if tx.run(matter_id, &run_id, prior)?["state"] != "settled" {
+                    return Err(MatterError::Rejected("RUN_CLOSED"));
                 }
-                tx.link_run(
-                    matter_id,
-                    next_session,
-                    next_epoch,
-                    &super::execution::run_fact(
-                        &next_plan,
-                        summary,
-                        next_plan["delegationOrigin"]["matterExecutionMode"]
-                            .as_str()
-                            .ok_or_else(invalid)?,
-                        next_plan["delegationOrigin"]["matterBriefRevision"]
-                            .as_u64()
-                            .ok_or_else(invalid)?,
-                    ),
-                )?;
-                if doc["activeRunId"] == run_id {
-                    activate_run(doc, next_session)?;
+                let reserved = tx.run(matter_id, next_session, next_epoch)?;
+                if !next_plan["checkpointRun"].is_string()
+                    || reserved["runId"] != next_plan["checkpointRun"]
+                    || reserved["planId"] != next_plan["planId"]
+                {
+                    return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
+                }
+                if doc["activeRunId"] == reserved["runId"] {
+                    activate_run(doc, reserved["runId"].as_str().ok_or_else(invalid)?)?;
                 }
                 Ok(())
             })?;
@@ -2597,8 +2542,20 @@ impl MatterService {
             if doc["status"] != "delivered"
                 && doc["lifecycleState"] != "done"
                 && let Some(run_id) = self.active_run_id(scope, &id)?
+                && self.stop_active_run_if_live(
+                    supervisor,
+                    scope,
+                    &id,
+                    &run_id,
+                    summary,
+                    holds_lease,
+                )
+                && self.store.read(scope, |read| {
+                    read.ok_or(MatterStoreError::NotFound)?
+                        .reservation_cancelled_at(&id, &run_id, expected + 1)
+                })?
             {
-                self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
+                resolved["expectedRevision"] = json!(expected + 1);
             }
         }
         let retire_branch = fingerprint_override.as_ref().map(|_| force);
@@ -2690,6 +2647,18 @@ impl MatterService {
                         .is_some_and(|r| r["followUpEpoch"] != view["followUpEpoch"])
                 {
                     return Err(MatterError::Rejected("VERSION_CONFLICT"));
+                }
+                if runs
+                    .iter()
+                    .any(|r| r["sessionId"] == session && r["state"] == "queued")
+                {
+                    let worker = supervisor
+                        .cancel_bound_reservation(scope, &plan, operation, reason)
+                        .map_err(MatterError::RuntimeRejected)?;
+                    let current = self
+                        .store
+                        .read(scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(&id))?;
+                    return self.remember(scope,operation,&fingerprint,json!({"ok":true,"deduped":false,"scope":"run_only","matterId":id,"worker":worker,"stoppedLive":false,"cancelledRunId":run_id,"revision":current["revision"],"status":current["status"]}));
                 }
                 let worker = supervisor
                     .stop_worker(
@@ -2931,11 +2900,7 @@ impl MatterService {
             event_id: &started_id,
         };
         let mut started_row = None;
-        let previous_meta_epoch = previous
-            .as_deref()
-            .and_then(|previous_id| self.meta(matter_id, previous_id)["epoch"].as_u64());
         self.with_doc(scope, matter_id, |tx, doc| {
-            tx.freeze_contract(session_id, &json!(frozen))?;
             if previous.is_none() {
                 doc["initialExecutionContract"] = json!(frozen);
             }
@@ -2972,49 +2937,37 @@ impl MatterService {
                 doc["pendingHandoff"]["pack"] = pack.clone();
                 doc["pendingHandoff"]["next"] = json!(session_id);
                 doc["pendingHandoff"]["baseSha"] = json!(base_sha);
-                let prior_runs = Self::live_runs_for_session(tx, matter_id, previous_id)?;
-                if prior_runs.iter().any(|prior| prior["state"] == "unknown") {
-                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
-                }
-                let settled_at = now();
-                let settled_ms = now_ms();
-                let mut released_epochs = HashSet::new();
-                for mut prior in prior_runs {
-                    let prior_epoch = prior["followUpEpoch"].as_u64().unwrap_or_default();
-                    prior["state"] = json!("settled");
-                    prior["hostStatus"] = json!("cancelled");
-                    prior["phase"] = json!("cancelled");
-                    prior["updatedAt"] = json!(settled_at);
-                    if prior.get("endedAt").is_none_or(Value::is_null) {
-                        prior["endedAt"] = json!(settled_at);
-                    }
-                    tx.link_run(matter_id, previous_id, prior_epoch, &prior)?;
-                    tx.release_settled_run_lease(matter_id, previous_id, prior_epoch, settled_ms)?;
-                    released_epochs.insert(prior_epoch);
-                }
-                if let Some(meta_epoch) = previous_meta_epoch
-                    && !released_epochs.contains(&meta_epoch)
-                {
-                    tx.release_settled_run_lease(matter_id, previous_id, meta_epoch, settled_ms)?;
-                }
+                // Never infer a cancelled Worker from a handoff request.
+                // Only the terminal ledger can close the old execution.
+                tx.activate_prepared_successor(matter_id, previous_id, operation, session_id)?;
             }
-            let run = super::execution::run_fact(
+            let mut run = super::execution::run_fact(
                 plan,
                 summary,
                 execution_mode,
                 doc["briefRevision"].as_u64().unwrap_or(1),
             );
+            run["executionContract"] = json!(frozen);
             let epoch = meta["epoch"].as_u64().unwrap_or(0);
             if previous.is_some() && doc["candidateReview"]["candidate"].is_object() {
                 doc["candidateReview"]["phase"] =
                     json!(peer_protocol::project_matter::MatterReviewPhase::RevisionRequested);
             }
-            activate_run(doc, session_id)?;
+            let reserved = tx.run(matter_id, session_id, epoch)?;
+            let blocked = reserved["state"] == "blocked"
+                && plan["checkpointRun"].is_null()
+                && reserved["planId"] == plan["planId"]
+                && reserved["preparationAttempt"] == plan["preparationAttempt"];
+            if !blocked {
+                if reserved["state"] != "queued" || reserved["runId"] != plan["checkpointRun"] {
+                    return Err(MatterError::Rejected("handoff_conflict"));
+                }
+                activate_run(doc, reserved["runId"].as_str().ok_or_else(invalid)?)?;
+            }
             let started_exists = tx.matter_event(matter_id, &started_id)?.is_some();
-            if !started_exists {
+            if !blocked && !started_exists {
                 started_row = Some(tx.append_matter_event(matter_id, started.into())?);
             }
-            tx.link_run(matter_id, session_id, epoch, &run)?;
             super::execution::record_run_blocker(tx, matter_id, &run, None)?;
             if !started_exists && run["state"] == "blocked" {
                 let op = Operation {
@@ -3024,7 +2977,11 @@ impl MatterService {
                     memory_refs: &[],
                 };
                 let activity = op.record(tx, doc, "status_changed", "", run.clone())?;
-                self.enqueue_run_failure_receipt(tx, scope, doc, &activity, plan, &run)?;
+                tx.notify_task(
+                    matter_id,
+                    &activity.activity_id,
+                    &json!({"reason":"dispatch_blocked"}),
+                )?;
             }
             Ok(())
         })?;
@@ -3136,8 +3093,6 @@ fn event_digest(service: &MatterService, scope: &str, matter_id: &str) -> String
     text
 }
 
-impl MatterService {}
-
 pub(crate) fn admit_external_run(
     home: &Path,
     scope: &str,
@@ -3145,8 +3100,9 @@ pub(crate) fn admit_external_run(
     run_id: &str,
     worktree: &Path,
     base_sha: Option<&str>,
-    required_epoch: Option<u64>,
+    launch: Option<&peer_store::matter::v10::WorkerLaunch>,
 ) -> Result<Option<i64>> {
+    let required_epoch = launch.map(|p| p.epoch);
     if !valid_run_token(run_id) {
         return Ok(None);
     }
@@ -3173,14 +3129,15 @@ pub(crate) fn admit_external_run(
             .write_run_meta(matter_id, run_id, &meta.to_string())
             .map_err(file_error)
     };
-    if let Some(epoch) = required_epoch {
+    if let Some(proof) = launch {
+        let epoch = proof.epoch;
+        if proof.session != run_id || proof.matter != matter_id || proof.workspace != scope {
+            return Err(invalid());
+        }
         if meta["unknownOutcome"] == true {
             return Err(MatterError::Rejected("execution_outcome_unknown"));
         }
-        let lease =
-            service
-                .store
-                .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?;
+        let lease = service.store.claim_preflight_worker(proof, now_ms())?;
         if meta["externalSessionEpoch"].is_null()
             && (meta["externalSessionRef"].is_string() || meta["externalSessionAlive"] == true)
         {
@@ -3188,14 +3145,15 @@ pub(crate) fn admit_external_run(
             meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
         }
         meta["epoch"] = json!(epoch);
-        if let Err(error) = write_binding(&mut meta, Some(lease.fencing_token)) {
-            let _ = service
-                .store
-                .release_run_lease(scope, run_id, lease.fencing_token, now_ms());
-            return Err(error);
-        }
+        // Failure after claim leaves the execution fenced for reconciliation.
+        write_binding(&mut meta, Some(lease.fencing_token))?;
         return Ok(Some(lease.fencing_token));
     }
+    #[cfg(not(test))]
+    {
+        Err(MatterError::Rejected("LEASE_REQUIRED"))
+    }
+    #[cfg(test)]
     match service
         .store
         .acquire_run_lease(scope, matter_id, run_id, now_ms())
@@ -3240,7 +3198,7 @@ pub(crate) fn release_external_lease(
 }
 
 impl MatterService {
-    pub(super) fn close_external_session_meta(
+    pub(crate) fn close_external_session_meta(
         &self,
         matter: &str,
         session: &str,
@@ -3433,21 +3391,8 @@ impl MatterService {
             let versions = current_versions(&doc);
             let mut run = match tx.run(&id, &k.session_id, k.follow_up_epoch) {
                 Ok(run) => run,
-                Err(MatterStoreError::NotFound) => {
-                    if require_active(&doc).is_err() {
-                        return Ok(fence);
-                    }
-                    if !fence.fenced
-                        && (doc["activeRunId"] == k.session_id || doc["activeRunId"] == k.run_id)
-                    {
-                        doc.as_object_mut()
-                            .ok_or_else(invalid)?
-                            .remove("activeRunId");
-                        bump(&mut doc, true);
-                        tx.replace(&id, versions, &doc)?;
-                    }
-                    return Ok(fence);
-                }
+                // A stale epoch may fence its own orphan, never another run's slot.
+                Err(MatterStoreError::NotFound) => return Ok(fence),
                 Err(error) => return Err(error.into()),
             };
             let state = match (fence.disposition.as_str(), fence.fenced) {
@@ -3499,33 +3444,6 @@ impl MatterService {
             Ok(fence)
         })
     }
-}
-
-fn link_cancelled_run(
-    tx: &peer_store::matter::MatterWrite<'_>,
-    matter_id: &str,
-    session_id: &str,
-    epoch: u64,
-    mode: &str,
-    run_id: &str,
-    reason: &str,
-) -> Result<()> {
-    let mut run = match tx.run(matter_id, session_id, epoch) {
-        Ok(run) => run,
-        Err(MatterStoreError::NotFound) => {
-            run_document(mode, "cancelled", "cancelled", session_id, run_id)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if run["runId"].is_null() {
-        run["runId"] = json!(run_id);
-    }
-    run["state"] = json!("cancelled");
-    run["hostStatus"] = json!("cancelled");
-    run["endedAt"] = json!(now());
-    run["stopReason"] = json!(reason);
-    tx.link_run(matter_id, session_id, epoch, &run)?;
-    Ok(())
 }
 
 fn run_document(mode: &str, state: &str, host_status: &str, session: &str, run_id: &str) -> Value {
@@ -3682,7 +3600,7 @@ mod tests {
     #[test]
     fn dispatch_replays_the_same_fingerprint_and_conflicts_on_a_different_spec() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let first = dispatch(&service, "op-dispatch", "Full specification.\n");
         let mut changed = args("op-dispatch", "Full specification.\n");
         changed["deliveryContract"] = json!("conditional_fix");
@@ -3715,7 +3633,7 @@ mod tests {
     #[test]
     fn six_state_cycle_keeps_one_run() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(
             &service,
             "op-cycle",
@@ -3812,7 +3730,7 @@ mod tests {
     #[test]
     fn late_submit_during_cancel_settling_does_not_reopen() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-late", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let before = service
@@ -3855,7 +3773,7 @@ mod tests {
     #[test]
     fn resolve_without_a_report_stays_reviewable() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-evidence", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let current = service
@@ -3880,17 +3798,12 @@ mod tests {
     #[test]
     fn matter_read_projects_run_scalars_and_retains_full_ui_detail() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
-        let opened = dispatch(&service, "op-projection", "Short spec.\n");
+        let service = MatterService::fixture(home.path(), SCOPE);
+        let opened=service.create_user(SCOPE,"op-projection",parse(json!({"title":"Project run","goal":"Keep scalar summary","doneMeans":"Detail retained"})).unwrap()).unwrap().receipt;
         let matter = opened["matterId"].as_str().unwrap();
-        let session = format!("s-{}", opened["runId"].as_str().unwrap());
-        let mut run = run_document(
-            "write",
-            "running",
-            "running",
-            &session,
-            opened["runId"].as_str().unwrap(),
-        );
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut run = run_document("write", "running", "running", &session, &session);
+        run["deliveryContract"] = json!("research_report");
         run["deliveryBinding"] = json!({
             "worktreePath": "goal-plans/worktrees/plan/plan",
             "branch": "PeerAgent/task/example",
@@ -3912,9 +3825,9 @@ mod tests {
             .matter_read(SCOPE, &json!({"matterId":matter}))
             .unwrap();
         let summary = &read["activeRun"];
-        assert_eq!(read["activeRunId"], opened["runId"]);
+        assert_eq!(read["activeRunId"], session);
         assert_eq!(summary, &read["latestRun"]);
-        assert_eq!(summary["runId"], opened["runId"]);
+        assert_eq!(summary["runId"], session);
         assert_eq!(summary["sessionId"], session);
         assert_eq!(summary["state"], "running");
         assert_eq!(summary["engine"], "codex");
@@ -3931,57 +3844,92 @@ mod tests {
         }
         assert!(read.to_string().len() < 1800, "{read}");
         let detail = service.get(SCOPE, matter, &DetailPage::default()).unwrap();
-        assert_eq!(detail["runs"][0], run);
-
-        let mut legacy_run = run;
-        legacy_run.as_object_mut().unwrap().remove("runId");
+        for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
+            assert_eq!(detail["runs"][0][field], run[field]);
+        }
+        // A late rebind cannot replace frozen runtime metadata or fabricate a settled review.
+        let mut changed = run.clone();
+        changed["runtimeIdentity"]["model"] = json!("other-model");
         service
             .with_doc(SCOPE, matter, |tx, _| {
-                tx.link_run(matter, &session, 0, &legacy_run)?;
-                let review = "later-review";
-                tx.link_run(
-                    matter,
-                    review,
-                    0,
-                    &run_document(
-                        "read_only_review",
-                        "settled",
-                        "result_ready",
-                        review,
-                        review,
-                    ),
-                )?;
+                tx.link_run(matter, &session, 0, &changed)?;
                 Ok(())
             })
             .unwrap();
+        let review = "later-review";
+        assert!(
+            service
+                .with_doc(SCOPE, matter, |tx, _| {
+                    tx.link_run(
+                        matter,
+                        review,
+                        0,
+                        &run_document(
+                            "read_only_review",
+                            "settled",
+                            "result_ready",
+                            review,
+                            review,
+                        ),
+                    )?;
+                    Ok(())
+                })
+                .is_err()
+        );
         let read = service
             .matter_read(SCOPE, &json!({"matterId":matter}))
             .unwrap();
-        assert_eq!(read["activeRunId"], opened["runId"]);
+        assert_eq!(read["activeRunId"], session);
         assert_eq!(&read["activeRun"], summary);
-        assert_eq!(read["latestRun"]["runId"], "later-review");
+        let mut legacy = run;
+        legacy.as_object_mut().unwrap().remove("runId");
+        assert_eq!(
+            super::super::projection::summarize_run(&legacy)["runId"],
+            session
+        );
     }
 
     #[test]
     fn matter_read_keeps_only_the_latest_run_after_cancellation() {
         let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host.bind_workspace(repo.path(), None).unwrap();
+        let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
         let service = MatterService::new(home.path());
-        let opened = dispatch(&service, "op-cancel-summary", "Specification.\n");
+        let mut request = args("op-cancel-summary", "Specification.");
+        request["isolation"] = json!("none");
+        request["workspaceMode"] = json!("read_only");
+        let opened = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &LiveDispatch {
+                    scope,
+                    workspace: repo.path(),
+                    conversation_id: &host.logical_main(&profile).unwrap(),
+                    anchors: &[],
+                    holds_lease: true,
+                },
+                &request,
+            )
+            .unwrap();
         let matter = &opened["matterId"];
         service
-            .matter_resolve(
-                SCOPE,
-                &json!({"matterId":matter,"operationId":"op-cancel-summary-done",
-                    "expectedRevision":opened["revision"],"outcome":"cancelled","summary":"Stop."}),
+            .cancel_supervised(
+                host.supervisor(),
+                scope,
+                true,
+                &json!({"matterId":matter,"operationId":"op-cancel-summary-done","reason":"Stop."}),
             )
             .unwrap();
         let read = service
-            .matter_read(SCOPE, &json!({"matterId":matter}))
+            .matter_read(scope, &json!({"matterId":matter}))
             .unwrap();
         assert_eq!(read.get("activeRunId"), Some(&Value::Null));
         assert_eq!(read.get("activeRun"), Some(&Value::Null));
         assert_eq!(read["latestRun"]["runId"], opened["runId"]);
-        assert_eq!(read["latestRun"]["state"], "cancelled");
+        assert_eq!(read["latestRun"]["state"], "settled");
         assert_eq!(read["latestRun"]["hostStatus"], "cancelled");
         assert!(read["latestRun"]["endedAt"].is_string());
     }
@@ -3989,7 +3937,7 @@ mod tests {
     #[test]
     fn matter_list_uses_the_stored_update_clock_in_every_group() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         for (group, status, needs_you) in [
             ("active", "in_progress", false),
             ("needsYou", "in_progress", true),
@@ -4001,6 +3949,9 @@ mod tests {
             service
                 .with_doc(SCOPE, matter, |_, doc| {
                     doc["status"] = json!(status);
+                    if status == "delivered" {
+                        doc["delivery"] = json!({"summary":"Clock fixture","deliveredAt":now()});
+                    }
                     doc["needsYou"] = json!(needs_you);
                     Ok(())
                 })
@@ -4054,10 +4005,11 @@ mod tests {
         let (workspace, profile) = host.bind_workspace(repo.path(), None).unwrap();
         let scope = &workspace.workspace_id;
         host.ensure_lease(scope).unwrap();
-        let parent = profile.agent_conversation_id.unwrap();
+        let parent = host.logical_main(&profile).unwrap();
         let supervisor = host.supervisor();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {
+            host.ensure_lease(scope).unwrap();
             let mut request = args(scenario, "Specification.\n");
             request["isolation"] = json!("worktree");
             let opened = service
@@ -4072,7 +4024,7 @@ mod tests {
                     },
                     &request,
                 )
-                .unwrap();
+                .unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
             let matter = opened["matterId"].as_str().unwrap();
             let session = opened["runId"].as_str().unwrap();
             let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();
@@ -4129,27 +4081,27 @@ mod tests {
                     .cancel_supervised(supervisor, scope, true, &cancel)
                     .unwrap();
                 assert_eq!(kept_again["worktreeCleanup"]["reason"], "dirty_worktree");
-                // Simulate a cancellation written by the previous release.
-                // A more recent settled run must not replace its cleanup target.
-                service
-                    .with_doc(scope, matter, |tx, doc| {
-                        doc.as_object_mut().unwrap().remove("cancelledRunId");
-                        let review = "later-review";
-                        tx.link_run(
-                            matter,
-                            review,
-                            0,
-                            &run_document(
-                                "read_only_review",
-                                "settled",
-                                "result_ready",
+                // The later review cannot be invented by rebinding a terminal document.
+                let review = "later-review";
+                assert!(
+                    service
+                        .with_doc(scope, matter, |tx, _| {
+                            tx.link_run(
+                                matter,
                                 review,
-                                review,
-                            ),
-                        )?;
-                        Ok(())
-                    })
-                    .unwrap();
+                                0,
+                                &run_document(
+                                    "read_only_review",
+                                    "settled",
+                                    "result_ready",
+                                    review,
+                                    review,
+                                ),
+                            )?;
+                            Ok(())
+                        })
+                        .is_err()
+                );
                 cancel["operationId"] = json!("retry-with-force");
             } else if scenario == "orphan" {
                 let gitdir = std::fs::read_to_string(tree.join(".git")).unwrap();
@@ -4160,7 +4112,14 @@ mod tests {
                 } else {
                     json!(external.path().canonicalize().unwrap())
                 };
-                supervisor.save_plan_json(&plan).unwrap();
+                // Simulate storage corruption of the actual binding. A Worker checkpoint
+                // cannot replace the frozen worktree path.
+                let db = rusqlite::Connection::open(
+                    home.path().join(peer_store::matter::MATTER_DATABASE),
+                )
+                .unwrap();
+                assert_eq!(db.execute("UPDATE run_resources SET resource_json=json_set(resource_json,'$.deliveryBinding.worktreePath',?1) WHERE run_id=?2",
+                    rusqlite::params![plan["deliveryBinding"]["worktreePath"].as_str().unwrap(),session]).unwrap(),1);
             } else if scenario == "symlink" {
                 #[cfg(unix)]
                 {
@@ -4237,7 +4196,7 @@ mod tests {
     #[test]
     fn handoff_pack_is_a_pointer_and_the_brief_reads_back() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-hand", "Original specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let handed = service
@@ -4272,7 +4231,7 @@ mod tests {
     #[test]
     fn external_exit_synthesizes_the_report_and_a_dead_session_degrades() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-auto", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4317,7 +4276,7 @@ mod tests {
     #[test]
     fn expired_run_lease_does_not_release_unknown_claims() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-lease", "Specification.\n");
         let run = opened["runId"].as_str().unwrap();
         let token = opened["leaseToken"].as_i64().unwrap();
@@ -4373,19 +4332,22 @@ mod tests {
     #[test]
     fn latest_seq_matches_the_event_stream_after_every_step() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-seq", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         assert_latest_seq(&service, matter, 1);
-        let wakes = |service: &MatterService| {
-            service
-                .outbox(SCOPE)
-                .unwrap()
-                .into_iter()
-                .filter(|intent| intent.kind == "wake_matter_thread" && intent.state == "pending")
-                .count()
+        let mailbox = || {
+            let db = rusqlite::Connection::open_with_flags(
+                home.path().join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row("SELECT count(*) FROM worker_mailbox", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
         };
-        let before = wakes(&service);
+        let before = mailbox();
         service
             .matter_post(
                 SCOPE,
@@ -4393,7 +4355,7 @@ mod tests {
                 "worker",
             )
             .unwrap();
-        assert_eq!(wakes(&service), before);
+        assert_eq!(mailbox(), before);
         assert_latest_seq(&service, matter, 2);
         service
             .matter_post(
@@ -4402,7 +4364,11 @@ mod tests {
                 "worker",
             )
             .unwrap();
-        assert!(wakes(&service) > before);
+        // No Worker was admitted for this collaboration log. A question
+        // remains visible without manufacturing a runnable mailbox entry.
+        assert_eq!(mailbox(), before);
+        let log = service.collaboration_events(SCOPE, matter, 2, 50).unwrap();
+        assert_eq!(log["events"][0]["kind"], "question");
         assert_latest_seq(&service, matter, 3);
         service
             .matter_submit(
@@ -4441,7 +4407,7 @@ mod tests {
     #[test]
     fn report_and_spec_previews_are_opt_in_and_cut_on_utf8_boundaries() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-preview", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let prefix = "a".repeat(MATTER_PREVIEW_BYTES as usize - 1);
@@ -4489,7 +4455,7 @@ mod tests {
     #[test]
     fn report_and_spec_pages_reassemble_at_utf8_boundaries_and_end_at_eof() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let heading = format!(
             "deliveryContract: \"research_report\"\n{}\n\n# Ship the bus\n\nHand the full specification to the worker.\n\n",
             super::super::contract::REPORT_FORMAT
@@ -4569,7 +4535,7 @@ mod tests {
     #[test]
     fn report_versions_stay_immutable_and_the_latest_pointer_follows_the_newest_run() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-version", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4682,7 +4648,7 @@ mod tests {
     #[test]
     fn guarded_submission_retries_partial_write_and_rejects_stale_authority() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "guarded-submit", "Fixture specification.");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4802,7 +4768,7 @@ mod tests {
     #[test]
     fn bound_worker_spec_pages_reassemble_the_exact_registered_revision() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "bound-pages", &"设计🙂 fixture\n".repeat(4300));
         let matter = opened["matterId"].as_str().unwrap();
         let spec =
@@ -4851,71 +4817,92 @@ mod tests {
     #[test]
     fn external_stub_is_quarantined_and_submission_waits_for_protocol_success() {
         let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "owner", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(repo.path(), None).unwrap();
+        let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
         let service = MatterService::new(home.path());
-        let opened = dispatch(&service, "stub-check", "Spec.");
+        let opened=service.dispatch_supervised(host.supervisor(),&LiveDispatch{
+            scope,workspace:repo.path(),conversation_id:&host.logical_main(&profile).unwrap(),anchors:&["input".to_owned()],holds_lease:true
+        },&json!({"operationId":"stub-check","title":"Verify external report","goal":"Check the protocol","doneMeans":"Checked",
+            "deliveryContract":"research_report","specBody":"Spec.","isolation":"none"})).unwrap();
         let id = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
-        let token = opened["leaseToken"].as_i64().unwrap();
-        service
+        host.supervisor().promote_queued(scope, true).unwrap();
+        let plan = host.supervisor().find_plan_by_session(scope, run).unwrap();
+        let launch = service
             .store
-            .write(SCOPE, |tx| {
-                tx.link_run(
+            .read(scope, |r| {
+                r.unwrap().preflight_worker(
+                    profile.registration_id.as_deref().unwrap(),
                     id,
+                    plan["planId"].as_str().unwrap(),
                     run,
                     0,
-                    &run_document("write", "running", "running", run, run),
+                    1,
                 )
             })
             .unwrap();
-        let plan = json!({"sessionId":run,"delegationOrigin":{"matterId":id,"workspaceId":SCOPE}});
+        let token = admit_external_run(
+            home.path(),
+            scope,
+            id,
+            run,
+            repo.path(),
+            None,
+            Some(&launch),
+        )
+        .unwrap()
+        .unwrap();
         let mut stub = String::from("⚠ NOT_FOUND (code 404)");
         stub.push_str(&" ".repeat(59 - stub.len()));
         let publish =
-            |body: &str| auto_submit_external_bound(home.path(), &plan, body, Some((SCOPE, token)));
+            |body: &str| auto_submit_external_bound(home.path(), &plan, body, Some((scope, token)));
         assert!(matches!(
             publish(&stub),
             Err(MatterError::Rejected("error_stub_rejected"))
         ));
-        let host = crate::NativeProjectHost::new(home.path(), "owner", Some(1)).unwrap();
+        let other = crate::NativeProjectHost::new(home.path(), "other", Some(1)).unwrap();
         assert!(
             service
-                .read_isolated_output(&host, SCOPE, id, run, 0)
+                .read_isolated_output(&other, scope, id, run, 0)
                 .is_err()
         );
-        host.ensure_lease(SCOPE).unwrap();
+        host.ensure_lease(scope).unwrap();
         assert_eq!(
             service
-                .read_isolated_output(&host, SCOPE, id, run, 0)
+                .read_isolated_output(&host, scope, id, run, 0)
                 .unwrap()["body"],
             stub
         );
         assert!(
             service
-                .read_isolated_output(&host, SCOPE, "other", run, 0)
+                .read_isolated_output(&host, scope, "other", run, 0)
                 .is_err()
         );
         assert!(
             service
-                .read_isolated_output(&host, SCOPE, id, run, 1)
+                .read_isolated_output(&host, scope, id, run, 1)
                 .is_err()
         );
         let args = json!({"matterId":id,"runId":run,"operationId":"explicit-report","shortSummary":"Checked","reportBody":"Fixed HTTP 404. Evidence: route test passed."});
         assert_eq!(
             service
-                .stage_worker_delivery(SCOPE, &args, 0, token)
+                .stage_worker_delivery(scope, &args, 0, token)
                 .unwrap()["pending"],
             true
         );
         assert_eq!(
             service
-                .stage_worker_delivery(SCOPE, &args, 0, token)
+                .stage_worker_delivery(scope, &args, 0, token)
                 .unwrap()["deduped"],
             true
         );
         assert_eq!(
             service
                 .store
-                .max_artifact_version(SCOPE, id, "report", run)
+                .max_artifact_version(scope, id, "report", run)
                 .unwrap(),
             0
         );
@@ -4930,7 +4917,7 @@ mod tests {
         assert_eq!(
             service
                 .store
-                .max_artifact_version(SCOPE, id, "report", run)
+                .max_artifact_version(scope, id, "report", run)
                 .unwrap(),
             1
         );
@@ -4943,7 +4930,7 @@ mod tests {
     #[test]
     fn auto_submit_uses_supervisor_nested_scope_and_does_not_duplicate() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-canonical", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();

@@ -2,8 +2,6 @@
 use crate::now_iso;
 use peer_protocol::HostSurface;
 use serde::Serialize;
-use std::{path::Path, time::Duration};
-use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,78 +132,6 @@ pub fn account_admission_code(code: &str) -> Option<&'static str> {
     }
 }
 
-const ADMISSION_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(3),
-    Duration::from_secs(8),
-];
-
-pub(crate) struct AccountAdmissionHold {
-    pub input_id: String,
-    pub code: &'static str,
-    pub updated_at: String,
-    failures: usize,
-    retry_at: Option<Instant>,
-    source_revision: Option<String>,
-}
-
-impl AccountAdmissionHold {
-    pub fn failed(
-        previous: Option<&Self>,
-        input_id: &str,
-        code: &'static str,
-        home: &Path,
-    ) -> Self {
-        let failures = previous
-            .filter(|hold| hold.input_id == input_id && hold.code == code)
-            .map_or(1, |hold| hold.failures.saturating_add(1));
-        let retry_at = ADMISSION_BACKOFF
-            .get(failures - 1)
-            .map(|delay| Instant::now() + *delay);
-        Self {
-            input_id: input_id.to_owned(),
-            code,
-            updated_at: now_iso(),
-            failures,
-            retry_at,
-            source_revision: (retry_at.is_none())
-                .then(|| peer_store::usage_accounts::UsageAccounts::source_revision(home).ok())
-                .flatten(),
-        }
-    }
-
-    pub fn is_held(&self) -> bool {
-        self.retry_at.is_none()
-    }
-
-    pub fn ready(&self, home: &Path) -> bool {
-        if let Some(at) = self.retry_at {
-            return Instant::now() >= at;
-        }
-        match self.code {
-            "config_lock_busy" => peer_store::ModelConfigStore::new(home)
-                .begin(Duration::ZERO, None)
-                .and_then(|lock| lock.finish())
-                .is_ok(),
-            "account_db_busy" => {
-                use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-                let conn = Connection::open_with_flags(
-                    home.join("usage-accounts.sqlite"),
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                );
-                conn.and_then(|mut conn| {
-                    conn.busy_timeout(Duration::ZERO)?;
-                    conn.transaction_with_behavior(TransactionBehavior::Immediate)?
-                        .rollback()
-                })
-                .is_ok()
-            }
-            _ => peer_store::usage_accounts::UsageAccounts::source_revision(home)
-                .is_ok_and(|revision| self.source_revision.as_ref() != Some(&revision)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{should_stack_execution_failure_banner, stack_execution_failure_banner};
@@ -222,7 +148,6 @@ mod tests {
             spawned_session_ids: Vec::new(),
             messaged_session_ids: Vec::new(),
             coordination_event_ids: Vec::new(),
-            matter_wake_pending: false,
             matter_changes: Vec::new(),
             tool_calls: 0,
             evidenced_results: Vec::new(),

@@ -262,6 +262,14 @@ impl SessionSupervisor {
         };
         self.authorize_plan(&plan)?;
         let origin = &plan["delegationOrigin"];
+        if let Some(session) = origin["sessionId"].as_str()
+            && origin["matterId"].is_null()
+            && crate::matter::MatterService::new(&self.data_home)
+                .historical_session(req.workspace_id, session)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+        {
+            return Err(ProjectError::code("HISTORICAL_SESSION_READ_ONLY"));
+        }
         if origin["matterId"].is_string()
             && req.intent == "followup"
             && matter
@@ -312,6 +320,11 @@ impl SessionSupervisor {
             )
         ) {
             return Err(ProjectError::code("session_busy_settling"));
+        }
+        // Only a leased answer can resume a parked Worker. A direct session
+        // steer must not replace its pending question or reissue the episode.
+        if plan["checkpointRun"].is_string() && status == "waiting_agent" {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
         if req.intent == "answer" {
             if let Some(summary) = self.answer_coordination_locked(
@@ -387,26 +400,6 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_not_messageable"));
         }
-        // A blocking Matter question ends the external prompt. A reply is a
-        // new admission, never a steer of the already frozen attempt.
-        let epoch = if matter.is_some()
-            && status == "waiting_agent"
-            && super::external_worker::external(&plan)
-            && plan["delegationOrigin"]["matterWaitEventId"].is_string()
-        {
-            self.check_recovery_gates(&plan)?;
-            let next = epoch
-                .checked_add(1)
-                .ok_or_else(|| ProjectError::code("session_message_limit"))?;
-            let origin = &mut plan["delegationOrigin"];
-            origin["followUpEpoch"] = json!(next);
-            origin["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());
-            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
-            origin["matterWaitEventId"] = Value::Null;
-            next
-        } else {
-            epoch
-        };
         let conv_id = plan["conversationId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
@@ -501,16 +494,21 @@ impl SessionSupervisor {
                 .ok_or_else(|| ProjectError::code("session_message_limit"))?;
             let conv_id = &checkpoint.identity.conversation_id;
             let id = format!("worker-followup-{}-{next_epoch}", req.session_id);
-            self.append_session_input(
-                conv_id,
-                json!({
-                    "id": id, "role": "user", "kind": "user_followup",
-                    "senderRole": sender.role_str(),
-                    "senderKind": sender.kind_str(),
-                    "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
-                    "createdAt": at,
-                }),
-            )?;
+            let publish_input = || {
+                self.append_session_input(
+                    conv_id,
+                    json!({
+                        "id": id, "role": "user", "kind": "user_followup",
+                        "senderRole": sender.role_str(),
+                        "senderKind": sender.kind_str(),
+                        "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
+                        "createdAt": at,
+                    }),
+                )
+            };
+            if matter.is_none() {
+                publish_input()?;
+            }
             let previous = json!({
                 "epoch": epoch,
                 "previousStatus": status,
@@ -554,6 +552,8 @@ impl SessionSupervisor {
             origin["errorDetail"] = Value::Null;
             origin["independentVerifier"] = Value::Null;
             plan["resultAcceptance"] = Value::Null;
+            plan["workerResultRevision"] = Value::Null;
+            plan["workerResultAt"] = Value::Null;
             plan["manualConfirmations"] = Value::Null;
             plan["modelReviews"] = Value::Null;
             plan["criterionResults"] = Value::Null;
@@ -564,7 +564,13 @@ impl SessionSupervisor {
                 .expect("plan object")
                 .remove("matterResultGit");
             queue(&mut plan, &at);
-            self.write_plan(&plan)?;
+            if let Some(binding) = &matter {
+                plan["checkpointVersion"] = json!(0);
+                plan["preparationAttempt"] = json!(0);
+                self.prepare_worker_with(&mut plan, binding, publish_input)?;
+            } else {
+                self.write_plan(&plan)?;
+            }
             if let Some(worker_cid) = plan["delegationOrigin"]["workerConversationId"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -572,14 +578,16 @@ impl SessionSupervisor {
                 let _ = WorkingPlanStore::new(&self.data_home)
                     .archive_for_epoch(worker_cid, next_epoch, &at);
             }
-            self.emit_event(
-                req.workspace_id,
-                "session_resumed",
-                req.session_id,
-                json!({
-                    "planId": plan["planId"], "followUpEpoch": next_epoch,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    req.workspace_id,
+                    "session_resumed",
+                    req.session_id,
+                    json!({
+                        "planId": plan["planId"], "followUpEpoch": next_epoch,
+                    }),
+                );
+            }
             return Ok(outcome(self.summarize(&plan), "resumed_followup", None));
         }
 
@@ -651,7 +659,11 @@ impl SessionSupervisor {
                 .map(|binding| (binding, origin["requireIndependentVerifier"] == true)),
             handoff,
         )?;
-        self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        // The new reservation has already replaced the authoritative slot.
+        // A settled Worker checkpoint and its execution evidence stay frozen.
+        if !plan["checkpointRun"].is_string() {
+            self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        }
         Ok(outcome(
             successor,
             "started_fresh",

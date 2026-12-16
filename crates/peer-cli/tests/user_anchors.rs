@@ -5,7 +5,7 @@ mod test_model;
 
 use peer_project_agent::NativeProjectHost;
 use peer_runtime::CancellationToken;
-use peer_store::ToolProvenance;
+use peer_store::matter::MatterStore;
 use serde_json::json;
 use tempfile::tempdir;
 use test_model::*;
@@ -14,6 +14,7 @@ use test_model::*;
 async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Anchor fixture"))
@@ -58,6 +59,9 @@ async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn()
             )
         }),
     ]);
+    // Billing cannot block a foreground reply or delegated execution.
+    let ledger = home.path().join("usage/runtime-usage.sqlite");
+    std::fs::create_dir_all(&ledger).unwrap();
     let tick = host
         .tick(
             workspace_id,
@@ -68,23 +72,49 @@ async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn()
         )
         .await
         .unwrap();
-    assert_eq!(tick.wake_turns_run, 1);
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let anchor = db
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE input_id='raw'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    assert_eq!(
+        tick.wake_turns_run,
+        1,
+        "sessions {}, requests {}, anchor {}",
+        tick.sessions_executed,
+        server.requests.lock().unwrap().len(),
+        anchor
+    );
+    assert!(ledger.is_dir());
     let sessions = host.supervisor().list_sessions(workspace_id);
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].anchor_message_ids, ["input-raw"]);
+    assert_eq!(
+        sessions[0].anchor_message_ids.as_slice(),
+        std::slice::from_ref(&anchor)
+    );
     let reply = host
         .find_reply_for_input(workspace_id, "raw")
         .unwrap()
         .unwrap();
-    assert_eq!(reply["replyTo"], json!(["input-raw"]));
-    let cid = profile.agent_conversation_id.unwrap();
-    let history = host
-        .conversations()
-        .read_committed(&cid, None, 1024 * 1024)
-        .unwrap();
+    assert_eq!(reply["replyTo"], json!([anchor]));
+    let cid = host.logical_main(&profile).unwrap();
+    let history = db
+        .prepare(
+            "SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=?",
+        )
+        .unwrap()
+        .query_map([&cid], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str::<serde_json::Value>(&row.unwrap()).unwrap())
+        .collect::<Vec<_>>();
     let spawn = history
-        .history
-        .messages
         .iter()
         .flat_map(|m| m["segments"].as_array().into_iter().flatten())
         .find(|s| {
@@ -94,9 +124,26 @@ async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn()
         .expect("successful spawn in canonical history");
     assert_eq!(spawn["args"]["anchorMessageIds"], json!(["raw"]));
     let call = spawn["toolCallId"].as_str().unwrap();
-    let evidence = ToolProvenance::new(home.path())
-        .find_for_conversation(&cid, &[format!("tool-result://{call}")], None)
+    let evidence = MatterStore::new(home.path())
+        .with_registration(|home, w| {
+            peer_project_agent::BotProfileStore::new(home)
+                .read(w)
+                .filter(|p| p.is_active() && p.workspace_id == w)
+                .and_then(|p| p.registration_id)
+        })
+        .read(workspace_id, |tx| {
+            tx.unwrap()
+                .foreground_tool_steps(None, &[format!("tool-result://{call}")])
+        })
         .unwrap();
-    assert_eq!(evidence[0]["toolCallId"], call);
-    assert_eq!(evidence[0]["conversationId"], cid);
+    assert_eq!(evidence.len(), 1);
+    let (logical, _, _, step) = &evidence[0];
+    assert_eq!(logical, &cid);
+    assert!(
+        step["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["toolCallId"] == call && s["result"]["status"] == "success")
+    );
 }

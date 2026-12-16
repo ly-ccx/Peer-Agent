@@ -38,26 +38,7 @@ fn idle_matter_scale() {
             let opened=service.create_user(scope,&format!("create-{i}"),parse(json!({"title":format!("Review {i}"),"goal":"Check changes","doneMeans":"Tests pass"})).unwrap()).unwrap();
             ids.push(matter_id(&opened.receipt).unwrap().to_owned());
         }
-        service.store.write(scope,|tx|->Result<()>{
-            for (i,id) in ids.iter().enumerate(){
-                let session=format!("session-{i}");
-                let mut doc=tx.get(id)?;
-                let versions=current_versions(&doc);
-                doc["activeRunId"]=json!(session);
-                for epoch in 0..=u64::from(i==55){
-                    let revision=format!("revision-{epoch}");
-                    tx.link_run(id,&session,epoch,&json!({"sessionId":session,"role":"worker","executionMode":"write","state":"settled","hostStatus":if i==55{"result_ready"}else{"failed"},"followUpEpoch":epoch,"briefRevision":1,"resultRevision":revision}))?;
-                    if i!=55{continue}
-                    let key=format!("wake-{epoch}");
-                    tx.activity(id,&mut peer_store::matter::Activity{activity_id:key.clone(),seq:0,kind:"run_settled".into(),actor_kind:"host".into(),body:String::new(),payload:json!({}),operation_id:key.clone(),created_at:"2026-12-01T00:00:00Z".into()})?;
-                    tx.enqueue(id,&key,"wake_matter_thread",&json!({"wakeKind":"session_ended","status":"result_ready","sessionId":session,"followUpEpoch":epoch,"resultRevision":revision,"wakeRetry":{"exhausted":epoch==1,"attempts":3}}))?;
-                    tx.set_intent_state(tx.terminal_wake_id(id,&key)?,"pending",if epoch==1{"unknown"}else{"settled"})?;
-                    doc["candidateReview"]=json!({"phase":"review_failed","candidate":{"resultRevision":revision}});
-                }
-                tx.replace(id,versions,&doc)?;
-            }
-            Ok(())
-        }).unwrap();
+        // Unrelated historical goal-plan rows must never drive scheduler eligibility.
         let plans = home.path().join("goal-plans");
         fs::create_dir_all(&plans).unwrap();
         let mut index = String::new();
@@ -86,15 +67,14 @@ fn idle_matter_scale() {
         }
         let catalog = host.supervisor().projected_delegated_summaries();
         assert_eq!(catalog.len(), 250);
-        // Match pump_pass: the read connection has already been opened
+        // Warm the read connection: the read connection has already been opened
         // and used for the handoff probe. Full pump timings include this cost.
         let mut pass = MatterService::new(home.path());
         pass.store.begin_read_request().unwrap();
         pass.read(scope, |read| Ok(read.unwrap().pending_handoffs()?))
             .unwrap();
         let start = Instant::now();
-        pass.reconcile_active_activity(host.supervisor(), scope, None)
-            .unwrap();
+        assert!(!pass.has_work(scope));
         let elapsed = start.elapsed();
         println!("activity {elapsed:?}");
         assert!(elapsed < Duration::from_millis(5));
@@ -103,22 +83,12 @@ fn idle_matter_scale() {
             &host.supervisor().projected_delegated_summaries()
         ));
         let id = &ids[0];
-        host.ensure_matter_thread(scope, id).unwrap();
-        let at = "2026-12-01T00:00:00Z";
-        ConversationStore::new(home.path()).append_message_idempotent(id,
-            &json!({"id":"late-reply","kind":"agent_reply","role":"assistant","createdAt":at,"content":"done"}),at,None).unwrap();
-        service.pump(host.supervisor(), scope, main).unwrap();
-        let admitted = service
-            .read(scope, |read| {
-                Ok(read
-                    .unwrap()
-                    .activity_sources(None)?
-                    .into_iter()
-                    .filter(|row| row.1 > 0)
-                    .collect::<Vec<_>>())
-            })
+        host.assert_no_physical_task(scope, id).unwrap();
+        service
+            .reconcile_controls(host.supervisor(), scope)
             .unwrap();
-        assert_eq!(admitted, vec![(id.clone(), 1, 0, true)]);
+        host.assert_no_physical_task(scope, id).unwrap();
+        assert!(!service.has_work(scope));
         if count != 221 {
             continue;
         }

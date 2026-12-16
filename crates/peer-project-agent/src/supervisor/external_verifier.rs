@@ -89,16 +89,36 @@ impl SessionSupervisor {
             turn_id: run_id.to_owned(),
             attempt_id: run_id.to_owned(),
         };
-        let parent = self
+        let invalid = || ProjectError::code("verifier_parent_untrusted");
+        let locator = self
             .profiles
             .read_strict(workspace)?
-            .and_then(|profile| profile.agent_conversation_id)
-            .ok_or_else(|| ProjectError::code("conversation_unavailable"))?;
-        let parent_meta = self
-            .conversations
-            .read_metadata(&parent)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("conversation_unavailable"))?;
+            .filter(BotProfile::is_active)
+            .and_then(|p| p.agent_conversation_id)
+            .ok_or_else(invalid)?;
+        let parent_meta = peer_store::PolicyStore::new(&self.data_home)
+            .registered_bot_metadata(workspace, &locator)?
+            .ok_or_else(invalid)?;
+        let parent = parent_meta["id"].as_str().ok_or_else(invalid)?;
+        let current = self.read_plan(plan_id)?;
+        if origin["parentConversationId"] != parent
+            || current["delegationOrigin"]["workspaceId"] != workspace
+            || current["delegationOrigin"]["sessionId"] != origin["sessionId"]
+            || !origin["sessionId"].is_string()
+            || current["delegationOrigin"]["parentConversationId"] != parent
+            || current["delegationOrigin"]["followUpEpoch"] != origin["followUpEpoch"]
+            || current["deliveryBinding"] != plan["deliveryBinding"]
+            || !(verification::is_verifying_run(&current, run_id)
+                || (plan["reviewLease"] == run_id
+                    && peer_store::matter::MatterStore::new(&self.data_home)
+                        .read(workspace, |r| {
+                            r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                                .active_review(plan_id, run_id)
+                        })
+                        .unwrap_or(false)))
+        {
+            return Err(invalid());
+        }
         self.conversations.create_project_conversation(
             &NewProjectConversation {
                 id: Some(run_id),
@@ -106,7 +126,7 @@ impl SessionSupervisor {
                 workspace_id: workspace,
                 workspace_path: parent_meta["workspacePath"].as_str(),
                 role: "work_session",
-                parent_conversation_id: Some(&parent),
+                parent_conversation_id: Some(parent),
                 mode: "goal",
                 created_at: &now_iso(),
             },
@@ -146,6 +166,7 @@ impl SessionSupervisor {
             .with_worker_runtime(identity.clone(), workspace, None)
             .with_delegated_contract(DelegatedTaskContract {
                 session_id: run_id.to_owned(),
+                follow_up_epoch: origin["followUpEpoch"].as_u64().unwrap_or_default(),
                 plan_id: Some(plan_id.to_owned()),
                 read_only: true,
                 ..Default::default()
@@ -191,7 +212,7 @@ impl SessionSupervisor {
             .run(transport.run(
                 &bridge,
                 WorkerEpisode {
-                    tools: &mut tools,
+                    tools: Some(&mut tools),
                     identity,
                     transcript: HarnessTranscript::new(
                         &self.data_home,
@@ -226,6 +247,9 @@ impl SessionSupervisor {
         Box::pin(tools.finish()).await?;
         match operation.map_err(ProjectError::code)? {
             WorkerCompletion::Completed if authority() => {}
+            WorkerCompletion::Cancelled if plan["reviewLease"] == run_id => {
+                return Err(ProjectError::code("verifier_cancelled_and_closed"));
+            }
             WorkerCompletion::Cancelled => return Err(ProjectError::code("CANCELLED")),
             _ => return Err(ProjectError::code("verifier_engine_failed")),
         }

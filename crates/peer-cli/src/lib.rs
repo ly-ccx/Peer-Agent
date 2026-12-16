@@ -51,6 +51,7 @@ pub enum Command {
     DaemonHelp,
     Help,
     Doctor,
+    MigrateV10(Vec<String>),
     BotsJson {
         standalone: bool,
     },

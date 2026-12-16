@@ -80,16 +80,18 @@ impl MatterRead<'_> {
     }
 
     pub fn orphan_run_block(&self, id: &str) -> MatterStoreResult<Option<String>> {
-        Ok(self.db.query_row("SELECT CASE WHEN state IN ('unknown','stopping') OR json_extract(document,'$.hostStatus')='awaiting_outcome' THEN 'unknown_stop' ELSE 'active_run' END AS reason
-          FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND
-          (state NOT IN ('completed','cancelled','failed','succeeded','settled','stopped','accepted','rejected','superseded')
-           OR json_extract(document,'$.hostStatus') IN ('queued','preparing','running','finishing','verifying','awaiting_outcome','awaiting_approval','waiting_user'))
+        Ok(self.db.query_row("SELECT CASE WHEN state IN ('effect_unknown','stopping') THEN 'unknown_stop' ELSE 'active_run' END AS reason
+          FROM run_documents WHERE scope=?1 AND matter_id=?2 AND state!='settled'
           ORDER BY reason DESC LIMIT 1",params![self.scope,id],|r|r.get(0)).optional()?)
     }
-
-    pub fn has_other_wake(&self, id: &str) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM matter_outbox JOIN matters USING(matter_id)
-        WHERE scope=?1 AND matter_id=?2 AND kind='wake_matter_thread' AND state IN ('pending','dispatched') AND json_extract(payload_json,'$.wakeKind') IS NOT 'matter_orphaned_in_progress')",params![self.scope,id],|r|r.get(0))?)
+    pub fn has_pending_task_mail(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM worker_mailbox b JOIN matter_documents m USING(matter_id)
+         WHERE m.scope=? AND m.matter_id=? AND b.state IN ('pending','leased','unknown')",
+            )?
+            .exists(params![self.scope, id])?)
     }
 }
 
@@ -125,7 +127,7 @@ impl MatterWrite<'_> {
         answers: Option<&Value>,
         at: &str,
     ) -> MatterStoreResult<()> {
-        if status=="open" || self.db.execute("UPDATE decision_gates SET status=?4,answers_json=?5,updated_at=?6,version=version+1
+        if !matches!(status,"cancelled"|"superseded") || self.db.execute("UPDATE decision_gates SET status=?4,answers_json=?5,updated_at=?6,version=version+1
           WHERE scope=?1 AND matter_id=?2 AND gate_id=?3 AND status='open'",params![self.scope,id,gate,status,answers.map(encode).transpose()?,at])?!=1 {
            return Err(MatterStoreError::Invalid);
         }
@@ -181,18 +183,6 @@ impl MatterWrite<'_> {
             params![self.scope, id, epoch, revision, now],
         )? == 1)
     }
-
-    pub fn suppress_orphan_wake(
-        &self,
-        id: &str,
-        intent: i64,
-        reason: &str,
-    ) -> MatterStoreResult<()> {
-        self.db.execute("UPDATE matter_outbox SET state='settled',payload_json=json_set(payload_json,'$.suppressed',?4)
-          WHERE id=?3 AND matter_id=?2 AND state='pending' AND json_extract(payload_json,'$.wakeKind')='matter_orphaned_in_progress'
-          AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",params![self.scope,id,intent,reason])?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -221,6 +211,7 @@ mod tests {
             Err(MatterStoreError::Schema { .. })
         ));
         let tx = MatterWrite {
+            fence: None,
             read: read("ws", 8),
             hook: None,
         };
@@ -233,7 +224,7 @@ mod tests {
             2
         );
         assert!(tx.schedule_orphan("missing", 0, 45_000).is_err());
-        tx.create("m", document("test"))?;
+        tx.seed_legacy_row("m", document("test"))?;
         let q = json!([{"questionId":"q"}]);
         let create = |id| {
             tx.create_gate(
@@ -282,6 +273,7 @@ mod tests {
             if version >= 1 {
                 db.execute_batch(include_str!("schema.sql"))?;
                 let tx = MatterWrite {
+                    fence: None,
                     read: MatterRead {
                         db: &db,
                         scope: "ws",
@@ -289,7 +281,7 @@ mod tests {
                     },
                     hook: None,
                 };
-                tx.create("m", document("preserved"))?;
+                tx.seed_legacy_row("m", document("preserved"))?;
             }
             if version >= 2 {
                 db.execute_batch(include_str!("dossier.sql"))?;
@@ -308,7 +300,7 @@ mod tests {
             db.pragma_update(None, "user_version", version)?;
             drop(db);
             if version > 0 {
-                store.read("ws", |r| {
+                store.offline_read("ws", |r| {
                     let r = r.unwrap();
                     assert_eq!(r.version, version);
                     assert!(matches!(
@@ -324,7 +316,7 @@ mod tests {
                 db.execute_batch("CREATE TABLE matter_orphan_epochs (id INTEGER PRIMARY KEY);")?;
                 assert!(
                     store
-                        .write("ws", |_| Ok::<_, MatterStoreError>(()))
+                        .offline_write("ws", |_| Ok::<_, MatterStoreError>(()))
                         .is_err()
                 );
                 assert_eq!(check_version(&db)?, 7);
@@ -342,7 +334,7 @@ mod tests {
                 for _ in 0..3 {
                     scope.spawn(|| {
                         store
-                            .write("ws", |tx| {
+                            .offline_write("ws", |tx| {
                                 assert_eq!(tx.version, SCHEMA_VERSION);
                                 if version > 0 {
                                     assert_eq!(tx.get("m")?["title"], "preserved");

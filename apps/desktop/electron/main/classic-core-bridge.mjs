@@ -109,6 +109,7 @@ async function writeRuntimeInstance(client, method, params) {
 
 export function createClassicCoreBridge({
   getClient,
+  getOfflineCutover = () => null,
   computerUseHotkeyStatus = () => false,
   getLocalToolHost = () => null,
   broadcast: publish = null,
@@ -1707,6 +1708,7 @@ export function createClassicCoreBridge({
 
   return Object.freeze({
     isAvailable,
+    getOfflineCutover,
     isProjectBotHostActive,
     isProjectBotHostOwnedOrPending,
     isProjectBotWorkspaceOnline,
@@ -1851,6 +1853,13 @@ export function createClassicCoreBridge({
     projectBotListAttention,
     projectBotGet,
     projectBotListObligationGrants,
+    projectBotReadProjectionV1: params => requireClient().request('project.bot.readProjectionV1', params),
+    projectBotRetryAttempt: params => requireClient().request('project.bot.retryAttempt', params),
+    projectBotReopenFinalization: params => requireClient().request('project.bot.reopenFinalization', params),
+    projectBotAnswerDecisionGate: params => requireClient().request('project.bot.answerDecisionGate', params),
+    projectBotReconcileEffectUnknown: params => requireClient().request('project.bot.reconcileEffectUnknown', params),
+    projectBotResolveLegacyDeepLink: params => requireClient().request('project.bot.resolveLegacyDeepLink', params),
+    projectBotReadArchivedMatter: params => requireClient().request('project.bot.readArchivedMatter', params),
     projectBotReadConversation,
     projectBotReadQuietItemDetail,
     projectMatter,

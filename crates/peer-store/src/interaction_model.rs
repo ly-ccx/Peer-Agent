@@ -174,6 +174,38 @@ struct AppendBoundary {
     count: u64,
 }
 
+pub fn public_content_fragment(
+    row: &Value,
+    id: &str,
+    attachment_id: Option<&str>,
+    field: Option<&str>,
+    offset: usize,
+) -> Result<Option<Value>, StoreError> {
+    let text = match (attachment_id, field) {
+        (None, None) => row["content"].as_str().or_else(|| row["text"].as_str()),
+        (None, Some(field @ ("content" | "text"))) => row[field].as_str(),
+        (Some(attachment_id), Some(field @ ("text" | "dataUrl" | "url"))) => row["attachments"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == attachment_id))
+            .and_then(|row| row[field].as_str()),
+        _ => return Err(StoreError::InvalidInput),
+    }
+    .ok_or(StoreError::NotFound)?;
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        return Err(StoreError::InvalidInput);
+    }
+    let mut end = (offset + 32 * 1024).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    Ok(Some(serde_json::json!({
+        "messageId":id, "attachmentId":attachment_id, "field":field,
+        "byteOffset":offset, "nextByte":(end < text.len()).then_some(end),
+        "byteLength":text.len(), "text":&text[offset..end],
+    })))
+}
+
 fn invalid(_: rusqlite::Error) -> StoreError {
     StoreError::HistoryCorrupt
 }
@@ -744,29 +776,9 @@ impl InteractionReader<'_> {
             return Ok(None);
         };
         let row = self.read_public_record(id, position)?;
-        let text = match (attachment_id, field) {
-            (None, None) => row["content"].as_str().or_else(|| row["text"].as_str()),
-            (None, Some(field @ ("content" | "text"))) => row[field].as_str(),
-            (Some(attachment_id), Some(field @ ("text" | "dataUrl" | "url"))) => row["attachments"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|row| row["id"] == attachment_id))
-                .and_then(|row| row[field].as_str()),
-            _ => return Err(StoreError::InvalidInput),
-        }
-        .ok_or(StoreError::NotFound)?;
-        if offset > text.len() || !text.is_char_boundary(offset) {
-            return Err(StoreError::InvalidInput);
-        }
-        let mut end = (offset + 32 * 1024).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let fragment = public_content_fragment(&row, id, attachment_id, field, offset)?;
         self.check()?;
-        Ok(Some(serde_json::json!({
-            "messageId":id, "attachmentId":attachment_id, "field":field,
-            "byteOffset":offset, "nextByte":(end < text.len()).then_some(end),
-            "byteLength":text.len(), "text":&text[offset..end],
-        })))
+        Ok(fragment)
     }
 
     /// Display-only anchor texts. A cold cache leaves historical lookup to
@@ -1707,6 +1719,7 @@ fn committed_prefix_stable(reader: &InteractionReader<'_>) -> Result<(), StoreEr
 fn build(request: &BuildRequest) -> Result<(), StoreError> {
     log::check_cancel(Some(&request.cancel))?;
     let store = ConversationStore {
+        foreground: None,
         directory: request.directory.clone(),
     };
     let reader = store.interaction_reader(&request.workspace, &request.id, request.project)?;

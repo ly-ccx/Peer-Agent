@@ -472,33 +472,40 @@ fn apply(state: &SourceState, delivery: Option<Delivery>) -> Result<(), Value> {
         return Err(unavailable());
     }
     let changes = db
-        .write(ws, |tx| -> StoreResult<Vec<_>> {
-            let now = HostClock.now_ms();
-            let mut changes = vec![];
-            if let Some(d) = delivery
-                && !tx.receive_wait_delivery(&state.key, &d.id, &d.digest, now)?
-            {
-                return if r.github.is_some() {
-                    Ok(changes)
-                } else {
-                    Err(Error::OperationConflict)
-                };
-            }
-            for (w, outcome) in updates {
-                let current = tx.wait(&w.wait_id)?;
-                if current.status != "armed" || current.version != w.version {
-                    continue;
+        .write(
+            ws,
+            registration(home, ws).as_deref(),
+            |tx| -> StoreResult<Vec<_>> {
+                let now = HostClock.now_ms();
+                let mut changes = vec![];
+                if let Some(d) = delivery
+                    && !tx.receive_wait_delivery(&state.key, &d.id, &d.digest, now)?
+                {
+                    return if r.github.is_some() {
+                        Ok(changes)
+                    } else {
+                        Err(Error::OperationConflict)
+                    };
                 }
-                if let Some(outcome) = outcome {
-                    changes.push(finish(tx, w, End::Fire(outcome), now)?);
-                } else if w.deadline_ms.is_some_and(|d| d <= now) {
-                    changes.push(finish(tx, w, End::Deadline, now)?);
-                } else {
-                    tx.advance_cursor(&w)?;
+                for (w, outcome) in updates {
+                    if !tx.can_process(&w) {
+                        continue;
+                    }
+                    let current = tx.wait(&w.wait_id)?;
+                    if current.status != "armed" || current.version != w.version {
+                        continue;
+                    }
+                    if let Some(outcome) = outcome {
+                        changes.push(finish(tx, w, End::Fire(outcome), now)?);
+                    } else if w.deadline_ms.is_some_and(|d| d <= now) {
+                        changes.push(finish(tx, w, End::Deadline, now)?);
+                    } else {
+                        tx.advance_cursor(&w)?;
+                    }
                 }
-            }
-            Ok(changes)
-        })
+                Ok(changes)
+            },
+        )
         .map_err(error)?;
     recovery::publish(home, ws, changes);
     Ok(())

@@ -20,12 +20,13 @@ impl Fixture {
             .bind_workspace(workspace.path(), Some("Worktrees"))
             .unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
         Self {
             _home: home,
             workspace,
             host,
             scope: entry.workspace_id,
-            parent: profile.agent_conversation_id.unwrap(),
+            parent,
         }
     }
 

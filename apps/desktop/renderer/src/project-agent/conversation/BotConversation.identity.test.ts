@@ -44,6 +44,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotSwitchView': { useSelectedBotSwitchView: () => ({ slot: null }) },
+    '../state/useBotProjection': { useBotProjection: () => undefined, ProjectionContext: {Provider:component('ProjectionProvider')} },
     '../state/useBotConversation': { useBotConversation: () => conversation },
     '../botChannelBadge': { botAvatarRuntimeProps: () => ({ executorKind: 'peer', runtimeManifestId: null }) },
     '../botChannelCatalog': { useBotRuntimeEntries: () => [] },
@@ -80,7 +81,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     assert.equal(canvas.type, component('CanvasProvider'));
     const tree = canvas.props.children;
     assert.equal(tree.type, component('EvidenceProvider'));
-    const [materials, panel] = tree.props.children.props.children.props.children;
+    const [materials, provider] = tree.props.children.props.children.props.children;
     if (projectMaterialsTarget) {
       assert.equal(materials.target, projectMaterialsTarget);
       assert.equal(materials.child.type, component('BotProjectMaterials'));
@@ -88,6 +89,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
     } else {
       assert.equal(materials, undefined);
     }
+    assert.equal(provider.type, component('ProjectionProvider'));
+    const panel = provider.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
     const [convo, matter, task] = panel.props.children;
     assert.equal(matter, matterPane);

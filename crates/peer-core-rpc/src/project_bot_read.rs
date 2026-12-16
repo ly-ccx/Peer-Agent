@@ -9,8 +9,8 @@
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
-    BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
-    get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
+    ListSessionsQuery, ReadConversationOptions, SessionSupervisor, get_session_projected,
+    is_valid_workspace_id, list_persisted_obligation_grants_enriched,
     list_sessions_with_matter_owners,
 };
 use serde_json::{Value, json};
@@ -20,11 +20,12 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     let needs_you_only = params.get("needsYouOnly").and_then(Value::as_bool) == Some(true);
     let data_home = &ctx.config.data_home;
     let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
-    let items =
+    let mut items =
         ctx.project_host
             .host()
             .directory()
             .query_items(&sessions_by_ws, query, needs_you_only);
+    crate::vnext_projection::live::attach(ctx, &mut items)?;
     Ok(json!({ "ok": true, "items": items }))
 }
 
@@ -65,7 +66,8 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
         .directory()
         .get_bot(workspace_id, &sessions_by_ws)
     {
-        Ok(detail) => {
+        Ok(mut detail) => {
+            crate::vnext_projection::live::attach(ctx, std::slice::from_mut(&mut detail.item))?;
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
             Ok(json!({
@@ -122,13 +124,45 @@ fn remove_delivered_pending(page: &mut Value) {
     }
 }
 
-fn attach_matter_activity(
-    page: &mut Value,
-    activity: Option<peer_project_agent::ProjectAgentActivity>,
-    matter_id: &str,
-) {
-    let matched = activity.filter(|act| act.conversation_id == matter_id);
-    page["activity"] = json!(matched);
+pub(crate) fn is_physical_matter(ctx: &ServerContext, workspace: &str, id: &str) -> bool {
+    if !is_valid_workspace_id(id) {
+        return false;
+    }
+    let host = ctx.project_host.host();
+    if host
+        .conversations()
+        .read_metadata(id)
+        .ok()
+        .and_then(|r| r.metadata)
+        .is_some_and(|m| m["role"] == "matter_thread")
+    {
+        return true;
+    }
+    use peer_store::matter::v10::legacy_archive::{
+        ArchiveRecordKind, ArchiveScope, LegacyArchiveReader,
+    };
+    let Some(bot_id) = host
+        .profiles()
+        .read(workspace)
+        .and_then(|p| p.registration_id)
+    else {
+        return false;
+    };
+    LegacyArchiveReader::open_read_only(
+        &ctx.config.data_home.join("project-runtime/legacy_archive"),
+    )
+    .is_ok_and(|reader| {
+        reader
+            .locate_archived_artifact(
+                &ArchiveScope {
+                    workspace_id: workspace.into(),
+                    bot_id,
+                },
+                ArchiveRecordKind::MatterThread,
+                id,
+            )
+            .is_ok()
+    })
 }
 
 pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -143,58 +177,22 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         }
         _ => return Ok(json!({"ok":false,"code":"INVALID_INPUT"})),
     };
-    if let Some(matter) = params.get("matterId").filter(|value| !value.is_null()) {
-        let Some(id) = matter.as_str() else {
+    if !params["matterId"].is_null() && !params["matterId"].is_string() {
+        return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
+    }
+    if let Some(id) = params["matterId"]
+        .as_str()
+        .or_else(|| conversation_id.filter(|id| is_physical_matter(ctx, workspace_id, id)))
+    {
+        if !is_valid_workspace_id(workspace_id) || id.is_empty() {
             return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
-        };
-        if !is_valid_workspace_id(workspace_id)
-            || ctx
-                .project_host
-                .host()
-                .profiles()
-                .read(workspace_id)
-                .filter(BotProfile::is_active)
-                .is_none()
-        {
-            return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
         }
-        let service = peer_project_agent::matter::MatterService::new(&ctx.config.data_home);
         let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-        // Read queue first so a concurrent delivery can also appear in this history page.
-        let before = params["before"].as_str();
-        let thread_target =
-            peer_project_agent::matter::ConversationThreadTarget::Matter(id.to_owned());
-        let pending = before.is_none().then(|| {
-            ctx.project_host
-                .host()
-                .directory()
-                .pending_input_projection(workspace_id, &thread_target)
-        });
-        let mut page = service
-            .thread_history(workspace_id, id, before, limit)
-            .unwrap_or_else(crate::project_matter::error);
-        // A withheld or unauthorized Matter cannot disclose its queued inputs.
-        if page["ok"] == true {
-            if let Some(Value::Object(pending)) = pending {
-                page.as_object_mut().unwrap().extend(pending);
-                page["deliveryBlocker"] = json!(
-                    ctx.project_host
-                        .input_delivery_blocker_for(workspace_id, &thread_target)
-                );
-            }
-            if before.is_none() {
-                attach_matter_activity(
-                    &mut page,
-                    ctx.project_host
-                        .host()
-                        .runner()
-                        .activity_for_conversation(workspace_id, id),
-                    id,
-                );
-            }
-        }
-        remove_delivered_pending(&mut page);
-        return Ok(page);
+        return Ok(
+            peer_project_agent::matter::MatterService::new(&ctx.config.data_home)
+                .thread_history(workspace_id, id, params["before"].as_str(), limit)
+                .unwrap_or_else(crate::project_matter::error),
+        );
     }
     if let Some(fragment) = params.get("fragmentFor").filter(|v| !v.is_null()) {
         let message = fragment
@@ -334,10 +332,13 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
                 })
             })
             .unwrap_or_default();
-        page["deliveryBlocker"] = json!(
-            ctx.project_host
-                .input_delivery_blocker_for(workspace_id, &thread)
-        );
+        if let Some(blocker) = ctx
+            .project_host
+            .input_delivery_blocker_for(workspace_id, &thread)
+            && (blocker.held_by_other_host || page["deliveryBlocker"].is_null())
+        {
+            page["deliveryBlocker"] = json!(blocker);
+        }
         if page["ok"] == true {
             match host.direct_thread_projection(workspace_id, conversation_id) {
                 Ok(projection) => page["threadRuntime"] = projection,
@@ -348,7 +349,9 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             }
         }
     }
-    remove_delivered_pending(&mut page);
+    if page["logicalConversationId"].is_null() {
+        remove_delivered_pending(&mut page);
+    }
     Ok(page)
 }
 
@@ -488,17 +491,74 @@ mod tests {
     use super::*;
     use peer_project_agent::ProjectAgentActivity;
 
+    fn history(
+        home: &std::path::Path,
+        repo: &std::path::Path,
+        rows: &[Value],
+    ) -> (String, String, impl Fn(&str) -> String) {
+        use peer_project_agent::{BotProfileStore, CreateBotProfile, ProjectRegistry};
+        use peer_store::matter::{
+            MatterStore,
+            v10::{LegacyAnchorResolution, MatterKernelV10, cutover::OfflineIsolation},
+        };
+        use std::io::Write;
+        let w = ProjectRegistry::new(home)
+            .register(&repo.to_string_lossy(), None)
+            .unwrap()
+            .workspace_id;
+        let (profile, _) = BotProfileStore::new(home)
+            .create(&CreateBotProfile {
+                workspace_id: &w,
+                display_name: "Bot",
+                managed: false,
+                agent_conversation_id: "root",
+                avatar_salt: "",
+            })
+            .unwrap();
+        let bot = profile.registration_id.unwrap();
+        peer_store::ConversationStore::new(home)
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some("root"),
+                    title: "History",
+                    workspace_id: &w,
+                    workspace_path: repo.to_str(),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: "2026-12-11T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut out = std::fs::File::create(home.join("conversations/root.jsonl")).unwrap();
+        for row in rows {
+            writeln!(out, "{row}").unwrap();
+        }
+        drop(out);
+        MatterStore::new(home).create_legacy_fixture().unwrap();
+        let guard = OfflineIsolation::acquire(home, true, true, true).unwrap();
+        peer_project_agent::vnext::offline::migrate(&guard).unwrap();
+        drop(guard);
+        let k = MatterKernelV10::open_live(home).unwrap();
+        let l = k.logical_for_bot(&w, &bot).unwrap().unwrap();
+        (w.clone(), l, move |id| {
+            let LegacyAnchorResolution::Resolved {
+                deterministic_message_id,
+                ..
+            } = k.resolve_legacy_anchor(&w, &bot, "root", id, None).unwrap()
+            else {
+                panic!("missing {id}")
+            };
+            deterministic_message_id
+        })
+    }
+
     #[tokio::test]
     async fn matter_failure_receipt_preserves_navigation_and_diagnostic_in_public_conversation() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
-        let engine =
-            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
-        let ctx = engine.context_for_client(1);
-        let host = ctx.project_host.host();
-        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
-        let conv = profile.agent_conversation_id.unwrap();
         let at = "2026-12-11T00:00:00.000Z";
         let card = json!({
             "cardId":"receipt", "kind":"matter_run_failure", "matterId":"matter-10", "number":10,
@@ -506,19 +566,22 @@ mod tests {
             "failureReasonCode":"parent_conversation_owner_mismatch",
             "failureCode":"runtime_checkout_unverified",
         });
-        host.conversations().append_message_idempotent(
-            &conv,
-            &json!({
+        let (workspace, conv, _) = history(
+            home.path(),
+            repo.path(),
+            &[json!({
                 "id":"receipt", "role":"assistant", "kind":"system_card", "card":"matter_run_failure",
                 "content":"", "cards":[card], "createdAt":at,
-            }),
-            at,
-            None,
-        ).unwrap();
+            })],
+        );
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
         let result = handle_bot_read_conversation(
             &ctx,
             json!({
-                "workspaceId":workspace.workspace_id,"conversationId":conv,"view":"interactions",
+                "workspaceId":workspace,"conversationId":conv,"view":"interactions",
                 "presentationOnly":true,"acceptFragments":true,"limit":50,
             }),
         )
@@ -531,19 +594,9 @@ mod tests {
     async fn interaction_rpc_preserves_distinct_failures_and_pages_before_legacy_members() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
-        let engine =
-            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
-        let ctx = engine.context_for_client(1);
-        let host = ctx.project_host.host();
-        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
-        let conv = profile.agent_conversation_id.unwrap();
         let at = "2026-12-11T00:00:00.000Z";
-        let append = |row| {
-            host.conversations()
-                .append_message_idempotent(&conv, &row, at, None)
-                .unwrap()
-        };
+        let mut rows = vec![];
+        let mut append = |row| rows.push(row);
         let fallback = |id, code| {
             json!({
                 "id": id, "kind":"system_card", "role": "assistant", "card":"agent_unavailable",
@@ -561,14 +614,20 @@ mod tests {
             json!({"id":"input-b","kind":"user_input","role":"user","createdAt":at,"content":"fixture"}),
         );
         append(fallback("new-run", "BACKGROUND_VERSION_CHANGED"));
-        let read = |limit, before: Option<&str>| {
-            let mut result = handle_bot_read_conversation(&ctx, json!({
-                "workspaceId":workspace.workspace_id,"conversationId":conv, "view":"interactions",
+        let (workspace, conv, anchor) = history(home.path(), repo.path(), &rows);
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let read =
+            |limit, before: Option<&str>| {
+                let mut result = handle_bot_read_conversation(&ctx, json!({
+                "workspaceId":workspace,"conversationId":conv, "view":"interactions",
                 "presentationOnly":true,"acceptFragments":true,"limit":limit,"before":before,
             })).unwrap();
-            assert_eq!(result["ok"], true, "{result}");
-            result["messages"].take()
-        };
+                assert_eq!(result["ok"], true, "{result}");
+                result["messages"].take()
+            };
         let rows = read(50, None);
         assert_eq!(
             rows.as_array()
@@ -577,64 +636,24 @@ mod tests {
                 .map(|row| row["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             [
-                "input-a",
-                "new-duplicate",
-                "other-error",
-                "input-b",
-                "new-run"
+                anchor("input-a"),
+                anchor("new-duplicate"),
+                anchor("other-error"),
+                anchor("input-b"),
+                anchor("new-run")
             ]
         );
         assert_eq!(rows[1]["meta"]["collapsedDuplicates"]["count"], 2);
         assert!(rows[4]["meta"]["collapsedDuplicates"].is_null());
-        assert_eq!(read(1, Some("old-duplicate"))[0]["id"], "input-a");
+        assert_eq!(
+            read(1, Some(&anchor("old-duplicate")))[0]["id"],
+            anchor("input-a")
+        );
         engine.shutdown_and_drain().await;
     }
 
-    fn sample_activity(conversation_id: &str) -> ProjectAgentActivity {
-        ProjectAgentActivity {
-            workspace_id: "ws-1".into(),
-            conversation_id: conversation_id.into(),
-            turn_id: "turn-1".into(),
-            work_id: None,
-            revision: 1,
-            started_at: "2026-12-10T00:00:00.000Z".into(),
-            finished_at: None,
-            reply_to: vec!["input-1".into()],
-            phase: "thinking".into(),
-            reply_text: "streaming".into(),
-            segments: Vec::new(),
-            model_spans: Vec::new(),
-            prior_work_trace: None,
-        }
-    }
-
-    #[test]
-    fn attach_matter_activity_includes_only_matching_matter_conversation() {
-        let mut matching_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(
-            &mut matching_page,
-            Some(sample_activity("matter-42")),
-            "matter-42",
-        );
-        assert_eq!(matching_page["activity"]["conversationId"], "matter-42");
-        assert_eq!(matching_page["activity"]["phase"], "thinking");
-
-        let mut other_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(
-            &mut other_page,
-            Some(sample_activity("main-conv")),
-            "matter-42",
-        );
-        assert_eq!(other_page["activity"], Value::Null);
-
-        let mut empty_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(&mut empty_page, None, "matter-42");
-        assert_eq!(empty_page["activity"], Value::Null);
-    }
-
     #[tokio::test]
-    async fn read_matter_conversation_returns_exact_matter_activity_when_other_sessions_are_active()
-    {
+    async fn archive_never_subscribes_to_live_activity_or_creates_missing_threads() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
@@ -645,27 +664,38 @@ mod tests {
         let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
         let ws = workspace.workspace_id;
         let main_conv = profile.agent_conversation_id.unwrap();
-        let service = peer_project_agent::matter::MatterService::new(home.path());
-        let create = |op: &str, title: &str| {
-            service
-                .create_user(
-                    &ws,
-                    op,
-                    serde_json::from_value(json!({
-                        "title": title,
-                        "goal": "Verify concurrent activity lookup",
-                        "doneMeans": "Return exact matter activity",
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-                .receipt["matterId"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+        let matter_a = "matter-a".to_owned();
+        let matter_b = "matter-b".to_owned();
+        use peer_store::matter::v10::legacy_archive::{
+            ArchiveEntry, ArchiveRecordKind, ArchiveScope,
         };
-        let matter_a = create("create-a", "Matter A");
-        let matter_b = create("create-b", "Matter B");
+        use sha2::{Digest, Sha256};
+        let dir = home.path().join("project-runtime/legacy_archive");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = br#"{"id":"old","content":"archived reply","kind":"agent_reply"}"#;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(dir.join(&digest), bytes).unwrap();
+        let entry = ArchiveEntry {
+            scope: ArchiveScope {
+                workspace_id: ws.clone(),
+                bot_id: profile.registration_id.unwrap(),
+            },
+            kind: ArchiveRecordKind::MatterThread,
+            legacy_key: matter_a.clone(),
+            citation: "old".into(),
+            summary: String::new(),
+            digest: digest.clone(),
+            bytes: bytes.len() as u64,
+            line_boundary: 0,
+            chunks: vec![],
+            generation: 1,
+            authorized: true,
+        };
+        std::fs::write(
+            dir.join("catalog.json"),
+            serde_json::to_vec(&[entry]).unwrap(),
+        )
+        .unwrap();
 
         let mk_activity =
             |conv: &str, turn: &str, phase: &str, started_at: &str| ProjectAgentActivity {
@@ -710,21 +740,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_a["ok"], true, "{read_a}");
-        assert_eq!(read_a["activity"]["conversationId"], matter_a);
-        assert_eq!(read_a["activity"]["turnId"], "turn-review-a");
-        assert_eq!(read_a["activity"]["phase"], "tool");
-        assert_eq!(read_a["activity"]["startedAt"], "2026-12-13T10:00:00.000Z");
-
+        assert_eq!(read_a["messages"][0]["id"], "old");
+        assert!(read_a.get("activity").is_none());
+        assert!(read_a.get("pendingInputs").is_none());
+        assert_eq!(
+            handle_bot_read_conversation(&ctx, json!({"workspaceId":ws,"conversationId":matter_a}))
+                .unwrap(),
+            read_a
+        );
+        assert_eq!(
+            crate::project_bot_live::handle_submit_input(
+                &ctx,
+                json!({"workspaceId":ws,"conversationId":matter_a,"text":"no"})
+            )
+            .unwrap()["code"],
+            "UPGRADE_REQUIRED"
+        );
+        assert_eq!(std::fs::read(dir.join(digest)).unwrap(), bytes);
         let read_b = handle_bot_read_conversation(
             &ctx,
             json!({ "workspaceId": ws, "matterId": matter_b, "limit": 30 }),
         )
         .unwrap();
-        assert_eq!(read_b["ok"], true, "{read_b}");
-        assert_eq!(read_b["activity"]["conversationId"], matter_b);
-        assert_eq!(read_b["activity"]["turnId"], "turn-review-b");
-        assert_eq!(read_b["activity"]["phase"], "responding");
-
+        assert_eq!(read_b["code"], "HistoricalSourceUnavailable");
+        for id in [matter_a, matter_b] {
+            assert!(
+                !home
+                    .path()
+                    .join("conversations")
+                    .join(format!("{id}.jsonl"))
+                    .exists()
+            );
+        }
         engine.shutdown_and_drain().await;
     }
 }
@@ -744,16 +791,46 @@ mod quiet_tests {
         let host = ctx.project_host.host();
         let (ws, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
         let (denied, _) = host.bind_workspace(other.path(), Some("Other")).unwrap();
-        let conv = profile.agent_conversation_id.unwrap();
-        let at = "2026-12-11T00:00:00.000Z";
-        for row in [
-            json!({"id":"user","kind":"user_input","role":"user","createdAt":at,"content":"hello"}),
-            json!({"id":"turn","turnId":"turn","role":"assistant","kind":"agent_turn","turnKind":"wake","meta":{"replyCommittedId":"silent"},"createdAt":at,"content":""}),
-        ] {
-            host.conversations()
-                .append_message_idempotent(&conv, &row, at, None)
-                .unwrap();
-        }
+        use peer_store::matter::v10 as db;
+        let conv = host.logical_main(&profile).unwrap();
+        let bot = profile.registration_id.unwrap();
+        let w = &ws.workspace_id;
+        host.ensure_lease(w).unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let fence = db::Fence {
+            workspace: w,
+            owner: host.host_id(),
+            generation: k.workspace_writer_state(w).unwrap().unwrap().generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let generation = k.foreground_head(w, &bot, &conv).unwrap().generation;
+        let db::BackgroundClaim::New { attempt, turn } = k
+            .claim_background(
+                fence,
+                &bot,
+                &conv,
+                generation,
+                &["quiet".into()],
+                &"b".repeat(64),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let c = db::ForegroundExecution {
+            fence,
+            bot: &bot,
+            logical: &conv,
+            generation,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: 1,
+        };
+        let at = chrono::Utc::now().to_rfc3339();
+        k.record_foreground_execution(c,&json!({"id":turn,"turnId":turn,"role":"assistant","kind":"agent_turn","turnKind":"wake","createdAt":at,"content":"","quietSummary":{"schemaVersion":peer_protocol::quiet_feed::QUIET_FEED_SCHEMA_VERSION,"disposition":"quiet_settled","durationMs":1,"commandCount":0,"toolCount":0,"triggerKind":"timer"}}),&[]).unwrap();
+        k.end_background(c, db::BackgroundEnd::Silent).unwrap();
+        host.submit_user_input(w, "user", "hello", None).unwrap();
         let mut params = json!({"workspaceId":ws.workspace_id,"view":"interactions","presentationOnly":true,"conversationId":conv});
         let read = |p: &Value| handle_bot_read_conversation(&ctx, p.clone()).unwrap();
         let old = read(&params);
@@ -765,7 +842,7 @@ mod quiet_tests {
         assert_eq!(full["messages"], old["messages"]);
         assert_eq!(full["quietFeedStatus"], "full", "{full}");
         assert_eq!(
-            full["quietFeed"]["items"][0]["payload"]["turnId"], "turn",
+            full["quietFeed"]["items"][0]["payload"]["turnId"], turn,
             "{full}"
         );
         params["quietFeedVersion"] = full["quietFeed"]["feedVersion"].clone();
@@ -785,30 +862,9 @@ mod quiet_tests {
         params["detached"] = json!(true);
         assert!(read(&params).get("quietFeedStatus").is_none());
         params["detached"] = json!(false);
-        for id in ["historical", "handoff-active"] {
-            host.conversations()
-                .create_direct_conversation(
-                    &peer_store::NewProjectConversation {
-                        id: Some(id),
-                        title: "Direct",
-                        workspace_id: &ws.workspace_id,
-                        workspace_path: None,
-                        role: "project_agent",
-                        mode: "project_agent",
-                        parent_conversation_id: None,
-                        created_at: at,
-                    },
-                    &conv,
-                    &peer_protocol::runtime_harness::RuntimeBinding::default(),
-                    None,
-                )
-                .unwrap();
-        }
-        let mut active = host.profiles().read(&ws.workspace_id).unwrap();
-        active.active_conversation_id = Some("handoff-active".into());
-        host.profiles().save(active).unwrap();
         for id in [
             "historical",
+            "handoff-active",
             &host
                 .profiles()
                 .read(&denied.workspace_id)
@@ -819,7 +875,7 @@ mod quiet_tests {
             params["conversationId"] = json!(id);
             assert!(read(&params).get("quietFeedStatus").is_none());
         }
-        for target in [json!("handoff-active"), json!(conv), Value::Null] {
+        for target in [json!(conv), Value::Null] {
             params["conversationId"] = target;
             assert_eq!(read(&params)["quietFeedStatus"], "full", "{params}");
         }

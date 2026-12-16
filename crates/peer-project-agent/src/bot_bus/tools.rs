@@ -132,7 +132,24 @@ pub(crate) fn execute(
             .ok_or_else(|| reject("BUS_UNKNOWN_ARTIFACT"))?;
         use peer_store::ToolProvenance;
         let source = ToolProvenance::new(&bus.home);
-        let owned = source.list_for_conversation(&state.conversation_id, None)?;
+        let owned = if let Some(turn) = &state.logical {
+            let service = crate::matter::MatterService::new(&bus.home);
+            refs.iter()
+                .filter_map(|r| {
+                    service
+                        .foreground_evidence(
+                            me,
+                            turn.task.as_ref().map(|(id, _)| id.as_str()),
+                            &[r.to_string()],
+                        )
+                        .ok()
+                })
+                .flatten()
+                .filter(|row| row["conversationId"] == state.conversation_id)
+                .collect()
+        } else {
+            source.list_for_conversation(&state.conversation_id, None)?
+        };
         let mut missing: Vec<_> = refs
             .into_iter()
             .filter(|reference| {

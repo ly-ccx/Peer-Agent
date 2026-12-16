@@ -1,6 +1,7 @@
+import { Archive, LegacyOrigin } from '../conversation/ProjectionHistory';
+import { useProjection } from '../state/useBotProjection';
 import { TaskCancellationProvider } from '../state/TaskCancellation';
-import { ActiveMatterContext } from '../matter/MainChatReview';
-import { useContext, useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Overlay } from '../../app/components/Overlay';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from '../drawer/EvidenceView';
@@ -49,12 +50,9 @@ export function MatterSplit({
   const back = useRef<HTMLButtonElement>(null);
   const evidenceTrigger = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => { if (!target.focusDecision && !target.replyTarget) back.current?.focus({ preventScroll: true }); }, [target.matterId, target.focusDecision]);
-  const read = useMatterDetail(target.workspaceId, target.matterId);
-  const publish = useContext(ActiveMatterContext);
-  useLayoutEffect(() => {
-    publish?.(read.value);
-    return () => publish?.(null);
-  }, [publish, read.value]);
+  const projection = useProjection();
+  const [archived,setArchived] = useState<string>();
+  const read = useMatterDetail(target.workspaceId, target.matterId, !!projection);
   const [evidence, setEvidence] = useState<{
     evidenceRef: string; turnId?: string; matterId: string; task?: { sessionId: string; planId: string; followUpEpoch: number };
   } | null>(null);
@@ -145,6 +143,15 @@ export function MatterSplit({
     else onClose();
   };
   const matterLabel = `${zh ? '任务书' : 'Matter'}${matter ? ` #${matter.number}` : ''}`;
+  const source = matter?.source;
+  if (projection && archived === target.matterId) return <aside className="projection-history" onKeyDown={onKeyDown}>
+    <button type="button" onClick={() => setArchived(undefined)}><PeerIcon name="chevronLeft" size={14}/>{matterLabel}</button>
+    <h3>{zh ? '历史归档 · 只读' : 'Archive · Read only'}</h3>
+    {source?.originKind !== 'group_chat' && source?.chatId && source.messageId &&
+      <LegacyOrigin sourceConversationId={source.chatId}
+              originalOrdinal={'originalOrdinal' in source && typeof source.originalOrdinal === 'number' ? source.originalOrdinal : undefined} messageId={source.messageId} jump={onOrigin}/>}
+    <Archive key={JSON.stringify([projection.scope,target.matterId])} matterId={target.matterId}/>
+  </aside>;
   const body = <>
     <header className="ws-actions matter-ledger-bar">
       <nav aria-label={zh ? '当前位置' : 'Breadcrumb'}>
@@ -161,6 +168,8 @@ export function MatterSplit({
         </>}
       </nav>
       <div className="matter-ledger-tools">
+        {projection && <span className="projection-history"><button type="button" onClick={() => setArchived(target.matterId)}>
+          <PeerIcon name="historyLog" size={14}/>{zh ? '历史归档' : 'Archive'}</button></span>}
         {!activeEvidence ? <>
           <span ref={menuEdge} className="matter-ledger-menu-edge" aria-hidden="true" />
           <button type="button" ref={menuButton} aria-expanded={menu} aria-haspopup="menu" aria-controls={menu ? menuId : undefined} aria-label={zh ? '更多操作' : 'More actions'} onClick={() => setMenu(open => !open)}>

@@ -893,6 +893,26 @@ impl<'a> ExecutionObligationService<'a> {
         }
     }
 
+    fn matches_principal(&self, w: &str, l: &str, original: Option<&str>) -> bool {
+        let Some(original) = original else {
+            return false;
+        };
+        let Some(bot) = crate::BotProfileStore::new(self.data_home)
+            .read(w)
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+        else {
+            return false;
+        };
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(self.data_home) else {
+            return false;
+        };
+        k.logical_for_bot(w, &bot).ok().flatten().as_deref() == Some(l)
+            && (original == l
+                || k.proves_legacy_principal(w, &bot, l, original)
+                    .unwrap_or(false))
+    }
+
     fn build_item_view(
         &self,
         plan: &Value,
@@ -1146,7 +1166,11 @@ impl<'a> ExecutionObligationService<'a> {
             match found {
                 Some(plan)
                     if parent_conv_id.is_none_or(|pcid| {
-                        plan["delegationOrigin"]["parentConversationId"].as_str() == Some(pcid)
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            plan["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
                     }) =>
                 {
                     out.push(Ok((target_id, plan)));
@@ -1227,6 +1251,9 @@ impl<'a> ExecutionObligationService<'a> {
         parent_conv_id: &str,
         items: &[Value],
     ) -> Result<Value, ProjectError> {
+        if !self.matches_principal(workspace_id, parent_conv_id, Some(parent_conv_id)) {
+            return Err(ProjectError::code("authorization_scope_mismatch"));
+        }
         if items.is_empty() {
             return Err(ProjectError::code("obligation_scope_empty"));
         }
@@ -1524,8 +1551,13 @@ impl<'a> ExecutionObligationService<'a> {
         map.values()
             .filter(|g| {
                 g["status"] == "pending"
-                    && parent_conv_id.is_none_or(|pcid| {
-                        g["principal"]["parentConversationId"].as_str() == Some(pcid)
+                    && g["principal"]["workspaceId"] == workspace_id
+                    && parent_conv_id.is_some_and(|pcid| {
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            g["principal"]["parentConversationId"].as_str(),
+                        )
                     })
                     && g["expiresAt"]
                         .as_str()
@@ -1551,8 +1583,13 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_pending"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || parent_conv_id
-                .is_some_and(|p| grant["principal"]["parentConversationId"].as_str() != Some(p))
+            || parent_conv_id.is_none_or(|p| {
+                !self.matches_principal(
+                    workspace_id,
+                    p,
+                    grant["principal"]["parentConversationId"].as_str(),
+                )
+            })
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1658,7 +1695,11 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_found"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || grant["principal"]["parentConversationId"].as_str() != Some(parent_conv_id)
+            || !self.matches_principal(
+                workspace_id,
+                parent_conv_id,
+                grant["principal"]["parentConversationId"].as_str(),
+            )
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1759,8 +1800,11 @@ impl<'a> ExecutionObligationService<'a> {
                 .find(|p| {
                     p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
                         && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
-                        && p["delegationOrigin"]["parentConversationId"].as_str()
-                            == Some(parent_conv_id)
+                        && self.matches_principal(
+                            workspace_id,
+                            parent_conv_id,
+                            p["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
                 })
                 .cloned()
                 .or_else(|| {
@@ -1774,9 +1818,11 @@ impl<'a> ExecutionObligationService<'a> {
                         .supervisor
                         .read_plan(related["execution"]["planId"].as_str()?)
                         .ok()?;
-                    (plan["delegationOrigin"]["parentConversationId"].as_str()
-                        == Some(parent_conv_id)
-                        && legacy_claims::matches_plan(&related, &plan))
+                    (self.matches_principal(
+                        workspace_id,
+                        parent_conv_id,
+                        plan["delegationOrigin"]["parentConversationId"].as_str(),
+                    ) && legacy_claims::matches_plan(&related, &plan))
                     .then_some(plan)
                 });
             let Some(plan) = plan else {
@@ -2123,23 +2169,6 @@ pub fn read_coordination_read_model_buckets(
     read_coordination_buckets(data_home, workspace_id, buckets, None)
 }
 
-pub(crate) fn read_published_coordination_snapshot(
-    data_home: &Path,
-    workspace_id: &str,
-    buckets: &[&str],
-    generation: &str,
-) -> Result<CoordinationBuckets, ProjectError> {
-    let read = || read_coordination_buckets(data_home, workspace_id, buckets, Some(generation));
-    // Publication can retire the old database after we read its pointer.
-    for _ in 0..2 {
-        match read() {
-            Err((_, "coordination_index_missing")) => continue,
-            result => return result.map_err(|(_, cause)| ProjectError::code(cause)),
-        }
-    }
-    read().map_err(|(_, cause)| ProjectError::code(cause))
-}
-
 fn read_coordination_buckets(
     data_home: &Path,
     workspace_id: &str,
@@ -2242,9 +2271,11 @@ fn read_coordination_buckets(
         let raw_val: String = row
             .get(2)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        let parsed: Value = serde_json::from_str(&raw_val)
+        let mut parsed: Value = serde_json::from_str(&raw_val)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        out.entry(bucket).or_default().insert(id, parsed);
+        if peer_store::retain_independent_coordination(&bucket, &id, &mut parsed) {
+            out.entry(bucket).or_default().insert(id, parsed);
+        }
     }
     Ok(out)
 }
@@ -2567,7 +2598,7 @@ pub fn list_persisted_obligation_grants_enriched(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id};
+    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest};
     use tempfile::tempdir;
 
     #[test]
@@ -2659,12 +2690,20 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("OblBot")).unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.submit_user_input(&entry.workspace_id, "in-o1", "Run write task", None)
             .unwrap();
-        host.inputs()
-            .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-o1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2673,7 +2712,7 @@ mod tests {
                     workspace_id: entry.workspace_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-o1".into(),
                     surface: "tui".into(),
                     title: "Obligation Test".into(),
@@ -2897,13 +2936,21 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("ReadOblBot")).unwrap();
         let ws_id = entry.workspace_id.clone();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.ensure_lease(&ws_id).unwrap();
         host.submit_user_input(&ws_id, "in-ro1", "Run confined file task", None)
             .unwrap();
-        host.inputs()
-            .consume(&ws_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-ro1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2912,7 +2959,7 @@ mod tests {
                     workspace_id: ws_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-ro1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-ro1".into(),
                     surface: "tui".into(),
                     title: "Clean up temp files".into(),

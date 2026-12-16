@@ -44,6 +44,7 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnExecutionState {
+    pub(crate) logical: Option<crate::runner::logical::LogicalTurn>,
     pub workspace_id: String,
     pub workspace_path: PathBuf,
     pub conversation_id: String,
@@ -71,7 +72,6 @@ pub struct TurnExecutionState {
     pub cancelled_session_ids: Vec<String>,
     pub coordination_notice_sessions: HashSet<String>,
     pub wake_reports: Arc<HashMap<String, crate::WorkSessionReport>>,
-    pub(crate) matter_review_wake_ids: Vec<String>,
     pub published_interactive_refs: Vec<String>,
     pub activated_packs: Vec<String>,
     pub(crate) mounted_tools: Vec<MountedTool>,
@@ -393,6 +393,8 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "properties": {
                         "sessionId": {"type": "string"},
                         "focus": {"type": "string", "maxLength": 500},
+                        "operationId":{"type":"string","minLength":1,"maxLength":128},
+                        "expectedVersion":{"type":"integer","minimum":1},
                         "force": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -976,7 +978,11 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             ));
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
-        manifests.extend(crate::matter::tools::manifests());
+        let bound = self
+            .state
+            .lock()
+            .is_ok_and(|state| state.logical.as_ref().is_some_and(|t| t.task.is_some()));
+        manifests.extend(crate::matter::tools::projected_manifests(bound));
         manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
         // host_lease_status already has a shared ADR 160 manifest.
@@ -995,6 +1001,20 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        if let Some(t) = &self
+            .state
+            .lock()
+            .map_err(|_| HostError("turn_state_unavailable"))?
+            .logical
+        {
+            t.check()
+                .map_err(|_| HostError("foreground_attempt_fenced"))?;
+            if let Some((id, _)) = &t.task
+                && !crate::matter::tools::bound_arguments(id, capability, &args)
+            {
+                return Err(HostError("MATTER_TARGET_FROZEN"));
+            }
+        }
         if crate::routine_tools::CAPABILITIES.contains(&capability) {
             return crate::routine_tools::RoutineEffect::prepare(
                 capability,
@@ -1133,6 +1153,13 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|s| s.logical.as_ref().is_none_or(|t| t.check().is_ok()))
+            {
+                return EffectOutcome::not_dispatched("foreground_attempt_fenced");
+            }
             if self.destructive_review().is_some()
                 || matches!(
                     self.capability.as_str(),
@@ -1466,6 +1493,12 @@ impl PreparedProjectEffect {
             (state.workspace_id.clone(), plan)
         };
         let origin = &plan["delegationOrigin"];
+        let operation = self.args["operationId"].as_str().map(str::to_owned);
+        let version = self.args["expectedVersion"].as_i64();
+        let bound = origin["matterId"].is_string();
+        if bound && (operation.is_none() || version.is_none()) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED").into());
+        }
         let force = self.args["force"] == true || focus.is_some();
         // A session whose evidence the verifier cannot read needs no check until
         // one is forced; its recorded host errors stay visible (ADR 137 D2).
@@ -1475,9 +1508,7 @@ impl PreparedProjectEffect {
                 || origin["independentVerifier"] == "missing"
                 || origin["independentVerifier"].is_null()
                 || plan["verificationReport"]["passed"] == false);
-        if (force || missing_or_failed)
-            && let Some(model) = &self.verifier_model
-        {
+        if bound || ((force || missing_or_failed) && self.verifier_model.is_some()) {
             // Ordinary conversation execution is local-thread only. Keep it on a
             // blocking-pool thread while the provider effect stays Send.
             let epoch = self
@@ -1488,16 +1519,18 @@ impl PreparedProjectEffect {
             let runtime = tokio::runtime::Handle::current();
             let supervisor = Arc::clone(&self.supervisor);
             let focus = focus.map(str::to_owned);
-            let model = model.clone();
+            let model = self.verifier_model.clone();
             let child = cancel.child_token();
             let _cancel_on_drop = child.clone().drop_guard();
             return Ok(tokio::task::spawn_blocking(move || {
-                runtime.block_on(supervisor.reverify_session(
+                runtime.block_on(supervisor.verify_requested_session(
                     plan,
                     focus.as_deref(),
-                    &model,
+                    model.as_ref(),
                     &child,
                     || coordination.holds_generation(&workspace, &epoch),
+                    operation.as_deref(),
+                    version,
                 ))
             })
             .await
@@ -2067,9 +2100,6 @@ fn commit_reply_pass(
     let mut msg = composed.message;
     let fallback = fallback || msg["fallback"] == true;
     msg["createdAt"] = json!(at);
-    if !fallback && !state.matter_review_wake_ids.is_empty() {
-        msg["meta"]["matterWakeEventIds"] = json!(state.matter_review_wake_ids);
-    }
     if !fallback {
         capture_explicit_requests(data_home, state);
     }
@@ -2146,9 +2176,14 @@ fn commit_reply_pass(
         }));
     }
 
-    ConversationStore::new(data_home)
-        .append_message_idempotent(&state.conversation_id, &msg, &at, None)
-        .map_err(ProjectError::from)?;
+    let reply_id = if let Some(t) = &state.logical {
+        t.seal(&msg)?
+    } else {
+        ConversationStore::new(data_home)
+            .append_message_idempotent(&state.conversation_id, &msg, &at, None)
+            .map_err(ProjectError::from)?;
+        reply_id
+    };
 
     // Policy auto-acceptance for any cited `result_ready` sessions after reply is durably posted.
     for (sid, revision) in ready_sessions.iter().filter(|_| msg["fallback"] != true) {
@@ -2179,6 +2214,32 @@ fn commit_reply_pass(
     }))
 }
 
+fn search_messages(
+    data_home: &Path,
+    state: &TurnExecutionState,
+    conversation: &str,
+) -> Result<Vec<Value>, CapFailure> {
+    if let Some(turn) = &state.logical {
+        if conversation != turn.logical {
+            return Err(ProjectError::code("working_context_unavailable").into());
+        }
+        let mut rows = turn.search_history()?;
+        // The current admitted input can precede the segment writer. Never
+        // include later queued inputs that this execution hasn't seen.
+        if let Some(text) = state.memory_inputs.get(&turn.input_ref)
+            && !rows.iter().any(|row| row["id"] == turn.input_ref)
+        {
+            rows.push(
+                json!({"id":turn.input_ref,"kind":"user_input","role":"user","content":text}),
+            );
+        }
+        Ok(rows)
+    } else {
+        crate::read_full_conversation_messages(&ConversationStore::new(data_home), conversation)
+            .map_err(|e| ProjectError::from(e).into())
+    }
+}
+
 fn execute_search_conversation(
     args: &Value,
     data_home: &Path,
@@ -2196,12 +2257,7 @@ fn execute_search_conversation(
             .map(str::to_owned)
             .collect()
     });
-    let messages = crate::read_full_conversation_messages(
-        &ConversationStore::new(data_home),
-        &state.conversation_id,
-    )
-    .map_err(ProjectError::from)?;
-
+    let messages = search_messages(data_home, state, &state.conversation_id)?;
     let mut docs = Vec::new();
     let mut row_by_id: std::collections::HashMap<String, (&str, Value)> =
         std::collections::HashMap::new();
@@ -2579,7 +2635,8 @@ fn spawn_from_args(
             ProjectError::new("invalid_input", format!("invalid successCriteria: {err}"))
         })?
     };
-    let anchor_text = supervisor.anchor_text_for_ids(&state.conversation_id, &anchors);
+    let anchor_text =
+        supervisor.anchor_text_for_ids(&state.workspace_id, &state.conversation_id, &anchors);
     let user_requested_manual = crate::acceptance::anchor_requests_review(&anchor_text);
     for c in &mut criteria {
         // Model-generated criteria must not invent human-blocking `manual` gates unless
@@ -2932,9 +2989,7 @@ fn execute_continuity_capability(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-            let messages =
-                crate::read_full_conversation_messages(&ConversationStore::new(data_home), conv_id)
-                    .map_err(ProjectError::from)?;
+            let messages = search_messages(data_home, state, conv_id)?;
             let mut matches = Vec::new();
             let mut seen_before = before.is_none();
             for m in messages.iter().rev() {
@@ -3483,7 +3538,6 @@ fn execute_project_capability(
         && let Some(session) = args["sessionId"].as_str()
         && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
         && plan["delegationOrigin"]["matterBriefRevision"].is_number()
-        && plan["delegationOrigin"]["matterThreadConversationId"] != state.conversation_id
     {
         check_quote_scope(&state, supervisor, session)?;
         return Err(ProjectError::code("out_of_scope").into());
@@ -3601,10 +3655,9 @@ fn execute_project_capability(
                 let plan =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
                 let origin = &plan["delegationOrigin"];
-                if origin["matterThreadConversationId"]
-                    .as_str()
-                    .or_else(|| origin["parentConversationId"].as_str())
-                    != Some(state.conversation_id.as_str())
+                if !origin["matterId"].is_null()
+                    || origin["parentConversationId"].as_str()
+                        != Some(state.conversation_id.as_str())
                 {
                     return Err(ProjectError::code("out_of_scope").into());
                 }
@@ -4424,7 +4477,7 @@ mod isolation_tool_tests {
         let state = Mutex::new(TurnExecutionState {
             workspace_id: entry.workspace_id,
             workspace_path: workspace.path().to_owned(),
-            conversation_id: profile.agent_conversation_id.unwrap(),
+            conversation_id: host.logical_main(&profile).unwrap(),
             kind: "user".into(),
             current_input_anchors: vec!["anchor".into()],
             valid_user_message_ids: HashSet::from(["anchor".into()]),

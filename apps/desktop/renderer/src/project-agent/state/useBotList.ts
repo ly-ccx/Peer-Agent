@@ -67,6 +67,7 @@ export function useBotList(active = true, startupFocus = true) {
   const [openedId, setOpenedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [cutover, setCutover] = useState<number>();
   const [status, setStatus] = useState<BotListStatus>('loading');
   const [width, setWidthState] = useState(readStoredWidth);
   const [creating, setCreating] = useState(false);
@@ -98,6 +99,7 @@ export function useBotList(active = true, startupFocus = true) {
   const reload = useCallback(async () => {
     const beforeRead = catalogRef.current;
     const result = await clientApi.projectAgentList();
+    setCutover(result.code === 'offline_cutover_required' ? result.userVersion : undefined);
     if (!result?.ok) {
       if (isBotDisplayInvalidation(result?.code)) botSwitchViewCache.reset();
       setStatus(result?.code === 'PROJECT_AGENT_DISABLED' ? 'disabled' : 'error');
@@ -325,7 +327,7 @@ export function useBotList(active = true, startupFocus = true) {
 
   return {
     reload,
-    status,
+    status, cutover,
     catalog,
     visible,
     pinnedId,

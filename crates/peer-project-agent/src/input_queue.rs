@@ -107,7 +107,10 @@ impl ProjectInput {
         }
     }
 
-    fn conversation_message(&self, attachments: Option<&[Value]>) -> Result<Value, ProjectError> {
+    pub(crate) fn conversation_message(
+        &self,
+        attachments: Option<&[Value]>,
+    ) -> Result<Value, ProjectError> {
         let msg_id = input_message_id(&self.input_id)?;
         let mut msg = json!({
             "id": msg_id,
@@ -466,6 +469,90 @@ impl InputQueue {
         self.submit_guarded(request, target, runtime_override, |_, _| Ok(None))
     }
 
+    pub(crate) fn prepare_input(
+        &self,
+        request: &SubmitInputRequest<'_>,
+        target: ConversationThreadTarget,
+        runtime_override: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<(ProjectInput, Option<crate::attachments::StagedUploads>), ProjectError> {
+        let ws = request.workspace_id.trim();
+        let input_id = request.input_id.trim();
+        if request.answer_to.as_deref().is_some_and(is_handoff_answer) {
+            return Err(ProjectError::code("HANDOFF_ACTION_REQUIRED"));
+        }
+        if !is_valid_workspace_id(ws) {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        if !is_valid_input_id(input_id) {
+            return Err(ProjectError::code("INVALID_INPUT_ID"));
+        }
+        if !valid_surface(request.surface) {
+            return Err(ProjectError::code("INVALID_SURFACE"));
+        }
+        let text = request.text.trim();
+        if let Some(binding) = runtime_override {
+            binding.validate().map_err(ProjectError::code)?;
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(ProjectError::code("INPUT_TOO_LARGE"));
+        }
+        let mut staged = (!request.attachments.is_empty())
+            .then(|| {
+                crate::attachments::StagedUploads::prepare(
+                    &self.runtime_root.join(ws),
+                    &request.attachments,
+                )
+            })
+            .transpose()?;
+        let history_ref = optional_history_token(request.history_ref.as_deref()).map(Value::String);
+        let history_snapshot_id = optional_history_token(request.history_snapshot_id.as_deref());
+        let history_confirmed = (request.history_confirmed == Some(true)).then_some(true);
+        use crate::memory::policy::{PolicyGate, SourceAdmission};
+        let source_gate = self
+            .runtime_root
+            .parent()
+            .and_then(|root| PolicyGate::open(root, ws).ok());
+        let source_admission = source_gate
+            .as_ref()
+            .map_or(SourceAdmission::Blocked, |(_, policy)| {
+                SourceAdmission::from_policy(policy)
+            });
+        let row = ProjectInput {
+            locked_runtime: None,
+            runtime_override: runtime_override.cloned(),
+            input_id: input_id.to_owned(),
+            workspace_id: ws.to_owned(),
+            memory_proposal_epoch: source_gate
+                .as_ref()
+                .and_then(|(_, p)| crate::memory::proposal::available(p).then_some(p.policy_epoch)),
+            memory_source_origin: if target.is_direct() {
+                peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+            } else {
+                peer_protocol::memory::MemorySourceOrigin::MatterDelivery
+            },
+            thread_target: target,
+            surface: request.surface.to_owned(),
+            text: request.text.to_owned(),
+            anchor_refs: request.anchor_refs.clone(),
+            quote_refs: request.quote_refs.clone(),
+            task_refs: request.task_refs.clone(),
+            attachment_refs: request.attachment_refs.clone(),
+            attachments: staged
+                .as_mut()
+                .map(|uploads| std::mem::take(&mut uploads.inline)),
+            resource_feedback: None,
+            created_at: now_iso(),
+            memory_source_admission: Some(source_admission),
+            answer_to: request.answer_to.clone(),
+            history_ref,
+            history_snapshot_id,
+            history_confirmed,
+        };
+        // The history budget covers blob references. Admission additionally
+        // checks image content and per-engine limits before the first write.
+        row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
+        Ok((row, staged))
+    }
     pub(crate) fn submit_guarded(
         &self,
         request: &SubmitInputRequest<'_>,
@@ -496,7 +583,6 @@ impl InputQueue {
         if !valid_surface(request.surface) {
             return Err(ProjectError::code("INVALID_SURFACE"));
         }
-        let text = request.text.trim();
         self.with_lock(ws, |lock| {
             let existing = self.read_inputs_unlocked(ws)?;
             if let Some(found) = existing.iter().find(|r| r.input_id == input_id) {
@@ -518,69 +604,7 @@ impl InputQueue {
                 }
                 return Ok(found.clone());
             }
-            if let Some(binding) = runtime_override {
-                binding.validate().map_err(ProjectError::code)?;
-            }
-            if text.len() > MAX_TEXT_BYTES {
-                return Err(ProjectError::code("INPUT_TOO_LARGE"));
-            }
-            let mut staged = (!request.attachments.is_empty())
-                .then(|| {
-                    crate::attachments::StagedUploads::prepare(
-                        &self.runtime_root.join(ws),
-                        &request.attachments,
-                    )
-                })
-                .transpose()?;
-            let history_ref =
-                optional_history_token(request.history_ref.as_deref()).map(Value::String);
-            let history_snapshot_id =
-                optional_history_token(request.history_snapshot_id.as_deref());
-            let history_confirmed = (request.history_confirmed == Some(true)).then_some(true);
-            use crate::memory::policy::{PolicyGate, SourceAdmission};
-            let source_gate = self
-                .runtime_root
-                .parent()
-                .and_then(|root| PolicyGate::open(root, ws).ok());
-            let source_admission = source_gate
-                .as_ref()
-                .map_or(SourceAdmission::Blocked, |(_, policy)| {
-                    SourceAdmission::from_policy(policy)
-                });
-            let mut row = ProjectInput {
-                locked_runtime: None,
-                runtime_override: runtime_override.cloned(),
-                input_id: input_id.to_owned(),
-                workspace_id: ws.to_owned(),
-                memory_proposal_epoch: source_gate.as_ref().and_then(|(_, p)| {
-                    crate::memory::proposal::available(p).then_some(p.policy_epoch)
-                }),
-                memory_source_origin: if target.is_direct() {
-                    peer_protocol::memory::MemorySourceOrigin::DirectUserChat
-                } else {
-                    peer_protocol::memory::MemorySourceOrigin::MatterDelivery
-                },
-                thread_target: target,
-                surface: request.surface.to_owned(),
-                text: request.text.to_owned(),
-                anchor_refs: request.anchor_refs.clone(),
-                quote_refs: request.quote_refs.clone(),
-                task_refs: request.task_refs.clone(),
-                attachment_refs: request.attachment_refs.clone(),
-                attachments: staged
-                    .as_mut()
-                    .map(|uploads| std::mem::take(&mut uploads.inline)),
-                resource_feedback: None,
-                created_at: now_iso(),
-                memory_source_admission: Some(source_admission),
-                answer_to: request.answer_to.clone(),
-                history_ref,
-                history_snapshot_id,
-                history_confirmed,
-            };
-            // The history budget covers blob references. Admission additionally
-            // checks image content and per-engine limits before the first write.
-            row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
+            let (mut row, staged) = self.prepare_input(request, target, runtime_override)?;
             if let Some((locked, binding)) = admit(&row, &existing)? {
                 row.locked_runtime = Some(locked);
                 row.runtime_override = Some(binding);
@@ -792,7 +816,41 @@ impl InputQueue {
         }
     }
 
+    fn logical_depth(
+        &self,
+        w: &str,
+    ) -> Result<Option<peer_store::matter::v10::QueueDepth>, ProjectError> {
+        let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let home = self.runtime_root.parent().ok_or_else(unavailable)?;
+        let Some(profile) = crate::profile::BotProfileStore::new(home).read_strict(w)? else {
+            return Ok(None);
+        };
+        let bot = profile.registration_id.as_deref().ok_or_else(unavailable)?;
+        let k =
+            peer_store::matter::v10::MatterKernelV10::open_live(home).map_err(|_| unavailable())?;
+        let l = k
+            .logical_for_bot(w, bot)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        k.foreground_depth(w, bot, &l)
+            .map(Some)
+            .map_err(|_| unavailable())
+    }
     pub fn pending_probe(&self, workspace_id: &str) -> PendingProbe {
+        match self.logical_depth(workspace_id) {
+            Ok(Some(d)) => {
+                return if d.queued + d.executing == 0 {
+                    PendingProbe::Empty
+                } else {
+                    PendingProbe::Pending {
+                        count: d.queued + d.executing,
+                        unread: d.queued,
+                    }
+                };
+            }
+            Err(e) => return PendingProbe::Blocked { code: e.code },
+            Ok(None) => {}
+        }
         let sources = self.probe_sources(workspace_id);
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return PendingProbe::Empty;
@@ -825,6 +883,7 @@ impl InputQueue {
         self.pending_probe(workspace_id) != PendingProbe::Empty
     }
 
+    #[cfg(test)]
     pub(crate) fn has_runnable(
         &self,
         workspace_id: &str,
@@ -854,90 +913,6 @@ impl InputQueue {
             self.remember_empty(workspace_id, sources);
         }
         Ok(false)
-    }
-
-    pub(crate) fn has_pending_for_conversation(
-        &self,
-        workspace_id: &str,
-        main_conversation: &str,
-        target_conversation: &str,
-    ) -> bool {
-        let sources = self.probe_sources(workspace_id);
-        if self.is_known_empty(workspace_id, sources.as_ref()) {
-            return false;
-        }
-        let Ok((inputs, cursor, _delivered, executed)) = self.consume_snapshot(workspace_id) else {
-            return false;
-        };
-        inputs[executed..].iter().any(|input| {
-            !cursor_skips(&cursor, &input.input_id)
-                && input.thread_target.conversation(main_conversation) == target_conversation
-        })
-    }
-
-    /// Keep input submission and delivery on one side of a context boundary.
-    pub(crate) fn with_idle_main<T>(
-        &self,
-        workspace_id: &str,
-        run: impl FnOnce() -> Result<T, ProjectError>,
-    ) -> Result<T, ProjectError> {
-        self.with_lock(workspace_id, |lock| {
-            let (inputs, cursor, _, executed) = self.delivery_snapshot(workspace_id)?;
-            if inputs[executed..].iter().any(|input| {
-                input.thread_target.is_main() && !cursor_skips(&cursor, &input.input_id)
-            }) {
-                return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
-            }
-            lock.check_owned()?;
-            run()
-        })
-    }
-
-    pub(crate) fn with_thread_snapshot<T>(
-        &self,
-        workspace: &str,
-        _target: &ConversationThreadTarget,
-        read: impl FnOnce(&mut ThreadQueueAccess<'_>) -> Result<T, ProjectError>,
-    ) -> Result<T, ProjectError> {
-        self.with_lock(workspace, |lock| {
-            let mut access = self.queue_access(workspace, lock)?;
-            lock.check_owned()?;
-            read(&mut access)
-        })
-    }
-
-    fn queue_access<'a>(
-        &'a self,
-        workspace: &'a str,
-        lock: &'a DirectoryLock,
-    ) -> Result<ThreadQueueAccess<'a>, ProjectError> {
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace)?;
-        Ok(ThreadQueueAccess {
-            queue: self,
-            workspace,
-            lock,
-            inputs,
-            delivered,
-            executed,
-            completed_input_ids: cursor.completed_input_ids,
-            abandoned_input_ids: cursor.abandoned_input_ids,
-        })
-    }
-
-    pub(crate) fn pending_execution(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<ProjectInput>, ProjectError> {
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
-        Ok(inputs
-            .into_iter()
-            .take(delivered)
-            .skip(executed)
-            .filter(|input| {
-                !input.answer_to.as_deref().is_some_and(is_handoff_answer)
-                    && !cursor_skips(&cursor, &input.input_id)
-            })
-            .collect())
     }
 
     pub fn read_cursor(&self, workspace_id: &str) -> Result<Option<String>, ProjectError> {
@@ -1226,17 +1201,6 @@ impl InputQueue {
         self.requeue_for_retry(workspace_id, input_id, holds_lease, None)
     }
 
-    pub(crate) fn explicit_retry_turn(
-        &self,
-        workspace_id: &str,
-        input_id: &str,
-    ) -> Result<Option<String>, ProjectError> {
-        Ok(self
-            .read_cursor_state(workspace_id)?
-            .explicit_retries
-            .remove(input_id))
-    }
-
     pub(crate) fn requeue_for_retry(
         &self,
         workspace_id: &str,
@@ -1365,6 +1329,14 @@ impl InputQueue {
         if !is_valid_workspace_id(ws) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
+        if let Some(d) = self.logical_depth(ws)? {
+            return Ok(InputDiagnosticSnapshot {
+                depth: d.queued,
+                execution_depth: d.executing,
+                cursor: d.latest,
+                executed_cursor: d.terminal,
+            });
+        }
         let inputs = self.read_inputs_strict(ws)?;
         let state = self.read_checked_cursor(ws)?;
         let (delivered, executed) = Self::cursor_offsets(&inputs, &state)?;
@@ -1382,129 +1354,6 @@ impl InputQueue {
             cursor: state.input_id,
             executed_cursor: state.executed_input_id,
         })
-    }
-
-    fn settle_handoff_unlocked(
-        &self,
-        workspace: &str,
-        thread: &ConversationThreadTarget,
-        failure_ids: &[String],
-        abandon_unread: bool,
-    ) -> Result<(), ProjectError> {
-        if !failure_ids.is_empty() {
-            let inputs = self.read_inputs_unlocked(workspace)?;
-            let mut cursor = self.read_checked_cursor(workspace)?;
-            Self::cursor_offsets(&inputs, &cursor)?;
-            self.compute_pending_execution(workspace, &inputs, &mut cursor, failure_ids, &[])?;
-        }
-        if abandon_unread {
-            self.abandon_unread_unlocked(workspace, thread)?;
-        }
-        Ok(())
-    }
-
-    fn abandon_unread_unlocked(
-        &self,
-        workspace: &str,
-        thread: &ConversationThreadTarget,
-    ) -> Result<(), ProjectError> {
-        let (inputs, mut cursor, mut delivered, mut executed) =
-            self.delivery_snapshot(workspace)?;
-        let mut abandoned: HashSet<String> = cursor.abandoned_input_ids.iter().cloned().collect();
-        for item in &inputs[delivered..] {
-            if item.thread_target == *thread {
-                abandoned.insert(item.input_id.clone());
-            }
-        }
-        while delivered < inputs.len() && abandoned.contains(&inputs[delivered].input_id) {
-            let id = inputs[delivered].input_id.clone();
-            abandoned.remove(&id);
-            cursor.input_id = Some(id.clone());
-            cursor.consumed_at = Some(now_iso());
-            if executed == delivered {
-                cursor.executed_input_id = Some(id);
-                executed += 1;
-            } else if !cursor.completed_input_ids.iter().any(|item| item == &id) {
-                cursor.completed_input_ids.push(id);
-            }
-            delivered += 1;
-        }
-        cursor.abandoned_input_ids = abandoned
-            .into_iter()
-            .filter(|id| {
-                inputs
-                    .iter()
-                    .position(|row| row.input_id == *id)
-                    .is_some_and(|index| index >= delivered)
-            })
-            .collect();
-        cursor.abandoned_input_ids.sort();
-        cursor.completed_input_ids.sort();
-        cursor.completed_input_ids.dedup();
-        self.write_cursor_state(workspace, &cursor)
-    }
-}
-
-pub(crate) struct ThreadQueueAccess<'a> {
-    queue: &'a InputQueue,
-    workspace: &'a str,
-    lock: &'a DirectoryLock,
-    inputs: Vec<ProjectInput>,
-    delivered: usize,
-    executed: usize,
-    completed_input_ids: Vec<String>,
-    abandoned_input_ids: Vec<String>,
-}
-
-impl ThreadQueueAccess<'_> {
-    pub(crate) fn inputs(&self) -> &[ProjectInput] {
-        &self.inputs
-    }
-
-    pub(crate) fn pending_for<'b>(
-        &'b self,
-        target: &'b ConversationThreadTarget,
-    ) -> impl Iterator<Item = (bool, &'b ProjectInput)> + 'b {
-        self.inputs
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, row)| {
-                if index < self.executed
-                    || row.thread_target != *target
-                    || self
-                        .completed_input_ids
-                        .iter()
-                        .any(|id| id == &row.input_id)
-                    || self
-                        .abandoned_input_ids
-                        .iter()
-                        .any(|id| id == &row.input_id)
-                {
-                    return None;
-                }
-                Some((index < self.delivered, row))
-            })
-    }
-
-    pub(crate) fn settle(
-        &mut self,
-        thread: &ConversationThreadTarget,
-        failure_ids: &[String],
-        abandon_unread: bool,
-    ) -> Result<(), ProjectError> {
-        if failure_ids.is_empty() && !abandon_unread {
-            return Ok(());
-        }
-        self.lock.check_owned()?;
-        self.queue
-            .settle_handoff_unlocked(self.workspace, thread, failure_ids, abandon_unread)?;
-        let refreshed = self.queue.queue_access(self.workspace, self.lock)?;
-        self.inputs = refreshed.inputs;
-        self.delivered = refreshed.delivered;
-        self.executed = refreshed.executed;
-        self.completed_input_ids = refreshed.completed_input_ids;
-        self.abandoned_input_ids = refreshed.abandoned_input_ids;
-        Ok(())
     }
 }
 
@@ -1902,7 +1751,7 @@ mod tests {
             .bind_workspace(ws_dir.path(), Some("References"))
             .unwrap();
         let ws = &workspace.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         let queue = host.inputs();
         let mut request = SubmitInputRequest {
             workspace_id: ws,
@@ -1919,13 +1768,13 @@ mod tests {
             history_snapshot_id: None,
             history_confirmed: None,
         };
-        let queued = queue.submit_input(&request).unwrap();
-        assert!(queued.text.is_empty());
+        let queued = host.submit_user_input_full(&request).unwrap();
+        assert_eq!(queued.conversation_text(), "[References]");
         request.input_id = "after-references";
         request.text = "?";
         request.task_refs.clear();
         request.attachment_refs.clear();
-        queue.submit_input(&request).unwrap();
+        host.submit_user_input_full(&request).unwrap();
         assert_eq!(
             queue.pending_probe(ws),
             PendingProbe::Pending {
@@ -1933,22 +1782,41 @@ mod tests {
                 unread: 2
             }
         );
-        let consumed = queue
-            .consume(ws, &conversation, host.conversations(), true)
+        use peer_store::matter::v10 as db;
+        host.ensure_lease(ws).unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let fence = db::Fence {
+            workspace: ws,
+            owner: host.host_id(),
+            generation: k.workspace_writer_state(ws).unwrap().unwrap().generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        while k
+            .commit_next_timeline_item(fence, &conversation)
+            .unwrap()
+            .is_some()
+        {}
+        let rows = host
+            .directory()
+            .read_interactions(ws, 100, None)
+            .unwrap()
+            .messages;
+        let row = rows
+            .iter()
+            .find(|m| m["inputId"] == "legacy-references")
             .unwrap();
-        assert_eq!(consumed.consumed.len(), 2);
-        let stored = host
-            .conversations()
-            .read_committed_message(&conversation, "input-legacy-references")
-            .unwrap();
-        let row = &stored.history.messages[0];
         assert_eq!(row["taskRefs"], json!(["task-1"]));
         assert_eq!(row["attachmentRefs"], json!(["attachment-1"]));
         assert_eq!(row["content"], "[References]");
-        assert_eq!(
-            queue.read_cursor(ws).unwrap().as_deref(),
-            Some("after-references")
+        assert!(rows.iter().any(|m| m["inputId"] == "after-references"));
+        assert!(
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{conversation}.jsonl"))
+                .exists()
         );
+        assert!(queue.read_cursor(ws).unwrap().is_none());
     }
 
     #[test]

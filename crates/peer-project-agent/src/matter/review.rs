@@ -1,6 +1,7 @@
 //! Reviews bind the main Bot's semantic judgment to host-owned candidate facts.
 
 use super::*;
+pub(super) mod direct;
 use crate::{SessionSupervisor, acceptance};
 use peer_protocol::project_matter::{
     MatterCriterionReview, MatterNonRunCandidate, MatterResultVersion, MatterReviewCandidate,
@@ -18,9 +19,12 @@ fn unknown_evidence() -> MatterError {
 }
 
 pub(super) fn result_revision(plan: &Value) -> &Value {
-    plan["resultAcceptance"]
-        .get("resultRevision")
-        .unwrap_or(&plan["updatedAt"])
+    plan["resultAcceptance"]["resultRevision"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map_or(&plan["workerResultRevision"], |_| {
+            &plan["resultAcceptance"]["resultRevision"]
+        })
 }
 
 pub(super) struct CandidateFacts {
@@ -153,13 +157,16 @@ impl MatterService {
         if versions.brief_revision.is_none() || !(1..=16).contains(&request.criteria.len()) {
             return Err(invalid());
         }
-        self.reconcile_activity(supervisor, op.scope, id)?;
         let _transition = supervisor.transition_lock_for_matter()?;
         self.mutate(op, &json!(["review", id, versions.revision, versions.brief_revision, request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
             require_active(&doc)?;
             if tx.has_dispatch_intent(id)? {
                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
+            }
+            if matches!(request.candidate,MatterReviewCandidate::Other(MatterNonRunCandidate::Direct{..})) {
+                let Actor::MainBot(source)=op.actor else{return Err(unknown_evidence())};
+                tx.require_direct_command(id,source).map_err(|_|unknown_evidence())?;
             }
             let facts = self.candidate_facts(supervisor, tx, &doc, &request.candidate, None)?;
             let previous = &doc["review"];
@@ -184,23 +191,25 @@ impl MatterService {
                 checks.insert(check.criterion_id.clone(), check.clone());
             }
             let ordered: Vec<_> = criteria.iter().filter_map(|item| checks.remove(item["id"].as_str()?)).collect();
+            let nonce=uuid::Uuid::new_v4().to_string();
+            let review_id=if facts.version["kind"]=="direct"{format!("direct-{}",crate::sha256_json(&json!([nonce,facts.version])))}else{nonce};
             let review = json!({
-                "reviewId":uuid::Uuid::new_v4().to_string(),"candidate":request.candidate,
+                "reviewId":review_id,"candidate":request.candidate,
                 "candidateVersion":facts.version,"criteria":ordered,"briefRevision":doc["briefRevision"],
                 "reopenedAt":doc["reopenedAt"],"reviewedAt":now(),"reviewedBy":op.actor.name(),
             });
             doc["review"] = review.clone();
             let activity = op.record(tx, &doc, "matter_reviewed", "", review)?;
+            // Only an explicit completed review may apply the session policy.
+            // The receipt and the review share the same frozen result and transaction.
             if let MatterReviewCandidate::Run(version) = &request.candidate
-                && self.complete_review(supervisor, tx, &doc, None).is_ok()
+                && let Some(plan)=facts.plan.as_ref()
+                && self.complete_review(supervisor, tx, &doc, Some(plan)).is_ok()
+                && let Some(acceptance)=supervisor.reviewed_acceptance(op.scope,&version.session_id,plan)
             {
-                let status = facts.plan.as_ref().map(|plan| supervisor.summarize(plan).status)
-                    .unwrap_or_default();
-                tx.enqueue(id, &activity.activity_id, "wake_matter_thread", &json!({
-                    "wakeKind": if status == "accepted" { "matter_run_accepted" } else { "result_ready" },
-                    "sessionId":version.session_id, "followUpEpoch":version.follow_up_epoch,
-                    "deliveryRevision":version.result_revision, "status":status,
-                }))?;
+                let run=plan["checkpointRun"].as_str().ok_or_else(stale)?;
+                tx.accept_worker_result(run,&acceptance)?;
+                op.record(tx,&doc,"run_accepted","",json!({"runId":run,"sessionId":version.session_id,"followUpEpoch":version.follow_up_epoch,"resultRevision":version.result_revision,"acceptance":acceptance}))?;
             }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
@@ -227,9 +236,23 @@ impl MatterService {
                     .map_err(|_| stale())?;
                 let plan = live_plan
                     .cloned()
-                    .or_else(|| supervisor.find_plan_by_session(scope, &version.session_id))
+                    .or_else(|| projection::run_plan_snapshot(tx, scope, &run))
                     .ok_or_else(stale)?;
                 let origin = &plan["delegationOrigin"];
+                if run["resultId"] != version.result_revision
+                    || run["runId"] != plan["checkpointRun"]
+                    || run["executionOutcome"] != "completed"
+                    || run["attemptNo"] != origin["attemptNo"]
+                    || !matches!(
+                        run["verificationStatus"].as_str(),
+                        Some("passed" | "skipped")
+                    )
+                    || (run["verificationStatus"] == "skipped"
+                        && !acceptance::independent_verifier_not_required(&plan))
+                    || !tx.current_result(id, &version.result_revision)?
+                {
+                    return Err(stale());
+                }
                 if run["state"] != "settled"
                     || run["briefRevision"] != doc["briefRevision"]
                     || origin["matterId"] != id
@@ -256,6 +279,9 @@ impl MatterService {
                     return Err(stale());
                 }
                 let git_version = execution::candidate_git_version(&plan)?;
+                let mut run = run;
+                run["workerConversationId"] = origin["workerConversationId"].clone();
+                run["worktreeIdentity"] = git_version["worktreeIdentity"].clone();
                 let refs = result_evidence(&plan);
                 let mut rows = self.plan_tool_rows(&plan, &refs)?;
                 self.retain_positive_run_evidence(&plan, version, &mut rows)?;
@@ -269,7 +295,7 @@ impl MatterService {
                     )?);
                 }
                 Ok(CandidateFacts {
-                    version: json!({"result":version,"git":git_version}),
+                    version: json!({"result":version,"git":git_version,"reviewRevision":plan["reviewRevision"]}),
                     plan: Some(plan),
                     run,
                     rows,
@@ -284,13 +310,7 @@ impl MatterService {
                 {
                     return Err(unknown_evidence());
                 }
-                let rows = self.direct_rows(doc, evidence_refs)?;
-                Ok(CandidateFacts {
-                    version: json!(candidate),
-                    plan: None,
-                    run: Value::Null,
-                    rows,
-                })
+                self.direct_candidate(tx, doc, evidence_refs)
             }
             MatterReviewCandidate::Other(MatterNonRunCandidate::Waivers) => Ok(CandidateFacts {
                 version: json!(candidate),
@@ -326,7 +346,7 @@ impl MatterService {
             else {
                 continue;
             };
-            let Some(plan) = supervisor.find_plan_by_session(scope, session) else {
+            let Some(plan) = projection::run_plan_snapshot(tx, scope, &run) else {
                 continue;
             };
             let review = &plan["deliveryBinding"];
@@ -471,93 +491,6 @@ impl MatterService {
         Ok(rows)
     }
 
-    pub(super) fn direct_rows(&self, doc: &Value, refs: &[String]) -> Result<Vec<Value>> {
-        let id = matter_id(doc)?;
-        let store = ConversationStore::new(&self.home);
-        let meta = store
-            .read_metadata(id)
-            .map_err(|_| unknown_evidence())?
-            .metadata
-            .ok_or_else(unknown_evidence)?;
-        if meta["role"] != "matter_thread" || meta["workspaceId"] != doc["workspaceId"] {
-            return Err(unknown_evidence());
-        }
-        let active = store
-            .read_conversation_execution(id)
-            .map_err(|_| unknown_evidence())?;
-        let mut rows = ToolProvenance::new(&self.home)
-            .list_for_conversation(id, None)
-            .map_err(|_| unknown_evidence())?;
-        rows.retain(|row| {
-            row["evidenceRef"]
-                .as_str()
-                .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
-        });
-        rows.retain_mut(|row| {
-            let scope =
-                json!({"workspaceId":doc["workspaceId"],"matterId":id,"turnId":row["streamId"]});
-            self.project_browser_row(row, &scope)
-        });
-        if rows.len() != refs.len()
-            || rows.iter().any(|row| {
-                row["conversationId"] != id
-                    || !row["planId"].is_null()
-                    || !row["streamId"].is_string()
-                    || !row["toolCallId"].is_string()
-                    || !row["capabilityId"].as_str().is_some_and(|capability| {
-                        crate::verifier::WORKER_CAPABILITY_CEILING.contains(&capability)
-                            || capability.starts_with("local.mcp.")
-                            || capability.starts_with("local.skill.")
-                    })
-            })
-        {
-            return Err(unknown_evidence());
-        }
-        let (found, _) = store
-            .fold_committed(
-                id,
-                || (HashSet::new(), HashSet::new()),
-                |(turns, found), message, _| {
-                    if message["kind"] != "direct_tool_step" || message["role"] != "assistant" {
-                        return Ok(());
-                    }
-                    let Some(turn) = message["turnId"].as_str() else {
-                        return Ok(());
-                    };
-                    if message["directIntakeDigest"].is_string()
-                        && message["matterBriefRevision"] == doc["briefRevision"]
-                        && message["matterReopenedAt"] == doc["reopenedAt"]
-                    {
-                        turns.insert(turn.to_owned());
-                    }
-                    if !turns.contains(turn) || message["streamId"] != turn {
-                        return Ok(());
-                    }
-                    for row in rows.iter().filter(|row| row["streamId"] == turn) {
-                        let call = row["toolCallId"].as_str().unwrap_or_default();
-                        if active.as_ref().is_some_and(|execution| {
-                            execution.identity.stream_id == turn
-                                && execution
-                                    .pending_tools
-                                    .iter()
-                                    .any(|pending| pending.tool_call_id == call)
-                        }) {
-                            continue;
-                        }
-                        if let Some(reference) = positive_result_ref(row, &message) {
-                            found.insert(reference.to_owned());
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(|_| unknown_evidence())?;
-        if found.1.len() != refs.len() {
-            return Err(unknown_evidence());
-        }
-        Ok(rows)
-    }
-
     pub(super) fn complete_review(
         &self,
         supervisor: &SessionSupervisor,
@@ -683,14 +616,22 @@ impl MatterService {
         plan_override: Option<&Value>,
     ) -> Result<Value> {
         validate_text(&request.summary, MAX_TEXT)?;
-        if request.session_id.is_some() || request.follow_up_epoch.is_some() {
-            return Err(invalid());
-        }
+
         let review = doc["review"].clone();
         if request.review_id.as_deref() != review["reviewId"].as_str() {
             return Err(stale());
         }
         let (facts, checks) = self.complete_review(supervisor, tx, doc, plan_override)?;
+        if request
+            .session_id
+            .as_ref()
+            .is_some_and(|s| facts.run["sessionId"] != *s)
+            || request
+                .follow_up_epoch
+                .is_some_and(|e| facts.run["followUpEpoch"] != e)
+        {
+            return Err(stale());
+        }
         let plan = facts.plan.as_ref().unwrap_or(&Value::Null);
         if facts.plan.is_some() && !plan["resultAcceptance"]["acceptedAt"].is_string() {
             return Err(MatterError::Rejected("SESSION_ACCEPTANCE_REQUIRED"));
@@ -746,10 +687,15 @@ impl MatterService {
             "acceptance":plan["resultAcceptance"], "trust":"verified",
         });
         let id = matter_id(doc)?;
-        if let Some(diff) =
-            crate::worktree::matter_worktree_diff(&plan["deliveryBinding"], &facts.version["git"])
+        if facts.version["git"]["clean"] != true
+            && let Some(worker) = facts.run["workerConversationId"].as_str()
+            && let Some(diff) = crate::worktree::matter_worktree_diff(
+                &plan["deliveryBinding"],
+                &facts.version["git"],
+            )
             && let Ok(artifact) =
-                peer_store::ToolArtifactStore::new(&self.home).publish_utf8(id, &diff, &|| false)
+                peer_store::ToolArtifactStore::new(&self.home)
+                    .publish_utf8(worker, &diff, &|| false)
         {
             snapshot["diffArtifact"] = json!(artifact);
         }
@@ -762,12 +708,17 @@ impl MatterService {
         ));
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let mut deliverables = self.project_deliverables(
+            tx,
             scope,
             matter_id(doc)?,
             &snapshot,
             std::slice::from_ref(&facts.run),
         );
-        deliverables.extend(self.pull_request_deliverables(doc, std::slice::from_ref(&facts.run)));
+        deliverables.extend(self.pull_request_deliverables(
+            tx,
+            doc,
+            std::slice::from_ref(&facts.run),
+        ));
         snapshot["deliverables"] = json!(deliverables);
         Ok(snapshot)
     }
@@ -881,4 +832,16 @@ fn failed_shell_output_never_verifies_a_candidate() {
     );
     message["segments"][0]["result"]["status"] = json!("failed");
     assert_eq!(positive_result_ref(&indexed, &message), None);
+}
+
+#[test]
+fn maintenance_clock_never_supplies_a_result_revision() {
+    let mut plan = json!({"updatedAt":"2026-12-12T10:30:00Z"});
+    assert!(result_revision(&plan).is_null());
+    plan["workerResultRevision"] = json!("submitted");
+    plan["updatedAt"] = json!("2026-12-12T11:00:00Z");
+    assert_eq!(result_revision(&plan), "submitted");
+    plan["resultAcceptance"] = json!({"resultRevision":"verified-report"});
+    plan["updatedAt"] = json!("2026-12-12T11:30:00Z");
+    assert_eq!(result_revision(&plan), "verified-report");
 }

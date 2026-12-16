@@ -23,6 +23,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let data = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(data.path());
         let repo = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeProjectHost::new(data.path(), "wait-fixture", Some(1)).unwrap());
         let (record, profile) = host
@@ -30,12 +31,78 @@ impl Fixture {
             .unwrap();
         let ws = record.workspace_id;
         host.ensure_lease(&ws).unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         Self {
             _data: data,
             _repo: repo,
             host,
             ws,
-            conversation: profile.agent_conversation_id.unwrap(),
+            conversation,
+        }
+    }
+    fn record(&self, event: &Value, id: &str, kind: &str, mut meta: Value) {
+        use peer_store::matter::v10 as db;
+        let bot = registration(self.home(), &self.ws).unwrap();
+        let mut k = db::MatterKernelV10::open_live(self.home()).unwrap();
+        let l = &self.conversation;
+        let fence = db::Fence {
+            workspace: &self.ws,
+            owner: self.host.host_id(),
+            generation: k
+                .workspace_writer_state(&self.ws)
+                .unwrap()
+                .unwrap()
+                .generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let generation = k.foreground_head(&self.ws, &bot, l).unwrap().generation;
+        let db::BackgroundClaim::New { attempt, turn } = k
+            .claim_background(
+                fence,
+                &bot,
+                l,
+                generation,
+                &[event["eventId"].as_str().unwrap().to_owned(), id.into()],
+                &"a".repeat(64),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let c = db::ForegroundExecution {
+            fence,
+            bot: &bot,
+            logical: l,
+            generation,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: 1,
+        };
+        meta["wakeEventIds"] = json!([event["eventId"]]);
+        let record =
+            json!({"id":turn,"turnId":turn,"kind":"agent_turn","role":"assistant","meta":meta});
+        if kind == "agent_reply" {
+            k.seal_foreground_reply(
+                c,
+                &json!({"role":"assistant","kind":"agent_reply","content":"fixture","meta":meta}),
+            )
+            .unwrap();
+            k.finish_foreground_reply(c, &record, &[]).unwrap();
+        } else {
+            k.record_foreground_execution(c, &record, &[]).unwrap();
+            k.end_background(
+                c,
+                if kind == "agent_turn"
+                    && meta["errorCode"].is_null()
+                    && meta["diagnosticTiming"]["outcome"] == "done"
+                {
+                    db::BackgroundEnd::Silent
+                } else {
+                    db::BackgroundEnd::Undispatched
+                },
+            )
+            .unwrap();
         }
     }
     fn home(&self) -> &Path {
@@ -114,8 +181,12 @@ fn adr160_deadline_equality_races_cancel_and_restart_without_duplicate_wakes() {
         .unwrap();
     assert!(recovery::dispatch(&f.host, &f.ws).unwrap());
     assert_eq!(f.host.inbox().list_recent(&f.ws, 10).len(), 1);
-    let at = crate::now_iso();
-    f.host.conversations().append_message_idempotent(&f.conversation,&json!({"id":"turn-w","kind":"agent_turn","role":"assistant","turnId":"turn-w","content":"","createdAt":at,"meta":{"wakeEventIds":[event["eventId"]]}}),&at,None).unwrap();
+    f.record(
+        &event,
+        "turn-w",
+        "agent_turn",
+        json!({"diagnosticTiming":{"outcome":"done"}}),
+    );
     assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
     assert!(f.wakes().is_empty());
     let mut batch = vec![event];
@@ -154,9 +225,19 @@ fn adr160_parent_revision_history_cancellation_and_suppression() {
     assert_eq!(detail()["waitLinks"].as_array().unwrap().len(), 2);
     assert!(detail()["waitLinks"][0].get("url").is_none());
     recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap();
-    let mut events = service.wake_events(&f.ws).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["kind"], "wait_expired");
+    let db =
+        rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let notices = || {
+        db.query_row("SELECT count(*) FROM timeline_outbox WHERE entity_kind='wait' AND payload_json->>'status'='expired' AND payload_json->>'matterId'=?",[id],|r|r.get::<_,u64>(0)).unwrap()
+    };
+    assert_eq!(notices(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM matter_runs", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(f.wakes().is_empty());
     assert_eq!(detail()["revision"], 4);
     service
         .cancel(
@@ -174,9 +255,8 @@ fn adr160_parent_revision_history_cancellation_and_suppression() {
     let history = detail();
     assert_eq!(history["waitLinks"][0]["state"], "cancelled");
     assert_eq!(history["waitLinks"][1]["state"], "expired");
-    assert!(service.wake_events(&f.ws).unwrap().is_empty());
-    recovery::recheck(f.home(), &f.ws, id, &mut events).unwrap();
-    assert!(events.is_empty());
+    assert_eq!(notices(), 0);
+    assert!(f.wakes().is_empty());
 }
 #[test]
 fn adr160_refuse_pid_and_require_exact_generation() {
@@ -379,12 +459,13 @@ async fn adr160_real_loopback_signed_push_and_exact_github_recovery() {
     };
     let fault =
         rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
-    fault.execute_batch("CREATE TRIGGER inject_power_loss BEFORE INSERT ON bot_wait_outbox BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap();
+    // Cause a PK conflict inside terminal delivery without changing the signed schema.
+    fault.execute("INSERT INTO bot_wait_outbox SELECT wait_id,scope,conversation_id,'fault','suppressed','{}' FROM event_waits WHERE wait_id=?", [&ci]).unwrap();
     assert!(post("delivery").await.starts_with("HTTP/1.1 400"));
     assert_eq!(f.wait(&ci).status, "armed");
     assert!(f.wakes().is_empty());
     fault
-        .execute_batch("DROP TRIGGER inject_power_loss")
+        .execute("DELETE FROM bot_wait_outbox WHERE event_id='fault'", [])
         .unwrap();
     drop(fault);
     assert!(post("delivery").await.starts_with("HTTP/1.1 204"));
@@ -469,15 +550,7 @@ fn adr160_failed_and_stopped_turns_are_not_bot_wait_receipts() {
             )
             .unwrap()
         };
-        let append = |id: &str, kind: &str, mut meta: Value| {
-            meta["wakeEventIds"] = json!([event["eventId"]]);
-            let at = crate::now_iso();
-            let row = json!({"id":id,"turnId":id,"kind":kind,"role":"assistant","content":"fixture","createdAt":at,"meta":meta});
-            f.host
-                .conversations()
-                .append_message_idempotent(&f.conversation, &row, &at, None)
-                .unwrap();
-        };
+        let append = |id: &str, kind: &str, meta: Value| f.record(&event, id, kind, meta);
         let mut batch = vec![event.clone()];
         for (id, kind, meta) in [
             (
@@ -610,14 +683,178 @@ async fn quiet_wait_turn_records_summary_without_reply() {
         )
         .await
         .unwrap();
-    let rows = f
+    let visible = f
         .host
-        .conversations()
-        .read_committed(&f.conversation, None, 8 * 1024 * 1024)
+        .directory()
+        .read_interactions(&f.ws, 50, None)
+        .unwrap();
+    assert!(
+        !visible
+            .messages
+            .iter()
+            .any(|r| r["kind"] == "agent_reply" || r["kind"] == "agent_turn")
+    );
+    let rows = peer_store::matter::v10::MatterKernelV10::open_live(f.home())
         .unwrap()
-        .history
-        .messages;
-    assert!(!rows.iter().any(|r| r["kind"] == "agent_reply"));
+        .quiet_background_turns(
+            &f.ws,
+            &registration(f.home(), &f.ws).unwrap(),
+            &f.conversation,
+        )
+        .unwrap();
     let turn = rows.iter().find(|r| r["kind"] == "agent_turn").unwrap();
     assert_eq!(turn["quietSummary"]["triggerKind"], "event_wait");
+}
+
+#[test]
+fn paused_workspace_unbound_wait_is_independent_of_bound_deadline() {
+    use peer_store::matter::v10::{Fence, MatterKernelV10, Operation, Run, WorkspaceMode};
+    let f = Fixture::new();
+    let w = &f.ws;
+    let mut k = MatterKernelV10::open_live(f.home()).unwrap();
+    let bot = registration(f.home(), w).unwrap();
+    let logical = k.logical_for_bot(w, &bot).unwrap().unwrap();
+    let writer = k.workspace_writer_state(w).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let fence = Fence {
+        workspace: w,
+        owner: f.host.host_id(),
+        generation: writer.generation,
+        now,
+    };
+    k.initialize_run(
+        Operation { fence, key: "seed" },
+        &logical,
+        Run {
+            matter: "task",
+            run: "r",
+            epoch: 0,
+            version: 1,
+        },
+        "s",
+        &json!({"deliveryContract":"code_patch","executionMode":"write","isolation":"worktree"}),
+        10000,
+    )
+    .unwrap();
+    let mut request = f.timer("bound");
+    request["matterId"] = "#1".into();
+    request["revision"] = 1.into();
+    let bound = f.run(CREATE, &request, 1000).unwrap();
+    let id = bound["wait"]["waitId"].as_str().unwrap();
+    let paused = k
+        .set_workspace_mode(
+            w,
+            f.host.host_id(),
+            writer.generation,
+            now,
+            WorkspaceMode::Paused,
+        )
+        .unwrap();
+    let plain = f.run(CREATE, &f.timer("plain"), 1000).unwrap();
+    assert!(
+        f.run(
+            CANCEL,
+            &json!({"operationId":"blocked","waitId":id,"expectedVersion":1}),
+            1500
+        )
+        .is_err()
+    );
+    recovery::reconcile(f.home(), w, true, &Fake(2000)).unwrap();
+    assert_eq!(f.wait(id).status, "armed");
+    assert_eq!(
+        f.wait(plain["wait"]["waitId"].as_str().unwrap()).status,
+        "expired"
+    );
+    assert_eq!(f.wakes().len(), 1);
+    assert_eq!(
+        paused.projection_seq,
+        k.workspace_writer_state(w).unwrap().unwrap().projection_seq
+    );
+    let db =
+        rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let notices = || {
+        db.query_row(
+            "SELECT count(*) FROM worker_mailbox WHERE kind='notice'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(notices(), 0);
+    k.set_workspace_mode(
+        w,
+        f.host.host_id(),
+        paused.generation,
+        now,
+        WorkspaceMode::Active,
+    )
+    .unwrap();
+    recovery::reconcile(f.home(), w, true, &Fake(3000)).unwrap();
+    recovery::reconcile(f.home(), w, true, &Fake(4000)).unwrap();
+    assert_eq!(notices(), 1);
+    assert_eq!(f.wait(id).status, "expired");
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM timeline_outbox WHERE entity_kind='wait'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn bound_deadline_notifies_only_the_current_run_once() {
+    for state in ["running", "waiting"] {
+        let f = Fixture::new();
+        let service = MatterService::new(f.home());
+        let created = service
+            .create_user(
+                &f.ws,
+                "open",
+                serde_json::from_value(
+                    json!({"title":"Bound","goal":"Observe","doneMeans":"Done"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let id = created.receipt["matterId"].as_str().unwrap();
+        let db =
+            rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+        db.execute(
+            "INSERT INTO matter_session_owners VALUES(?,'session',?)",
+            [&f.ws[..], id],
+        )
+        .unwrap();
+        db.execute("INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state)
+        SELECT 'current',scope,matter_id,brief_revision,'session',3,1,'write','worktree',delivery_contract,'{}','fixture',? FROM matters WHERE matter_id=?", [state,id]).unwrap();
+        db.execute(
+            "UPDATE matters SET active_run_id='current',status='in_progress' WHERE matter_id=?",
+            [id],
+        )
+        .unwrap();
+        let mut p = f.timer("run");
+        p["matterId"] = id.into();
+        p["revision"] = 1.into();
+        let wait = f.run(CREATE, &p, 1000).unwrap()["wait"]["waitId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for ms in [2000, 3000] {
+            recovery::reconcile(f.home(), &f.ws, true, &Fake(ms)).unwrap();
+        }
+        assert_eq!(f.wait(&wait).status, "expired");
+        assert_eq!(db.query_row("SELECT count(*) FROM worker_mailbox WHERE run_id='current' AND epoch=3 AND kind='notice' AND payload_json->>'waitId'=?", [&wait],|r|r.get::<_,u64>(0)).unwrap(),1);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM timeline_outbox WHERE entity_kind='wait'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert!(f.wakes().is_empty());
+    }
 }

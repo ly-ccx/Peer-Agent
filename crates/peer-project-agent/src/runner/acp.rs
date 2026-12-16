@@ -77,17 +77,22 @@ impl ProjectAgentRunner {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
-        let meta = store
-            .read_metadata(opts.conversation_id)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::external_conversation_owned(
-            &profile,
-            opts.conversation_id,
-            &meta,
-        ) {
-            return Err(ProjectError::code("runtime_scope_mismatch"));
-        }
+        let logical = super::logical::current(opts.conversation_id);
+        if let Some(t) = &logical {
+            t.check()?;
+        } else {
+            let meta = store
+                .read_metadata(opts.conversation_id)?
+                .metadata
+                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+            if !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            ) {
+                return Err(ProjectError::code("runtime_scope_mismatch"));
+            }
+        };
         let workspace = opts
             .workspace_path
             .canonicalize()
@@ -98,40 +103,57 @@ impl ProjectAgentRunner {
             .map_err(|error| ProjectError::code(error.0))?;
         let permissions = RuntimePermissionTranslator::from(policy.0).generic_acp();
         let still_admitted = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &epoch)
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
         let turn_id = prepared_input.turn_id.clone();
         let reply_id = format!("{turn_id}-reply");
-        let transcript = HarnessTranscript::new(
-            &self.data_home,
-            opts.conversation_id,
-            opts.workspace_id,
-            None,
-            HarnessRole::Direct,
-        );
+        let transcript = {
+            let transcript = HarnessTranscript::new(
+                &self.data_home,
+                opts.conversation_id,
+                opts.workspace_id,
+                None,
+                HarnessRole::Direct,
+            );
+            if let Some(t) = logical.clone() {
+                transcript.with_foreground(move |m| t.transport(m))
+            } else {
+                transcript
+            }
+        };
         let settings = &selection.instance.instance.settings;
         let config_fingerprint =
-            crate::runtime_binding::instance_account_fingerprint(&selection.instance, &workspace);
+            crate::runtime_binding::registered_account_fingerprint(&selection.instance, &workspace);
         let same_instance = |identity: &RuntimeFrozenIdentity| {
             identity.run_runtime_kind == RuntimeKind::Acp
                 && identity.runtime_instance_id == settings.instance_id
                 && identity.instance_config_fingerprint.as_deref()
                     == Some(config_fingerprint.as_str())
         };
-        let existing = store
-            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
-        let previous = existing
-            .history
-            .messages
-            .iter()
-            .find_map(|row| row.get("runtimeIdentity"))
-            .cloned()
-            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-            .transpose()
-            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let mut intake_empty = true;
+        let previous = if logical.is_some() {
+            None
+        } else {
+            let existing = store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            intake_empty = existing.history.messages.is_empty();
+            existing
+                .history
+                .messages
+                .iter()
+                .find_map(|row| row.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
+        };
         if previous.is_some()
             && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
         {
@@ -187,7 +209,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter: None,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -274,10 +296,13 @@ impl ProjectAgentRunner {
                 let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
                 let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
                 external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
                 let approval_cancel = cancel.child_token();
                 let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                     .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
+                if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
+                    port=Box::new(direct_recovery::ExternalPermissionPort{logical:t.clone(),port});
+                }
                 let mut direct = None;
                 let mut seen = std::collections::HashSet::new();
                 let mut dispatched = false;
@@ -295,7 +320,7 @@ impl ProjectAgentRunner {
                     // Only a cold restore before intake is replay-safe. A late reply
                     // must never share the stream used for the replacement session.
                     let opened = if matches!(first, Err("runtime_protocol_timeout"))
-                        && existing.history.messages.is_empty()
+                        && intake_empty
                         && resume.is_some()
                         && let Some(timeout) = active.driver().timeout().filter(|t| t.is_resume_response())
                     {
@@ -303,14 +328,16 @@ impl ProjectAgentRunner {
                         lease.take().ok_or("runtime_invalid_transition")?.finish(false).await?;
                         let revalidate = || {
                             check_open_authority(cancel, still_admitted)?;
-                            if transcript.receipt(&frozen)?.is_some() {
+                            if let Some(t)=logical.as_ref(){
+                                t.acp_before_intake()?;
+                            }else if transcript.receipt(&frozen)?.is_some() {
                                 return Err("runtime_attempt_effect_unknown");
                             }
                             let current = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
                                 .freeze(Some(&selection.exact_binding()))
                                 .map_err(|_| "frozen_runtime_unavailable")?;
                             if current.instance.settings != selection.instance.instance.settings
-                                || crate::runtime_binding::instance_account_fingerprint(&current, &workspace) != config_fingerprint
+                                || crate::runtime_binding::registered_account_fingerprint(&current, &workspace) != config_fingerprint
                             {
                                 return Err("frozen_runtime_unavailable");
                             }
@@ -440,8 +467,11 @@ impl ProjectAgentRunner {
                 } else {
                     Ok(())
                 };
+                let refusal=turn.is_ok() && dispatched && !cancelled && content.acp_denial.is_some()
+                    && content.acp_timeout.is_none() && content.acp_restore_timeout.is_none()
+                    && content.reply.is_empty() && content.streamed.is_empty() && lease.is_some();
                 let closed = match lease {
-                    Some(active) => active.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await,
+                    Some(active) => active.finish(!refusal && (turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok())).await,
                     None => Ok(()),
                 };
                 if let Some(host) = direct {
@@ -453,7 +483,13 @@ impl ProjectAgentRunner {
                 if cancelled {
                     return Err(ProjectError::code("CANCELLED"));
                 }
-                stopped.and(closed).and(turn).map_err(ProjectError::code)
+                stopped.and(closed).and(turn).map_err(ProjectError::code)?;
+                if refusal && let Some(t)=super::logical::current(opts.conversation_id)
+                    && t.task.is_none() && !t.input_ref.is_empty() {
+                    t.private(&json!({"kind":"execution_progress","turnId":t.turn,"id":format!("acp-closed:{}",t.turn),
+                        "processStopped":true,"transportClosed":true,"denial":content.acp_denial}))?;
+                }
+                Ok(())
             }).await
         }.await;
         content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
@@ -1147,228 +1183,8 @@ mod tests {
         instance_id
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn acp_wake_timeout_cancels_hung_driver_backs_off_and_advances_next_matter() {
-        use crate::matter::{Brief, DetailPage, MatterService};
-        use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
-        use peer_store::matter::{MATTER_DATABASE, MatterStore, MatterStoreResult};
-        use std::time::Duration;
-
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let pid_file = home.path().join("hung-acp.pid");
-        let script = format!(
-            r#"#!/usr/bin/env python3
-import json, os, sys, time
-
-if "--version" in sys.argv:
-    print("fixture v2.4.5")
-    sys.exit(0)
-
-pid_file = {pid_file:?}
-session = "session-timeout"
-
-def emit(**fields):
-    print(json.dumps({{"jsonrpc": "2.0", **fields}}), flush=True)
-
-def reply(id_, **result):
-    emit(id=id_, result=result)
-
-def update(variant, **fields):
-    emit(method="session/update", params={{
-        "sessionId": session, "update": {{"sessionUpdate": variant, **fields}}
-    }})
-
-for raw in sys.stdin:
-    frame = json.loads(raw)
-    method, id_ = frame.get("method"), frame.get("id")
-    if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True}},
-              agentInfo={{"name": "fixture", "version": "2.4.5"}})
-    elif method in ("session/new", "session/load"):
-        reply(id_, sessionId=session, models={{"currentModelId": "fixture-model",
-              "availableModels": [{{"modelId": "fixture-model", "name": "Fixture"}}]}})
-    elif method == "session/prompt":
-        text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
-        if "hung-session-1" in text:
-            with open(pid_file, "w", encoding="utf-8") as fh:
-                fh.write(str(os.getpid()))
-            update("agent_message_chunk", content={{"type": "text", "text": "Starting review..."}})
-            # Intentionally hang without sending Completed and ignore session/cancel.
-            time.sleep(30)
-        else:
-            update("agent_message_chunk", content={{"type": "text", "text": "Matter 2 candidate reviewed."}})
-            reply(id_, stopReason="end_turn")
-    elif method == "session/cancel":
-        pass
-    elif id_ is not None:
-        reply(id_)
-"#
-        );
-        let instance_id = install_acp_fixture(home.path(), "acp-wake-timeout-fixture", &script);
-        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("ACP Timeout Bot"))
-            .unwrap();
-        let scope = &entry.workspace_id;
-        let main_conv = profile.agent_conversation_id.unwrap();
-        host.profiles()
-            .set_runtime_binding(
-                scope,
-                Some(RuntimeBinding {
-                    kind: RuntimeKind::Acp,
-                    instance_id: Some(instance_id),
-                    acp_product_id: Some("opencode".into()),
-                    model: Some("fixture-model".into()),
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-        host.runner().set_acp_turn_timeouts(
-            Some(Duration::from_millis(500)),
-            Some(Duration::from_millis(350)),
-        );
-        host.ensure_lease(scope).unwrap();
-
-        let service = MatterService::new(home.path());
-        let create_candidate_matter = |op: &str, title: &str, session_id: &str, act_id: &str| {
-            let brief: Brief = serde_json::from_value(json!({
-                "title": title,
-                "goal": "Verify ACP wake timeout and backoff",
-                "constraints": [],
-                "doneMeans": "Review completes cleanly"
-            }))
-            .unwrap();
-            let opened = service.create_user(scope, op, brief).unwrap();
-            let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
-            let at = "2026-12-13T10:00:00.000Z";
-            let run = json!({
-                "sessionId": session_id,
-                "state": "settled",
-                "hostStatus": "result_ready",
-                "executionMode": "write",
-                "role": "worker",
-                "briefRevision": 1,
-                "followUpEpoch": 0,
-                "candidateVerifierOutcome": "passed",
-                "resultRevision": at,
-            });
-            MatterStore::new(home.path())
-                .write(scope, |tx| -> MatterStoreResult<()> {
-                    let mut doc = tx.get(&matter_id)?;
-                    let versions = peer_store::matter::MatterVersions {
-                        revision: doc["revision"].as_u64().unwrap_or_default(),
-                        brief_revision: doc["briefRevision"].as_u64(),
-                    };
-                    doc["activeRunId"] = json!(session_id);
-                    tx.replace(&matter_id, versions, &doc)?;
-                    tx.link_run(&matter_id, session_id, 0, &run)?;
-                    tx.activity(
-                        &matter_id,
-                        &mut peer_store::matter::Activity {
-                            activity_id: act_id.into(),
-                            seq: 0,
-                            kind: "run_settled".into(),
-                            actor_kind: "host".into(),
-                            body: String::new(),
-                            payload: run.clone(),
-                            operation_id: format!("op-{act_id}"),
-                            created_at: at.into(),
-                        },
-                    )?;
-                    tx.enqueue(
-                        &matter_id,
-                        act_id,
-                        "wake_matter_thread",
-                        &json!({
-                            "sessionId": session_id,
-                            "followUpEpoch": 0,
-                            "status": "result_ready",
-                            "wakeKind": "session_ended",
-                            "resultRevision": at,
-                            "briefRevision": 1,
-                        }),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-            matter_id
-        };
-
-        let matter_1 =
-            create_candidate_matter("create-m1", "Hung Matter 1", "hung-session-1", "act-hung-1");
-        let matter_2 = create_candidate_matter(
-            "create-m2",
-            "Healthy Matter 2",
-            "healthy-session-2",
-            "act-healthy-2",
-        );
-
-        let cancel = CancellationToken::new();
-        let tick_1 = host
-            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
-            .await
-            .unwrap();
-        let failed = tick_1.last_turn.expect("first wake should run matter 1");
-        assert_eq!(
-            failed.end,
-            TurnEndKind::Failed {
-                code: "runtime_turn_timeout".into()
-            }
-        );
-        assert!(
-            peer_runtime::harness::RuntimePool::global()
-                .status(home.path())
-                .slots
-                .is_empty(),
-            "timed-out ACP driver must be stopped and removed from RuntimePool"
-        );
-        assert!(pid_file.is_file(), "fixture should have started");
-
-        // Verify matter_1 outbox recorded wakeRetry backoff with runtime_turn_timeout.
-        let conn = rusqlite::Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
-        let raw: String = conn
-            .query_row(
-                "SELECT payload_json FROM matter_outbox WHERE activity_id='act-hung-1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let retry = &serde_json::from_str::<Value>(&raw).unwrap()["wakeRetry"];
-        assert_eq!(retry["attempts"], 1);
-        assert_eq!(retry["status"], "backoff");
-        assert_eq!(retry["lastError"], "runtime_turn_timeout");
-        assert!(
-            retry["nextAttemptMs"].as_i64().unwrap() > retry["lastAttemptMs"].as_i64().unwrap()
-        );
-
-        // Next tick skips backed-off matter_1 and immediately completes matter_2!
-        let tick_2 = host
-            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
-            .await
-            .unwrap();
-        let ok = tick_2
-            .last_turn
-            .expect("second wake should advance to matter 2");
-        assert!(matches!(ok.end, TurnEndKind::ReplyCommitted { .. }));
-        let m2_detail = service
-            .get(scope, &matter_2, &DetailPage::default())
-            .unwrap();
-        assert_eq!(
-            m2_detail["matter"]["candidateReview"]["phase"],
-            "awaiting_confirmation"
-        );
-        let m1_detail = service
-            .get(scope, &matter_1, &DetailPage::default())
-            .unwrap();
-        assert_eq!(
-            m1_detail["matter"]["candidateReview"]["phase"],
-            "awaiting_review"
-        );
-        let _ = main_conv;
-    }
-
+    // The live scoped timeout and next-Matter scheduling regression runs
+    // in peer-core-rpc's acp_hung_candidate_review test.
     #[cfg(unix)]
     #[tokio::test]
     async fn acp_wall_clock_timeout_stops_continuously_streaming_hung_turn() {

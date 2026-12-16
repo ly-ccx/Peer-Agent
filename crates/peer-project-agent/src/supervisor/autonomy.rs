@@ -40,8 +40,6 @@ impl SessionSupervisor {
             .filter(|p| {
                 let origin = &p["delegationOrigin"];
                 origin["parentConversationId"] == parent_id
-                    || origin["matterId"].is_string()
-                        && origin["matterThreadConversationId"] == parent_id
             })
             .ok_or_else(|| ProjectError::code("out_of_scope"))
     }
@@ -192,9 +190,31 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("retry_scope_changed"));
         }
-        let parent_messages =
-            crate::read_full_conversation_messages(&self.conversations, &state.conversation_id)?;
         let anchors = self.summarize(&old).anchor_message_ids;
+        let parent_messages =
+            if let Some((bot, l)) = self.registered_bot_parent(&state.workspace_id)? {
+                if l != state.conversation_id {
+                    return Err(ProjectError::code("out_of_scope"));
+                }
+                let invalid = |_| ProjectError::code("invalid_anchor");
+                let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                    .map_err(invalid)?;
+                let snapshot = k
+                    .interaction_snapshot(&state.workspace_id, &bot, &l, None)
+                    .map_err(invalid)?;
+                anchors
+                    .iter()
+                    .map(|id| {
+                        crate::vnext::conversation::message(
+                            &state.workspace_id,
+                            snapshot.message(id).map_err(invalid)?,
+                        )
+                        .ok_or_else(|| ProjectError::code("invalid_anchor"))
+                    })
+                    .collect::<Result<Vec<_>, ProjectError>>()?
+            } else {
+                crate::read_full_conversation_messages(&self.conversations, &state.conversation_id)?
+            };
         if anchors.is_empty()
             || anchors.iter().any(|id| {
                 !parent_messages.iter().any(|message| {

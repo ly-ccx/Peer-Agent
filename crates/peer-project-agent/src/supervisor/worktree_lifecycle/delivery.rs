@@ -230,7 +230,7 @@ impl SessionSupervisor {
         };
         plan["deliveryHandoff"] = receipt.clone();
         if receipt["status"] == "reconciling" {
-            self.write_plan(plan)?;
+            self.persist_worktree_state(plan, None)?;
             self.protect_worktree_operation(plan)?;
         } else {
             self.finish_worktree_operation(plan, &receipt)?;

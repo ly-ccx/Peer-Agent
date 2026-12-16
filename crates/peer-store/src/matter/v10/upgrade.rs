@@ -31,6 +31,9 @@ fn signature(db: &Connection) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
+fn migration_checksum(source: &str, target: &str) -> String {
+    hash(format!("v9:{source}:v10:{target}").as_bytes())
+}
 fn baseline() -> Result<String> {
     let db = Connection::open_in_memory()?;
     for sql in [
@@ -59,12 +62,21 @@ pub(super) fn integrity(db: &Connection) -> Result<()> {
 }
 pub(super) fn validate(db: &Connection) -> Result<()> {
     version(db)?;
-    let expected = Connection::open_in_memory()?;
-    schema(&expected)?;
-    if signature(db)? != signature(&expected)?
+    // Only cache the fingerprint of the compiled migrations. Each actual
+    // database still undergoes signature, migration and integrity checks.
+    static EXPECTED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    if EXPECTED.get().is_none() {
+        let expected = Connection::open_in_memory()?;
+        schema(&expected)?;
+        let target = signature(&expected)?;
+        let checksum = migration_checksum(&baseline()?, &target);
+        let _ = EXPECTED.set((target, checksum));
+    }
+    let (schema_hash, checksum) = EXPECTED.get().ok_or(Error::Corrupt)?;
+    if signature(db)? != *schema_hash
         || !db
             .prepare("SELECT 1 FROM schema_migrations WHERE version=10 AND checksum=?")?
-            .exists([baseline()?])?
+            .exists([checksum])?
     {
         return Err(Error::Corrupt);
     }
@@ -150,6 +162,20 @@ pub(super) fn upgrade_registered(
         }
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         schema(&tx)?;
+        // Reject unfamiliar effects even if settled. Never relabel them as a legacy wake.
+        if let Some(kind) = tx
+            .query_row(
+                "SELECT kind FROM legacy.matter_outbox WHERE kind NOT IN
+             ('wake','wake_matter_thread','dispatch_run','stop_run','emit_decision_gate',
+              'emit_delivery_light_card','emit_run_failure_receipt','memory_delivery_candidate')
+             AND kind NOT GLOB 'emit_candidate_review_receipt:?*' ORDER BY id LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Err(Error::UnknownOutboxKind(kind));
+        }
         bindings::prepare(&tx, registrations)?;
         tx.execute_batch(include_str!("import.sql"))?;
         for name in [
@@ -183,7 +209,7 @@ pub(super) fn upgrade_registered(
         tx.execute_batch(include_str!("runs.sql"))?;
         tx.execute(
             "INSERT INTO schema_migrations VALUES(10,?,round(unixepoch('subsec')*1000))",
-            [checksum],
+            [migration_checksum(&checksum, &signature(&tx)?)],
         )?;
         tx.execute_batch("PRAGMA main.user_version=10")?;
         validate(&tx)?;

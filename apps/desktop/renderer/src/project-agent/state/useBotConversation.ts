@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TranslationKey } from '@peer-agent/i18n';
-import { updateQuietFeed } from './quietFeedGrouping';
-import type { QuietFeedPage } from '@peer-agent/protocol';
+
 import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
 import { conversationInputKeys } from './inputRecoveryProjection';
@@ -196,8 +195,6 @@ export function useBotConversation(
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState(false);
   const followRequestId = 0;
-  const quietEnabled = isActiveMainChat && !detached;
-  const [quiet, setQuiet] = useState<{ identity: string; page: QuietFeedPage }>();
   const pagerRef = useRef<ReturnType<typeof createConversationPager> | null>(null);
   const generationRef = useRef(0);
   const activityEventRef = useRef(0);
@@ -231,25 +228,14 @@ export function useBotConversation(
     let previousTip: string | undefined;
     let initializedRead = false;
     // Keep the pager and its reading position across detach/resume.
-    let quietEnabled = isActiveMainChat && !(warm.timeline?.anchor && !warm.timeline.joinLatest);
-    let syncSubscriptions = () => {};
-    setQuiet(undefined);
-    let feed: QuietFeedPage | undefined;
-    let publishedFeed: QuietFeedPage | undefined;
-    let latestFeed: QuietFeedPage | undefined;
     const pager = createConversationPager({
       seed: warm.timeline,
-      onHistoryReplaced: () => { feed = latestFeed; if (!conversationId && slot?.generation() === generation) botSwitchViewCache.evict(workspaceId); },
+      onHistoryReplaced: () => { if (!conversationId && slot?.generation() === generation) botSwitchViewCache.evict(workspaceId); },
       read: async params => {
         const revision = activityEventRef.current;
         const delivery = !params.before ? slot?.begin('delivery') : undefined;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, conversationId, ...params, presentationOnly: true, view: 'interactions',
-          ...(quietEnabled && { includeQuietFeed: true, ...(!params.before && feed?.feedVersion && { quietFeedVersion: feed.feedVersion }) }),
         });
-        if (quietEnabled && active() && result.ok && !result.availability) {
-          if (!params.before && result.quietFeedStatus === 'full') latestFeed = result.quietFeed;
-          feed = updateQuietFeed(result.status === 'refresh' && result.quietFeed ? undefined : feed, result, Boolean(params.before));
-        }
         const windowTransient = Boolean(transientAvailability(result));
         const queueTransient = !params.before && Boolean(transientPendingAvailability(result));
         if (windowTransient || queueTransient) openDelivery = delivery;
@@ -306,17 +292,6 @@ export function useBotConversation(
       },
       publish: snapshot => {
         if (!active()) return;
-        if (quietEnabled !== (isActiveMainChat && !snapshot.detached)) {
-          quietEnabled = isActiveMainChat && !snapshot.detached;
-          feed = latestFeed = undefined;
-          syncSubscriptions();
-          if (quietEnabled) queueMicrotask(() => { if (active()) refreshRef.current?.(); });
-        }
-        // Publish only once the pager has joined any intervening pages.
-        if (publishedFeed !== feed) {
-          publishedFeed = feed;
-          setQuiet(feed ? { identity: readingIdentity, page: feed } : undefined);
-        }
         setMessages(snapshot.messages);
         setDetached(snapshot.detached);
         if (snapshot.historyReplaced) setHistoryRevision(revision => revision + 1);
@@ -456,15 +431,6 @@ export function useBotConversation(
       heldQueueCode = undefined;
       void refresh.start();
     };
-    let offBus: (() => void) | undefined;
-    let offMatter: (() => void) | undefined;
-    syncSubscriptions = () => {
-      offBus?.();
-      offMatter?.();
-      offBus = quietEnabled ? clientApi.botBus?.onChange(() => onChange({})) : undefined;
-      offMatter = quietEnabled ? clientApi.onProjectMatterChanged?.(event => onChange({ workspaceIds: [event.workspaceId] })) : undefined;
-    };
-    syncSubscriptions();
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
     const immediateActivity = new Set(['awaiting_permission', 'settling', 'done', 'error', 'stopped', 'disposed']);
@@ -497,8 +463,6 @@ export function useBotConversation(
       refreshRef.current = null;
       saveWindowRef.current = () => {};
       generationRef.current += 1;
-      offBus?.();
-      offMatter?.();
       offMessages?.();
       offFacts?.();
       offActivity?.();
@@ -687,7 +651,6 @@ export function useBotConversation(
     runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired, inputDelivery,
     messages: shown,
     rows,
-    quietFeed: quietEnabled && quiet?.identity === readingIdentity ? quiet.page : undefined,
     viewRows: recoveryConversationRows(viewRows, runtimeRecovery),
     generating: !runtimeRecovery && isActivityRunning(activity),
     activeModelSelection: isActivityRunning(activity) ? activity?.modelSelection : undefined,

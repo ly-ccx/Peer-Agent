@@ -57,7 +57,7 @@ impl NativeProjectHost {
     pub(super) async fn pump_matter_async(
         &self,
         workspace: &str,
-        main: Option<&str>,
+        _main: Option<&str>,
         cancel: &CancellationToken,
     ) {
         let Some(epoch) = self.lease_epoch(workspace) else {
@@ -75,7 +75,7 @@ impl NativeProjectHost {
         let hub = self.coordination.clone();
         let listener = self.matter_changed_listener.clone();
         let workspace = workspace.to_owned();
-        let main = main.map(str::to_owned);
+
         let cancel = cancel.clone();
         flight
             .run(move || {
@@ -83,19 +83,7 @@ impl NativeProjectHost {
                 if !valid() {
                     return None;
                 }
-                let main = main.or_else(|| {
-                    let profile = BotProfileStore::new(&home)
-                        .read(&workspace)
-                        .filter(BotProfile::is_active)?;
-                    let conversations = ConversationStore::new(&home);
-                    crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                        conversations.read_metadata(id).ok()?.metadata
-                    })
-                })?;
-                if !valid() {
-                    return None;
-                }
-                let result = MatterService::new(&home).pump(&supervisor, &workspace, &main);
+                let result = MatterService::new(&home).reconcile_controls(&supervisor, &workspace);
                 if !valid() {
                     return None;
                 }

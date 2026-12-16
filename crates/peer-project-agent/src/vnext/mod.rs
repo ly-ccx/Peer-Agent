@@ -1,8 +1,12 @@
 //! Isolated ADR 163 host. Construction is explicit and never opens the live store.
+pub mod actions;
 pub mod authority;
 pub mod context;
+pub mod conversation;
 pub mod engine;
 pub mod host;
+pub mod input;
+pub mod offline;
 pub mod projection;
 pub mod scheduler;
 use peer_store::matter::v10 as db;

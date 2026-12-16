@@ -82,6 +82,7 @@ impl DirectProjectionGuard {
 /// Keep this executor across tool calls in the same project turn. Finish it
 /// when the runner leaves the turn so background handles can drain and settle.
 pub struct DirectTurnToolExecutor<'a> {
+    pub(crate) logical: bool,
     host: Host<'a>,
 }
 
@@ -209,14 +210,36 @@ impl NativeConversationRuntime {
             .await
             .ok_or(HostError("native_recorder_unavailable"))?;
         let store = ConversationStore::new(&self.home);
-        let meta = store
-            .read_metadata(options.conversation_id)?
-            .metadata
+        let bot_meta = match peer_store::PolicyStore::new(&self.home)
+            .registered_bot_metadata(options.workspace_id, &bot.conversation_id)?
+        {
+            Some(meta) => meta,
+            None => store
+                .read_metadata(&bot.conversation_id)?
+                .metadata
+                .ok_or(HostError("conversation_unavailable"))?,
+        };
+        let bot_parent = bot_meta["id"]
+            .as_str()
             .ok_or(HostError("conversation_unavailable"))?;
-        let bot_meta = store
-            .read_metadata(&bot.conversation_id)?
-            .metadata
-            .ok_or(HostError("conversation_unavailable"))?;
+        let (store, meta) = if let Some(session) = &self.foreground {
+            if external_worker.is_some() || bot_parent != options.conversation_id {
+                return Err(scope_mismatch());
+            }
+            session.bind(
+                options.workspace_id,
+                options.conversation_id,
+                options.turn_id,
+                &bot_meta,
+            )?;
+            (store.with_foreground(session.clone()), bot_meta.clone())
+        } else {
+            let meta = store
+                .read_metadata(options.conversation_id)?
+                .metadata
+                .ok_or(HostError("conversation_unavailable"))?;
+            (store, meta)
+        };
         let bound_workspace = bot_meta["workspacePath"]
             .as_str()
             .and_then(|path| std::fs::canonicalize(path).ok());
@@ -382,7 +405,7 @@ impl NativeConversationRuntime {
                 &expected,
                 &intent,
                 options.workspace_id,
-                &bot.conversation_id,
+                bot_parent,
                 recovery.as_ref().map(|proof| &proof.stopped),
             )
         };
@@ -408,6 +431,7 @@ impl NativeConversationRuntime {
         publication.advance_execution(&mut expected)?;
         let owned = attempt.cancellation();
         Ok(DirectTurnToolExecutor {
+            logical: self.foreground.is_some(),
             host: Host {
                 home: self.home.clone(),
                 store,

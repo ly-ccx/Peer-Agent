@@ -176,11 +176,13 @@ lease_until:Option<i64>,
 lease_generation:i64,
 version:i64});
 pub struct RunAuthorityRecord {
+    pub current_slot: bool,
     pub is_active_run: bool,
     pub run: RunRecord,
     pub matter: MatterRecord,
 }
 pub struct TaskTurnContextSnapshot {
+    pub artifact_digests: std::collections::BTreeMap<String, String>,
     pub generation: i64,
     pub authority: RunAuthorityRecord,
     pub result: Option<ResultRecord>,
@@ -217,11 +219,15 @@ fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
         params![run.scope, run.matter_id],
         MatterRecord::read,
     )?;
-    let is_active_run = matter.active_run_id.as_deref() == Some(run.run_id.as_str())
+    let current_slot = db
+        .prepare("SELECT 1 FROM authorized_run_slots WHERE run_id=?")?
+        .exists([&run.run_id])?;
+    let is_active_run = current_slot
         && matter.brief_revision == run.brief_revision
         && matches!(run.state.as_str(), "reserved" | "running" | "waiting")
         && matches!(matter.status.as_str(), "in_progress" | "waiting");
     Ok(RunAuthorityRecord {
+        current_slot,
         run,
         matter,
         is_active_run,
@@ -266,6 +272,7 @@ impl MatterKernelV10 {
         max: usize,
     ) -> Result<TaskTurnContextSnapshot> {
         let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
         let generation = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?.generation;
         let run = tx.query_row(
             "SELECT * FROM matter_runs WHERE scope=? AND matter_id=? AND run_id=? AND epoch=?",
@@ -295,7 +302,14 @@ impl MatterKernelV10 {
         } else {
             None
         };
+        let artifact_digests=tx.prepare("SELECT relative_path,sha256 FROM matter_artifacts a
+            WHERE a.matter_id=?1 AND ((a.kind='spec' AND a.run_id='' AND a.version=?2)
+             OR (a.kind='report' AND a.run_id IN (?3,?4) AND a.version=(SELECT MAX(b.version) FROM matter_artifacts b
+             WHERE b.matter_id=a.matter_id AND b.kind=a.kind AND b.run_id=a.run_id))) ORDER BY relative_path")?
+            .query_map(params![m,run.brief_revision,r,run.session_id],|row|Ok((row.get(0)?,row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(TaskTurnContextSnapshot {
+            artifact_digests,
             generation,
             authority: authority(&tx, run)?,
             target,
@@ -308,7 +322,8 @@ impl MatterKernelV10 {
                 .optional()?,
             view: tx.query_row("SELECT * FROM matter_view_meta WHERE matter_id=?", [m], ViewRecord::read).optional()?,
             gates: rows(&tx, "SELECT * FROM decision_gates WHERE matter_id=? AND
-            (status='open' OR (status='answered' AND created_by_run_id=?)) ORDER BY created_at,gate_id", params![m,r])?,
+            (status='open' OR (status='answered' AND created_by_run_id=?))
+            ORDER BY EXISTS(SELECT 1 FROM gate_continuation b WHERE b.gate_id=decision_gates.gate_id AND b.gate_version=decision_gates.version AND b.state='leased'),created_at,gate_id", params![m,r])?,
         })
     }
     pub fn read_bot_projection_snapshot(
@@ -320,6 +335,7 @@ impl MatterKernelV10 {
         limit: usize,
     ) -> Result<BotProjectionDbSnapshot> {
         let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w, b, l])? {
             return Err(Error::Fenced);
         }
@@ -347,7 +363,7 @@ impl MatterKernelV10 {
             logical_conversation_id=? ORDER BY run_id", [l])?,
             views: rows(&tx, "SELECT x.* FROM matter_view_meta x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
             ORDER BY matter_id", [l])?,
-            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
+            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
             gates: rows(&tx, "SELECT g.* FROM decision_gates g JOIN matters USING(matter_id) WHERE logical_conversation_id=? AND
             g.status IN ('open','answered') ORDER BY g.status DESC,g.updated_at DESC,gate_id", [l])?,
             mailbox: rows(&tx, "SELECT x.* FROM worker_mailbox x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
@@ -390,6 +406,9 @@ impl MatterKernelV10 {
         message: &str,
         ordinal: Option<i64>,
     ) -> Result<LegacyAnchorResolution> {
+        if super::super::erasure::archive_blocked(&self.root) {
+            return Err(Error::Fenced);
+        }
         use LegacyAnchorResolution::*;
         let mut q=self.db.prepare("SELECT
             l.logical_conversation_id,t.seq,t.deterministic_message_id,s.segment_no,a.proof_json,a.disposition
@@ -443,6 +462,7 @@ impl MatterKernelV10 {
         before: Option<i64>,
         limit: usize,
     ) -> Result<LogicalTimelinePage> {
+        super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
         let tx = &self.db;
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND logical_conversation_id=?")?.exists(params![w, l])? {
             return Err(Error::Fenced);
@@ -504,4 +524,205 @@ impl MatterKernelV10 {
         out.messages.reverse();
         Ok(out)
     }
+}
+
+impl MatterKernelV10 {
+    pub fn unbound_waits_for_main(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+    ) -> Result<Vec<super::super::event_waits::EventWait>> {
+        let tx = self.db.unchecked_transaction()?;
+        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w,b,l])? {return Err(Error::Fenced);}
+        let read = super::super::MatterRead {
+            db: &tx,
+            scope: w,
+            version: 10,
+        };
+        let mut waits = read
+            .settled_waits_in_window("", "~", 128)
+            .map_err(|_| Error::Corrupt)?;
+        waits.retain(|v| {
+            v.matter_id.is_none()
+                && (v.bot_id == b || v.bot_id == w)
+                && v.conversation_id.as_deref().is_none_or(|c| c == l)
+        });
+        Ok(waits)
+    }
+}
+
+impl MatterKernelV10 {
+    /// Resolve an old message-id cursor inside the authorized L and read the
+    /// verified segment bytes under the same snapshot as the routing metadata.
+    pub fn read_conversation_window(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
+        let tx = self.db.unchecked_transaction()?;
+        self.conversation_window_in(&tx, w, bot, l, before, limit)
+    }
+
+    /// Question lifetime depends only on the last public reply, ordinary input,
+    /// targeted answer and context boundary. Seek those rows in this snapshot,
+    /// without walking sealed segments or consuming the old input cursor.
+    pub fn read_directory_window(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<LogicalTimelinePage> {
+        self.directory_snapshot(w, bot, l).map(|(page, _)| page)
+    }
+    pub fn directory_snapshot(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<(LogicalTimelinePage, ForegroundHead)> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut page = self.conversation_window_in(&tx, w, bot, l, None, 100)?;
+        let facts = Self::question_facts(&tx, l, None)?;
+        if let Some(question) = facts.first() {
+            if let Some(existing) = page.messages.iter_mut().find(|m| m["id"] == question["id"]) {
+                *existing = question.clone();
+            } else if question["payload"]["message"]["question"]["answered"] != true {
+                page.messages.insert(0, question.clone());
+            }
+        }
+        let head = super::foreground::head(&tx, w, bot, l)?;
+        Ok((page, head))
+    }
+
+    pub fn read_question_facts(&self, w: &str, bot: &str, l: &str, id: &str) -> Result<Vec<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        super::foreground::head(&tx, w, bot, l)?;
+        Self::question_facts(&tx, l, Some(id))
+    }
+
+    fn question_facts(
+        tx: &rusqlite::Transaction<'_>,
+        l: &str,
+        wanted: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut q=tx.prepare("SELECT seq,deterministic_message_id,entity_kind,entity_id,purpose,payload_json,payload_digest
+          FROM timeline_outbox INDEXED BY timeline_attention WHERE target_logical_conversation_id=? AND
+          (state IN ('acked','committed') OR (entity_kind='input' AND state='pending')) AND (entity_kind='boundary' OR (entity_kind='input' AND purpose='input' AND json_type(payload_json,'$.matterId') IS NULL)
+ OR (entity_kind='attempt' AND purpose='answer') OR entity_kind='digest'
+ OR (entity_kind='legacy' AND (payload_json->>'$.message.kind' IN ('agent_reply','user_input','context_boundary')
+ OR json_type(payload_json,'$.message.question')='object' OR json_type(payload_json,'$.message.answerTo')='text')))
+          ORDER BY seq DESC")?;
+        let mut rows = q.query([l])?;
+        let mut targets = std::collections::HashSet::new();
+        let mut successor = None;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(5)?;
+            if hash(raw.as_bytes()) != row.get::<_, String>(6)? {
+                return Err(Error::DigestConflict);
+            }
+            let mut p: Value = serde_json::from_str(&raw)?;
+            let m = &p["message"];
+            let kind: String = row.get(2)?;
+            if kind == "boundary" || m["kind"] == "context_boundary" {
+                break;
+            }
+            if m["compaction"].is_object() || m["_compaction"].is_object() {
+                continue;
+            }
+            let source = p["source"]["source_legacy_conversation_id"]
+                .as_str()
+                .unwrap_or_default();
+            if let Some(target) = m["answerTo"].as_str().or_else(|| p["questionId"].as_str()) {
+                targets.insert((
+                    source.to_owned(),
+                    target
+                        .strip_prefix("card:question:reply:")
+                        .unwrap_or(target)
+                        .to_owned(),
+                ));
+                continue;
+            }
+            let id: String = row.get(1)?;
+            let item = |p: &Value| -> Result<Value> {
+                Ok(
+                    json!({"seq":row.get::<_,i64>(0)?,"id":id,"conversation":l,"entityKind":kind,"entityId":row.get::<_,String>(3)?,"purpose":row.get::<_,String>(4)?,"payload":p}),
+                )
+            };
+            if wanted.is_none_or(|v| v == id)
+                && m["question"].is_object()
+                && matches!(kind.as_str(), "legacy" | "attempt" | "digest" | "lifecycle")
+            {
+                let original = m["id"].as_str().unwrap_or(&id);
+                if targets.contains(&(String::new(),id.clone())) || targets.contains(&(source.to_owned(),original.to_owned())) || tx.prepare("SELECT 1 FROM foreground_answers WHERE logical_conversation_id=? AND question_id=?")?.exists(params![l,id])? {
+                    p["message"]["question"]["answered"]=json!(true);
+                }
+                let mut facts = vec![item(&p)?];
+                facts.extend(successor);
+                return Ok(facts);
+            }
+            if wanted.is_none() {
+                break;
+            }
+            if successor.is_none() {
+                successor = Some(item(&p)?);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn conversation_window_in(
+        &self,
+        tx: &Connection,
+        w: &str,
+        bot: &str,
+        l: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
+        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w,bot,l])?{
+            return Err(Error::Fenced)
+        }
+        let cursor=before.map(|id|tx.query_row("SELECT seq FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=? AND (state IN ('committed','acked') OR (entity_kind='input' AND purpose='input' AND state='pending'))",params![l,id],|r|r.get::<_,i64>(0))).transpose()?;
+        let mut page = self.timeline_page_inner(w, l, cursor, limit)?;
+        let mut route=tx.prepare("SELECT entity_kind,entity_id,purpose,EXISTS(SELECT 1 FROM turn_attempts a WHERE a.logical_conversation_id=t.target_logical_conversation_id AND a.input_ref=t.deterministic_message_id AND a.state IN ('answered','failed')) FROM timeline_outbox t WHERE target_logical_conversation_id=? AND deterministic_message_id=?")?;
+        for m in &mut page.messages {
+            let (kind, id, purpose, executed) =
+                route.query_row(params![l, m["id"].as_str().ok_or(Error::Corrupt)?], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?;
+            if kind == "input" {
+                m["executed"] = json!(executed);
+            }
+            m["entityKind"] = json!(kind);
+            m["entityId"] = json!(id);
+            m["purpose"] = json!(purpose);
+            attach_failure_origin(tx, l, m)?;
+        }
+        Ok(page)
+    }
+}
+
+/// Legacy cards have to point at the actual admitted input even when that
+/// message falls outside the page. Never derive a physical id from input_id.
+pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -> Result<()> {
+    if row["entityKind"] == "attempt" && row["purpose"] == "failure" {
+        let id = row["entityId"].as_str().ok_or(Error::Corrupt)?;
+        if row["payload"]["subject"]["attemptId"] != id {
+            return Err(Error::Corrupt);
+        }
+        let (anchor,updated,turn):(String,i64,Option<String>)=tx.query_row("SELECT input_ref,updated_at,model_turn_id FROM turn_attempts WHERE logical_conversation_id=? AND attempt_id=? AND attempt_kind='foreground'",params![l,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        row["turnId"] = json!(turn);
+        row["inputAnchor"] = json!(anchor);
+        row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);
+    }
+    Ok(())
 }

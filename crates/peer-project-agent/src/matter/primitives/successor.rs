@@ -94,11 +94,13 @@ impl MatterService {
             .get(scope)
             .map_err(MatterError::RuntimeRejected)?
             .ok_or(MatterStoreError::NotFound)?;
-        let main = host
+        let profile = host
             .profiles()
             .read(scope)
-            .and_then(|p| p.agent_conversation_id)
             .ok_or(MatterStoreError::NotFound)?;
+        let main = host
+            .logical_main(&profile)
+            .map_err(MatterError::RuntimeRejected)?;
         let turn = LiveDispatch {
             scope,
             workspace: Path::new(&entry.real_path),
@@ -393,7 +395,11 @@ impl MatterService {
                 &doc["pendingHandoff"],
             );
         }
-        let previous = match doc["activeRunId"].as_str().map(str::to_owned) {
+        let previous = match doc["pendingHandoff"]["request"]["previous"]
+            .as_str()
+            .or_else(|| doc["activeRunId"].as_str())
+            .map(str::to_owned)
+        {
             Some(active) => Some(active),
             None => self.read(turn.scope, |read| {
                 let run = read
@@ -634,10 +640,21 @@ impl MatterService {
         } else {
             preflight()?;
         }
-        if !matches!(
-            crate::supervisor::derive_session_status(&plan).as_str(),
-            "cancelled" | "failed" | "superseded"
-        ) {
+        let status = crate::supervisor::derive_session_status(&plan);
+        let completed = status == "result_ready"
+            && self.read(turn.scope, |read| {
+                let origin = &plan["delegationOrigin"];
+                let row = read.ok_or(MatterStoreError::NotFound)?.run(
+                    id,
+                    origin["sessionId"].as_str().ok_or_else(invalid)?,
+                    origin["followUpEpoch"].as_u64().ok_or_else(invalid)?,
+                )?;
+                Ok(row["state"] == "settled"
+                    && row["resultId"].is_string()
+                    && row["runId"] == plan["checkpointRun"]
+                    && row["executionOutcome"] == "completed")
+            })?;
+        if !completed && !matches!(status.as_str(), "cancelled" | "failed" | "superseded") {
             let stopped = supervisor
                 .cancel_session_by_agent(turn.scope, &previous_id, "matter handoff", true)
                 .map_err(MatterError::RuntimeRejected)?;
@@ -706,6 +723,7 @@ impl MatterService {
                         worker_model_selection: Value::Null,
                     },
                     RunBinding {
+                    requested_contract: Some(c.clone()),
                         matter_id: id.to_owned(),
                         operation_id: operation.to_owned(),
                         brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),
@@ -931,16 +949,6 @@ impl MatterService {
                 mirror = Some(escalate_retries(tx, &mut doc, &op, total, idle)?);
                 bump(&mut doc, true);
                 tx.replace(id, versions, &doc)?;
-            }
-            // Retire pending candidate reviews only. Owner replies and other
-            // thread messages retain their own delivery semantics.
-            for wake in tx.outbox(100)? {
-                if wake.matter_id == id && wake.kind == "wake_matter_thread"
-                    && wake.payload["status"] == "result_ready"
-                    && wake.payload["resultRevision"].is_string()
-                {
-                    tx.settle_superseded_wake(wake.id)?;
-                }
             }
             receipt["eventId"] = doc["needsYouDecision"]["sourceEventId"].clone();
             receipt["seq"] = doc["latestSeq"].clone();

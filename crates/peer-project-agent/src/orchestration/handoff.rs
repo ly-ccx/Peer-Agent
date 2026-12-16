@@ -176,10 +176,16 @@ mod tests {
             "deliveryHandoff":{"status":"closed_external","landedRef":"origin/main",
                 "landedCommit":"abc123","matchKind":"ancestor","worktreeCleaned":false}
         });
-        supervisor.save_plan_json(&plan).unwrap();
-        let stored = supervisor.list_workspace_plans("ws");
-        assert_eq!(stored.len(), 1);
-        let diagnostic = inspect(&stored[0]);
+        // A stale v9 card remains inspectable but cannot become a live plan.
+        let legacy = home.path().join("goal-plans");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let source = legacy.join("plan-1.json");
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        std::fs::write(&source, &bytes).unwrap();
+        std::fs::write(legacy.join("index.jsonl"), "{\"planId\":\"plan-1\"}\n").unwrap();
+        assert!(supervisor.save_plan_json(&plan).is_err());
+        assert!(supervisor.list_workspace_plans("ws").is_empty());
+        let diagnostic = inspect(&plan);
         assert_eq!(diagnostic["status"], "closed_external");
         assert_eq!(diagnostic["alreadyLanded"], true);
         assert_eq!(diagnostic["availableActions"], json!([]));
@@ -194,9 +200,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "NOT_FOUND");
-        assert_eq!(
-            supervisor.read_plan("plan-1").unwrap()["deliveryHandoff"],
-            plan["deliveryHandoff"]
-        );
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
     }
 }
