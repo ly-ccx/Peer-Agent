@@ -657,7 +657,11 @@ impl SessionSupervisor {
                 .map(|binding| (binding, origin["requireIndependentVerifier"] == true)),
             handoff,
         )?;
-        self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        // The new reservation has already replaced the authoritative slot.
+        // A settled Worker checkpoint and its execution evidence stay frozen.
+        if !plan["checkpointRun"].is_string() {
+            self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        }
         Ok(outcome(
             successor,
             "started_fresh",

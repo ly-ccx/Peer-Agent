@@ -19,6 +19,109 @@ fn versions(revision: u64, brief: u64) -> MatterVersions {
 
 // Crash windows, quiet settlement and retry are exercised against the leased
 // result mailbox in vnext::tests and peer_store::matter::v10::tests.
+fn reserve(service: &MatterService, scope: &str, matter: &str, session: &str, epoch: u64) {
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(matter,session,epoch,&json!({
+        "sessionId":session,"followUpEpoch":epoch,"role":"worker","executionMode":"write",
+        "state":"queued","briefRevision":1,"deliveryContract":"research_report"
+    }))
+        })
+        .unwrap()
+}
+fn finish_fixture(
+    service: &MatterService,
+    scope: &str,
+    matter: &str,
+    session: &str,
+    epoch: u64,
+    outcome: &str,
+) -> String {
+    use peer_store::matter::v10 as db;
+    let now = chrono::Utc::now().timestamp_millis();
+    let lease = service
+        .store
+        .acquire_worker_run_lease(scope, matter, session, epoch, now)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(&service.home).unwrap();
+    let w = k.workspace_writer_state(scope).unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: scope,
+        owner: &w.owner,
+        generation: w.generation,
+        now,
+    };
+    let r = db::Run {
+        matter,
+        run: &lease.run_id,
+        version: 2,
+        epoch: epoch as i64,
+    };
+    let key = format!("finish-{session}");
+    let op = db::Operation { key: &key, fence };
+    if matches!(outcome, "completed" | "rejected") {
+        let result = k
+            .settle_run(
+                op,
+                r,
+                db::Evidence {
+                    report_digest: "report-digest",
+                    commit: None,
+                    evidence_refs: vec!["evidence".to_owned()],
+                    outcome: "completed",
+                    lease_token: lease.fencing_token,
+                },
+            )
+            .unwrap();
+        let verify = format!("verify-{session}");
+        k.record_verification(
+            db::Operation {
+                key: &verify,
+                fence,
+            },
+            db::Run { version: 3, ..r },
+            &result,
+            1,
+            if outcome == "rejected" {
+                "rejected"
+            } else {
+                "passed"
+            },
+            &json!({"revision":"candidate","deterministic_gate":{"state":"passed"}}),
+        )
+        .unwrap();
+        result
+    } else {
+        let lease_token = lease.fencing_token;
+        let kind = match outcome {
+            "failed" => db::TerminationKind::WorkerFailed { lease_token },
+            "cancelled" => db::TerminationKind::WorkerCancelled { lease_token },
+            _ => panic!(),
+        };
+        let digest = crate::sha256_json(&json!([session, epoch, outcome]));
+        let proof = db::HostTermination {
+            session,
+            attempt: 1,
+            kind,
+            failure_code: None,
+            checkout_failure: None,
+            receipt_digest: &digest,
+        };
+        let receipt = format!("receipt-{session}");
+        k.record_termination(
+            db::Operation {
+                key: &receipt,
+                fence,
+            },
+            r,
+            proof,
+        )
+        .unwrap();
+        k.terminate_without_report(op, r, &receipt, proof).unwrap()
+    }
+}
+
 #[test]
 fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
     let home = tempfile::tempdir().unwrap();
@@ -201,12 +304,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             "resultAcceptance":{"acceptedBy":"policy","acceptedAt":at},
         }))
         .unwrap();
-    let mut run = json!({"sessionId":"run-id","followUpEpoch":1,"executionMode":"write",
-        "role":"worker","state":"running","briefRevision":1});
-    service
-        .store
-        .write(scope, |tx| tx.link_run(id, "run-id", 1, &run))
-        .unwrap();
+    reserve(&service, scope, id, "run-id", 1);
     let delivery = || {
         parse(
             json!({"status":"delivered","delivery":{"summary":"Compatibility verified",
@@ -227,11 +325,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             if matches!(blockers.as_slice(), [MatterClosingBlocker::ActiveRun { session_id, .. }]
                 if session_id == "run-id")
     ));
-    run["state"] = "settled".into();
-    service
-        .store
-        .write(scope, |tx| tx.link_run(id, "run-id", 1, &run))
-        .unwrap();
+    let result = finish_fixture(&service, scope, id, "run-id", 1, "completed");
     let apply = || {
         service.update_user(
             &supervisor,
@@ -287,7 +381,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
         json!({"sourceKind":"matter_delivery","policyEpoch":crate::memory::policy::effective_memory_policy(home.path(),scope).policy_epoch,"matterId":id,
             "activityId":delivered.receipt["activityId"],"trust":"verified",
             "summary":"Compatibility verified","evidenceRefs":[evidence_ref],
-            "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":at})
+            "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":result})
     );
 
     let pending = crate::memory::MemoryCurator::new(home.path())
@@ -584,14 +678,7 @@ fn matter_cancellation_waits_for_run_settlement() {
     let scope = "cancellation";
     let created = service.create_user(scope, "create", brief()).unwrap();
     let id = created.receipt["matterId"].as_str().unwrap();
-    let mut run = json!({
-        "sessionId":"run-id","followUpEpoch":0,"executionMode":"write","role":"worker",
-        "state":"running","briefRevision":1,
-    });
-    service
-        .store
-        .write(scope, |tx| tx.link_run(id, "run-id", 0, &run))
-        .unwrap();
+    reserve(&service, scope, id, "run-id", 0);
     let cancelled = service
         .cancel(scope, "stop", id, versions(1, 1), "Stop requested")
         .unwrap();
@@ -601,13 +688,9 @@ fn matter_cancellation_waits_for_run_settlement() {
         true
     );
     assert!(service.finish_cancellation(scope, id).unwrap().is_none());
-    run["state"] = "settled".into();
     let pending_stop = service.outbox(scope).unwrap().pop().unwrap();
     assert_eq!(pending_stop.kind, "stop_run");
-    service
-        .store
-        .write(scope, |tx| tx.link_run(id, "run-id", 0, &run))
-        .unwrap();
+    finish_fixture(&service, scope, id, "run-id", 0, "cancelled");
     assert!(service.finish_cancellation(scope, id).unwrap().is_none());
     service.settle(scope, &pending_stop).unwrap();
     let final_state = service.finish_cancellation(scope, id).unwrap().unwrap();
@@ -785,40 +868,16 @@ fn main_bot_can_cancel_only_a_never_started_empty_draft() {
         )
         .unwrap();
     let started_id = created["matterId"].as_str().unwrap();
-    service
-        .store
-        .write(scope, |tx| {
-            tx.link_run(
-                started_id,
-                "run-id",
-                0,
-                &json!({
-                    "sessionId":"run-id","followUpEpoch":0,"executionMode":"write","role":"worker",
-                    "state":"settled","hostStatus":"result_ready","briefRevision":1,
-                }),
-            )
-        })
-        .unwrap();
+    reserve(&service, scope, started_id, "run-id", 0);
+    finish_fixture(&service, scope, started_id, "run-id", 0, "completed");
     let listed = service.list(scope, &ListPage::default()).unwrap();
     assert_eq!(listed["active"][0]["runCount"], 1);
     assert_eq!(listed["active"][0]["latestRunHostStatus"], "result_ready");
-    service
-        .store
-        .write(scope, |tx| {
-            tx.link_run(
-                started_id,
-                "run-claimed",
-                1,
-                &json!({
-                    "sessionId":"run-claimed","followUpEpoch":1,"executionMode":"write","role":"worker",
-                    "state":"settled","briefRevision":1,
-                }),
-            )
-        })
-        .unwrap();
+    reserve(&service, scope, started_id, "run-claimed", 1);
+    finish_fixture(&service, scope, started_id, "run-claimed", 1, "failed");
     let listed = service.list(scope, &ListPage::default()).unwrap();
     assert_eq!(listed["active"][0]["runCount"], 2);
-    assert!(listed["active"][0]["latestRunHostStatus"].is_null());
+    assert_eq!(listed["active"][0]["latestRunHostStatus"], "failed");
     assert!(matches!(
         service.execute_tool(
             &supervisor,
@@ -934,7 +993,6 @@ fn record_worker_delivery_registers_report_and_diff_sha256() {
 #[test]
 fn list_and_detail_keep_repository_selection_and_cancelled_history() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
     for (scope, run, lifecycle) in [
         (
             "blocked",
@@ -943,6 +1001,7 @@ fn list_and_detail_keep_repository_selection_and_cancelled_history() {
         ),
         ("cancelled", json!({"state":"cancelled"}), "cancelled"),
     ] {
+        let service = MatterService::fixture(home.path(), scope);
         let created = service.create_user(scope, "create", brief()).unwrap();
         let id = created.receipt["matterId"].as_str().unwrap();
         let mut run = run;
@@ -951,10 +1010,19 @@ fn list_and_detail_keep_repository_selection_and_cancelled_history() {
         run["executionMode"] = json!("write");
         run["briefRevision"] = json!(1);
         run["followUpEpoch"] = json!(0);
-        service
-            .store
-            .write(scope, |tx| tx.link_run(id, "worker", 0, &run))
-            .unwrap();
+        if scope == "cancelled" {
+            reserve(&service, scope, id, "cancelled-worker", 0);
+            finish_fixture(&service, scope, id, "cancelled-worker", 0, "cancelled");
+            service
+                .store
+                .write(scope, |tx| tx.detach_settled_run(id, "cancelled-worker"))
+                .unwrap();
+        } else {
+            service
+                .store
+                .write(scope, |tx| tx.link_run(id, "worker", 0, &run))
+                .unwrap();
+        }
         let list = service.list(scope, &ListPage::default()).unwrap();
         let detail = service.get(scope, id, &DetailPage::default()).unwrap();
         for row in [&list["active"][0], &detail["matter"]] {
@@ -1005,20 +1073,8 @@ fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
     );
 
     let (failed_id, failed_revision, failed_brief) = open("create-failed");
-    service
-        .store
-        .write(scope, |tx| {
-            tx.link_run(
-                &failed_id,
-                "run-failed",
-                0,
-                &json!({
-                    "sessionId":"run-failed","followUpEpoch":0,"executionMode":"write","role":"worker",
-                    "state":"settled","hostStatus":"failed","briefRevision":1,
-                }),
-            )
-        })
-        .unwrap();
+    reserve(&service, scope, &failed_id, "run-failed", 0);
+    finish_fixture(&service, scope, &failed_id, "run-failed", 0, "failed");
     let failed = service
         .get(scope, &failed_id, &DetailPage::default())
         .unwrap();
@@ -1156,12 +1212,11 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
 }
 
 #[test]
-fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
+fn frozen_result_projects_verification_failed_then_reverified_without_plan_writes() {
     let home = tempfile::tempdir().unwrap();
     let scope = "matter-vf-projection";
     let service = MatterService::fixture(home.path(), scope);
-    let supervisor = crate::SessionSupervisor::new(home.path(), None);
-
+    use peer_store::matter::v10 as db;
     let failed_matter = service
         .create_user(scope, "create-vf-failed", brief())
         .unwrap();
@@ -1171,84 +1226,25 @@ fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
         .unwrap();
     let passed_id = passed_matter.receipt["matterId"].as_str().unwrap();
 
-    // Seed on-disk goal plans matching real GoalStore snapshots.
-    let failed_plan = json!({
-        "planId": "plan-legacy-vf",
-        "title": "Run 5 verification failed",
-        "status": "completed",
-        "updatedAt": "2026-12-10T01:00:00Z",
-        "delegationOrigin": {
-            "workspaceId": scope,
-            "matterId": failed_id,
-            "sessionId": "sess-legacy-vf",
-            "followUpEpoch": 0,
-            "phase": "completed",
-            "independentVerifier": "failed"
-        },
-        "verificationReport": {
-            "passed": false,
-            "summary": "Independent verifier rejected the output"
-        }
-    });
-    let passed_plan = json!({
-        "planId": "plan-legacy-pass",
-        "title": "Normal review ready",
-        "status": "completed",
-        "updatedAt": "2026-12-10T01:05:00Z",
-        "delegationOrigin": {
-            "workspaceId": scope,
-            "matterId": passed_id,
-            "sessionId": "sess-legacy-pass",
-            "followUpEpoch": 0,
-            "phase": "completed",
-            "independentVerifier": "passed"
-        },
-        "verificationReport": {
-            "passed": true,
-            "summary": "All checks passed"
-        }
-    });
-    supervisor.save_plan_json(&failed_plan).unwrap();
-    supervisor.save_plan_json(&passed_plan).unwrap();
-
-    // Seed legacy SQLite matter_runs rows where hostStatus is still "result_ready".
-    service
-        .store
-        .write(scope, |tx| {
-            tx.link_run(
-                failed_id,
-                "sess-legacy-vf",
-                0,
-                &json!({
-                    "sessionId": "sess-legacy-vf",
-                    "planId": "plan-legacy-vf",
-                    "followUpEpoch": 0,
-                    "executionMode": "write",
-                    "role": "worker",
-                    "state": "settled",
-                    "hostStatus": "result_ready",
-                    "briefRevision": 1,
-                }),
-            )?;
-            tx.link_run(
-                passed_id,
-                "sess-legacy-pass",
-                0,
-                &json!({
-                    "sessionId": "sess-legacy-pass",
-                    "planId": "plan-legacy-pass",
-                    "followUpEpoch": 0,
-                    "executionMode": "write",
-                    "role": "worker",
-                    "state": "settled",
-                    "hostStatus": "result_ready",
-                    "briefRevision": 1,
-                }),
-            )
-        })
-        .unwrap();
-
-    // Read projection must immediately surface "verification_failed" for legacy rows without mutating SQLite.
+    let session = "sess-legacy-vf";
+    reserve(&service, scope, failed_id, session, 0);
+    let result = finish_fixture(&service, scope, failed_id, session, 0, "rejected");
+    reserve(&service, scope, passed_id, "sess-legacy-pass", 0);
+    finish_fixture(
+        &service,
+        scope,
+        passed_id,
+        "sess-legacy-pass",
+        0,
+        "completed",
+    );
+    let read = || {
+        service
+            .store
+            .read(scope, |r| r.unwrap().run(failed_id, session, 0))
+            .unwrap()
+    };
+    let before = read();
     let listed = service.list(scope, &ListPage::default()).unwrap();
     let active = listed["active"].as_array().unwrap();
     let failed_row = active
@@ -1268,36 +1264,58 @@ fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
         .unwrap();
     assert_eq!(detail["runs"][0]["hostStatus"], "verification_failed");
 
-    // Verify SQLite row was NOT rewritten by read-only projection.
-    let raw_signal = service
-        .read(scope, |read| {
-            Ok(read.unwrap().run_summary_signal(failed_id)?)
-        })
+    assert_eq!(before, read());
+    let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+    let w = k.workspace_writer_state(scope).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let bot = crate::BotProfileStore::new(home.path())
+        .read(scope)
+        .unwrap()
+        .registration_id
         .unwrap();
-    assert_eq!(raw_signal.1.as_deref(), Some("result_ready"));
-
-    // Write-side sync persists "verification_failed" on failure and restores "result_ready" on re-verify pass.
-    assert!(
-        service
-            .sync_run_verification_status(scope, &failed_plan)
-            .unwrap()
-    );
-    let synced_signal = service
-        .read(scope, |read| {
-            Ok(read.unwrap().run_summary_signal(failed_id)?)
-        })
-        .unwrap();
-    assert_eq!(synced_signal.1.as_deref(), Some("verification_failed"));
-
-    let mut recovered_plan = failed_plan.clone();
-    recovered_plan["delegationOrigin"]["independentVerifier"] = json!("passed");
-    recovered_plan["verificationReport"] = json!({"passed": true, "summary": "Re-verified"});
-    supervisor.save_plan_json(&recovered_plan).unwrap();
-    assert!(
-        service
-            .sync_run_verification_status(scope, &recovered_plan)
-            .unwrap()
-    );
+    let op = db::Operation {
+        key: "reverify",
+        fence: db::Fence {
+            workspace: scope,
+            owner: &w.owner,
+            generation: w.generation,
+            now,
+        },
+    };
+    assert!(matches!(
+        k.begin_review(
+            op,
+            db::ReviewRequest {
+                bot: &bot,
+                matter: failed_id,
+                session,
+                epoch: 0,
+                attempt: 1,
+                expected: 2,
+                revision: "candidate",
+                request_digest: "request",
+                verifier: "v"
+            },
+            now + 10000
+        )
+        .unwrap(),
+        db::ReviewClaim::Started
+    ));
+    let receipt=k.finish_review(op,"v","passed",&json!({"revision":"candidate","deterministic_gate":{"state":"passed"},"semantic_verification":{"state":"passed"},"verifierReceipt":{"verifierRunId":"v"}})).unwrap();
+    assert_eq!(receipt["resultId"], result);
+    assert_eq!(receipt["reviewRevision"], 3);
+    let after = read();
+    for key in [
+        "runId",
+        "endedAt",
+        "resultId",
+        "resultRevision",
+        "executionOutcome",
+        "finalizationStatus",
+    ] {
+        assert_eq!(before[key], after[key]);
+    }
+    assert_eq!(after["hostStatus"], "result_ready");
     let restored = service.list(scope, &ListPage::default()).unwrap();
     let restored_row = restored["active"]
         .as_array()
@@ -1307,12 +1325,6 @@ fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
         .unwrap();
     assert_eq!(restored_row["latestRunHostStatus"], "result_ready");
     assert_eq!(restored_row["lifecycleState"], "in_review");
-
-    // run_fact also writes hostStatus = "verification_failed" directly.
-    let summary = supervisor.summarize(&failed_plan);
-    let fact = super::execution::run_fact(&failed_plan, &summary, "write", 1);
-    assert_eq!(fact["hostStatus"], "verification_failed");
-    assert_eq!(fact["state"], "settled");
 }
 
 fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {

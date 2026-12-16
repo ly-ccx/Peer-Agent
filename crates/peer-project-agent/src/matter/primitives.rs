@@ -673,31 +673,9 @@ impl MatterService {
                 }
                 doc["status"] = json!("in_progress");
                 doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
-                if let Some(run) = &run_id {
-                    let mut meta = self.meta(id, run);
-                    let session = meta["sessionId"].as_str().unwrap_or(run).to_owned();
-                    let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
-                    let fact = tx.run_by_identity(id, run, Some(&session))?;
-                    let is_unknown = meta["unknownOutcome"] == true
-                        || fact.as_ref().is_some_and(|fact| fact["state"] == "unknown");
-                    if !is_unknown {
-                        meta["closed"] = json!(false);
-                        let epoch = fact
-                            .as_ref()
-                            .and_then(|fact| fact["followUpEpoch"].as_u64())
-                            .or_else(|| meta["epoch"].as_u64())
-                            .unwrap_or(0);
-                        let mut fact = fact.unwrap_or_else(|| {
-                            run_document(&mode, "running", "running", &session, run)
-                        });
-                        fact["state"] = json!("running");
-                        fact["hostStatus"] = json!("running");
-                        tx.link_run(id, &session, epoch, &fact)?;
-                        MatterFiles::new(&self.home)
-                            .write_run_meta(id, run, &meta.to_string())
-                            .map_err(file_error)?;
-                    }
-                }
+                // A revision request is intent only. It cannot reopen a settled
+                // execution, claim a reservation, or erase an unknown outcome.
+                // Only the authorized follow-up preparation can publish a successor.
             }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;

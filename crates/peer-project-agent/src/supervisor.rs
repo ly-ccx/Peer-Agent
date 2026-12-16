@@ -55,7 +55,7 @@ use std::{
 
 mod approval_recovery;
 pub(crate) mod autonomy;
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod coordination_erasure;
 mod followup;
 mod isolation;

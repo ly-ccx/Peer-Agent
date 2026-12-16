@@ -246,7 +246,7 @@ pub(super) fn worker_store(home: &Path) -> MatterStore {
             .and_then(|p| p.registration_id)
     })
 }
-pub(super) fn worker_projection(home: &Path, plan: &str) -> Result<Value, ProjectError> {
+pub(crate) fn worker_projection(home: &Path, plan: &str) -> Result<Value, ProjectError> {
     worker_store(home)
         .worker_inventory(Some(plan))
         .map_err(|_| invalid())?

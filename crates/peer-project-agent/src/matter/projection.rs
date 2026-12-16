@@ -76,13 +76,15 @@ impl Cursor {
 }
 
 pub(super) fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
-    if let Some(plan_id) = run["planId"].as_str().filter(|id| !id.is_empty())
-        && let Ok(Some(plan)) = peer_store::GoalStore::new(home).read_plan_snapshot(plan_id)
-    {
-        return Some(plan);
-    }
-    let session_id = run["sessionId"].as_str().filter(|id| !id.is_empty())?;
-    crate::SessionSupervisor::new(home, None).find_plan_by_session(scope, session_id)
+    let plan =
+        crate::supervisor::checkpoint::worker_projection(home, run["planId"].as_str()?).ok()?;
+    let origin = &plan["delegationOrigin"];
+    (origin["workspaceId"] == scope
+        && origin["matterId"] == run["matterId"]
+        && origin["sessionId"] == run["sessionId"]
+        && origin["followUpEpoch"] == run["followUpEpoch"]
+        && plan["checkpointRun"] == run["runId"])
+        .then_some(plan)
 }
 
 fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
@@ -138,9 +140,6 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
             == run["followUpEpoch"].as_u64().unwrap_or_default()
     {
         normalize_legacy_gate(run, &plan);
-        if execution::plan_verification_failed(&plan) {
-            run["hostStatus"] = json!("verification_failed");
-        }
         if run["verificationV2"].is_null()
             && plan["verificationV2"].is_null()
             && plan["verificationReport"].is_object()
@@ -418,17 +417,10 @@ fn superseded_worker_wait(doc: &Value, latest: Option<&Value>) -> bool {
         .is_some_and(|(waiting, latest)| waiting != latest)
 }
 
-/// The model catalog uses the plan's acceptance set. The stored run keeps the human timeline projection.
-fn acceptance_evidence_refs(home: &std::path::Path, run: &Value) -> Vec<String> {
-    run["planId"]
-        .as_str()
-        .and_then(|plan_id| {
-            peer_store::GoalStore::new(home)
-                .read_plan_snapshot(plan_id)
-                .ok()
-                .flatten()
-                .map(|plan| review::result_evidence(&plan))
-        })
+/// The model catalog uses the bound checkpoint's acceptance set.
+fn acceptance_evidence_refs(home: &Path, scope: &str, run: &Value) -> Vec<String> {
+    run_plan_snapshot(home, scope, run)
+        .map(|p| review::result_evidence(&p))
         .unwrap_or_else(|| {
             run["evidenceRefs"]
                 .as_array()
@@ -968,7 +960,7 @@ impl MatterService {
                 project_run_host_status(&self.home, scope, run);
                 let indexed = run["planId"].as_str()
                     .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
-                let accepted = acceptance_evidence_refs(&self.home, run);
+                let accepted = acceptance_evidence_refs(&self.home, scope, run);
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
                             || row["planId"].is_null() && run["workerConversationId"].is_string()
