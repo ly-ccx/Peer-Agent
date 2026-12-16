@@ -1377,25 +1377,38 @@ impl BotDirectory {
         profile
     }
 
-    /// Workspace-wide activity belongs only to the root and the current owned direct tail.
+    /// Only the registered L and a verified current-main compatibility request may aggregate.
     pub fn quiet_feed_allowed(&self, profile: &BotProfile, requested: Option<&str>) -> bool {
-        let Some(root) = profile.agent_conversation_id.as_deref() else {
+        if !profile.is_active() {
+            return false;
+        }
+        let Some(bot) = profile.registration_id.as_deref() else {
             return false;
         };
-        let id = requested.unwrap_or(root);
-        profile.is_active()
-            && (id == root
-                || (profile.active_conversation_id.as_deref() == Some(id)
-                    && self.resolve_summary_conversation(profile).as_deref() == Some(id)))
-            && self
-                .conversations
-                .read_metadata(id)
-                .ok()
-                .and_then(|r| r.metadata)
-                .is_some_and(|meta| {
-                    crate::runtime_binding::direct_conversation_owned(profile, id, &meta)
-                        && (id == root || meta["directConversationRoot"] == root)
-                })
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home) else {
+            return false;
+        };
+        let Ok(Some(l)) = k.logical_for_bot(&profile.workspace_id, bot) else {
+            return false;
+        };
+        if requested.is_none_or(|id| id == l) {
+            return true;
+        }
+        requested == profile.agent_conversation_id.as_deref()
+            && profile
+                .active_conversation_id
+                .as_deref()
+                .is_none_or(|id| Some(id) == requested)
+            && requested.is_some_and(|id| {
+                self.conversations
+                    .read_metadata(id)
+                    .ok()
+                    .and_then(|r| r.metadata)
+                    .is_some_and(|meta| {
+                        crate::runtime_binding::direct_conversation_owned(profile, id, &meta)
+                            && meta["handoffDestinationId"].is_null()
+                    })
+            })
     }
 
     fn resolve_summary_conversation(&self, profile: &BotProfile) -> Option<String> {
@@ -2448,6 +2461,38 @@ impl BotDirectory {
         opts: &ReadConversationOptions,
         quiet: &mut peer_store::QuietWindow,
     ) -> Value {
+        if opts.process_for.is_none()
+            && let Some(profile) = self
+                .profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+            && let Some(bot) = profile.registration_id.as_deref()
+        {
+            use peer_store::matter::v10::MatterKernelV10;
+            let Ok(k) = MatterKernelV10::open_live(&self.data_home) else {
+                return json!({"ok":false,"code":"MATTER_STORE_UNAVAILABLE"});
+            };
+            let Ok(Some(l)) = k.logical_for_bot(workspace_id, bot) else {
+                return json!({"ok":false,"code":"NOT_FOUND"});
+            };
+            let requested = opts.conversation_id.as_deref();
+            if requested == Some(&l)
+                || (requested.is_none()
+                    && k.foreground_head(workspace_id, bot, &l)
+                        .is_ok_and(|h| h.next_seq > 1))
+            {
+                return crate::vnext::conversation::window(
+                    &k,
+                    crate::vnext::projection::Main {
+                        workspace: workspace_id,
+                        bot,
+                        logical: &l,
+                    },
+                    opts,
+                    quiet,
+                );
+            }
+        }
         let before = opts.before.as_deref().filter(|s| !s.is_empty());
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {

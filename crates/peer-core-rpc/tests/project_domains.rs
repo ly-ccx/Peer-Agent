@@ -1436,7 +1436,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         .set_archive_status(&archived_hist_id, true)
         .unwrap();
 
-    BotProfileStore::new(&home)
+    let (profile, _) = BotProfileStore::new(&home)
         .create(&CreateBotProfile {
             workspace_id: &ws_id,
             display_name: "Ops Bot",
@@ -1444,6 +1444,11 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
             agent_conversation_id: &bot_conv_id,
             avatar_salt: "",
         })
+        .unwrap();
+
+    peer_store::matter::v10::MatterKernelV10::open_live(&home)
+        .unwrap()
+        .register_bot(&ws_id, profile.registration_id.as_deref().unwrap())
         .unwrap();
 
     // Seed Lease, InputQueue, Inbox, Approval, Objective + WatchState
@@ -2372,6 +2377,10 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
             avatar_salt: "",
         })
         .unwrap();
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .unwrap()
+        .register_bot(&ws_id, profile.registration_id.as_deref().unwrap())
+        .unwrap();
     profile.readme_offer = Some(json!({ "offered": true }));
     profiles.save(profile).unwrap();
 
@@ -2659,6 +2668,30 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_read_project
         1,
         "{page}"
     );
+    let legacy=tokio::time::timeout(std::time::Duration::from_secs(8),async {
+        loop{
+            let page=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","includeQuietFeed":true})).await;
+            assert_eq!(page["result"]["ok"],true,"{page}");
+            if page["result"]["messages"].as_array().is_some_and(|rows|rows.iter().any(|m|m["inputId"]=="thread-a")){break page["result"].clone()}
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(legacy["logicalConversationId"], logical);
+    assert!(legacy["quietFeed"].is_object());
+    let rows = legacy["messages"].as_array().unwrap();
+    let original = rows.iter().find(|m| m["inputId"] == "thread-a").unwrap();
+    assert_eq!(original["content"], "One last note");
+    assert_eq!(original["matterId"], id);
+    let history=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","before":original["id"]})).await;
+    assert!(
+        history["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["id"] != original["id"])
+    );
+    let detached=client.call("project.bot.readConversation",json!({"workspaceId":ws,"conversationId":logical,"view":"interactions","includeQuietFeed":true,"detached":true})).await;
+    assert!(detached["result"].get("quietFeed").is_none());
     let physical = client.call("project.bot.submitInput",json!({"workspaceId":ws,"matterId":id,"conversationId":"physical-m","inputId":"physical","text":"No direct write"})).await;
     assert_eq!(physical["result"]["code"], "UPGRADE_REQUIRED");
     let archived = client

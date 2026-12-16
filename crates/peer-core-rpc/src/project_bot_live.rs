@@ -283,6 +283,7 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {
             if result.created {
+                ctx.project_host.emit_changed(vec![workspace.to_owned()]);
                 ctx.project_host.emit_conversation_changed(workspace, None);
             }
             let mut reply = json!(result);

@@ -2,6 +2,7 @@
 pub mod actions;
 pub mod authority;
 pub mod context;
+pub mod conversation;
 pub mod engine;
 pub mod host;
 pub mod input;

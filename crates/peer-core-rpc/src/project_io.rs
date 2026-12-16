@@ -546,6 +546,10 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     let profile = BotProfileStore::new(home)
         .read(workspace)
         .filter(|p| p.is_active())?;
+    // The physical conversation mtimes cannot validate a logical timeline snapshot.
+    if profile.registration_id.is_some() && method.as_ref() == "project.bot.readConversation" {
+        return None;
+    }
     let cid = profile.agent_conversation_id.as_deref()?;
     if params["conversationId"]
         .as_str()

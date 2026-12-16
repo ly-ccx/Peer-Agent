@@ -1,0 +1,119 @@
+//! Compatibility projection for consumers using the message-id cursor.
+use super::{db, projection::Main};
+use crate::ReadConversationOptions;
+use peer_store::QuietWindow;
+use serde_json::{Value, json};
+
+fn message(row: Value) -> Option<Value> {
+    let p = &row["payload"];
+    let entity = row["entityKind"].as_str()?;
+    let purpose = row["purpose"].as_str()?;
+    let mut out = match (entity, purpose) {
+        ("legacy", "history") => p["message"].clone(),
+        ("input", "input") => {
+            json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})
+        }
+        ("attempt", "answer") => {
+            json!({"kind":"agent_reply","role":"assistant","attemptId":p["attemptId"],"replyTo":p["replyTo"],"content":p["text"]})
+        }
+        ("attempt", "failure") => {
+            json!({"kind":"system_card","role":"assistant","card":"agent_unavailable",
+            "meta":{"attemptId":row["entityId"],"diagnostic":p},"content":p["userSafeMessage"]})
+        }
+        ("boundary", "admission" | "reset" | "handoff") => {
+            json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","content":"","nativeSessionGeneration":p["generation"]})
+        }
+        ("result", name) if name == "reply" || name.starts_with("amendment/v") => {
+            let mut reply = json!({"kind":"agent_reply","role":"assistant","content":p["summary"],"resultId":row["entityId"]});
+            if let Some(anchor) = p["anchor"].as_str() {
+                reply["replyTo"] = json!([anchor])
+            }
+            reply
+        }
+        ("decision_gate" | "delivery", "card") => {
+            let mut card = p["card"].clone();
+            if !card.is_object() {
+                return None;
+            }
+            card["kind"] = json!(if entity == "delivery" {
+                "matter_delivery"
+            } else {
+                "decision_gate"
+            });
+            card["matterId"] = p["matterId"].clone();
+            card["activityId"] = p["activityId"].clone();
+            json!({"kind":"system_card","role":"assistant","cards":[card],"content":""})
+        }
+        ("gate", "escalation") => {
+            json!({"kind":"system_card","role":"assistant","cards":[{"kind":"decision_gate","gateId":p["gate"]}],"content":""})
+        }
+        ("activity" | "reservation" | "wait", "notice") | ("preparation", "cancelled") => {
+            json!({"kind":"system_card","role":"assistant","matterId":p["matterId"],"meta":p,"content":p["notice"].as_str().unwrap_or_default()})
+        }
+        _ => return None,
+    };
+    if !out.is_object() {
+        return None;
+    }
+    out["id"] = row["id"].clone();
+    out["conversationId"] = row["conversation"].clone();
+    if out["createdAt"].is_null() {
+        out["createdAt"] = p["createdAt"].clone()
+    }
+    Some(out)
+}
+
+pub fn window(
+    k: &db::MatterKernelV10,
+    main: Main<'_>,
+    opts: &ReadConversationOptions,
+    quiet: &mut QuietWindow,
+) -> Value {
+    let before = opts.before.as_deref().filter(|id| !id.is_empty());
+    let limit = opts.limit.unwrap_or(50).clamp(1, 100);
+    let page =
+        match k.read_conversation_window(main.workspace, main.bot, main.logical, before, limit) {
+            Ok(p) => p,
+            Err(db::Error::Fenced | db::Error::Sql(rusqlite::Error::QueryReturnedNoRows)) => {
+                return json!({"ok":false,"code":"NOT_FOUND"});
+            }
+            Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
+        };
+    let mut messages = Vec::new();
+    let mut cursor = None;
+    for row in page.messages {
+        let Some(m) = message(row) else {
+            return json!({"ok":false,"code":"UPGRADE_REQUIRED"});
+        };
+        if page.has_more && cursor.is_none() {
+            cursor = m["id"].as_str().map(str::to_owned);
+        }
+        if m["kind"] == "agent_turn" {
+            quiet.turns.push(m.clone())
+        }
+        if (opts.presentation_only || opts.view.as_deref() == Some("interactions"))
+            && !crate::is_visible_bot_message(&m)
+        {
+            continue;
+        }
+        if opts
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| !kinds.iter().any(|v| m["kind"] == *v))
+        {
+            continue;
+        }
+        messages.push(m)
+    }
+    quiet.first = messages
+        .first()
+        .and_then(|m| m["createdAt"].as_str())
+        .map(str::to_owned);
+    quiet.has_more = page.has_more;
+    let version = crate::sha256_json(&json!([main.logical, before, messages, cursor]));
+    if opts.source_version.as_deref() == Some(&version) {
+        return json!({"ok":true,"status":"unchanged","sourceVersion":version});
+    }
+    json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,
+        "messages":messages,"nextCursor":cursor,"hasMore":page.has_more,"sourceVersion":version})
+}
