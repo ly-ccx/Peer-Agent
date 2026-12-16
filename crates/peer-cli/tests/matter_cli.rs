@@ -1,7 +1,4 @@
-use peer_project_agent::{
-    NativeProjectHost,
-    matter::{Brief, MatterService},
-};
+use peer_project_agent::{NativeProjectHost, matter::MatterService};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader},
@@ -115,17 +112,32 @@ fn native_matter_commands_resolve_by_number_and_deduplicate_comments() {
     let host = NativeProjectHost::new(&home, "test", None).unwrap();
     let (entry, _) = host.bind_workspace(&project, Some("Matter Bot")).unwrap();
     host.close();
-    let service = MatterService::new(&home);
-    let brief: Brief = serde_json::from_value(json!({
-        "title":"Verify rollout","goal":"Preserve settings","doneMeans":"Restart retains settings",
-    }))
-    .unwrap();
-    let created = service
-        .create_user(&entry.workspace_id, "seed", brief)
+    drop(host);
+    let pending = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _daemon = daemon_with_model(
+        &home,
+        Some(format!("http://{}/v1", pending.local_addr().unwrap())),
+    );
+    let created = rpc(
+        &home,
+        "project.matter.create",
+        json!({"workspaceId":entry.workspace_id,"operationId":"seed","brief":{"title":"Verify rollout","goal":"Preserve settings","doneMeans":"Restart retains settings"}}),
+    );
+    let id = created["matterId"].as_str().unwrap();
+    let blocked = Command::new(env!("CARGO_BIN_EXE_peer-native"))
+        .env("PEER_AGENT_HOME", &home)
+        .args([
+            "doctor",
+            "migrate-v10",
+            "--confirm-offline-isolation",
+            "--json",
+        ])
+        .output()
         .unwrap();
-    let id = created.receipt["matterId"].as_str().unwrap();
-
-    let _daemon = start_daemon(&home);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&blocked.stdout).unwrap()["code"],
+        "daemon_active"
+    );
     let (ok, list) = command(&home, &project, &["list"]);
     assert!(ok, "{list}");
     assert_eq!(list["active"][0]["matterId"], id);
@@ -220,6 +232,22 @@ fn native_matter_commands_resolve_by_number_and_deduplicate_comments() {
     assert!(!ok);
     assert_eq!(error["code"], "OPERATION_CONFLICT");
 
+    let (ok, stale) = command(
+        &home,
+        &project,
+        &[
+            "send",
+            id,
+            "--text",
+            "Stale",
+            "--operation-id",
+            "stale",
+            "--expected-version",
+            "999",
+        ],
+    );
+    assert!(!ok, "{stale}");
+    assert_eq!(stale["code"], "MATTER_VERSION_CONFLICT", "{stale}");
     let (ok, sent) = command(&home, &project, &["send", id, "--text", "Review rollout"]);
     assert!(ok, "{sent}");
     let input = sent["inputId"].as_str().unwrap();
@@ -239,13 +267,30 @@ fn native_matter_commands_resolve_by_number_and_deduplicate_comments() {
     );
     assert!(ok, "{retry}");
     assert_eq!(retry["inputId"], input);
+    assert_eq!(retry["operationId"], input);
+    assert_eq!(
+        command(
+            &home,
+            &project,
+            &[
+                "send",
+                id,
+                "--text",
+                "Review rollout",
+                "--operation-id",
+                input
+            ]
+        )
+        .1["inputId"],
+        input
+    );
     // Submit accepts the input before the project host commits its history row.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let history = rpc(
             &home,
             "project.bot.readConversation",
-            json!({"workspaceId": entry.workspace_id, "matterId": id}),
+            json!({"workspaceId": entry.workspace_id}),
         );
         let count = history["messages"]
             .as_array()
@@ -711,11 +756,15 @@ fn terminal_matter_updates_report_state_conflicts_through_daemon() {
     let host = NativeProjectHost::new(&home, "test", None).unwrap();
     let (workspace, _) = host.bind_workspace(&root, None).unwrap();
     let ws = &workspace.workspace_id;
+    host.ensure_lease(ws).unwrap();
     let service = MatterService::new(&home);
+    let ledger = home.join("usage/runtime-usage.sqlite");
+    std::fs::create_dir_all(&ledger).unwrap();
     let delivered=service.matter_dispatch(ws,&json!({
         "operationId":"dispatch-done","title":"Verify","goal":"Verify a report",
         "doneMeans":["Report submitted"],"specBody":"Check the result.","workspaceMode":"read_only"
     })).unwrap();
+    assert!(ledger.is_dir());
     let id = &delivered["matterId"];
     service.matter_submit(ws,&json!({"matterId":id,"operationId":"submit","runId":delivered["runId"],"shortSummary":"Verified","reportBody":"Passed."}),false).unwrap();
     let current = service.matter_read(ws, &json!({"matterId":id})).unwrap();
@@ -723,6 +772,10 @@ fn terminal_matter_updates_report_state_conflicts_through_daemon() {
     host.close();
     drop(host);
     let _daemon = start_daemon(&home);
+    for action in ["report", "diff", "events"] {
+        let (ok, v) = command(&home, &root, &[action, "#1"]);
+        assert!(ok && v["matterId"] == *id, "{action}: {v}");
+    }
     let run = |cmd: &str, body, exit| control(&home, &root, cmd, body, exit);
     run(
         "matter create --input -",
@@ -1205,15 +1258,14 @@ fn workbench_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBu
 }
 
 fn assert_unused_operation(home: &Path, ws: &str, op: &str) {
-    use peer_store::matter::{MatterStore, control_ops::Admission};
-    let store = MatterStore::new(home);
-    let Admission::Execute(ticket) = store
-        .admit_control(ws, "owner", op, "project.worker.start", None, &json!({}))
-        .unwrap()
-    else {
-        panic!("rejected request consumed {op}")
-    };
-    store.abort_control(ticket).unwrap();
+    // The daemon owns the writer lease. Check the durable receipt without
+    // trying to acquire or abort an operation from a different process.
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert!(!db.prepare("SELECT 1 FROM control_operations WHERE scope=? AND principal='owner' AND operation_id=?").unwrap().exists([ws,op]).unwrap(),"rejected request consumed {op}");
 }
 
 #[test]
@@ -1382,11 +1434,20 @@ fn adr160_worker_and_worktree_daemon_g04() {
     let _again = start_daemon(&home);
     let fence = run(&format!("worker show {session}"), Value::Null, 0);
     assert_eq!(fence["data"]["worker"]["fenced"], true);
-    let closure = rpc_result(
-        &home,
-        "project.bot.requestClaimClosure",
-        json!({"workspaceId":entry.workspace_id,"sessionId":session}),
-    );
+    // A read-only worker view can be served before the restarted host owns
+    // the lease and coordination snapshot. Only retry the pre-mutation refusal.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let closure = loop {
+        let reply = rpc_result(
+            &home,
+            "project.bot.requestClaimClosure",
+            json!({"workspaceId":entry.workspace_id,"sessionId":session}),
+        );
+        if reply["code"] != "obligation_unavailable" || Instant::now() >= deadline {
+            break reply;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(closure["code"], "OUTCOME_UNKNOWN", "{closure}");
     let preview = run(
         &format!("worktree cleanup preview --worktree {tree}"),

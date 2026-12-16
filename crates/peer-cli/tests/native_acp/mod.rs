@@ -1109,7 +1109,15 @@ fn native_acp_model_effort_and_window_are_session_local_in_wire_and_store() {
             .find(|row| row["workspacePath"] == workspace.to_str().unwrap())
             .unwrap()
     };
-    let before = first_row(rows);
+    // Usage is committed asynchronously. Compare complete rows on both
+    // sides of the denied config write, after the first charge has landed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut before = first_row(rows);
+    while before["runtimeTurnCount"] != 1 {
+        assert!(Instant::now() < deadline, "first turn did not settle");
+        thread::sleep(Duration::from_millis(20));
+        before = first_row(rows_for());
+    }
     let select = |value: &str| json!({"sessionId":first_session,"configId":"model","value":value});
     let model_a = json!(["test-channel", "model-a"]).to_string();
     let lock = data.join("conversations/index.jsonl.lock");

@@ -293,7 +293,9 @@ impl SessionSupervisor {
             plan["delegationOrigin"]["workerAdmissionClosed"] = json!(k.generation);
             plan["delegationOrigin"]["cancellation"] =
                 json!({"phase":"stopping","requestedAt":now_iso(),"reason":reason});
-            let pending = if !abandon && current["disposition"] == "stopping" {
+            // Bound abandonment uses the same two fences as an unconfirmed stop.
+            let direct_abandon = abandon && !plan["checkpointRun"].is_string();
+            let pending = if !direct_abandon && current["disposition"] == "stopping" {
                 Ok(expected)
             } else {
                 crate::matter::MatterService::new(&self.data_home)
@@ -301,7 +303,7 @@ impl SessionSupervisor {
                         ws,
                         &k,
                         expected,
-                        if abandon {
+                        if direct_abandon {
                             Stop::Abandon(reason)
                         } else {
                             Stop::Request(reason)
@@ -318,24 +320,36 @@ impl SessionSupervisor {
             if episode.is_none() && pending.is_err() {
                 return Err(unknown());
             }
-            if abandon {
+            if direct_abandon {
                 external_worker::mark_unknown(&mut plan);
                 plan["delegationOrigin"]["cancellation"]["phase"] = json!("awaiting_outcome");
             }
             self.write_plan(&plan).map_err(|_| unknown())?;
             let pending = pending.map_err(|_| unknown())?;
-            if abandon {
+            if direct_abandon {
                 return self.worker_view(&plan).map_err(|_| unknown());
             }
             (episode, pending)
         };
-        let proof = episode.as_ref().and_then(|e| e.proof(&k, true));
+        let proof = episode
+            .as_ref()
+            .filter(|_| !abandon)
+            .and_then(|e| e.proof(&k, true));
         let _lock = self.transition_lock()?;
         let mut plan = self
             .find_plan_by_session(ws, &k.session_id)
             .ok_or_else(unknown)?;
         if worker_key(&plan, self.index_binding(&plan)?.map(|b| b.id))? != k {
             return Err(unknown());
+        }
+        // The compatibility writer cannot attest an execution outcome. Keep
+        // the stopping fence until the v10 owner records the unknown effect.
+        let frozen = proof.is_none()
+            && plan["delegationOrigin"]["matterId"].is_string()
+            && plan["checkpointRun"].is_string();
+        if frozen {
+            external_worker::mark_unknown(&mut plan);
+            self.persist_matter_terminal(&mut plan, None)?;
         }
         let event = proof.as_deref().map_or(Stop::Abandon(reason), Stop::Reaped);
         let result = crate::matter::MatterService::new(&self.data_home)
@@ -347,8 +361,10 @@ impl SessionSupervisor {
         } else {
             mark_cancelled(&mut plan);
         }
-        plan["updatedAt"] = json!(now_iso());
-        self.write_plan(&plan).map_err(|_| unknown())?;
+        if !frozen {
+            plan["updatedAt"] = json!(now_iso());
+            self.write_plan(&plan).map_err(|_| unknown())?;
+        }
         self.worker_view(&plan).map_err(|_| unknown())
     }
     /// Called only through the owner's authenticated Claim closure request.

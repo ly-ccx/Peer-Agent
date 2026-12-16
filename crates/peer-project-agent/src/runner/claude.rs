@@ -354,6 +354,9 @@ impl ProjectAgentRunner {
                         || Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                         |factory| factory(opts.workspace_id),
                     );
+                if let Some(t) = logical.as_ref().filter(|t| !t.input_ref.is_empty()) {
+                    port = Box::new(direct_recovery::ExternalPermissionPort { logical:t.clone(), port });
+                }
                 let attempt_turn_id = frozen.attempt_id.clone();
                 let mut host = None;
                 let run = async {

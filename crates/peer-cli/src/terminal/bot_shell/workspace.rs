@@ -1152,6 +1152,12 @@ async fn source_conversation(
         .ok_or_else(unavailable)?;
     loop {
         let page = request(client, method, params.clone()).await?;
+        if method == "project.bot.readConversation"
+            && source["logicalConversationId"].is_string()
+            && source["logicalConversationId"] != page["logicalConversationId"]
+        {
+            return Err(unavailable());
+        }
         if let Some(index) =
             items(&page, collection).position(|message| message[identity] == wanted)
         {

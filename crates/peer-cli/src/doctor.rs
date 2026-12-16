@@ -142,3 +142,69 @@ pub fn run() -> io::Result<CliExit> {
     }
     Ok(CliExit::Ok)
 }
+
+const OFFLINE: &str = "Stop Peer Agent.app, old peer-native daemons and CLI processes. Disable scheduled launches and keep old launchers disabled through peer doctor migrate-v10 --confirm-offline-isolation.";
+const LIMIT: &str = "The CLI cannot prove OS isolation of legacy writers outside version.guard.";
+
+pub(crate) fn require_current(home: &std::path::Path) -> crate::workspace_rpc::Reply<()> {
+    if peer_store::matter::v10::cutover::OfflineIsolation::requires_cutover(home) {
+        return Err(crate::workspace_rpc::failure(
+            "offline_cutover_required",
+            OFFLINE,
+        ));
+    }
+    Ok(())
+}
+
+pub fn migrate(args: &[String], out: &mut impl Write) -> io::Result<CliExit> {
+    use serde_json::json;
+    let json = args.iter().any(|a| a == "--json");
+    let confirmed = args.iter().any(|a| a == "--confirm-offline-isolation");
+    let (exit, result) = if !confirmed
+        || args.len() != 1 + usize::from(json)
+        || crate::control::session::managed()
+    {
+        (
+            CliExit::Usage,
+            json!({"ok":false,"code":"offline_isolation_required","message":OFFLINE}),
+        )
+    } else {
+        match crate::cancellation::run(|_| install(confirmed))? {
+            Ok(report) => (CliExit::Ok, report),
+            Err(code) => (
+                CliExit::Runtime,
+                json!({"ok":false,"code":code,"message":OFFLINE}),
+            ),
+        }
+    };
+    if json {
+        writeln!(out, "{result}")?;
+    } else {
+        writeln!(out, "{result:#}")?;
+    }
+    Ok(exit)
+}
+
+async fn install(confirmed: bool) -> Result<serde_json::Value, &'static str> {
+    use peer_core_rpc::{DaemonClient, read_daemon_descriptor};
+    use peer_store::matter::v10::cutover::OfflineIsolation;
+    let home = peer_protocol::data_home().ok_or("DATA_HOME_UNAVAILABLE")?;
+    if let Some(d) = read_daemon_descriptor(&home).map_err(|_| "daemon_descriptor_invalid")?
+        && DaemonClient::probe_descriptor(&d).await
+    {
+        return Err("daemon_active");
+    }
+    let guard = OfflineIsolation::acquire(&home, confirmed, confirmed, confirmed)
+        .map_err(|_| "offline_isolation_blocked")?;
+    let inspect = || guard.inspect().map_err(|_| "cutover_validation_failed");
+    let (status, report) = match inspect()? {
+        Some(report) => ("already_v10", report),
+        None => {
+            peer_project_agent::vnext::offline::migrate(&guard).map_err(|e| e.code)?;
+            ("installed", inspect()?.ok_or("cutover_validation_failed")?)
+        }
+    };
+    Ok(
+        serde_json::json!({"ok":true,"status":status,"summary":report,"isolationAttestation":"operator_declared_plus_locks","checks":["daemon_probe_or_absent","daemon_lifetime","version.guard","kernel_integrity"],"limitation":LIMIT}),
+    )
+}

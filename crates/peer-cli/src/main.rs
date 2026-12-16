@@ -128,6 +128,7 @@ fn run() -> io::Result<CliExit> {
             writeln!(io::stderr(), "{message}")?;
             return Ok(CliExit::Usage);
         }
+        Command::MigrateV10(args) => return peer_cli::doctor::migrate(&args, &mut out),
         Command::Doctor => {
             drop(out);
             return peer_cli::doctor::run();

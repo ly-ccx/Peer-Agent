@@ -5,6 +5,53 @@ use peer_protocol::{
     ConversationDispatchPhase, ConversationExecutionPhase, runtime_harness::RuntimeKind,
 };
 
+// Claude supplies an opaque tool_use_id. The driver matches it to the
+// authenticated hook and native session before invoking the permission port.
+pub(super) fn claude_request(
+    db: &Connection,
+    c: ForegroundExecution,
+    p: &peer_protocol::ConversationPendingTool,
+) -> Result<String> {
+    let (raw,digest,binding):(String,String,String)=db.query_row("SELECT r.record_json,r.digest,i.binding_json FROM foreground_execution_records r
+      JOIN turn_attempts a USING(attempt_id,logical_conversation_id) JOIN input_admissions i USING(input_id,logical_conversation_id,generation)
+      WHERE r.attempt_id=? AND r.turn_id=? AND r.logical_conversation_id=? AND r.generation=? AND i.input_ref=a.input_ref
+      AND r.record_json->>'$.runtimeProtocol.phase'='dispatch' AND r.record_json->>'$.runtimeProtocol.status'='dispatched'",
+      params![c.attempt,c.turn,c.logical,c.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let admission: InputAdmission = serde_json::from_str(&binding)?;
+    let m: Value = serde_json::from_str(&raw)?;
+    let session = m["runtimeProtocol"]["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Fenced)?;
+    let id: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
+        serde_json::from_value(m["runtimeIdentity"].clone())?;
+    if hash(raw.as_bytes()) != digest
+        || admission.binding.kind != RuntimeKind::ClaudeCode
+        || admission.locked.kind != RuntimeKind::ClaudeCode
+        || id.run_runtime_kind != RuntimeKind::ClaudeCode
+        || id.runtime_instance_id != admission.locked.instance_id
+        || id.manifest_id.as_deref() != Some(&admission.locked.manifest_id)
+        || id.instance_config_fingerprint.as_deref()
+            != Some(&admission.locked.account_scope_fingerprint)
+        || id.turn_id != c.turn
+        || id.attempt_id != c.turn
+        || id.run_id != c.turn
+        || m["turnId"] != c.turn
+        || p.tool_call_id.is_empty()
+    {
+        return Err(Error::Fenced);
+    }
+    Ok(hash(&serde_json::to_vec(&(
+        session,
+        c.attempt,
+        c.turn,
+        &p.tool_call_id,
+        &p.dispatch_id,
+        &p.args_digest,
+        digest,
+    ))?))
+}
+
 fn identity(
     db: &Connection,
     c: ForegroundExecution,
@@ -19,16 +66,23 @@ fn identity(
        WHERE a.attempt_id=? AND a.attempt_kind='foreground' AND i.generation=? AND i.logical_conversation_id=? AND i.input_ref=a.input_ref",
        params![c.attempt,c.generation,c.logical],|r|r.get(0))?;
     let admission: InputAdmission = serde_json::from_str(&raw)?;
-    let (protocol, prefix) = match admission.binding.kind {
-        RuntimeKind::Acp => ("acp", "acp-"),
-        RuntimeKind::Codex => ("codex", "codex-"),
+    let (protocol, key) = match admission.binding.kind {
+        RuntimeKind::ClaudeCode => ("claude", claude_request(db, c, p)?),
+        RuntimeKind::Acp | RuntimeKind::Codex => {
+            let protocol = if admission.binding.kind == RuntimeKind::Acp {
+                "acp"
+            } else {
+                "codex"
+            };
+            let key = p
+                .tool_call_id
+                .strip_prefix(&format!("{protocol}-"))
+                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or(Error::Fenced)?;
+            (protocol, key.to_owned())
+        }
         _ => return Err(Error::Fenced),
     };
-    let key = p
-        .tool_call_id
-        .strip_prefix(prefix)
-        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or(Error::Fenced)?;
     if admission.bot!=c.bot || admission.generation!=c.generation || admission.locked.kind!=admission.binding.kind
         || !run.valid() || run.phase!=ConversationExecutionPhase::Active || run.identity.stream_id!=c.turn || run.identity.conversation_id!=c.logical
         || p.phase!=ConversationDispatchPhase::Prepared || p.admission.as_ref().is_none_or(|a|a.workspace_id!=c.fence.workspace || row["policyRevision"]!=a.policy_revision)
@@ -98,7 +152,7 @@ impl MatterKernelV10 {
         if result.is_err() {
             // A malformed/duplicate response cannot be redeemed later, even
             // if the driver is interrupted before reporting a terminal frame.
-            one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=? WHERE attempt_id=? AND state='running' AND model_turn_id=? AND lease_generation=? AND EXISTS(SELECT 1 FROM input_admissions i WHERE i.logical_conversation_id=turn_attempts.logical_conversation_id AND i.input_id=turn_attempts.input_id AND i.binding_json->>'$.binding.kind' IN ('acp','codex'))",params![c.fence.now,c.attempt,c.turn,c.lease_generation])?)?;
+            one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=? WHERE attempt_id=? AND state='running' AND model_turn_id=? AND lease_generation=? AND EXISTS(SELECT 1 FROM input_admissions i WHERE i.logical_conversation_id=turn_attempts.logical_conversation_id AND i.input_id=turn_attempts.input_id AND i.binding_json->>'$.binding.kind' IN ('acp','codex','claude_code'))",params![c.fence.now,c.attempt,c.turn,c.lease_generation])?)?;
         }
         tx.commit()?;
         result

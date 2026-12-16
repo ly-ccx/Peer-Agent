@@ -335,6 +335,25 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
             .list(Some(workspace), None)
             .map_err(|_| Error::Offline)?
         {
+            // The approval store can publish before the host has fenced the
+            // prepared tool. Only advertise a live, actionable foreground ticket.
+            if ApprovalStore::is_project_turn(&row)
+                && let Some(l) = conversation.as_deref()
+                && row["conversationId"] == l
+                && !peer_store::matter::v10::MatterKernelV10::open_live(home)
+                    .and_then(|k| {
+                        k.approval_live(
+                            workspace,
+                            l,
+                            text(&row["turnId"]),
+                            text(&row["approvalId"]),
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                    })
+                    .map_err(|_| Error::Offline)?
+            {
+                continue;
+            }
             if let Some(row) = approval_projection(&row, now) {
                 insert(D3Entity::Approval(row));
             }
@@ -607,4 +626,93 @@ fn text(value: &Value) -> &str {
 }
 fn owned_text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
+}
+
+/// The paired device names only its workspace. Resolve registration and L
+/// locally, then use the same authorized read paths as the desktop.
+pub(super) fn logical_snapshot(
+    ctx: &ServerContext,
+    workspace: String,
+    sources: Vec<peer_client_core::LegacySource>,
+    cursor: Option<String>,
+) -> std::result::Result<peer_client_core::LogicalSnapshotV2, crate::RpcError> {
+    use crate::{RpcError, vnext_projection::live};
+    use peer_client_core::{
+        LegacyAnchor, LegacyIdMapping, LegacySource, LogicalConversationProjectionV2,
+        LogicalSnapshotV2,
+    };
+    let invalid = || RpcError::invalid_params("Invalid logical snapshot request");
+    if !peer_project_agent::is_valid_workspace_id(&workspace)
+        || sources.len() > 32
+        || cursor.as_ref().is_some_and(|s| s.len() > 128)
+    {
+        return Err(invalid());
+    }
+    let host = ctx.project_host.host();
+    let bot = host
+        .profiles()
+        .read(&workspace)
+        .filter(|p| p.is_active() && p.workspace_id == workspace)
+        .and_then(|p| p.registration_id)
+        .ok_or_else(invalid)?;
+    let home = &ctx.config.data_home;
+    let kernel = peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .map_err(|_| RpcError::internal_error("Projection unavailable"))?;
+    let logical = kernel
+        .logical_for_bot(&workspace, &bot)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    let mut query = json!({"workspaceId":workspace,"logicalConversationId":logical,"botId":bot,"locale":"en","limit":64});
+    if let Some(cursor) = cursor {
+        query["cursor"] = cursor.into();
+    }
+    let projection: LogicalConversationProjectionV2 =
+        serde_json::from_value(live::read(ctx, query)?).map_err(|_| invalid())?;
+    let mut legacy_map = projection
+        .items
+        .iter()
+        .map(|m| LegacyIdMapping {
+            source: LegacySource::Matter {
+                matter_id: m.matter_id.clone(),
+            },
+            target: LegacyAnchor::Matter {
+                matter_id: m.matter_id.clone(),
+            },
+        })
+        .collect::<Vec<_>>();
+    for source in sources {
+        let LegacySource::Message {
+            conversation_id,
+            message_id,
+        } = &source
+        else {
+            continue;
+        };
+        let p = json!({"workspaceId":workspace,"botId":bot,"logicalConversationId":logical,"sourceConversationId":conversation_id,"matterId":conversation_id,"messageId":message_id,"limit":1});
+        let target = match live::history(ctx, p.clone(), false) {
+            Ok(v) if v["logicalConversationId"] == logical => LegacyAnchor::Timeline {
+                seq: v["seq"].as_u64().ok_or_else(invalid)?,
+                anchor: v["messageId"].as_str().ok_or_else(invalid)?.into(),
+            },
+            Err(e) if e.code == -32004 => {
+                let Ok(v) = live::history(ctx, p, true) else {
+                    continue;
+                };
+                if !rows(&v["messages"]).any(|m| m["id"] == *message_id) {
+                    continue;
+                }
+                LegacyAnchor::Archive {
+                    matter_id: conversation_id.clone(),
+                }
+            }
+            Err(e) => return Err(e),
+            _ => continue,
+        };
+        legacy_map.push(LegacyIdMapping { source, target });
+    }
+    Ok(LogicalSnapshotV2 {
+        workspace_id: workspace,
+        projection,
+        legacy_map,
+    })
 }

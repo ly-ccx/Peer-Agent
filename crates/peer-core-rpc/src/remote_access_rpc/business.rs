@@ -52,6 +52,21 @@ impl RemoteAccess {
         self.grant_active(grant)?;
         let core = self.core()?;
         match request {
+            RemoteRequest::LogicalSnapshotV2 {
+                workspace_id,
+                sources,
+                cursor,
+            } => {
+                let ctx = core.context_for_client(0);
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    super::projection::logical_snapshot(&ctx, workspace_id, sources, cursor)
+                })
+                .await
+                .map_err(|_| Code::HostUnreachable)?
+                .map_err(core_error)?;
+                self.grant_active(grant)?;
+                Ok(RemoteResponse::LogicalSnapshotV2(Box::new(snapshot)))
+            }
             RemoteRequest::Sync { after_seq }
             | RemoteRequest::SyncDelta {
                 since_event_seq: after_seq,

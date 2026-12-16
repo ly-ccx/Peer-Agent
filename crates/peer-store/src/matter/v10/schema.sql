@@ -479,7 +479,7 @@ CREATE TRIGGER revoke_unconfirmed_read AFTER UPDATE OF state ON turn_attempts
  UPDATE foreground_execution_state SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase='running';
  END;
 CREATE TABLE external_protocol_approvals(
- protocol TEXT NOT NULL CHECK(protocol IN ('acp','codex')),
+ protocol TEXT NOT NULL CHECK(protocol IN ('acp','codex','claude')),
  workspace_id TEXT NOT NULL, bot_id TEXT NOT NULL, logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
  generation INTEGER NOT NULL CHECK(generation>=0), attempt_id TEXT NOT NULL, turn_id TEXT NOT NULL,
  request_digest TEXT NOT NULL CHECK(length(request_digest)=length(protocol)+65 AND substr(request_digest,1,length(protocol)+1)=protocol||':'), binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64), scope_digest TEXT NOT NULL CHECK(length(scope_digest)=64),

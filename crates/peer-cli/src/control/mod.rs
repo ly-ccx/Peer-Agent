@@ -1,6 +1,6 @@
 //! Control exits never pass through the legacy CliExit interpretation.
 mod parse;
-mod session;
+pub(crate) mod session;
 use crate::{
     VERSION,
     workspace_rpc::{Reply, request, workspace},
@@ -123,7 +123,18 @@ pub fn run(argv: &[String]) -> Option<ControlExit> {
             .map_err(|_| failure("INTERNAL"))?
             .block_on(execute(d, ws, params, op.as_deref()))
     })();
-    let (reply, exit) = envelope(result, op.as_deref());
+    // Offline migration is a local preflight, outside the daemon control code list.
+    let offline = result
+        .as_ref()
+        .err()
+        .filter(|v| v["code"] == "offline_cutover_required")
+        .cloned();
+    let (mut reply, exit) = envelope(result, op.as_deref());
+    if let Some(error) = offline {
+        reply["code"] = error["code"].clone();
+        reply["details"]["causeCode"] = error["code"].clone();
+        reply["message"] = error["message"].clone();
+    }
     if writeln!(io::stdout().lock(), "{reply}").is_err() {
         return Some(ControlExit::Failure);
     }
@@ -140,6 +151,9 @@ async fn execute(
         return session::request(d, ws, p).await;
     }
     let home = peer_protocol::data_home().ok_or_else(|| failure("DAEMON_REQUIRED"))?;
+    if d.path[0] == "matter" {
+        crate::doctor::require_current(&home)?;
+    }
     let mut client = tokio::time::timeout(
         Duration::from_secs(10),
         DaemonClient::connect_data_home(&home, "peer-control-cli", VERSION.trim(), vec![]),

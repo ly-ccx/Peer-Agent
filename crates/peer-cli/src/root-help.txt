@@ -12,6 +12,7 @@ Usage:
   peer sessions             List, resume, or delete stored sessions
   peer models               List configured models (or auth|logout|status|reconcile <channel>)
   peer doctor               Check the local install
+  peer doctor migrate-v10   Offline upgrade (see peer doctor --help)
   peer completions          Print a shell completion script (<bash|zsh|fish>)
   peer export <id>          Export a stored session as Markdown
   peer exec [options] [prompt]

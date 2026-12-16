@@ -2996,6 +2996,7 @@ dependencies = [
  "peer-store",
  "peer-tui",
  "ratatui",
+ "rusqlite",
  "rustix",
  "rustls",
  "serde_json",

@@ -177,7 +177,7 @@ impl MatterKernelV10 {
           JOIN logical_conversations l USING(logical_conversation_id,workspace_id,bot_id) JOIN workspace_writer w USING(workspace_id)
           JOIN foreground_execution_state s USING(attempt_id,turn_id,logical_conversation_id)
           WHERE p.workspace_id=?1 AND p.logical_conversation_id=?2 AND p.turn_id=?3 AND p.approval_id=?4 AND p.phase='open'
-          AND EXISTS(SELECT 1 FROM input_admissions i WHERE i.logical_conversation_id=p.logical_conversation_id AND i.input_id=a.input_id AND i.generation=p.generation AND i.binding_json->>'$.binding.kind'=p.protocol)
+          AND EXISTS(SELECT 1 FROM input_admissions i WHERE i.logical_conversation_id=p.logical_conversation_id AND i.input_id=a.input_id AND i.generation=p.generation AND i.binding_json->>'$.binding.kind'=CASE p.protocol WHEN 'claude' THEN 'claude_code' ELSE p.protocol END)
           AND a.state='running' AND a.model_turn_id=p.turn_id AND a.timeline_message_id IS NULL AND a.lease_owner=p.host_owner AND a.lease_generation=p.lease_epoch
           AND w.mode='active' AND w.owner=p.host_owner AND w.generation=p.writer_generation AND w.lease_until>?5 AND a.lease_until>?5
           AND s.phase='running' AND s.generation=p.generation")?.exists(params![w,l,turn,id,now])?{return Ok(true)}

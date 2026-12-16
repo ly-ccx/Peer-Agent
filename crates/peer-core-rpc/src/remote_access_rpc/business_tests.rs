@@ -188,6 +188,21 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
             .any(|entity| matches!(entity, D3Entity::Bot(bot) if bot.workspace_id == workspace))
     );
     assert!(snapshot.event_seq > 0);
+    let RemoteResponse::LogicalSnapshotV2(logical) = remote(
+        &mut channel,
+        &mut wire,
+        RemoteRequest::LogicalSnapshotV2 {
+            workspace_id: workspace.clone(),
+            sources: vec![],
+            cursor: None,
+        },
+    )
+    .await
+    else {
+        panic!("missing logical projection")
+    };
+    assert_eq!(logical.workspace_id, workspace);
+    assert!(snapshot.entities.iter().any(|e|matches!(e,D3Entity::Bot(b) if b.workspace_id==workspace&&b.conversation_id.as_ref()==Some(&logical.projection.logical_conversation_id))));
     let ledger = snapshot
         .entities
         .iter()

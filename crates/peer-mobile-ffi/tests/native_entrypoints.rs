@@ -127,3 +127,70 @@ fn native_offline_input_is_idempotent_and_withdrawable() {
         ffi::MutationStatus::Withdrawn
     ));
 }
+
+#[test]
+fn e03_binding_isolates_legacy_links_and_local_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("device.sqlite");
+    let db = core::OfflineMirror::open(&path).unwrap();
+    for (host, seq) in [("host-a", 3), ("host-b", 7)] {
+        let s:core::LogicalSnapshotV2=serde_json::from_value(serde_json::json!({
+ "workspaceId":"w","projection":{"schemaVersion":1,"generation":1,"snapshotSeq":seq,"logicalConversationId":"L","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[],"rail":[],"actions":[],"tombstones":[],"resetRequired":false},
+ "legacyMap":[{"source":{"kind":"message","conversationId":"sibling","messageId":"same"},"target":{"kind":"timeline","seq":seq,"anchor":host}},
+ {"source":{"kind":"message","conversationId":"hidden","messageId":"same"},"target":{"kind":"archive","matterId":"m"}}]})).unwrap();
+        db.apply_logical_snapshot(host, &s).unwrap();
+    }
+    drop(db);
+    let handle = ffi::MobileCoreHandle::open(
+        path.to_str().unwrap().into(),
+        Box::new(Keys(core::InMemoryHardwareKeyStore::new(
+            [31; 32], [32; 32],
+        ))),
+    )
+    .unwrap();
+    for (host, seq) in [("host-a", 3), ("host-b", 7)] {
+        assert_eq!(
+            handle
+                .logical_snapshot_v2(host.into(), "w".into(), "L".into())
+                .unwrap()
+                .unwrap()
+                .snapshot_seq,
+            seq
+        );
+        let resolve = |id: &str| {
+            handle
+                .resolve_legacy_v2(
+                    host.into(),
+                    ffi::LegacySourceV2::Message {
+                        conversation_id: id.into(),
+                        message_id: "same".into(),
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(resolve("sibling").anchor, host);
+        assert!(resolve("hidden").archive_only);
+        for id in ["decision_gate", "retry_attempt"] {
+            let enqueue = || {
+                handle
+                    .enqueue_logical_v2(
+                        host.into(),
+                        "w".into(),
+                        "L".into(),
+                        ffi::OfflineMutationV2 {
+                            operation_id: id.into(),
+                            action_id: id.into(),
+                            expected_version: 1,
+                            answers_json: (id == "decision_gate").then(|| "[]".into()),
+                        },
+                    )
+                    .unwrap()
+                    .newly_queued
+            };
+            assert!(enqueue());
+            assert!(!enqueue());
+        }
+        handle.snapshot(Some(host.into())).unwrap();
+    }
+}

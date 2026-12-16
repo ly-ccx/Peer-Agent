@@ -283,7 +283,19 @@ impl Session {
                         .find(|n| n.tool_call_id == p.tool_call_id);
                     if next.is_none() {
                         if db.prepare("SELECT 1 FROM external_protocol_approvals WHERE attempt_id=? AND phase='open'")?.exists([&self.attempt])? {return Err(Error::Fenced)}
-                        db.execute("UPDATE external_protocol_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND protocol||'-'||substr(request_digest,length(protocol)+2)=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id])?;
+                        if let Some(protocol)=db.query_row("SELECT protocol FROM external_protocol_approvals WHERE attempt_id=? AND turn_id=? AND phase IN ('approved','denied')",params![self.attempt,self.turn],|r|r.get::<_,String>(0)).optional()? {
+                            let request=if protocol=="claude" {
+                                format!("claude:{}",external_approvals::claude_request(db,self.token(),p)?)
+                            } else {
+                                let key=p.tool_call_id.strip_prefix(&format!("{protocol}-")).ok_or(Error::Fenced)?;
+                                format!("{protocol}:{key}")
+                            };
+                            one(db.execute("UPDATE external_protocol_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND request_digest=? AND protocol=? AND phase IN ('approved','denied')
+                            AND EXISTS(SELECT 1 FROM input_admissions i JOIN turn_attempts a USING(logical_conversation_id,input_id)
+                              WHERE a.attempt_id=external_protocol_approvals.attempt_id AND i.input_ref=a.input_ref
+                              AND i.generation=external_protocol_approvals.generation
+                              AND i.binding_json->>'$.binding.kind'=CASE external_protocol_approvals.protocol WHEN 'claude' THEN 'claude_code' ELSE external_protocol_approvals.protocol END)",params![self.attempt,self.turn,request,protocol])?)?;
+                        }
                         if db.prepare("SELECT 1 FROM secondary_read_approvals WHERE attempt_id=? AND phase='open'")?.exists([&self.attempt])? {return Err(Error::Fenced)}
                         db.execute("UPDATE secondary_read_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND dispatch_id=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id,p.dispatch_id])?;
                         db.execute("UPDATE foreground_approvals SET phase='closed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase IN ('resumed','dispatched')",params![self.attempt,self.turn,p.tool_call_id])?;

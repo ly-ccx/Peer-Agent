@@ -351,7 +351,7 @@ def seed_matter(binary, home, workspace, project):
             'updatedAt': '2026-11-30T12:00:00.000Z', 'createdAt': '2026-11-30T12:00:00.000Z',
             'delegationOrigin': {
                 'workspaceId': workspace, 'sessionId': 'ac03e57c-frost-implementation',
-                'parentConversationId': parent, 'workerConversationId': 'pty-worker-thread',
+                'parentConversationId': parent, 'workerConversationId': 'pty-worker-thread', 'anchorMessageId': 'pty-anchor',
                 'phase': 'completed', 'followUpEpoch': 2, 'lastWorkerOutput': 'Worker output from the saved Run.',
                 'modelSelection': {'worker': {'modelId': 'gpt-6.2-sol', 'reasoningEffort': 'high'}},
             },
@@ -493,7 +493,7 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.close()
 
     with sqlite3.connect(c1_home / 'project-runtime/matters.sqlite') as db:
-        document = json.loads(db.execute('SELECT document FROM matters WHERE matter_id = ?', (scope['matterId'],)).fetchone()[0])
+        document = json.loads(db.execute('SELECT brief_json FROM matters WHERE matter_id = ?', (scope['matterId'],)).fetchone()[0])
         assert document['needsYou'] is False, document
         assert document['lastDecisionReceipt']['answerOptionId'] == 'keep', document
         activities = db.execute(
