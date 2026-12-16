@@ -1,4 +1,5 @@
 //! Isolated ADR 163 host. Construction is explicit and never opens the live store.
+pub mod actions;
 pub mod authority;
 pub mod context;
 pub mod engine;

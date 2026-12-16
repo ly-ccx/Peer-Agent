@@ -168,6 +168,7 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         database: Some(home.path().join(MATTER_DATABASE)),
         files,
         registrations: vec![Registration {
+            logical_conversation_id: uuid::Uuid::new_v4().to_string(),
             legacy_scope: None,
             scope,
             chain: vec!["root".into()],
@@ -189,8 +190,7 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         .complete
     );
     let kernel = MatterKernelV10::open_isolated(&root).unwrap();
-    let logical =
-        peer_project_agent::vnext::context::digest(json!(["logical", "w", "reviewer"]).to_string());
+    let logical = src.registrations[0].logical_conversation_id.clone();
     let principal = Main {
         workspace: "w",
         bot: "reviewer",
@@ -263,4 +263,85 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
             assert_eq!(failure["subject"]["attemptId"], a.attempt_id);
         }
     }
+}
+
+#[tokio::test]
+async fn read_projection_v1_live_route_and_registration_guard() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let engine = crate::CoreEngine::new(
+        crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned()),
+        peer_runtime::CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let ctx = engine.context_for_client(1);
+    let (w, p) = ctx
+        .project_host
+        .host()
+        .bind_workspace(repo.path(), Some("Test"))
+        .unwrap();
+    let b = p.registration_id.unwrap();
+    let l = MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .register_bot(&w.workspace_id, &b)
+        .unwrap();
+    let list = crate::project_bot_read::handle_bot_list(&ctx, json!({})).unwrap();
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["workspaceId"] == w.workspace_id)
+        .unwrap();
+    assert_eq!(item["botId"], b);
+    assert_eq!(item["logicalConversationId"], l);
+    let mut params = json!({"workspaceId":w.workspace_id,"botId":b,"logicalConversationId":l,"limit":10,"locale":"zh"});
+    let (_, handler) =
+        crate::project_io::operation("project.bot.readProjectionV1", &params).unwrap();
+    let page = handler(&ctx, params.clone()).unwrap();
+    assert_eq!(page["schemaVersion"], 1);
+    assert_eq!(page["logicalConversationId"], l);
+    assert_eq!(
+        page["sourceWatermarks"],
+        json!({"bot_bus":0,"event_waits":0,"quiet_turn":0})
+    );
+    for field in ["botId", "logicalConversationId"] {
+        let saved = params[field].take();
+        params[field] = json!("forged");
+        assert_eq!(handler(&ctx, params.clone()).unwrap_err().code, -32003);
+        params[field] = saved;
+    }
+
+    use peer_store::matter::v10::{Fence, Operation, Transition};
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let state = k
+        .acquire_or_renew_workspace_lease(&w.workspace_id, "fixture", Some(1), 1, 1000)
+        .unwrap();
+    let fence = Fence {
+        workspace: &w.workspace_id,
+        owner: "fixture",
+        generation: state.generation,
+        now: 2,
+    };
+    let op = |key| Operation { fence, key };
+    let a = k
+        .enqueue_input(op("original"), &l, "input", "hello")
+        .unwrap();
+    k.transition_attempt(op("unknown"), &a, 1, Transition::EffectUnknown)
+        .unwrap();
+    let page = handler(&ctx, params.clone()).unwrap();
+    let action = &page["actions"][0];
+    let command = json!({"workspaceId":w.workspace_id,"botId":b,"logicalConversationId":l,"actionId":action["actionId"],"operationId":"check","expectedVersion":action["version"]});
+    let (_, reconcile) =
+        crate::project_io::operation("project.bot.reconcileEffectUnknown", &command).unwrap();
+    for key in ["effectConfirmed", "evidenceRef"] {
+        let mut forged = command.clone();
+        forged[key] = json!(true);
+        assert_eq!(reconcile(&ctx, forged).unwrap_err().code, -32602);
+    }
+    assert_eq!(
+        reconcile(&ctx, command).unwrap()["status"],
+        "pending_reconciliation"
+    );
+    assert_eq!(handler(&ctx, params).unwrap(), page);
 }

@@ -1,4 +1,5 @@
-//! Explicitly constructed service. No registration in the production server.
+//! ADR 163 projection service and host-authorized RPC adapter.
+pub(crate) mod live;
 use peer_project_agent::vnext::{
     VNextError,
     projection::{self, Feed, Main},

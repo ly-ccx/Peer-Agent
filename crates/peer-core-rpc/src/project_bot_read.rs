@@ -20,11 +20,12 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     let needs_you_only = params.get("needsYouOnly").and_then(Value::as_bool) == Some(true);
     let data_home = &ctx.config.data_home;
     let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
-    let items =
+    let mut items =
         ctx.project_host
             .host()
             .directory()
             .query_items(&sessions_by_ws, query, needs_you_only);
+    crate::vnext_projection::live::attach(ctx, &mut items)?;
     Ok(json!({ "ok": true, "items": items }))
 }
 
@@ -65,7 +66,8 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
         .directory()
         .get_bot(workspace_id, &sessions_by_ws)
     {
-        Ok(detail) => {
+        Ok(mut detail) => {
+            crate::vnext_projection::live::attach(ctx, std::slice::from_mut(&mut detail.item))?;
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
             Ok(json!({

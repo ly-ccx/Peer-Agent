@@ -1,4 +1,4 @@
-//! ADR 163 isolated host. No public SQL handle or application callback crosses this boundary.
+//! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ pub enum Error {
     Conflict,
     Invalid,
     Unknown,
+    UnknownOutboxKind(String),
     Replay(String),
     EvidenceConflict,
     DigestConflict,
@@ -64,6 +65,9 @@ fn hash(bytes: &[u8]) -> String {
 }
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+fn valid_registration(bot: &str) -> bool {
+    uuid::Uuid::parse_str(bot).is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == bot)
 }
 fn version(db: &Connection) -> Result<()> {
     let n = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -128,7 +132,45 @@ impl MatterKernelV10 {
         if !path.try_exists()? {
             upgrade_v9_to_v10_candidate(None, &path)?;
         }
-        let db = upgrade::connect(&path)?;
+        Self::open_guarded(root, &path, guard)
+    }
+
+    /// Only initialize an absent live database. Existing pre-v10 stores require offline cutover.
+    pub fn open_live(data_home: &Path) -> Result<Self> {
+        let path = data_home.join(super::MATTER_DATABASE);
+        let root = path.parent().ok_or(Error::Invalid)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(root)?;
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err(Error::Invalid);
+        }
+        if !path.try_exists()? {
+            let _exclusive = cutover::Cutover::acquire(root)?;
+            if !path.try_exists()? {
+                cutover::clean(&path)?;
+                if root.join("cutover-manifest.json").try_exists()?
+                    || root.join("v9.backup").try_exists()?
+                {
+                    return Err(Error::Conflict);
+                }
+                upgrade_v9_to_v10_candidate(None, &path)?;
+            }
+        }
+        let guard = cutover::writer_guard(root)?;
+        super::MatterStore::new(data_home)
+            .admitted_path()
+            .map_err(|_| Error::Invalid)?;
+        Self::open_guarded(root, &path, guard)
+    }
+
+    fn open_guarded(root: &Path, path: &Path, guard: std::fs::File) -> Result<Self> {
+        let db = upgrade::connect(path)?;
         upgrade::validate(&db)?;
         // REPLACE implicitly deletes its conflicting row. Recursive triggers cover that
         // path too. Only the separately opened erasure transaction may remove history.
@@ -147,6 +189,52 @@ impl MatterKernelV10 {
             _guard: guard,
         })
     }
+    pub fn installed_registration(&self, workspace: &str, root: &str) -> Result<String> {
+        if self.db.path().map(Path::new).and_then(Path::file_name)
+            != Some(std::ffi::OsStr::new("matters.sqlite"))
+            || root.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut stmt=self.db.prepare("SELECT old_key FROM legacy_map m JOIN logical_conversations l
+            ON l.workspace_id=m.workspace_id AND l.bot_id=m.old_key AND l.logical_conversation_id=m.new_id
+            WHERE m.workspace_id=? AND m.kind='conversation' AND m.disposition='mapped' AND m.proof_json->>'root'=? LIMIT 2")?;
+        let mut rows = stmt.query(params![workspace, root])?;
+        let bot: String = rows.next()?.ok_or(Error::Unknown)?.get(0)?;
+        if rows.next()?.is_some() || !valid_registration(&bot) {
+            return Err(Error::Conflict);
+        }
+        Ok(bot)
+    }
+
+    pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
+    }
+
+    /// Host admission for a newly registered Bot. Existing workspace ownership is preserved.
+    pub fn register_bot(&mut self, workspace: &str, bot: &str) -> Result<String> {
+        if workspace.is_empty() || !valid_registration(bot) {
+            return Err(Error::Invalid);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx)?;
+        tx.execute("INSERT OR IGNORE INTO workspace_writer(workspace_id,generation,owner,lease_until,mode) VALUES(?,1,'registration',0,'active')",[workspace])?;
+        if let Some(l)=tx.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?",params![workspace,bot],|r|r.get(0)).optional()? {return Ok(l);}
+        if !tx
+            .prepare("SELECT 1 FROM workspace_writer WHERE workspace_id=? AND mode='active'")?
+            .exists([workspace])?
+        {
+            return Err(Error::Fenced);
+        }
+        let l = id();
+        tx.execute("INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id) VALUES(?,?,?)",params![l,workspace,bot])?;
+        tx.execute("INSERT INTO conversation_segments(logical_conversation_id,segment_no,segment_id,manifest_ref,first_seq,state) VALUES(?,0,?,'manifest',1,'active')",params![l,id()])?;
+        tx.commit()?;
+        Ok(l)
+    }
+
     /// Isolated fixture admission only. Never replace an existing owner.
     pub fn initialize_workspace(&mut self, f: Fence<'_>, until: i64, bot: &str) -> Result<String> {
         let tx = self

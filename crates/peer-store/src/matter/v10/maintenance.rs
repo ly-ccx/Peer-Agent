@@ -4,8 +4,17 @@ use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
 pub struct MaintenanceWriter(pub(super) Connection, #[allow(dead_code)] std::fs::File);
 impl MaintenanceWriter {
     pub fn open_isolated(root: &Path) -> Result<Self> {
+        Self::open(root, &root.join("candidate.sqlite"))
+    }
+    pub fn open_live(data_home: &Path) -> Result<Self> {
+        let path = super::super::MatterStore::new(data_home)
+            .admitted_path()
+            .map_err(|_| Error::Invalid)?;
+        Self::open(path.parent().ok_or(Error::Invalid)?, &path)
+    }
+    fn open(root: &Path, path: &Path) -> Result<Self> {
         let guard = cutover::writer_guard(root)?;
-        let db = upgrade::connect(&root.join("candidate.sqlite"))?;
+        let db = upgrade::connect(path)?;
         upgrade::validate(&db)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| {
             if ctx.accessor.is_none()
@@ -89,7 +98,7 @@ impl MaintenanceWriter {
 }
 impl MatterKernelV10 {
     pub fn erase_workspace(&mut self, f: Fence, allow_unknown: bool) -> Result<()> {
-        let mut eraser = upgrade::connect(&self.root.join("candidate.sqlite"))?;
+        let mut eraser = upgrade::connect(Path::new(self.db.path().ok_or(Error::Invalid)?))?;
         upgrade::validate(&eraser)?;
         f.check(&eraser)?;
         // Match the appender lock order. No file operation runs under a SQLite write lock.

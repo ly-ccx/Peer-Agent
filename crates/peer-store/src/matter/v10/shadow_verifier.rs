@@ -47,6 +47,7 @@ impl MatterKernelV10 {
     }
     fn verify_shadow_inner(&self, src: &SnapshotSource) -> Result<Vec<ShadowVerificationReport>> {
         let tx = &self.db;
+        let src = src.bound_snapshot(tx)?;
         let archive = self.root.join("legacy_archive");
         let entries: Vec<ArchiveEntry> =
             serde_json::from_slice(&fs::read(archive.join("catalog.json"))?)?;
@@ -111,7 +112,11 @@ impl MatterKernelV10 {
                 evidence: count("SELECT count(*) FROM matter_results,json_each(verification_json,'$.evidence') WHERE workspace_id=?")?,
                 ..Default::default()
             };
-            let mut expected = 0;
+            let mut expected = src
+                .registrations
+                .iter()
+                .filter(|r| r.scope.workspace_id == w)
+                .count() as i64;
             for (bot, logical_id) in pairs::<String>(
                 tx,
                 "SELECT bot_id,logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
@@ -120,7 +125,7 @@ impl MatterKernelV10 {
                 if !src.registrations.iter().any(|r| {
                     r.scope.workspace_id == w
                         && r.scope.bot_id == bot
-                        && logical(&r.scope) == logical_id
+                        && r.logical_conversation_id == logical_id
                 }) {
                     report.diffs.push(format!("registration/{bot}"));
                 }
@@ -137,7 +142,7 @@ impl MatterKernelV10 {
                     }
                 }
                 let scopes = json!(keys).to_string();
-                let mut bots = std::collections::BTreeSet::new();
+
                 let owners = pairs::<String>(
                     tx,
                     "SELECT matter_id,owner_bot_id FROM matters WHERE scope=?",
@@ -153,7 +158,6 @@ impl MatterKernelV10 {
                         if owners.get(&id) != Some(&bot) {
                             report.diffs.push(format!("owner/{id}"))
                         }
-                        bots.insert(bot);
                     } else {
                         report.diffs.push(format!("unbound/{id}"))
                     }
@@ -200,7 +204,6 @@ impl MatterKernelV10 {
                     }
                 }
                 expected += old.query_row("SELECT count(*) FROM matter_outbox JOIN matters USING(matter_id) WHERE scope IN (SELECT value FROM json_each(?))", [&scopes], |r| r.get::<_, i64>(0))?;
-                expected += bots.len() as i64;
             }
             let mut message = tx.prepare("SELECT 1 FROM legacy_map a JOIN timeline_outbox t ON t.deterministic_message_id=a.new_id WHERE
             workspace_id=? AND kind='message' AND old_key=? AND source_digest=? AND disposition='mapped' AND
@@ -235,7 +238,10 @@ impl MatterKernelV10 {
                         && matches!(f.kind, Journal | Queue | ExecutionEvidence | AliasEvidence))
                 {
                     use std::io::BufRead;
-                    for line in std::io::BufReader::new(fs::File::open(path)?).lines() {
+                    for (index, line) in std::io::BufReader::new(fs::File::open(path)?)
+                        .lines()
+                        .enumerate()
+                    {
                         let line = line?;
                         if matches!(f.kind, Root | H | Sibling) {
                             let v: Value = serde_json::from_str(&line)?;
@@ -244,10 +250,12 @@ impl MatterKernelV10 {
                                 f.scope.bot_id,
                                 f.conversation,
                                 v["id"],
-                                v["original_ordinal"]
+                                v.get("original_ordinal")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!(index))
                             ])
                             .to_string();
-                            let l = logical(&f.scope);
+                            let l = src.logical(&f.scope)?.to_owned();
                             let anchor = deterministic_message_id(
                                 &w,
                                 &f.scope.bot_id,
@@ -280,7 +288,7 @@ impl MatterKernelV10 {
                 .iter()
                 .filter(|r| r.scope.workspace_id == w)
             {
-                let l = logical(&r.scope);
+                let l = r.logical_conversation_id.clone();
                 let mut segments = tx.prepare("SELECT segment_no,segment_id,first_seq,last_seq,digest FROM conversation_segments WHERE
             logical_conversation_id=? AND state='sealed'")?;
                 let mut rows = segments.query([&l])?;

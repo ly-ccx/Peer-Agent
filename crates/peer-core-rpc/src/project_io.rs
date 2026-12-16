@@ -81,6 +81,25 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             Interactive,
             project_bot_read::handle_bot_list_obligation_grants,
         ),
+        "project.bot.resolveLegacyDeepLink" => (Interactive, |ctx, p| {
+            crate::vnext_projection::live::history(ctx, p, false)
+        }),
+        "project.bot.readArchivedMatter" => (Interactive, |ctx, p| {
+            crate::vnext_projection::live::history(ctx, p, true)
+        }),
+        "project.bot.retryAttempt" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "retry_attempt")
+        }),
+        "project.bot.reopenFinalization" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "retry_finalization")
+        }),
+        "project.bot.answerDecisionGate" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "decision_gate")
+        }),
+        "project.bot.reconcileEffectUnknown" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "reconcile")
+        }),
+        "project.bot.readProjectionV1" => (Interactive, crate::vnext_projection::live::read),
         "project.bot.readConversation" => {
             let interactive_view =
                 matches!(params["view"].as_str(), Some("interactions" | "cards"));

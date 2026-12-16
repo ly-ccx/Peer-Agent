@@ -230,13 +230,13 @@ impl MatterKernelV10 {
             one(db.execute(
                 "UPDATE matter_results SET finalization_status='pending',finalization_error_json=NULL,
                    needs_user_action_kind=NULL,needs_user_action_json=NULL,version=version+1
-                 WHERE result_id=? AND run_id=? AND version=? AND finalization_status IN ('failed','unknown')",
+                 WHERE result_id=? AND run_id=? AND version=? AND finalization_status='failed'",
                 params![result,r.run,version],
             )?)?;
             one(db.execute(
                 "UPDATE worker_mailbox SET state='pending',attempts=0,next_due_at=?,lease_owner=NULL,
                    lease_until=NULL,lease_generation=lease_generation+1,version=version+1
-                 WHERE run_id=? AND epoch=? AND kind='settled' AND state IN ('pending','dead_letter','unknown')",
+                 WHERE run_id=? AND epoch=? AND kind='settled' AND state IN ('pending','dead_letter')",
                 params![f.now,r.run,r.epoch],
             )?)?;
             Ok(result.into())

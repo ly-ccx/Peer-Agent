@@ -748,7 +748,34 @@ fn finalization_sequence(failures: i64, status: &str) -> Result<()> {
                 assert!(matches!(
                     k.erase_workspace(fence, false),
                     Err(Error::Unknown)
-                ))
+                ));
+                assert!(matches!(
+                    k.reopen_finalization(
+                        Operation {
+                            key: "unproven",
+                            fence
+                        },
+                        run,
+                        &result,
+                        version
+                    ),
+                    Err(Error::Conflict)
+                ));
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM worker_mailbox WHERE state='unknown'"
+                    ),
+                    1
+                );
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM matter_results WHERE finalization_status='unknown'"
+                    ),
+                    1
+                );
+                return Ok(());
             }
             k.reopen_finalization(
                 Operation {
@@ -787,7 +814,7 @@ fn v10_finalization_dead_letter_reopen() -> Result<()> {
     finalization_sequence(3, "failed")
 }
 #[test]
-fn v10_finalization_unknown_guard_and_reopen() -> Result<()> {
+fn v10_finalization_unknown_requires_host_proof() -> Result<()> {
     finalization_sequence(1, "unknown")
 }
 

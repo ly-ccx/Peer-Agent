@@ -136,6 +136,7 @@ fn vnext_projection_legacy_anchors() {
             bot_id: "bot".into(),
         };
         let reg = Registration {
+            logical_conversation_id: uuid::Uuid::new_v4().to_string(),
             legacy_scope: None,
             scope: scope.clone(),
             chain: vec!["root".into()],
@@ -187,7 +188,7 @@ fn vnext_projection_legacy_anchors() {
         .unwrap();
         let mut k = Kernel::open_isolated(&root).unwrap();
         k.verify_and_mark(&src, 200).unwrap();
-        let l = digest(json!(["logical", "w", "bot"]).to_string());
+        let l = src.registrations[0].logical_conversation_id.clone();
         let main = projection::Main {
             workspace: "w",
             bot: "bot",

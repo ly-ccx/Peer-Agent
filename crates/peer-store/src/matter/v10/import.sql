@@ -2,9 +2,8 @@
 INSERT INTO workspace_writer(workspace_id,generation,owner,lease_until,mode)
  SELECT DISTINCT workspace,1,'migration',0,'paused' FROM bindings;
 INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
- SELECT DISTINCT sha256(json_array('logical',workspace,bot)),workspace,bot FROM bindings WHERE bot IS NOT NULL;
-INSERT INTO legacy_map
- SELECT workspace_id,'conversation',bot_id,logical_conversation_id,sha256(bot_id),'{}','mapped' FROM logical_conversations;
+ SELECT DISTINCT l,workspace,bot FROM bindings JOIN registered_ids USING(workspace,bot);
+
 INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,
  revision,changed_at,created_at,activity_seq,waiting_json,delivery_json,cancel_json)
  SELECT m.matter_id,m.scope,l.bot_id,l.logical_conversation_id,m.number,m.brief_revision,m.document,m.status,

@@ -91,10 +91,28 @@ pub struct MatterStore {
     read_request: Option<ReadRequest>,
 }
 
+// Field order keeps the shared lock until SQLite has closed, including cached reads.
+#[derive(Debug)]
+struct LegacyConnection {
+    db: Connection,
+    _guard: fs::File,
+}
+impl std::ops::Deref for LegacyConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+impl std::ops::DerefMut for LegacyConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+}
+
 type DatabaseIdentity = (u64, u64);
 struct ReadRequest {
     identity: Option<DatabaseIdentity>,
-    connection: Option<std::sync::Mutex<Connection>>,
+    connection: Option<std::sync::Mutex<LegacyConnection>>,
 }
 
 fn database_identity(path: &Path) -> MatterStoreResult<Option<DatabaseIdentity>> {
@@ -201,7 +219,9 @@ impl MatterStore {
         Ok(path)
     }
 
-    fn connect(&self, write: bool) -> MatterStoreResult<Option<Connection>> {
+    fn connect(&self, write: bool) -> MatterStoreResult<Option<LegacyConnection>> {
+        let dir = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
+        let mut create = false;
         if !self.path.exists() {
             if !write
                 && fs::symlink_metadata(&self.path)
@@ -210,7 +230,6 @@ impl MatterStore {
                 return Ok(None);
             }
             if write {
-                let dir = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
                 let mut builder = fs::DirBuilder::new();
                 builder.recursive(true);
                 #[cfg(unix)]
@@ -221,9 +240,13 @@ impl MatterStore {
                 builder
                     .create(dir)
                     .map_err(|_| MatterStoreError::Unavailable)?;
-                crate::platform::create_new_private_file(&self.path)
-                    .map_err(|_| MatterStoreError::Unavailable)?;
+                create = true;
             }
+        }
+        let guard = v10::cutover::writer_guard(dir).map_err(|_| MatterStoreError::Unavailable)?;
+        if create {
+            crate::platform::create_new_private_file(&self.path)
+                .map_err(|_| MatterStoreError::Unavailable)?;
         }
         let path = self.admitted_path()?;
         let mode = if write {
@@ -273,7 +296,7 @@ impl MatterStore {
         } else if version == 0 {
             return Ok(None);
         }
-        Ok(Some(db))
+        Ok(Some(LegacyConnection { db, _guard: guard }))
     }
 
     /// Run a scope-bound snapshot. A missing database represents an empty inventory.

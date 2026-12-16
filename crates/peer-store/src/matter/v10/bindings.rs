@@ -41,14 +41,34 @@ pub(super) fn owner(
 }
 
 pub(super) fn prepare(db: &Connection, registrations: Option<&[Registration]>) -> Result<()> {
-    db.execute_batch("CREATE TEMP TABLE bindings(matter_id TEXT PRIMARY KEY,workspace TEXT,bot TEXT,number INTEGER);
+    db.execute_batch("CREATE TEMP TABLE registered_ids(workspace TEXT,bot TEXT,l TEXT UNIQUE,PRIMARY KEY(workspace,bot)); CREATE TEMP TABLE bindings(matter_id TEXT PRIMARY KEY,workspace TEXT,bot TEXT,number INTEGER);
       CREATE TEMP TABLE remap(old_key TEXT PRIMARY KEY,workspace TEXT);")?;
     let Some(regs) = registrations else {
         db.execute_batch(
             "INSERT INTO bindings SELECT matter_id,scope,scope,number FROM legacy.matters",
         )?;
+        for scope in db
+            .prepare("SELECT DISTINCT scope FROM legacy.matters")?
+            .query_map([], |r| r.get::<_, String>(0))?
+        {
+            let scope = scope?;
+            db.execute(
+                "INSERT INTO registered_ids VALUES(?1,?1,?2)",
+                params![scope, id()],
+            )?;
+        }
         return Ok(());
     };
+    for reg in regs {
+        db.execute(
+            "INSERT INTO registered_ids VALUES(?,?,?)",
+            params![
+                reg.scope.workspace_id,
+                reg.scope.bot_id,
+                reg.logical_conversation_id
+            ],
+        )?;
+    }
     let mut query = db.prepare("SELECT matter_id,scope,document,number FROM legacy.matters")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {

@@ -216,7 +216,7 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             id,
-            logical(s),
+            db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?",params![s.workspace_id,s.bot_id],|r|r.get::<_,String>(0))?,
             text(v, "inputId")?,
             text(v, "inputRef")?,
             id,

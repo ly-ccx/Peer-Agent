@@ -91,7 +91,7 @@ fn questions(p: &Value) -> MatterStoreResult<Value> {
     Ok(json!(list))
 }
 
-fn answer_summary(gate: &Value, answers: &Value) -> MatterStoreResult<String> {
+pub(crate) fn answer_summary(gate: &Value, answers: &Value) -> MatterStoreResult<String> {
     let bad = MatterStoreError::Invalid;
     let list = answers.as_array().ok_or(bad)?;
     let questions: Vec<Question> = serde_json::from_value(gate["questions"].clone())?;

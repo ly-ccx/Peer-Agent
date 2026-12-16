@@ -1,5 +1,4 @@
-//! Isolated rehearsal. Every participating writer holds the shared version guard
-//! for its entire connection lifetime. No production opener is changed here.
+//! Participating connections hold the shared version guard until SQLite closes.
 use super::{
     importer::{file_digest, publish},
     *,
@@ -40,7 +39,7 @@ pub fn writer_guard(root: &Path) -> Result<File> {
     fs2::FileExt::try_lock_shared(&f)?;
     Ok(f)
 }
-fn clean(path: &Path) -> Result<()> {
+pub(super) fn clean(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -70,7 +69,7 @@ fn checkpoint(path: &Path, v10: bool) -> Result<()> {
             return Err(Error::Conflict);
         }
     } else {
-        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 9 {
+        if !(1..=9).contains(&db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?) {
             return Err(Error::Conflict);
         }
         upgrade::integrity(&db)?;
@@ -115,6 +114,7 @@ impl Cutover {
         checkpoint(&self.candidate(), true)?;
         // Recheck the exact online-backup image under the exclusive guard. A
         // committed change in any v9 domain invalidates the prebuilt candidate.
+        let source = file_digest(&self.live())?;
         let archive = self.root.join("legacy_archive");
         let expected: Option<String> =
             serde_json::from_slice(&fs::read(archive.join("database.json"))?)?;
@@ -132,7 +132,25 @@ impl Cutover {
             return Err(Error::DigestConflict);
         }
         checkpoint(&self.live(), false)?;
-        let source = file_digest(&self.live())?;
+        // The candidate is still private. Only verified workspaces can be promoted.
+        // The migration owner has no lease. The host must fence its own first command.
+        {
+            let mut db = upgrade::connect(&self.candidate())?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE workspace_writer AS w SET mode=CASE WHEN
+                EXISTS (SELECT 1 FROM data_migration_markers WHERE workspace_id=w.workspace_id AND migration=10)
+                AND NOT EXISTS (SELECT 1 FROM data_migration_markers WHERE workspace_id=w.workspace_id
+                    AND (state NOT IN ('verified','active') OR cursor_json!='\"done\"'))
+                THEN 'active' ELSE 'paused' END", [])?;
+            tx.execute("UPDATE data_migration_markers SET state='active',revision=revision+1,updated_at=?
+              WHERE state='verified' AND workspace_id IN (SELECT workspace_id FROM workspace_writer WHERE mode='active')", [now])?;
+            tx.commit()?;
+        }
+        checkpoint(&self.candidate(), true)?;
+        clean(&self.live())?;
+        if file_digest(&self.live())? != source {
+            return Err(Error::DigestConflict);
+        }
         if !self.backup().try_exists()? {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
             std::io::copy(&mut File::open(self.live())?, &mut tmp)?;
@@ -177,6 +195,12 @@ impl Cutover {
         if file_digest(&self.candidate())? != self.manifest()?.target {
             return Err(Error::DigestConflict);
         }
+        // A pre-guard CLI may have opened the source since prepare.
+        checkpoint(&self.live(), false)?;
+        if file_digest(&self.live())? != self.manifest()?.source {
+            return Err(Error::DigestConflict);
+        }
+        clean(&self.live())?;
         fs::rename(self.candidate(), self.live())?;
         crate::platform::sync_dir(&self.root)?;
         self.recover()

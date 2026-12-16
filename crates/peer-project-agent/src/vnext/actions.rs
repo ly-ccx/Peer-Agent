@@ -1,0 +1,218 @@
+//! User actions are re-derived from the authorized conversation, never from client effect claims.
+use super::{
+    Result, VNextError as Error, db,
+    projection::{self, Main},
+};
+use peer_protocol::projection::{ActionSubject, ReadProjectionV1Request};
+use serde_json::{Value, json};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Command {
+    pub workspace_id: String,
+    pub bot_id: String,
+    pub logical_conversation_id: String,
+    pub action_id: String,
+    pub operation_id: String,
+    pub expected_version: i64,
+    pub answers: Option<Value>,
+}
+
+fn pending(reason: &str) -> Value {
+    json!({"status":"pending_reconciliation","reason":reason})
+}
+
+pub fn execute(
+    host: &crate::NativeProjectHost,
+    k: &mut db::MatterKernelV10,
+    main: Main<'_>,
+    kind: &str,
+    q: &Command,
+) -> Result<Value> {
+    if q.operation_id.trim().is_empty()
+        || q.operation_id.len() > 256
+        || q.expected_version <= 0
+        || (kind == "decision_gate") != q.answers.is_some()
+    {
+        return Err(Error::Incompatible);
+    }
+    let view = projection::read(
+        k,
+        main,
+        &ReadProjectionV1Request {
+            workspace_id: q.workspace_id.clone(),
+            bot_id: q.bot_id.clone(),
+            logical_conversation_id: q.logical_conversation_id.clone(),
+            after_seq: None,
+            cursor: None,
+            limit: 1,
+            locale: "en".into(),
+        },
+        vec![],
+    )?;
+    let action = view
+        .actions
+        .iter()
+        .find(|a| a.action_id == q.action_id && a.enabled && a.kind == kind)
+        .ok_or(Error::PermissionDenied)?;
+    if action.version != q.expected_version as u64 {
+        return Err(Error::Conflict);
+    }
+    let w = main.workspace;
+    let snap = k.read_bot_projection_snapshot(w, main.bot, main.logical, None, 512)?;
+    if snap.generation as u64 != view.generation || snap.snapshot_seq as u64 != view.snapshot_seq {
+        return Err(Error::Conflict);
+    }
+    if snap.writer_mode == db::WorkspaceMode::Paused || !snap.quarantine_reasons.is_empty() {
+        return if kind == "reconcile" {
+            Ok(pending("workspace_paused"))
+        } else {
+            Err(Error::PermissionDenied)
+        };
+    }
+    let version = q.expected_version;
+    let mut proof = None;
+    let mut replay = None;
+    if kind == "reconcile" {
+        match &action.subject {
+            ActionSubject::Attempt { attempt_id } => {
+                let a = snap
+                    .attempts
+                    .iter()
+                    .find(|a| {
+                        a.attempt_id == *attempt_id
+                            && a.version == version
+                            && a.state == "effect_unknown"
+                    })
+                    .ok_or(Error::Conflict)?;
+                let Some(message) = k.indexed_answer(w, main.bot, main.logical, a)? else {
+                    return Ok(pending("execution_not_proven"));
+                };
+                proof = Some((a, message));
+            }
+            ActionSubject::Result { result_id } => {
+                let r = snap
+                    .results
+                    .iter()
+                    .find(|r| r.result_id == *result_id && r.version == version)
+                    .ok_or(Error::Conflict)?;
+                if r.finalization_status == "unknown"
+                    || snap
+                        .mailbox
+                        .iter()
+                        .any(|m| m.run_id == r.run_id && m.state == "unknown")
+                {
+                    return Ok(pending("external_effect_not_proven"));
+                }
+                let Some(t) = snap.timeline.iter().find(|t| {
+                    t.state == "dead_letter"
+                        && r.timeline_delivery_status == "dead_letter"
+                        && Some(&t.deterministic_message_id)
+                            == r.timeline_message_id
+                                .as_ref()
+                                .or(r.finalization_reply_message_id.as_ref())
+                }) else {
+                    return Ok(pending("delivery_not_proven"));
+                };
+                replay = Some(t);
+            }
+            _ => return Err(Error::PermissionDenied),
+        }
+    }
+    if !host.holds_lease(w) {
+        host.ensure_lease(w).map_err(|_| Error::Retryable)?;
+        if !host.holds_lease(w) {
+            return Err(Error::StaleEpoch);
+        }
+    }
+    if !host
+        .profiles()
+        .read(w)
+        .is_some_and(|p| p.is_active() && p.registration_id.as_deref() == Some(main.bot))
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let owner = host.host_id();
+    let now = chrono::Utc::now().timestamp_millis();
+    let state = k.workspace_writer_state(w)?.ok_or(Error::SourceMissing)?;
+    if state.generation != snap.generation || (state.owner != owner && state.lease_until > now) {
+        return Err(Error::StaleEpoch);
+    }
+    let writer =
+        k.acquire_or_renew_workspace_lease(w, owner, Some(state.generation), now, 15000)?;
+    let fence = db::Fence {
+        workspace: w,
+        owner,
+        generation: writer.generation,
+        now,
+    };
+    let op = db::Operation {
+        key: &q.operation_id,
+        fence,
+    };
+    let receipt = match (&action.subject, kind) {
+        (ActionSubject::Attempt { attempt_id }, "retry_attempt") => {
+            k.retry_attempt(op, attempt_id, version)?
+        }
+        (ActionSubject::Gate { gate_id }, "decision_gate") => {
+            let gate = snap
+                .gates
+                .iter()
+                .find(|g| g.gate_id == *gate_id && g.status == "open")
+                .ok_or(Error::Conflict)?;
+            let questions: Value =
+                serde_json::from_str(&gate.questions_json).map_err(|_| Error::Incompatible)?;
+            let answers = q.answers.as_ref().ok_or(Error::Incompatible)?;
+            crate::matter::decision_gate::answer_summary(&json!({"questions":questions}), answers)
+                .map_err(|_| Error::Incompatible)?;
+            k.answer_decision_gate(op, gate_id, version, answers)?
+        }
+        (ActionSubject::Result { result_id }, "retry_finalization") => {
+            let r = snap
+                .results
+                .iter()
+                .find(|r| r.result_id == *result_id && r.finalization_status == "failed")
+                .ok_or(Error::Conflict)?;
+            let run = snap
+                .runs
+                .iter()
+                .find(|x| x.run_id == r.run_id)
+                .ok_or(Error::Conflict)?;
+            k.reopen_finalization(
+                op,
+                db::Run {
+                    matter: &r.matter_id,
+                    run: &r.run_id,
+                    epoch: r.epoch,
+                    version: run.version,
+                },
+                result_id,
+                version,
+            )?
+        }
+        (_, "reconcile") => {
+            if k.verify_all_segments(fence, main.logical).is_err() {
+                return Ok(pending("segment_integrity_unverified"));
+            }
+            if let Some((a, message)) = proof {
+                k.reconcile_effect_unknown(
+                    op,
+                    &a.attempt_id,
+                    version,
+                    db::Transition::Answered,
+                    db::Reconciliation {
+                        operation_ref: &a.idempotency_key,
+                        evidence_ref: &message,
+                        effect_confirmed: true,
+                    },
+                )?
+            } else if let Some(t) = replay {
+                k.replay_dead_letter(op, &t.deterministic_message_id, t.version)?
+            } else {
+                return Err(Error::Conflict);
+            }
+        }
+        _ => return Err(Error::PermissionDenied),
+    };
+    Ok(json!({"status":"committed","receipt":receipt}))
+}

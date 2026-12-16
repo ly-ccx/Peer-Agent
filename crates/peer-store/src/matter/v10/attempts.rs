@@ -203,3 +203,29 @@ impl MatterKernelV10 {
         )
     }
 }
+
+impl MatterKernelV10 {
+    /// A queued input, a failed turn and absence of a receipt prove nothing about execution.
+    /// Only accept the host's committed answer for this exact invocation and indexed message.
+    pub fn indexed_answer(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        attempt: &AttemptRecord,
+    ) -> Result<Option<String>> {
+        let message = deterministic_message_id(w, bot, l, "attempt", &attempt.attempt_id, "answer");
+        let durable=self.db.prepare("SELECT 1 FROM turn_attempts a
+            JOIN logical_conversations c USING(logical_conversation_id)
+            JOIN timeline_outbox t ON t.entity_id=a.attempt_id AND t.target_logical_conversation_id=c.logical_conversation_id
+            JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest
+            JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=c.logical_conversation_id
+            JOIN control_operations o ON o.scope=c.workspace_id AND o.operation_id=a.idempotency_key AND o.subject_id=a.attempt_id
+            WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_id=? AND a.version=?
+            AND a.state='effect_unknown' AND a.idempotency_key=? AND t.entity_kind='attempt' AND t.purpose='answer'
+            AND t.deterministic_message_id=? AND t.state='acked' AND o.state='committed'
+            AND o.method='turn_answer' AND o.receipt_json->>'messageId'=i.message_id AND o.receipt_json->>'digest'=i.payload_digest")?
+            .exists(params![w,bot,l,attempt.attempt_id,attempt.version,attempt.idempotency_key,message])?;
+        Ok(durable.then_some(message))
+    }
+}

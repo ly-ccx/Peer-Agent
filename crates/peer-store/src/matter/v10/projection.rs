@@ -505,3 +505,29 @@ impl MatterKernelV10 {
         Ok(out)
     }
 }
+
+impl MatterKernelV10 {
+    pub fn unbound_waits_for_main(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+    ) -> Result<Vec<super::super::event_waits::EventWait>> {
+        let tx = self.db.unchecked_transaction()?;
+        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w,b,l])? {return Err(Error::Fenced);}
+        let read = super::super::MatterRead {
+            db: &tx,
+            scope: w,
+            version: 10,
+        };
+        let mut waits = read
+            .settled_waits_in_window("", "~", 128)
+            .map_err(|_| Error::Corrupt)?;
+        waits.retain(|v| {
+            v.matter_id.is_none()
+                && (v.bot_id == b || v.bot_id == w)
+                && v.conversation_id.as_deref().is_none_or(|c| c == l)
+        });
+        Ok(waits)
+    }
+}

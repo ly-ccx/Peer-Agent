@@ -1,5 +1,6 @@
 //! ADR 162. Presentation only. No additional event log or execution authority.
 mod detail;
+mod projection;
 mod redaction;
 mod sources;
 mod summary;

@@ -124,6 +124,10 @@ pub struct BotRowState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotListItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_conversation_id: Option<String>,
     pub workspace_id: String,
     pub profile: BotProfile,
     pub preview: String,
@@ -1033,6 +1037,8 @@ pub fn project_bot_list_item(
         .min_by_key(|(ms, _)| *ms)
         .map(|(_, s)| s.to_owned());
     BotListItem {
+        bot_id: profile.registration_id.clone(),
+        logical_conversation_id: None,
         workspace_id: profile.workspace_id.clone(),
         profile,
         preview: last_message.map(|m| m.text.clone()).unwrap_or_default(),

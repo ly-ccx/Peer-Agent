@@ -150,6 +150,20 @@ pub(super) fn upgrade_registered(
         }
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         schema(&tx)?;
+        // Reject unfamiliar effects even if settled. Never relabel them as a legacy wake.
+        if let Some(kind) = tx
+            .query_row(
+                "SELECT kind FROM legacy.matter_outbox WHERE kind NOT IN
+             ('wake','wake_matter_thread','dispatch_run','stop_run','emit_decision_gate',
+              'emit_delivery_light_card','emit_run_failure_receipt','memory_delivery_candidate')
+             AND kind NOT GLOB 'emit_candidate_review_receipt:?*' ORDER BY id LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Err(Error::UnknownOutboxKind(kind));
+        }
         bindings::prepare(&tx, registrations)?;
         tx.execute_batch(include_str!("import.sql"))?;
         for name in [

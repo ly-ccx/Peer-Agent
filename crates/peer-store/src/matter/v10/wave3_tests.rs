@@ -2,6 +2,7 @@ use super::{importer::*, legacy_archive::*, *};
 use std::{fs, io::Write, time::Instant};
 fn reg(w: &str) -> Registration {
     Registration {
+        logical_conversation_id: id(),
         legacy_scope: None,
         scope: ArchiveScope {
             workspace_id: w.into(),
@@ -78,7 +79,7 @@ fn r08_migration_and_perf() -> Result<()> {
     opt.batch_budget = None;
     assert!(import_snapshot(&src, &root, &opt)?.complete);
     assert_eq!(import_snapshot(&src, &root, &opt)?.segments_written, 0);
-    let l = logical(&reg("w").scope);
+    let l = src.registrations[0].logical_conversation_id.clone();
     let k = MatterKernelV10::open_isolated(&root)?;
     let report = k.verify_shadow(&src)?.remove(0);
     assert_eq!(report.business_diff, 0, "{report:?}");
@@ -136,8 +137,17 @@ fn r08_deterministic_siblings_and_legacy_archive() -> Result<()> {
         let root = tmp.path().join(i.to_string());
         let opt = options();
         import_snapshot(&src, &root, &opt)?;
+        let mut resumed = src.clone();
+        resumed.registrations[0].logical_conversation_id = id();
+        assert_eq!(import_snapshot(&resumed, &root, &opt)?.segments_written, 0);
         let k = MatterKernelV10::open_isolated(&root)?;
-        let page = k.read_logical_timeline_page("w", &logical(&scope), None, 10)?;
+        assert!(!k.verify_shadow(&resumed)?[0].quarantined());
+        let page = k.read_logical_timeline_page(
+            "w",
+            &src.registrations[0].logical_conversation_id,
+            None,
+            10,
+        )?;
         assert_eq!(page.messages.len(), 5);
         for (i, c) in ["a", "b", "h", "h2", "root"].iter().enumerate() {
             let msg = &page.messages[i];
@@ -220,7 +230,7 @@ fn r08_local_quarantine() -> Result<()> {
         if w == "bad" {
             assert_eq!(report.unknown, 2);
             assert_eq!(
-                k.read_logical_timeline_page(w, &logical(&reg(w).scope), None, 32)?
+                k.read_logical_timeline_page(w, src.logical(&reg(w).scope)?, None, 32)?
                     .messages
                     .len(),
                 4
@@ -236,7 +246,7 @@ fn r08_local_quarantine() -> Result<()> {
                 .is_ok(),
             w == "ok"
         );
-        let snap = k.read_bot_projection_snapshot(w, w, &logical(&reg(w).scope), None, 10)?;
+        let snap = k.read_bot_projection_snapshot(w, w, src.logical(&reg(w).scope)?, None, 10)?;
         assert_eq!(snap.writer_mode == WorkspaceMode::Paused, w == "bad");
     }
     fs::write(&src.files[0].path, b"{}\n")?;
@@ -279,11 +289,21 @@ fn r08_cutover_and_rollback() -> Result<()> {
             ));
             continue;
         }
-        let guard = writer_guard(root)?;
+        let legacy = super::super::MatterStore::new(tmp.path());
+        let guard = legacy.connect(false).unwrap().unwrap();
         assert!(Cutover::acquire(root).is_err());
         drop(guard);
         let c = Cutover::acquire(root)?;
+        assert!(legacy.connect(true).is_err());
+        let old = Connection::open(&path)?;
+        old.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(c.prepare(100).is_err());
+        drop(old);
         c.prepare(100)?;
+        let old = Connection::open(&path)?;
+        old.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(c.install().is_err());
+        drop(old);
         drop(c);
         let c = Cutover::acquire(root)?;
         assert_eq!(c.recover()?, Phase::Prepared);
@@ -297,6 +317,27 @@ fn r08_cutover_and_rollback() -> Result<()> {
         } else {
             assert_eq!(c.install()?, Phase::Installed)
         }
+        drop(c);
+        assert!(matches!(
+            legacy.connect(true),
+            Err(super::super::MatterStoreError::Schema {
+                found: 10,
+                supported: 9
+            })
+        ));
+        let c = Cutover::acquire(root)?;
+        let live = super::MatterKernelV10::open_live(tmp.path());
+        assert!(live.is_err()); // exclusive guard is still held
+        let installed =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert!(
+            installed
+                .prepare(
+                    "SELECT 1 FROM workspace_writer WHERE workspace_id='source' AND mode='active'"
+                )?
+                .exists([])?
+        );
+        drop(installed);
         if scenario == 3 {
             let db = upgrade::connect(&path)?;
             db.execute(
@@ -442,7 +483,13 @@ fn replay_round_52(p: &Value) -> Result<()> {
     assert!(!report.quarantined(), "{report:?}");
     assert_eq!(report.unobserved, 1);
     assert_eq!(report.recoverable_inputs, 1);
-    let snap = k.read_bot_projection_snapshot("w", "w", &logical(&reg("w").scope), None, 10)?;
+    let snap = k.read_bot_projection_snapshot(
+        "w",
+        "w",
+        &src.registrations[0].logical_conversation_id.clone(),
+        None,
+        10,
+    )?;
     assert_eq!(snap.results.len(), 1);
     let result = &snap.results[0];
     assert_eq!(result.execution_outcome, "completed");
@@ -539,7 +586,7 @@ fn r08_registered_workspace_and_bot_scopes() -> Result<()> {
         let mut anchors = std::collections::HashSet::new();
         for reg in &src.registrations {
             let bot = &reg.scope.bot_id;
-            let l = logical(&reg.scope);
+            let l = reg.logical_conversation_id.clone();
             let snap = k.read_bot_projection_snapshot(w, bot, &l, None, 10)?;
             assert_eq!(snap.matters.len(), 1);
             assert_eq!(&snap.matters[0].matter_id, bot);
@@ -603,7 +650,13 @@ fn r08_retryable_failure_and_epoch_local_journal() -> Result<()> {
     let root = dir.join("candidate");
     import_snapshot(&src, &root, &options())?;
     let k = MatterKernelV10::open_isolated(&root)?;
-    let snap = k.read_bot_projection_snapshot("w", "w", &logical(&reg("w").scope), None, 10)?;
+    let snap = k.read_bot_projection_snapshot(
+        "w",
+        "w",
+        &src.registrations[0].logical_conversation_id.clone(),
+        None,
+        10,
+    )?;
     assert_eq!(snap.attempts.len(), 2);
     for a in snap.attempts {
         assert_eq!(a.retryable, i64::from(a.input_id == "failed"));
@@ -615,5 +668,59 @@ fn r08_retryable_failure_and_epoch_local_journal() -> Result<()> {
         .collect::<Vec<_>>();
     mail.sort();
     assert_eq!(mail, [(1, 1), (1, 2), (2, 1), (2, 2)]);
+    Ok(())
+}
+
+#[test]
+fn live_database_guard_and_maintenance() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let k = MatterKernelV10::open_live(home.path())?;
+    let root = home.path().join("project-runtime");
+    assert!(!root.join("candidate.sqlite").exists());
+    assert!(cutover::Cutover::acquire(&root).is_err());
+    let maintenance = MaintenanceWriter::open_live(home.path())?;
+    drop(k);
+    assert!(cutover::Cutover::acquire(&root).is_err());
+    drop(maintenance);
+    let exclusive = cutover::Cutover::acquire(&root)?;
+    assert!(MatterKernelV10::open_live(home.path()).is_err());
+    drop(exclusive);
+    let k = MatterKernelV10::open_live(home.path())?;
+    version(&k.db)?;
+    assert!(matches!(
+        super::super::MatterStore::new(home.path()).connect(true),
+        Err(super::super::MatterStoreError::Schema {
+            found: 10,
+            supported: 9
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn unknown_outbox_kind_blocks_candidate_publication() -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore, tests::document};
+    let home = tempfile::tempdir()?;
+    let db = MatterStore::new(home.path())
+        .connect(true)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "INSERT INTO matters(matter_id,scope,number,document,activity_seq) VALUES('58','w',58,?,1)",
+        [document("review").to_string()],
+    )?;
+    db.execute_batch("INSERT INTO matter_activities VALUES('a','58',1,'comment','host','','{}','op','1970-01-01T00:00:00.020Z',NULL);
+        INSERT INTO matter_outbox VALUES(1,'58','a','other_effect','settled','{}')")?;
+    drop(db);
+    let source = home.path().join(MATTER_DATABASE);
+    let candidate = home.path().join("candidate.sqlite");
+    assert!(
+        matches!(upgrade_v9_to_v10_candidate(Some(&source), &candidate), Err(Error::UnknownOutboxKind(kind)) if kind == "other_effect")
+    );
+    assert!(!candidate.exists());
+    assert!(matches!(
+        MatterKernelV10::open_live(home.path()),
+        Err(Error::Version(9))
+    ));
     Ok(())
 }
