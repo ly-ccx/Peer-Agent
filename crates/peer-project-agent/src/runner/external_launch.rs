@@ -141,6 +141,14 @@ impl ExternalTurn<'_> {
         } else {
             None
         };
+        if matches!(self.role, HarnessRole::Direct)
+            && let Some(t) = super::logical::current(self.conversation)
+        {
+            if cancel.is_cancelled() {
+                return Err(ProjectError::code("CANCELLED"));
+            }
+            t.external_launch()?;
+        }
         let mut launch = ExternalLaunchResources::prepare(
             ExternalGatewayRequest {
                 home: self.home,

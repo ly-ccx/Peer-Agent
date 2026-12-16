@@ -325,6 +325,9 @@ impl NativeProjectHost {
                     key: &uuid::Uuid::new_v4().to_string(),
                 };
                 match &result {
+                    Ok(_)
+                        if input.admission.binding.kind
+                            != peer_protocol::runtime_harness::RuntimeKind::Peer => {}
                     Ok(out)
                         if matches!(
                             out.end,

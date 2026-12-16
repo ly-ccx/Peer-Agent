@@ -33,6 +33,48 @@ fn denied() -> ProjectError {
     ProjectError::code("foreground_attempt_fenced")
 }
 impl LogicalTurn {
+    pub(super) fn for_background(
+        home: &std::path::Path,
+        fence: db::Fence,
+        bot: &str,
+        l: &str,
+        generation: i64,
+        attempt: String,
+        turn: String,
+    ) -> Result<Self, ProjectError> {
+        let w = fence.workspace;
+        let session = db::ForegroundSession::new(
+            home,
+            db::ForegroundExecution {
+                fence,
+                bot,
+                logical: l,
+                generation,
+                attempt: &attempt,
+                turn: &turn,
+                lease_generation: 1,
+            },
+        )
+        .map_err(|_| ProjectError::code("background_session"))?;
+        Ok(LogicalTurn {
+            home: home.into(),
+            workspace: w.into(),
+            owner: fence.owner.into(),
+            writer: fence.generation,
+            bot: bot.into(),
+            logical: l.into(),
+            turn,
+            input_ref: String::new(),
+            task: None,
+            task_account: None,
+            attempt,
+            generation,
+            lease: 1,
+            session,
+            phase: Arc::new(AtomicU8::new(0)),
+            model_rejected: Arc::new(AtomicBool::new(false)),
+        })
+    }
     pub(crate) fn for_input(
         home: &Path,
         t: &LogicalInputTurn<'_>,
@@ -94,6 +136,20 @@ impl LogicalTurn {
     }
     fn kernel(&self) -> Result<db::MatterKernelV10, ProjectError> {
         db::MatterKernelV10::open_live(&self.home).map_err(|_| denied())
+    }
+    pub(super) fn external_launch(&self) -> Result<(), ProjectError> {
+        if !self.input_ref.is_empty() {
+            self.check()?;
+            self.kernel()?
+                .authorize_external_launch(self.token())
+                .map_err(|_| denied())?;
+        }
+        Ok(())
+    }
+    pub(super) fn end_external(&self, end: db::ExternalExit) -> Result<(), ProjectError> {
+        self.kernel()?
+            .end_external_foreground(self.token(), end)
+            .map_err(|_| denied())
     }
     pub(super) fn transport(&self, m: &Value) -> Result<bool, &'static str> {
         self.kernel()
@@ -415,37 +471,15 @@ impl crate::NativeProjectHost {
                 });
             }
         };
-        let session = db::ForegroundSession::new(
+        let ctx = LogicalTurn::for_background(
             self.data_home(),
-            db::ForegroundExecution {
-                fence,
-                bot,
-                logical: l,
-                generation,
-                attempt: &attempt,
-                turn: &turn,
-                lease_generation: 1,
-            },
-        )
-        .map_err(|_| ProjectError::code("background_session"))?;
-        let ctx = LogicalTurn {
-            home: self.data_home().into(),
-            workspace: w.into(),
-            owner: fence.owner.into(),
-            writer: fence.generation,
-            bot: bot.into(),
-            logical: l.into(),
-            turn,
-            input_ref: String::new(),
-            task: None,
-            task_account: None,
-            attempt,
+            fence,
+            bot,
+            l,
             generation,
-            lease: 1,
-            session,
-            phase: Arc::new(AtomicU8::new(0)),
-            model_rejected: Arc::new(AtomicBool::new(false)),
-        };
+            attempt,
+            turn,
+        )?;
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
             ctx.clone(),
@@ -583,7 +617,59 @@ impl crate::NativeProjectHost {
                 &running,
             ),
         );
-        let result = self.drive_logical(&ctx, &running, runner).await?;
+        let result = self.drive_logical(&ctx, &running, runner).await;
+        if a.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+            // No currently mounted external driver attests an exhaustive list of
+            // effects. The kernel therefore requires a pre-launch refusal.
+            let out = match result {
+                Ok(out) => out,
+                Err(error) if ctx.phase.load(Ordering::Acquire) == 0 => {
+                    let stopped = error.code == "CANCELLED" && running.is_cancelled();
+                    AgentTurnOutcome {
+                        turn_id: t.turn.into(),
+                        end: if stopped {
+                            TurnEndKind::UserStopped
+                        } else {
+                            TurnEndKind::Failed {
+                                code: error.code.into(),
+                            }
+                        },
+                        spawned_session_ids: vec![],
+                        messaged_session_ids: vec![],
+                        coordination_event_ids: vec![],
+                        matter_changes: vec![],
+                        tool_calls: 0,
+                        evidenced_results: vec![],
+                        question: None,
+                        failure_hold: None,
+                        failure_card_in_thread: false,
+                        delivery_commit_failed: false,
+                        halt_foreground: true,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            match &out.end {
+                TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => (),
+                TurnEndKind::ReplyCommitted { .. } => return Err(denied()),
+                TurnEndKind::UserStopped => ctx.end_external(db::ExternalExit::Stopped)?,
+                TurnEndKind::Failed { code }
+                    if matches!(
+                        code.as_str(),
+                        "invalid_workspace"
+                            | "runtime_scope_mismatch"
+                            | "BOT_NOT_BOUND"
+                            | "ADMISSION_DENIED"
+                            | "invalid_runtime_input"
+                    ) =>
+                {
+                    ctx.end_external(db::ExternalExit::RejectedBeforeLaunch)?
+                }
+                _ => ctx.end_external(db::ExternalExit::Unconfirmed)?,
+            }
+            return Ok(out);
+        }
+        let result = result?;
         if let TurnEndKind::AwaitingChildren { session_ids } = &result.end {
             ctx.kernel()?
                 .wait_for_children(ctx.token(), result.tool_calls, session_ids)
@@ -647,13 +733,62 @@ pub(super) fn record(
 impl LogicalTurn {
     /// Exercise the same fenced input and execution records as the native runner.
     pub(super) fn fixture(host: &crate::NativeProjectHost, w: &str, turn: &str) -> Self {
+        Self::fixture_for(host, w, turn, None)
+    }
+    pub(super) fn fixture_for(
+        host: &crate::NativeProjectHost,
+        w: &str,
+        turn: &str,
+        external: Option<peer_protocol::runtime_harness::RuntimeKind>,
+    ) -> Self {
+        use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding};
         let profile = host.profiles().read(w).unwrap();
         let l = host.logical_main(&profile).unwrap();
         let bot = profile.registration_id.as_deref().unwrap();
         host.ensure_lease(w).unwrap();
-        host.submit_user_input(w, turn, "Inspect project", None)
-            .unwrap();
         let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+        let head = k.foreground_head(w, bot, &l).unwrap();
+        if let Some(kind) = external {
+            crate::verifier::delegated_access(host.data_home(), w).unwrap();
+            let (_, policy_revision) = host.input_principal(w, bot).unwrap();
+            let binding = RuntimeBinding {
+                kind,
+                instance_id: Some("fixture-engine".into()),
+                ..Default::default()
+            };
+            let admission = db::InputAdmission {
+                generation: head.generation,
+                bot: bot.into(),
+                policy_revision,
+                provider_digest: host.provider_identity(&profile, &binding).unwrap(),
+                binding,
+                memory_admission: Value::Null,
+                memory_epoch: None,
+                locked: LockedConversationRuntime {
+                    kind,
+                    instance_id: "fixture-engine".into(),
+                    manifest_id: "fixture".into(),
+                    account_scope_fingerprint: "fixture-account".into(),
+                    locked_at: now_iso(),
+                    handoff_origin: None,
+                },
+            };
+            k.admit_foreground(db::ForegroundSubmission {
+                workspace: w,
+                bot,
+                logical: &l,
+                generation: head.generation,
+                input: turn,
+                text: "Inspect project",
+                question: None,
+                admission: Some(&admission),
+                now: chrono::Utc::now().timestamp_millis(),
+            })
+            .unwrap();
+        } else {
+            host.submit_user_input(w, turn, "Inspect project", None)
+                .unwrap();
+        }
         let writer = k.workspace_writer_state(w).unwrap().unwrap();
         let fence = db::Fence {
             workspace: w,
@@ -685,7 +820,12 @@ impl LogicalTurn {
         .unwrap();
         claim.version += 1;
         let head = k.foreground_head(w, bot, &l).unwrap();
-        Self::for_input(
+        let admission = k
+            .claimed_input(fence, bot, &l, &claim)
+            .unwrap()
+            .unwrap()
+            .admission;
+        let mut ctx = Self::for_input(
             host.data_home(),
             &LogicalInputTurn {
                 fence,
@@ -697,7 +837,22 @@ impl LogicalTurn {
             },
             head.generation,
         )
-        .unwrap()
+        .unwrap();
+        ctx.task_account = Some((
+            admission.policy_revision,
+            admission.provider_digest,
+            admission.binding,
+        ));
+        ctx
+    }
+    pub(super) fn saved_fixture(&self) -> Value {
+        let db = rusqlite::Connection::open_with_flags(
+            self.home.join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let raw:String=db.query_row("SELECT record_json FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND record_id=turn_id",rusqlite::params![self.attempt,self.turn],|r|r.get(0)).unwrap();
+        serde_json::from_str(&raw).unwrap()
     }
     pub(super) fn close_fixture(&self) {
         let mut k = self.kernel().unwrap();

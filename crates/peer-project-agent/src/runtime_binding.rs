@@ -486,10 +486,7 @@ impl DirectRuntimeSelection {
             // individual models and are separately frozen by each direct Run.
             return crate::sha256_json(&json!(["peer-builtin"]));
         }
-        crate::sha256_json(&json!([
-            self.instance.instance.created_at,
-            instance_account_fingerprint(&self.instance, workspace_path),
-        ]))
+        registered_account_fingerprint(&self.instance, workspace_path)
     }
 
     pub(crate) fn for_locked(
@@ -588,6 +585,16 @@ impl DirectRuntimeSelection {
 pub(crate) enum LockProjection {
     Ready,
     Unavailable { detail: String },
+}
+
+pub(crate) fn registered_account_fingerprint(
+    instance: &FrozenRuntimeInstance,
+    workspace_path: &Path,
+) -> String {
+    crate::sha256_json(&json!([
+        instance.instance.created_at,
+        instance_account_fingerprint(instance, workspace_path),
+    ]))
 }
 
 pub(crate) fn instance_account_fingerprint(

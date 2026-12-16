@@ -155,6 +155,10 @@ impl Turn {
                 .run_logical_input(token, peer.as_ref(), verifier.as_ref(), cancel)
                 .await
                 .map_err(|_| None)?;
+            // Non-Peer outcomes have already been fenced by run_logical_input.
+            if checked.admission.binding.kind != RuntimeKind::Peer {
+                return Ok(None);
+            }
             return match result.end {
                 TurnEndKind::ReplyCommitted { .. }
                 | TurnEndKind::Yielded

@@ -3842,3 +3842,79 @@ fn deferred_only_after_proven_readonly_background_yield() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn external_exit_requires_prelaunch_proof_even_without_visible_tools() -> Result<()> {
+    use peer_protocol::runtime_harness::RuntimeKind;
+    for (launched, end, expected) in [
+        (true, ExternalExit::Unconfirmed, "effect_unknown"),
+        (true, ExternalExit::RejectedBeforeLaunch, "effect_unknown"),
+        (true, ExternalExit::Stopped, "effect_unknown"),
+        (false, ExternalExit::RejectedBeforeLaunch, "failed"),
+        (false, ExternalExit::Stopped, "cancelled"),
+    ] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let l = k.initialize_workspace(F, 10000, "bot")?;
+        let mut a = test_admission();
+        a.binding.kind = RuntimeKind::Acp;
+        a.locked.kind = RuntimeKind::Acp;
+        let id = k.admit_foreground(ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            input: "in",
+            text: "hello",
+            question: None,
+            admission: Some(&a),
+            now: F.now,
+        })?;
+        let claim = k.claim_next_due_input(op("claim"), &l, 1000)?.unwrap();
+        k.transition_attempt(op("start"), &id, claim.version, Transition::Running("acp"))?;
+        let c = ForegroundExecution {
+            fence: F,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &id,
+            turn: "acp",
+            lease_generation: claim.lease_generation,
+        };
+        if launched {
+            k.authorize_external_launch(c)?;
+            assert!(k.authorize_external_launch(c).is_err());
+            k.record_foreground_transport(c,&json!({"id":"dispatch","turnId":"acp","kind":"direct_tool_step","runtimeProtocol":{"phase":"dispatch","status":"dispatched"}}))?;
+            k.record_foreground_execution(c,&json!({"id":"acp","turnId":"acp","kind":"agent_turn","rounds":[{"toolCalls":[]}],"meta":{"diagnostic":{"timeout":"private-timeout-detail"}}}),&[])?;
+        }
+        k.end_external_foreground(c, end)?;
+        assert!(k.authorize_external_launch(c).is_err());
+        assert_eq!(k.db.query_row("SELECT state FROM turn_attempts WHERE attempt_id=? AND retryable=0 AND lease_owner IS NULL AND lease_until IS NULL",[&id],|r|r.get::<_,String>(0))?,expected);
+        assert_eq!(
+            count(&k.db, "SELECT count(*) FROM foreground_user_stops"),
+            0
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM timeline_outbox WHERE purpose='failure'"
+            ),
+            i64::from(expected == "failed")
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM timeline_outbox WHERE payload_json LIKE '%private-timeout-detail%'"
+            ),
+            0
+        );
+        assert!(
+            k.retry_attempt(op("retry"), &id, claim.version + 2)
+                .is_err()
+        );
+        if expected == "effect_unknown" {
+            assert!(k.erase_workspace(F, false).is_err())
+        }
+    }
+    Ok(())
+}

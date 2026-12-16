@@ -320,6 +320,10 @@ impl MatterKernelV10 {
                 } else if !matches!(state.as_str(), "queued" | "preparing" | "running") {
                     return Err(Error::Conflict);
                 }
+                if state=="running" && matches!(next,Transition::Failed(_)|Transition::Cancelled|Transition::Interrupted(..)|Transition::Stopped(_)|Transition::Suspend(_))
+                    && db.prepare("SELECT 1 FROM foreground_execution_records r WHERE r.attempt_id=? AND r.record_id='launch:'||r.turn_id")?.exists([attempt])? {
+                    return Err(Error::Fenced)
+                }
                 let mut diagnostic = Value::Null;
                 let mut model = None;
                 let to = match next {

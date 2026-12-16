@@ -640,7 +640,7 @@ impl ProjectAgentRunner {
         // not invalidate a previously opened Codex thread.
         let settings = &instance.instance.settings;
         let config_fingerprint =
-            crate::runtime_binding::instance_account_fingerprint(instance, &workspace);
+            crate::runtime_binding::registered_account_fingerprint(instance, &workspace);
         let instance_id = &settings.instance_id;
         let legacy_account = instance_id == "codex-default"
             && settings.binary_path.is_none()
@@ -1175,6 +1175,7 @@ impl ProjectAgentRunner {
         }
         let mut turn_meta = json!({
             "diagnosticTiming": diagnostic_timing,
+            "externalFailureCode": match &end {TurnEndKind::Failed{code}=>Some(code),_=>None},
             "runtimeIdentity": frozen,
             "runtimeResumeDiagnostic": content.resume_diagnostic,
             "runtimeContextUsage": content.context_usage,
@@ -1407,7 +1408,7 @@ mod tests {
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(ws.path(), Some("Codex Bot")).unwrap();
         let workspace_id = entry.workspace_id;
-        let conversation_id = profile.agent_conversation_id.unwrap();
+        let conversation_id = host.logical_main(&profile).unwrap();
         let runner = host.runner();
 
         let mut content = TurnContent::default();
@@ -1529,7 +1530,17 @@ mod tests {
             manual_trial: false,
             worker_model_selection: Value::Null,
         };
-        let prepared = runner.prepare_external_turn_input(&opts, None).unwrap();
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-1",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&opts, None))
+            .unwrap();
         let frozen = RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "local:codex".into(),
@@ -1546,22 +1557,24 @@ mod tests {
             turn_id: prepared.turn_id.clone(),
             attempt_id: prepared.turn_id.clone(),
         };
-        let outcome = runner
-            .settle_external_turn(&opts, &frozen, &prepared, "reply-1", &mut content, Ok(()))
+        let outcome = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &opts,
+                    &frozen,
+                    &prepared,
+                    "reply-1",
+                    &mut content,
+                    Ok(()),
+                )
+            })
             .unwrap();
         assert!(matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }));
         assert_eq!(outcome.tool_calls, 3);
         assert!(!outcome.halt_foreground);
 
-        let history = ConversationStore::new(home.path())
-            .read_committed(&conversation_id, None, 1024 * 1024)
-            .unwrap()
-            .history
-            .messages;
-        let turn_row = history
-            .iter()
-            .find(|row| row["kind"] == "agent_turn" && row["turnId"] == prepared.turn_id)
-            .unwrap();
+        let turn_row = ctx.saved_fixture();
         assert!(
             turn_row["meta"]["diagnosticTiming"]["durationMs"]
                 .as_u64()
@@ -1600,8 +1613,16 @@ mod tests {
             worker_model_selection: Value::Null,
         };
         let mut fail_content = TurnContent::default();
-        let fail_prepared = runner
-            .prepare_external_turn_input(&fail_opts, None)
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-2",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let fail_prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&fail_opts, None))
             .unwrap();
         let fail_frozen = RuntimeFrozenIdentity {
             run_id: fail_prepared.turn_id.clone(),
@@ -1609,15 +1630,20 @@ mod tests {
             attempt_id: fail_prepared.turn_id.clone(),
             ..frozen.clone()
         };
-        let failed = runner
-            .settle_external_turn(
-                &fail_opts,
-                &fail_frozen,
-                &fail_prepared,
-                "reply-fail",
-                &mut fail_content,
-                Err(ProjectError::code("codex_turn_failed")),
-            )
+        let failed = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &fail_opts,
+                    &fail_frozen,
+                    &fail_prepared,
+                    "reply-fail",
+                    &mut fail_content,
+                    Err(ProjectError::code("codex_turn_failed")),
+                )
+            })
+            .unwrap();
+        ctx.end_external(peer_store::matter::v10::ExternalExit::Unconfirmed)
             .unwrap();
         assert!(matches!(failed.end, TurnEndKind::Failed { .. }));
         assert!(failed.failure_hold.is_none());
@@ -1641,8 +1667,16 @@ mod tests {
             worker_model_selection: Value::Null,
         };
         let mut auth_content = TurnContent::default();
-        let auth_prepared = runner
-            .prepare_external_turn_input(&auth_opts, None)
+        let ctx = crate::runner::logical::LogicalTurn::fixture_for(
+            &host,
+            &workspace_id,
+            "in-3",
+            Some(RuntimeKind::Codex),
+        );
+        ctx.external_launch().unwrap();
+        let auth_prepared = ctx
+            .clone()
+            .scoped(|| runner.prepare_external_turn_input(&auth_opts, None))
             .unwrap();
         let auth_frozen = RuntimeFrozenIdentity {
             run_id: auth_prepared.turn_id.clone(),
@@ -1650,15 +1684,18 @@ mod tests {
             attempt_id: auth_prepared.turn_id.clone(),
             ..frozen
         };
-        let auth_failed = runner
-            .settle_external_turn(
-                &auth_opts,
-                &auth_frozen,
-                &auth_prepared,
-                "reply-auth",
-                &mut auth_content,
-                Err(ProjectError::code("codex_unauthorized")),
-            )
+        let auth_failed = ctx
+            .clone()
+            .scoped(|| {
+                runner.settle_external_turn(
+                    &auth_opts,
+                    &auth_frozen,
+                    &auth_prepared,
+                    "reply-auth",
+                    &mut auth_content,
+                    Err(ProjectError::code("codex_unauthorized")),
+                )
+            })
             .unwrap();
         assert!(matches!(
             auth_failed.failure_hold,
@@ -1669,34 +1706,73 @@ mod tests {
 
     #[test]
     fn only_successful_external_turns_commit_bot_wake_ids() {
-        let home = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host.bind_workspace(ws.path(), Some("Wake Bot")).unwrap();
-        let conversation = profile.agent_conversation_id.unwrap();
-        let runner = host.runner();
-        let events = [
-            json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
-            json!({"eventId":"notice","kind":"session_ended"}),
-        ];
-        let opts = RunTurnOptions {
-            workspace_id: &entry.workspace_id,
-            workspace_path: ws.path(),
-            conversation_id: &conversation,
-            kind: "wake",
-            user_inputs: &[],
-            wake_events: &events,
-            holds_lease: true,
-            manual_trial: false,
-            worker_model_selection: Value::Null,
-        };
         for (phase, result) in [
             ("error", Err(ProjectError::code("codex_rate_limit"))),
             ("stopped", Err(ProjectError::code("CANCELLED"))),
             ("done", Ok(())),
         ] {
-            let prepared = runner
-                .prepare_external_turn_input(&opts, Some(phase))
+            let home = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir().unwrap();
+            let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+            let (entry, profile) = host.bind_workspace(ws.path(), Some("Wake Bot")).unwrap();
+            let conversation = host.logical_main(&profile).unwrap();
+            let runner = host.runner();
+            let events = [
+                json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
+                json!({"eventId":"notice","kind":"session_ended"}),
+            ];
+            let opts = RunTurnOptions {
+                workspace_id: &entry.workspace_id,
+                workspace_path: ws.path(),
+                conversation_id: &conversation,
+                kind: "wake",
+                user_inputs: &[],
+                wake_events: &events,
+                holds_lease: true,
+                manual_trial: false,
+                worker_model_selection: Value::Null,
+            };
+            use peer_store::matter::v10 as db;
+            host.ensure_lease(&entry.workspace_id).unwrap();
+            let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+            let writer = k
+                .workspace_writer_state(&entry.workspace_id)
+                .unwrap()
+                .unwrap();
+            let fence = db::Fence {
+                workspace: &entry.workspace_id,
+                owner: host.host_id(),
+                generation: writer.generation,
+                now: chrono::Utc::now().timestamp_millis(),
+            };
+            let bot = profile.registration_id.as_deref().unwrap();
+            let db::BackgroundClaim::New { attempt, turn } = k
+                .claim_background(
+                    fence,
+                    bot,
+                    &conversation,
+                    0,
+                    &["wait-wake-w".into(), "notice".into()],
+                    &"a".repeat(64),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            let ctx = crate::runner::logical::LogicalTurn::for_background(
+                home.path(),
+                fence,
+                bot,
+                &conversation,
+                0,
+                attempt,
+                turn,
+            )
+            .unwrap();
+            let prepared = ctx
+                .clone()
+                .scoped(|| runner.prepare_external_turn_input(&opts, Some(phase)))
                 .unwrap();
             let frozen = serde_json::from_value(json!({
                 "runRuntimeKind":RuntimeKind::Codex,"runtimeInstanceId":"local:codex",
@@ -1707,25 +1783,19 @@ mod tests {
                 reply: "ready".into(),
                 ..Default::default()
             };
-            runner
-                .settle_external_turn(
-                    &opts,
-                    &frozen,
-                    &prepared,
-                    "wake-reply",
-                    &mut content,
-                    result,
-                )
+            ctx.clone()
+                .scoped(|| {
+                    runner.settle_external_turn(
+                        &opts,
+                        &frozen,
+                        &prepared,
+                        "wake-reply",
+                        &mut content,
+                        result,
+                    )
+                })
                 .unwrap();
-            let messages = ConversationStore::new(home.path())
-                .read_committed(&conversation, None, 1024 * 1024)
-                .unwrap()
-                .history
-                .messages;
-            let turn = messages
-                .iter()
-                .find(|m| m["kind"] == "agent_turn" && m["turnId"] == prepared.turn_id)
-                .unwrap();
+            let turn = ctx.saved_fixture();
             assert_eq!(turn["meta"]["diagnosticTiming"]["outcome"], phase);
             if phase == "done" {
                 assert_eq!(turn["meta"]["wakeEventIds"], json!(prepared.wake_event_ids));

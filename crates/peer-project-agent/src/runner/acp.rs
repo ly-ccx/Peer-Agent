@@ -128,7 +128,7 @@ impl ProjectAgentRunner {
         };
         let settings = &selection.instance.instance.settings;
         let config_fingerprint =
-            crate::runtime_binding::instance_account_fingerprint(&selection.instance, &workspace);
+            crate::runtime_binding::registered_account_fingerprint(&selection.instance, &workspace);
         let same_instance = |identity: &RuntimeFrozenIdentity| {
             identity.run_runtime_kind == RuntimeKind::Acp
                 && identity.runtime_instance_id == settings.instance_id
@@ -332,7 +332,7 @@ impl ProjectAgentRunner {
                                 .freeze(Some(&selection.exact_binding()))
                                 .map_err(|_| "frozen_runtime_unavailable")?;
                             if current.instance.settings != selection.instance.instance.settings
-                                || crate::runtime_binding::instance_account_fingerprint(&current, &workspace) != config_fingerprint
+                                || crate::runtime_binding::registered_account_fingerprint(&current, &workspace) != config_fingerprint
                             {
                                 return Err("frozen_runtime_unavailable");
                             }

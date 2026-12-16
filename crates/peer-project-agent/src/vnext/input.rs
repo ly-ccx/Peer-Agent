@@ -340,7 +340,7 @@ pub async fn execute_isolated(
     match tokio::time::timeout(Duration::from_secs(85), req.execute(&local)).await {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(TaskFailure::Unavailable)) => Err(Some(CauseCode::AdmissionDenied)),
-        Ok(Err(TaskFailure::Failed)) => Err(Some(CauseCode::HelperInvalidReply)),
+        Ok(Err(TaskFailure::Failed)) => Err(None),
         _ => {
             local.cancel();
             Err(None)
