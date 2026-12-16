@@ -51,12 +51,13 @@ impl Fixture {
     fn open(level: LocalAccessLevel, allow: bool) -> Self {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Revision Bot"))
             .unwrap();
         let workspace_id = entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         PolicyStore::new(home.path())
             .initialize(level, &peer_project_agent::now_iso(), None)
             .unwrap();
@@ -202,19 +203,14 @@ impl Fixture {
     }
 
     fn grant_reason(&self, tool: &str) -> String {
-        let messages = self
-            .host
-            .conversations()
-            .read_committed(&self.conversation, None, 4 * 1024 * 1024)
-            .unwrap()
-            .history
-            .messages;
+        let messages = private_records(self.home.path(), &self.conversation);
         let row = messages
             .iter()
             .find(|row| {
-                row["segments"]
-                    .as_array()
-                    .is_some_and(|segments| segments.iter().any(|segment| segment["tool"] == tool))
+                row["permissionGrants"][0]["reason"].is_string()
+                    && row["segments"].as_array().is_some_and(|segments| {
+                        segments.iter().any(|segment| segment["tool"] == tool)
+                    })
             })
             .unwrap_or_else(|| panic!("missing tool row for {tool}"));
         row["permissionGrants"][0]["reason"]

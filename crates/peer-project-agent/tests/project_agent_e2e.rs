@@ -13,6 +13,21 @@ mod quoted_scope;
 #[path = "support/project_agent_model.rs"]
 mod test_model;
 use test_model::*;
+/// Inspect private recorder facts in the isolated test home. These records
+/// must never be discoverable through the public conversation projection.
+fn private_records(home: &std::path::Path, logical: &str) -> Vec<Value> {
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt=db.prepare("SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=? AND record_json IS NOT NULL ORDER BY rowid").unwrap();
+    stmt.query_map([logical], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
+        .collect()
+}
+
 #[path = "support/legacy_run.rs"]
 mod legacy_run;
 use legacy_run::seed_active_run;

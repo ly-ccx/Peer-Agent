@@ -123,6 +123,7 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
     ] {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (entry, _) = host
             .bind_workspace(workspace.path(), Some("Parity"))
@@ -163,12 +164,22 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
             thread.last_turn.unwrap().end,
             TurnEndKind::ReplyCommitted { .. }
         ));
-        assert!(
-            host.conversations()
-                .read_conversation_execution(&matter)
-                .unwrap()
-                .is_some()
+        let logical = host
+            .logical_main(&host.profiles().read(workspace_id).unwrap())
+            .unwrap();
+        let facts = private_records(home.path(), &logical);
+        assert_eq!(
+            facts.iter().filter(|r| r["kind"] == "agent_turn").count(),
+            2
         );
+        assert!(matches!(
+            host.conversations().read_conversation_execution(&matter),
+            Err(peer_store::StoreError::NotFound)
+        ));
+        assert!(matches!(
+            host.conversations().read_conversation_execution(&logical),
+            Err(peer_store::StoreError::NotFound)
+        ));
 
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "{level:?}");
@@ -293,12 +304,13 @@ async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
     for file in ["criteria.txt", "reference.txt", "rollout.txt"] {
         fs::write(workspace.path().join(file), format!("Review {file}")).unwrap();
     }
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Direct"))
         .unwrap();
     let workspace_id = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     host.runner()
         .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     host.submit_user_input(
@@ -407,12 +419,13 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
     ]);
     let head = git(&["rev-parse", "HEAD"]);
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Handoff"))
         .unwrap();
     let workspace_id = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     host.runner()
         .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     host.submit_user_input(
@@ -497,10 +510,7 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         peer_project_agent::get_session_projected(home.path(), session, Some("report")).unwrap();
     assert_eq!(projected["report"]["taskBrief"], brief);
     assert!(projected["origin"].get("directHandoff").is_none());
-    let rows = host
-        .conversations()
-        .read_recent_committed_by_kind(&conversation, "direct_tool_step", 30, 512 * 1024)
-        .unwrap();
+    let rows = private_records(home.path(), &conversation);
     let receipt = rows
         .iter()
         .find(|row| row["directHandoff"].is_object())
@@ -520,10 +530,9 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         receipt["directHandoff"]["settled"]
     );
     let parent = host
-        .conversations()
-        .read_public_conversation_window(&conversation, None, None, true)
-        .unwrap()
-        .unwrap();
+        .directory()
+        .read_conversation(workspace_id, &ReadConversationOptions::default());
+    assert!(!parent["messages"].as_array().unwrap().is_empty());
     assert!(!parent.to_string().contains("directHandoff"));
 
     // A fresh host loads the promoted Worker from disk before making its first
@@ -566,6 +575,7 @@ async fn adr145_mounted_skill_runs_with_shared_effect_evidence_and_records_encod
     let skill = home.path().join("skills/fixture-skill");
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "---\nname: Fixture Skill\ndescription: Read the fixture guide\n---\nThe mounted guide is available.\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
         .bind_workspace(workspace.path(), Some("Mounted"))
@@ -650,6 +660,7 @@ async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
         .bind_workspace(checkout.path(), Some("Mounted capacity"))
