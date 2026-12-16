@@ -922,14 +922,13 @@ impl NativeProjectHost {
         if !profile.is_global() {
             return Err(ProjectError::code("GLOBAL_BOT_REQUIRED"));
         }
-        let conversation = profile
-            .agent_conversation_id
-            .as_deref()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        let logical = fg.logical.clone();
+        let conversation = logical.as_str();
         let admission = self
             .admit_conversation(workspace, conversation, Some(workspace))?
             .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
-        self.inputs.with_idle_main(workspace, || {
+        {
             if self
                 .approvals
                 .list(Some(workspace), None)?
@@ -939,17 +938,12 @@ impl NativeProjectHost {
                         && approval["state"] == "open"
                         && ApprovalStore::is_project_turn(approval)
                 })
-                || self
-                    .conversations
-                    .read_conversation_execution(conversation)?
-                    .is_some_and(|run| !run.permits_new_run())
             {
                 return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
             }
             if let Some(lock) = &admission.process_lock {
                 lock.check_owned()?;
             }
-            let mut fg = foreground::Foreground::open(self, &profile)?;
             let changed = fg.head.next_seq > fg.head.first_seq;
             let head = if changed {
                 let key = format!("reset:{}:{}", fg.logical, fg.head.revision);
@@ -975,7 +969,7 @@ impl NativeProjectHost {
                     })
                     .and_then(crate::format_iso),
             })
-        })
+        }
     }
 
     pub fn has_pending_work(&self, workspace_id: &str) -> bool {
@@ -1908,11 +1902,11 @@ impl NativeProjectHost {
             .get(workspace_id)?
             .map(|entry| PathBuf::from(entry.real_path))
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
-        let main_conv = profile.agent_conversation_id.as_deref();
         let fg = foreground::Foreground::open(self, &profile)?;
-        if (main_conv == Some(conversation_id) || conversation_id == fg.logical)
-            && let Some(runtime) = fg.head.runtime
-        {
+        if conversation_id != fg.logical {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        if let Some(runtime) = fg.head.runtime {
             return DirectRuntimeSelection::for_locked(
                 &self.data_home,
                 &ws_path,
@@ -1920,55 +1914,11 @@ impl NativeProjectHost {
                 Some(&runtime.binding),
             );
         }
-        if conversation_id == fg.logical {
-            return DirectRuntimeSelection::resolve(
-                &self.data_home,
-                profile.runtime_binding.as_ref(),
-                None,
-                true,
-            )
-            .map_err(|error| ProjectError::code(error.code));
-        }
-        let meta = self.conversations.read_metadata(conversation_id)?.metadata;
-        let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
-            .as_ref()
-            .and_then(|m| m.get("runtimeCandidate"))
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let locked: Option<peer_protocol::runtime_harness::LockedConversationRuntime> = meta
-            .as_ref()
-            .and_then(|m| m.get("lockedRuntime"))
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        if let Some(lock) = locked {
-            return conversation_runtime::adopt_locked_selection(
-                &self.conversations,
-                &self.data_home,
-                &ws_path,
-                conversation_id,
-                &lock,
-                candidate.as_ref(),
-            );
-        }
-        if let Some(binding) = candidate.as_ref() {
-            return DirectRuntimeSelection::resolve(
-                &self.data_home,
-                Some(binding),
-                None,
-                main_conv == Some(conversation_id),
-            )
-            .map_err(|error| ProjectError::code(error.code));
-        }
-        if meta.as_ref().is_some_and(|meta| {
-            crate::runtime_binding::matter_conversation_owned(&profile, conversation_id, meta)
-        }) {
-            return Err(ProjectError::code("UPGRADE_REQUIRED"));
-        }
         DirectRuntimeSelection::resolve(
             &self.data_home,
             profile.runtime_binding.as_ref(),
             None,
-            main_conv == Some(conversation_id),
+            true,
         )
         .map_err(|error| ProjectError::code(error.code))
     }

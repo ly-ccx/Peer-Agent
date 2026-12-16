@@ -934,24 +934,6 @@ impl InputQueue {
         })
     }
 
-    /// Keep input submission and delivery on one side of a context boundary.
-    pub(crate) fn with_idle_main<T>(
-        &self,
-        workspace_id: &str,
-        run: impl FnOnce() -> Result<T, ProjectError>,
-    ) -> Result<T, ProjectError> {
-        self.with_lock(workspace_id, |lock| {
-            let (inputs, cursor, _, executed) = self.delivery_snapshot(workspace_id)?;
-            if inputs[executed..].iter().any(|input| {
-                input.thread_target.is_main() && !cursor_skips(&cursor, &input.input_id)
-            }) {
-                return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
-            }
-            lock.check_owned()?;
-            run()
-        })
-    }
-
     pub(crate) fn pending_execution(
         &self,
         workspace_id: &str,

@@ -580,35 +580,6 @@ impl DirectRuntimeSelection {
         }
     }
 
-    /// Resolve a remembered conversation runtime, adopting fingerprint updates
-    /// or discovered presets seamlessly. Native session isolation handles fresh
-    /// sessions when the fingerprint changes.
-    pub(crate) fn resolve_locked_turn(
-        home: &Path,
-        workspace_path: &Path,
-        locked: &LockedConversationRuntime,
-        preference: Option<&RuntimeBinding>,
-    ) -> Result<ResolvedLockedTurn, ProjectError> {
-        match Self::for_locked(home, workspace_path, locked, preference) {
-            Ok(selection) => Ok(ResolvedLockedTurn {
-                selection,
-                refreshed: None,
-            }),
-            Err(error) if adoptable_lock_detail(&error) => {
-                let Some(selection) = Self::load_replacement(home, locked, preference)? else {
-                    return Err(error);
-                };
-                let selection = selection.persist_discovered(home)?;
-                let refreshed = selection.refreshed_lock(locked, workspace_path);
-                Ok(ResolvedLockedTurn {
-                    selection,
-                    refreshed: Some(refreshed),
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     pub(crate) fn project_locked(
         home: &Path,
         workspace_path: &Path,
@@ -616,111 +587,16 @@ impl DirectRuntimeSelection {
     ) -> Result<LockProjection, ProjectError> {
         match Self::for_locked(home, workspace_path, locked, None) {
             Ok(_) => Ok(LockProjection::Ready),
-            Err(error)
-                if adoptable_lock_detail(&error)
-                    && Self::load_replacement(home, locked, None)?.is_some() =>
-            {
-                Ok(LockProjection::Ready)
-            }
             Err(error) => Ok(LockProjection::Unavailable {
                 detail: error.detail,
             }),
         }
     }
-
-    fn refreshed_lock(
-        &self,
-        locked: &LockedConversationRuntime,
-        workspace_path: &Path,
-    ) -> LockedConversationRuntime {
-        let mut next = self.conversation_lock(workspace_path, locked.locked_at.clone());
-        next.handoff_origin = locked.handoff_origin.clone();
-        next
-    }
-
-    fn load_replacement(
-        home: &Path,
-        locked: &LockedConversationRuntime,
-        preference: Option<&RuntimeBinding>,
-    ) -> Result<Option<Self>, ProjectError> {
-        let model = preference.and_then(|binding| binding.model.clone());
-        let effort = preference.and_then(|binding| binding.effort.clone());
-        match Self::explicit(home, &locked.instance_id, model.clone(), effort.clone()) {
-            Ok(selection) => Ok(same_lock_target(&selection, locked).then_some(selection)),
-            Err(error) if error.code == "RUNTIME_INSTANCE_NOT_FOUND" => {
-                Self::from_discovered(home, locked, model, effort)
-            }
-            Err(error) if error.code == "RUNTIME_INSTANCE_DISABLED" => Ok(None),
-            Err(error) => Err(ProjectError::code(error.code)),
-        }
-    }
-
-    fn from_discovered(
-        home: &Path,
-        locked: &LockedConversationRuntime,
-        model: Option<String>,
-        effort: Option<String>,
-    ) -> Result<Option<Self>, ProjectError> {
-        let store = RuntimeInstanceStore::new(home);
-        let snapshot = store
-            .list()
-            .map_err(|error| ProjectError::code(error.code))?;
-        let Some(instance) = peer_runtime::harness::discovered_instances(&snapshot)
-            .into_iter()
-            .find(|row| {
-                row.settings.enabled
-                    && row.settings.instance_id == locked.instance_id
-                    && row.settings.manifest_id == locked.manifest_id
-            })
-        else {
-            return Ok(None);
-        };
-        let frozen = FrozenRuntimeInstance {
-            revision: snapshot.revision,
-            instance,
-        };
-        if frozen.kind() != locked.kind {
-            return Ok(None);
-        }
-        let binding = RuntimeBinding {
-            kind: frozen.kind(),
-            instance_id: Some(locked.instance_id.clone()),
-            acp_product_id: (frozen.kind() == RuntimeKind::Acp).then(|| locked.manifest_id.clone()),
-            model,
-            effort,
-            ..Default::default()
-        };
-        binding.validate().map_err(ProjectError::code)?;
-        Ok(Some(Self {
-            binding,
-            instance: frozen,
-        }))
-    }
-}
-
-pub(crate) struct ResolvedLockedTurn {
-    pub selection: DirectRuntimeSelection,
-    pub refreshed: Option<LockedConversationRuntime>,
 }
 
 pub(crate) enum LockProjection {
     Ready,
     Unavailable { detail: String },
-}
-
-fn adoptable_lock_detail(error: &ProjectError) -> bool {
-    matches!(
-        error.detail.as_str(),
-        "RUNTIME_INSTANCE_NOT_FOUND" | "runtime_account_generation_changed"
-    )
-}
-
-fn same_lock_target(
-    selection: &DirectRuntimeSelection,
-    locked: &LockedConversationRuntime,
-) -> bool {
-    selection.instance.kind() == locked.kind
-        && selection.instance.manifest().id == locked.manifest_id
 }
 
 pub(crate) fn instance_account_fingerprint(
@@ -749,6 +625,9 @@ pub(crate) fn first_handoff_context(
     conversation: &str,
     first_input: Option<&crate::ProjectInput>,
 ) -> Result<Option<String>, ProjectError> {
+    if let Some(t) = crate::runner::logical::current(conversation) {
+        return t.handoff_prompt();
+    }
     let Some(input) = first_input.filter(|input| {
         input
             .locked_runtime
@@ -867,6 +746,13 @@ pub(crate) fn prepare_external_direct_turn(
     mode: ExternalResumeMode,
 ) -> Result<ExternalDirectTurnContext, ProjectError> {
     if let Some(t) = crate::runner::logical::current(conversation) {
+        if let Some(context) = t.handoff_prompt()? {
+            return Ok(ExternalDirectTurnContext {
+                resume_session_id: None,
+                prompt: format!("{context}\n\n{}", input.text),
+                fallback_bridge_prompt: None,
+            });
+        }
         let mut rows = t.history(Some(input))?;
         rows.pop();
         let mut facts = crate::host::conversation_runtime::HandoffFacts::default();

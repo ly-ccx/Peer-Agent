@@ -70,6 +70,22 @@ impl MatterKernelV10 {
     pub fn foreground_head(&self, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> {
         head(&self.db, w, bot, l)
     }
+    /// The only cross-generation context admitted after a handoff is the
+    /// validated pack on the first ordinary input's original execution.
+    pub fn first_handoff_pack(&self, c: ForegroundExecution) -> Result<Option<ContextHandoffPack>> {
+        let tx = self.db.unchecked_transaction()?;
+        c.check(&tx, false)?;
+        let first=tx.query_row("SELECT i.original_attempt_id FROM input_admissions i JOIN timeline_outbox o
+            ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=i.logical_conversation_id
+            WHERE i.logical_conversation_id=? AND i.generation=? AND json_type(o.payload_json,'$.matterId') IS NULL
+            AND i.binding_json->>'bot'=? ORDER BY o.seq LIMIT 1",params![c.logical,c.generation,c.bot],|r|r.get::<_,String>(0)).optional()?;
+        if first.as_deref() != Some(c.attempt) {
+            return Ok(None);
+        }
+        Ok(head(&tx, c.fence.workspace, c.bot, c.logical)?
+            .runtime
+            .and_then(|r| r.pack))
+    }
     pub fn foreground_receipt(
         &self,
         op: Operation,

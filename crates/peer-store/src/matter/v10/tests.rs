@@ -2980,6 +2980,52 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
                 2
             );
             assert_eq!(count(&k.db, "SELECT count(*) FROM input_admissions"), 2);
+            let mut admission = test_admission();
+            admission.generation = 1;
+            for (index, input) in ["first", "second"].iter().enumerate() {
+                let attempt = k.admit_foreground(ForegroundSubmission {
+                    workspace: "w",
+                    bot: "bot",
+                    logical: &l,
+                    generation: 1,
+                    input,
+                    text: "next",
+                    question: None,
+                    admission: Some(&admission),
+                    now: F.now,
+                })?;
+                let claim = k
+                    .claim_next_due_input(op(&format!("claim-{index}")), &l, 200)?
+                    .unwrap();
+                assert_eq!(claim.attempt_id, attempt);
+                k.transition_attempt(
+                    op(&format!("start-{index}")),
+                    &attempt,
+                    claim.version,
+                    Transition::Running(input),
+                )?;
+                let c = ForegroundExecution {
+                    fence: F,
+                    bot: "bot",
+                    logical: &l,
+                    generation: 1,
+                    attempt: &attempt,
+                    turn: input,
+                    lease_generation: claim.lease_generation,
+                };
+                assert_eq!(k.first_handoff_pack(c)?.is_some(), index == 0);
+                assert!(
+                    k.first_handoff_pack(ForegroundExecution { generation: 0, ..c })
+                        .is_err()
+                );
+                k.transition_attempt(
+                    op(&format!("cancel-{index}")),
+                    &attempt,
+                    claim.version + 1,
+                    Transition::Cancelled,
+                )?;
+                assert!(k.first_handoff_pack(c).is_err());
+            }
         } else {
             assert!(matches!(result, Err(Error::Conflict)), "{kind}: {result:?}");
             assert_eq!(

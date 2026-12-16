@@ -83,6 +83,16 @@ impl LogicalTurn {
         }
         Ok(())
     }
+    pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
+        self.kernel()?
+            .first_handoff_pack(self.token())
+            .map_err(|_| denied())?
+            .map(|pack| {
+                peer_runtime::context_handoff::context_handoff_prompt(&pack)
+                    .map_err(ProjectError::code)
+            })
+            .transpose()
+    }
     pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
         let k = self.kernel()?;
         k.check_foreground_tool(self.token())
