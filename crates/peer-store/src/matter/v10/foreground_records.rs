@@ -32,6 +32,19 @@ impl ForegroundExecution<'_> {
 }
 
 impl MatterKernelV10 {
+    /// Heartbeats are not business changes. An expired, replaced or sealed
+    /// attempt cannot extend its own authority or consume a new generation.
+    pub fn heartbeat_foreground(&mut self, c: ForegroundExecution) -> Result<()> {
+        let until = c.fence.now.checked_add(120_000).ok_or(Error::Invalid)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        c.check(&tx, false)?;
+        one(tx.execute("UPDATE turn_attempts SET lease_until=max(lease_until,?) WHERE attempt_id=? AND lease_generation=? AND state='running' AND timeline_message_id IS NULL",params![until,c.attempt,c.lease_generation])?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The lease captured before the model call may advance exactly once when
     /// the visible reply is sealed. A failed terminal write cannot undo it.
     pub fn sealed_attempt_version(

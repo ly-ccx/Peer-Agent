@@ -2513,10 +2513,20 @@ fn foreground_execution_is_private_fenced_and_scrubbed() -> Result<()> {
     ] {
         assert!(k.record_foreground_execution(bad, &record, refs).is_err());
         assert!(k.foreground_execution(bad, "r").is_err());
+        assert!(k.heartbeat_foreground(bad).is_err());
     }
     for _ in 0..2 {
         k.record_foreground_execution(c, &record, refs)?;
     }
+    k.heartbeat_foreground(c)?;
+    assert_eq!(
+        k.db.query_row(
+            "SELECT lease_until FROM turn_attempts WHERE attempt_id=?",
+            [&attempt],
+            |r| r.get::<_, i64>(0)
+        )?,
+        F.now + 120_000
+    );
     assert_eq!(k.foreground_execution(c, "r")?, Some(record.clone()));
     assert_eq!(
         count(

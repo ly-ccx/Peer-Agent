@@ -3566,11 +3566,10 @@ impl ProjectAgentRunner {
         let answered_user_ids = selected.answered_ids;
         let mut prior_report_fact_keys = selected.report_keys;
         let mut user_anchor_candidates = selected.users;
-        for inp in opts.user_inputs {
-            let anchor_id = format!("input-{}", inp.input_id);
+        for (inp, anchor_id) in opts.user_inputs.iter().zip(&current_input_anchors) {
             if valid_user_ids.insert(anchor_id.clone()) {
                 user_anchor_candidates.push(UserAnchorCandidate {
-                    message_id: anchor_id,
+                    message_id: anchor_id.clone(),
                     input_id: Some(inp.input_id.clone()),
                     text: inp.text.clone(),
                 });
@@ -4371,7 +4370,15 @@ impl ProjectAgentRunner {
                         && isolated.is_none()
                         && thread.is_none()
                 })
-                .filter_map(|i| Some((crate::input_message_id(&i.input_id).ok()?, i.text.clone())))
+                .filter_map(|i| {
+                    Some((
+                        logical
+                            .as_ref()
+                            .map(|t| t.input_ref.clone())
+                            .or_else(|| crate::input_message_id(&i.input_id).ok())?,
+                        i.text.clone(),
+                    ))
+                })
                 .collect(),
             learned_refs: Vec::new(),
             learned_anchors: HashSet::new(),

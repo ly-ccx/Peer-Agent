@@ -799,6 +799,18 @@ impl NativeProjectHost {
         Ok(())
     }
 
+    /// Renewal for an already running attempt must never acquire a new host generation.
+    pub(crate) fn heartbeat_logical_input(&self, w: &str, epoch: &str) -> Result<(), ProjectError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if !self.holds_lease_generation(w, epoch)
+            || !self.coordination.heartbeat(w, now)?
+            || !self.holds_lease_generation(w, epoch)
+        {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        self.renew_writer(w, now)
+    }
+
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
     pub fn ensure_lease(&self, workspace_id: &str) -> Result<LeaseStatus, ProjectError> {
         let archived = || {

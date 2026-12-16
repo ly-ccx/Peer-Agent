@@ -58,7 +58,8 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
         ("gate", name) if name.starts_with("reply/v") => {
             json!({"kind":"agent_reply","role":"assistant","content":p["text"],"gateId":p["gateId"],"matterId":p["matterId"]})
         }
-        ("activity" | "reservation" | "wait", "notice") | ("preparation", "cancelled") => {
+        ("activity" | "reservation" | "wait" | "execution_unknown", "notice")
+        | ("preparation", "cancelled") => {
             json!({"kind":"system_card","role":"assistant","matterId":p["matterId"],"meta":p,"content":p["notice"].as_str().unwrap_or_default()})
         }
         _ => return None,

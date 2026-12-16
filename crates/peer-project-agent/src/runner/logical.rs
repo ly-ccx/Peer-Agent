@@ -198,19 +198,32 @@ impl crate::NativeProjectHost {
             holds_lease: true,
             manual_trial: true,
         };
-        let result = LOGICAL
-            .scope(
-                ctx.clone(),
-                self.runner().run_foreground_user_turn(
-                    &opts,
-                    model,
-                    verifier,
-                    TurnAdmission::default(),
-                    &selection,
-                    cancel,
-                ),
-            )
-            .await?;
+        let epoch = self.lease_epoch(w).ok_or_else(denied)?;
+        let running = cancel.child_token();
+        let runner = LOGICAL.scope(
+            ctx.clone(),
+            self.runner().run_foreground_user_turn(
+                &opts,
+                model,
+                verifier,
+                TurnAdmission::default(),
+                &selection,
+                &running,
+            ),
+        );
+        tokio::pin!(runner);
+        let result = loop {
+            tokio::select! {
+                biased;
+                value=&mut runner=>break value?,
+                _=tokio::time::sleep(std::time::Duration::from_secs(4)), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
+                    if self.heartbeat_logical_input(w,&epoch).is_err() ||
+                       ctx.kernel().and_then(|mut k|k.heartbeat_foreground(ctx.token()).map_err(|_|denied())).is_err(){
+                        running.cancel();
+                    }
+                }
+            }
+        };
         if matches!(result.end, TurnEndKind::ReplyCommitted { .. })
             && ctx.phase.load(Ordering::Acquire) != 2
         {

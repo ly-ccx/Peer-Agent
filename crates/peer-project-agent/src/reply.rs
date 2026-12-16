@@ -33,7 +33,7 @@ fn available_anchor_diagnostics(candidates: &[UserAnchorCandidate]) -> Vec<Value
         .collect()
 }
 
-/// Resolve supplied user anchor references (`messageId` or raw `inputId` -> `"input-<id>"`),
+/// Resolve scoped user references to the stored message ID,
 /// returning structured `availableReplyAnchors` diagnostics on miss or ambiguity.
 pub fn resolve_user_anchors(
     supplied: &[String],
@@ -58,6 +58,14 @@ pub fn resolve_user_anchors(
             matches = candidates
                 .iter()
                 .filter(|c| c.input_id.as_deref() == Some(id))
+                .collect();
+        }
+        if matches.is_empty()
+            && let Some(input) = id.strip_prefix("input-")
+        {
+            matches = candidates
+                .iter()
+                .filter(|c| c.input_id.as_deref() == Some(input))
                 .collect();
         }
         if matches.is_empty() {

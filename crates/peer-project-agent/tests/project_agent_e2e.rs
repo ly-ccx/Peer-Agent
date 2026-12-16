@@ -4713,7 +4713,14 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Obligation Bot"))
         .unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .logical_for_bot(
+            &entry.workspace_id,
+            profile.registration_id.as_deref().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
 
     // Run 7-phase barrier before creating the synthetic protected claim so subsequent turns
     // do not re-run suspend_live on this claim.
@@ -5926,21 +5933,23 @@ async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_
     });
     assert!(has_text_block && has_img_block);
 
-    // Verify ConversationStore persisted attachments on canonical user_input rows
-    let committed = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    // The compatibility window reads the same committed L messages.
+    let page = host.directory().read_conversation(
+        &ws_id,
+        &ReadConversationOptions {
+            conversation_id: Some(conv_id),
+            ..Default::default()
+        },
+    );
+    let committed = page["messages"].as_array().unwrap();
     let m_img = committed
         .iter()
-        .find(|m| m["id"] == input_message_id("in-img-only").unwrap())
+        .find(|m| m["inputId"] == "in-img-only")
         .unwrap();
     assert_eq!(m_img["attachments"].as_array().map(Vec::len), Some(1));
     let m_mix = committed
         .iter()
-        .find(|m| m["id"] == input_message_id("in-mixed").unwrap())
+        .find(|m| m["inputId"] == "in-mixed")
         .unwrap();
     assert_eq!(m_mix["attachments"].as_array().map(Vec::len), Some(2));
 
