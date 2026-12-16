@@ -17,7 +17,7 @@ mod upgrade;
 mod v10_timeline;
 pub use attempts::*;
 pub use mailbox::*;
-pub use maintenance::MaintenanceWriter;
+pub use maintenance::{MaintenanceWriter, WorktreeCard};
 pub use results::*;
 pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;

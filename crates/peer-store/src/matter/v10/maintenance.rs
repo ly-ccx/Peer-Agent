@@ -57,19 +57,7 @@ impl MaintenanceWriter {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        one(if revision == 0 {
-            tx.execute(
-                "INSERT INTO run_resources VALUES(?,1,?,?,?)",
-                params![run, state, receipt, data.to_string()],
-            )?
-        } else {
-            tx.execute(
-                "UPDATE run_resources SET
-                  resource_revision=resource_revision+1,worktree_cleanup_state=?,receipt_ref=?,resource_json=? WHERE
-                  run_id=? AND resource_revision=?",
-                params![state, receipt, data.to_string(), run, revision],
-            )?
-        })?;
+        resource_cas(&tx, run, revision, state, receipt, data)?;
         tx.commit()?;
         Ok(())
     }
@@ -137,6 +125,111 @@ impl MatterKernelV10 {
         for (_lock, dir) in locks {
             std::fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+}
+
+fn resource_cas(
+    db: &Connection,
+    run: &str,
+    revision: i64,
+    state: &str,
+    receipt: &str,
+    data: &Value,
+) -> Result<()> {
+    one(if revision == 0 {
+        db.execute(
+            "INSERT INTO run_resources VALUES(?,1,?,?,?)",
+            params![run, state, receipt, data.to_string()],
+        )?
+    } else {
+        db.execute(
+                "UPDATE run_resources SET
+                  resource_revision=resource_revision+1,worktree_cleanup_state=?,receipt_ref=?,resource_json=? WHERE
+                  run_id=? AND resource_revision=?",
+                params![state, receipt, data.to_string(), run, revision],
+            )?
+    })?;
+    Ok(())
+}
+
+pub struct WorktreeCard<'a> {
+    pub bot: &'a str,
+    pub run: Run<'a>,
+    pub request_digest: &'a str,
+    pub resource_revision: i64,
+    pub resource_state: &'a str,
+    pub resource_data: &'a Value,
+    pub receipt: Option<&'a Value>,
+}
+impl MatterKernelV10 {
+    /// Pending reserves the effect. The verified receipt and resource CAS share
+    /// one transaction, so a failed CAS never publishes a successful Git action.
+    pub fn save_worktree_card(&mut self, op: Operation, card: WorktreeCard) -> Result<()> {
+        let f = op.fence;
+        if op.key.is_empty()
+            || card.request_digest.is_empty()
+            || card.bot.is_empty()
+            || card.receipt.is_some_and(|v| v["operationId"] != op.key)
+        {
+            return Err(Error::Invalid);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let run = card.run;
+        let fingerprint = hash(
+            json!([
+                f.workspace,
+                card.bot,
+                "worktree_card",
+                run.matter,
+                run.run,
+                run.epoch,
+                card.request_digest
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        let prior=tx.query_row("SELECT state,receipt_json,method='worktree_card' AND subject_id=? AND fingerprint=? FROM control_operations
+            WHERE scope=? AND principal=? AND operation_id=?",params![run.run,fingerprint,f.workspace,card.bot,op.key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,bool>(2)?))).optional()?;
+        if let Some((state, previous, matches)) = prior {
+            if !matches || state == "unknown" {
+                return Err(Error::OperationConflict);
+            }
+            if state == "committed" {
+                return if previous == card.receipt.map(Value::to_string) {
+                    Ok(())
+                } else {
+                    Err(Error::OperationConflict)
+                };
+            }
+        }
+        run.check(&tx, f.workspace)?;
+        if !tx
+            .prepare("SELECT 1 FROM matters WHERE scope=? AND matter_id=? AND owner_bot_id=?")?
+            .exists(params![f.workspace, run.matter, card.bot])?
+        {
+            return Err(Error::Fenced);
+        }
+        let receipt = card.receipt.map(Value::to_string);
+        one(tx.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+            VALUES(?,?,?,'worktree_card',?,?,?,?,?) ON CONFLICT(scope,principal,operation_id) DO UPDATE SET
+            state=excluded.state,receipt_json=excluded.receipt_json,updated_at_ms=excluded.updated_at_ms WHERE control_operations.state='pending'",
+            params![f.workspace,card.bot,op.key,fingerprint,if receipt.is_some(){"committed"}else{"pending"},run.run,receipt,f.now])?)?;
+        resource_cas(
+            &tx,
+            run.run,
+            card.resource_revision,
+            card.resource_state,
+            op.key,
+            card.resource_data,
+        )?;
+        if card.receipt.is_some() {
+            f.advance(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }

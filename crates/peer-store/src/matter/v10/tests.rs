@@ -1142,3 +1142,79 @@ fn scoped_input_pins_task_in_l_and_rejects_cross_task_replay() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn worktree_card_and_resource_commit_or_roll_back_together() -> Result<()> {
+    let (dir, mut k, _) = fixture()?;
+    let result = k.settle_run(op("settlement"), R, evidence("report"))?;
+    let run = Run { version: 2, ..R };
+    let proof = json!({"operationId":"card","status":"merged"});
+    let data = json!({"verifiedReceipt":proof});
+    let save = |k: &mut MatterKernelV10, revision, receipt| {
+        k.save_worktree_card(
+            op("card"),
+            WorktreeCard {
+                bot: "bot",
+                run,
+                request_digest: "digest",
+                resource_revision: revision,
+                resource_state: "claimed",
+                resource_data: &data,
+                receipt,
+            },
+        )
+    };
+    save(&mut k, 0, None)?;
+    let before = count(&k.db, "SELECT projection_seq FROM workspace_writer");
+    assert!(save(&mut k, 0, Some(&proof)).is_err());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM control_operations WHERE state='pending' AND receipt_json IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&k.db, "SELECT resource_revision FROM run_resources"),
+        1
+    );
+    save(&mut k, 1, Some(&proof))?;
+    save(&mut k, 1, Some(&proof))?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM control_operations WHERE state='committed' AND receipt_json->>'status'='merged'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&k.db, "SELECT resource_revision FROM run_resources"),
+        2
+    );
+    assert_eq!(
+        count(&k.db, "SELECT projection_seq FROM workspace_writer"),
+        before + 1
+    );
+    assert!(save(&mut k, 2, None).is_err());
+    let mut writer = MaintenanceWriter::open_isolated(dir.path())?;
+    assert!(
+        writer
+            .0
+            .execute(
+                "UPDATE control_operations SET state='unknown',receipt_json=NULL",
+                []
+            )
+            .is_err()
+    );
+    writer.update_run_resource("r", 2, "cleaned", "gc", &json!({}))?;
+    assert_eq!(
+        count(&k.db, "SELECT projection_seq FROM workspace_writer"),
+        before + 1
+    );
+    assert_eq!(count(&k.db, "SELECT count(*) FROM matter_results"), 1);
+    assert!(
+        k.db.prepare("SELECT 1 FROM matter_results WHERE result_id=?")?
+            .exists([result])?
+    );
+    Ok(())
+}

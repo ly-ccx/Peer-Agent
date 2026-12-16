@@ -28,7 +28,8 @@ impl SessionSupervisor {
                     && matches!(
                         op["action"].as_str(),
                         Some(
-                            "merge_to_base_branch"
+                            "merge_now"
+                                | "merge_to_base_branch"
                                 | "publish_branch_for_pr"
                                 | "mark_already_landed"
                         )
@@ -37,7 +38,7 @@ impl SessionSupervisor {
         }) {
             plan["worktreeOperation"]["cardOperationId"] = json!(id);
         }
-        self.write_plan(plan)
+        self.persist_worktree_state(plan, None)
     }
 
     fn operation_resource(
@@ -119,7 +120,7 @@ impl SessionSupervisor {
     pub(super) fn allow_worktree_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
         self.authorize_plan(plan)?;
         plan["worktreeOperation"]["dispatchAllowed"] = json!(true);
-        self.write_plan(plan)
+        self.persist_worktree_state(plan, None)
     }
 
     pub(super) fn protect_worktree_operation(&self, plan: &Value) -> Result<(), ProjectError> {
@@ -193,7 +194,7 @@ impl SessionSupervisor {
             plan["handoffOperations"][&id]["receipt"] = card;
         }
         plan["worktreeOperation"]["verifiedReceipt"] = receipt.clone();
-        self.write_plan(plan)?;
+        self.persist_worktree_state(plan, None)?;
         self.release_worktree_claims(plan, &Self::read_worktree_operation(plan)?)?;
         let mut operation = std::mem::take(&mut plan["worktreeOperation"]);
         operation["receipt"] = receipt.clone();
@@ -204,7 +205,9 @@ impl SessionSupervisor {
             .as_array_mut()
             .expect("initialized history")
             .push(operation);
-        plan["updatedAt"] = json!(now_iso());
-        self.write_plan(plan)
+        if !plan["delegationOrigin"]["matterId"].is_string() {
+            plan["updatedAt"] = json!(now_iso());
+        }
+        self.persist_worktree_state(plan, None)
     }
 }

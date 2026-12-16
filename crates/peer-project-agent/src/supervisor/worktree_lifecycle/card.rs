@@ -60,6 +60,7 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
+        self.load_worktree_state(&mut plan)?;
         self.authorize_plan(&plan)?;
         let digest = sha256_json(&json!(request));
         let prior = &plan["handoffOperations"][op];
@@ -146,7 +147,7 @@ impl SessionSupervisor {
             request.action,
             HandoffAction::MergeNow | HandoffAction::DiscardChanges | HandoffAction::RecheckTarget
         ) {
-            self.write_plan(&plan)?;
+            self.persist_worktree_state(&mut plan, Some(op))?;
         }
         // New actions persist their identity atomically with the worktree
         // intent or the local decision. A crash before admission has no effects.
@@ -190,10 +191,11 @@ impl SessionSupervisor {
                     .as_str()
                     .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?,
             )?;
+            self.load_worktree_state(&mut plan)?;
             plan["handoffOperations"][op] = intent;
         }
         plan["handoffOperations"][op]["receipt"] = receipt.clone();
-        self.write_plan(&plan)?;
+        self.persist_worktree_state(&mut plan, Some(op))?;
         drop(transition);
         if receipt["status"] == "repairing" {
             let outcome = self.promote_queued(ws, true)?;
@@ -251,13 +253,14 @@ impl SessionSupervisor {
                 origin["handoffDeferredAt"] = Value::Null;
                 origin["handoffAuthorizedTargetTip"] = if recheck { Value::Null } else { tip };
                 let prior = plan["deliveryHandoff"].clone();
-                self.write_plan(plan)?;
+                self.persist_worktree_state(plan, Some(&request.operation_id))?;
                 let outcome = self.handoff_locked(ws, sid, recheck)?;
                 *plan = self.read_plan(
                     plan["planId"]
                         .as_str()
                         .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?,
                 )?;
+                self.load_worktree_state(plan)?;
                 // Early safety stops precede the Git operation and need a fresh card too.
                 let mut handoff = if plan["deliveryHandoff"] != prior {
                     plan["deliveryHandoff"].clone()
@@ -309,6 +312,7 @@ impl SessionSupervisor {
                         .as_str()
                         .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?,
                 )?;
+                self.load_worktree_state(plan)?;
                 plan["status"] = json!("cancelled");
                 plan["delegationOrigin"]["phase"] = json!("cancelled");
                 "discarded"

@@ -116,6 +116,10 @@ impl SessionSupervisor {
                     report.skipped += 1;
                     continue;
                 };
+                if self.load_worktree_state(&mut plan).is_err() {
+                    report.errors += 1;
+                    continue;
+                }
                 if plan["delegationOrigin"]["workspaceId"] != workspace_id
                     || plan["worktreeCleanup"]["status"] == "cleaned"
                     || !plan["worktreeOperation"].is_null()
@@ -246,7 +250,7 @@ impl SessionSupervisor {
             verified_receipt: None,
         };
         plan["worktreeOperation"] = json!(operation);
-        self.write_plan(plan)?;
+        self.persist_worktree_state(plan, None)?;
         if !self.reserve_worktree_operation(plan, &[&handle.worktree_path, &common])? {
             self.finish_worktree_operation(
                 plan,
