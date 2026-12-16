@@ -292,3 +292,16 @@ CREATE TABLE foreground_answers(
  FOREIGN KEY(logical_conversation_id,input_id) REFERENCES input_admissions) STRICT;
 CREATE TRIGGER immutable_foreground_answer BEFORE UPDATE ON foreground_answers
  BEGIN SELECT RAISE(ABORT,'immutable_foreground_answer'); END;
+
+-- Host-only recovery data. No message index, public cursor or outbox entry.
+CREATE TABLE foreground_execution_records(
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>=0),
+ attempt_id TEXT NOT NULL REFERENCES turn_attempts,
+ turn_id TEXT NOT NULL REFERENCES turn_attempts(model_turn_id),
+ record_id TEXT NOT NULL CHECK(length(record_id)>0),
+ digest TEXT NOT NULL CHECK(length(digest)=64),
+ record_json TEXT CHECK(record_json IS NULL OR json_valid(record_json)),
+ memory_tokens TEXT NOT NULL CHECK(json_valid(memory_tokens) AND json_type(memory_tokens)='array'),
+ PRIMARY KEY(logical_conversation_id,generation,attempt_id,turn_id,record_id)
+) STRICT;

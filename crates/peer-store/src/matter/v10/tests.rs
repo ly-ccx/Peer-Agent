@@ -2364,3 +2364,98 @@ fn dormant_foreground_admission_is_atomic_and_cannot_claim_a_lease() -> Result<(
     assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_answers"), 0);
     Ok(())
 }
+
+#[test]
+fn foreground_execution_is_private_fenced_and_scrubbed() -> Result<()> {
+    use peer_protocol::memory::{MemoryRef, MemoryRevision, MemoryScopeKey};
+    let home = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_live(home.path())?;
+    let l = k.initialize_workspace(F, 10000, "bot")?;
+    use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
+    let admission = InputAdmission {
+        bot: "bot".into(),
+        generation: 0,
+        policy_revision: 7,
+        provider_digest: "provider".into(),
+        binding: RuntimeBinding::default(),
+        locked: LockedConversationRuntime {
+            kind: RuntimeKind::Peer,
+            instance_id: "original".into(),
+            manifest_id: "peer".into(),
+            account_scope_fingerprint: "old-account".into(),
+            locked_at: "2026-01-01T00:00:00.000Z".into(),
+            handoff_origin: None,
+        },
+    };
+
+    let attempt = k.admit_foreground(ForegroundSubmission {
+        workspace: "w",
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        input: "in",
+        text: "hello",
+        question: None,
+        admission: Some(&admission),
+        now: F.now,
+    })?;
+    let a = k.claim_next_due_input(op("claim"), &l, 200)?.unwrap();
+    k.transition_attempt(op("run"), &attempt, a.version, Transition::Running("t"))?;
+    let c = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &attempt,
+        turn: "t",
+        lease_generation: a.lease_generation,
+    };
+    let record =
+        json!({"kind":"direct_tool_step","turnId":"t","id":"r","directHandoff":"private-canary"});
+    let reference = MemoryRef {
+        scope_key: MemoryScopeKey::project("w").unwrap(),
+        id: "topic-1".into(),
+        revision: MemoryRevision::from_bytes(b"v1"),
+    };
+    let refs = std::slice::from_ref(&reference);
+    for bad in [
+        ForegroundExecution { bot: "other", ..c },
+        ForegroundExecution { generation: 1, ..c },
+        ForegroundExecution { turn: "other", ..c },
+        ForegroundExecution {
+            fence: Fence { now: 201, ..F },
+            ..c
+        },
+    ] {
+        assert!(k.record_foreground_execution(bad, &record, refs).is_err());
+        assert!(k.foreground_execution(bad, "r").is_err());
+    }
+    for _ in 0..2 {
+        k.record_foreground_execution(c, &record, refs)?;
+    }
+    assert_eq!(k.foreground_execution(c, "r")?, Some(record.clone()));
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE payload_json LIKE '%private-canary%'"
+        ),
+        0
+    );
+    assert!(matches!(k.erase_workspace(F, false), Err(Error::Unknown)));
+    let store = MatterStore::new(home.path());
+    assert!(
+        store
+            .erase_memory(&reference.scope_key, &reference.id)
+            .unwrap()
+            .covered
+    );
+    assert!(k.foreground_execution(c, "r").is_err());
+    assert!(k.record_foreground_execution(c, &record, refs).is_err());
+    assert!(k.record_foreground_execution(c, &record, &[]).is_err());
+    k.erase_workspace(F, true)?;
+    assert_eq!(
+        count(&k.db, "SELECT count(*) FROM foreground_execution_records"),
+        0
+    );
+    Ok(())
+}

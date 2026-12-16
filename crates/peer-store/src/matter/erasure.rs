@@ -45,7 +45,7 @@ fn protect_copies(connection: &Connection) -> MatterStoreResult<()> {
     Ok(())
 }
 
-fn token(scope: &MemoryScopeKey, id: &str) -> Vec<u8> {
+pub(super) fn token(scope: &MemoryScopeKey, id: &str) -> Vec<u8> {
     let mut digest = Sha256::new();
     digest.update(b"peer-agent/matter-memory/v1\0");
     digest.update(scope.as_str());
@@ -245,6 +245,12 @@ fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
 }
 
 fn scrub(db: &Connection, key: &[u8]) -> MatterStoreResult<()> {
+    // Keep a non-replayable tombstone so a delayed runner cannot reinsert private data.
+    db.execute(
+        "UPDATE foreground_execution_records SET record_json=NULL,memory_tokens='[]'
+        WHERE EXISTS(SELECT 1 FROM json_each(memory_tokens) WHERE value=hex(?1))",
+        [key],
+    )?;
     let mut query = db.prepare(
         "SELECT DISTINCT matter_id FROM matter_memory_refs WHERE memory_token=?1 AND reference IS NOT NULL",
     )?;

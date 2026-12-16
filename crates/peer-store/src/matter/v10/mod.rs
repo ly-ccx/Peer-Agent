@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
+mod foreground_records;
+pub use foreground_records::*;
 mod foreground_queue;
 pub use foreground_queue::*;
 mod foreground;
