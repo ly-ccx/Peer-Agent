@@ -50,6 +50,13 @@ fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError> {
         "activeAttemptId",
         "objectiveId",
         "directHandoff",
+        "continueWorkerConversation",
+        "followUpPrompt",
+        "followUpDirectHandoff",
+        "pendingSteerSeq",
+        "pendingSteerEpoch",
+        "matterWaitEventId",
+        "agentWaitMessageId",
     ] {
         if let Some(v) = o.get(k) {
             resume[k] = v.clone()
@@ -115,6 +122,9 @@ fn project(row: Value) -> Value {
         "result_ready" | "accepted" => "completed",
         other => other,
     };
+    if selected {
+        origin["requestedContract"] = row["contract"].clone();
+    }
     origin["phase"] = json!(phase);
     origin["depth"] = json!(1);
     origin["anchorMessageId"] = resume["anchorMessageIds"][0].clone();
@@ -200,6 +210,14 @@ impl SessionSupervisor {
         plan: &mut Value,
         binding: &crate::matter::RunBinding,
     ) -> Result<(), ProjectError> {
+        self.prepare_worker_with(plan, binding, || Ok(()))
+    }
+    pub(super) fn prepare_worker_with(
+        &self,
+        plan: &mut Value,
+        binding: &crate::matter::RunBinding,
+        publish_input: impl FnOnce() -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError> {
         let scope = plan["delegationOrigin"]["workspaceId"]
             .as_str()
             .ok_or_else(invalid)?
@@ -253,6 +271,7 @@ impl SessionSupervisor {
                 })
             })
             .map_err(|_| invalid())?;
+        publish_input()?;
         plan["preparationAttempt"] = json!(attempt);
         let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
         if diagnostic["reasonCode"] == "needs-target" {
@@ -298,14 +317,17 @@ impl SessionSupervisor {
         if plan["status"] == "awaiting_approval" {
             self.open_plan_approval(plan)?;
         }
-        let run = json!({"runId":session,"sessionId":session,"attemptNo":attempt,"briefRevision":binding.brief_revision,"planId":id,
+        let mut run = json!({"sessionId":session,"attemptNo":attempt,"briefRevision":binding.brief_revision,"planId":id,
            "executionMode":binding.execution_mode,"state":"queued","executionContract":contract,"isolation":b["executionIsolation"],
            "git":{"worktreePath":b["worktreePath"],"isolation":b["executionIsolation"],"baseSha":b["baselineCommit"]},"deliveryBinding":b});
+        if epoch == 0 {
+            run["runId"] = json!(session);
+        }
         let c = checkpoint(plan)?;
-        store
+        let run_key = store
             .write(&scope, |tx| tx.reserve_prepared_worker(token, &run, &c))
             .map_err(|_| invalid())?;
-        plan["checkpointRun"] = json!(session);
+        plan["checkpointRun"] = json!(run_key);
         plan["checkpointVersion"] = json!(1);
         Ok(())
     }

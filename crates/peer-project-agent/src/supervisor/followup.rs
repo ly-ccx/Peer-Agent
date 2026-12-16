@@ -501,16 +501,21 @@ impl SessionSupervisor {
                 .ok_or_else(|| ProjectError::code("session_message_limit"))?;
             let conv_id = &checkpoint.identity.conversation_id;
             let id = format!("worker-followup-{}-{next_epoch}", req.session_id);
-            self.append_session_input(
-                conv_id,
-                json!({
-                    "id": id, "role": "user", "kind": "user_followup",
-                    "senderRole": sender.role_str(),
-                    "senderKind": sender.kind_str(),
-                    "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
-                    "createdAt": at,
-                }),
-            )?;
+            let publish_input = || {
+                self.append_session_input(
+                    conv_id,
+                    json!({
+                        "id": id, "role": "user", "kind": "user_followup",
+                        "senderRole": sender.role_str(),
+                        "senderKind": sender.kind_str(),
+                        "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
+                        "createdAt": at,
+                    }),
+                )
+            };
+            if matter.is_none() {
+                publish_input()?;
+            }
             let previous = json!({
                 "epoch": epoch,
                 "previousStatus": status,
@@ -566,7 +571,13 @@ impl SessionSupervisor {
                 .expect("plan object")
                 .remove("matterResultGit");
             queue(&mut plan, &at);
-            self.write_plan(&plan)?;
+            if let Some(binding) = &matter {
+                plan["checkpointVersion"] = json!(0);
+                plan["preparationAttempt"] = json!(0);
+                self.prepare_worker_with(&mut plan, binding, publish_input)?;
+            } else {
+                self.write_plan(&plan)?;
+            }
             if let Some(worker_cid) = plan["delegationOrigin"]["workerConversationId"]
                 .as_str()
                 .filter(|id| !id.is_empty())

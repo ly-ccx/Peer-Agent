@@ -2296,9 +2296,10 @@ impl MatterService {
         if prior_unknown || self.meta(matter_id, &run_id)["unknownOutcome"] == true {
             return Err(MatterError::Rejected("RUN_CLOSED"));
         }
-        let binding =
+        let mut binding =
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
+        binding.operation_id = format!("followup:{matter_id}:{event_id}");
         let mut text = format!(
             "{}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree.",
             event.body
@@ -2373,21 +2374,13 @@ impl MatterService {
                     Err(MatterStoreError::NotFound) => {}
                     Err(error) => return Err(error.into()),
                 }
-                tx.link_run(
-                    matter_id,
-                    next_session,
-                    next_epoch,
-                    &super::execution::run_fact(
-                        &next_plan,
-                        summary,
-                        next_plan["delegationOrigin"]["matterExecutionMode"]
-                            .as_str()
-                            .ok_or_else(invalid)?,
-                        next_plan["delegationOrigin"]["matterBriefRevision"]
-                            .as_u64()
-                            .ok_or_else(invalid)?,
-                    ),
-                )?;
+                let reserved = tx.run(matter_id, next_session, next_epoch)?;
+                if !next_plan["checkpointRun"].is_string()
+                    || reserved["runId"] != next_plan["checkpointRun"]
+                    || reserved["planId"] != next_plan["planId"]
+                {
+                    return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
+                }
                 if doc["activeRunId"] == run_id {
                     activate_run(doc, next_session)?;
                 }

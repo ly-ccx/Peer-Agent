@@ -194,9 +194,13 @@ CREATE TABLE dispatch_preparations(
  REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)) STRICT;
 CREATE UNIQUE INDEX one_unresolved_preparation ON dispatch_preparations(scope,matter_id) WHERE state='unknown';
 CREATE TABLE worker_checkpoints(
- run_id TEXT PRIMARY KEY REFERENCES matter_runs(run_id), plan_id TEXT NOT NULL UNIQUE,
+ run_id TEXT PRIMARY KEY REFERENCES matter_runs(run_id), plan_id TEXT NOT NULL,
  version INTEGER NOT NULL CHECK(version>0), resume_json TEXT NOT NULL CHECK(json_type(resume_json)='object'),
- progress_json TEXT NOT NULL CHECK(json_type(progress_json)='object'), updated_at INTEGER NOT NULL) STRICT;
+ progress_json TEXT NOT NULL CHECK(json_type(progress_json)='object'), updated_at INTEGER NOT NULL,
+ UNIQUE(plan_id,run_id)) STRICT;
+CREATE TABLE worker_plan_heads(
+ plan_id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE,
+ FOREIGN KEY(plan_id,run_id) REFERENCES worker_checkpoints(plan_id,run_id)) STRICT;
 CREATE UNIQUE INDEX current_selection ON dispatch_preparations(plan_id) WHERE state IN ('blocked','cancelled');
 
 -- A paired review never replaces the primary pointer. Both identities are

@@ -17,6 +17,7 @@ pub struct PreparedWorker<'a> {
     workspace: String,
     generation: i64,
     fingerprint: String,
+    previous: Option<(String, String, u64)>,
 }
 pub struct WorkerCheckpoint {
     pub plan_id: String,
@@ -63,6 +64,13 @@ impl WorkerCheckpoint {
                             | "workerTurnsUsed"
                             | "autoRetryCount"
                             | "activeAttemptId"
+                            | "continueWorkerConversation"
+                            | "followUpPrompt"
+                            | "followUpDirectHandoff"
+                            | "pendingSteerSeq"
+                            | "pendingSteerEpoch"
+                            | "matterWaitEventId"
+                            | "agentWaitMessageId"
                             | "followUp"
                             | "objectiveId"
                             | "directHandoff"
@@ -118,7 +126,12 @@ impl MatterWrite<'_> {
         {
             return Err(E::OperationConflict);
         }
-        let fingerprint = hash(json!([self.scope, p]).to_string().as_bytes());
+        let previous = if p.epoch == 0 {
+            None
+        } else {
+            Some(self.previous_checkpoint(&p)?)
+        };
+        let fingerprint = hash(json!([self.scope, p, previous]).to_string().as_bytes());
         if self.db.execute("INSERT INTO control_operations VALUES(?,'worker-prepare',?,'prepare_worker',?,'unknown',?,NULL,?) ON CONFLICT DO NOTHING",
            params![self.scope,p.operation,fingerprint,p.matter,f.now])? != 1 {return Err(E::OperationConflict)}
         self.db.execute("INSERT INTO dispatch_preparations(scope,matter_id,brief_revision,operation_id,session_id,epoch,attempt_no,generation,state)
@@ -128,7 +141,20 @@ impl MatterWrite<'_> {
             workspace: self.scope.into(),
             generation: f.generation,
             fingerprint,
+            previous,
         })
+    }
+
+    // A completed run may hand its plan to exactly the next epoch. A
+    // pending finalization, lease or changed checkpoint fences the handoff.
+    fn previous_checkpoint(&self, p: &DispatchPreparation<'_>) -> Stored<(String, String, u64)> {
+        self.db.query_row("SELECT c.plan_id,c.run_id,c.version FROM worker_plan_heads h
+            JOIN worker_checkpoints c USING(plan_id,run_id) JOIN authorized_run_slots r USING(run_id)
+            WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.epoch+1=? AND r.brief_revision=?
+            AND r.state='settled'
+            AND NOT EXISTS(SELECT 1 FROM matter_run_leases l WHERE l.run_id=r.run_id AND l.state='active')
+            AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.run_id=r.run_id AND b.state NOT IN ('acked','cancelled'))",
+            params![self.scope,p.matter,p.session,p.epoch,p.brief_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(E::OperationConflict)
     }
 
     pub fn reserve_prepared_worker(
@@ -136,7 +162,7 @@ impl MatterWrite<'_> {
         token: PreparedWorker<'_>,
         run: &Value,
         checkpoint: &WorkerCheckpoint,
-    ) -> Stored<()> {
+    ) -> Stored<String> {
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
         let p = token.request;
@@ -151,7 +177,18 @@ impl MatterWrite<'_> {
           contract["isolation"]!=if worktree {"worktree"}else{"none"} || run["isolation"]!=contract["isolation"] ||
           !contract["deliveryContract"].is_string() || !self.db.prepare("SELECT 1 FROM matter_documents WHERE scope=? AND matter_id=? AND brief_revision=? AND status NOT IN ('cancelled','delivered')")?.exists(params![self.scope,p.matter,p.brief_revision])?
           {return Err(E::OperationConflict)}
-        self.link_run(p.matter, p.session, p.epoch, run)?;
+        let mut run = run.clone();
+        if let Some(previous) = &token.previous {
+            if previous.0 != checkpoint.plan_id || &self.previous_checkpoint(&p)? != previous {
+                return Err(E::OperationConflict);
+            }
+            run["runId"] = json!(id());
+            self.db.execute(
+                "DELETE FROM frozen_review_pairs WHERE scope=? AND matter_id=? AND review_run=?",
+                params![self.scope, p.matter, previous.1],
+            )?;
+        }
+        self.link_run(p.matter, p.session, p.epoch, &run)?;
         let key:String=self.db.query_row("SELECT run_id FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND attempt_no=? AND state='reserved'",params![self.scope,p.matter,p.session,p.epoch,p.attempt],|r|r.get(0))?;
         self.db.execute(
             "INSERT INTO worker_checkpoints VALUES(?,?,1,?,?,?)",
@@ -163,23 +200,36 @@ impl MatterWrite<'_> {
                 f.now
             ],
         )?;
+        let changed = match token.previous {
+            None => self.db.execute(
+                "INSERT INTO worker_plan_heads VALUES(?,?)",
+                params![checkpoint.plan_id, key],
+            )?,
+            Some((plan, prior, _)) => self.db.execute(
+                "UPDATE worker_plan_heads SET run_id=? WHERE plan_id=? AND run_id=?",
+                params![key, plan, prior],
+            )?,
+        };
+        if changed != 1 {
+            return Err(E::OperationConflict);
+        }
         if self.db.execute("UPDATE dispatch_preparations SET state='committed',run_id=? WHERE scope=? AND operation_id=? AND generation=? AND state='unknown'",params![key,self.scope,p.operation,f.generation])?!=1 ||
           self.db.execute("UPDATE control_operations SET state='committed',receipt_json=?,updated_at_ms=? WHERE scope=? AND principal='worker-prepare' AND operation_id=? AND fingerprint=? AND state='unknown'",params![json!({"runId":key,"contractDigest":hash(contract.to_string().as_bytes())}).to_string(),f.now,self.scope,p.operation,token.fingerprint])?!=1 {return Err(E::OperationConflict)}
-        Ok(())
+        Ok(key)
     }
     pub fn checkpoint_worker(&self, run: &str, c: &WorkerCheckpoint) -> Stored<u64> {
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
         c.validate()?;
         if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=?,updated_at=? WHERE run_id=? AND plan_id=? AND version=? AND EXISTS(
-           SELECT 1 FROM matter_runs r JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND r.run_id=? AND r.state!='effect_unknown' AND r.brief_revision=m.brief_revision)",
+           SELECT 1 FROM authorized_run_slots r JOIN worker_plan_heads h USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND r.run_id=? AND r.state!='effect_unknown' AND r.brief_revision=m.brief_revision)",
            params![c.resume.to_string(),c.progress.to_string(),f.now,run,c.plan_id,c.version,self.scope,run])?!=1 {return Err(E::OperationConflict)}
         Ok(c.version + 1)
     }
 }
 impl MatterRead<'_> {
     pub fn worker_checkpoint(&self, plan: &str) -> Stored<Option<WorkerCheckpoint>> {
-        self.db.query_row("SELECT c.version,c.resume_json,c.progress_json FROM worker_checkpoints c JOIN matter_runs r USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND c.plan_id=?",params![self.scope,plan],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.map(|(version,resume,progress)|Ok(WorkerCheckpoint{plan_id:plan.into(),version,resume:serde_json::from_str(&resume).map_err(|_|E::Invalid)?,progress:serde_json::from_str(&progress).map_err(|_|E::Invalid)?})).transpose()
+        self.db.query_row("SELECT c.version,c.resume_json,c.progress_json FROM worker_checkpoints c JOIN worker_plan_heads USING(plan_id,run_id) JOIN matter_runs r USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND c.plan_id=?",params![self.scope,plan],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.map(|(version,resume,progress)|Ok(WorkerCheckpoint{plan_id:plan.into(),version,resume:serde_json::from_str(&resume).map_err(|_|E::Invalid)?,progress:serde_json::from_str(&progress).map_err(|_|E::Invalid)?})).transpose()
     }
 }
 
@@ -289,7 +339,7 @@ impl crate::matter::MatterStore {
         FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
         LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
         LEFT JOIN run_documents r ON r.run_id=p.run_id
-        WHERE p.state IN ('committed','blocked','cancelled') AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)")?;
+        WHERE (p.state IN ('blocked','cancelled') OR (p.state='committed' AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=p.run_id))) AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)")?;
         let mut records = vec![];
         let mut owners = std::collections::HashMap::new();
         for row in q.query_map([plan], |r| {

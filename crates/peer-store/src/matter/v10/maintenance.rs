@@ -107,6 +107,10 @@ impl MatterKernelV10 {
           OR EXISTS(SELECT 1 FROM timeline_outbox JOIN logical_conversations ON logical_conversation_id=target_logical_conversation_id
           WHERE workspace_id=?1 AND state='dead_letter')
           OR EXISTS(SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined')  OR
+          EXISTS(SELECT 1 FROM worker_checkpoints c JOIN matter_runs r USING(run_id) WHERE r.scope=?1
+            AND NOT EXISTS(SELECT 1 FROM worker_plan_heads h JOIN matter_runs n USING(run_id)
+              WHERE h.plan_id=c.plan_id AND n.scope=r.scope AND n.matter_id=r.matter_id AND n.session_id=r.session_id
+              AND (n.run_id=r.run_id OR (n.epoch>r.epoch AND r.state='settled')))) OR
           EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state IN ('unknown','blocked')) OR
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
@@ -134,7 +138,7 @@ impl MatterKernelV10 {
     }
 }
 
-fn resource_cas(
+pub(super) fn resource_cas(
     db: &Connection,
     run: &str,
     revision: i64,
@@ -151,7 +155,9 @@ fn resource_cas(
         db.execute(
                 "UPDATE run_resources SET
                   resource_revision=resource_revision+1,worktree_cleanup_state=?,receipt_ref=?,resource_json=? WHERE
-                  run_id=? AND resource_revision=?",
+                  run_id=? AND resource_revision=? AND NOT EXISTS(
+                    SELECT 1 FROM worker_checkpoints c WHERE c.run_id=run_resources.run_id
+                    AND NOT EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=c.run_id))",
                 params![state, receipt, data.to_string(), run, revision],
             )?
     })?;

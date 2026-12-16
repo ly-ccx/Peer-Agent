@@ -1925,3 +1925,65 @@ fn task_transport_correlates_native_terminal_without_a_chat_write() -> Result<()
     tx.commit()?;
     Ok(())
 }
+
+#[test]
+fn explicit_followup_swaps_only_the_current_checkpoint() -> Result<()> {
+    let (_dir, mut k) = preparation_fixture()?;
+    let mut checkpoint = WorkerCheckpoint {
+        plan_id: "p".into(),
+        version: 0,
+        resume: json!({"initialAttemptId":"first"}),
+        progress: json!({"phase":"queued"}),
+    };
+    let run = json!({"sessionId":"session","planId":"p","attemptNo":1,"briefRevision":1,"state":"queued","executionMode":"write","isolation":"worktree","git":{"worktreePath":"/fixture"},"executionContract":{"executionMode":"write","deliveryContract":"code_patch","isolation":"worktree"}});
+    let writer = host_write(&k.db);
+    let first = writer.begin_worker_preparation(prepare_request()).unwrap();
+    let first = writer
+        .reserve_prepared_worker(first, &run, &checkpoint)
+        .unwrap();
+    let next = || DispatchPreparation {
+        epoch: 1,
+        operation: "next",
+        ..prepare_request()
+    };
+    assert!(writer.begin_worker_preparation(next()).is_err());
+    k.db.execute(
+        "UPDATE matter_runs SET state='settled',ended_at=101 WHERE run_id=?",
+        [&first],
+    )?;
+    assert!(
+        writer
+            .begin_worker_preparation(DispatchPreparation { epoch: 2, ..next() })
+            .is_err()
+    );
+    let token = writer.begin_worker_preparation(next()).unwrap();
+    checkpoint.resume["initialAttemptId"] = json!("second");
+    let tx = k.db.transaction()?;
+    let second = host_write(&tx)
+        .reserve_prepared_worker(token, &run, &checkpoint)
+        .unwrap();
+    tx.commit()?;
+    assert!(valid_registration(&second));
+    assert_ne!(second, first);
+    let writer = host_write(&k.db);
+    checkpoint.version = 1;
+    assert!(writer.checkpoint_worker(&first, &checkpoint).is_err());
+    assert_eq!(writer.checkpoint_worker(&second, &checkpoint).unwrap(), 2);
+    assert_eq!(
+        writer.worker_checkpoint("p").unwrap().unwrap().resume["initialAttemptId"],
+        "second"
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_checkpoints WHERE version=1 AND resume_json->>'initialAttemptId'='first'"
+        ),
+        1
+    );
+    assert!(
+        super::maintenance::resource_cas(&k.db, &first, 1, "live", "stale", &json!({})).is_err()
+    );
+    k.erase_workspace(F, false)?;
+    assert_eq!(count(&k.db, "SELECT count(*) FROM worker_plan_heads"), 0);
+    Ok(())
+}
