@@ -115,7 +115,8 @@ impl SessionSupervisor {
                 })
             }
             ("reserved", "failed", None)
-                if plan["failure"]["failureV1"].is_object()
+                if plan["failure"]["launchRejected"] == true
+                    || plan["failure"]["failureV1"].is_object()
                     || plan["failure"]["runtimeAdmission"].is_object() =>
             {
                 Some(LaunchFailed)
@@ -243,6 +244,12 @@ impl SessionSupervisor {
             )
             .map_err(|_| unconfirmed())?;
             plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+            return self.write_plan(plan);
+        }
+        if origin["runtimeOutcome"] != "unknown" && external_worker::external(plan) {
+            crate::matter::MatterService::new(&self.data_home)
+                .close_external_session_meta(matter, session, epoch as u64)
+                .map_err(|_| unconfirmed())?;
         }
         self.write_plan(plan)
     }

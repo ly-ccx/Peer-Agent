@@ -131,6 +131,7 @@ impl MatterService {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn admit_orphan(&self, scope: &str, id: &str, event: &Value) -> Result<bool> {
         self.store.write(scope, |tx| {
             let current = tx.orphan_epoch(id)?;

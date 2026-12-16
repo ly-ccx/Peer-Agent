@@ -258,3 +258,23 @@ impl MatterWrite<'_> {
         Ok(())
     }
 }
+
+impl MatterRead<'_> {
+    /// A supervised cancellation may have consumed exactly one revision before
+    /// the outer command resumes. Never accept an intervening user mutation.
+    pub fn reservation_cancelled_at(&self, id: &str, run: &str, revision: u64) -> Stored<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM matter_documents m JOIN matter_activities a ON a.matter_id=m.matter_id AND a.seq=m.activity_seq
+            JOIN control_operations c ON c.scope=m.scope AND c.principal='worker-terminal' AND c.operation_id=a.payload_json->>'ref'
+            WHERE m.scope=? AND m.matter_id=? AND m.revision=? AND m.active_run_id IS NULL AND a.projection_kind='reservation_cancelled'
+            AND c.receipt_json->>'$[0].run'=? AND c.subject_id=m.matter_id AND c.state='committed')",
+            params![self.scope,id,revision,run],|r|r.get(0))?)
+    }
+}
+
+impl MatterWrite<'_> {
+    pub fn detach_settled_run(&self, id: &str, run: &str) -> Stored<()> {
+        if self.db.execute("UPDATE matters SET active_run_id=NULL WHERE scope=? AND matter_id=? AND active_run_id=?
+            AND EXISTS(SELECT 1 FROM matter_runs WHERE run_id=? AND state='settled')",params![self.scope,id,run,run])?!=1{return Err(E::OperationConflict)}
+        Ok(())
+    }
+}

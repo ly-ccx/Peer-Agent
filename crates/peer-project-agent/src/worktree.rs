@@ -719,6 +719,7 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn candidate_target_checkout(binding: &Value) -> (Option<bool>, Option<bool>) {
     let Some(target) = binding["targetWorkspacePath"].as_str().map(Path::new) else {
         return (None, None);

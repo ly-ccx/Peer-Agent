@@ -3398,6 +3398,9 @@ impl SessionSupervisor {
         {
             return Ok(false);
         }
+        let before_launch = plan["delegationOrigin"]["phase"] == "queued"
+            && plan["delegationOrigin"]["runtimeAdmission"].is_null()
+            && !self.has_live_episode(plan);
         let at = now_iso();
         plan["status"] = json!("failed");
         plan["updatedAt"] = json!(at);
@@ -3412,6 +3415,9 @@ impl SessionSupervisor {
             "message": failure.detail,
             "at": at,
         });
+        if before_launch && plan["delegationOrigin"]["matterId"].is_string() {
+            plan["failure"]["launchRejected"] = json!(true);
+        }
         use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
         let preparation = failure.preparation.or_else(|| {
             denied.map(|_| FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied))

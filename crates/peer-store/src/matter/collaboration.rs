@@ -333,6 +333,12 @@ impl MatterStore {
                     return Err(MatterStoreError::SessionOwned);
                 }
                 Some(lease) => (lease.fencing_token.saturating_add(1), now_ms),
+                None if worker_epoch.is_some() => {
+                    let prior:i64=tx.db.query_row("SELECT coalesce(max(l.fencing_token),0) FROM matter_run_leases l
+                        JOIN matter_runs r USING(run_id,matter_id) WHERE r.scope=? AND r.session_id=?",
+                        params![scope,session],|r|r.get(0))?;
+                    (prior.checked_add(1).ok_or(MatterStoreError::Invalid)?,now_ms)
+                }
                 None => (1, now_ms),
             };
             tx.read.db.execute(
@@ -369,6 +375,16 @@ impl MatterStore {
         now_ms: i64,
     ) -> MatterStoreResult<MatterRunLease> {
         self.write(scope, |tx| {
+            let active: Option<String> = tx
+                .db
+                .query_row(
+                    "SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
+                WHERE r.scope=? AND r.session_id=? AND m.active_run_id=r.run_id",
+                    params![scope, run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let run_id = active.as_deref().unwrap_or(run_id);
             let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
             require_matter(&tx.read, &lease.matter_id)?;
             if lease.fencing_token != token
@@ -396,6 +412,10 @@ impl MatterStore {
         now_ms: i64,
     ) -> MatterStoreResult<()> {
         self.write(scope, |tx| {
+            let active:Option<String>=tx.db.query_row("SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
+                WHERE r.scope=? AND r.session_id=? AND m.active_run_id=r.run_id",
+                params![scope,run_id],|row|row.get(0)).optional()?;
+            let run_id=active.as_deref().unwrap_or(run_id);
             let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
             require_matter(&tx.read, &lease.matter_id)?;
             if lease.fencing_token != token {
@@ -1003,37 +1023,6 @@ fn posix_relative(path: &str) -> bool {
 }
 
 impl MatterRead<'_> {
-    pub fn replaced_retry(&self, matter: &str) -> MatterStoreResult<Option<Value>> {
-        Ok(self.db.query_row(
-            "SELECT o.id,o.activity_id,o.payload_json
-             FROM matter_outbox o JOIN matters m USING(matter_id)
-             WHERE m.scope=? AND o.matter_id=? AND o.kind='wake_matter_thread' AND o.state='settled'
-               AND json_extract(o.payload_json,'$.wakeKind')='session_ended'
-               AND (json_extract(o.payload_json,'$.settlementReason')='superseded'
-                 OR (json_extract(o.payload_json,'$.wakeRetry.manualRetryCount')>0
-                     AND json_extract(o.payload_json,'$.wakeRetry.attempts')=0
-                     AND json_extract(o.payload_json,'$.wakeRetry.status')='pending'))
-             ORDER BY o.id DESC LIMIT 1",
-            params![self.scope,matter],|r|{
-                let payload:Value=serde_json::from_str(&r.get::<_,String>(2)?).map_err(|e|rusqlite::Error::FromSqlConversionFailure(2,rusqlite::types::Type::Text,Box::new(e)))?;
-                Ok(json!({
-                    "outboxId":r.get::<_,i64>(0)?, "eventId":format!("matter-wake-{}",r.get::<_,String>(1)?),
-                    "sessionId":payload["sessionId"], "followUpEpoch":payload["followUpEpoch"],
-                    "resultRevision":payload["resultRevision"],"manualRetries":payload["wakeRetry"]["manualRetryCount"].as_u64().unwrap_or_default()
-                }))
-            }).optional()?)
-    }
-
-    pub fn exhausted_threads(&self) -> MatterStoreResult<Vec<String>> {
-        let mut q = self.db.prepare(
-            "SELECT DISTINCT o.matter_id FROM matter_outbox o JOIN matters m USING(matter_id)
-             WHERE m.scope=? AND o.kind='wake_matter_thread' AND o.state='unknown'
-               AND json_extract(o.payload_json,'$.wakeRetry.exhausted')=1",
-        )?;
-        Ok(q.query_map([self.scope], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn terminal_wake_id(&self, matter: &str, activity: &str) -> MatterStoreResult<i64> {
         Ok(self.db.query_row(
             "SELECT o.id FROM matter_outbox o JOIN matters m USING(matter_id)
@@ -1055,28 +1044,6 @@ impl MatterWrite<'_> {
         Ok(())
     }
 
-    pub fn archive_failed_review(
-        &self,
-        matter: &str,
-        id: i64,
-        review: &Value,
-    ) -> MatterStoreResult<()> {
-        if self.db.execute(
-            "UPDATE matter_outbox SET payload_json=json_insert(
-                json_insert(payload_json,'$.wakeRetry.failedReviews',json_array()),
-                '$.wakeRetry.failedReviews[#]',json(?))
-             WHERE id=? AND matter_id=? AND EXISTS(
-                SELECT 1 FROM matters m WHERE m.scope=? AND m.matter_id=matter_outbox.matter_id)",
-            params![review.to_string(), id, matter, self.scope],
-        )? != 1
-        {
-            return Err(MatterStoreError::Unavailable);
-        }
-        Ok(())
-    }
-
-    /// The caller checks the latest run and reply receipts in this same immediate
-    /// transaction. A previous manual request cannot consume a later exhaustion.
     pub fn retry_terminal_wake(
         &self,
         matter: &str,

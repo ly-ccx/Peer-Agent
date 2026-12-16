@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::{ProjectError, SessionSupervisor};
-use peer_store::{
-    ConversationStore,
-    matter::{OutboxIntent, RunLeaseExpiry},
-};
+#[cfg(test)]
+use peer_store::ConversationStore;
+use peer_store::matter::{OutboxIntent, RunLeaseExpiry};
 
+#[cfg(test)]
 mod delivery_reply;
+#[cfg(test)]
 mod failure_receipt;
 #[cfg(test)]
 mod idle_tests;
@@ -146,104 +147,6 @@ fn expiry_classifies_transport_evidence_for_the_current_follow_up_epoch() {
         classify_expired_lease(home.path(), &plan, &meta),
         RunLeaseExpiry::Interrupted
     );
-}
-
-const SUBSTANTIVE_RUN_FIELDS: &[&str] = &[
-    "state",
-    "hostStatus",
-    "acceptance",
-    "resultRevision",
-    "approvalId",
-    "failureCode",
-    "failureStage",
-    "failureReasonCode",
-    "deliveryReasonCode",
-    "deliveryReportBytes",
-    "failureSummary",
-    "workerDenial",
-    "blockReason",
-    "stopReason",
-    "verificationStatus",
-    "candidateVerifierOutcome",
-    "candidateMainTreeDirty",
-    "resultClean",
-    "resultCommit",
-    "nextAction",
-];
-
-fn has_substantive_run_change(old: &Value, run: &Value) -> bool {
-    if old["state"] != "settled"
-        && old["liveIsolationLost"].as_bool().unwrap_or(false)
-            != run["liveIsolationLost"].as_bool().unwrap_or(false)
-    {
-        return true;
-    }
-    SUBSTANTIVE_RUN_FIELDS
-        .iter()
-        .any(|key| old[*key] != run[*key])
-}
-
-fn status_changed_payload(old: &Value, run: &Value) -> Value {
-    let mut payload = run.clone();
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(prev_state) = old["state"].as_str().filter(|s| !s.is_empty()) {
-            obj.insert("previousState".into(), json!(prev_state));
-        }
-        if let Some(prev_host_status) = old["hostStatus"].as_str().filter(|s| !s.is_empty()) {
-            obj.insert("previousHostStatus".into(), json!(prev_host_status));
-        }
-        let transition = match (
-            old["hostStatus"].as_str().filter(|s| !s.is_empty()),
-            run["hostStatus"].as_str().filter(|s| !s.is_empty()),
-        ) {
-            (Some(prev), Some(next)) if prev != next => Some((prev, next)),
-            _ => match (
-                old["state"].as_str().filter(|s| !s.is_empty()),
-                run["state"].as_str().filter(|s| !s.is_empty()),
-            ) {
-                (Some(prev), Some(next)) if prev != next => Some((prev, next)),
-                _ => None,
-            },
-        };
-        if let Some((from, to)) = transition {
-            obj.insert("from".into(), json!(from));
-            obj.insert("to".into(), json!(to));
-        }
-    }
-    payload
-}
-
-fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
-    if unresolved_decision(doc) {
-        let decision = &doc["needsYouDecision"];
-        return Some(Waiting {
-            reason: decision["question"].as_str()?.to_owned(),
-            source: WakeSource {
-                kind: WakeKind::UserDecision,
-                r#ref: decision["requestId"].as_str()?.to_owned(),
-            },
-        });
-    }
-    if let Some(human) = human {
-        return Some(Waiting {
-            reason: "Waiting for a host approval or user input".to_owned(),
-            source: WakeSource {
-                kind: WakeKind::HostApproval,
-                r#ref: human["approvalId"]
-                    .as_str()
-                    .or_else(|| human["sessionId"].as_str())?
-                    .to_owned(),
-            },
-        });
-    }
-    let run = runs.iter().find(|run| run["state"] == "waiting")?;
-    Some(Waiting {
-        reason: "Waiting for the linked Worker to resume".to_owned(),
-        source: WakeSource {
-            kind: WakeKind::WorkerCoordination,
-            r#ref: run["sessionId"].as_str()?.to_owned(),
-        },
-    })
 }
 
 impl MatterService {
@@ -431,8 +334,7 @@ impl MatterService {
         if self
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
-                    || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?),
+                    || !read.waiting_for("timer", &at)?.is_empty()),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -460,8 +362,7 @@ impl MatterService {
         if self
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
-                    || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?),
+                    || !read.waiting_for("timer", &at)?.is_empty()),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -565,182 +466,41 @@ impl MatterService {
         Ok(reclaimed.len())
     }
 
-    pub(crate) fn pump(
+    /// Only control intents may execute here. Worker outcomes enter through
+    /// the supervisor's receipt transaction, never through plan enumeration.
+    pub(crate) fn reconcile_controls(
         &self,
         supervisor: &SessionSupervisor,
         scope: &str,
-        main: &str,
-    ) -> Result<Vec<Value>> {
-        // One connection per pass, with a fresh transaction, file identity
-        // and erasure checks on each read. Writes keep their own CAS boundary.
-        let mut pass = Self::new(&self.home);
-        pass.store.begin_read_request()?;
-        pass.pump_pass(supervisor, scope, main)
-    }
-
-    fn pump_pass(
-        &self,
-        supervisor: &SessionSupervisor,
-        scope: &str,
-        main: &str,
     ) -> Result<Vec<Value>> {
         let mut changed = self.resume_handoffs(supervisor, scope)?;
-        changed.extend(self.reconcile_runs(supervisor, scope)?);
-        let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
-        self.reconcile_active_activity(supervisor, scope, None)?;
-        let initial = changed.len();
-
-        let mut dirty = HashSet::new();
-        runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;
-        let intents = self.outbox(scope)?;
-        for intent in &intents {
+        for intent in self.outbox(scope)? {
             match intent.kind.as_str() {
                 "dispatch_run" => {
-                    runs_changed |= intent.state == "pending";
-                    if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, intent)? {
-                        runs_changed = true;
+                    if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, &intent)? {
                         changed.push(receipt);
                     }
                 }
                 "stop_run" => {
-                    runs_changed |= self.stop_runs(supervisor, scope, intent)?;
-                }
-                "emit_decision_gate" if intent.state == "pending" => {
-                    let at = intent.payload["createdAt"].as_str().ok_or_else(invalid)?;
-                    let card_id = format!("decision-gate-{}", intent.activity_id);
-                    let reference = json!({"workspaceId":scope,"matterId":intent.matter_id,"gateId":intent.payload["gateId"]});
-                    ConversationStore::new(&self.home).append_message_idempotent(main,&json!({
-                        "id":card_id,"kind":"system_card","role":"assistant","card":"decision_gate","content":"","createdAt":at,
-                        "cards":[{"cardId":card_id,"kind":"decision_gate","actions":[{"id":"open_matter","payload":reference}]}]
-                    }),at,None).map_err(|_|MatterStoreError::Unavailable)?;
-                    self.settle(scope, intent)?;
-                    let revision = self.read(scope, |read| {
-                        let doc = read
-                            .ok_or(MatterStoreError::NotFound)?
-                            .get(&intent.matter_id)?;
-                        Ok(doc["revision"].clone())
-                    })?;
-                    changed.push(json!({"matterId":intent.matter_id,"revision":revision}));
-                }
-                "emit_delivery_light_card" if intent.state == "pending" => {
-                    // Only the immutable activity link is copied to the chat.
-                    // Reading the actual delivery always passes the Matter fence.
-                    let at = intent.payload["deliveredAt"].as_str().ok_or_else(invalid)?;
-                    let target = intent.payload["targetConversationId"]
-                        .as_str()
-                        .filter(|target| *target != intent.matter_id)
-                        .unwrap_or(main);
-                    let conversations = ConversationStore::new(&self.home);
-                    if !self.delivery_target_owned(scope, main, target, &conversations)? {
-                        self.settle(scope, intent)?;
-                        continue;
-                    }
-                    conversations
-                        .append_message_idempotent(
-                            target,
-                            &json!({"id":format!("matter-delivery-{}",intent.activity_id),
-                            "role":"assistant", "kind":"system_card", "card":"matter_delivery",
-                            "content":"", "createdAt":at, "replyTo":intent.payload["replyTo"],
-                            "matterId":intent.matter_id,"activityId":intent.activity_id,
-                            "cards":[{"cardId":format!("matter-delivery-{}",intent.activity_id),
-                                "kind":"matter_delivery","matterId":intent.matter_id,
-                                "activityId":intent.activity_id}]}),
-                            at,
-                            None,
-                        )
-                        .map_err(|_| MatterStoreError::Unavailable)?;
-                    self.settle(scope, intent)?;
-                }
-                "emit_run_failure_receipt" if intent.state == "pending" => {
-                    if let Some(receipt) = self.deliver_run_failure_receipt(scope, intent)? {
-                        changed.push(receipt);
+                    self.stop_runs(supervisor, scope, &intent)?;
+                    if let Some(change) = self.finish_cancellation(scope, &intent.matter_id)? {
+                        changed.push(change);
                     }
                 }
-                kind if kind.starts_with("emit_candidate_review_receipt:")
-                    && intent.state == "pending" =>
-                {
-                    self.deliver_candidate_review_receipt(supervisor, scope, intent, main)?;
-                    dirty.insert(intent.matter_id.clone());
-                }
-                "memory_delivery_candidate"
-                    if intent.state == "pending"
-                        && matches!(self.store_candidate(scope, intent), Ok(true)) =>
-                {
-                    self.settle(scope, intent)?;
-                }
-                _ => {}
+                _ => return Err(MatterError::Rejected("UNKNOWN_CONTROL_OPERATION")),
             }
-        }
-        // A second full pass verifies every worktree under the supervisor
-        // transition lock. Only repeat it for effects that can change a Run.
-        if runs_changed {
-            changed.extend(self.reconcile_runs(supervisor, scope)?);
-        }
-        dirty.extend(
-            changed[initial..]
-                .iter()
-                .filter_map(|v| v["matterId"].as_str().map(str::to_owned)),
-        );
-        if !dirty.is_empty() {
-            self.reconcile_active_activity(supervisor, scope, Some(&dirty))?;
-        }
-        let coordination = self.reconcile_coordination(supervisor, scope)?;
-        if !coordination.is_empty() {
-            let ids = coordination
-                .iter()
-                .filter_map(|v| v["matterId"].as_str().map(str::to_owned))
-                .collect();
-            self.reconcile_active_activity(supervisor, scope, Some(&ids))?;
-            changed.extend(coordination);
-        }
-        if self.recover_reported_acceptance(supervisor, scope)? {
-            changed.extend(self.reconcile_runs(supervisor, scope)?);
         }
         Ok(changed)
     }
 
-    fn recover_reported_acceptance(
+    #[cfg(test)]
+    pub(crate) fn pump(
         &self,
         supervisor: &SessionSupervisor,
         scope: &str,
-    ) -> Result<bool> {
-        let conversations = ConversationStore::new(&self.home);
-        let mut changed = false;
-        for plan in supervisor.workspace_matter_plans(scope) {
-            let summary = supervisor.summarize(&plan);
-            let Some(matter) = plan["delegationOrigin"]["matterId"].as_str() else {
-                continue;
-            };
-            if summary.status != "result_ready"
-                || !self.permits_acceptance(supervisor, scope, &plan)
-            {
-                continue;
-            }
-            let reported = conversations
-                .fold_committed(
-                    matter,
-                    || false,
-                    |reported, row, _| {
-                        *reported |= row["kind"] == "agent_reply"
-                            && crate::reply::reports_result_revision(
-                                &row,
-                                &summary.session_id,
-                                &summary.updated_at,
-                            );
-                        Ok(())
-                    },
-                )
-                .map(|(reported, _)| reported)
-                .unwrap_or(false);
-            if reported
-                && supervisor
-                    .settle_reported_revision(scope, &summary.session_id, &summary.updated_at, true)
-                    .is_ok_and(|decision| decision.accepted_by.is_some())
-            {
-                changed = true;
-            }
-        }
-        Ok(changed)
+        _main: &str,
+    ) -> Result<Vec<Value>> {
+        self.reconcile_controls(supervisor, scope)
     }
 
     fn rejected_initial_dispatch(&self, scope: &str, intent: &OutboxIntent) -> Result<bool> {
@@ -877,328 +637,6 @@ impl MatterService {
         Ok(changed)
     }
 
-    fn reconcile_runs(&self, supervisor: &SessionSupervisor, scope: &str) -> Result<Vec<Value>> {
-        use peer_protocol::runtime_harness::WorkerEvent;
-
-        let mut changes = Vec::new();
-        let mut recent_worker_events = None;
-        // Discover candidates without holding the transition lock. Re-read
-        // each canonical plan under the fence before deriving any writes.
-        let catalog = supervisor.projected_delegated_summaries();
-        for candidate in catalog
-            .iter()
-            .filter(|s| s.workspace_id == scope && s.matter_id.is_some())
-        {
-            let _transition = supervisor.transition_lock_for_matter()?;
-            let Ok(current) = supervisor.read_projection_plan(&candidate.plan_id) else {
-                continue;
-            };
-            if current["delegationOrigin"]["workspaceId"] != scope {
-                continue;
-            }
-            let mut plan = (*current).clone();
-            let Some((id, revision)) = super::bound_matter_ref(&plan) else {
-                continue;
-            };
-            let summary = supervisor.summarize(&plan);
-            let epoch = summary.follow_up_epoch.unwrap_or_default();
-            let old = self.read(scope, |read| {
-                let Some(read) = read else { return Ok(None) };
-                match read.run(id, &summary.session_id, epoch) {
-                    Ok(row) => Ok(Some(row)),
-                    Err(MatterStoreError::NotFound) => Ok(None),
-                    Err(error) => Err(error.into()),
-                }
-            })?;
-            let Some(old) = old else {
-                let _ = supervisor.heal_orphaned_handoff_repair_locked(scope, &mut plan);
-                continue;
-            };
-            let origin = &plan["delegationOrigin"];
-            let Some(mode) = origin["matterExecutionMode"].as_str() else {
-                continue;
-            };
-            let mut run = execution::run_fact(&plan, &summary, mode, revision);
-            if old["hostStatus"] == "interrupted" && run["hostStatus"] == "awaiting_outcome" {
-                // The lease sweep proved the worker ended. Its effects can remain
-                // unknown in the supervisor without reopening the Matter run.
-                run["hostStatus"] = old["hostStatus"].clone();
-                run["endedAt"] = old["endedAt"].clone();
-            }
-            if matches!(
-                run["runtimeIdentity"]["runRuntimeKind"].as_str(),
-                Some("codex" | "claude_code" | "acp")
-            ) {
-                let recent = (run["state"] != "settled" || old["state"] != "settled")
-                    .then(|| {
-                        recent_worker_events
-                            .get_or_insert_with(|| {
-                                crate::ProjectInbox::new(&self.home).list_recent(scope, 200)
-                            })
-                            .as_slice()
-                    })
-                    .into_iter()
-                    .flatten();
-                let mut events = Vec::new();
-                let mut latest_text = None;
-                let mut latest_tool = None;
-                for event in recent {
-                    let payload = &event["payload"];
-                    let worker = &payload["workerEvent"];
-                    if payload["runId"] == run["planId"] && payload["attemptId"] == run["attemptId"]
-                    {
-                        match worker["kind"].as_str() {
-                            Some("text") => latest_text = Some(worker),
-                            Some("tool") => latest_tool = Some(worker),
-                            _ => {}
-                        }
-                    }
-                }
-                for (kind, latest) in [("text", latest_text), ("tool", latest_tool)] {
-                    let previous = old["workerEvents"].as_array().and_then(|events| {
-                        (old["attemptId"] == run["attemptId"])
-                            .then(|| events.iter().find(|event| event["kind"] == kind))
-                            .flatten()
-                    });
-                    events.extend(latest.or(previous).cloned());
-                }
-                if run["state"] == "running"
-                    && let Some(approval) = peer_store::ApprovalStore::new(&self.home)
-                        .list(Some(scope), None)
-                        .map_err(|_| MatterStoreError::Unavailable)?
-                        .into_iter()
-                        .find(|row| {
-                            row["state"] == "open"
-                                && row["runtimeWorker"]["runId"] == run["planId"]
-                                && row["streamId"] == run["runtimeIdentity"]["attemptId"]
-                        })
-                {
-                    run["state"] = "waiting".into();
-                    run["hostStatus"] = "awaiting_approval".into();
-                    run["approvalId"] = approval["approvalId"].clone();
-                    if let Some(approval_id) = approval["approvalId"].as_str() {
-                        events.push(json!(WorkerEvent::Approval { approval_id }));
-                    }
-                }
-                if !events.is_empty() {
-                    run["workerEvents"] = json!(events);
-                }
-            }
-            if old["worktreeIdentity"].is_string()
-                && old["deliveryBinding"]["worktreePath"] == run["deliveryBinding"]["worktreePath"]
-            {
-                run["worktreeIdentity"] = old["worktreeIdentity"].clone();
-            }
-            if run["git"]["isolation"] != "worktree" && old["git"]["isolation"] == "worktree" {
-                run["git"] = old["git"].clone();
-                run["liveIsolationLost"] = true.into();
-            }
-            if run["state"] == "settled"
-                || (run["hostStatus"] == "waiting_agent" && origin["matterWaitEventId"].is_string())
-            {
-                let _ = self.close_external_session_meta(id, &summary.session_id, epoch);
-            }
-            // Worktree maintenance can change the plan timestamp long after settlement.
-            if old["state"] == "settled"
-                && run["state"] == "settled"
-                && old["hostStatus"] == run["hostStatus"]
-                && old["endedAt"].is_string()
-            {
-                run["endedAt"] = old["endedAt"].clone();
-            }
-            execution::retain_human_timeline_evidence(&mut run);
-            let mut comparable = old.clone();
-            execution::retain_human_timeline_evidence(&mut comparable);
-            if run == comparable {
-                // Process refs already on disk are not a new settlement. Rewrite the run quietly.
-                if old.get("evidenceRefs") != run.get("evidenceRefs") {
-                    self.store.write(scope, |tx| -> Result<()> {
-                        tx.link_run(id, &summary.session_id, epoch, &run)?;
-                        Ok(())
-                    })?;
-                }
-                continue;
-            }
-            if !has_substantive_run_change(&comparable, &run) {
-                // Live in-flight signals (workerEvents, updatedAt, evidenceRefs) refresh the run
-                // record quietly without appending status_changed spam or bumping Matter.revision.
-                // Still emit a change notification with the current revision so live UI refreshes.
-                let revision = self.store.write(scope, |tx| -> Result<Value> {
-                    tx.link_run(id, &summary.session_id, epoch, &run)?;
-                    Ok(tx.get(id)?["revision"].clone())
-                })?;
-                changes.push(json!({"matterId": id, "revision": revision}));
-                continue;
-            }
-            let operation = format!(
-                "run:{}",
-                crate::sha256_hex(
-                    format!(
-                        "{}:{}:{}:{}",
-                        summary.session_id, epoch, summary.updated_at, run
-                    )
-                    .as_bytes()
-                )
-            );
-            let op = Operation {
-                scope,
-                id: &operation,
-                actor: Actor::Host,
-                memory_refs: &[],
-            };
-            let commit = self.mutate(&op, &run, |tx| {
-                let mut doc = tx.get(id)?;
-                let versions = current_versions(&doc);
-                tx.link_run(id, &summary.session_id, epoch, &run)?;
-                if run["state"] == "settled" {
-                    tx.release_settled_run_lease(
-                        id,
-                        &summary.session_id,
-                        epoch,
-                        crate::parse_iso_ms(&now()).unwrap_or_default(),
-                    )?;
-                }
-                execution::record_run_blocker(tx, id, &run, Some(&old))?;
-                let accepted = run["acceptance"]["acceptedAt"].is_string()
-                    && run["acceptance"] != old["acceptance"];
-                let settled = run["state"] == "settled"
-                    && (old["state"] != "settled"
-                        || run["resultRevision"] != old["resultRevision"]
-                        || run["hostStatus"] != old["hostStatus"]);
-                let gate_changed = run["state"] != old["state"]
-                    && ["waiting", "blocked", "unknown"]
-                        .contains(&old["state"].as_str().unwrap_or_default());
-                let run_degraded = (run["state"] != old["state"]
-                    || run["hostStatus"] != old["hostStatus"])
-                    && matches!(
-                        old["state"].as_str(),
-                        Some("running" | "queued" | "stopping")
-                    )
-                    && (matches!(run["state"].as_str(), Some("unknown" | "blocked"))
-                        || matches!(
-                            run["hostStatus"].as_str(),
-                            Some("interrupted" | "awaiting_outcome" | "blocked")
-                        ));
-                let kind = if accepted {
-                    "run_accepted"
-                } else if settled {
-                    "run_settled"
-                } else {
-                    "status_changed"
-                };
-                let activity_payload = if kind == "status_changed" {
-                    status_changed_payload(&old, &run)
-                } else {
-                    run.clone()
-                };
-                let updated = op.record(tx, &doc, kind, "", activity_payload)?;
-                let live = tx.runs(id, 0, 100, true)?;
-                if run["state"] == "settled"
-                    && matches!(run["hostStatus"].as_str(), Some("failed" | "cancelled"))
-                    && doc["activeRunId"] == summary.session_id
-                {
-                    doc["activeRunId"] = live
-                        .first()
-                        .map_or(Value::Null, |live_run| live_run["sessionId"].clone());
-                }
-                self.enqueue_run_failure_receipt(tx, scope, &doc, &updated, &plan, &run)?;
-                let human_run = live.iter().find(|run| {
-                    matches!(
-                        run["hostStatus"].as_str(),
-                        Some("waiting_user" | "awaiting_approval")
-                    )
-                });
-                let needs_you = human_run.is_some()
-                    || unresolved_decision(&doc)
-                    || doc["openGateId"].is_string();
-                doc["otherHumanGate"] = human_run.is_some().into();
-                doc["needsYou"] = needs_you.into();
-                let progressing = live.iter().any(|run| run["state"] == "running");
-                let owned_wait = doc["waiting"]["source"]["kind"]
-                    .as_str()
-                    .is_some_and(|kind| {
-                        matches!(
-                            kind,
-                            "host_approval" | "worker_coordination" | "user_decision"
-                        )
-                    });
-                let owner_wait = doc["waiting"]["source"]["kind"] == "user_decision"
-                    && unresolved_decision(&doc);
-                if !doc["cancelSettling"].as_bool().unwrap_or_default()
-                    && !owner_wait
-                    && (matches!(doc["status"].as_str(), Some("in_progress" | "pending"))
-                        || owned_wait)
-                {
-                    if progressing {
-                        set_state(&mut doc, Status::InProgress, None)?;
-                    } else if let Some(wait) = run_wait(&doc, human_run, &live) {
-                        set_state(&mut doc, Status::Waiting, Some(&wait))?;
-                    } else {
-                        set_state(&mut doc, Status::Pending, None)?;
-                    }
-                }
-                if (accepted || settled || gate_changed || run_degraded)
-                    && require_active(&doc).is_ok()
-                {
-                    let wake_kind = if accepted {
-                        "matter_run_accepted"
-                    } else if settled && plan["verificationReport"]["error"] == "verifier_timeout" {
-                        "verification_timeout"
-                    } else if settled {
-                        "session_ended"
-                    } else if run_degraded {
-                        "matter_run_interrupted"
-                    } else {
-                        "matter_run_gate_settled"
-                    };
-                    tx.notify_task(
-                        id,
-                        &updated.activity_id,
-                        &json!({
-                            "sessionId":summary.session_id, "followUpEpoch":epoch,
-                            "status":summary.status,
-                            "wakeKind": wake_kind,
-                            "originConversationId":origin["parentConversationId"],
-                            "resultRevision":run["resultRevision"],
-                            "briefRevision":run["briefRevision"],
-                            "acceptance":run["acceptance"],
-                            "failureCode":run["failureCode"], "failureStage":run["failureStage"],
-                            "failureReasonCode":run["failureReasonCode"],
-                            "deliveryReasonCode":run["deliveryReasonCode"],
-                            "deliveryReportBytes":run["deliveryReportBytes"],
-                            "failureSummary":run["failureSummary"],
-                        }),
-                    )?;
-                }
-                bump(&mut doc, true);
-                tx.replace(id, versions, &doc)?;
-                Ok(receipt(&doc, &updated))
-            })?;
-            if !commit.replay {
-                changes.push(commit.receipt);
-            }
-        }
-        let pending = self.list(
-            scope,
-            &ListPage {
-                limit: Some(100),
-                ..Default::default()
-            },
-        )?;
-        for row in ["needsYou", "active"]
-            .into_iter()
-            .flat_map(|group| pending[group].as_array().into_iter().flatten())
-        {
-            if row["cancelSettling"] == true {
-                let id = matter_id(row)?;
-                if let Some(change) = self.finish_cancellation(scope, id)? {
-                    changes.push(change);
-                }
-            }
-        }
-        Ok(changes)
-    }
-
     pub(crate) fn sync_run_verification_status(&self, scope: &str, plan: &Value) -> Result<bool> {
         let origin = &plan["delegationOrigin"];
         let Some(matter_id) = origin["matterId"].as_str().filter(|id| !id.is_empty()) else {
@@ -1324,6 +762,7 @@ impl MatterService {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn delivery_target_owned(
         &self,
         scope: &str,
@@ -1354,6 +793,7 @@ impl MatterService {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_events(&self, scope: &str) -> Result<Vec<Value>> {
         let now_ms = crate::parse_iso_ms(&now()).unwrap_or_default();
         self.wake_events_at(scope, now_ms)
@@ -1400,123 +840,7 @@ impl MatterService {
             .record_wake_outbox_failure(scope, &ids, now_ms, reason, turn)?)
     }
 
-    pub(crate) fn reconcile_wake_receipts(
-        &self,
-        scope: &str,
-        target: &str,
-        events: &mut Vec<Value>,
-    ) -> Result<()> {
-        if !events
-            .iter()
-            .any(|event| event["matterOutboxId"].is_number())
-        {
-            return Ok(());
-        }
-        self.safe_item(scope, target)?;
-        let conversations = ConversationStore::new(&self.home);
-        let event_ids: HashSet<_> = events
-            .iter()
-            .filter_map(|event| event["eventId"].as_str())
-            .collect();
-        let (mut observed, _) = conversations
-            .fold_committed(target, HashSet::new, |observed, row, _| {
-                observed.extend(
-                    row["meta"]["matterWakeEventIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .filter(|id| event_ids.contains(id))
-                        .map(str::to_owned),
-                );
-                Ok(())
-            })
-            .map_err(|_| MatterStoreError::Unavailable)?;
-        for event in events.iter().filter(|e| {
-            e["kind"] == "matter_orphaned_in_progress" && e["matterOutboxId"].is_number()
-        }) {
-            if !self.admit_orphan(scope, target, event)?
-                && let Some(key) = event["eventId"].as_str()
-            {
-                observed.insert(key.to_owned());
-            }
-        }
-        let mut superseded = HashSet::new();
-        if events.iter().any(is_candidate_review_wake) {
-            self.read(scope, |read| {
-                let read = read.ok_or(MatterStoreError::NotFound)?;
-                let doc = read.get(target)?;
-                if let Some(run) = read.runs(target, 0, 1, false)?.into_iter().next() {
-                    let review =
-                        super::candidate_review::review_projection(&self.home, read, &doc, &run)?;
-                    for event in events
-                        .iter()
-                        .filter(|event| is_candidate_review_wake(event))
-                    {
-                        let Some(id) = event["eventId"].as_str() else {
-                            continue;
-                        };
-                        let payload = &event["payload"];
-                        let current = doc["activeRunId"]
-                            .as_str()
-                            .is_none_or(|active| run["sessionId"] == active)
-                            && payload["sessionId"] == run["sessionId"]
-                            && payload["followUpEpoch"] == run["followUpEpoch"]
-                            && payload["resultRevision"] == run["resultRevision"];
-                        if !current {
-                            superseded.insert(id.to_owned());
-                            observed.insert(id.to_owned());
-                        } else if !is_doc_active(&doc)
-                            || !run["acceptance"].is_null()
-                            || matches!(
-                                review["phase"].as_str(),
-                                Some(
-                                    "awaiting_confirmation"
-                                        | "revision_requested"
-                                        | "accepted"
-                                        | "needs_owner_decision"
-                                )
-                            )
-                            || run["replyMessageId"].is_string()
-                        {
-                            observed.insert(id.to_owned());
-                        } else {
-                            // A quiet turn or stale failure cannot acknowledge a new claim.
-                            observed.remove(id);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        for event in events.iter_mut() {
-            if event["eventId"]
-                .as_str()
-                .is_some_and(|id| superseded.contains(id))
-            {
-                event["settlementReason"] = json!("superseded");
-            }
-        }
-        let completed: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["matterOutboxId"].is_number()
-                    && event["eventId"]
-                        .as_str()
-                        .is_some_and(|id| observed.contains(id))
-            })
-            .cloned()
-            .collect();
-        self.settle_wakes(scope, &completed)?;
-        events.retain(|event| {
-            !event["matterOutboxId"].is_number()
-                || event["eventId"]
-                    .as_str()
-                    .is_none_or(|id| !observed.contains(id))
-        });
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn settle_wakes(&self, scope: &str, events: &[Value]) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -1549,246 +873,16 @@ pub(crate) fn is_candidate_review_wake(event: &Value) -> bool {
 }
 
 impl MatterService {
-    pub(crate) fn reconcile_coordination(
-        &self,
-        supervisor: &SessionSupervisor,
-        scope: &str,
-    ) -> Result<Vec<Value>> {
-        let rows = supervisor
-            .matter_coordination_decisions(scope)
-            .map_err(|error| MatterError::Rejected(error.code))?;
-        let mut result = Vec::new();
-        for row in &rows {
-            let Some(id) = row["matterId"].as_str() else {
-                continue;
-            };
-            let Some(request) = row["requestId"].as_str() else {
-                continue;
-            };
-            let Some(revision) = row["revision"].as_u64() else {
-                continue;
-            };
-            let operation = format!("coordination:{request}:{revision}");
-            let op = Operation {
-                scope,
-                id: &operation,
-                actor: Actor::Host,
-                memory_refs: &[],
-            };
-            let change = self.store.write(scope, |tx| -> Result<Option<_>> {
-                if !tx.has_activity_ref(
-                    id,
-                    "worker_coordination",
-                    "itemId",
-                    row["escalationItemId"].as_str().unwrap_or(request),
-                )? {
-                    return Ok(None);
-                }
-                let mut doc = tx.get(id)?;
-                if require_active(&doc).is_err() {
-                    return Ok(None);
-                }
-                let versions = current_versions(&doc);
-                let same = doc["needsYouDecision"]["requestId"] == request;
-                let activity = if row["open"] == true {
-                    if unresolved_decision(&doc)
-                        || doc["openGateId"].is_string()
-                        || same
-                        || !row["card"].is_object()
-                    {
-                        return Ok(None);
-                    }
-                    let mut card = row["card"].clone();
-                    card["linkedCoordinationRequestId"] = request.into();
-                    card["coordinationRevision"] = revision.into();
-                    card["allowFreeText"] = true.into();
-                    card["createdAt"] = row["escalatedAt"].clone();
-                    doc["needsYouDecision"] = card.clone();
-                    doc["needsYou"] = true.into();
-                    if !tx
-                        .runs(id, 0, 100, true)?
-                        .iter()
-                        .any(|run| run["state"] == "running" && run["hostStatus"] != "waiting_user")
-                    {
-                        let question = card["question"]
-                            .as_str()
-                            .unwrap_or("Worker needs a user decision");
-                        set_state(
-                            &mut doc,
-                            Status::Waiting,
-                            Some(&Waiting {
-                                reason: question.to_owned(),
-                                source: WakeSource {
-                                    kind: WakeKind::UserDecision,
-                                    r#ref: request.to_owned(),
-                                },
-                            }),
-                        )?;
-                    }
-                    op.record(
-                        tx,
-                        &doc,
-                        "decision_asked",
-                        card["question"].as_str().unwrap_or_default(),
-                        card.clone(),
-                    )?
-                } else if let Some(receipt_id) = row["receipt"]["receiptId"].as_str()
-                    && !tx.has_activity_ref(
-                        id,
-                        "decision_answered",
-                        "answerReceiptId",
-                        receipt_id,
-                    )?
-                    && row["card"].is_object()
-                {
-                    let mut recovered = row["card"].clone();
-                    recovered["linkedCoordinationRequestId"] = json!(request);
-                    recovered["coordinationRevision"] = recovered["revision"].clone();
-                    recovered["allowFreeText"] = true.into();
-                    recovered["createdAt"] = row["escalatedAt"].clone();
-                    if !tx.has_activity_ref(id, "decision_asked", "requestId", request)? {
-                        op.record(
-                            tx,
-                            &doc,
-                            "decision_asked",
-                            recovered["question"].as_str().unwrap_or_default(),
-                            recovered.clone(),
-                        )?;
-                    }
-                    let mut payload = if same && unresolved_decision(&doc) {
-                        doc["needsYouDecision"].clone()
-                    } else {
-                        recovered
-                    };
-                    let receipt = &row["receipt"];
-                    let card = &mut payload;
-                    card["settledAt"] = receipt["answeredAt"].clone();
-                    card["answerOptionId"] = receipt["chosenOption"]["id"].clone();
-                    card["answerText"] = receipt["freeText"].clone();
-                    card["answerReceiptId"] = receipt["receiptId"].clone();
-                    if same && unresolved_decision(&doc) {
-                        doc["needsYouDecision"] = payload.clone();
-                    }
-                    payload["userDecisionReceipt"] = receipt.clone();
-                    payload["backfeedState"] = json!("recorded");
-                    let answer = receipt["freeText"]
-                        .as_str()
-                        .or_else(|| receipt["chosenOption"]["label"].as_str())
-                        .unwrap_or_default();
-                    doc["needsYou"] = Value::Bool(
-                        doc["otherHumanGate"] == true
-                            || unresolved_decision(&doc)
-                            || doc["openGateId"].is_string(),
-                    );
-                    if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == request {
-                        set_state(&mut doc, Status::Pending, None)?;
-                    }
-                    op.record(tx, &doc, "decision_answered", answer, payload)?
-                } else {
-                    return Ok(None);
-                };
-                bump(&mut doc, true);
-                tx.replace(id, versions, &doc)?;
-                Ok(Some(receipt(&doc, &activity)))
-            });
-            match change {
-                Ok(Some(change)) => result.push(change),
-                Ok(None) | Err(MatterError::Store(MatterStoreError::NotFound)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(result)
-    }
-
     pub fn answer_user_decision(
         &self,
-        supervisor: &SessionSupervisor,
+        _supervisor: &SessionSupervisor,
         scope: &str,
         operation: &str,
         id: &str,
         versions: impl Into<Option<MatterVersions>>,
         answer: Answer,
     ) -> Result<MatterCommit> {
-        validate_key(operation)?;
-        let versions = versions.into();
-        let fingerprint = answer.fingerprint(id, versions)?;
-        let (prior, decision) = self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            Ok((
-                read.replay(operation, &json!(["user", fingerprint]))?,
-                doc["needsYouDecision"].clone(),
-            ))
-        })?;
-        if let Some(prior) = prior {
-            return Ok(prior);
-        }
-        if decision["linkedCoordinationRequestId"] != answer.request_id {
-            return self.answer_decision(scope, operation, id, versions, answer);
-        }
-        if answer
-            .decision_revision
-            .is_some_and(|revision| decision["coordinationRevision"] != revision)
-        {
-            return Err(MatterError::Rejected("DECISION_CLOSED"));
-        }
-        let canonical = supervisor
-            .matter_coordination_decisions(scope)
-            .map_err(|error| MatterError::Rejected(error.code))?;
-        let receipt = canonical
-            .iter()
-            .find(|row| row["matterId"] == id && row["requestId"] == answer.request_id)
-            .map(|row| &row["receipt"]);
-        let receipt_id = if let Some(receipt) = receipt.filter(|receipt| receipt.is_object()) {
-            let same = receipt["inputId"] == operation
-                && receipt["chosenOption"]["id"].as_str() == answer.option_id.as_deref()
-                && receipt["freeText"].as_str() == answer.text.as_deref().map(str::trim);
-            if !same {
-                return Err(MatterError::Rejected("DECISION_CLOSED"));
-            }
-            receipt["receiptId"]
-                .as_str()
-                .ok_or_else(invalid)?
-                .to_owned()
-        } else {
-            self.read(scope, |read| {
-                let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
-                if let Some(versions) = versions {
-                    MatterWrite::verify(&doc, versions)?;
-                }
-                require_active(&doc)
-            })?;
-            let input = peer_protocol::SubmitCoordinationDecision {
-                workspace_id: scope.to_owned(),
-                request_id: answer.request_id.clone(),
-                expected_revision: decision["coordinationRevision"]
-                    .as_u64()
-                    .ok_or_else(invalid)?,
-                chosen_option_id: answer.option_id.clone(),
-                free_text: answer.text.clone(),
-                action_kind: peer_protocol::CoordinationDecisionAction::Answer,
-                actor_ref: "local-user".to_owned(),
-                input_id: operation.to_owned(),
-            };
-            supervisor
-                .submit_coordination_decision(input)
-                .map_err(|error| MatterError::Rejected(error.code))?
-                .receipt_id
-        };
-        self.reconcile_coordination(supervisor, scope)?;
-        let op = Operation {
-            scope,
-            id: operation,
-            actor: Actor::User,
-            memory_refs: &[],
-        };
-        self.mutate(&op, &fingerprint, |tx| {
-            let doc = tx.get(id)?;
-            Ok(json!({"ok":true,"version":VERSION,"workspaceId":scope,"matterId":id,
-                "number":doc["number"],"revision":doc["revision"],"briefRevision":doc["briefRevision"],
-                "status":doc["status"], "requestId":answer.request_id,"answerReceiptId":receipt_id,
-            }))
-        })
+        self.answer_decision(scope, operation, id, versions, answer)
     }
 }
 
@@ -2320,7 +1414,9 @@ mod fair_delivery_tests {
         }).unwrap();
         let before = service.get(scope, matter, &DetailPage::default()).unwrap();
         for _ in 0..2 {
-            service.reconcile_runs(host.supervisor(), scope).unwrap();
+            service
+                .reconcile_controls(host.supervisor(), scope)
+                .unwrap();
             let after = service.get(scope, matter, &DetailPage::default()).unwrap();
             assert_eq!(after["activities"], before["activities"]);
             assert_eq!(after["matter"]["activeRunId"], "run-c");

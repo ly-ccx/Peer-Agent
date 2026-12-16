@@ -932,16 +932,6 @@ impl MatterService {
                 bump(&mut doc, true);
                 tx.replace(id, versions, &doc)?;
             }
-            // Retire pending candidate reviews only. Owner replies and other
-            // thread messages retain their own delivery semantics.
-            for wake in tx.outbox(100)? {
-                if wake.matter_id == id && wake.kind == "wake_matter_thread"
-                    && wake.payload["status"] == "result_ready"
-                    && wake.payload["resultRevision"].is_string()
-                {
-                    tx.settle_superseded_wake(wake.id)?;
-                }
-            }
             receipt["eventId"] = doc["needsYouDecision"]["sourceEventId"].clone();
             receipt["seq"] = doc["latestSeq"].clone();
             receipt["revision"] = doc["revision"].clone();

@@ -179,7 +179,7 @@ impl MatterService {
             .ok_or_else(invalid)?
             .to_owned();
         let run_id = run_id_for(request.operation_id);
-        let session_id = format!("s-{run_id}");
+        let session_id = run_id.clone();
         let files = MatterFiles::new(&self.home);
         let spec = render_spec(&request, frozen.delivery());
         let written = files.write_spec(&matter_id, 1, &spec).map_err(file_error)?;
@@ -1049,21 +1049,6 @@ impl MatterService {
             return Err(MatterError::Rejected("MATTER_EVIDENCE_REQUIRED"));
         }
         let run_id = self.active_run_id(scope, id)?;
-        let cancelled_run = if outcome == "cancelled" {
-            run_id.as_deref().map(|rid| {
-                let meta = self.meta(id, rid);
-                let session_id = meta["sessionId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(rid)
-                    .to_owned();
-                let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
-                let epoch = meta["epoch"].as_u64().unwrap_or(0);
-                (rid, session_id, mode, epoch)
-            })
-        } else {
-            None
-        };
         let delivered = doc["status"] == "delivered" || doc["lifecycleState"] == "done";
         if delivered && !(matter_cancel && cleanup) {
             return Err(MatterError::Rejected("ALREADY_TERMINAL"));
@@ -1097,8 +1082,8 @@ impl MatterService {
                     doc.as_object_mut()
                         .ok_or_else(invalid)?
                         .remove("activeRunId");
-                    if let Some((run_id, session_id, mode, epoch)) = cancelled_run.as_ref() {
-                        link_cancelled_run(tx, id, session_id, *epoch, mode, run_id, summary)?;
+                    if let Some(active) = run_id.as_deref() {
+                        tx.detach_settled_run(id, active)?;
                     }
                 }
                 Ok(())
@@ -1250,7 +1235,7 @@ impl MatterService {
             self.release_active_lease(scope, id, Some(previous));
         }
         let run_id = format!("h{}", &crate::sha256_hex(operation.as_bytes())[..20]);
-        let session_id = format!("s-{run_id}");
+        let session_id = run_id.clone();
         let files = MatterFiles::new(&self.home);
         let written = files
             .write_run_brief(id, &run_id, brief)
@@ -2596,8 +2581,20 @@ impl MatterService {
             if doc["status"] != "delivered"
                 && doc["lifecycleState"] != "done"
                 && let Some(run_id) = self.active_run_id(scope, &id)?
+                && self.stop_active_run_if_live(
+                    supervisor,
+                    scope,
+                    &id,
+                    &run_id,
+                    summary,
+                    holds_lease,
+                )
+                && self.store.read(scope, |read| {
+                    read.ok_or(MatterStoreError::NotFound)?
+                        .reservation_cancelled_at(&id, &run_id, expected + 1)
+                })?
             {
-                self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
+                resolved["expectedRevision"] = json!(expected + 1);
             }
         }
         let retire_branch = fingerprint_override.as_ref().map(|_| force);
@@ -3023,7 +3020,11 @@ impl MatterService {
                     memory_refs: &[],
                 };
                 let activity = op.record(tx, doc, "status_changed", "", run.clone())?;
-                self.enqueue_run_failure_receipt(tx, scope, doc, &activity, plan, &run)?;
+                tx.notify_task(
+                    matter_id,
+                    &activity.activity_id,
+                    &json!({"reason":"dispatch_blocked"}),
+                )?;
             }
             Ok(())
         })?;
@@ -3242,7 +3243,7 @@ pub(crate) fn release_external_lease(
 }
 
 impl MatterService {
-    pub(super) fn close_external_session_meta(
+    pub(crate) fn close_external_session_meta(
         &self,
         matter: &str,
         session: &str,
@@ -3501,33 +3502,6 @@ impl MatterService {
             Ok(fence)
         })
     }
-}
-
-fn link_cancelled_run(
-    tx: &peer_store::matter::MatterWrite<'_>,
-    matter_id: &str,
-    session_id: &str,
-    epoch: u64,
-    mode: &str,
-    run_id: &str,
-    reason: &str,
-) -> Result<()> {
-    let mut run = match tx.run(matter_id, session_id, epoch) {
-        Ok(run) => run,
-        Err(MatterStoreError::NotFound) => {
-            run_document(mode, "cancelled", "cancelled", session_id, run_id)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if run["runId"].is_null() {
-        run["runId"] = json!(run_id);
-    }
-    run["state"] = json!("cancelled");
-    run["hostStatus"] = json!("cancelled");
-    run["endedAt"] = json!(now());
-    run["stopReason"] = json!(reason);
-    tx.link_run(matter_id, session_id, epoch, &run)?;
-    Ok(())
 }
 
 fn run_document(mode: &str, state: &str, host_status: &str, session: &str, run_id: &str) -> Value {
@@ -3885,7 +3859,7 @@ mod tests {
         let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-projection", "Short spec.\n");
         let matter = opened["matterId"].as_str().unwrap();
-        let session = format!("s-{}", opened["runId"].as_str().unwrap());
+        let session = opened["runId"].as_str().unwrap().to_owned();
         let mut run = run_document(
             "write",
             "running",

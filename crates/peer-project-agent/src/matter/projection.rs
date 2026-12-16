@@ -557,6 +557,7 @@ impl MatterService {
                 None
             };
             for run in &mut runs {
+                execution::retain_human_timeline_evidence(run);
                 project_run_host_status(&self.home, scope, run);
             }
             if offset == 0
@@ -955,6 +956,7 @@ impl MatterService {
             let mut runs = read.runs(id, 0, 8, false)?;
             let provenance = peer_store::ToolProvenance::new(&self.home);
             for run in &mut runs {
+                execution::retain_human_timeline_evidence(run);
                 project_run_host_status(&self.home, scope, run);
                 let indexed = run["planId"].as_str()
                     .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();

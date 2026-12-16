@@ -908,7 +908,7 @@ impl MatterRead<'_> {
     ) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
             "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2
-             AND (?3=0 OR state IN ('queued','running','waiting','stopping','unknown','blocked'))
+             AND (?3=0 OR state IN ('reserved','running','waiting','stopping','effect_unknown'))
              ORDER BY (?3<>0 AND state='blocked'), rowid DESC LIMIT ?4 OFFSET ?5",
         )?;
         documents(stmt.query_map(
@@ -1011,71 +1011,6 @@ impl MatterRead<'_> {
                 |row| row.get(0),
             )
             .optional()?)
-    }
-
-    const REVIEW_SQL: &'static str = "SELECT EXISTS(
-              SELECT 1 FROM matters m JOIN matter_runs r ON r.matter_id=m.matter_id AND r.scope=m.scope
-                AND r.rowid=(SELECT MAX(r2.rowid) FROM matter_runs r2
-                    WHERE r2.scope=m.scope AND r2.matter_id=m.matter_id)
-              WHERE m.scope=?1 AND m.status NOT IN ('delivered','cancelled')
-                AND r.session_id=json_extract(m.document,'$.activeRunId')
-                AND r.state='settled' AND json_extract(r.document,'$.hostStatus')='result_ready'
-                AND json_extract(r.document,'$.briefRevision')=m.brief_revision
-                AND EXISTS (
-                    SELECT 1 FROM matter_outbox o
-                    WHERE o.matter_id=m.matter_id AND o.kind='wake_matter_thread'
-                      AND o.state IN ('settled','unknown')
-                      AND json_extract(o.payload_json,'$.sessionId')=r.session_id
-                      AND json_extract(o.payload_json,'$.followUpEpoch')=r.follow_up_epoch
-                      AND json_extract(o.payload_json,'$.resultRevision')=json_extract(r.document,'$.resultRevision')
-                      AND (json_extract(m.document,'$.candidateReview.candidate.resultRevision')
-                           IS NOT json_extract(r.document,'$.resultRevision')
-                        OR json_extract(m.document,'$.candidateReview.phase')='reviewing'
-                        OR (json_extract(m.document,'$.needsYou')=1 AND
-                            json_extract(m.document,'$.candidateReview.phase') IS NOT 'needs_owner_decision')
-                        OR (o.state='unknown' AND json_extract(m.document,'$.candidateReview.phase')='awaiting_review'))
-                )
-            )";
-    pub fn has_unclassified_candidate_review(&self) -> MatterStoreResult<bool> {
-        Ok(self
-            .db
-            .query_row(Self::REVIEW_SQL, params![self.scope], |row| row.get(0))?)
-    }
-
-    pub fn candidate_wake(
-        &self,
-        matter: &str,
-        session: &str,
-        epoch: u64,
-        revision: &str,
-    ) -> MatterStoreResult<Option<(String, String, Value)>> {
-        let row: Option<(String, String, String)> = self
-            .db
-            .query_row(
-                "SELECT o.activity_id, o.state, o.payload_json FROM matter_outbox o
-             JOIN matters m USING (matter_id)
-             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind='wake_matter_thread'
-               AND json_extract(o.payload_json, '$.sessionId')=?3
-               AND json_extract(o.payload_json, '$.followUpEpoch')=?4
-               AND json_extract(o.payload_json, '$.resultRevision')=?5
-               AND json_extract(o.payload_json, '$.status') IN ('result_ready','verification_failed')
-             ORDER BY o.id DESC LIMIT 1",
-                params![self.scope, matter, session, epoch, revision],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        row.map(|(id, state, payload)| Ok((id, state, decode(&payload)?)))
-            .transpose()
-    }
-
-    pub fn has_candidate_review_receipt(&self, id: &str, receipt: &str) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM matter_outbox o JOIN matters m USING (matter_id)
-             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind GLOB 'emit_candidate_review_receipt:*'
-               AND json_extract(o.payload_json, '$.receiptId')=?3)",
-            params![self.scope, id, receipt],
-            |row| row.get(0),
-        )?)
     }
 
     pub fn dispatch_intent(
@@ -1373,10 +1308,10 @@ impl MatterWrite<'_> {
     ) -> MatterStoreResult<()> {
         self.db.execute(
             "UPDATE matter_run_leases SET state='released', updated_at=?1
-             WHERE matter_id=?2 AND run_id=?3 AND state IN ('active','expired')
+             WHERE matter_id=?2 AND state IN ('active','expired')
                AND follow_up_epoch=?5
                AND EXISTS (SELECT 1 FROM matter_runs
-                    WHERE scope=?4 AND matter_id=?2 AND session_id=?3
+                    WHERE run_id=matter_run_leases.run_id AND scope=?4 AND matter_id=?2 AND session_id=?3
                       AND epoch=?5 AND state='settled')",
             params![now_ms.to_string(), id, session, self.scope, epoch],
         )?;

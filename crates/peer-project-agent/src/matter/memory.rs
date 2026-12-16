@@ -266,6 +266,7 @@ pub(crate) fn legacy_ref(item: &crate::MemoryItem) -> Option<MemoryRef> {
 }
 
 impl MatterService {
+    #[cfg(test)]
     pub(super) fn store_candidate(
         &self,
         scope: &str,

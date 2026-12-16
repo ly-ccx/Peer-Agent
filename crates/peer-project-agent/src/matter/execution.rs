@@ -962,7 +962,13 @@ impl MatterService {
             let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
             }))?;
-            self.enqueue_run_failure_receipt(tx, scope, &doc, &confirmed, plan, run)?;
+            if run["state"] == "blocked" {
+                tx.notify_task(
+                    id,
+                    &confirmed.activity_id,
+                    &json!({"reason":"dispatch_blocked"}),
+                )?;
+            }
             let mut handoff = reservation.payload["runtimeHandoff"].clone();
             if handoff.is_object() {
                 handoff["runId"] = run["planId"].clone();

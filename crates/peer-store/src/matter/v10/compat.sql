@@ -22,13 +22,19 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
      WHEN r.contract_json->>'executionMode'='read_only_review' THEN 'read_only_review' ELSE 'read_only_research' END,
    '$.isolation',r.isolation,'$.deliveryContract',r.delivery_contract,
    '$.state',CASE r.state WHEN 'reserved' THEN 'queued' WHEN 'effect_unknown' THEN 'unknown'
-       WHEN 'settled' THEN coalesce(t.execution_outcome,'unknown') ELSE r.state END,
+       ELSE r.state END,
    '$.startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.started_at/1000.0,'unixepoch'),
    '$.endedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch'),
    '$.resultId',t.result_id,'$.resultRevision',t.result_id,'$.resultVersion',t.version,
    '$.resultAt',strftime('%Y-%m-%dT%H:%M:%fZ',t.ended_at/1000.0,'unixepoch'),
    '$.hostStatus',CASE WHEN t.execution_outcome='completed' AND t.verification_status IN ('blocked','rejected','infra_unavailable') THEN 'verification_failed'
      WHEN t.execution_outcome='completed' THEN 'result_ready' WHEN t.execution_outcome IS NOT NULL THEN t.execution_outcome
+     WHEN r.state='settled' AND r.started_at IS NULL THEN
+        (SELECT CASE WHEN c.receipt_json->>'$[1].kind'='LaunchFailed' THEN 'failed' ELSE 'cancelled' END FROM control_operations c
+         WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id)
+     WHEN r.state='running' AND (SELECT e.kind FROM matter_events e WHERE e.matter_id=r.matter_id
+       AND e.run_id=r.run_id AND e.kind IN ('submission','revision_request','run_started')
+       AND coalesce(e.payload_json->>'late',0)=0 ORDER BY e.seq DESC LIMIT 1)='submission' THEN 'result_ready'
      WHEN r.state='effect_unknown' THEN 'awaiting_outcome' ELSE coalesce(x.resource_json->>'hostStatus',r.state) END,
    '$.replyMessageId',CASE WHEN t.timeline_delivery_status='acked' AND EXISTS(SELECT 1 FROM message_index i WHERE i.message_id=t.finalization_reply_message_id) THEN t.finalization_reply_message_id END,
    '$.finalizationSummary',t.finalization_summary,'$.finalizationFailure',json(t.finalization_error_json),

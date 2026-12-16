@@ -792,9 +792,9 @@ impl NativeProjectHost {
         Ok(count)
     }
 
-    fn pump_matter(&self, workspace: &str, main: &str) {
+    fn pump_matter(&self, workspace: &str, _main: &str) {
         if let Ok(receipts) =
-            MatterService::new(&self.data_home).pump(&self.supervisor, workspace, main)
+            MatterService::new(&self.data_home).reconcile_controls(&self.supervisor, workspace)
         {
             self.publish_matter_changes(workspace, &receipts);
         }

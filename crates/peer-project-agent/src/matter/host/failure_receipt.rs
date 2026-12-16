@@ -185,56 +185,6 @@ impl MatterService {
         )?;
         Ok(())
     }
-
-    pub(super) fn deliver_run_failure_receipt(
-        &self,
-        scope: &str,
-        intent: &OutboxIntent,
-    ) -> Result<Option<Value>> {
-        let payload = &intent.payload;
-        let target = payload["targetConversationId"]
-            .as_str()
-            .ok_or_else(invalid)?;
-        let id = payload["receiptId"].as_str().ok_or_else(invalid)?;
-        let at = payload["createdAt"].as_str().ok_or_else(invalid)?;
-        let conversations = ConversationStore::new(&self.home);
-        let profile = crate::BotProfileStore::new(&self.home).read(scope);
-        let target_meta = conversations
-            .read_metadata(target)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            .metadata;
-        if !profile
-            .as_ref()
-            .filter(|p| p.is_active())
-            .zip(target_meta.as_ref())
-            .is_some_and(|(p, meta)| {
-                crate::runtime_binding::direct_conversation_owned(p, target, meta)
-            })
-        {
-            self.settle(scope, intent)?;
-            return Ok(None);
-        }
-        conversations
-            .append_message_idempotent(
-                target,
-                &json!({
-                    "id":id,
-                    "kind":"system_card",
-                    "role":"assistant",
-                    "card":"matter_run_failure",
-                    "content":"",
-                    "createdAt":at,
-                    "cards":[payload["card"]],
-                }),
-                at,
-                None,
-            )
-            .map_err(|_| MatterStoreError::Unavailable)?;
-        self.settle(scope, intent)?;
-        Ok(Some(
-            json!({"matterId":intent.matter_id,"revision":payload["matterRevision"]}),
-        ))
-    }
 }
 
 #[cfg(all(test, unix))]
