@@ -315,6 +315,14 @@ impl OfflineIsolation {
     }
 
     pub fn migrate(&self, src: &importer::SnapshotSource, now: i64) -> Result<Phase> {
+        self.migrate_with_resources(src, now, &[])
+    }
+    pub fn migrate_with_resources(
+        &self,
+        src: &importer::SnapshotSource,
+        now: i64,
+        proofs: &[super::LegacyResource],
+    ) -> Result<Phase> {
         let c = &self.cutover;
         if src
             .database
@@ -345,6 +353,7 @@ impl OfflineIsolation {
         {
             let mut kernel =
                 MatterKernelV10::open_guarded(&c.root, &c.candidate(), c._guard.try_clone()?)?;
+            kernel.import_resources(proofs)?;
             kernel.verify_and_mark(src, now)?;
         }
         checkpoint(&c.live(), false)?;

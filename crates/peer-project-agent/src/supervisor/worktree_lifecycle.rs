@@ -6,6 +6,7 @@ mod card;
 mod claims;
 mod delivery;
 mod gc;
+mod legacy;
 mod resources;
 pub(super) use resources::project_lifecycle;
 mod review;
@@ -262,9 +263,9 @@ impl SessionSupervisor {
             && matches!(plan["status"].as_str(), Some("failed" | "cancelled"))
             && session_execution_ended(plan)
             && self.native_worker_stop_confirmed(plan)?;
-        let interrupted = plan["status"] == "interrupted";
+        let interrupted = plan["status"] == "interrupted" || plan["legacyInterrupted"] == true;
         let stopped_interruption = interrupted
-            && origin["phase"] == "interrupted"
+            && (origin["phase"] == "interrupted" || plan["legacyInterrupted"] == true)
             && (pending || plan["runner"]["blockedReason"].is_null())
             && origin["runtimeOutcome"] != "unknown"
             && self.native_worker_stop_confirmed(plan)?;
@@ -683,14 +684,15 @@ impl SessionSupervisor {
         discard: bool,
         matter: Option<MatterCleanup<'_>>,
     ) -> Result<Option<Value>, ProjectError> {
-        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
-            return if matter.is_some() {
-                Ok(None)
-            } else {
-                Err(ProjectError::code("NOT_FOUND"))
-            };
+        let mut plan = match self.find_plan_by_session(workspace_id, session_id) {
+            Some(mut plan) => {
+                self.load_worktree_state(&mut plan)?;
+                plan
+            }
+            None if matter.is_some() => self.legacy_cleanup_projection(workspace_id, session_id)?,
+            None => return Err(ProjectError::code("NOT_FOUND")),
         };
-        self.load_worktree_state(&mut plan)?;
+        self.recheck_legacy_cleanup(&plan)?;
         self.authorize_plan(&plan)?;
         let retiring_branch = matter
             .as_ref()
@@ -825,7 +827,9 @@ impl SessionSupervisor {
                 &handle,
                 plan_id,
                 target.retire_branch,
-                target.directory_identity,
+                plan["legacyDirectoryIdentity"]
+                    .as_str()
+                    .or(target.directory_identity),
                 previous_tip,
                 None,
             )?
@@ -930,6 +934,7 @@ impl SessionSupervisor {
         if cleanup.force_target.is_some() {
             self.check_force_cleanup_target(handle)?;
         }
+        self.recheck_legacy_cleanup(plan)?;
         let result = self.worktrees.cleanup(handle, &cleanup);
         if result != Ok(true) {
             plan["worktreeCleanup"] = json!({"status":"reconciling", "reason":"worktree_cleanup_reconciliation_required", "updatedAt":now_iso()});

@@ -1,4 +1,5 @@
 //! Local offline installer. No RPC payload can select files, identities or owners.
+mod resources;
 use crate::{
     BotProfile, BotProfileStore, ProjectError,
     runtime_binding::{direct_conversation_owned, matter_conversation_owned},
@@ -195,7 +196,7 @@ fn collect(
     Ok(())
 }
 
-fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
+pub(crate) fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
     let home = offline.home();
     let profiles = BotProfileStore::new(home);
     let index = importer::conversation_index(home).map_err(invalid)?;
@@ -237,7 +238,8 @@ fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
 pub fn migrate(offline: &OfflineIsolation) -> Result<()> {
     let src = snapshot(offline)?;
     let now = chrono::Utc::now().timestamp_millis();
-    match offline.migrate(&src, now) {
+    let proofs = resources::collect_resources(offline, &src)?;
+    match offline.migrate_with_resources(&src, now, &proofs) {
         Ok(Phase::Installed) => (),
         Err(v10::Error::UnknownOutboxKind(_)) => {
             return Err(ProjectError::code("unknown_outbox_kind"));

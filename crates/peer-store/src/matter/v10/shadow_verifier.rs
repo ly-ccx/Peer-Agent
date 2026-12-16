@@ -80,7 +80,7 @@ impl MatterKernelV10 {
                 |sql: &str| -> rusqlite::Result<i64> { tx.query_row(sql, [&w], |r| r.get(0)) };
             let dispositions = pairs::<i64>(
                 tx,
-                "SELECT disposition,count(*) FROM legacy_map WHERE workspace_id=? GROUP BY disposition",
+                "SELECT disposition,count(*) FROM legacy_map WHERE workspace_id=? AND kind!='worktree_resource' GROUP BY disposition",
                 &w,
             )?;
             let n = |k: &str| dispositions.get(k).copied().unwrap_or(0);

@@ -33,6 +33,8 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
       AND c.receipt_json->>'$[0].version'=r.version-1) END,
    '$.hostStatus',CASE WHEN t.execution_outcome='completed' AND t.verification_status IN ('blocked','rejected','infra_unavailable') THEN 'verification_failed'
      WHEN t.execution_outcome='completed' THEN 'result_ready' WHEN t.execution_outcome IS NOT NULL THEN t.execution_outcome
+     WHEN r.state='settled' AND EXISTS(SELECT 1 FROM legacy_map l WHERE l.kind='run' AND l.workspace_id=r.scope AND l.new_id=r.run_id AND l.disposition='archive')
+       THEN (SELECT l.proof_json->>'terminal_status' FROM legacy_map l WHERE l.kind='worktree_resource' AND l.workspace_id=r.scope AND l.old_key=r.run_id)
      WHEN r.state='settled' AND r.started_at IS NULL THEN
         (SELECT CASE WHEN c.receipt_json->>'$[1].kind'='LaunchFailed' THEN 'failed' ELSE 'cancelled' END FROM control_operations c
          WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id)

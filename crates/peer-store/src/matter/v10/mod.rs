@@ -22,8 +22,10 @@ pub(super) use waits::suppress_wait_notices;
 pub use waits::{WaitLedger, WaitTransaction};
 mod bindings;
 mod continuation;
+mod legacy_resource;
 mod mailbox;
 mod maintenance;
+pub use legacy_resource::LegacyResource;
 mod memory;
 pub use memory::MemoryDelivery;
 mod results;
@@ -177,14 +179,23 @@ impl MatterKernelV10 {
         if !std::fs::symlink_metadata(root)?.is_dir() {
             return Err(Error::Invalid);
         }
+        // Local startup tasks can race the first schema commit. Serialize
+        // just initialization and header admission. The cross-process
+        // upgrade lock remains nonblocking and is never retried.
+        static INITIALIZING: std::sync::RwLock<()> = std::sync::RwLock::new(());
         if path.try_exists()? {
+            let _ready = INITIALIZING.read().map_err(|_| Error::Fenced)?;
             let admitted = super::MatterStore::new(data_home)
                 .admitted_path()
                 .map_err(|_| Error::Invalid)?;
             cutover::require_live_header(&admitted)?;
         } else {
-            let _exclusive = cutover::Cutover::acquire(root)?;
+            let _initializing = INITIALIZING.write().map_err(|_| Error::Fenced)?;
             if !path.try_exists()? {
+                let _exclusive = cutover::Cutover::acquire(root)?;
+                if path.try_exists()? {
+                    return Err(Error::Conflict);
+                }
                 cutover::clean(&path)?;
                 if root.join("cutover-manifest.json").try_exists()?
                     || root.join("v9.backup").try_exists()?

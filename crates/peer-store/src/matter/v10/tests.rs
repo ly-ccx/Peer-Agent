@@ -2547,3 +2547,29 @@ fn foreground_execution_is_private_fenced_and_scrubbed() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn racing_initial_open_shares_one_schema_and_excludes_offline_installer() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let ready = std::sync::Barrier::new(8);
+    let opened = std::thread::scope(|scope| {
+        let tasks = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    ready.wait();
+                    MatterKernelV10::service_guard(home.path())
+                })
+            })
+            .collect::<Vec<_>>();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let root = home.path().join("project-runtime");
+    assert!(cutover::Cutover::acquire(&root).is_err());
+    drop(opened);
+    let _exclusive = cutover::Cutover::acquire(&root)?;
+    assert!(MatterKernelV10::open_live(home.path()).is_err());
+    Ok(())
+}
