@@ -6,7 +6,7 @@ use crate::{
     is_uuid_v4, now_iso,
 };
 use peer_protocol::LocalAccessLevel;
-use peer_store::{NewProjectConversation, PolicyStore};
+use peer_store::PolicyStore;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -403,23 +403,7 @@ impl NativeProjectHost {
         let name = existing
             .as_ref()
             .map_or("Peer", |profile| &profile.display_name);
-        if !self.verify_global_conversation(&entry, &record.conversation_id)? {
-            lock.check_owned()?;
-            self.conversations().create_project_conversation(
-                &NewProjectConversation {
-                    id: Some(&record.conversation_id),
-                    title: name,
-                    workspace_id: &entry.workspace_id,
-                    workspace_path: Some(&entry.path),
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: &now_iso(),
-                },
-                None,
-                None,
-            )?;
-        }
+        self.verify_global_conversation(&entry, &record.conversation_id)?;
         lock.check_owned()?;
         policies.initialize(LocalAccessLevel::AskBeforeLocal, &now_iso(), None)?;
         #[cfg(test)]
@@ -461,7 +445,7 @@ impl NativeProjectHost {
     ) -> Result<bool, ProjectError> {
         let snapshot = self.conversations().read_index_snapshot()?;
         let Some(metadata) = snapshot.metadata(conversation_id) else {
-            return Ok(false);
+            return Ok(true);
         };
         if metadata["workspaceId"] != entry.workspace_id
             || metadata["role"] != "project_agent"
@@ -533,7 +517,7 @@ mod tests {
                     .list_all_metas_with_counts()
                     .unwrap()
                     .len(),
-                1,
+                0,
                 "{stage}"
             );
         }
@@ -620,7 +604,7 @@ mod tests {
                 .iter()
                 .filter(|row| row["workspaceId"] == observed.workspace_id)
                 .count(),
-            1
+            0
         );
     }
 

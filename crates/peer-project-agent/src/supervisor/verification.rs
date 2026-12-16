@@ -51,7 +51,7 @@ impl<F: Fn() -> bool> Drop for VerificationGuard<'_, F> {
     }
 }
 
-fn is_verifying_run(plan: &Value, run_id: &str) -> bool {
+pub(super) fn is_verifying_run(plan: &Value, run_id: &str) -> bool {
     plan["delegationOrigin"]["phase"] == "verifying" && current_verifier_run(plan) == Some(run_id)
 }
 

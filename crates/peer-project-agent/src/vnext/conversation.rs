@@ -9,7 +9,9 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     let entity = row["entityKind"].as_str()?;
     let purpose = row["purpose"].as_str()?;
     let mut out = match (entity, purpose) {
-        ("legacy", "history") | ("digest", "summary") => p["message"].clone(),
+        ("legacy", "history")
+        | ("digest", "summary")
+        | ("lifecycle", "welcome" | "readme" | "resume") => p["message"].clone(),
         ("input", "input") if p["message"].is_object() => p["message"].clone(),
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})

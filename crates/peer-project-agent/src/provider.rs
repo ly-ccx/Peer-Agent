@@ -2601,7 +2601,8 @@ fn spawn_from_args(
             ProjectError::new("invalid_input", format!("invalid successCriteria: {err}"))
         })?
     };
-    let anchor_text = supervisor.anchor_text_for_ids(&state.conversation_id, &anchors);
+    let anchor_text =
+        supervisor.anchor_text_for_ids(&state.workspace_id, &state.conversation_id, &anchors);
     let user_requested_manual = crate::acceptance::anchor_requests_review(&anchor_text);
     for c in &mut criteria {
         // Model-generated criteria must not invent human-blocking `manual` gates unless

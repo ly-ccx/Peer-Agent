@@ -300,13 +300,31 @@ pub(crate) fn spawn_readme_session(
     host.inputs()
         .mark_executed(workspace_id, &["auto-input".to_owned()], &[], true)
         .unwrap();
+    spawn_readme_at_anchor(
+        host,
+        workspace_id,
+        parent_id,
+        workspace_path,
+        worktree,
+        input_message_id("auto-input").unwrap(),
+    )
+}
+
+pub(crate) fn spawn_readme_at_anchor(
+    host: &NativeProjectHost,
+    workspace_id: &str,
+    parent_id: &str,
+    workspace_path: &std::path::Path,
+    worktree: bool,
+    anchor: String,
+) -> peer_project_agent::WorkSessionSummary {
     host.supervisor()
         .spawn_session(
             SpawnSessionRequest {
                 workspace_id: workspace_id.into(),
                 workspace_path: workspace_path.into(),
                 parent_conversation_id: parent_id.into(),
-                anchor_message_ids: vec![input_message_id("auto-input").unwrap()],
+                anchor_message_ids: vec![anchor],
                 input_id: "auto-input".into(),
                 surface: "desktop".into(),
                 title: "Check the readme".into(),

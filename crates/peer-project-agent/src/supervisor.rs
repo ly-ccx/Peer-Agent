@@ -1212,13 +1212,56 @@ impl SessionSupervisor {
 
     /// Reads the combined user message text for one or more anchor message IDs
     /// in a parent project-agent conversation.
+    fn registered_bot_parent(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<(String, String)>, ProjectError> {
+        let Some(profile) = self.profiles.read_strict(workspace)? else {
+            return Ok(None);
+        };
+        let Some(bot) = profile.registration_id.as_deref() else {
+            return Ok(None);
+        };
+        if !profile.is_active() {
+            return Err(ProjectError::code("BOT_NOT_BOUND"));
+        }
+        let logical = peer_store::matter::MatterStore::new(&self.data_home)
+            .read(workspace, |r| {
+                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .registered_logical(bot)
+            })
+            .map_err(|_| ProjectError::code("BOT_NOT_BOUND"))?;
+        Ok(Some((bot.to_owned(), logical)))
+    }
+
     pub(crate) fn anchor_text_for_ids(
         &self,
+        workspace: &str,
         parent_conv_id: &str,
         anchor_ids: &[String],
     ) -> String {
         if parent_conv_id.is_empty() || anchor_ids.is_empty() {
             return String::new();
+        }
+        match self.registered_bot_parent(workspace) {
+            Ok(Some((bot, l))) if l == parent_conv_id => {
+                let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                else {
+                    return String::new();
+                };
+                let Ok(snapshot) = k.interaction_snapshot(workspace, &bot, &l, None) else {
+                    return String::new();
+                };
+                return anchor_ids
+                    .iter()
+                    .filter_map(|id| snapshot.message(id).ok())
+                    .filter_map(|row| crate::vnext::conversation::message(workspace, row))
+                    .filter_map(|m| m["content"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            Err(_) => return String::new(),
+            _ => {}
         }
         let Ok(msgs) = crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
         else {
@@ -1266,25 +1309,12 @@ impl SessionSupervisor {
         if ids.is_empty() {
             return String::new();
         }
+        let workspace = origin["workspaceId"].as_str().unwrap_or("");
+        if !matches!(self.registered_bot_parent(workspace), Ok(None)) {
+            return self.anchor_text_for_ids(workspace, parent_conv_id, &ids);
+        }
         if let Some(cache) = parent_anchors {
             let map = cache.entry(parent_conv_id.to_owned()).or_insert_with(|| {
-                let workspace = origin["workspaceId"].as_str().unwrap_or("");
-                if self
-                    .profiles
-                    .read(workspace)
-                    .filter(BotProfile::is_active)
-                    .is_some_and(|profile| {
-                        profile.agent_conversation_id.as_deref() == Some(parent_conv_id)
-                    })
-                    && let Ok(reader) = self.conversations.interaction_reader(
-                        workspace,
-                        parent_conv_id,
-                        crate::bot_interactions::project,
-                    )
-                    && let Ok(anchors) = reader.anchor_texts()
-                {
-                    return anchors;
-                }
                 crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
                     .ok()
                     .map(|msgs| {
@@ -1304,7 +1334,7 @@ impl SessionSupervisor {
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
-            self.anchor_text_for_ids(parent_conv_id, &ids)
+            self.anchor_text_for_ids(workspace, parent_conv_id, &ids)
         }
     }
 
@@ -2624,6 +2654,31 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        let mut req = req;
+        if let Some((_, l)) = self.registered_bot_parent(&req.workspace_id)? {
+            let profile = self
+                .profiles
+                .read(&req.workspace_id)
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            if req.parent_conversation_id == l
+                || Some(&req.parent_conversation_id) == profile.agent_conversation_id.as_ref()
+            {
+                req.parent_conversation_id = l;
+            } else if self
+                .conversations
+                .read_metadata(&req.parent_conversation_id)?
+                .metadata
+                .is_none_or(|m| {
+                    m["workspaceId"] != req.workspace_id
+                        || !matches!(
+                            m["role"].as_str(),
+                            Some("work_session" | "group_speaker" | "routine_run" | "bus_delivery")
+                        )
+                })
+            {
+                return Err(ProjectError::code("OUT_OF_SCOPE"));
+            }
+        }
         self.spawn_session_impl(req, None, None, None, None, handoff)
     }
 

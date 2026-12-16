@@ -645,7 +645,7 @@ impl MatterKernelV10 {
             };
             if wanted.is_none_or(|v| v == id)
                 && m["question"].is_object()
-                && matches!(kind.as_str(), "legacy" | "attempt" | "digest")
+                && matches!(kind.as_str(), "legacy" | "attempt" | "digest" | "lifecycle")
             {
                 let original = m["id"].as_str().unwrap_or(&id);
                 if targets.contains(&(String::new(),id.clone())) || targets.contains(&(source.to_owned(),original.to_owned())) || tx.prepare("SELECT 1 FROM foreground_answers WHERE logical_conversation_id=? AND question_id=?")?.exists(params![l,id])? {

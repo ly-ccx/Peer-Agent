@@ -30,6 +30,7 @@ fn shadow_directory_catalog_and_registry() {
             uuid::Uuid::new_v4().to_string()
         };
         let id = format!("c{i}");
+        profile.registration_id = Some(uuid::Uuid::new_v4().to_string());
         profile.agent_conversation_id = Some(id.clone());
         profile.display_name = format!("Bot {i}");
         if i == 0 {
@@ -42,7 +43,7 @@ fn shadow_directory_catalog_and_registry() {
         writeln!(
             &mut index,
             "{}",
-            json!({"id":id,"messageCount":120,"contentRevision":120})
+            json!({"id":id,"workspaceId":profile.workspace_id,"role":"project_agent","mode":"project_agent","messageCount":120,"contentRevision":120})
         )
         .unwrap();
         let mut body = String::new();
@@ -63,6 +64,7 @@ fn shadow_directory_catalog_and_registry() {
         json!({"schemaVersion":1,"projects":entries}).to_string(),
     )
     .unwrap();
+    let (_, _, question) = super::tests::import_history(root, &seed);
     let sessions = HashMap::new();
     let full = || directory.project_rows_with_history(&sessions, |_, _| {});
     let fast = || directory.project_rows(&sessions);
@@ -75,7 +77,12 @@ fn shadow_directory_catalog_and_registry() {
     let first = fast();
     let cold = t.elapsed();
     assert_eq!(first, oracle);
-    assert_eq!(DIRECTORY_BODY_ROWS.get(), 24000);
+    assert_eq!(DIRECTORY_BODY_ROWS.get(), 0);
+    assert!(
+        first
+            .iter()
+            .any(|row| row.item.preview.contains("bot 3 reply 119"))
+    );
     // Independent catalog passes must not age or evict these verified histories.
     let other_home = tempfile::tempdir().unwrap();
     let other = BotDirectory::new(other_home.path());
@@ -120,12 +127,22 @@ fn shadow_directory_catalog_and_registry() {
     .unwrap();
     DIRECTORY_BODY_ROWS.set(0);
     let revised = fast();
-    assert_eq!(DIRECTORY_BODY_ROWS.get(), 120);
-    assert_eq!(revised, full());
+    assert_eq!(DIRECTORY_BODY_ROWS.get(), 0);
+    assert_eq!(
+        revised, oracle,
+        "physical logs no longer supply the live preview"
+    );
+    let w = entries[3]["workspaceId"].as_str().unwrap();
+    let bot = directory.profiles.read(w).unwrap().registration_id.unwrap();
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(root).unwrap();
+    let l = k.logical_for_bot(w, &bot).unwrap().unwrap();
+    super::tests::append_digest(root, w, &bot, &l);
+    let updated = fast();
+    assert_eq!(updated, full());
     assert!(
-        revised
+        updated
             .iter()
-            .any(|row| row.item.preview.contains("reply NEW"))
+            .any(|row| row.item.preview.contains("Second reply"))
     );
     let request = crate::SubmitInputRequest {
         workspace_id: &seed,
@@ -137,12 +154,15 @@ fn shadow_directory_catalog_and_registry() {
         task_refs: vec![],
         attachment_refs: vec![],
         attachments: vec![],
-        answer_to: Some("card:question:reply:m119".into()),
+        answer_to: Some(format!("card:question:reply:{question}")),
         history_ref: None,
         history_snapshot_id: None,
         history_confirmed: None,
     };
-    InputQueue::new(root).submit_input(&request).unwrap();
+    crate::NativeProjectHost::new(root, "test", None)
+        .unwrap()
+        .submit_user_input_full(&request)
+        .unwrap();
     let with_answer = fast();
     assert_eq!(with_answer, full());
     assert_eq!(

@@ -209,12 +209,23 @@ impl NativeConversationRuntime {
             .await
             .ok_or(HostError("native_recorder_unavailable"))?;
         let store = ConversationStore::new(&self.home);
-        let bot_meta = store
-            .read_metadata(&bot.conversation_id)?
-            .metadata
+        let bot_meta = match peer_store::PolicyStore::new(&self.home)
+            .registered_bot_metadata(options.workspace_id, &bot.conversation_id)?
+        {
+            Some(meta) => meta,
+            None => store
+                .read_metadata(&bot.conversation_id)?
+                .metadata
+                .ok_or(HostError("conversation_unavailable"))?,
+        };
+        let bot_parent = bot_meta["id"]
+            .as_str()
             .ok_or(HostError("conversation_unavailable"))?;
         let (store, meta) = if let Some(session) = &self.foreground {
-            if external_worker.is_some() || recovery.is_some() {
+            if external_worker.is_some()
+                || recovery.is_some()
+                || bot_parent != options.conversation_id
+            {
                 return Err(scope_mismatch());
             }
             session.bind(
@@ -396,7 +407,7 @@ impl NativeConversationRuntime {
                 &expected,
                 &intent,
                 options.workspace_id,
-                &bot.conversation_id,
+                bot_parent,
                 recovery.as_ref().map(|proof| &proof.stopped),
             )
         };

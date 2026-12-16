@@ -251,3 +251,19 @@ impl MatterKernelV10 {
             params![w,b,l],|r|Ok(QueueDepth{queued:r.get(0)?,executing:r.get(1)?,latest:r.get(2)?,terminal:r.get(3)?})).map_err(Into::into)
     }
 }
+
+impl MatterKernelV10 {
+    pub fn pending_foreground_count(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        matter: Option<&str>,
+    ) -> Result<usize> {
+        Ok(self.db.query_row("SELECT count(*) FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+            JOIN timeline_outbox t ON t.target_logical_conversation_id=c.logical_conversation_id AND t.deterministic_message_id=a.input_ref
+            WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_kind='foreground'
+            AND a.state IN ('queued','preparing','running') AND t.entity_kind='input' AND (t.payload_json->>'matterId') IS ?",
+            params![w,bot,l,matter],|r|r.get(0))?)
+    }
+}

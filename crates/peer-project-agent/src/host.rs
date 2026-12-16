@@ -423,7 +423,7 @@ impl NativeProjectHost {
                 workspace_id: workspace,
                 workspace_path: Some(&registered.path),
                 role,
-                parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                parent_conversation_id: Some(&self.logical_main(&profile)?),
                 mode: "project_agent",
                 created_at: &at,
             },
@@ -732,29 +732,12 @@ impl NativeProjectHost {
             .and_then(|n| n.to_str())
             .unwrap_or("Project");
         let name = display_name.unwrap_or(default_name);
-        let at = now_iso();
-        let conv = self.conversations.create_project_conversation(
-            &NewProjectConversation {
-                id: None,
-                title: name,
-                workspace_id: &entry.workspace_id,
-                workspace_path: Some(&entry.path),
-                role: "project_agent",
-                parent_conversation_id: None,
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )?;
-        let conv_id = conv["id"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?;
+        let locator = uuid::Uuid::new_v4().to_string();
         let (profile, _) = self.profiles.create(&CreateBotProfile {
             workspace_id: &entry.workspace_id,
             display_name: name,
             managed: false,
-            agent_conversation_id: conv_id,
+            agent_conversation_id: &locator,
             avatar_salt: "",
         })?;
         let profile = self.bind_logical_bot(profile)?;
@@ -897,6 +880,8 @@ impl NativeProjectHost {
                 .data_home
                 .join("conversations")
                 .join(format!("{lock_id}.bot-turn"));
+            fs::create_dir_all(self.data_home.join("conversations"))
+                .map_err(|_| ProjectError::code("STORE_LOCK_UNAVAILABLE"))?;
             match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
                 Ok(lock) => Some(lock),
                 Err(StoreError::LockBusy) => return Ok(None),
@@ -1434,42 +1419,25 @@ impl NativeProjectHost {
         if active_matters.is_empty() {
             return 0;
         }
-        let Some(main_id) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
-        else {
-            return 0;
-        };
-        let mut preempted = 0;
-        for matter_id in active_matters {
-            if matter_id != main_id
-                && self
-                    .inputs
-                    .has_pending_for_conversation(workspace_id, &main_id, &matter_id)
-                && self.preempt_candidate_review(workspace_id, &matter_id)
-            {
-                preempted += 1;
-            }
-        }
-        preempted
+        active_matters
+            .iter()
+            .filter(|id| {
+                self.has_pending_input_for_matter(workspace_id, id)
+                    && self.preempt_candidate_review(workspace_id, id)
+            })
+            .count()
     }
 
     pub fn has_pending_input_for_matter(&self, workspace_id: &str, matter_id: &str) -> bool {
-        let Some(main_id) = self
-            .profiles
+        self.profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
-        else {
-            return false;
-        };
-        if matter_id == main_id {
-            return false;
-        }
-        self.inputs
-            .has_pending_for_conversation(workspace_id, &main_id, matter_id)
+            .and_then(|p| foreground::Foreground::open(self, &p).ok())
+            .is_some_and(|fg| {
+                fg.kernel
+                    .pending_foreground_count(workspace_id, &fg.bot, &fg.logical, Some(matter_id))
+                    .is_ok_and(|n| n > 0)
+            })
     }
 
     /// Cancel one specific active concurrent candidate review (for explicit user stop)
@@ -1737,22 +1705,21 @@ impl NativeProjectHost {
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Option<InputDeliveryBlocker> {
-        let parent = self.profiles.read(workspace_id)?.agent_conversation_id?;
-        let key = Self::thread_hold_key(workspace_id, &parent, thread.conversation(&parent));
-        let hold = self.failure_hold(&key)?;
+        if !thread.is_main() {
+            return None;
+        }
+        let fg = foreground::Foreground::open(self, &self.profiles.read(workspace_id)?).ok()?;
+        let hold = self.failure_hold(workspace_id)?;
         let code = match hold.reason.as_str() {
             "usage_limit" => "MODEL_USAGE_LIMIT",
             "circuit_open" => "MODEL_CIRCUIT_OPEN",
             "auth_rejected" => "MODEL_AUTH_REJECTED",
             _ => return None,
         };
-        let count = self
-            .inputs
-            .pending_execution(workspace_id)
-            .ok()?
-            .iter()
-            .filter(|input| &input.thread_target == thread)
-            .count();
+        let count = fg
+            .kernel
+            .pending_foreground_count(workspace_id, &fg.bot, &fg.logical, None)
+            .ok()?;
         if count == 0 {
             return None;
         }
@@ -2820,44 +2787,14 @@ impl NativeProjectHost {
             .iter()
             .all(|n| n.trim().is_empty() || n.trim().starts_with('.'));
 
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         let at = now_iso();
 
         if is_blank {
-            match self.conversations.read_metadata(&conv_id) {
-                Ok(snap) if snap.metadata.is_some() => {}
-                Ok(_) | Err(StoreError::NotFound) => {
-                    self.conversations.create_project_conversation(
-                        &NewProjectConversation {
-                            id: Some(&conv_id),
-                            title: &profile.display_name,
-                            workspace_id,
-                            workspace_path: Some(&ws_entry.path),
-                            role: "project_agent",
-                            parent_conversation_id: None,
-                            mode: "project_agent",
-                            created_at: &at,
-                        },
-                        None,
-                        None,
-                    )?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-            self.conversations.append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": format!("assistant-{}", uuid::Uuid::new_v4()),
-                    "role": "assistant",
-                            "kind": "agent_reply",
-                    "content": RESPONSIBILITY_QUESTION,
-                    "createdAt": at,
-                }),
-                &at,
-                None,
+            self.lifecycle_anchor(
+                &profile,
+                peer_store::matter::v10::LifecycleAnchor::Welcome,
+                RESPONSIBILITY_QUESTION,
             )?;
             profile.familiarize = Some(json!({
                 "kind": "blank",
@@ -3379,10 +3316,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -3712,9 +3646,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("interactive_scope_denied"))?;
-        if profile.agent_conversation_id.as_deref()
-            != Some(reference.owner.conversation_id.as_str())
-        {
+        if self.logical_main(&profile)? != reference.owner.conversation_id {
             return Err(ProjectError::code("interactive_scope_denied"));
         }
         read_interactive_result(&self.data_home, &reference)
@@ -3738,6 +3670,23 @@ impl NativeProjectHost {
         self.read_interactive_result_summary(workspace_id, locator)
     }
 
+    fn search_messages(&self, w: &str, out: &mut Vec<(String, Value)>) -> Result<(), ProjectError> {
+        let Some(p) = self.profiles.read(w).filter(BotProfile::is_active) else {
+            return Ok(());
+        };
+        let fg = foreground::Foreground::open(self, &p)?;
+        let mut snap = fg
+            .kernel
+            .interaction_snapshot(w, &fg.bot, &fg.logical, None)
+            .map_err(foreground::error)?;
+        while let Some(row) = snap.previous_raw().map_err(foreground::error)? {
+            if let Some(m) = crate::vnext::conversation::message(w, row) {
+                out.push((w.to_owned(), m));
+            }
+        }
+        Ok(())
+    }
+
     pub fn search_workspace(
         &self,
         workspace_id: &str,
@@ -3745,17 +3694,7 @@ impl NativeProjectHost {
         limit: usize,
     ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
         let mut msg_storage: Vec<(String, Value)> = Vec::new();
-        if let Some(conv_id) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|p| p.agent_conversation_id)
-            && let Ok(msgs) = crate::read_full_conversation_messages(&self.conversations, &conv_id)
-        {
-            for m in msgs {
-                msg_storage.push((workspace_id.to_owned(), m));
-            }
-        }
+        self.search_messages(workspace_id, &mut msg_storage)?;
         let msg_refs: Vec<(&str, &Value)> =
             msg_storage.iter().map(|(ws, m)| (ws.as_str(), m)).collect();
         let tasks: Vec<Value> = self
@@ -3793,14 +3732,7 @@ impl NativeProjectHost {
             let Some(ws_id) = bot["workspaceId"].as_str() else {
                 continue;
             };
-            if let Some(conv_id) = bot["profile"]["agentConversationId"].as_str()
-                && let Ok(msgs) =
-                    crate::read_full_conversation_messages(&self.conversations, conv_id)
-            {
-                for m in msgs {
-                    msg_storage.push((ws_id.to_owned(), m));
-                }
-            }
+            self.search_messages(ws_id, &mut msg_storage)?;
             for s in self.supervisor.list_sessions(ws_id) {
                 if let Ok(v) = serde_json::to_value(s) {
                     tasks.push(v);
@@ -3830,55 +3762,31 @@ impl NativeProjectHost {
         }
     }
 
-    fn ensure_bot_anchor_message(
+    fn lifecycle_anchor(
         &self,
-        conv_id: &str,
-        workspace_id: &str,
-        ws_path: &str,
-        display_name: &str,
-        anchor_id: &str,
-        content: &str,
-    ) -> Result<(), ProjectError> {
-        let at = now_iso();
-        let exists = match self
-            .conversations
-            .read_committed_message(conv_id, anchor_id)
-        {
-            Ok(snapshot) => !snapshot.history.messages.is_empty(),
-            Err(StoreError::NotFound) => {
-                self.conversations.create_project_conversation(
-                    &NewProjectConversation {
-                        id: Some(conv_id),
-                        title: display_name,
-                        workspace_id,
-                        workspace_path: Some(ws_path),
-                        role: "project_agent",
-                        parent_conversation_id: None,
-                        mode: "project_agent",
-                        created_at: &at,
-                    },
-                    None,
-                    None,
-                )?;
-                false
+        profile: &BotProfile,
+        anchor: peer_store::matter::v10::LifecycleAnchor,
+        text: &str,
+    ) -> Result<String, ProjectError> {
+        let mut fg = foreground::Foreground::open(self, profile)?;
+        let f = fg.fence(self, &profile.workspace_id)?;
+        let id = fg
+            .kernel
+            .lifecycle_anchor(f, &fg.bot, &fg.logical, anchor, text)
+            .map_err(foreground::error)?;
+        for _ in 0..64 {
+            let Some(next) = fg
+                .kernel
+                .commit_next_timeline_item(f, &fg.logical)
+                .map_err(foreground::error)?
+            else {
+                break;
+            };
+            if next == id {
+                break;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if !exists {
-            self.conversations.append_message_idempotent(
-                conv_id,
-                &json!({
-                    "id": anchor_id,
-                    "role": "user",
-                    "kind": "user_input",
-                    "content": content,
-                    "createdAt": at,
-                }),
-                &at,
-                None,
-            )?;
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Ensure an active Bot profile & `project_agent` conversation exist for an already registered workspace.
@@ -3937,29 +3845,12 @@ impl NativeProjectHost {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_name);
-        let at = now_iso();
-        let conv = self.conversations.create_project_conversation(
-            &NewProjectConversation {
-                id: None,
-                title: name,
-                workspace_id,
-                workspace_path: Some(&entry.path),
-                role: "project_agent",
-                parent_conversation_id: None,
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )?;
-        let conv_id = conv["id"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?;
+        let locator = uuid::Uuid::new_v4().to_string();
         let (profile, created) = self.profiles.create(&CreateBotProfile {
             workspace_id,
             display_name: name,
             managed,
-            agent_conversation_id: conv_id,
+            agent_conversation_id: &locator,
             avatar_salt: "",
         })?;
         let _ = PolicyStore::new(&self.data_home);
@@ -3989,10 +3880,7 @@ impl NativeProjectHost {
         if offer["accepted"] == true {
             return Ok(json!({ "ok": true, "reused": true, "profile": profile }));
         }
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         let ws_entry = self
             .registry
             .get(workspace_id)?
@@ -4025,13 +3913,9 @@ impl NativeProjectHost {
             },
         ]
         .join("\n");
-        let anchor_id = format!("lifecycle-readme-{workspace_id}");
-        self.ensure_bot_anchor_message(
-            &conv_id,
-            workspace_id,
-            &ws_entry.path,
-            display_name,
-            &anchor_id,
+        let anchor_id = self.lifecycle_anchor(
+            &profile,
+            peer_store::matter::v10::LifecycleAnchor::Readme,
             &brief,
         )?;
         let summary = self.supervisor.spawn_session(
@@ -4408,10 +4292,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
+        let conv_id = self.logical_main(&profile)?;
         if !self.holds_lease(workspace_id) {
             return Err(ProjectError::code("AGENT_OFFLINE"));
         }
@@ -4432,7 +4313,21 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("OUT_OF_SCOPE"));
         }
-        let anchor_id = format!("resume:{session_id}:{request_id}");
+        let anchor = peer_store::matter::v10::LifecycleAnchor::Resume {
+            session: session_id,
+            request: request_id,
+        };
+        let anchor_id = peer_store::matter::v10::deterministic_message_id(
+            workspace_id,
+            profile
+                .registration_id
+                .as_deref()
+                .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?,
+            &conv_id,
+            "lifecycle",
+            &crate::sha256_json(&json!([conv_id, session_id, request_id])),
+            "resume",
+        );
         if plan["delegationOrigin"]["lastResumeAnchorMessageId"].as_str() == Some(&anchor_id) {
             let projected = get_session_projected(&self.data_home, session_id, Some("report"))
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
@@ -4447,19 +4342,8 @@ impl NativeProjectHost {
         if !matches!(summary.status.as_str(), "paused" | "superseded") {
             return Err(ProjectError::code("NOT_PAUSED"));
         }
-        let ws_path = self
-            .registry
-            .get(workspace_id)?
-            .map(|e| e.path)
-            .unwrap_or_default();
-        self.ensure_bot_anchor_message(
-            &conv_id,
-            workspace_id,
-            &ws_path,
-            &profile.display_name,
-            &anchor_id,
-            &format!("恢复任务「{}」", summary.title),
-        )?;
+        let anchor_id =
+            self.lifecycle_anchor(&profile, anchor, &format!("恢复任务「{}」", summary.title))?;
         if !self.holds_lease(workspace_id) {
             return Err(ProjectError::code("AGENT_OFFLINE"));
         }
@@ -4941,6 +4825,13 @@ mod tests {
         assert!(sessions[0].read_only);
 
         let prof = host.profiles().read(&entry.workspace_id).unwrap();
+        let l = host.logical_main(&prof).unwrap();
+        let worker = host
+            .supervisor()
+            .find_plan_by_session(&entry.workspace_id, &session_id)
+            .unwrap();
+        assert_eq!(worker["delegationOrigin"]["parentConversationId"], l);
+        assert_ne!(worker["conversationId"], l);
         let fam = prof.familiarize.expect("familiarize persisted");
         assert_eq!(fam["kind"], "research");
         assert_eq!(fam["dispatched"], true);
@@ -4998,6 +4889,32 @@ mod tests {
         );
 
         let prof = host.profiles().read(&entry.workspace_id).unwrap();
+        let l = host.logical_main(&prof).unwrap();
+        assert!(
+            host.start_familiarize(&entry.workspace_id, json!({}))
+                .unwrap()
+                .reused
+        );
+        for id in [&l, prof.agent_conversation_id.as_ref().unwrap()] {
+            assert!(
+                !data_dir
+                    .path()
+                    .join("conversations")
+                    .join(format!("{id}.jsonl"))
+                    .exists()
+            );
+        }
+        assert!(
+            host.conversations()
+                .list_all_metas_with_counts()
+                .unwrap()
+                .is_empty()
+        );
+        let db =
+            rusqlite::Connection::open(data_dir.path().join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM timeline_outbox WHERE target_logical_conversation_id=? AND entity_kind='lifecycle' AND purpose='welcome'",[&l],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT (SELECT count(*) FROM turn_attempts)+(SELECT count(*) FROM input_admissions)",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(prof.familiarize.unwrap()["kind"], "blank");
     }
 

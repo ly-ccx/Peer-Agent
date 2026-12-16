@@ -19,6 +19,9 @@ pub struct WorkerLaunch {
     checkpoint_version: i64,
 }
 impl MatterRead<'_> {
+    pub fn registered_logical(&self, bot: &str) -> Stored<String> {
+        Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?",params![self.scope,bot],|r|r.get(0))?)
+    }
     pub fn is_registered_parent(&self, bot: &str, parent: &str) -> Stored<bool> {
         Ok(self.db.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![self.scope,bot,parent])?)
     }

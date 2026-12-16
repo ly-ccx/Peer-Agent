@@ -280,3 +280,52 @@ fn proven_rejection(tx: &Connection, c: ForegroundExecution, tool_count: usize) 
     }
     Ok(seen.len() == tool_count)
 }
+
+#[derive(Clone, Copy)]
+pub enum LifecycleAnchor<'a> {
+    Welcome,
+    Readme,
+    Resume { session: &'a str, request: &'a str },
+}
+
+impl MatterKernelV10 {
+    pub fn lifecycle_anchor(
+        &mut self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        anchor: LifecycleAnchor,
+        text: &str,
+    ) -> Result<String> {
+        if text.trim().is_empty() || text.len() > 200_000 {
+            return Err(Error::Invalid);
+        }
+        let (purpose, entity) = match anchor {
+            LifecycleAnchor::Welcome => ("welcome", l.to_owned()),
+            LifecycleAnchor::Readme => ("readme", l.to_owned()),
+            LifecycleAnchor::Resume { session, request }
+                if !session.is_empty() && !request.is_empty() =>
+            {
+                ("resume", hash(&serde_json::to_vec(&(l, session, request))?))
+            }
+            _ => return Err(Error::Invalid),
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        foreground::head(&tx, f.workspace, bot, l)?;
+        let id = deterministic_message_id(f.workspace, bot, l, "lifecycle", &entity, purpose);
+        if let Some((raw,digest))=tx.query_row("SELECT payload_json,payload_digest FROM timeline_outbox WHERE deterministic_message_id=? AND target_logical_conversation_id=?",params![id,l],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
+            if hash(raw.as_bytes())!=digest{return Err(Error::DigestConflict)}
+            if serde_json::from_str::<Value>(&raw)?["text"]!=text{return Err(Error::OperationConflict)}
+        }else{
+            let at=crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?;
+            let msg=json!({"id":id,"kind":if purpose=="welcome" {"agent_reply"}else{"system_card"},
+                "role":"assistant","content":text,"createdAt":at,"meta":{"lifecycle":purpose}});
+            v10_timeline::enqueue(&tx,f,l,"lifecycle",&entity,purpose,&json!({"message":msg,"text":text,"createdAt":at}))?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+}

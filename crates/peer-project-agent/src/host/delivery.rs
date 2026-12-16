@@ -270,7 +270,7 @@ mod tests {
     use crate::{
         provider::{ReplyOrigin, TurnExecutionState, commit_composed_reply},
         test_model::{
-            AutoAllowPermission, mock_model, spawn_autonomy_fixture, sse_text, sse_tool_call,
+            AutoAllowPermission, mock_model, spawn_readme_at_anchor, sse_text, sse_tool_call,
             start_mock_server,
         },
     };
@@ -287,9 +287,59 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Settlement"))
             .unwrap();
         let ws = entry.workspace_id;
-        let conv = profile.agent_conversation_id.unwrap();
+        let conv = host.logical_main(&profile).unwrap();
         host.ensure_lease(&ws).unwrap();
-        let child = spawn_autonomy_fixture(&host, &ws, &conv, workspace.path());
+        use peer_store::matter::v10 as db;
+        host.submit_user_input(&ws, "auto-input", "Check the project readme.", None)
+            .unwrap();
+        let mut fg = foreground::Foreground::open(&host, &profile).unwrap();
+        let fence = fg.fence(&host, &ws).unwrap();
+        let mut claim = fg
+            .kernel
+            .claim_next_due_input(
+                db::Operation {
+                    fence,
+                    key: "claim",
+                },
+                &conv,
+                fence.now + 120000,
+            )
+            .unwrap()
+            .unwrap();
+        let turn = "settlement-write";
+        fg.kernel
+            .transition_attempt(
+                db::Operation {
+                    fence,
+                    key: "start",
+                },
+                &claim.attempt_id,
+                claim.version,
+                db::Transition::Running(turn),
+            )
+            .unwrap();
+        claim.version += 1;
+        let logical = crate::runner::logical::LogicalTurn::for_input(
+            home.path(),
+            &crate::runner::LogicalInputTurn {
+                fence,
+                bot: &fg.bot,
+                logical: &conv,
+                claim: &claim,
+                turn,
+                worker_selection: json!({}),
+            },
+            fg.head.generation,
+        )
+        .unwrap();
+        let child = spawn_readme_at_anchor(
+            &host,
+            &ws,
+            &conv,
+            workspace.path(),
+            false,
+            claim.input_ref.clone(),
+        );
         host.supervisor.promote_queued(&ws, true).unwrap();
         let server = start_mock_server(vec![
             Box::new(|_| sse_tool_call("read", "read_file", &json!({"path": "readme.md"}))),
@@ -311,7 +361,8 @@ mod tests {
         let mut state = TurnExecutionState {
             workspace_id: ws.clone(),
             conversation_id: conv.clone(),
-            turn_id: "settlement-write".into(),
+            turn_id: turn.into(),
+            logical: Some(logical),
             kind: "user".to_owned(),
             holds_lease: true,
             current_input_anchors: child.anchor_message_ids.clone(),
@@ -338,7 +389,38 @@ mod tests {
         .unwrap();
         assert_eq!(reply["ok"], true);
         assert!(host.supervisor.read_plan(&child.plan_id).unwrap()["resultAcceptance"].is_null());
-        let history = crate::read_full_conversation_messages(&host.conversations, &conv).unwrap();
+        fg.kernel
+            .finish_foreground_reply(
+                db::ForegroundExecution {
+                    fence,
+                    bot: &fg.bot,
+                    logical: &conv,
+                    generation: fg.head.generation,
+                    attempt: &claim.attempt_id,
+                    turn,
+                    lease_generation: claim.lease_generation,
+                },
+                &json!({"kind":"agent_turn","id":turn,"turnId":turn}),
+                &[],
+            )
+            .unwrap();
+        let fence = fg.fence(&host, &ws).unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &conv)
+            .unwrap()
+            .is_some()
+        {}
+        let read = || {
+            fg.kernel
+                .read_logical_timeline_page(&ws, &conv, None, 256)
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|i| i["payload"]["message"].clone())
+                .collect::<Vec<_>>()
+        };
+        let history = read();
         assert!(history.iter().any(|msg| reports_result_revision(
             msg,
             &child.session_id,
@@ -360,7 +442,7 @@ mod tests {
             host.supervisor.read_plan(&child.plan_id).unwrap()["resultAcceptance"]["acceptedBy"],
             "policy"
         );
-        let after = crate::read_full_conversation_messages(&host.conversations, &conv).unwrap();
+        let after = read();
         assert_eq!(after, history);
     }
 
@@ -373,7 +455,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Repair"))
             .unwrap();
         let ws = entry.workspace_id;
-        let conv = profile.agent_conversation_id.unwrap();
+        let conv = host.logical_main(&profile).unwrap();
         host.ensure_lease(&ws).unwrap();
         let mut plan = json!({
             "planId": "plan-repair", "conversationId": "child", "title": "Repair",
@@ -438,7 +520,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Retries"))
             .unwrap();
         let ws = entry.workspace_id;
-        let conv = profile.agent_conversation_id.unwrap();
+        let conv = host.logical_main(&profile).unwrap();
         host.ensure_lease(&ws).unwrap();
         let plan = json!({
             "planId": "plan-pending", "conversationId": "child", "title": "Pending",
@@ -452,7 +534,10 @@ mod tests {
         matter["conversationId"] = json!("matter-child");
         matter["delegationOrigin"]["sessionId"] = json!("matter-child");
         matter["delegationOrigin"]["matterId"] = json!("owned-matter");
-        host.supervisor.save_plan_json(&matter).unwrap();
+        assert_eq!(
+            host.supervisor.save_plan_json(&matter).unwrap_err().code,
+            "worker_preparation_conflict"
+        );
         let missing = AgentTurnOutcome {
             turn_id: "wake-placeholder".into(),
             end: TurnEndKind::Yielded,

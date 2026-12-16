@@ -3885,7 +3885,7 @@ mod tests {
         profiles.read(w).unwrap()
     }
 
-    fn import_history(home: &std::path::Path, w: &str) -> (String, String, String) {
+    pub(super) fn import_history(home: &std::path::Path, w: &str) -> (String, String, String) {
         use peer_store::matter::{
             MatterStore,
             v10::{MatterKernelV10, cutover::OfflineIsolation},
@@ -3912,7 +3912,7 @@ mod tests {
         )
     }
 
-    fn append_digest(home: &std::path::Path, w: &str, bot: &str, l: &str) -> String {
+    pub(super) fn append_digest(home: &std::path::Path, w: &str, bot: &str, l: &str) -> String {
         let host = crate::NativeProjectHost::new(home, "test", None).unwrap();
         let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
         let f = crate::vnext::actions::acquire_fence(

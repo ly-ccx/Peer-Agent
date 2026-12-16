@@ -915,25 +915,7 @@ impl InputQueue {
         Ok(false)
     }
 
-    pub(crate) fn has_pending_for_conversation(
-        &self,
-        workspace_id: &str,
-        main_conversation: &str,
-        target_conversation: &str,
-    ) -> bool {
-        let sources = self.probe_sources(workspace_id);
-        if self.is_known_empty(workspace_id, sources.as_ref()) {
-            return false;
-        }
-        let Ok((inputs, cursor, _delivered, executed)) = self.consume_snapshot(workspace_id) else {
-            return false;
-        };
-        inputs[executed..].iter().any(|input| {
-            !cursor_skips(&cursor, &input.input_id)
-                && input.thread_target.conversation(main_conversation) == target_conversation
-        })
-    }
-
+    #[cfg(test)]
     pub(crate) fn pending_execution(
         &self,
         workspace_id: &str,
