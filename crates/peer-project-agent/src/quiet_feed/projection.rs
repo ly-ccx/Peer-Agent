@@ -53,10 +53,9 @@ impl QuietFeedProjector<'_> {
             end: i64::MAX,
         };
         let mut mail = vec![];
-        for e in self
-            .collect_bus_items(window)
-            .map_err(|_| VNextError::InfraUnavailable)?
-        {
+        let bus = self.collect_bus_items(window);
+        let available = bus.is_ok();
+        for e in bus.unwrap_or_default() {
             let at = e.sort_key.occurred_at_ms;
             match e.payload {
                 Payload::CrossBotMail {
@@ -106,7 +105,14 @@ impl QuietFeedProjector<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        messages.extend(k.quiet_background_turns(main.workspace, main.bot, main.logical)?);
+        let mut feeds = vec![feed(main, "event_waits", waits)];
+        if available {
+            feeds.push(feed(main, "bot_bus", mail));
+        }
+        let Ok(rows) = k.quiet_background_turns(main.workspace, main.bot, main.logical) else {
+            return Ok(feeds);
+        };
+        messages.extend(rows);
         let mut turns = vec![];
         for e in
             sources::collect_turn_items(&messages, window).map_err(|_| VNextError::Incompatible)?
@@ -123,10 +129,7 @@ impl QuietFeedProjector<'_> {
                 ));
             }
         }
-        Ok(vec![
-            feed(main, "bot_bus", mail),
-            feed(main, "event_waits", waits),
-            feed(main, "quiet_turn", turns),
-        ])
+        feeds.push(feed(main, "quiet_turn", turns));
+        Ok(feeds)
     }
 }

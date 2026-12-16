@@ -214,7 +214,7 @@ impl MatterKernelV10 {
             WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_kind='background' AND a.state='answered'
             AND a.timeline_message_id IS NULL AND b.generation=r.generation AND r.record_json->>'kind'='agent_turn'
             AND r.record_id=r.turn_id AND (?4 IS NULL OR r.turn_id=?4) AND json_type(r.record_json,'$.quietSummary')='object' ORDER BY a.updated_at DESC,a.attempt_id LIMIT 512")?;
-        let mut out = vec![];
+        let mut out = self.bus_quiet_rows(w, bot, l, turn)?;
         let mut rows = q.query(params![w, bot, l, turn])?;
         while let Some(r) = rows.next()? {
             let raw: String = r.get(0)?;

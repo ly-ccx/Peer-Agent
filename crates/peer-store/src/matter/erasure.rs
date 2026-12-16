@@ -66,7 +66,7 @@ fn protect_copies(connection: &Connection, key: Option<&[u8]>) -> MatterStoreRes
         .ok_or(MatterStoreError::Unavailable)?;
     let possible=shared_chain(connection,root,key)? || ["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
         !matches!(fs::symlink_metadata(root.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
-        || connection.prepare("SELECT 1 FROM conversation_segments WHERE state<>'active' OR legacy_conversation_id IS NOT NULL UNION ALL SELECT 1 FROM legacy_map WHERE kind IN ('message','source','matter')")?.exists([])?;
+        || connection.prepare("SELECT 1 FROM conversation_segments WHERE state<>'active' OR legacy_conversation_id IS NOT NULL UNION ALL SELECT 1 FROM legacy_map WHERE kind IN ('message','source','matter') UNION ALL SELECT 1 FROM bus_quiet_sources UNION ALL SELECT 1 FROM logical_conversations WHERE quiet_incomplete=1")?.exists([])?;
     if possible && !archive_blocked(root) {
         let barrier = root.join(BARRIER);
         match fs::File::create_new(barrier) {

@@ -126,10 +126,10 @@ pub fn window(
             }
             Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
         };
-    let Ok(turns) = k.quiet_background_turns(main.workspace, main.bot, main.logical) else {
-        return json!({"ok":false,"code":"HistoricalSourceUnavailable"});
-    };
-    quiet.turns.extend(turns);
+    match k.quiet_background_turns(main.workspace, main.bot, main.logical) {
+        Ok(rows) => quiet.turns.extend(rows),
+        Err(_) => quiet.degraded = true,
+    }
     let mut messages = Vec::new();
     let mut cursor = None;
     for row in page.messages {
@@ -190,6 +190,11 @@ pub(crate) fn interactions(
         let before = opts.before.as_deref().filter(|v| !v.is_empty());
         let mut snapshot =
             k.interaction_snapshot(main.workspace, main.bot, main.logical, before)?;
+        if let Some(id) = before {
+            let boundary =
+                message(main.workspace, snapshot.message(id)?).ok_or(db::Error::Corrupt)?;
+            quiet.before = boundary["createdAt"].as_str().map(str::to_owned);
+        }
         let mut selected = Vec::new();
         let mut turns = std::collections::HashMap::new();
         let mut more = false;
@@ -245,9 +250,10 @@ pub(crate) fn interactions(
             .and_then(|m| m["createdAt"].as_str())
             .map(str::to_owned);
         quiet.has_more = more;
-        quiet
-            .turns
-            .extend(k.quiet_background_turns(main.workspace, main.bot, main.logical)?);
+        match k.quiet_background_turns(main.workspace, main.bot, main.logical) {
+            Ok(rows) => quiet.turns.extend(rows),
+            Err(_) => quiet.degraded = true,
+        }
         let messages = crate::directory::present_interactions(&selected, &turns);
         let revision = snapshot.source_revision()?;
         let version = crate::sha256_json(&json!([main.logical, before, messages, cursor]));

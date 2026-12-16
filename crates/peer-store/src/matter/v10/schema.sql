@@ -18,7 +18,7 @@ CREATE TABLE workspace_writer(
 CREATE TABLE logical_conversations(
  logical_conversation_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspace_writer,
  bot_id TEXT NOT NULL, next_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_seq>0),
- revision INTEGER NOT NULL DEFAULT 1, UNIQUE(workspace_id,bot_id),
+ revision INTEGER NOT NULL DEFAULT 1, quiet_incomplete INTEGER NOT NULL DEFAULT 0 CHECK(quiet_incomplete IN (0,1)), UNIQUE(workspace_id,bot_id),
  UNIQUE(workspace_id,bot_id,logical_conversation_id)) STRICT;
 CREATE TABLE conversation_segments(
  logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, segment_no INTEGER NOT NULL CHECK(segment_no>=0),
@@ -363,3 +363,16 @@ CREATE TABLE review_leases(
  PRIMARY KEY(result_id,operation_id), CHECK((state='completed')=(receipt_json IS NOT NULL))) STRICT;
 CREATE UNIQUE INDEX review_inflight ON review_leases(result_id) WHERE state!='completed';
 CREATE INDEX review_expiry ON review_leases(lease_until) WHERE state='leased';
+
+CREATE TABLE bus_quiet_sources(
+ workspace_id TEXT NOT NULL, bot_id TEXT NOT NULL, logical_conversation_id TEXT NOT NULL,
+ batch_digest TEXT NOT NULL CHECK(length(batch_digest)=64),
+ child_id TEXT NOT NULL, private_turn TEXT NOT NULL, turn_digest TEXT NOT NULL CHECK(length(turn_digest)=64),
+ public_id TEXT NOT NULL UNIQUE CHECK(public_id<>private_turn AND public_id<>child_id),
+ occurred_at INTEGER NOT NULL,
+ PRIMARY KEY(logical_conversation_id,batch_digest), UNIQUE(child_id,private_turn),
+ FOREIGN KEY(workspace_id,bot_id,logical_conversation_id) REFERENCES logical_conversations(workspace_id,bot_id,logical_conversation_id)
+) STRICT;
+CREATE INDEX bus_quiet_window ON bus_quiet_sources(logical_conversation_id,occurred_at DESC,public_id);
+CREATE TRIGGER immutable_bus_quiet BEFORE UPDATE ON bus_quiet_sources
+ BEGIN SELECT RAISE(ABORT,'immutable quiet source'); END;

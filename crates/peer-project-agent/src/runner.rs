@@ -12,7 +12,7 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
-fn non_chat_delivery(id: &str) -> bool {
+pub(crate) fn non_chat_delivery(id: &str) -> bool {
     matches!(id, "suppressed" | "silent") || id.starts_with("digest:")
 }
 pub(crate) mod logical;
@@ -6511,14 +6511,6 @@ impl ProjectAgentRunner {
         }
         // A durable transcript append can block the foreground reactor while it
         // flushes to disk, delaying the model connection's cancellation cleanup.
-        let bus_parent = isolated
-            .filter(|ctx| ctx.bus_origin.is_some())
-            .and_then(|_| profile.as_ref()?.agent_conversation_id.clone())
-            .filter(|id| {
-                owned_conversation.is_some_and(|meta| {
-                    meta["role"] == "bus_delivery" && meta["parentConversationId"] == *id
-                })
-            });
         let recorded = if let Some(t) = &logical {
             let interrupted = opts.kind == "user"
                 && matches!(&final_end,TurnEndKind::Failed{code} if code=="model_stream_incomplete");
@@ -6555,13 +6547,9 @@ impl ProjectAgentRunner {
             let at = finished_at.clone();
             tokio::task::spawn_blocking(move || {
                 let store = ConversationStore::new(&home);
-                let committed = store
+                store
                     .append_message_idempotent(&conversation, &agent_turn_msg, &at, None)
-                    .is_ok();
-                if committed && let Some(parent) = bus_parent {
-                    crate::quiet_feed::publish_bus_summary(&store, &parent, &agent_turn_msg, &at);
-                }
-                committed
+                    .is_ok()
             })
             .await
             .unwrap_or(false)

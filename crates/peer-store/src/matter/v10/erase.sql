@@ -1,3 +1,4 @@
+DELETE FROM bus_quiet_sources WHERE workspace_id=?;
 DELETE FROM foreground_execution_state WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM foreground_execution_records WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM foreground_boundaries WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);

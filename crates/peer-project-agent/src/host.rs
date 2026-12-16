@@ -445,7 +445,12 @@ impl NativeProjectHost {
             None,
         )?;
         let path = Path::new(&registered.path);
-        Box::pin(self.runner.run_turn_with_verifier(
+        let writer = turn.context.bus_origin.as_ref().and_then(|_| {
+            let fg = foreground::Foreground::open(self, &profile).ok()?;
+            let state = fg.kernel.workspace_writer_state(workspace).ok()??;
+            (state.owner == self.host_id()).then_some(state.generation)
+        });
+        let result = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id: workspace,
                 workspace_path: path,
@@ -465,7 +470,38 @@ impl NativeProjectHost {
             },
             cancel,
         ))
-        .await
+        .await;
+        if turn.context.bus_origin.is_some()
+            && let Ok(out) = &result
+            && (matches!(&out.end, TurnEndKind::QuietSettled { .. })
+                || matches!(&out.end,TurnEndKind::ReplyCommitted{message_id} if crate::runner::non_chat_delivery(message_id)))
+        {
+            // The private delivery is already committed. Losing its display
+            // reference must never cause the mailbox to dispatch again.
+            let indexed = writer.and_then(|generation| {
+                let mut fg = foreground::Foreground::open(self, &profile).ok()?;
+                let f = peer_store::matter::v10::Fence {
+                    workspace,
+                    owner: self.host_id(),
+                    generation,
+                    now: chrono::Utc::now().timestamp_millis(),
+                };
+                fg.kernel
+                    .index_bus_quiet(
+                        f,
+                        &fg.bot,
+                        &fg.logical,
+                        conversation,
+                        &out.turn_id,
+                        &turn.context.bus_delivery_ids,
+                    )
+                    .ok()
+            });
+            if indexed.is_none() {
+                eprintln!("BACKGROUND_WRITE_FAILED store=quiet_turn phase=bus_index");
+            }
+        }
+        result
     }
     pub fn new(
         data_home: impl AsRef<Path>,

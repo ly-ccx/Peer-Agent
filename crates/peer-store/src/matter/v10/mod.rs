@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub use worker_launch::WorkerLaunch;
 mod attempts;
 mod background;
+mod bus_quiet;
 pub use background::*;
 mod foreground_state;
 pub use foreground_state::ForegroundSession;

@@ -113,9 +113,43 @@ impl MatterKernelV10 {
         for logical in eraser.prepare("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? ORDER BY logical_conversation_id")?.query_map([f.workspace],|r|r.get::<_,String>(0))? {
             locks.push(v10_timeline::locked(&self.root,&logical?)?);
         }
+        let children = |db: &Connection| -> Result<Vec<String>> {
+            let mut q = db.prepare(
+                "SELECT child_id FROM bus_quiet_sources WHERE workspace_id=? ORDER BY child_id",
+            )?;
+            Ok(q.query_map([f.workspace], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let sources = children(&eraser)?;
+        // Removing the locator cannot certify erasure of the independent bus child.
+        // Its owner must remove the private source before this workspace can be erased.
+        for child in &sources {
+            let path = self
+                .root
+                .parent()
+                .ok_or(Error::Invalid)?
+                .join("conversations")
+                .join(format!("{child}.jsonl"));
+            if !crate::valid_id(child, true)
+                || !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            {
+                return Err(Error::Unknown);
+            }
+        }
         let tx = eraser.transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
         let w = f.workspace;
+        if tx
+            .prepare(
+                "SELECT 1 FROM logical_conversations WHERE workspace_id=? AND quiet_incomplete=1",
+            )?
+            .exists([w])?
+        {
+            return Err(Error::Unknown);
+        }
+        if children(&tx)? != sources {
+            return Err(Error::Unknown);
+        }
         if !allow_unknown && tx.prepare("SELECT 1 WHERE  EXISTS(SELECT 1 FROM legacy_map WHERE workspace_id=?1 AND disposition='unknown')
           OR EXISTS(SELECT 1 FROM conversation_segments JOIN logical_conversations USING(logical_conversation_id)
           WHERE workspace_id=?1 AND state='quarantined')

@@ -106,9 +106,9 @@ fn v10_schema_and_upgrade() -> Result<()> {
         assert_eq!(
             count(
                 &k.db,
-                "SELECT count(*) FROM pragma_table_list WHERE name IN ('foreground_execution_records','foreground_execution_state') AND strict=1"
+                "SELECT count(*) FROM pragma_table_list WHERE name IN ('foreground_execution_records','foreground_execution_state','bus_quiet_sources') AND strict=1"
             ),
-            2
+            3
         );
         assert_eq!(count(&k.db, "SELECT count(*) FROM frozen_review_pairs"), 0);
         assert_eq!(
@@ -198,6 +198,7 @@ fn v10_maintenance_authorizer_r01() -> Result<()> {
     for name in [
         "matters",
         "historical_session_claims",
+        "bus_quiet_sources",
         "review_leases",
         "matter_runs",
         "matter_results",
@@ -3152,7 +3153,7 @@ fn background_admission_is_private_idempotent_and_fenced() -> Result<()> {
         assert!(k.claim_next_due_input(op("claim"), &l, 200)?.is_none());
         let rev = [events[1].clone(), events[0].clone()];
         if silent {
-            k.record_foreground_execution(c,&json!({"id":"private","turnId":turn,"kind":"agent_turn","quietSummary":{"title":"silent"},"rounds":["private"]}),&[])?;
+            k.record_foreground_execution(c,&json!({"id":turn,"turnId":turn,"kind":"agent_turn","quietSummary":{"title":"silent"},"rounds":["private"]}),&[])?;
             k.end_background(c, BackgroundEnd::Silent)?;
             assert!(matches!(
                 k.admit_background(F, "bot", &l, 0, &rev)?,
@@ -3460,5 +3461,53 @@ fn rejected_retry_binding_commits_one_failure_without_queuing() -> Result<()> {
         .unwrap();
     assert_eq!(receipt["attemptId"], child);
     assert_eq!(receipt["causeCode"], json!(CauseCode::BindingInvalid));
+    Ok(())
+}
+
+#[test]
+fn bus_quiet_missing_commit_is_scoped_and_cannot_certify_erasure() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_live(home.path())?;
+    let f = Fence {
+        now: chrono::Utc::now().timestamp_millis(),
+        ..F
+    };
+    let l = k.initialize_workspace(f, f.now + 60_000, "bot")?;
+    let failed = |k: &mut MatterKernelV10, f| {
+        k.index_bus_quiet(f, "bot", &l, "private", "turn", &["mail".to_owned()])
+    };
+    assert!(
+        failed(
+            &mut k,
+            Fence {
+                generation: f.generation + 1,
+                ..f
+            }
+        )
+        .is_err()
+    );
+    assert!(k.quiet_background_turns("w", "bot", &l)?.is_empty());
+    assert!(failed(&mut k, f).is_err());
+    assert!(matches!(
+        k.quiet_background_turns("w", "bot", &l),
+        Err(Error::Unknown)
+    ));
+    for table in [
+        "bus_quiet_sources",
+        "timeline_outbox",
+        "turn_attempts",
+        "input_admissions",
+        "worker_mailbox",
+    ] {
+        assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert!(matches!(k.erase_workspace(f, false), Err(Error::Unknown)));
+    let receipt = MatterStore::new(home.path())
+        .erase_memory(
+            &peer_protocol::memory::MemoryScopeKey::project("w").unwrap(),
+            "memory",
+        )
+        .unwrap();
+    assert!(!receipt.covered);
     Ok(())
 }
