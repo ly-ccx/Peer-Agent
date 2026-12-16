@@ -353,6 +353,11 @@ impl MatterKernelV10 {
     pub fn commit_next_timeline_item(&mut self, f: Fence, l: &str) -> Result<Option<String>> {
         self.append(f, l, false)
     }
+    /// Exercise durable append recovery before the index and receipt transactions.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn interrupt_after_timeline_sync(&mut self, f: Fence, l: &str) -> Result<Option<String>> {
+        self.append(f, l, true)
+    }
     pub(super) fn append(&mut self, f: Fence, l: &str, interrupt: bool) -> Result<Option<String>> {
         let (_lock, dir) = locked(&self.root, l)?;
         f.check(&self.db)?;

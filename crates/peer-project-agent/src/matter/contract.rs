@@ -38,7 +38,7 @@ fn unique<'de, D: serde::Deserializer<'de>>(
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ExecutionContract {
+pub(crate) struct ExecutionContract {
     #[serde(
         default,
         rename = "deliveryContract",
@@ -46,10 +46,10 @@ pub(super) struct ExecutionContract {
         deserialize_with = "required_delivery"
     )]
     pub delivery_contract: Option<DeliveryContract>,
-    pub execution_mode: ExecutionMode,
+    pub(super) execution_mode: ExecutionMode,
     pub read_only: bool,
     pub kind: String,
-    pub isolation: Isolation,
+    pub(super) isolation: Isolation,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub target_repo: Option<String>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
