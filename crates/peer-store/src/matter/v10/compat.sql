@@ -19,7 +19,7 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
  json_set(coalesce(x.resource_json,'{}'),'$.matterId',r.matter_id,'$.sessionId',r.session_id,
    '$.runId',r.run_id,'$.followUpEpoch',r.epoch,'$.attemptNo',r.attempt_no,'$.briefRevision',r.brief_revision,
    '$.executionMode',CASE WHEN r.execution_mode='write' THEN 'write'
-     WHEN r.contract_json->>'executionMode'='read_only_review' THEN 'read_only_review' ELSE 'read_only_research' END,
+     WHEN r.contract_json->>'kind'='review' OR r.contract_json->>'executionMode'='read_only_review' THEN 'read_only_review' ELSE 'read_only_research' END,
    '$.isolation',r.isolation,'$.deliveryContract',r.delivery_contract,
    '$.state',CASE r.state WHEN 'reserved' THEN 'queued' WHEN 'effect_unknown' THEN 'unknown'
        ELSE r.state END,
@@ -48,3 +48,15 @@ CREATE TEMP VIEW IF NOT EXISTS execution_intents AS
  x.request_json AS payload_json FROM control_operations c
  JOIN execution_requests x USING(scope,principal,operation_id)
  JOIN matter_documents m ON m.scope=c.scope AND m.matter_id=c.subject_id;
+
+CREATE TEMP VIEW IF NOT EXISTS legacy_run_reads AS
+ SELECT scope,matter_id,state,session_id,follow_up_epoch,rowid,document FROM run_documents
+ UNION ALL
+ SELECT p.scope,p.matter_id,CASE p.state WHEN 'cancelled' THEN 'settled' ELSE 'blocked' END,p.session_id,p.epoch,p.rowid,
+ json_object('matterId',p.matter_id,'sessionId',p.session_id,'workspaceId',p.scope,'followUpEpoch',p.epoch,
+   'planId',p.plan_id,'briefRevision',p.brief_revision,'preparationAttempt',p.attempt_no,
+   'executionMode',p.selection_json->>'executionMode','role','worker','hostStatus',p.state,'phase',p.state,
+   'state',CASE p.state WHEN 'cancelled' THEN 'settled' ELSE 'blocked' END,
+   'deliveryBinding',json_object('requestedIsolation',p.selection_json->>'requestedIsolation','isolationDiagnostic',json(p.diagnostic_json)))
+ FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
+ WHERE p.state IN ('blocked','cancelled');

@@ -706,6 +706,7 @@ impl MatterService {
                         worker_model_selection: Value::Null,
                     },
                     RunBinding {
+                    requested_contract: Some(c.clone()),
                         matter_id: id.to_owned(),
                         operation_id: operation.to_owned(),
                         brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),

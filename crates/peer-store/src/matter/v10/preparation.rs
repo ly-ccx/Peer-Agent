@@ -1,0 +1,322 @@
+//! Admission is durable before leaving SQLite. Only its original caller has
+//! the capability to finish preparation. A crash never authorizes another Git invocation.
+use super::*;
+use crate::matter::{MatterRead, MatterStoreError as E, MatterStoreResult as Stored, MatterWrite};
+
+#[derive(Serialize)]
+pub struct DispatchPreparation<'a> {
+    pub operation: &'a str,
+    pub matter: &'a str,
+    pub session: &'a str,
+    pub brief_revision: u64,
+    pub epoch: u64,
+    pub attempt: u64,
+}
+pub struct PreparedWorker<'a> {
+    request: DispatchPreparation<'a>,
+    workspace: String,
+    generation: i64,
+    fingerprint: String,
+}
+pub struct WorkerCheckpoint {
+    pub plan_id: String,
+    pub version: u64,
+    pub resume: Value,
+    pub progress: Value,
+}
+impl WorkerCheckpoint {
+    fn validate(&self) -> Stored<()> {
+        if self.plan_id.is_empty()
+            || !self.resume.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "parentConversationId"
+                            | "anchorMessageIds"
+                            | "inputId"
+                            | "surface"
+                            | "kind"
+                            | "resourceTags"
+                            | "requiredCapabilities"
+                            | "priority"
+                            | "dependsOn"
+                            | "executionGeneration"
+                            | "modelSelection"
+                            | "initialAttemptId"
+                            | "runtimeAdmission"
+                            | "runtimeSpec"
+                            | "runtimeOverride"
+                            | "workerRuntimeSelection"
+                            | "contextHandoffPack"
+                            | "requireIndependentVerifier"
+                            | "memorySnapshotId"
+                            | "supersedes"
+                            | "planApprovalId"
+                            | "workerConversationId"
+                            | "parentCoordinationMaxRounds"
+                            | "originWorkspacePath"
+                            | "instruction"
+                            | "successCriteria"
+                            | "createdAt"
+                            | "isolation"
+                            | "workerTurnLimit"
+                            | "workerTurnsUsed"
+                            | "autoRetryCount"
+                            | "activeAttemptId"
+                            | "followUp"
+                            | "objectiveId"
+                            | "directHandoff"
+                            | "executionAttemptId"
+                    )
+                })
+            })
+            || !self.progress.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "phase"
+                            | "runner"
+                            | "blockedReason"
+                            | "taskStatus"
+                            | "evidenceRefs"
+                            | "updatedAt"
+                            | "approvalId"
+                            | "failureCode"
+                            | "lastHeartbeatAt"
+                            | "attemptId"
+                            | "lastProgressAt"
+                            | "workerTurnsUsed"
+                            | "workerTurnLimit"
+                            | "activeEpisode"
+                            | "cancellationRequestedAt"
+                            | "supersededBy"
+                    )
+                })
+            })
+        {
+            return Err(E::Invalid);
+        }
+        Ok(())
+    }
+}
+impl MatterWrite<'_> {
+    pub fn begin_worker_preparation<'a>(
+        &self,
+        p: DispatchPreparation<'a>,
+    ) -> Stored<PreparedWorker<'a>> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        f.check(self.db).map_err(|_| E::Unavailable)?;
+        if p.operation.is_empty() || p.session.is_empty() || p.attempt==0 || !self.db.prepare(
+         "SELECT 1 FROM matter_documents WHERE scope=? AND matter_id=? AND brief_revision=? AND status NOT IN ('cancelled','delivered')")?
+          .exists(params![self.scope,p.matter,p.brief_revision])? {return Err(E::Invalid)}
+        if p.attempt > 1 && self.db.execute("UPDATE dispatch_preparations SET state='superseded' WHERE scope=? AND matter_id=? AND brief_revision=? AND session_id=? AND epoch=? AND attempt_no=? AND state='blocked' AND operation_id!=?",
+           params![self.scope,p.matter,p.brief_revision,p.session,p.epoch,p.attempt-1,p.operation])? != 1 { return Err(E::OperationConflict); }
+        if self
+            .db
+            .prepare("SELECT 1 FROM matter_runs WHERE scope=? AND session_id=? AND epoch=?")?
+            .exists(params![self.scope, p.session, p.epoch])?
+        {
+            return Err(E::OperationConflict);
+        }
+        let fingerprint = hash(json!([self.scope, p]).to_string().as_bytes());
+        if self.db.execute("INSERT INTO control_operations VALUES(?,'worker-prepare',?,'prepare_worker',?,'unknown',?,NULL,?) ON CONFLICT DO NOTHING",
+           params![self.scope,p.operation,fingerprint,p.matter,f.now])? != 1 {return Err(E::OperationConflict)}
+        self.db.execute("INSERT INTO dispatch_preparations(scope,matter_id,brief_revision,operation_id,session_id,epoch,attempt_no,generation,state)
+            VALUES(?,?,?,?,?,?,?,?,'unknown')",params![self.scope,p.matter,p.brief_revision,p.operation,p.session,p.epoch,p.attempt,f.generation])?;
+        Ok(PreparedWorker {
+            request: p,
+            workspace: self.scope.into(),
+            generation: f.generation,
+            fingerprint,
+        })
+    }
+
+    pub fn reserve_prepared_worker(
+        &self,
+        token: PreparedWorker<'_>,
+        run: &Value,
+        checkpoint: &WorkerCheckpoint,
+    ) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        f.check(self.db).map_err(|_| E::Unavailable)?;
+        let p = token.request;
+        checkpoint.validate()?;
+        let contract = &run["executionContract"];
+        let worktree = run["git"]["worktreePath"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        if token.workspace!=self.scope || token.generation!=f.generation || checkpoint.version!=0 ||
+          run["state"]!="queued" || run["attemptNo"]!=p.attempt || run["briefRevision"]!=p.brief_revision ||
+          run["planId"]!=checkpoint.plan_id || !matches!((contract.get("execution_mode").unwrap_or(&contract["executionMode"]).as_str(),run["executionMode"].as_str()),(Some("read_only_research"),Some("read_only_review"|"read_only_research"))|(Some("write"),Some("write"))) ||
+          contract["isolation"]!=if worktree {"worktree"}else{"none"} || run["isolation"]!=contract["isolation"] ||
+          !contract["deliveryContract"].is_string() || !self.db.prepare("SELECT 1 FROM matter_documents WHERE scope=? AND matter_id=? AND brief_revision=? AND status NOT IN ('cancelled','delivered')")?.exists(params![self.scope,p.matter,p.brief_revision])?
+          {return Err(E::OperationConflict)}
+        self.link_run(p.matter, p.session, p.epoch, run)?;
+        let key:String=self.db.query_row("SELECT run_id FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND attempt_no=? AND state='reserved'",params![self.scope,p.matter,p.session,p.epoch,p.attempt],|r|r.get(0))?;
+        self.db.execute(
+            "INSERT INTO worker_checkpoints VALUES(?,?,1,?,?,?)",
+            params![
+                key,
+                checkpoint.plan_id,
+                checkpoint.resume.to_string(),
+                checkpoint.progress.to_string(),
+                f.now
+            ],
+        )?;
+        if self.db.execute("UPDATE dispatch_preparations SET state='committed',run_id=? WHERE scope=? AND operation_id=? AND generation=? AND state='unknown'",params![key,self.scope,p.operation,f.generation])?!=1 ||
+          self.db.execute("UPDATE control_operations SET state='committed',receipt_json=?,updated_at_ms=? WHERE scope=? AND principal='worker-prepare' AND operation_id=? AND fingerprint=? AND state='unknown'",params![json!({"runId":key,"contractDigest":hash(contract.to_string().as_bytes())}).to_string(),f.now,self.scope,p.operation,token.fingerprint])?!=1 {return Err(E::OperationConflict)}
+        Ok(())
+    }
+    pub fn checkpoint_worker(&self, run: &str, c: &WorkerCheckpoint) -> Stored<u64> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        f.check(self.db).map_err(|_| E::Unavailable)?;
+        c.validate()?;
+        if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=?,updated_at=? WHERE run_id=? AND plan_id=? AND version=? AND EXISTS(
+           SELECT 1 FROM matter_runs r JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND r.run_id=? AND r.state!='effect_unknown' AND r.brief_revision=m.brief_revision)",
+           params![c.resume.to_string(),c.progress.to_string(),f.now,run,c.plan_id,c.version,self.scope,run])?!=1 {return Err(E::OperationConflict)}
+        Ok(c.version + 1)
+    }
+}
+impl MatterRead<'_> {
+    pub fn worker_checkpoint(&self, plan: &str) -> Stored<Option<WorkerCheckpoint>> {
+        self.db.query_row("SELECT c.version,c.resume_json,c.progress_json FROM worker_checkpoints c JOIN matter_runs r USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND c.plan_id=?",params![self.scope,plan],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.map(|(version,resume,progress)|Ok(WorkerCheckpoint{plan_id:plan.into(),version,resume:serde_json::from_str(&resume).map_err(|_|E::Invalid)?,progress:serde_json::from_str(&progress).map_err(|_|E::Invalid)?})).transpose()
+    }
+}
+
+impl MatterWrite<'_> {
+    /// Only a known pre-execution target selection error may be corrected.
+    /// Git outcomes without proof stay unknown under the original operation.
+    pub fn block_target_selection(
+        &self,
+        token: PreparedWorker<'_>,
+        plan: &str,
+        selection: &Value,
+        candidates: &[String],
+    ) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        f.check(self.db).map_err(|_| E::Unavailable)?;
+        let p = token.request;
+        if token.workspace != self.scope
+            || token.generation != f.generation
+            || plan.is_empty()
+            || candidates.len() < 2
+            || candidates
+                .iter()
+                .any(|s| s.is_empty() || s.contains(['/', '\\', '\n', '\r']) || s.len() > 256)
+            || !selection.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "executionMode"
+                            | "requestedIsolation"
+                            | "originWorkspacePath"
+                            | "parentConversationId"
+                            | "anchorMessageIds"
+                            | "initialAttemptId"
+                            | "createdAt"
+                            | "inputId"
+                            | "surface"
+                            | "kind"
+                            | "workerRuntimeSelection"
+                            | "modelSelection"
+                            | "resourceTags"
+                            | "requiredCapabilities"
+                            | "priority"
+                            | "executionGeneration"
+                            | "requireIndependentVerifier"
+                            | "requestedContract"
+                            | "approvalRequired"
+                    )
+                })
+            })
+        {
+            return Err(E::Invalid);
+        }
+        let diagnostic = json!({"reasonCode":"needs-target","stage":"select","candidates":candidates.iter().map(|k|json!({"repoKey":k})).collect::<Vec<_>>()});
+        let receipt = json!({"sessionId":p.session,"epoch":p.epoch,"attempt":p.attempt,"state":"blocked","reasonCode":"needs-target"});
+        if self.db.execute("UPDATE dispatch_preparations SET state='blocked',plan_id=?,selection_json=?,diagnostic_json=? WHERE scope=? AND operation_id=? AND generation=? AND state='unknown'",params![plan,selection.to_string(),diagnostic.to_string(),self.scope,p.operation,f.generation])?!=1 ||
+          self.db.execute("UPDATE control_operations SET state='committed',receipt_json=?,updated_at_ms=? WHERE scope=? AND principal='worker-prepare' AND operation_id=? AND fingerprint=? AND state='unknown'",params![receipt.to_string(),f.now,self.scope,p.operation,token.fingerprint])?!=1 {return Err(E::OperationConflict)}
+        Ok(())
+    }
+    pub fn cancel_blocked_preparations(&self, matter: &str) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        f.check(self.db).map_err(|_| E::Unavailable)?;
+        let mut stmt=self.db.prepare("SELECT p.operation_id,p.session_id,m.logical_conversation_id FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id) WHERE p.scope=? AND p.matter_id=? AND p.state='blocked'")?;
+        let pending = stmt
+            .query_map(params![self.scope, matter], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (op, session, l) in pending {
+            if self.db.execute("UPDATE dispatch_preparations SET state='cancelled' WHERE scope=? AND operation_id=? AND state='blocked'",params![self.scope,op])?!=1 {return Err(E::OperationConflict)}
+            let key = hash(json!([self.scope, matter, op]).to_string().as_bytes());
+            v10_timeline::enqueue(
+                self.db,
+                f,
+                &l,
+                "preparation",
+                &key,
+                "cancelled",
+                &json!({"matterId":matter,"sessionId":session,"reason":"cancelled"}),
+            )
+            .map_err(|_| E::Unavailable)?;
+        }
+        Ok(())
+    }
+}
+
+// Selection records never enter the scheduler. The host builds a transient
+// session summary from these fields solely for compatibility and correction.
+impl crate::matter::MatterStore {
+    pub fn worker_inventory(&self, plan: Option<&str>) -> Stored<Vec<Value>> {
+        if !self.path.try_exists().map_err(|_| E::Unavailable)? {
+            return Ok(vec![]);
+        }
+        let mut kernel = self.kernel()?;
+        kernel.admit(None)?;
+        let tx = kernel.db.transaction()?;
+        crate::matter::erasure::check_pending(&tx)?;
+        let mut q=tx.prepare("
+        SELECT m.scope,m.owner_bot_id,json_object('workspaceId',p.scope,'matterId',p.matter_id,'sessionId',p.session_id,
+        'epoch',p.epoch,'attempt',p.attempt_no,'operation',p.operation_id,'revision',p.brief_revision,
+        'title',m.document->>'title','state',p.state,'runId',p.run_id,'planId',coalesce(c.plan_id,p.plan_id),
+        'version',c.version,'resume',json(coalesce(c.resume_json,p.selection_json)),'progress',json(c.progress_json),
+        'diagnostic',json(p.diagnostic_json),'run',json(r.document),'contract',json(r.contract_json))
+        FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
+        LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
+        LEFT JOIN run_documents r ON r.run_id=p.run_id
+        WHERE p.state IN ('committed','blocked','cancelled') AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)")?;
+        let mut records = vec![];
+        let mut owners = std::collections::HashMap::new();
+        for row in q.query_map([plan], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (scope, bot, raw) = row?;
+            if let Some(lookup) = self.registration {
+                let home = self
+                    .path
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or(E::Invalid)?;
+                if owners
+                    .entry(scope.clone())
+                    .or_insert_with(|| lookup(home, &scope))
+                    .as_ref()
+                    != Some(&bot)
+                {
+                    continue;
+                }
+            }
+            records.push(serde_json::from_str(&raw).map_err(|_| E::Invalid)?);
+        }
+        Ok(records)
+    }
+}

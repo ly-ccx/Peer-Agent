@@ -261,6 +261,7 @@ impl MatterService {
             let mut blockers = self.closing_blockers(tx, &doc, true)?;
             let activity = if let Some(reason) = force_reason {
                 tx.cancel_pending_notices(id)?;
+                tx.cancel_blocked_preparations(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
@@ -393,6 +394,7 @@ impl MatterService {
         doc["delivery"] = delivery.clone();
         let id = matter_id(doc)?;
         tx.cancel_pending_notices(id)?;
+        tx.cancel_blocked_preparations(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
         tx.publish_card(id, &activity.activity_id, "delivery", &delivery)?;
         if delivery["evidenceRefs"]

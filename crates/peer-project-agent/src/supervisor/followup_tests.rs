@@ -69,6 +69,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             .unwrap();
         let mut plan = supervisor.read_plan(&original.plan_id).unwrap();
         let binding = |operation: &str, review_commit| RunBinding {
+            requested_contract: None,
             matter_id: "matter-review".into(),
             operation_id: operation.into(),
             brief_revision: 1,

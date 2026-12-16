@@ -907,8 +907,8 @@ impl MatterRead<'_> {
         live_only: bool,
     ) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2
-             AND (?3=0 OR state IN ('reserved','running','waiting','stopping','effect_unknown'))
+            "SELECT document FROM legacy_run_reads WHERE scope=?1 AND matter_id=?2
+             AND (?3=0 OR state IN ('blocked','reserved','running','waiting','stopping','effect_unknown'))
              ORDER BY (?3<>0 AND state='blocked'), rowid DESC LIMIT ?4 OFFSET ?5",
         )?;
         documents(stmt.query_map(
@@ -919,14 +919,14 @@ impl MatterRead<'_> {
 
     pub fn recent_project_runs(&self, limit: u32) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT document FROM run_documents WHERE scope=?1 ORDER BY rowid DESC LIMIT ?2",
+            "SELECT document FROM legacy_run_reads WHERE scope=?1 ORDER BY rowid DESC LIMIT ?2",
         )?;
         documents(stmt.query_map(params![self.scope, limit.min(101)], |row| row.get(0))?)
     }
 
     pub fn run(&self, id: &str, session: &str, epoch: u64) -> MatterStoreResult<Value> {
         let doc: String = self.db.query_row(
-            "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",
+            "SELECT document FROM legacy_run_reads WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",
             params![self.scope, id, session, epoch], |r| r.get(0),
         ).optional()?.ok_or(MatterStoreError::NotFound)?;
         decode(&doc)
@@ -943,7 +943,7 @@ impl MatterRead<'_> {
         let doc: Option<String> = self
             .db
             .query_row(
-                "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2 AND (
+                "SELECT document FROM legacy_run_reads WHERE scope=?1 AND matter_id=?2 AND (
                 session_id=?3 OR json_extract(document, '$.runId')=?3
                 OR (session_id=?4 AND json_extract(document, '$.runId') IS NULL))
              ORDER BY (session_id=?3 OR json_extract(document, '$.runId') IS ?3) DESC,
@@ -1044,7 +1044,7 @@ impl MatterRead<'_> {
     }
 
     pub fn has_unsettled_execution(&self, id: &str) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM run_documents WHERE scope=?1 AND matter_id=?2 AND state!='settled') OR EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id=?2 AND method IN ('dispatch_run','stop_run') AND state!='committed')",params![self.scope,id],|r|r.get(0))?)
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND matter_id=?2 AND state IN ('unknown','blocked')) OR EXISTS(SELECT 1 FROM run_documents WHERE scope=?1 AND matter_id=?2 AND state!='settled') OR EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id=?2 AND method IN ('dispatch_run','stop_run') AND state!='committed')",params![self.scope,id],|r|r.get(0))?)
     }
 
     /// Active (not delivered or cancelled) Matters in this scope, oldest number first.

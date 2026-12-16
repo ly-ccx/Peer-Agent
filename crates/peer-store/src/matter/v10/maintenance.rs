@@ -107,6 +107,7 @@ impl MatterKernelV10 {
           OR EXISTS(SELECT 1 FROM timeline_outbox JOIN logical_conversations ON logical_conversation_id=target_logical_conversation_id
           WHERE workspace_id=?1 AND state='dead_letter')
           OR EXISTS(SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined')  OR
+          EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state IN ('unknown','blocked')) OR
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
           AND state='effect_unknown')  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources

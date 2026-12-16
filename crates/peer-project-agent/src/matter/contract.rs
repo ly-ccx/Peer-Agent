@@ -64,6 +64,16 @@ pub(super) fn required_delivery<'de, D: serde::Deserializer<'de>>(
     DeliveryContract::deserialize(d).map(Some)
 }
 impl ExecutionContract {
+    pub(crate) fn resolve_binding(&mut self, binding: &Value) {
+        self.target_repo = binding["repoKey"].as_str().map(str::to_owned);
+        self.base_ref = binding["baselineCommit"].as_str().map(str::to_owned);
+        self.isolation = if binding["executionIsolation"] == "worktree" {
+            Isolation::Worktree
+        } else {
+            Isolation::None
+        };
+        self.delivery_contract = Some(self.delivery());
+    }
     pub fn delivery(&self) -> DeliveryContract {
         self.delivery_contract.unwrap_or(
             if self.read_only && matches!(self.kind.as_str(), "research" | "review") {

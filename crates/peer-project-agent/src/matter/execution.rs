@@ -316,6 +316,7 @@ fn git_lineage(plan: &Value) -> Value {
 
 #[derive(Clone)]
 pub(crate) struct RunBinding {
+    pub(crate) requested_contract: Option<super::contract::ExecutionContract>,
     pub(crate) matter_id: String,
     pub(crate) operation_id: String,
     pub(crate) brief_revision: u64,
@@ -339,6 +340,7 @@ impl RunBinding {
     pub(crate) fn from_previous(origin: &Value, git: &Value) -> Option<Self> {
         let mode: ExecutionMode = parse(origin["matterExecutionMode"].clone()).ok()?;
         Some(Self {
+            requested_contract: serde_json::from_value(origin["requestedContract"].clone()).ok(),
             matter_id: origin["matterId"].as_str()?.to_owned(),
             operation_id: origin["matterDispatchOperation"].as_str()?.to_owned(),
             brief_revision: origin["matterBriefRevision"].as_u64()?,
@@ -740,6 +742,7 @@ impl MatterService {
         let brief_revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let activity_id = reserve.receipt["activityId"].as_str().ok_or_else(invalid)?;
         let binding = RunBinding {
+            requested_contract: contract,
             matter_id: id.to_owned(),
             operation_id: op.id.to_owned(),
             brief_revision,
@@ -918,14 +921,23 @@ impl MatterService {
                 };
                 bound_run["executionContract"] = json!(frozen);
             }
-            tx.link_run(id, session, epoch, &bound_run)?;
+            if plan["preparationAttempt"].is_u64() {
+                let recorded = tx.run(id, session, epoch)?;
+                if recorded["planId"] != run["planId"]
+                    || (run["state"] == "blocked" && recorded["state"] != "blocked")
+                {
+                    return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
+                }
+            } else {
+                tx.link_run(id, session, epoch, &bound_run)?;
+            }
             record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?
                 && !tx.set_intent_state(intent, "unknown", "settled")?
             {
                 return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
             }
-            let started = if new_run {
+            let started = if new_run && run["state"] != "blocked" {
                 let started = tx.append_matter_event(
                     id,
                     peer_store::matter::MatterEventDraft {
@@ -1359,6 +1371,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Runtime history"))
             .unwrap();
         let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
         let parent = profile.agent_conversation_id.as_deref().unwrap();
         // Imported fixture simulates a frozen external run without admitting one on this machine.
         let profile_path = host.profiles().profile_file(scope);
@@ -1391,13 +1404,13 @@ mod tests {
         let matter = matter_id(&opened.receipt).unwrap();
         let frozen = json!({
             "runRuntimeKind":"codex","runtimeInstanceId":"local:codex","model":"fixture-model",
-            "effort":"high","runId":"plan-frozen","turnId":"turn","attemptId":"attempt"
+            "effort":"high","runId":"plan-matter-frozen","turnId":"turn","attemptId":"attempt"
         });
         let at = "2026-12-05T00:00:00.000Z";
         for (plan_id, session_id) in [
-            ("plan-frozen", "run-frozen"),
-            ("plan-old", "run-old"),
-            ("plan-bad", "run-bad"),
+            ("plan-matter-frozen", "run-frozen"),
+            ("plan-matter-old", "run-old"),
+            ("plan-matter-bad", "run-bad"),
         ] {
             let mut plan = json!({
                 "planId":plan_id,"title":session_id,"status":"in_progress","createdAt":at,"updatedAt":at,
@@ -1405,13 +1418,13 @@ mod tests {
                 "delegationOrigin":{"workspaceId":scope,"sessionId":session_id,"parentConversationId":parent,
                     "phase":"running","matterId":matter,"matterExecutionMode":"read_only_review","matterBriefRevision":1,"followUpEpoch":0},
             });
-            if plan_id == "plan-frozen" {
+            if plan_id == "plan-matter-frozen" {
                 plan["delegationOrigin"]["runtimeAdmission"] = json!({"epoch":0,"identity":frozen});
-            } else if plan_id == "plan-bad" {
+            } else if plan_id == "plan-matter-bad" {
                 plan["delegationOrigin"]["runtimeAdmission"] =
                     json!({"identity":{"runRuntimeKind":""}});
             }
-            host.supervisor().save_plan_json(&plan).unwrap();
+
             ApprovalStore::new(home.path())
                 .open(
                     &HostApproval {
@@ -1430,15 +1443,39 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let run = run_fact(
+            use peer_store::matter::v10::{DispatchPreparation, WorkerCheckpoint};
+            let token = service
+                .store
+                .write(scope, |tx| {
+                    tx.begin_worker_preparation(DispatchPreparation {
+                        operation: session_id,
+                        matter,
+                        session: session_id,
+                        epoch: 0,
+                        attempt: 1,
+                        brief_revision: 1,
+                    })
+                })
+                .unwrap();
+            let mut run = run_fact(
                 &plan,
                 &host.supervisor().summarize(&plan),
                 "read_only_review",
                 1,
             );
+            run["state"] = json!("queued");
+            run["attemptNo"] = json!(1);
+            run["isolation"] = json!("none");
+            run["executionContract"] = json!({"execution_mode":"read_only_research","kind":"review","isolation":"none","deliveryContract":"research_report"});
+            let c = WorkerCheckpoint {
+                plan_id: plan_id.to_owned(),
+                version: 0,
+                resume: json!({"createdAt":at,"parentConversationId":parent,"runtimeAdmission":plan["delegationOrigin"]["runtimeAdmission"]}),
+                progress: json!({"phase":"running","updatedAt":at,"runner":{"status":"running"}}),
+            };
             service
                 .store
-                .write(scope, |tx| tx.link_run(matter, session_id, 0, &run))
+                .write(scope, |tx| tx.reserve_prepared_worker(token, &run, &c))
                 .unwrap();
         }
 
@@ -1544,6 +1581,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Dispatch"))
             .unwrap();
         let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
         let parent = profile.agent_conversation_id.as_deref().unwrap();
         let service = MatterService::new(home.path());
         let mut old_brief = Brief {
@@ -1826,7 +1864,17 @@ mod tests {
                 "Withdraw blocked work",
             )
             .unwrap();
-        assert_eq!(detail(cancel_id)["matter"]["cancelSettling"], true);
+        // Selection never started an execution. Cancellation is complete in the command.
+        assert_ne!(detail(cancel_id)["matter"]["cancelSettling"], true);
+        assert_eq!(detail(cancel_id)["matter"]["status"], "cancelled");
+        assert!(plan["checkpointRun"].is_null());
+        assert!(
+            !home
+                .path()
+                .join("goal-plans")
+                .join(format!("{}.json", plan["planId"].as_str().unwrap()))
+                .exists()
+        );
         let parent = profile.agent_conversation_id.as_deref().unwrap();
         for _ in 0..2 {
             service.pump(host.supervisor(), scope, parent).unwrap();

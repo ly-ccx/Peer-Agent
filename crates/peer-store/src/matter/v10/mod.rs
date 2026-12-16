@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 mod attempts;
 mod compat;
 mod effects;
+mod preparation;
+pub use preparation::{DispatchPreparation, PreparedWorker, WorkerCheckpoint};
 mod waits;
 pub(super) use waits::suppress_wait_notices;
 pub use waits::{WaitLedger, WaitTransaction};

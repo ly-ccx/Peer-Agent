@@ -429,6 +429,7 @@ impl MatterService {
                     worker_model_selection: Value::Null,
                 };
                 let binding = RunBinding {
+                    requested_contract: Some(frozen.clone()),
                     matter_id: id.to_owned(),
                     operation_id: operation.clone(),
                     brief_revision: expected.brief_revision.ok_or_else(invalid)?,

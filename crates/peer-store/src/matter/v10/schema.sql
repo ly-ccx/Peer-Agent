@@ -174,3 +174,27 @@ CREATE TABLE execution_requests(
  operation_id TEXT NOT NULL,request_json TEXT NOT NULL CHECK(json_valid(request_json)),
  PRIMARY KEY(scope,operation_id),FOREIGN KEY(scope,principal,operation_id)
  REFERENCES control_operations(scope,principal,operation_id) ON DELETE CASCADE) STRICT;
+
+-- The admission commits before the host may perform Git or request approval.
+-- An interrupted admission stays unknown and cannot be scheduled or replayed.
+CREATE TABLE dispatch_preparations(
+ scope TEXT NOT NULL, matter_id TEXT NOT NULL, brief_revision INTEGER NOT NULL,
+ principal TEXT NOT NULL DEFAULT 'worker-prepare' CHECK(principal='worker-prepare'),
+ operation_id TEXT NOT NULL, session_id TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch>=0),
+ attempt_no INTEGER NOT NULL CHECK(attempt_no>0), generation INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('unknown','committed','blocked','cancelled','superseded')), run_id TEXT,
+ plan_id TEXT, selection_json TEXT CHECK(json_type(selection_json)='object'),
+ diagnostic_json TEXT CHECK(json_type(diagnostic_json)='object'),
+ CHECK((state IN ('blocked','cancelled','superseded'))=(plan_id IS NOT NULL AND selection_json IS NOT NULL AND diagnostic_json IS NOT NULL)),
+ PRIMARY KEY(scope,principal,operation_id), UNIQUE(scope,session_id,epoch,attempt_no),
+ CHECK((state='committed')=(run_id IS NOT NULL)),
+ FOREIGN KEY(scope,matter_id) REFERENCES matters(scope,matter_id),
+ FOREIGN KEY(scope,principal,operation_id) REFERENCES control_operations(scope,principal,operation_id),
+ FOREIGN KEY(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)
+ REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)) STRICT;
+CREATE UNIQUE INDEX one_unresolved_preparation ON dispatch_preparations(scope,matter_id) WHERE state='unknown';
+CREATE TABLE worker_checkpoints(
+ run_id TEXT PRIMARY KEY REFERENCES matter_runs(run_id), plan_id TEXT NOT NULL UNIQUE,
+ version INTEGER NOT NULL CHECK(version>0), resume_json TEXT NOT NULL CHECK(json_type(resume_json)='object'),
+ progress_json TEXT NOT NULL CHECK(json_type(progress_json)='object'), updated_at INTEGER NOT NULL) STRICT;
+CREATE UNIQUE INDEX current_selection ON dispatch_preparations(plan_id) WHERE state IN ('blocked','cancelled');

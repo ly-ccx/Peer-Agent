@@ -2192,6 +2192,7 @@ impl MatterService {
                     worker_model_selection: Value::Null,
                 },
                 RunBinding {
+                    requested_contract: Some(contract.get().clone()),
                     matter_id: matter_id.clone(),
                     operation_id: request.operation_id.to_owned(),
                     brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),

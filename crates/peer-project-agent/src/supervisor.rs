@@ -55,6 +55,7 @@ use std::{
 
 mod approval_recovery;
 pub(crate) mod autonomy;
+mod checkpoint;
 mod coordination_erasure;
 mod followup;
 mod isolation;
@@ -1759,6 +1760,9 @@ impl SessionSupervisor {
     }
 
     pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return self.worker_projection(plan_id);
+        }
         let path = self.plan_file(plan_id);
         let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
         serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))
@@ -1770,6 +1774,13 @@ impl SessionSupervisor {
     }
 
     fn write_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string()
+            || plan["planId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("plan-matter-"))
+        {
+            return self.write_checkpoint(plan);
+        }
         let plan_id = plan["planId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1847,6 +1858,12 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn all_delegated_summaries(&self) -> Vec<WorkSessionSummary> {
+        let mut all = self.classic_summaries();
+        all.retain(|s| s.matter_id.is_none());
+        all.extend(self.worker_summaries());
+        all
+    }
+    fn classic_summaries(&self) -> Vec<WorkSessionSummary> {
         let Some(cur_index_stamp) = peer_store::SourceRevision::read(&self.index_file())
             .ok()
             .filter(|s| !s.is_missing())
@@ -1974,6 +1991,15 @@ impl SessionSupervisor {
     /// Canonical writes publish both by replacement. Direct command lookups
     /// continue through the supervisor's existing fresh reads.
     pub fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+        let mut all = self.projected_classic_summaries();
+        let workers = self.worker_summaries();
+        if !workers.is_empty() || all.iter().any(|s| s.matter_id.is_some()) {
+            Arc::make_mut(&mut all).retain(|s| s.matter_id.is_none());
+            Arc::make_mut(&mut all).extend(workers);
+        }
+        all
+    }
+    fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,
@@ -2014,7 +2040,7 @@ impl SessionSupervisor {
         {
             return Arc::clone(summaries);
         }
-        let summaries = Arc::new(self.all_delegated_summaries());
+        let summaries = Arc::new(self.classic_summaries());
         if let Some(before) = before.filter(|v| stamp().as_ref() == Some(v))
             && summaries.len() <= 4096
         {
@@ -2032,6 +2058,9 @@ impl SessionSupervisor {
         plan_id: &str,
         lifecycle_only: bool,
     ) -> Result<Arc<Value>, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return self.worker_projection(plan_id).map(Arc::new);
+        }
         type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
@@ -2149,6 +2178,9 @@ impl SessionSupervisor {
         self.list_sessions(workspace_id)
             .into_iter()
             .filter_map(|summary| {
+                if summary.matter_id.is_some() {
+                    return self.read_plan(&summary.plan_id).ok();
+                }
                 let large = fs::symlink_metadata(self.plan_file(&summary.plan_id))
                     .ok()?
                     .len()
@@ -2771,7 +2803,11 @@ impl SessionSupervisor {
         }
         let at = now_iso();
 
-        let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
+        let plan_id = format!(
+            "plan-{}{}",
+            if matter.is_some() { "matter-" } else { "" },
+            uuid::Uuid::new_v4()
+        );
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
@@ -3129,15 +3165,22 @@ impl SessionSupervisor {
             let reason = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"].clone();
             plan["runner"] = json!({"status":"blocked","blockedReason":reason});
         }
-        self.write_plan(&plan)?;
+        if let Some((binding, _)) = &matter {
+            self.prepare_worker(&mut plan, binding)?;
+        } else {
+            self.write_plan(&plan)?;
+            if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending"
+            {
+                self.worktrees
+                    .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
+                self.publish_isolation_result(&mut plan)?;
+            } else if !blocked {
+                self.open_plan_approval(&plan)?;
+            }
+        }
         drop(snapshot_admission);
-
-        if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending" {
-            self.worktrees
-                .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
-            self.publish_isolation_result(&mut plan)?;
-        } else if !blocked {
-            self.open_plan_approval(&plan)?;
+        if plan["preparationAttempt"].is_u64() && plan["checkpointRun"].is_null() {
+            return Ok(self.summarize(&plan));
         }
         self.finish_parent_dispatch(&mut plan)?;
 

@@ -31,6 +31,9 @@ fn signature(db: &Connection) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
+fn migration_checksum(source: &str, target: &str) -> String {
+    hash(format!("v9:{source}:v10:{target}").as_bytes())
+}
 fn baseline() -> Result<String> {
     let db = Connection::open_in_memory()?;
     for sql in [
@@ -65,7 +68,9 @@ pub(super) fn validate(db: &Connection) -> Result<()> {
     if EXPECTED.get().is_none() {
         let expected = Connection::open_in_memory()?;
         schema(&expected)?;
-        let _ = EXPECTED.set((signature(&expected)?, baseline()?));
+        let target = signature(&expected)?;
+        let checksum = migration_checksum(&baseline()?, &target);
+        let _ = EXPECTED.set((target, checksum));
     }
     let (schema_hash, checksum) = EXPECTED.get().ok_or(Error::Corrupt)?;
     if signature(db)? != *schema_hash
@@ -204,7 +209,7 @@ pub(super) fn upgrade_registered(
         tx.execute_batch(include_str!("runs.sql"))?;
         tx.execute(
             "INSERT INTO schema_migrations VALUES(10,?,round(unixepoch('subsec')*1000))",
-            [checksum],
+            [migration_checksum(&checksum, &signature(&tx)?)],
         )?;
         tx.execute_batch("PRAGMA main.user_version=10")?;
         validate(&tx)?;

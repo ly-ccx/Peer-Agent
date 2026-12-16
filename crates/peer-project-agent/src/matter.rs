@@ -1363,6 +1363,7 @@ impl MatterService {
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
                 tx.cancel_pending_notices(id)?;
+                tx.cancel_blocked_preparations(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);

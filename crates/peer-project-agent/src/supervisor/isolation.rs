@@ -154,7 +154,7 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    pub(super) fn publish_isolation_result(&self, plan: &mut Value) -> Result<(), ProjectError> {
+    pub(super) fn apply_isolation_result(plan: &mut Value) {
         let at = now_iso();
         plan["updatedAt"] = json!(at);
         plan["version"] = json!(plan["version"].as_u64().unwrap_or(1).saturating_add(1));
@@ -211,6 +211,9 @@ impl SessionSupervisor {
                 plan["progress"]["blocked"] = json!(0);
             }
         }
+    }
+    pub(super) fn publish_isolation_result(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        Self::apply_isolation_result(plan);
         self.write_plan(plan)?;
         if plan["status"] == "awaiting_approval" {
             self.open_plan_approval(plan)?;
@@ -371,6 +374,12 @@ impl SessionSupervisor {
         }
         if let Some(binding) = &matter {
             binding.apply(&mut plan["delegationOrigin"]);
+        }
+        if let Some(binding) = &matter
+            && plan["preparationAttempt"].is_u64()
+        {
+            self.prepare_worker(plan, binding)?;
+            return Ok(self.summarize(plan));
         }
         self.write_plan(plan)?;
         if plan["deliveryBinding"]["taskBranch"].is_string() {

@@ -1537,3 +1537,183 @@ fn scheduler_only_discovers_the_live_owners_unexpired_work() -> Result<()> {
     assert!(k.peek_next_due_work(100, &filter)?.ready_items.is_empty());
     Ok(())
 }
+
+fn preparation_fixture() -> Result<(tempfile::TempDir, MatterKernelV10)> {
+    let dir = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_isolated(dir.path())?;
+    let l = k.initialize_workspace(F, 10000, "bot")?;
+    k.admit(Some("bot")).unwrap();
+    k.db.execute("INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at) VALUES('m','w','bot',?,1,1,'{}','pending','code_patch',100,100)",[l])?;
+    Ok((dir, k))
+}
+fn host_write(db: &Connection) -> crate::matter::MatterWrite<'_> {
+    crate::matter::MatterWrite {
+        fence: Some(F),
+        hook: None,
+        read: crate::matter::MatterRead {
+            db,
+            scope: "w",
+            version: 10,
+        },
+    }
+}
+fn prepare_request() -> DispatchPreparation<'static> {
+    DispatchPreparation {
+        operation: "op",
+        matter: "m",
+        session: "session",
+        brief_revision: 1,
+        epoch: 0,
+        attempt: 1,
+    }
+}
+#[test]
+fn preparation_crash_forbids_git_replay_and_default_erase() -> Result<()> {
+    let (_dir, mut k) = preparation_fixture()?;
+    let tx = k.db.transaction()?;
+    drop(
+        host_write(&tx)
+            .begin_worker_preparation(prepare_request())
+            .unwrap(),
+    );
+    tx.commit()?;
+    assert!(
+        host_write(&k.db)
+            .begin_worker_preparation(prepare_request())
+            .is_err()
+    );
+    assert_eq!(count(&k.db, "SELECT count(*) FROM matter_runs"), 0);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM control_operations WHERE state='unknown'"
+        ),
+        1
+    );
+    assert!(matches!(k.erase_workspace(F, false), Err(Error::Unknown)));
+    k.erase_workspace(F, true)?;
+    assert_eq!(
+        count(&k.db, "SELECT count(*) FROM dispatch_preparations"),
+        0
+    );
+    Ok(())
+}
+#[test]
+fn preparation_commits_reservation_and_independent_checkpoint_cas() -> Result<()> {
+    let (_dir, mut k) = preparation_fixture()?;
+    let tx = k.db.transaction()?;
+    let token = host_write(&tx)
+        .begin_worker_preparation(prepare_request())
+        .unwrap();
+    tx.commit()?;
+    let mut c = WorkerCheckpoint {
+        plan_id: "p".into(),
+        version: 0,
+        resume: json!({"initialAttemptId":"attempt"}),
+        progress: json!({"phase":"queued"}),
+    };
+    let run = json!({"sessionId":"session","planId":"p","attemptNo":1,"briefRevision":1,"state":"queued","executionMode":"write","isolation":"worktree","git":{"worktreePath":"/fixture"},"executionContract":{"executionMode":"write","deliveryContract":"code_patch","isolation":"worktree"}});
+    let tx = k.db.transaction()?;
+    host_write(&tx)
+        .reserve_prepared_worker(token, &run, &c)
+        .unwrap();
+    tx.commit()?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM dispatch_preparations JOIN control_operations USING(scope,principal,operation_id,state) JOIN matter_runs USING(run_id) JOIN run_resources USING(run_id) WHERE dispatch_preparations.state='committed' AND matter_runs.state='reserved'"
+        ),
+        1
+    );
+    let writer = host_write(&k.db);
+    c.version = 1;
+    c.progress = json!({"phase":"queued","workerTurnsUsed":1});
+    assert_eq!(writer.checkpoint_worker("session", &c).unwrap(), 2);
+    assert!(writer.checkpoint_worker("session", &c).is_err());
+    c.version = 2;
+    c.resume["plan"] = run;
+    assert!(writer.checkpoint_worker("session", &c).is_err());
+    assert_eq!(writer.worker_checkpoint("p").unwrap().unwrap().version, 2);
+    assert_eq!(
+        count(&k.db, "SELECT resource_revision FROM run_resources"),
+        1
+    );
+    assert_eq!(count(&k.db, "SELECT revision FROM matters"), 1);
+    k.erase_workspace(F, false)?;
+    assert_eq!(count(&k.db, "SELECT count(*) FROM worker_checkpoints"), 0);
+    Ok(())
+}
+
+#[test]
+fn preparation_selection_is_read_only_and_cancel_is_idempotent() -> Result<()> {
+    let (_dir, mut k) = preparation_fixture()?;
+    let tx = k.db.transaction()?;
+    let w = host_write(&tx);
+    let p = w.begin_worker_preparation(prepare_request()).unwrap();
+    w.block_target_selection(
+        p,
+        "plan",
+        &json!({"executionMode":"write","requestedIsolation":"auto"}),
+        &["a".into(), "b".into()],
+    )
+    .unwrap();
+    assert_eq!(w.run("m", "session", 0).unwrap()["state"], "blocked");
+    assert_eq!(w.runs("m", 0, 10, true).unwrap().len(), 1);
+    tx.commit()?;
+    let tx = k.db.transaction()?;
+    let w = host_write(&tx);
+    assert!(
+        w.begin_worker_preparation(DispatchPreparation {
+            attempt: 2,
+            ..prepare_request()
+        })
+        .is_err()
+    );
+    tx.rollback()?;
+    let tx = k.db.transaction()?;
+    let w = host_write(&tx);
+    let retry = w
+        .begin_worker_preparation(DispatchPreparation {
+            attempt: 2,
+            operation: "correct",
+            ..prepare_request()
+        })
+        .unwrap();
+    assert_eq!(
+        count(
+            &tx,
+            "SELECT count(*) FROM dispatch_preparations WHERE state='superseded'"
+        ),
+        1
+    );
+    w.block_target_selection(
+        retry,
+        "plan",
+        &json!({"executionMode":"write"}),
+        &["a".into(), "b".into()],
+    )
+    .unwrap();
+    w.cancel_blocked_preparations("m").unwrap();
+    w.cancel_blocked_preparations("m").unwrap();
+    assert_eq!(w.run("m", "session", 0).unwrap()["hostStatus"], "cancelled");
+    assert!(w.runs("m", 0, 10, true).unwrap().is_empty());
+    tx.commit()?;
+    for table in [
+        "matter_runs",
+        "worker_checkpoints",
+        "matter_run_leases",
+        "worker_mailbox",
+        "matter_results",
+    ] {
+        assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE purpose='cancelled'"
+        ),
+        1
+    );
+    k.erase_workspace(F, false)?;
+    Ok(())
+}
