@@ -4,7 +4,7 @@ use crate::ReadConversationOptions;
 use peer_store::QuietWindow;
 use serde_json::{Value, json};
 
-fn message(row: Value) -> Option<Value> {
+fn message(workspace: &str, row: Value) -> Option<Value> {
     let p = &row["payload"];
     let entity = row["entityKind"].as_str()?;
     let purpose = row["purpose"].as_str()?;
@@ -30,22 +30,31 @@ fn message(row: Value) -> Option<Value> {
             }
             reply
         }
-        ("decision_gate" | "delivery", "card") => {
+        ("decision_gate", "card") | ("gate", "escalation") => {
+            let gate = if entity == "gate" {
+                &p["gate"]
+            } else {
+                &p["card"]["gateId"]
+            };
+            let reference = json!({"workspaceId":workspace,"matterId":p["matterId"].as_str()?,"gateId":gate.as_str()?});
+            json!({"kind":"system_card","role":"assistant","card":"decision_gate","content":"",
+ "cards":[{"cardId":row["id"],"kind":"decision_gate","actions":[{"id":"open_matter","payload":reference}]}]})
+        }
+        ("delivery", "card") => {
             let mut card = p["card"].clone();
             if !card.is_object() {
                 return None;
             }
-            card["kind"] = json!(if entity == "delivery" {
-                "matter_delivery"
-            } else {
-                "decision_gate"
-            });
+            card["kind"] = json!("matter_delivery");
             card["matterId"] = p["matterId"].clone();
             card["activityId"] = p["activityId"].clone();
             json!({"kind":"system_card","role":"assistant","cards":[card],"content":""})
         }
-        ("gate", "escalation") => {
-            json!({"kind":"system_card","role":"assistant","cards":[{"kind":"decision_gate","gateId":p["gate"]}],"content":""})
+        ("gate", name) if name.starts_with("answered/v") => {
+            json!({"kind":"system_card","role":"assistant","cards":[{"kind":"decision_gate","gateId":p["gateId"],"matterId":p["matterId"],"status":"answered"}],"content":""})
+        }
+        ("gate", name) if name.starts_with("reply/v") => {
+            json!({"kind":"agent_reply","role":"assistant","content":p["text"],"gateId":p["gateId"],"matterId":p["matterId"]})
         }
         ("activity" | "reservation" | "wait", "notice") | ("preparation", "cancelled") => {
             json!({"kind":"system_card","role":"assistant","matterId":p["matterId"],"meta":p,"content":p["notice"].as_str().unwrap_or_default()})
@@ -82,7 +91,7 @@ pub fn window(
     let mut messages = Vec::new();
     let mut cursor = None;
     for row in page.messages {
-        let Some(m) = message(row) else {
+        let Some(m) = message(main.workspace, row) else {
             return json!({"ok":false,"code":"UPGRADE_REQUIRED"});
         };
         if page.has_more && cursor.is_none() {

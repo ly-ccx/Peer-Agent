@@ -74,11 +74,15 @@ impl Source for LiveSource {
         Ok(slice.bytes)
     }
 }
+enum Subject {
+    Mail(db::MailRecord),
+    Gate(db::GateLease),
+}
 struct Claimed {
     source: LiveSource,
     epoch: String,
     run: db::RunRecord,
-    mail: db::MailRecord,
+    subject: Subject,
     writer: db::WorkspaceWriterState,
 }
 fn audit(e: auth::AuthorizationEvidence) {
@@ -88,6 +92,16 @@ fn audit(e: auth::AuthorizationEvidence) {
     ));
 }
 impl Claimed {
+    fn mail(&self) -> Option<&db::MailRecord> {
+        match &self.subject {
+            Subject::Mail(m) => Some(m),
+            Subject::Gate(_) => None,
+        }
+    }
+    fn question(&self) -> bool {
+        self.mail().is_some_and(|m| m.kind == "question")
+    }
+
     fn target(&self) -> Target<'_> {
         Target {
             workspace: &self.run.scope,
@@ -97,16 +111,17 @@ impl Claimed {
                 epoch: self.run.epoch,
                 version: self.run.version,
             },
-            mail_seq: Some(self.mail.seq),
+            mail_seq: self.mail().map(|m| m.seq),
         }
     }
-    fn lease(&self) -> db::Lease<'_> {
-        db::Lease {
-            seq: self.mail.seq,
+    fn lease(&self) -> TurnResult<db::Lease<'_>> {
+        let mail = self.mail().ok_or(Error::PermissionDenied)?;
+        Ok(db::Lease {
+            seq: mail.seq,
             owner: &self.writer.owner,
-            generation: self.mail.lease_generation,
-            version: self.mail.version,
-        }
+            generation: mail.lease_generation,
+            version: mail.version,
+        })
     }
     fn request<'a>(
         &'a self,
@@ -117,7 +132,7 @@ impl Claimed {
         let (_, _, _, access) = self.source.binding(&self.run.scope)?;
         let action = if answer.is_some() {
             auth::Action::AnswerWorker {
-                question_seq: self.mail.seq,
+                question_seq: self.lease()?.seq,
             }
         } else {
             auth::Action::ReadMatter
@@ -134,7 +149,10 @@ impl Claimed {
             grant: auth::Grant {
                 capability: action.capability(),
                 resource_scope: r.matter,
-                expires_at_ms: self.mail.lease_until.ok_or(Error::StaleEpoch)?,
+                expires_at_ms: match &self.subject {
+                    Subject::Gate(g) => g.until,
+                    Subject::Mail(m) => m.lease_until.ok_or(Error::StaleEpoch)?,
+                },
                 revoked: false,
                 access,
             },
@@ -143,10 +161,14 @@ impl Claimed {
             target: r,
             session_id: &self.run.session_id,
             attempt_no: self.run.attempt_no,
-            claim: answer.map(|key| auth::Claim {
-                lease: self.lease(),
-                operation_key: key,
-            }),
+            claim: if let Some(key) = answer {
+                Some(auth::Claim {
+                    lease: self.lease()?,
+                    operation_key: key,
+                })
+            } else {
+                None
+            },
             new_worktree: false,
         })
     }
@@ -162,10 +184,13 @@ impl Claimed {
         if !rt.is_enabled() || !rt.host.holds_lease_generation(scope, &self.epoch) {
             return Err(Error::StaleEpoch);
         }
-        let key = format!(
-            "task:{}:{}:{}:{}",
-            self.run.run_id, self.run.epoch, self.mail.seq, self.mail.lease_generation
-        );
+        let key = match &self.subject {
+            Subject::Gate(g) => format!("gate-turn:{}:{}:{}", g.gate, g.gate_version, g.generation),
+            Subject::Mail(m) => format!(
+                "task:{}:{}:{}:{}",
+                self.run.run_id, self.run.epoch, m.seq, m.lease_generation
+            ),
+        };
         let op = db::Operation {
             key: &key,
             fence: db::Fence {
@@ -176,8 +201,19 @@ impl Claimed {
             },
         };
         let t = self.target();
-        auth::authorize(k, self.request(now, None)?, audit)?;
-        if self.mail.kind == "question" {
+        let authorized = self
+            .request(now, None)
+            .and_then(|req| auth::authorize(k, req, audit));
+        if let Subject::Gate(g) = &self.subject {
+            let result = outcome.ok().filter(|_| {
+                authorized.is_ok() && turn.context().revalidate(k, t, &self.source, now).is_ok()
+            });
+            k.finish_gate_turn(op, g, result.as_deref())?;
+            rt.emit_changed(vec![scope.clone()]);
+            return Ok(());
+        }
+        authorized?;
+        if self.question() {
             match outcome {
                 Ok(text) => {
                     turn.answer(
@@ -189,7 +225,7 @@ impl Claimed {
                     )?;
                 }
                 Err(f) => {
-                    k.fail_question_turn(op, t.run, self.lease(), f.is_none())?;
+                    k.fail_question_turn(op, t.run, self.lease()?, f.is_none())?;
                 }
             }
         } else {
@@ -239,23 +275,39 @@ pub(super) fn claim(
         generation: writer.generation,
         now,
     };
-    let snap = k.claim_task_turn(
-        db::Operation {
-            key: &uuid::Uuid::new_v4().to_string(),
-            fence: f,
-        },
-        &source.bot,
-        &item.key,
-        now.checked_add(120000).ok_or(Error::Conflict)?,
-    )?;
+    let op = db::Operation {
+        key: &uuid::Uuid::new_v4().to_string(),
+        fence: f,
+    };
+    let until = now.checked_add(120000).ok_or(Error::Conflict)?;
+    let (run, subject) = if item.kind == db::DueKind::Gate {
+        let Some(g) = k.claim_gate(op, &source.bot, &item.key, until)? else {
+            rt.emit_changed(vec![item.workspace_id]);
+            return Ok(Box::pin(async {
+                let commit: Commit = Box::new(|_, _| Ok(()));
+                commit
+            }));
+        };
+        let snap = k.read_task_turn_context(f.workspace, &g.matter, &g.run, g.epoch, None, 0)?;
+        (snap.authority.run, Subject::Gate(g))
+    } else {
+        let snap = k.claim_task_turn(op, &source.bot, &item.key, until)?;
+        (
+            snap.authority.run,
+            Subject::Mail(snap.target.ok_or(Error::SourceMissing)?),
+        )
+    };
     let task = Claimed {
         source,
         epoch,
-        run: snap.authority.run,
-        mail: snap.target.ok_or(Error::SourceMissing)?,
+        run,
+        subject,
         writer,
     };
-    let rules = peer_project_agent::system_context::task_turn_rules(task.mail.kind == "question");
+    let rules = match &task.subject {
+        Subject::Gate(_) => peer_project_agent::system_context::gate_turn_rules(),
+        Subject::Mail(_) => peer_project_agent::system_context::task_turn_rules(task.question()),
+    };
     let turn = TaskTurn::freeze(
         k,
         task.request(now, None)?,
@@ -265,6 +317,17 @@ pub(super) fn claim(
         32768,
         audit,
     )?;
+    if let Subject::Gate(g) = &task.subject {
+        let facts = turn
+            .context()
+            .untrusted_facts
+            .first()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .ok_or(Error::SourceMissing)?;
+        if facts[0][0] != g.gate {
+            return Err(Error::StaleEpoch);
+        }
+    }
     let permit = rt
         .host
         .try_claim_candidate_review(&task.run.scope, &task.run.matter_id, &cancel)
@@ -283,17 +346,27 @@ pub(super) fn claim(
     let logical = id.logical_conversation_id.clone();
     let frozen = (id.runtime_identity.clone(), id.permission_version);
     let lease_epoch = task.epoch.clone();
-    let claim = db::TaskTransport {
-        workspace: workspace.clone(),
-        bot: task.source.bot.clone(),
-        matter: task.run.matter_id.clone(),
-        run: task.run.run_id.clone(),
-        epoch: task.run.epoch,
-        version: task.run.version,
-        seq: task.mail.seq,
-        generation: task.writer.generation,
-        lease_generation: task.mail.lease_generation,
-        attempt,
+    let bot = task.source.bot.clone();
+    let claim = match &task.subject {
+        Subject::Gate(g) => db::TransportClaim::Gate(db::GateTransport {
+            workspace: workspace.clone(),
+            bot: bot.clone(),
+            generation: task.writer.generation,
+            lease: g.clone(),
+            attempt,
+        }),
+        Subject::Mail(mail) => db::TransportClaim::Mail(db::TaskTransport {
+            workspace: workspace.clone(),
+            bot: task.source.bot.clone(),
+            matter: task.run.matter_id.clone(),
+            run: task.run.run_id.clone(),
+            epoch: task.run.epoch,
+            version: task.run.version,
+            seq: mail.seq,
+            generation: task.writer.generation,
+            lease_generation: mail.lease_generation,
+            attempt,
+        }),
     };
     rt.spawner
         .spawn(move |guard| {
@@ -308,7 +381,7 @@ pub(super) fn claim(
                     use peer_runtime::harness::task::{TaskFailure, TaskRequest};
                     let live = LiveSource {
                         rt: runtime.clone(),
-                        bot: claim.bot.clone(),
+                        bot,
                     };
                     let authority = || {
                         runtime.is_enabled()
@@ -334,7 +407,7 @@ pub(super) fn claim(
                     let request = TaskRequest {
                         home: &runtime.data_home,
                         logical: &logical,
-                        claim: db::TransportClaim::Mail(claim),
+                        claim,
                         binding: &binding,
                         model_selection: selection.as_ref().map(|s| &s.selection),
                         prompt: &prompt,

@@ -134,12 +134,15 @@ pub fn execute(
                 .iter()
                 .find(|g| g.gate_id == *gate_id && g.status == "open")
                 .ok_or(Error::Conflict)?;
-            let questions: Value =
-                serde_json::from_str(&gate.questions_json).map_err(|_| Error::Incompatible)?;
             let answers = q.answers.as_ref().ok_or(Error::Incompatible)?;
-            crate::matter::decision_gate::answer_summary(&json!({"questions":questions}), answers)
-                .map_err(|_| Error::Incompatible)?;
-            k.answer_decision_gate(op, gate_id, version, answers)?
+            crate::matter::MatterService::new(host.data_home()).owner_gate("project.matter.answer_gate",
+                &json!({"version":1,"workspaceId":w,"matterId":gate.matter_id,"gateId":gate_id,
+                    "operationId":q.operation_id,"expectedVersion":version,"expectedMatterVersion":gate.expected_matter_version,
+                    "answers":answers})).map_err(|e|match e["code"].as_str(){
+                        Some("VERSION_CONFLICT"|"IDEMPOTENCY_CONFLICT")=>Error::Conflict,
+                        Some("INVALID_INPUT")=>Error::Incompatible,_=>Error::PermissionDenied
+                    })?;
+            gate_id.clone()
         }
         (ActionSubject::Result { result_id }, "retry_finalization") => {
             let r = snap

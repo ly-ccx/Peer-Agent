@@ -46,6 +46,8 @@ pub struct DueScheduleFilter {
 pub enum DueKind {
     Input,
     InputExpiry,
+    Gate,
+    GateExpiry,
     Mail,
     MailExpiry,
     WorkerAnswer,
@@ -265,19 +267,12 @@ impl MatterKernelV10 {
         answers: &Value,
     ) -> Result<String> {
         self.write_tx(op, "answer_gate", None, (gate, version, answers), |db| {
-            one(db.execute(
-                "UPDATE decision_gates SET status='answered',answers_json=?,updated_at=?,version=version+1 WHERE
-            scope=? AND gate_id=? AND version=? AND status='open' AND EXISTS(SELECT 1 FROM matters m WHERE
-            m.matter_id=decision_gates.matter_id AND m.status NOT IN ('delivered','cancelled') AND
-            m.revision=expected_matter_version)",
-                params![
-                    answers.to_string(),
-                    crate::lease::stamp(op.fence.now).map_err(|_| Error::Invalid)?,
-                    op.fence.workspace,
-                    gate,
-                    version
-                ],
-            )?)?;
+            gates::answer(db, op.fence, gate,version,answers)?;
+            let matter:String=db.query_row("SELECT matter_id FROM decision_gates WHERE gate_id=?",[gate],|r|r.get(0))?;
+            db.execute("UPDATE matters SET revision=revision+1,activity_seq=activity_seq+1,changed_at=? WHERE matter_id=?",params![op.fence.now,matter])?;
+            db.execute("INSERT INTO matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind)
+                SELECT ?,matter_id,activity_seq,'decision_answered','user','',?,?,?,'answer_gate' FROM matters WHERE matter_id=?",
+                params![id(),json!({"gateId":gate}).to_string(),op.key,crate::lease::stamp(op.fence.now).map_err(|_|Error::Invalid)?,matter])?;
             Ok(gate.into())
         })
     }
@@ -339,6 +334,8 @@ impl MatterKernelV10 {
         let task = "JOIN matters l ON l.matter_id=x.matter_id";
         let ordered = "AND NOT EXISTS(SELECT 1 FROM timeline_outbox prev WHERE prev.target_logical_conversation_id=x.target_logical_conversation_id AND prev.seq<x.seq AND prev.state!='acked')";
         for (kind, table, index, condition, due, join, key) in [
+            (Gate,"gate_continuation","gate_due","x.state='pending' AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=x.matter_id AND b.kind IN ('question','settled') AND b.state='leased') AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=x.matter_id AND c.state='leased')","x.next_due_at",task,"x.gate_id"),
+            (GateExpiry,"gate_continuation","gate_expiry","x.state='leased'","x.lease_until",task,"x.gate_id"),
             (
                 Input,
                 "turn_attempts",
@@ -469,7 +466,7 @@ impl MatterKernelV10 {
                 "AND x.kind IN ('question','settled') AND l.status!='cancelled' AND EXISTS(
                    SELECT 1 FROM authorized_run_slots a WHERE a.run_id=x.run_id AND a.epoch=x.epoch AND
                    ((x.kind='question' AND a.state='waiting') OR (x.kind='settled' AND a.state='settled')))
-                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=x.matter_id AND b.kind IN ('question','settled') AND b.state='leased')"
+                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=x.matter_id AND b.kind IN ('question','settled') AND b.state='leased') AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=x.matter_id AND c.state='leased')"
             } else {
                 ""
             };
@@ -485,7 +482,7 @@ impl MatterKernelV10 {
             json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) ORDER BY {due} LIMIT 1");
             let skip = match kind {
                 Input => foreground.as_str(),
-                Mail => background.as_str(),
+                Mail | Gate => background.as_str(),
                 _ => "[]",
             };
             if let Some(item) = tx
@@ -543,7 +540,7 @@ impl MatterKernelV10 {
                   WHERE r.scope=?8 AND r.run_id=?3 AND r.epoch=?4 AND m.owner_bot_id=?9 AND m.status!='cancelled'
                   AND ((worker_mailbox.kind='question' AND r.state='waiting') OR (worker_mailbox.kind='settled' AND r.state='settled')))
                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?6 AND b.kind IN ('question','settled') AND b.state='leased')
-                RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
+                AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=?6 AND c.state='leased') RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
             if kind=="settled" {
                 one(db.execute("UPDATE matter_results SET finalization_status='running',version=version+1
                   WHERE workspace_id=? AND matter_id=? AND run_id=? AND epoch=? AND finalization_status IN ('pending','failed')",params![f.workspace,matter,run,epoch])?)?;

@@ -237,10 +237,10 @@ impl MatterKernelV10 {
                 }
                 let gate = id();
                 db.execute(
-                    "INSERT INTO decision_gates VALUES(?,?,?,?,'autonomous_retry_limit','[{\"id\":\"continue\",\"question\":\"Continue?\"}]','open',NULL,?,?,?,1)",
+                    "INSERT INTO decision_gates VALUES(?,?,?,?,'autonomous_retry_limit','[{\"questionId\":\"continue\",\"prompt\":\"Continue?\",\"options\":[],\"allowFreeText\":true}]','open',NULL,?,?,?,1)",
                     params![gate, f.workspace, r.matter, revision, r.run, f.now, f.now],
                 )?;
-                let body = json!({"gate":gate});
+                let body = json!({"gate":gate,"matterId":r.matter,"createdAt":crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?});
                 r.mail(db, op, "escalation", None, &body)?;
                 v10_timeline::enqueue(db, f, &l, "gate", &gate, "escalation", &body)?;
                 Ok(gate)

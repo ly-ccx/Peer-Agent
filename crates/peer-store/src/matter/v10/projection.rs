@@ -322,7 +322,8 @@ impl MatterKernelV10 {
                 .optional()?,
             view: tx.query_row("SELECT * FROM matter_view_meta WHERE matter_id=?", [m], ViewRecord::read).optional()?,
             gates: rows(&tx, "SELECT * FROM decision_gates WHERE matter_id=? AND
-            (status='open' OR (status='answered' AND created_by_run_id=?)) ORDER BY created_at,gate_id", params![m,r])?,
+            (status='open' OR (status='answered' AND created_by_run_id=?))
+            ORDER BY EXISTS(SELECT 1 FROM gate_continuation b WHERE b.gate_id=decision_gates.gate_id AND b.gate_version=decision_gates.version AND b.state='leased'),created_at,gate_id", params![m,r])?,
         })
     }
     pub fn read_bot_projection_snapshot(

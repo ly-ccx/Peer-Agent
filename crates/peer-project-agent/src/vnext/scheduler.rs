@@ -221,7 +221,7 @@ impl InFlight {
         let single = d.single_concurrency(&bot);
         let lane = match item.kind {
             db::DueKind::Input => Foreground,
-            db::DueKind::Mail => Background,
+            db::DueKind::Mail | db::DueKind::Gate => Background,
             _ => Lane::Other(std::mem::discriminant(&item.kind)),
         };
         let key = (bot.clone(), lane, item.key.clone());

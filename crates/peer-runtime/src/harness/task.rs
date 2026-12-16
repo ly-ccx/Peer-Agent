@@ -59,6 +59,7 @@ impl TaskRequest<'_> {
             worktree_id: None,
             run_id: self.claim.run().to_owned(),
             turn_id: match &self.claim {
+                TransportClaim::Gate(t) => t.attempt.clone(),
                 TransportClaim::Mail(t) => t.attempt.clone(),
                 TransportClaim::Input(t) => t.turn.clone(),
             },

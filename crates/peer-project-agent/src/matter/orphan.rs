@@ -60,7 +60,7 @@ fn blocker(
         return Ok(Some("waiting"));
     }
     if read.has_pending_task_mail(id)? {
-        return Ok(Some("wake_in_flight"));
+        return Ok(Some("task_mail_pending"));
     }
     Ok(None)
 }
@@ -130,36 +130,6 @@ impl MatterService {
             inspect(tx, scope, id, clock(), grace, admission)
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn admit_orphan(&self, scope: &str, id: &str, event: &Value) -> Result<bool> {
-        self.store.write(scope, |tx| {
-            let current = tx.orphan_epoch(id)?;
-            let payload = &event["payload"];
-            let reason = if current.is_none_or(|e| {
-                payload["epoch"] != e.number || payload["firedRevision"].as_u64() != e.fired
-            }) {
-                Some("epoch_closed")
-            } else {
-                blocker(tx, id, &tx.get(id)?)?
-            };
-            if let Some(reason) = reason {
-                tx.suppress_orphan_wake(
-                    id,
-                    event["matterOutboxId"].as_i64().ok_or_else(invalid)?,
-                    reason,
-                )?;
-                return Ok(false);
-            }
-            // Consume the one trial before returning the event to the host.
-            // A crash after admission is an unknown outcome requiring attention.
-            Ok(tx.set_intent_state(
-                event["matterOutboxId"].as_i64().ok_or_else(invalid)?,
-                "pending",
-                "settled",
-            )?)
-        })
-    }
 }
 
 fn inspect(
@@ -175,7 +145,7 @@ fn inspect(
     };
     let mut doc = tx.get(id)?;
     if let Some(reason) = blocker(tx, id, &doc)? {
-        if reason == "wake_in_flight" {
+        if reason == "task_mail_pending" {
             return Ok(Inspection::Deferred);
         }
         if takeover(reason) {
@@ -221,7 +191,7 @@ fn inspect(
     }
     let reason = "matter_orphaned_in_progress";
     let key = crate::sha256_json(&json!([scope, id, reason, epoch.number]));
-    let payload = json!({"wakeKind":reason,"reason":reason,"epoch":epoch.number,"firedRevision":versions.revision});
+    let payload = json!({"reason":reason,"epoch":epoch.number,"firedRevision":versions.revision});
     let mut activity = Activity {
         activity_id: key.clone(),
         seq: 0,

@@ -16,6 +16,8 @@ impl Dispatcher for LiveDispatcher {
             sources: Some(vec![
                 Input,
                 Mail,
+                Gate,
+                GateExpiry,
                 WorkerAnswer,
                 Timeline,
                 TimelineExpiry,
@@ -45,7 +47,7 @@ impl Dispatcher for LiveDispatcher {
         if item.kind == Input {
             return super::logical_input::claim(rt, k, item, now, cancel, writer, epoch);
         }
-        if item.kind == Mail {
+        if matches!(item.kind, Mail | Gate) {
             return super::task_turn::claim(rt, k, item, now, cancel, writer, epoch);
         }
         let commit: Commit = Box::new(move |k, now| {
@@ -73,6 +75,16 @@ impl Dispatcher for LiveDispatcher {
                     if k.commit_next_timeline_item(f, &item.key)?.is_some() {
                         rt.emit_conversation_changed(&workspace, None);
                     }
+                }
+                GateExpiry => {
+                    k.expire_gate(
+                        db::Operation {
+                            fence: f,
+                            key: &uuid::Uuid::new_v4().to_string(),
+                        },
+                        &item.key,
+                    )?;
+                    rt.emit_changed(vec![workspace]);
                 }
                 WorkerAnswer => {
                     if !rt.host.profiles().read(&workspace).is_some_and(|p| {

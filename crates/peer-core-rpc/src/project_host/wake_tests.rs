@@ -1974,3 +1974,106 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
         engine.shutdown.cancel();
     }
 }
+
+#[tokio::test]
+async fn gate_continuation_runs_isolated_once_for_the_creator() {
+    use peer_store::matter::v10::*;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let engine = start_engine(home.path(), Some(mock_loopback_loader(endpoint)));
+    let rt = &engine.project_host;
+    let (entry, _) = rt.host.bind_workspace(project.path(), None).unwrap();
+    let ws = &entry.workspace_id;
+    let bot = register_scoped(rt, ws);
+    rt.host.ensure_lease(ws).unwrap();
+    rt.set_recovery_ready(ws);
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let logical = k.logical_for_bot(ws, &bot).unwrap().unwrap();
+    let writer = k.workspace_writer_state(ws).unwrap().unwrap();
+    let fence = Fence {
+        workspace: ws,
+        owner: rt.host.host_id(),
+        generation: writer.generation,
+        now: peer_project_agent::parse_iso_ms(&now_iso()).unwrap(),
+    };
+    let run = Run {
+        matter: "subject",
+        run: "creator",
+        epoch: 0,
+        version: 1,
+    };
+    k.initialize_run(
+        Operation {
+            key: "start",
+            fence,
+        },
+        &logical,
+        run,
+        "session",
+        &json!({"deliveryContract":"code_patch","executionMode":"write","isolation":"worktree"}),
+        60000,
+    )
+    .unwrap();
+    let mut gate = String::new();
+    for revision in 1..=4 {
+        gate = k
+            .evaluate_and_record_autonomous_retry(
+                Operation {
+                    key: &format!("retry-{revision}"),
+                    fence,
+                },
+                run,
+                revision,
+                Retry::HandoffRun,
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    k.answer_decision_gate(
+        Operation {
+            key: "decision",
+            fence,
+        },
+        &gate,
+        1,
+        &json!([{"continue":"decision-token"}]),
+    )
+    .unwrap();
+    let stop = engine.shutdown.child_token();
+    rt.start_due_work(stop.clone());
+    let (mut stream, _) = timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let body = read_http_request_body(&mut stream).await;
+    assert!(body.contains("decision-token"));
+    write_sse_reply(&mut stream, "Acknowledged decision").await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let snap = k
+                .read_bot_projection_snapshot(ws, &bot, &logical, None, 32)
+                .unwrap();
+            assert!(snap.mailbox.iter().all(|m| m.kind == "escalation"));
+            if snap.timeline.len() == 2 {
+                assert!(snap.results.is_empty());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    stop.cancel();
+    engine.shutdown_and_drain().await;
+}

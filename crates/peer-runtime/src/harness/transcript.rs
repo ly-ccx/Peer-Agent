@@ -76,6 +76,9 @@ impl HarnessTranscript {
                     use peer_store::matter::v10::TransportClaim;
                     let terminal = (phase == "terminal").then_some(state);
                     match t {
+                        TransportClaim::Gate(g) => {
+                            tx.record_gate_transport(g, session, &f.runtime_instance_id, terminal)
+                        }
                         TransportClaim::Mail(m) => {
                             tx.record_task_transport(m, session, &f.runtime_instance_id, terminal)
                         }

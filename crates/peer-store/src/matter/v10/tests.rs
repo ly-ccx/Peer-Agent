@@ -2237,3 +2237,74 @@ fn foreground_claim_orders_equal_timestamps_and_excludes_a_second_owner_slot() -
     );
     Ok(())
 }
+
+#[test]
+fn gate_continuation_is_fenced_to_creator_and_never_acks_worker_mail() -> Result<()> {
+    for creator in [None, Some("r"), Some("old")] {
+        let (_dir, mut k, _l) = fixture()?;
+        k.db.execute(
+            "INSERT INTO decision_gates VALUES('g','w','m',1,'','[{}]','open',NULL,?,'t','t',1)",
+            [creator],
+        )?;
+        let answers = json!([{"continue":true}]);
+        k.answer_decision_gate(op("answer"), "g", 1, &answers)?;
+        k.answer_decision_gate(op("answer"), "g", 1, &answers)?;
+        assert!(
+            k.answer_decision_gate(op("duplicate"), "g", 1, &answers)
+                .is_err()
+        );
+        assert_eq!(count(&k.db, "SELECT revision FROM matters"), 2);
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM matter_activities WHERE kind='decision_answered'"
+            ),
+            1
+        );
+        match creator {
+            None => {
+                assert_eq!(count(&k.db, "SELECT count(*) FROM gate_continuation"), 0);
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM timeline_outbox WHERE purpose='answered/v2'"
+                    ),
+                    1
+                );
+            }
+            Some("r") => {
+                assert!(k.claim_gate(op("wrong"), "other", "g", 200).is_err());
+                let lease = k.claim_gate(op("lease"), "bot", "g", 200)?.unwrap();
+                assert!(
+                    k.claim_gate(op("duplicate-lease"), "bot", "g", 200)
+                        .is_err()
+                );
+                let id = k.finish_gate_turn(op("finish"), &lease, Some("summary"))?;
+                assert_eq!(
+                    id,
+                    k.finish_gate_turn(op("finish"), &lease, Some("summary"))?
+                );
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM timeline_outbox WHERE purpose='reply/v2'"
+                    ),
+                    1
+                );
+            }
+            _ => {
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM gate_continuation WHERE state='unknown'"
+                    ),
+                    1
+                );
+                assert!(k.claim_gate(op("stale"), "bot", "g", 200).is_err());
+                assert_eq!(count(&k.db, "SELECT count(*) FROM timeline_outbox"), 0);
+            }
+        }
+        assert_eq!(count(&k.db, "SELECT count(*) FROM worker_mailbox"), 0);
+    }
+    Ok(())
+}

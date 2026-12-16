@@ -29,37 +29,71 @@ pub struct InputTransport {
     pub lease_generation: i64,
 }
 #[derive(Clone, Serialize)]
+pub struct GateTransport {
+    pub workspace: String,
+    pub bot: String,
+    pub generation: i64,
+    pub lease: GateLease,
+    pub attempt: String,
+}
+#[derive(Clone, Serialize)]
 pub enum TransportClaim {
+    Gate(GateTransport),
     Mail(TaskTransport),
     Input(InputTransport),
 }
 impl TransportClaim {
     pub fn workspace(&self) -> &str {
         match self {
+            Self::Gate(t) => &t.workspace,
             Self::Mail(t) => &t.workspace,
             Self::Input(t) => &t.workspace,
         }
     }
     pub fn matter(&self) -> Option<&str> {
         match self {
+            Self::Gate(t) => Some(&t.lease.matter),
             Self::Mail(t) => Some(&t.matter),
             Self::Input(t) => t.matter.as_deref(),
         }
     }
     pub fn attempt(&self) -> &str {
         match self {
+            Self::Gate(t) => &t.attempt,
             Self::Mail(t) => &t.attempt,
             Self::Input(t) => &t.attempt,
         }
     }
     pub fn run(&self) -> &str {
         match self {
+            Self::Gate(t) => &t.lease.run,
             Self::Mail(t) => &t.run,
             Self::Input(t) => &t.turn,
         }
     }
 }
 impl MatterWrite<'_> {
+    pub fn record_gate_transport(
+        &self,
+        t: &GateTransport,
+        native: &str,
+        driver: &str,
+        terminal: Option<&str>,
+    ) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        let g = &t.lease;
+        if native.is_empty() || driver.is_empty() || t.attempt.is_empty() || t.workspace!=self.scope || t.generation!=f.generation ||
+        !self.db.prepare("SELECT 1 FROM current_gate_run r JOIN gate_continuation c USING(gate_id,gate_version,matter_id,run_id)
+          JOIN matter_runs m ON m.run_id=r.run_id WHERE r.scope=? AND r.owner_bot_id=? AND r.gate_id=? AND r.gate_version=? AND r.matter_id=?
+          AND r.run_id=? AND m.epoch=? AND c.state='leased' AND c.lease_owner=? AND c.lease_generation=? AND c.lease_until=? AND c.lease_until>?")?
+        .exists(params![self.scope,t.bot,g.gate,g.gate_version,g.matter,g.run,g.epoch,f.owner,g.generation,g.until,f.now])? { return Err(E::OperationConflict) }
+        let key = hash(
+            json!(["gate", g.gate, g.gate_version, g.generation])
+                .to_string()
+                .as_bytes(),
+        );
+        self.record_episode(t, &g.matter, &t.attempt, &key, (native, driver, terminal))
+    }
     pub fn record_task_transport(
         &self,
         t: &TaskTransport,

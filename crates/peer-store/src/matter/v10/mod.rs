@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
 mod foreground;
+mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
+pub use gates::GateLease;
 mod compat;
 mod effects;
 mod preparation;
@@ -24,7 +26,7 @@ mod results;
 mod termination;
 mod transport;
 pub use termination::{HostTermination, TerminationKind};
-pub use transport::{InputTransport, TaskTransport, TransportClaim};
+pub use transport::{GateTransport, InputTransport, TaskTransport, TransportClaim};
 #[cfg(test)]
 mod tests;
 mod upgrade;

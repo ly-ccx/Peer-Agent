@@ -127,7 +127,7 @@ impl MatterWrite<'_> {
         answers: Option<&Value>,
         at: &str,
     ) -> MatterStoreResult<()> {
-        if status=="open" || self.db.execute("UPDATE decision_gates SET status=?4,answers_json=?5,updated_at=?6,version=version+1
+        if !matches!(status,"cancelled"|"superseded") || self.db.execute("UPDATE decision_gates SET status=?4,answers_json=?5,updated_at=?6,version=version+1
           WHERE scope=?1 AND matter_id=?2 AND gate_id=?3 AND status='open'",params![self.scope,id,gate,status,answers.map(encode).transpose()?,at])?!=1 {
            return Err(MatterStoreError::Invalid);
         }
@@ -182,18 +182,6 @@ impl MatterWrite<'_> {
         AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2 AND revision=?4)",
             params![self.scope, id, epoch, revision, now],
         )? == 1)
-    }
-
-    pub fn suppress_orphan_wake(
-        &self,
-        id: &str,
-        intent: i64,
-        reason: &str,
-    ) -> MatterStoreResult<()> {
-        self.db.execute("UPDATE matter_outbox SET state='settled',payload_json=json_set(payload_json,'$.suppressed',?4)
-          WHERE id=?3 AND matter_id=?2 AND state='pending' AND json_extract(payload_json,'$.wakeKind')='matter_orphaned_in_progress'
-          AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",params![self.scope,id,intent,reason])?;
-        Ok(())
     }
 }
 

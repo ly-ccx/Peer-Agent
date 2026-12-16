@@ -262,3 +262,22 @@ CREATE TABLE input_admissions(
  REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id)) STRICT;
 CREATE TRIGGER immutable_input_admission BEFORE UPDATE ON input_admissions
  BEGIN SELECT RAISE(ABORT,'immutable_input_admission'); END;
+
+-- An owner decision is not a Worker question or a delivery result.
+CREATE TABLE gate_continuation(
+ gate_id TEXT NOT NULL REFERENCES decision_gates, gate_version INTEGER NOT NULL,
+ matter_id TEXT NOT NULL REFERENCES matters, run_id TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','leased','committed','unknown')),
+ next_due_at INTEGER NOT NULL, lease_owner TEXT, lease_until INTEGER,
+ lease_generation INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(gate_id,gate_version),
+ CHECK((state='leased')=(lease_until IS NOT NULL AND lease_owner IS NOT NULL))) STRICT;
+CREATE INDEX gate_due ON gate_continuation(state,next_due_at,gate_id);
+CREATE INDEX gate_expiry ON gate_continuation(state,lease_until,gate_id);
+CREATE UNIQUE INDEX one_leased_gate ON gate_continuation(matter_id) WHERE state='leased';
+CREATE VIEW current_gate_run AS
+ SELECT g.gate_id,g.version AS gate_version,r.run_id,r.matter_id,r.scope,m.owner_bot_id,m.logical_conversation_id
+ FROM decision_gates g JOIN authorized_run_slots r ON r.scope=g.scope AND r.matter_id=g.matter_id AND r.run_id=g.created_by_run_id
+ JOIN matters m ON m.scope=r.scope AND m.matter_id=r.matter_id
+ WHERE g.status='answered' AND m.status IN ('pending','waiting','in_progress')
+ AND r.state IN ('running','waiting');

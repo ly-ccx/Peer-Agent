@@ -378,7 +378,8 @@ fn apply_gate(
                 expected: r + 1,
                 context: p["contextMd"].as_str().ok_or(MatterStoreError::Invalid)?,
                 questions: &qs,
-                run,
+                // The lead tool principal is a foreground turn, never a Worker run.
+                run: None,
                 at: &now(),
             },
         )?;
@@ -408,7 +409,11 @@ fn apply_gate(
             return Err(conflict(&doc, &g));
         }
         let body = answer_summary(&g, &p["answers"])?;
-        tx.finish_gate(id, gate, "answered", Some(&p["answers"]), &now())?;
+        tx.answer_owner_gate(
+            gate,
+            g["version"].as_i64().ok_or(MatterStoreError::Invalid)?,
+            &p["answers"],
+        )?;
         clear_marker(&mut doc);
         (gate.to_owned(), body, "decision_answered")
     };
@@ -445,11 +450,6 @@ fn apply_gate(
             "decision_gate",
             &json!({"gateId":gate,"createdAt":activity.created_at}),
         )?;
-    } else {
-        let wake = json!({"wakeKind":"decision_gate_answered","gateId":gate,
-            "answeredAt":activity.created_at,"priorRun":run_ref,
-            "receiptId":activity.activity_id,"summary":body});
-        tx.notify_task(id, &activity.activity_id, &wake)?;
     }
     bump(&mut doc, true);
     tx.replace(id, versions, &doc)?;
@@ -473,6 +473,28 @@ mod tests {
         json!({"version":1,"workspaceId":"ws","operationId":"answer","matterId":id,
         "gateId":g["gateId"],"expectedVersion":g["version"],"expectedMatterVersion":g["expectedMatterVersion"],
         "answers":[{"questionId":"q","optionId":"a"}]})
+    }
+    fn orphan_notices(home: &std::path::Path, ws: &str) -> usize {
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
+        let bot = crate::BotProfileStore::new(home)
+            .read(ws)
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let l = k.logical_for_bot(ws, &bot).unwrap().unwrap();
+        let snap = k
+            .read_bot_projection_snapshot(ws, &bot, &l, None, 32)
+            .unwrap();
+        assert!(snap.mailbox.is_empty());
+        snap.timeline
+            .iter()
+            .filter(|t| {
+                t.entity_kind == "activity"
+                    && t.purpose == "notice"
+                    && serde_json::from_str::<Value>(&t.payload_json).unwrap()["notice"]["reason"]
+                        == "matter_orphaned_in_progress"
+            })
+            .count()
     }
     fn fixture() -> (tempfile::TempDir, MatterService, String) {
         let home = tempfile::tempdir().unwrap();
@@ -619,14 +641,26 @@ mod tests {
                 );
             }
         }
+        let kernel = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let bot = crate::BotProfileStore::new(home.path())
+            .read("ws")
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let l = kernel.logical_for_bot("ws", &bot).unwrap().unwrap();
+        let snapshot = kernel
+            .read_bot_projection_snapshot("ws", &bot, &l, None, 32)
+            .unwrap();
         assert_eq!(
-            s.wake_events("ws")
-                .unwrap()
+            snapshot
+                .timeline
                 .iter()
-                .filter(|w| w["kind"] == "decision_gate_answered")
+                .filter(|t| t.entity_kind == "gate" && t.purpose.starts_with("answered/"))
                 .count(),
             1
         );
+        assert!(snapshot.mailbox.is_empty());
+        assert!(snapshot.runs.is_empty());
         let detail = s.get("ws", &id, &DetailPage::default()).unwrap();
         assert_eq!(detail["matter"]["lastGate"]["status"], "answered");
         assert_eq!(
@@ -736,11 +770,11 @@ mod tests {
         assert!(matches!(check(0, true), Due(_)));
         assert!(matches!(check(44999, true), Due(_)));
         assert!(matches!(check(45000, false), Dormant));
-        assert_eq!(s.wake_events("ws").unwrap().len(), 0);
+        assert_eq!(orphan_notices(home.path(), "ws"), 0);
         assert!(matches!(check(45000, true), Fired(_)));
         change(&s, &id, json!({"note":"NO_REPLY"}));
         assert!(matches!(check(99000, true), Dormant));
-        assert_eq!(s.wake_events("ws").unwrap().len(), 1);
+        assert_eq!(orphan_notices(home.path(), "ws"), 1);
         assert_eq!(
             s.get("ws", &id, &DetailPage::default()).unwrap()["matter"]["attention"]["reason"],
             "orphan_unhandled"
@@ -749,7 +783,7 @@ mod tests {
         change(&s, &id, json!({"status":"in_progress"}));
         assert!(matches!(check(100000, true), Due(_)));
         assert!(matches!(check(145000, true), Fired(_)));
-        assert_eq!(s.wake_events("ws").unwrap().len(), 2);
+        assert_eq!(orphan_notices(home.path(), "ws"), 2);
     }
 
     #[test]
@@ -759,7 +793,8 @@ mod tests {
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(dir.path(), Some("Release")).unwrap();
         let scope = &entry.workspace_id;
-        let main = profile.agent_conversation_id.as_deref().unwrap();
+        host.ensure_lease(scope).unwrap();
+        let bot = profile.registration_id.as_deref().unwrap();
         let s = MatterService::new(home.path());
         let created = s
             .create_user(
@@ -773,16 +808,33 @@ mod tests {
         let mut p = ask(id);
         p["workspaceId"] = json!(scope);
         let g = s.gate_command(ASK, &p, Some("turn")).unwrap()["gate"].clone();
-        assert_eq!(g["createdByRunId"], "turn");
+        assert!(g["createdByRunId"].is_null());
+        use peer_store::matter::v10::{Fence, MatterKernelV10};
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        let main = k.logical_for_bot(scope, bot).unwrap().unwrap();
+        let writer = k.workspace_writer_state(scope).unwrap().unwrap();
+        let f = Fence {
+            workspace: scope,
+            owner: host.host_id(),
+            generation: writer.generation,
+            now: crate::parse_iso_ms(&now()).unwrap(),
+        };
         for _ in 0..2 {
-            s.pump(host.supervisor(), scope, main).unwrap();
+            k.commit_next_timeline_item(f, &main).unwrap();
         }
-        let history = peer_store::ConversationStore::new(home.path())
-            .read_execution_history(main)
-            .unwrap();
-        let rows = history
-            .history
-            .messages
+        let page = crate::vnext::conversation::window(
+            &k,
+            crate::vnext::projection::Main {
+                workspace: scope,
+                bot,
+                logical: &main,
+            },
+            &Default::default(),
+            &mut Default::default(),
+        );
+        let rows = page["messages"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter(|m| m["card"] == "decision_gate")
             .collect::<Vec<_>>();
@@ -852,46 +904,22 @@ mod tests {
         let g = s.owner_gate(ASK, &p).unwrap()["gate"].clone();
         assert!(matches!(check(0), Dormant));
         s.owner_gate(ANSWER, &answer(&id, &g)).unwrap();
-        assert!(matches!(check(0), Deferred));
-        s.settle_wakes("ws", &s.wake_events("ws").unwrap()).unwrap();
-        let run = |state: &str, host: &str| {
-            s.store.write("ws",|tx|tx.link_run(&id,"s",0,&json!({
-            "role":"worker","executionMode":"write","state":state,"hostStatus":host,"sessionId":"s","followUpEpoch":0
-        }))).unwrap()
-        };
-        for (state, host) in [
-            ("running", "running"),
-            ("settled", "verifying"),
-            ("unknown", "awaiting_outcome"),
-        ] {
-            run(state, host);
-            assert!(matches!(check(0), Dormant));
-        }
-        run("settled", "failed");
+        // An unbound answer only notifies L. No phantom orchestration owns the task.
         assert!(matches!(check(0), Due(_)));
         assert!(matches!(check(45000), Fired(_)));
-        let events = s.wake_events("ws").unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(s.admit_orphan("ws", &id, &events[0]).unwrap());
-        assert!(
-            !MatterService::new(home.path())
-                .admit_orphan("ws", &id, &events[0])
-                .unwrap()
-        );
-        s.record_wake_failure("ws", &events, base + 45000, "wake_not_observed")
-            .unwrap();
-        assert!(s.wake_events_at("ws", i64::MAX).unwrap().is_empty());
+        assert_eq!(orphan_notices(home.path(), "ws"), 1);
         assert!(matches!(check(200000), Dormant));
-        run("running", "running");
-        assert!(matches!(check(201000), Dormant));
-        change(&s, &id, json!({"progress":"unblocked"}));
-        run("settled", "failed");
-        assert!(matches!(check(202000), Due(_)));
-        assert!(matches!(check(247000), Fired(_)));
-        let wake = s.wake_events("ws").unwrap().pop().unwrap();
-        run("running", "running");
-        assert!(!s.admit_orphan("ws", &id, &wake).unwrap());
-        assert!(s.wake_events("ws").unwrap().is_empty());
+        for state in ["running", "waiting", "running", "unknown"] {
+            s.store.write("ws",|tx|tx.link_run(&id,"s",0,&json!({
+            "role":"worker","executionMode":"write","deliveryContract":"code_patch","isolation":"worktree","state":state,"sessionId":"s","followUpEpoch":0
+          }))).unwrap();
+            assert!(matches!(check(201000), Dormant));
+        }
+        assert_eq!(orphan_notices(home.path(), "ws"), 1);
+        assert_eq!(
+            s.get("ws", &id, &DetailPage::default()).unwrap()["matter"]["attention"]["reason"],
+            "unknown_stop"
+        );
     }
 
     #[test]
@@ -956,19 +984,12 @@ mod tests {
             session_id: "session".into(),
             follow_up_epoch: 0,
             attempt_id: "attempt".into(),
-            run_id: "run".into(),
+            run_id: id.clone(),
             generation: "g1".into(),
             worktree_id: None,
         };
         s.store
             .write(&ws, |tx| {
-                tx.link_run(
-                    &id,
-                    "session",
-                    0,
-                    &json!({"role":"worker","executionMode":"write","state":"settled",
-                "hostStatus":"failed","sessionId":"session","followUpEpoch":0}),
-                )?;
                 tx.transition_worker(&key, 1, Stop::Abandon("unknown stop"))
             })
             .unwrap();
@@ -977,7 +998,7 @@ mod tests {
             s.get(&ws, &id, &DetailPage::default()).unwrap()["matter"]["attention"]["reason"],
             "worker_fenced"
         );
-        assert!(s.wake_events(&ws).unwrap().is_empty());
+        assert_eq!(orphan_notices(home.path(), &ws), 0);
         s.store
             .write(&ws, |tx| {
                 tx.transition_worker(&key, 2, Stop::Reconciled("host-proof"))
@@ -986,7 +1007,7 @@ mod tests {
         assert!(matches!(check(91_000), Due(_)));
         assert!(matches!(check(135_999), Due(_)));
         assert!(matches!(check(136_000), Fired(_)));
-        assert_eq!(s.wake_events(&ws).unwrap().len(), 1);
+        assert_eq!(orphan_notices(home.path(), &ws), 1);
         host.close();
     }
 
