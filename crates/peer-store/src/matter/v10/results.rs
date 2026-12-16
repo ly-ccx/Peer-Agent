@@ -76,17 +76,8 @@ impl MatterKernelV10 {
             (r, result, version, status, review),
             |db| {
                 r.check(db, op.fence.workspace)?;
-                let audit = id();
-                one(db.execute("INSERT INTO review_history SELECT
-                  ?,result_id,review_revision,verification_status,verification_json FROM matter_results WHERE
-                  result_id=? AND run_id=? AND version=?", params![audit, result, r.run, version])?)?;
-                one(db.execute(
-                    "UPDATE matter_results SET
-                      verification_status=?,verification_json=?,review_revision=review_revision+1,version=version+1
-                      WHERE result_id=? AND run_id=? AND version=?",
-                    params![status, review.to_string(), result, r.run, version],
-                )?)?;
-                Ok(audit)
+                if !db.prepare("SELECT 1 FROM matter_results t WHERE t.result_id=? AND t.run_id=? AND NOT EXISTS(SELECT 1 FROM review_leases WHERE result_id=t.result_id AND state!='completed')")?.exists(params![result,r.run])?{return Err(Error::Fenced)}
+                record_review(db,result,version,status,review)
             },
         )
     }
@@ -301,4 +292,24 @@ impl Run<'_> {
         r.mail(db, op, "settled", None, &json!({"result":result}))?;
         Ok(result)
     }
+}
+
+pub(super) fn record_review(
+    db: &Connection,
+    result: &str,
+    version: i64,
+    status: &str,
+    review: &Value,
+) -> Result<String> {
+    let audit = id();
+    one(db.execute("INSERT INTO review_history SELECT
+                  ?,result_id,review_revision,verification_status,verification_json FROM matter_results WHERE
+                  result_id=? AND version=?", params![audit, result, version])?)?;
+    one(db.execute(
+                    "UPDATE matter_results SET
+                      verification_status=?,verification_json=?,review_revision=review_revision+1,version=version+1
+                      WHERE result_id=? AND version=?",
+                    params![status, review.to_string(), result, version],
+                )?)?;
+    Ok(audit)
 }

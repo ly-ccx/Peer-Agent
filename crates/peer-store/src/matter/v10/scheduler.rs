@@ -48,6 +48,7 @@ pub enum DueKind {
     InputExpiry,
     Gate,
     GateExpiry,
+    ReviewExpiry,
     Mail,
     MailExpiry,
     WorkerAnswer,
@@ -331,6 +332,7 @@ impl MatterKernelV10 {
         for (kind, table, index, condition, due, join, key) in [
             (Gate,"gate_continuation","gate_due","x.state='pending' AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=x.matter_id AND b.kind IN ('question','settled') AND b.state='leased') AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=x.matter_id AND c.state='leased')","x.next_due_at",task,"x.gate_id"),
             (GateExpiry,"gate_continuation","gate_expiry","x.state='leased'","x.lease_until",task,"x.gate_id"),
+            (ReviewExpiry,"review_leases","review_expiry","x.state='leased'","x.lease_until",task,"x.verifier_id"),
             (
                 Input,
                 "turn_attempts",

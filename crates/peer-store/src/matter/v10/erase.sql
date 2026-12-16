@@ -12,6 +12,7 @@ DELETE FROM conversation_segments WHERE logical_conversation_id IN (SELECT logic
 DELETE FROM gate_continuation WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?);
 DELETE FROM worker_mailbox WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);
 DELETE FROM finalization_failures WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
+DELETE FROM review_leases WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM review_history WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM matter_results WHERE workspace_id=?;
 DELETE FROM frozen_review_pairs WHERE scope=?;

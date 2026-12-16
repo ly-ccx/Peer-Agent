@@ -309,6 +309,7 @@ impl MatterService {
         Ok(changed)
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_run_verification_status(&self, scope: &str, plan: &Value) -> Result<bool> {
         let origin = &plan["delegationOrigin"];
         let Some(matter_id) = origin["matterId"].as_str().filter(|id| !id.is_empty()) else {
@@ -345,71 +346,6 @@ impl MatterService {
             tx.link_run(matter_id, session_id, epoch, &run)?;
             Ok(true)
         })
-    }
-
-    pub(crate) fn notify_verification_timeout(&self, scope: &str, plan: &Value) -> Result<bool> {
-        let origin = &plan["delegationOrigin"];
-        let Some(matter_id) = origin["matterId"].as_str().filter(|id| !id.is_empty()) else {
-            return Ok(false);
-        };
-        let Some(session_id) = origin["sessionId"].as_str().filter(|id| !id.is_empty()) else {
-            return Ok(false);
-        };
-        let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
-        let verifier_run_id = plan["runner"]["verifierRuns"]
-            .as_array()
-            .and_then(|runs| runs.last())
-            .and_then(|run| run["verifierRunId"].as_str())
-            .unwrap_or("timeout");
-        let operation = format!("verification-timeout:{session_id}:{epoch}:{verifier_run_id}");
-        let op = Operation {
-            scope,
-            id: &operation,
-            actor: Actor::Host,
-            memory_refs: &[],
-        };
-        let commit = self.mutate(
-            &op,
-            &json!([matter_id, session_id, epoch, verifier_run_id]),
-            |tx| {
-                let mut doc = tx.get(matter_id)?;
-                let versions = current_versions(&doc);
-                if let Ok(mut run) = tx.run(matter_id, session_id, epoch) {
-                    run["hostStatus"] = json!("verification_failed");
-                    if run["endedAt"].is_null() {
-                        run["endedAt"] = plan["updatedAt"].clone();
-                    }
-                    tx.link_run(matter_id, session_id, epoch, &run)?;
-                }
-                let payload = json!({
-                    "sessionId": session_id,
-                    "followUpEpoch": epoch,
-                    "status": "verification_failed",
-                    "error": "verifier_timeout",
-                    "recommendedNextAction": "reverify_or_confirm_manually",
-                    "verificationReport": plan["verificationReport"],
-                });
-                let activity = op.record(tx, &doc, "status_changed", "", payload.clone())?;
-                if require_active(&doc).is_ok() {
-                    tx.notify_task(
-                        matter_id,
-                        &activity.activity_id,
-                        &json!({
-                            "sessionId": session_id,
-                            "followUpEpoch": epoch,
-                            "status": "verification_failed",
-                            "wakeKind": "verification_timeout",
-                            "error": "verifier_timeout",
-                            "recommendedNextAction": "reverify_or_confirm_manually",
-                        }),
-                    )?;
-                }
-                bump(&mut doc, true);
-                tx.replace(matter_id, versions, &doc)?;
-                Ok(receipt(&doc, &activity))
-            },
-        )?;
-        Ok(!commit.replay)
     }
 
     pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {

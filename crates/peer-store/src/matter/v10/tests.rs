@@ -198,6 +198,7 @@ fn v10_maintenance_authorizer_r01() -> Result<()> {
     for name in [
         "matters",
         "historical_session_claims",
+        "review_leases",
         "matter_runs",
         "matter_results",
         "turn_attempts",
@@ -3267,5 +3268,79 @@ fn rejected_background_without_stopped_recorder_stays_unknown() -> Result<()> {
     ));
     assert!(k.claim_next_due_input(op("claim"), &l, 200)?.is_none());
     assert!(k.erase_workspace(F, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn review_leases_freeze_execution_and_fence_unknown() -> Result<()> {
+    for outcome in ["passed", "infra_unavailable", "expired", "blocked"] {
+        let (_home, mut k, _) = fixture()?;
+        let result = k.settle_run(op("settled"), R, evidence("stable"))?;
+        let mut review = json!({"revision":"candidate","deterministic_gate":{"state":if outcome=="blocked" {"blocked"}else{"passed"}}});
+        k.record_verification(
+            op("initial"),
+            Run { version: 2, ..R },
+            &result,
+            1,
+            if outcome == "blocked" {
+                "blocked"
+            } else {
+                "pending"
+            },
+            &review,
+        )?;
+        let identity = |k: &MatterKernelV10| {
+            k.db.query_row("SELECT json_array(t.result_id,t.run_id,t.evidence_digest,t.ended_at,t.finalization_status,a.version,a.state,a.epoch,a.attempt_no) FROM matter_results t JOIN matter_runs a USING(run_id)",[],|r|r.get::<_,String>(0))
+        };
+        let frozen = identity(&k)?;
+        let request = |expected| ReviewRequest {
+            bot: "bot",
+            matter: "m",
+            session: "s",
+            epoch: 0,
+            attempt: 1,
+            expected,
+            revision: "candidate",
+            request_digest: "same",
+            verifier: "v",
+        };
+        assert!(k.begin_review(op("stale"), request(1), 500).is_err());
+        let claim = k.begin_review(op("verify"), request(2), 500);
+        if outcome == "blocked" {
+            assert!(claim.is_err());
+            assert_eq!(count(&k.db, "SELECT count(*) FROM review_leases"), 0);
+            continue;
+        }
+        assert!(matches!(claim?, ReviewClaim::Started));
+        assert!(k.begin_review(op("second"), request(2), 500).is_err());
+        assert!(k.erase_workspace(F, false).is_err());
+        if outcome == "expired" {
+            k.expire_review(Fence { now: 501, ..F }, "v")?;
+            assert!(matches!(
+                k.begin_review(op("verify"), request(2), 600),
+                Err(Error::Unknown)
+            ));
+            assert!(k.erase_workspace(F, false).is_err());
+        } else {
+            let timeout = outcome == "infra_unavailable";
+            review["semantic_verification"] = json!({"state":outcome});
+            review["verifierReceipt"] =
+                json!({"verifierRunId":"v","error":timeout.then_some("verifier_timeout")});
+            let receipt = k.finish_review(op("verify"), "v", outcome, &review)?;
+            assert_eq!(receipt["reviewRevision"], 3);
+            assert!(
+                matches!(k.begin_review(op("verify"),request(2),600)?,ReviewClaim::Replay(v) if v==receipt)
+            );
+            assert_eq!(count(&k.db, "SELECT count(*) FROM review_history"), 2);
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM timeline_outbox WHERE entity_kind='activity'"
+                ),
+                i64::from(timeout)
+            );
+        }
+        assert_eq!(identity(&k)?, frozen);
+    }
     Ok(())
 }

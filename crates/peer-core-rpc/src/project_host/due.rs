@@ -18,6 +18,7 @@ impl Dispatcher for LiveDispatcher {
                 Mail,
                 Gate,
                 GateExpiry,
+                ReviewExpiry,
                 WorkerAnswer,
                 Timeline,
                 TimelineExpiry,
@@ -75,6 +76,10 @@ impl Dispatcher for LiveDispatcher {
                     if k.commit_next_timeline_item(f, &item.key)?.is_some() {
                         rt.emit_conversation_changed(&workspace, None);
                     }
+                }
+                ReviewExpiry => {
+                    k.expire_review(f, &item.key)?;
+                    rt.emit_changed(vec![workspace]);
                 }
                 GateExpiry => {
                     k.expire_gate(

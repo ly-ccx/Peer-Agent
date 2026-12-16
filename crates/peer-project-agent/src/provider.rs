@@ -394,6 +394,8 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "properties": {
                         "sessionId": {"type": "string"},
                         "focus": {"type": "string", "maxLength": 500},
+                        "operationId":{"type":"string","minLength":1,"maxLength":128},
+                        "expectedVersion":{"type":"integer","minimum":1},
                         "force": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -1483,6 +1485,12 @@ impl PreparedProjectEffect {
             (state.workspace_id.clone(), plan)
         };
         let origin = &plan["delegationOrigin"];
+        let operation = self.args["operationId"].as_str().map(str::to_owned);
+        let version = self.args["expectedVersion"].as_i64();
+        let bound = origin["matterId"].is_string();
+        if bound && (operation.is_none() || version.is_none()) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED").into());
+        }
         let force = self.args["force"] == true || focus.is_some();
         // A session whose evidence the verifier cannot read needs no check until
         // one is forced; its recorded host errors stay visible (ADR 137 D2).
@@ -1492,9 +1500,7 @@ impl PreparedProjectEffect {
                 || origin["independentVerifier"] == "missing"
                 || origin["independentVerifier"].is_null()
                 || plan["verificationReport"]["passed"] == false);
-        if (force || missing_or_failed)
-            && let Some(model) = &self.verifier_model
-        {
+        if bound || ((force || missing_or_failed) && self.verifier_model.is_some()) {
             // Ordinary conversation execution is local-thread only. Keep it on a
             // blocking-pool thread while the provider effect stays Send.
             let epoch = self
@@ -1505,16 +1511,18 @@ impl PreparedProjectEffect {
             let runtime = tokio::runtime::Handle::current();
             let supervisor = Arc::clone(&self.supervisor);
             let focus = focus.map(str::to_owned);
-            let model = model.clone();
+            let model = self.verifier_model.clone();
             let child = cancel.child_token();
             let _cancel_on_drop = child.clone().drop_guard();
             return Ok(tokio::task::spawn_blocking(move || {
-                runtime.block_on(supervisor.reverify_session(
+                runtime.block_on(supervisor.verify_requested_session(
                     plan,
                     focus.as_deref(),
-                    &model,
+                    model.as_ref(),
                     &child,
                     || coordination.holds_generation(&workspace, &epoch),
+                    operation.as_deref(),
+                    version,
                 ))
             })
             .await

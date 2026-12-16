@@ -352,3 +352,14 @@ CREATE TRIGGER historical_claim_no_run BEFORE INSERT ON matter_runs
 CREATE TRIGGER historical_claim_no_preparation BEFORE INSERT ON dispatch_preparations
  WHEN EXISTS(SELECT 1 FROM historical_session_claims WHERE scope=NEW.scope AND session_id=NEW.session_id)
  BEGIN SELECT RAISE(ABORT,'historical session is read only'); END;
+
+CREATE TABLE review_leases(
+ result_id TEXT NOT NULL REFERENCES matter_results, operation_id TEXT NOT NULL,
+ matter_id TEXT NOT NULL REFERENCES matters, review_revision INTEGER NOT NULL,
+ verifier_id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, generation INTEGER NOT NULL,
+ request_digest TEXT NOT NULL, lease_until INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('leased','unknown','completed')),
+ receipt_json TEXT CHECK(json_valid(receipt_json)),
+ PRIMARY KEY(result_id,operation_id), CHECK((state='completed')=(receipt_json IS NOT NULL))) STRICT;
+CREATE UNIQUE INDEX review_inflight ON review_leases(result_id) WHERE state!='completed';
+CREATE INDEX review_expiry ON review_leases(lease_until) WHERE state='leased';

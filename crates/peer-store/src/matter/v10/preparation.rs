@@ -406,7 +406,7 @@ impl crate::matter::MatterStore {
         'version',c.version,'resume',json(coalesce(c.resume_json,p.selection_json)),'progress',json(c.progress_json),
         'successor',(SELECT s.successor FROM matter_successors s JOIN matter_runs n ON n.scope=s.scope AND n.matter_id=p.matter_id
          AND n.run_id=s.successor WHERE s.scope=p.scope AND s.previous=p.run_id AND s.phase='activated'),
-        'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json(r.document),'contract',json(r.contract_json))
+        'reviewRevision',t.review_revision,'resultId',t.result_id,'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json(r.document),'contract',json(r.contract_json))
         FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
         LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
         LEFT JOIN run_documents r ON r.run_id=p.run_id LEFT JOIN matter_results t ON t.run_id=p.run_id

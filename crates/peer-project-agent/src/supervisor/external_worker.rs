@@ -898,38 +898,24 @@ mod tests {
     async fn matter_worker_heartbeat_covers_slow_preparation_and_cancels_on_fence_loss() {
         let temp = tempfile::tempdir().unwrap();
         let store = peer_store::matter::MatterStore::new(temp.path());
-        let matter = "test-matter";
-        store
-            .mutate("scope", "create", &json!({}), |tx| {
-                tx.create(
-                    matter,
-                    json!({
-                        "title":"Lease fixture","goal":"goal","doneMeans":"done","status":"pending",
-                        "revision":1,"briefRevision":1,"createdAt":"2026-12-01T00:00:00Z",
-                        "origin":{"kind":"explicit_user","ref":"create"},
-                        "needsYou":false,"cancelSettling":false,"deliveryHistory":[],
-                        "updatedAt":"2026-12-01T00:00:00Z",
-                        "lastEffectiveChangeAt":"2026-12-01T00:00:00Z",
-                    }),
-                )
-            })
-            .unwrap();
-        let run = "run";
-        store
-            .write::<_, peer_store::matter::MatterStoreError>("scope", |tx| {
-                tx.link_run(
-                    matter,
-                    run,
-                    0,
-                    &json!({"sessionId":run,"state":"queued","followUpEpoch":0,
-                        "role":"worker","executionMode":"write"}),
-                )
-            })
-            .unwrap();
-        assert_eq!(store.reclaim_expired_run_leases(120_000).unwrap(), 0);
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(temp.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
+        let opened=crate::matter::MatterService::new(temp.path()).dispatch_supervised(host.supervisor(),&crate::matter::LiveDispatch{
+            scope:&scope,workspace:workspace.path(),conversation_id:&parent,anchors:&["input".into()],holds_lease:true},
+            &json!({"operationId":"heartbeat","title":"Lease fixture","goal":"Watch progress","doneMeans":"Report collected","deliveryContract":"research_report","specBody":"Watch progress during execution.","isolation":"none"})).unwrap();
+        let run = opened["runId"].as_str().unwrap();
+        let matter = opened["matterId"].as_str().unwrap();
+        let start = chrono::Utc::now().timestamp_millis();
+        assert_eq!(store.reclaim_expired_run_leases(start).unwrap(), 0);
         let lease = store
-            .acquire_worker_run_lease("scope", matter, run, 0, 120_000)
+            .acquire_worker_run_lease(&scope, matter, run, 0, start)
             .unwrap();
+        let worker_scope = scope.clone();
+        let worker_run = run.to_owned();
         let local_cancel = CancellationToken::new();
         let lost = CancellationToken::new();
         let started = tokio::time::Instant::now();
@@ -937,14 +923,14 @@ mod tests {
         let data_home = temp.path().to_owned();
         let (beats, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let task = spawn_lease_heartbeat(lost.clone(), local_cancel.clone(), move || {
-            let at = 120_000 + started.elapsed().as_millis() as i64;
+            let at = start + started.elapsed().as_millis() as i64;
             let beat = peer_store::matter::MatterStore::new(&data_home)
-                .heartbeat_run_lease("scope", run, token, at)
+                .heartbeat_run_lease(&worker_scope, &worker_run, token, at)
                 .is_ok();
             let _ = beats.send((at, beat));
             beat
         });
-        for sec in [150_000, 180_000, 210_000] {
+        for sec in [start + 30_000, start + 60_000, start + 90_000] {
             tokio::time::advance(Duration::from_secs(30)).await;
             assert_eq!(observed.recv().await, Some((sec, true)));
             assert_eq!(store.reclaim_expired_run_leases(sec).unwrap(), 0);
@@ -952,14 +938,15 @@ mod tests {
         }
         // A stale fencing token must stop the executor on the first failed beat.
         store
-            .release_run_lease("scope", run, token, 210_001)
+            .release_run_lease(&scope, run, token, start + 90_001)
             .unwrap();
-        let newer = store
-            .acquire_worker_run_lease("scope", matter, run, 0, 210_002)
-            .unwrap();
-        assert_ne!(token, newer.fencing_token);
+        assert!(
+            store
+                .acquire_worker_run_lease(&scope, matter, run, 0, start + 90_002)
+                .is_err()
+        );
         tokio::time::advance(Duration::from_secs(30)).await;
-        assert_eq!(observed.recv().await, Some((240_000, false)));
+        assert_eq!(observed.recv().await, Some((start + 120_000, false)));
         task.await.unwrap();
         assert!(lost.is_cancelled());
         assert!(local_cancel.is_cancelled());

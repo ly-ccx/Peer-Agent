@@ -75,3 +75,13 @@ impl WorkerLaunch {
         self.state == "reserved"
     }
 }
+
+impl MatterRead<'_> {
+    pub fn active_review(&self, plan: &str, verifier: &str) -> Stored<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM review_leases b JOIN matter_results t USING(result_id,review_revision,matter_id)
+            JOIN authorized_run_slots a ON a.run_id=t.run_id JOIN worker_plan_heads h ON h.run_id=t.run_id
+            JOIN workspace_writer w ON w.workspace_id=t.workspace_id AND w.owner=b.owner AND w.generation=b.generation
+            WHERE t.workspace_id=?1 AND h.plan_id=?2 AND b.verifier_id=?3 AND b.state='leased' AND b.lease_until>round(unixepoch('subsec')*1000)
+              AND w.mode='active' AND w.lease_until>round(unixepoch('subsec')*1000) AND a.state='settled'")?.exists(params![self.scope,plan,verifier])?)
+    }
+}

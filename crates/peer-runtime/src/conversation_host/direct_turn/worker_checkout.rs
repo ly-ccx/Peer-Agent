@@ -125,7 +125,14 @@ impl NativeConversationRuntime {
                     && row["state"] == "committed"
                     && row["epoch"] == contract.follow_up_epoch
                     && row["resume"]["parentConversationId"] == parent
-                    && verifier(&row["progress"]["phase"], &row["progress"]["runner"])
+                    && (verifier(&row["progress"]["phase"], &row["progress"]["runner"])
+                        || (contract.read_only
+                            && MatterStore::new(&self.home)
+                                .read(workspace, |r| {
+                                    r.ok_or(MatterStoreError::NotFound)?
+                                        .active_review(plan, &contract.session_id)
+                                })
+                                .unwrap_or(false)))
                 {
                     return Ok(());
                 }

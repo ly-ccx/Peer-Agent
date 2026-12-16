@@ -112,6 +112,7 @@ fn project(row: Value) -> Value {
         &resume["executionMode"]
     };
     let phase = match run["state"].as_str() {
+        Some("settled") if run["executionOutcome"] == "completed" => "completed",
         Some("settled") => run["hostStatus"].as_str().unwrap_or("settled"),
         Some("unknown") => "awaiting_outcome",
         Some(_) => progress["phase"].as_str().unwrap_or("queued"),
@@ -190,17 +191,35 @@ fn project(row: Value) -> Value {
     }
     if row["verification"].is_object() {
         let mut check = row["verification"].clone();
+        plan["reviewRevision"] = row["reviewRevision"].clone();
+        plan["resultId"] = row["resultId"].clone();
+        plan["delegationOrigin"]["independentVerifier"] = run["verificationStatus"].clone();
         if let Some(receipt) = check
             .as_object_mut()
             .and_then(|o| o.remove("verifierReceipt"))
-            && let Some(last) = plan["runner"]["verifierRuns"]
-                .as_array_mut()
-                .and_then(|r| r.last_mut())
-            && last["verifierRunId"].is_string()
-            && last["verifierRunId"] == receipt["verifierRunId"]
+            && receipt["verifierRunId"].is_string()
         {
-            *last = receipt.clone();
-            plan["verificationReport"] = json!({"passed": run["verificationStatus"]=="passed", "summary":receipt["summary"],"error":receipt["error"]});
+            let runs = &mut plan["runner"]["verifierRuns"];
+            if !runs.is_array() {
+                *runs = json!([]);
+            }
+            if let Some(list) = runs.as_array_mut() {
+                if let Some(slot) = list
+                    .iter_mut()
+                    .find(|r| r["verifierRunId"] == receipt["verifierRunId"])
+                {
+                    *slot = receipt.clone();
+                } else {
+                    list.push(receipt.clone());
+                }
+            }
+            let passed = match run["verificationStatus"].as_str() {
+                Some("passed") => Some(true),
+                Some("rejected") => Some(false),
+                _ => None,
+            };
+            plan["verificationReport"] =
+                json!({"passed":passed,"summary":receipt["summary"],"error":receipt["error"]});
         }
         plan["verificationV2"] = check;
     }

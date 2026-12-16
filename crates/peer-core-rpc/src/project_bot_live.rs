@@ -1298,7 +1298,13 @@ pub async fn handle_verify_session(ctx: &ServerContext, params: Value) -> Result
     }
     match ctx
         .project_host
-        .verify_session_now(workspace_id, session_id, focus)
+        .verify_session_now(
+            workspace_id,
+            session_id,
+            focus,
+            params["operationId"].as_str(),
+            params["expectedVersion"].as_i64(),
+        )
         .await
     {
         Ok(result) => Ok(json!({

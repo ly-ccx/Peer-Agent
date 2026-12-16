@@ -1918,6 +1918,8 @@ impl ProjectHostRuntime {
         workspace_id: &str,
         session_id: &str,
         focus: Option<&str>,
+        operation: Option<&str>,
+        version: Option<i64>,
     ) -> Result<Value, peer_project_agent::ProjectError> {
         let notify = VerificationNotification {
             runtime: Arc::clone(self),
@@ -1937,6 +1939,12 @@ impl ProjectHostRuntime {
         else {
             return Err(peer_project_agent::ProjectError::code("NOT_FOUND"));
         };
+        let operation = operation.map(str::to_owned);
+        if plan["delegationOrigin"]["matterId"].is_string()
+            && (operation.is_none() || version.is_none())
+        {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let cancel = self
             .loop_cancel
             .lock()
@@ -1968,12 +1976,14 @@ impl ProjectHostRuntime {
         self.emit_changed(vec![workspace_id.to_owned()]);
         let result = tokio::task::spawn_blocking(move || {
             let _notify = notify;
-            runtime.block_on(host.supervisor().reverify_session(
+            runtime.block_on(host.supervisor().verify_requested_session(
                 plan,
                 focus_owned.as_deref(),
                 model.as_ref(),
                 &cancel,
                 || host.holds_lease_generation(&ws, &epoch),
+                operation.as_deref(),
+                version,
             ))
         })
         .await

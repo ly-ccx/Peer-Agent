@@ -1,3 +1,4 @@
+mod review;
 use super::*;
 use crate::verifier::{VerifierOutcome, run_independent_verifier_with_interactive};
 
@@ -206,14 +207,44 @@ impl SessionSupervisor {
         let child = cancel.child_token();
         let _cancel_on_drop = child.clone().drop_guard();
         let mut resolved_model: Option<String> = None;
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(ProjectError::code("CANCELLED")),
-            result = tokio::time::timeout(VERIFIER_TIMEOUT, Box::pin(self.execute_routed_verification(
-                updated, ev_refs, verifier_run_id, focus, model, &mut resolved_model, &child,
-            ))) => result.unwrap_or_else(|_| Err(ProjectError::code("verifier_timeout"))),
+        let result = {
+            let mut run = Box::pin(self.execute_routed_verification(
+                updated,
+                ev_refs,
+                verifier_run_id,
+                focus,
+                model,
+                &mut resolved_model,
+                &child,
+            ));
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(ProjectError::code("CANCELLED")),
+                outcome=tokio::time::timeout(VERIFIER_TIMEOUT,&mut run)=>match outcome {
+                    Ok(r)=>r,
+                    Err(_) if updated["reviewLease"].is_string()=>{
+                        child.cancel();
+                        // Dropping the transport future is not a stop observation.
+                        let closed=tokio::time::timeout(Duration::from_secs(10),&mut run).await;
+                        let observed=match closed {
+                            Ok(Ok(VerifierOutcome::Verified{verifier_conversation_id,..}|VerifierOutcome::InvalidReport{verifier_conversation_id,..}))=>
+                                self.conversations.read_conversation_execution(&verifier_conversation_id).ok().flatten().is_some_and(|r|r.permits_new_run() && r.handles.is_empty() && r.pending_tools.is_empty()),
+                            Ok(Err(e))=>e.code=="verifier_cancelled_and_closed",
+                            Err(_)=>false,
+                        };
+                        Err(ProjectError::code(if observed {"verifier_timeout"} else {"verifier_effect_unknown"}))
+                    },
+                    Err(_)=>Err(ProjectError::code("verifier_timeout"))
+                }
+            }
         };
         child.cancel();
+        if updated["reviewLease"].is_string()
+            && result.as_ref().is_err_and(|e| e.code != "verifier_timeout")
+        {
+            updated["reviewUnknown"] = json!(true);
+            return;
+        }
         let interrupted = result
             .as_ref()
             .err()
@@ -582,6 +613,9 @@ impl SessionSupervisor {
         cancel: &CancellationToken,
         holds_lease: impl Fn() -> bool,
     ) -> Result<Value, ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let session_id = plan["delegationOrigin"]["sessionId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
@@ -622,9 +656,7 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("CANCELLED"));
             }
             let previous = current["verificationV2"]["revision"].clone();
-            if current["delegationOrigin"]["matterId"].is_string() {
-                self.evaluate_deterministic_criteria(&mut current);
-            }
+
             if !self.admit_review(&mut current)
                 || (previous.is_string() && previous != current["verificationV2"]["revision"])
             {
@@ -735,21 +767,14 @@ impl SessionSupervisor {
                     "recommendedNextAction": "reverify_or_confirm_manually",
                 }),
             );
-            if updated["delegationOrigin"]["matterId"].is_string() {
-                let matter_service = crate::matter::MatterService::new(&self.data_home);
-                let _ = matter_service.sync_run_verification_status(workspace_id, &updated);
-                let _ = matter_service.notify_verification_timeout(workspace_id, &updated);
-            }
+
             return Err(ProjectError::code("verifier_timeout"));
         }
         // A new verifier verdict is a new report revision. A historical citation cannot
         // settle this revision until it is delivered through the normal reply path.
         let decision =
             self.settle_session(workspace_id, session_id, false, false, None, holds_lease())?;
-        if updated["delegationOrigin"]["matterId"].is_string() {
-            let _ = crate::matter::MatterService::new(&self.data_home)
-                .sync_run_verification_status(workspace_id, &updated);
-        }
+
         Ok(json!({
             "ok": true,
             "sessionId": session_id,
@@ -1112,25 +1137,29 @@ mod tests {
             .bind_workspace(workspace.path(), Some("SettleBot"))
             .unwrap();
         let ws_id = entry.workspace_id;
-        let parent_id = profile.agent_conversation_id.unwrap();
+        let parent_id = host.logical_main(&profile).unwrap();
         let sup = host.supervisor();
-
-        // Seed parent conversation with a prior agent_reply citing `reverify-settle`.
-        sup.conversations
-            .append_message_idempotent(
-                &parent_id,
-                &json!({
-                    "id": "reply-prior-1",
-                    "role": "assistant",
-                    "kind": "agent_reply",
-                    "content": "Initial report delivered.",
-                    "sources": ["reverify-settle"],
-                    "createdAt": "2026-11-25T01:01:00.000Z",
-                }),
-                "2026-11-25T01:01:00.000Z",
-                None,
-            )
-            .unwrap();
+        let bot = profile.registration_id.as_deref().unwrap();
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let main = crate::vnext::projection::Main {
+            workspace: &ws_id,
+            bot,
+            logical: &parent_id,
+        };
+        let f = crate::vnext::actions::acquire_fence(&host, &mut k, main, None).unwrap();
+        k.enqueue_digest(
+            f,
+            bot,
+            &parent_id,
+            &json!({
+                "id":format!("digest:{ws_id}:2026-11-25"),
+                "meta":{"surfacing":"digest","digestDate":"2026-11-25"},
+                "role":"assistant","kind":"agent_reply","content":"Initial report delivered.",
+                "sources":["reverify-settle"],"createdAt":"2026-11-25T01:01:00.000Z"
+            }),
+        )
+        .unwrap();
+        k.commit_next_timeline_item(f, &parent_id).unwrap().unwrap();
 
         let plan = json!({
             "planId": "plan-reverify-settle",
@@ -1274,7 +1303,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverify_session_timeout_preserves_failure_report_syncs_matter_and_wakes_parent() {
+    async fn reverify_session_timeout_freezes_worker_and_notifies_logical_parent_once() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         fs::write(workspace.path().join("README.md"), "evidence").unwrap();
@@ -1283,77 +1312,61 @@ mod tests {
             .bind_workspace(workspace.path(), Some("TimeoutBot"))
             .unwrap();
         let ws_id = entry.workspace_id;
-        let parent_id = profile.agent_conversation_id.unwrap();
+        let parent_id = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&ws_id).unwrap();
         let sup = host.supervisor();
-
         let service = crate::matter::MatterService::new(home.path());
-        let opened = service
-            .create_user(
+        let opened=service.dispatch_supervised(sup,&crate::matter::LiveDispatch{
+            scope:&ws_id,workspace:workspace.path(),conversation_id:&parent_id,
+            anchors:&["input".into()],holds_lease:true},
+            &json!({"operationId":"dispatch","title":"Reverify README","goal":"Verify the README file","doneMeans":"Verify cleanly","deliveryContract":"research_report","specBody":"Check README evidence on disk.","isolation":"none"})).unwrap();
+        let session_id = opened["runId"].as_str().unwrap();
+        let matter_id = opened["matterId"].as_str().unwrap().to_owned();
+        let store = peer_store::matter::MatterStore::new(home.path());
+        let lease = store
+            .acquire_worker_run_lease(
                 &ws_id,
-                "create-timeout-matter",
-                serde_json::from_value(json!({
-                    "title": "Reverify timeout test",
-                    "goal": "Ensure timeout exits in_review and wakes parent",
-                    "constraints": [],
-                    "doneMeans": "Verify cleanly",
-                }))
-                .unwrap(),
+                &matter_id,
+                session_id,
+                0,
+                chrono::Utc::now().timestamp_millis(),
             )
             .unwrap();
-        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
-        let session_id = "reverify-timeout-sess";
-        let plan_id = "plan-reverify-timeout";
-        let initial_updated = "2026-12-10T01:00:00.000Z";
-        let plan = json!({
-            "planId": plan_id,
-            "conversationId": session_id,
-            "targetWorkspacePath": workspace.path(),
-            "status": "completed",
-            "updatedAt": initial_updated,
-            "delegationOrigin": {
-                "sessionId": session_id,
-                "workspaceId": ws_id,
-                "parentConversationId": parent_id,
-                "readOnly": true,
-                "phase": "completed",
-                "matterId": matter_id,
-                "matterExecutionMode": "write",
-                "matterBriefRevision": 1,
-                "followUpEpoch": 0,
-                "independentVerifier": "passed",
-            },
-            "successCriteria": [{"id": "file", "kind": "file-exists", "path": "README.md"}],
-            "verificationReport": {"passed": true}
-        });
-        let mut plan = plan;
+        let mut plan = sup.find_plan_by_session(&ws_id, session_id).unwrap();
+        plan["status"] = json!("completed");
+        plan["delegationOrigin"]["phase"] = json!("completed");
         crate::matter::record_worker_delivery(
             home.path(),
             &mut plan,
             r#"README.md verified on disk.
 {"scope":"README","method":"file-exists","evidence":"README.md","counterexamples":"none","uncovered":"none"}"#,
         );
-        sup.save_plan_json(&plan).unwrap();
-
-        let initial_run = json!({
-            "sessionId": session_id,
-            "followUpEpoch": 0,
-            "workspaceId": ws_id,
-            "planId": plan_id,
-            "role": "worker",
-            "executionMode": "write",
-            "state": "settled",
-            "hostStatus": "result_ready",
-            "startedAt": initial_updated,
-            "endedAt": initial_updated,
-            "git": { "isolation": "worktree" },
-            "briefRevision": 1,
-        });
-        peer_store::matter::MatterStore::new(home.path())
-            .write(&ws_id, |tx| -> peer_store::matter::MatterStoreResult<()> {
-                tx.link_run(&matter_id, session_id, 0, &initial_run)
-            })
+        sup.evaluate_deterministic_criteria(&mut plan);
+        assert!(sup.admit_review(&mut plan), "{}", plan["verificationV2"]);
+        sup.persist_matter_terminal(&mut plan, Some(lease.fencing_token))
             .unwrap();
-
+        let plan = sup.find_plan_by_session(&ws_id, session_id).unwrap();
+        let plan_id = plan["planId"].as_str().unwrap();
+        let initial_updated = &plan["updatedAt"];
+        assert_eq!(plan["reviewRevision"], 2);
+        let frozen = || {
+            let db =
+                rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+                    .unwrap();
+            ["matter_runs", "worker_checkpoints", "matter_run_leases"].map(|table| {
+                let mut q = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+                let n = q.column_count();
+                q.query_map([], |r| {
+                    (0..n)
+                        .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            })
+        };
+        let before = frozen();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = NativeModel::new(
             ModelConfig {
@@ -1389,7 +1402,30 @@ mod tests {
         });
 
         let cancel = CancellationToken::new();
-        let verifier = sup.reverify_session(plan.clone(), None, &model, &cancel, || true);
+        assert_eq!(
+            sup.verify_requested_session(
+                plan.clone(),
+                None,
+                Some(&model),
+                &cancel,
+                || true,
+                None,
+                None
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "UPGRADE_REQUIRED"
+        );
+        let verifier = sup.verify_requested_session(
+            plan.clone(),
+            None,
+            Some(&model),
+            &cancel,
+            || true,
+            Some("review"),
+            Some(2),
+        );
         let trigger = async {
             tokio::time::timeout(Duration::from_secs(5), reached_rx)
                 .await
@@ -1412,7 +1448,25 @@ mod tests {
         );
         assert_eq!(saved["verificationReport"]["passed"], Value::Null);
         assert_eq!(saved["verificationReport"]["error"], "verifier_timeout");
-        assert_ne!(saved["updatedAt"], initial_updated);
+        assert_eq!(&saved["updatedAt"], initial_updated);
+        assert_eq!(saved["resultId"], plan["resultId"]);
+        assert_eq!(saved["reviewRevision"], 3);
+        assert_eq!(frozen(), before);
+        assert_eq!(
+            sup.verify_requested_session(
+                saved.clone(),
+                None,
+                Some(&model),
+                &cancel,
+                || true,
+                Some("review"),
+                Some(2)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "verifier_timeout"
+        );
 
         let detail = service
             .get(&ws_id, &matter_id, &crate::matter::DetailPage::default())

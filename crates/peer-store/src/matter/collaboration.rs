@@ -335,7 +335,7 @@ impl MatterStore {
                     {
                         return Err(MatterStoreError::SessionOwned);
                     }
-                    if lease.state != "released" {
+                    if lease.state != "released" || !bound.as_ref().is_some_and(|r|r["state"]=="waiting") {
                         return Err(MatterStoreError::Invalid);
                     }
                 }

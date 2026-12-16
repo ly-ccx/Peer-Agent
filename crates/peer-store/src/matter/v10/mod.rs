@@ -40,6 +40,8 @@ pub use legacy_resource::LegacyResource;
 mod memory;
 pub use memory::MemoryDelivery;
 mod results;
+mod reverify;
+pub use reverify::*;
 mod termination;
 mod transport;
 pub use termination::{HostTermination, TerminationKind};

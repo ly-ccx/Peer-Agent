@@ -108,7 +108,14 @@ impl SessionSupervisor {
             || current["delegationOrigin"]["parentConversationId"] != parent
             || current["delegationOrigin"]["followUpEpoch"] != origin["followUpEpoch"]
             || current["deliveryBinding"] != plan["deliveryBinding"]
-            || !verification::is_verifying_run(&current, run_id)
+            || !(verification::is_verifying_run(&current, run_id)
+                || (plan["reviewLease"] == run_id
+                    && peer_store::matter::MatterStore::new(&self.data_home)
+                        .read(workspace, |r| {
+                            r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                                .active_review(plan_id, run_id)
+                        })
+                        .unwrap_or(false)))
         {
             return Err(invalid());
         }
@@ -240,6 +247,9 @@ impl SessionSupervisor {
         Box::pin(tools.finish()).await?;
         match operation.map_err(ProjectError::code)? {
             WorkerCompletion::Completed if authority() => {}
+            WorkerCompletion::Cancelled if plan["reviewLease"] == run_id => {
+                return Err(ProjectError::code("verifier_cancelled_and_closed"));
+            }
             WorkerCompletion::Cancelled => return Err(ProjectError::code("CANCELLED")),
             _ => return Err(ProjectError::code("verifier_engine_failed")),
         }
