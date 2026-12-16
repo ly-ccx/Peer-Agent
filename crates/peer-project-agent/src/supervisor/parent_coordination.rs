@@ -69,12 +69,33 @@ fn binding(plan: &Value, worker: Option<&str>) -> Result<Binding, ProjectError> 
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_historical_parent(home: &std::path::Path, scope: &str, parent: &str) {
+    peer_store::ConversationStore::new(home)
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(parent),
+                title: "Historical root",
+                workspace_id: scope,
+                workspace_path: None,
+                role: "project_agent",
+                mode: "project_agent",
+                parent_conversation_id: None,
+                created_at: "2026-12-13T00:00:00.000Z",
+            },
+            None,
+            None,
+        )
+        .unwrap();
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_direct_tail(
     home: &std::path::Path,
     scope: &str,
     parent: &str,
 ) -> &'static str {
     let store = peer_store::ConversationStore::new(home);
+    fixture_historical_parent(home, scope, parent);
     let tail = "handoff-live-tail";
     store
         .create_direct_conversation(
@@ -1532,7 +1553,10 @@ mod tests {
         let (entry, mut profile) = host.bind_workspace(dir.path(), None).unwrap();
         let (_, foreign) = host.bind_workspace(other.path(), None).unwrap();
         let root = profile.agent_conversation_id.clone().unwrap();
-        let foreign = foreign.agent_conversation_id.unwrap();
+        fixture_historical_parent(home.path(), &entry.workspace_id, &root);
+        let id = foreign.agent_conversation_id.unwrap();
+        fixture_historical_parent(home.path(), &foreign.workspace_id, &id);
+        let foreign = id;
         let store = host.conversations();
         let mut previous = root.clone();
         for (id, role) in [

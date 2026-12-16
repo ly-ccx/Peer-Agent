@@ -1751,7 +1751,7 @@ mod tests {
             .bind_workspace(ws_dir.path(), Some("References"))
             .unwrap();
         let ws = &workspace.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         let queue = host.inputs();
         let mut request = SubmitInputRequest {
             workspace_id: ws,
@@ -1768,13 +1768,13 @@ mod tests {
             history_snapshot_id: None,
             history_confirmed: None,
         };
-        let queued = queue.submit_input(&request).unwrap();
-        assert!(queued.text.is_empty());
+        let queued = host.submit_user_input_full(&request).unwrap();
+        assert_eq!(queued.conversation_text(), "[References]");
         request.input_id = "after-references";
         request.text = "?";
         request.task_refs.clear();
         request.attachment_refs.clear();
-        queue.submit_input(&request).unwrap();
+        host.submit_user_input_full(&request).unwrap();
         assert_eq!(
             queue.pending_probe(ws),
             PendingProbe::Pending {
@@ -1782,22 +1782,41 @@ mod tests {
                 unread: 2
             }
         );
-        let consumed = queue
-            .consume(ws, &conversation, host.conversations(), true)
+        use peer_store::matter::v10 as db;
+        host.ensure_lease(ws).unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let fence = db::Fence {
+            workspace: ws,
+            owner: host.host_id(),
+            generation: k.workspace_writer_state(ws).unwrap().unwrap().generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        while k
+            .commit_next_timeline_item(fence, &conversation)
+            .unwrap()
+            .is_some()
+        {}
+        let rows = host
+            .directory()
+            .read_interactions(ws, 100, None)
+            .unwrap()
+            .messages;
+        let row = rows
+            .iter()
+            .find(|m| m["inputId"] == "legacy-references")
             .unwrap();
-        assert_eq!(consumed.consumed.len(), 2);
-        let stored = host
-            .conversations()
-            .read_committed_message(&conversation, "input-legacy-references")
-            .unwrap();
-        let row = &stored.history.messages[0];
         assert_eq!(row["taskRefs"], json!(["task-1"]));
         assert_eq!(row["attachmentRefs"], json!(["attachment-1"]));
         assert_eq!(row["content"], "[References]");
-        assert_eq!(
-            queue.read_cursor(ws).unwrap().as_deref(),
-            Some("after-references")
+        assert!(rows.iter().any(|m| m["inputId"] == "after-references"));
+        assert!(
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{conversation}.jsonl"))
+                .exists()
         );
+        assert!(queue.read_cursor(ws).unwrap().is_none());
     }
 
     #[test]

@@ -326,7 +326,7 @@ async fn message_session_amend_steers_running_session() {
     let host = Arc::new(NativeProjectHost::new(home.path(), "test", Some(1)).unwrap());
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Steer")).unwrap();
     let ws_id = entry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&ws_id).unwrap();
     let child = spawn_autonomy_fixture(&host, &ws_id, &parent, ws.path());
     let supervisor = host.supervisor();
@@ -457,7 +457,7 @@ async fn subtask_messages_persist_sender_role_and_kind_and_survive_public_window
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Sender Meta")).unwrap();
     let ws_id = entry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&ws_id).unwrap();
 
     let child = spawn_autonomy_fixture(&host, &ws_id, &parent, ws.path());

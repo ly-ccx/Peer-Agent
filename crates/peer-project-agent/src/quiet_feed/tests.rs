@@ -47,17 +47,47 @@ fn persisted_mail_summary_and_scope() {
     assert_eq!(turn["causalMailId"], "d1");
     assert!(!turn.to_string().contains("hidden"));
     turn["quietSummary"]["stepsPreview"][0]["label"] = json!("界".repeat(70000));
-    host.conversations()
-        .append_message_idempotent(
-            &profile.agent_conversation_id.unwrap(),
-            &turn,
-            &iso(1),
+    use peer_store::matter::v10 as db;
+    let w = &ws.workspace_id;
+    let l = host.logical_main(&profile).unwrap();
+    let bot = profile.registration_id.unwrap();
+    host.ensure_lease(w).unwrap();
+    let mut k = db::MatterKernelV10::open_live(data.path()).unwrap();
+    let fence = db::Fence {
+        workspace: w,
+        owner: host.host_id(),
+        generation: k.workspace_writer_state(w).unwrap().unwrap().generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let generation = k.foreground_head(w, &bot, &l).unwrap().generation;
+    let db::BackgroundClaim::New { attempt, turn: id } = k
+        .claim_background(
+            fence,
+            &bot,
+            &l,
+            generation,
+            &["quiet".into()],
+            &"b".repeat(64),
             None,
         )
-        .unwrap();
-    let target = Target::SilentTurn {
-        turn_id: "t1".into(),
+        .unwrap()
+    else {
+        panic!()
     };
+    let c = db::ForegroundExecution {
+        fence,
+        bot: &bot,
+        logical: &l,
+        generation,
+        attempt: &attempt,
+        turn: &id,
+        lease_generation: 1,
+    };
+    turn["id"] = json!(id);
+    turn["turnId"] = json!(id);
+    k.record_foreground_execution(c, &turn, &[]).unwrap();
+    k.end_background(c, db::BackgroundEnd::Silent).unwrap();
+    let target = Target::SilentTurn { turn_id: id };
     let read = |ws: &str| read_quiet_item_detail(data.path(), &host, ws, &target);
     assert_eq!(read(&denied.workspace_id), Err(QuietFeedError::NotFound));
     let detail = read(&ws.workspace_id).unwrap();
@@ -164,6 +194,7 @@ fn all_sources_merge_with_live_wait_only_on_tail() {
     let (ws, _) = host.bind_workspace(repo.path(), Some("Target")).unwrap();
     let (peer, _) = host.bind_workspace(other.path(), Some("Sender")).unwrap();
     let id = &ws.workspace_id;
+    host.ensure_lease(id).unwrap();
     let bus = BotBus::open(home).unwrap();
     let request = json!({
         "mailKind":"question","idempotencyKey":"mail1","recipientBotId":id,
@@ -185,6 +216,7 @@ fn all_sources_merge_with_live_wait_only_on_tail() {
         "updatedAt":iso(at),"lastEffectiveChangeAt":iso(at)
     });
     MatterStore::new(home)
+        .with_registration(|root, w| crate::BotProfileStore::new(root).read(w)?.registration_id)
         .write::<_, MatterStoreError>(id, |tx| {
             tx.create("m", document)?;
             for kind in ["run_dispatched", "status_changed", "run_settled"] {

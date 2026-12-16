@@ -168,6 +168,21 @@ impl MatterKernelV10 {
 }
 
 impl MatterKernelV10 {
+    /// Capture the exact queue head before requesting cancellation of the
+    /// corresponding orchestration turn. The claim must compare this ID again.
+    pub fn queued_target(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        Ok(self.db.query_row("SELECT a.attempt_id,o.payload_json->>'matterId' FROM turn_attempts a
+           JOIN logical_conversations c USING(logical_conversation_id)
+           JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=c.logical_conversation_id
+           WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.state='queued' AND a.attempt_kind='foreground'
+           ORDER BY a.created_at,o.seq,a.attempt_id LIMIT 1",params![w,b,l],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    }
+
     pub fn queued_foreground(
         &self,
         w: &str,

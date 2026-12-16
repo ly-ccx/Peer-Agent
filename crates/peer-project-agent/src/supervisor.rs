@@ -6196,7 +6196,6 @@ pub(crate) mod isolation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CreateBotProfile;
     use tempfile::tempdir;
 
     #[test]
@@ -6356,35 +6355,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let convs = ConversationStore::new(dir.path());
-        let at = now_iso();
-        let parent = convs
-            .create_project_conversation(
-                &NewProjectConversation {
-                    id: None,
-                    title: "Main Bot",
-                    workspace_id: "ws-1",
-                    workspace_path: ws.to_str(),
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: &at,
-                },
-                None,
-                None,
-            )
-            .unwrap();
-        let parent_id = parent["id"].as_str().unwrap().to_owned();
-        let profiles = BotProfileStore::new(dir.path());
-        let (mut prof, _) = profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-1",
-                display_name: "Main Bot",
-                managed: false,
-                agent_conversation_id: &parent_id,
-                avatar_salt: "",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(dir.path(), "test", Some(4)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let scope = &entry.workspace_id;
+        let parent_id = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
         prof.plan_approval = Some("writes".into());
         profiles.save(prof).unwrap();
 
@@ -6392,7 +6367,7 @@ mod tests {
         let spawned = sup
             .spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-1".into(),
+                    workspace_id: scope.clone(),
                     workspace_path: ws,
                     parent_conversation_id: parent_id,
                     anchor_message_ids: vec!["input-1".into()],
@@ -6432,7 +6407,7 @@ mod tests {
         let aid = spawned.approval_id.clone().unwrap();
 
         // Approval and queueing must not start execution timing.
-        let approved = sup.decide_plan_approval("ws-1", &aid, true, true).unwrap();
+        let approved = sup.decide_plan_approval(scope, &aid, true, true).unwrap();
         assert_eq!(approved.phase, "queued");
         let project = || {
             crate::session_projection::get_session_projected(dir.path(), &spawned.session_id, None)
@@ -6453,7 +6428,7 @@ mod tests {
             sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
             *frozen_worker
         );
-        let promoted = sup.promote_queued("ws-1", true).unwrap();
+        let promoted = sup.promote_queued(scope, true).unwrap();
         assert_eq!(promoted.start, vec![spawned.session_id.clone()]);
 
         let running = project();
@@ -6473,7 +6448,7 @@ mod tests {
         assert_eq!(active.started_at.as_deref(), Some(started_at));
 
         let cancelled = sup
-            .control_session("ws-1", &spawned.session_id, "cancel", "user_stop", true)
+            .control_session(scope, &spawned.session_id, "cancel", "user_stop", true)
             .unwrap();
         assert_eq!(cancelled.status, "cancelled");
         let saved = sup.read_plan(&spawned.plan_id).unwrap();
@@ -6484,7 +6459,7 @@ mod tests {
         assert_eq!(origin["terminalEvent"]["payload"]["initiatedBy"], "user");
         assert!(
             sup.inbox
-                .list_recent("ws-1", 50)
+                .list_recent(scope, 50)
                 .iter()
                 .any(|event| event["eventId"] == origin["terminalEvent"]["eventId"])
         );
@@ -6562,25 +6537,19 @@ mod tests {
         .unwrap();
         let ws = home.join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let profiles = BotProfileStore::new(home);
-        let (mut prof, _) = profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-311",
-                display_name: "Main Bot",
-                managed: false,
-                agent_conversation_id: "conv-parent",
-                avatar_salt: "",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(home, "test", Some(2)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let parent = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
         prof.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
         profiles.save(prof).unwrap();
         let sup = SessionSupervisor::new(home, Some(2));
         let spawn = |title: &str, selection: Value| {
             sup.spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-311".into(),
+                    workspace_id: entry.workspace_id.clone(),
                     workspace_path: ws.clone(),
-                    parent_conversation_id: "conv-parent".into(),
+                    parent_conversation_id: parent.clone(),
                     anchor_message_ids: vec!["input-1".into()],
                     input_id: "1".into(),
                     surface: "desktop".into(),

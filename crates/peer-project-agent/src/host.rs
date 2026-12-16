@@ -4735,6 +4735,7 @@ mod tests {
         ] {
             let home = tempdir().unwrap();
             let workspace = tempdir().unwrap();
+            crate::test_model::seed_injected_model(home.path());
             let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
             let (entry, profile) = host.bind_workspace(workspace.path(), Some("Test")).unwrap();
             let ws = &entry.workspace_id;
@@ -4777,6 +4778,7 @@ mod tests {
     fn confirm_completion_review_and_retry_turn_and_resume_anchor() {
         let data_dir = tempdir().unwrap();
         let ws_dir = tempdir().unwrap();
+        crate::test_model::seed_injected_model(data_dir.path());
         let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", None).unwrap();
         let (entry, profile) = host.bind_workspace(ws_dir.path(), Some("Test")).unwrap();
         let ws = &entry.workspace_id;

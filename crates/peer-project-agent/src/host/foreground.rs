@@ -109,6 +109,16 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let mut fg = Foreground::open(self, &profile)?;
         let f = fg.fence(self, w)?;
+        if let Some((id, Some(m))) = fg
+            .kernel
+            .queued_target(w, &fg.bot, &fg.logical)
+            .map_err(error)?
+            && id == attempt
+            && self.is_candidate_review_active(w, &m)
+        {
+            report.continue_user_inputs = self.preempt_candidate_review(w, &m);
+            return Ok(());
+        }
         let mut claim = match fg
             .kernel
             .claim_queued_attempt(

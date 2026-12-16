@@ -580,7 +580,7 @@ fn matter_model_tools_cannot_switch_a_frozen_target_by_reading() {
 #[test]
 fn matter_cancellation_waits_for_run_settlement() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "cancellation");
     let scope = "cancellation";
     let created = service.create_user(scope, "create", brief()).unwrap();
     let id = created.receipt["matterId"].as_str().unwrap();

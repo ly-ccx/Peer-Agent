@@ -505,6 +505,7 @@ mod tests {
         use peer_runtime::CancellationToken;
 
         let home = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, _) = host
@@ -606,11 +607,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tick3.bot_turns_run, 1);
+        host.assert_no_physical_task(&scope, &m1).unwrap();
         let history = host
-            .conversations()
-            .read_committed(&m1, None, 1024 * 1024)
+            .directory()
+            .read_interactions(&scope, 100, None)
             .unwrap()
-            .history
             .messages;
         assert!(history.iter().any(|row| {
             row["kind"] == "agent_reply" && row["content"] == "Handled after unwind."

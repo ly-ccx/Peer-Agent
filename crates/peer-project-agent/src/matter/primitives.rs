@@ -3954,6 +3954,9 @@ mod tests {
             service
                 .with_doc(SCOPE, matter, |_, doc| {
                     doc["status"] = json!(status);
+                    if status == "delivered" {
+                        doc["delivery"] = json!({"summary":"Clock fixture","deliveredAt":now()});
+                    }
                     doc["needsYou"] = json!(needs_you);
                     Ok(())
                 })

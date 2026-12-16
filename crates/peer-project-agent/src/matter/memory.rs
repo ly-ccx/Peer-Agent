@@ -344,7 +344,8 @@ mod request_read_tests {
     #[test]
     fn reusable_connection_rechecks_original_refs_after_projection() {
         let home = tempfile::tempdir().unwrap();
-        let mut service = MatterService::new(home.path());
+        MatterService::fixture(home.path(), "empty");
+        let mut service = MatterService::fixture(home.path(), "protected");
         let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
         let scope = "protected";
         let reference = MemoryRef {

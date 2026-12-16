@@ -116,6 +116,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         "kind":"acp","instanceId":"offline-acp","acpProductId":"antigravity_acp"
     }))
     .unwrap();
+    crate::supervisor::parent_coordination::fixture_historical_parent(&home, scope, root);
     let handoff = "handoff-test";
     host.conversations()
         .create_direct_conversation(

@@ -264,14 +264,24 @@ pub(super) fn claim(
         generation: writer.generation,
         now,
     };
+    let (head, target) = k
+        .queued_target(&item.workspace_id, &item.bot_id, &item.key)?
+        .ok_or(Error::Conflict)?;
+    if let Some(m) = target
+        && rt.host.is_candidate_review_active(&item.workspace_id, &m)
+    {
+        rt.host.preempt_candidate_review(&item.workspace_id, &m);
+        return Err(Error::Conflict);
+    }
     let a = k
-        .claim_next_due_input(
+        .claim_queued_attempt(
             db::Operation {
                 fence: f,
                 key: &uuid::Uuid::new_v4().to_string(),
             },
             &item.key,
             now + 120_000,
+            Some(&head),
         )?
         .ok_or(Error::Conflict)?;
     let mut turn = Turn {

@@ -190,14 +190,32 @@ impl MatterKernelV10 {
     }
 
     pub fn quiet_background_turns(&self, w: &str, bot: &str, l: &str) -> Result<Vec<Value>> {
+        self.select_quiet_turns(w, bot, l, None)
+    }
+    pub fn quiet_background_turn(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        turn: &str,
+    ) -> Result<Option<Value>> {
+        Ok(self.select_quiet_turns(w, bot, l, Some(turn))?.pop())
+    }
+    fn select_quiet_turns(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        turn: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let mut q=self.db.prepare("SELECT r.record_json,r.digest FROM logical_conversations c JOIN turn_attempts a USING(logical_conversation_id)
             JOIN background_admissions b USING(logical_conversation_id,attempt_id)
             JOIN foreground_execution_records r ON r.attempt_id=a.attempt_id AND r.turn_id=a.model_turn_id AND r.logical_conversation_id=c.logical_conversation_id
             WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_kind='background' AND a.state='answered'
             AND a.timeline_message_id IS NULL AND b.generation=r.generation AND r.record_json->>'kind'='agent_turn'
-            AND json_type(r.record_json,'$.quietSummary')='object' ORDER BY a.updated_at DESC,a.attempt_id LIMIT 512")?;
+            AND r.record_id=r.turn_id AND (?4 IS NULL OR r.turn_id=?4) AND json_type(r.record_json,'$.quietSummary')='object' ORDER BY a.updated_at DESC,a.attempt_id LIMIT 512")?;
         let mut out = vec![];
-        let mut rows = q.query(params![w, bot, l])?;
+        let mut rows = q.query(params![w, bot, l, turn])?;
         while let Some(r) = rows.next()? {
             let raw: String = r.get(0)?;
             if hash(raw.as_bytes()) != r.get::<_, String>(1)? {

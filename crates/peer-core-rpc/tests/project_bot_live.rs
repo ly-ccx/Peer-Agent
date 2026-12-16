@@ -808,11 +808,10 @@ async fn check_live_foreground_reply(response: String) {
             );
             assert!(!res.to_string().contains("nativeClosure"));
             assert!(
-                peer_store::ConversationStore::new(&home)
-                    .read_metadata(l)
-                    .unwrap()
-                    .metadata
-                    .is_none()
+                !home
+                    .join("conversations")
+                    .join(format!("{l}.jsonl"))
+                    .exists()
             );
             break;
         }
@@ -4663,6 +4662,22 @@ async fn check_adr145_desktop_direct_approval(
     let workspace = created["profile"]["workspaceId"].as_str().unwrap();
     let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
     if legacy_bot {
+        peer_store::ConversationStore::new(&home)
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conversation),
+                    title: "Legacy",
+                    workspace_id: workspace,
+                    workspace_path: checkout.to_str(),
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: "2026-12-12T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
         peer_store::ConversationStore::new(&home)
             .fixture_edit_metadata(conversation, |metadata| {
                 assert_eq!(metadata["role"], "project_agent");

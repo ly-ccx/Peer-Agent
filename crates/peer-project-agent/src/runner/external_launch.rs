@@ -589,6 +589,7 @@ mod tests {
         let (record, _) = host
             .bind_workspace(workspace_dir.path(), Some("Peer Dev"))
             .unwrap();
+        host.ensure_lease(&record.workspace_id).unwrap();
         let service = MatterService::new(home.path());
         for i in 1..=9 {
             let title = format!(

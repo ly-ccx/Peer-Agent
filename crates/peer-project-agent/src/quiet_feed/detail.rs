@@ -26,21 +26,33 @@ fn lookup(home: &Path, host: &NativeProjectHost, ws: &str, target: &Target) -> O
     let text = |v: &Value, k: &str, n| clean(v[k].as_str().unwrap_or_default(), n);
     Some(match target {
         Target::SilentTurn { turn_id } => {
-            let snapshot = host
-                .conversations()
-                .read_committed_message(profile.agent_conversation_id.as_deref()?, turn_id)
-                .ok()?;
-            let turn = snapshot.history.messages.first()?;
-            if turn["kind"] != "agent_turn" || turn["turnId"] != *turn_id {
-                return None;
-            }
+            let bot = profile.registration_id.as_deref()?;
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(home).ok()?;
+            let l = k.logical_for_bot(ws, bot).ok()??;
+            let turn = if let Some(m) = k.quiet_background_turn(ws, bot, &l, turn_id).ok()? {
+                m
+            } else {
+                let mut matches = k
+                    .read_logical_timeline_page(ws, &l, None, 512)
+                    .ok()?
+                    .messages
+                    .into_iter()
+                    .filter(|row| row["entityKind"] == "legacy")
+                    .map(|mut row| row["payload"]["message"].take())
+                    .filter(|m| m["kind"] == "agent_turn" && m["turnId"] == *turn_id);
+                let m = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                m
+            };
             Detail::SilentTurn {
                 turn_id: turn_id.clone(),
                 trace_ref: turn["traceRef"]
                     .as_str()
                     .filter(|s| *s == turn_id)
                     .map(|s| clean(s, 96)),
-                summary: summary::read_summary(turn)?,
+                summary: summary::read_summary(&turn)?,
             }
         }
         Target::CrossBotMail {

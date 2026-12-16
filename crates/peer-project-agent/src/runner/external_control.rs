@@ -1778,7 +1778,7 @@ mod tests {
     fn external_submit_uses_the_session_run_and_collects_the_git_diff() {
         let home = tempfile::tempdir().unwrap();
         let (repo, base) = git_change();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = service
             .matter_dispatch(
                 SCOPE,

@@ -421,11 +421,11 @@ async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
         .unwrap();
         assert_eq!(history["code"], "HistoricalSourceUnavailable");
         assert!(
-            host.conversations()
-                .read_metadata(matter)
-                .unwrap()
-                .metadata
-                .is_none()
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{matter}.jsonl"))
+                .exists()
         );
     }
     engine.shutdown_and_drain().await;

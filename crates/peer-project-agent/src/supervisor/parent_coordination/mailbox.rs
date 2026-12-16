@@ -153,13 +153,7 @@ fn bound_worker_retries_one_question_without_materializing_a_thread_or_journal()
     assert_eq!(ctx.authority.run.state, "waiting");
     assert_eq!(ctx.target.unwrap().kind, "question");
     assert_eq!(hub.read_state(w).unwrap(), before);
-    assert!(
-        host.conversations()
-            .read_metadata("m")
-            .unwrap()
-            .metadata
-            .is_none()
-    );
+    assert!(!host.data_home().join("conversations/m.jsonl").exists());
     host.release_lease(w).unwrap();
     assert!(send("late", false, "late").is_err());
 }

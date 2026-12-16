@@ -4453,7 +4453,7 @@ mod isolation_tool_tests {
         let state = Mutex::new(TurnExecutionState {
             workspace_id: entry.workspace_id,
             workspace_path: workspace.path().to_owned(),
-            conversation_id: profile.agent_conversation_id.unwrap(),
+            conversation_id: host.logical_main(&profile).unwrap(),
             kind: "user".into(),
             current_input_anchors: vec!["anchor".into()],
             valid_user_message_ids: HashSet::from(["anchor".into()]),
