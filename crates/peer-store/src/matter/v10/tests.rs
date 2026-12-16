@@ -1823,3 +1823,105 @@ fn task_turn_claim_skips_notices_and_refuses_duplicate_leases() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn task_transport_correlates_native_terminal_without_a_chat_write() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    k.admit(Some("bot")).unwrap();
+    k.post_question(op("q"), R, 1, &json!({"question":"next?"}))?;
+    let snap = k.claim_task_turn(op("claim"), "bot", &json!(["r", 0, 1]).to_string(), 300)?;
+    let mail = snap.target.unwrap();
+    let mut req = TaskTransport {
+        workspace: "w".into(),
+        bot: "bot".into(),
+        matter: "m".into(),
+        run: "r".into(),
+        epoch: 0,
+        version: snap.authority.run.version,
+        seq: 1,
+        generation: 1,
+        lease_generation: mail.lease_generation,
+        attempt: "a".into(),
+    };
+    let tx = k.db.transaction()?;
+    let writer = host_write(&tx);
+    writer
+        .record_task_transport(&req, "new-session", "codex", None)
+        .unwrap();
+    assert_eq!(
+        count(
+            &tx,
+            "SELECT count(*) FROM control_operations WHERE principal='task-transport' AND state='unknown'"
+        ),
+        1
+    );
+    assert!(
+        writer
+            .record_task_transport(&req, "new-session", "codex", None)
+            .is_err()
+    );
+    assert!(
+        writer
+            .record_task_transport(&req, "other-session", "codex", Some("completed"))
+            .is_err()
+    );
+    req.generation += 1;
+    assert!(
+        writer
+            .record_task_transport(&req, "new-session", "codex", Some("completed"))
+            .is_err()
+    );
+    req.generation -= 1;
+    assert!(
+        writer
+            .record_task_transport(&req, "new-session", "codex", Some("unknown"))
+            .is_err()
+    );
+    tx.execute(
+        "UPDATE worker_mailbox SET lease_until=? WHERE state='leased'",
+        [F.now],
+    )?;
+    assert!(
+        writer
+            .record_task_transport(&req, "new-session", "codex", Some("completed"))
+            .is_err()
+    );
+    tx.execute(
+        "UPDATE worker_mailbox SET lease_until=300 WHERE state='leased'",
+        [],
+    )?;
+    writer
+        .record_task_transport(&req, "new-session", "codex", Some("completed"))
+        .unwrap();
+    assert_eq!(
+        count(
+            &tx,
+            "SELECT count(*) FROM control_operations WHERE principal='task-transport' AND state='committed' AND receipt_json NOT LIKE '%new-session%'"
+        ),
+        1
+    );
+    assert_eq!(count(&tx, "SELECT count(*) FROM timeline_outbox"), 0);
+    assert_eq!(
+        count(
+            &tx,
+            "SELECT count(*) FROM worker_mailbox WHERE state='leased'"
+        ),
+        1
+    );
+    tx.execute(
+        "UPDATE worker_mailbox SET lease_generation=lease_generation+1 WHERE state='leased'",
+        [],
+    )?;
+    req.lease_generation += 1;
+    req.attempt = "b".into();
+    assert!(
+        writer
+            .record_task_transport(&req, "new-session", "codex", None)
+            .is_err()
+    );
+    writer
+        .record_task_transport(&req, "fresh-session", "codex", None)
+        .unwrap();
+    tx.commit()?;
+    Ok(())
+}

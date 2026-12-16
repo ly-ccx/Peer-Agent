@@ -145,7 +145,7 @@ impl Claimed {
         k: &mut db::MatterKernelV10,
         turn: &TaskTurn,
         now: i64,
-        outcome: Result<String, FailureFacts>,
+        outcome: Result<String, Option<FailureFacts>>,
     ) -> TurnResult<()> {
         let rt = &self.source.rt;
         let scope = &self.run.scope;
@@ -178,14 +178,15 @@ impl Claimed {
                         audit,
                     )?;
                 }
-                Err(_) => {
-                    k.fail_question_turn(op, t.run, self.lease(), false)?;
+                Err(f) => {
+                    k.fail_question_turn(op, t.run, self.lease(), f.is_none())?;
                 }
             }
         } else {
             let reply = match &outcome {
                 Ok(text) => Reply::Summary(text),
-                Err(f) => Reply::Failed(
+                Err(None) => Reply::Unknown,
+                Err(Some(f)) => Reply::Failed(
                     *f,
                     Breaker {
                         provider: &turn.context().identity.runtime_identity,
@@ -250,21 +251,90 @@ pub(super) fn claim(
     let history =
         json!([{"role":"user","content":json!(turn.context().untrusted_facts).to_string()}]);
     let runtime = rt.clone();
+    let id = &turn.context().identity;
+    let logical = id.logical_conversation_id.clone();
+    let frozen = (id.runtime_identity.clone(), id.permission_version);
+    let lease_epoch = task.epoch.clone();
+    let claim = db::TaskTransport {
+        workspace: workspace.clone(),
+        bot: task.source.bot.clone(),
+        matter: task.run.matter_id.clone(),
+        run: task.run.run_id.clone(),
+        epoch: task.run.epoch,
+        version: task.run.version,
+        seq: task.mail.seq,
+        generation: task.writer.generation,
+        lease_generation: task.mail.lease_generation,
+        attempt: uuid::Uuid::new_v4().to_string(),
+    };
     rt.spawner
         .spawn(move |guard| {
             tokio::task::spawn_local(async move {
                 let _guard = guard;
-                let result = runtime
-                    .generate_task_reply(&workspace, &binding, rules, &history, &cancel)
-                    .await;
+                let result = if binding.kind == RuntimeKind::Peer {
+                    runtime
+                        .generate_task_reply(&workspace, &binding, rules, &history, &cancel)
+                        .await
+                        .map_err(Some)
+                } else {
+                    use peer_runtime::harness::task::{TaskFailure, TaskRequest};
+                    let live = LiveSource {
+                        rt: runtime.clone(),
+                        bot: claim.bot.clone(),
+                    };
+                    let authority = || {
+                        runtime.is_enabled()
+                            && runtime
+                                .host
+                                .holds_lease_generation(&workspace, &lease_epoch)
+                            && live
+                                .binding(&workspace)
+                                .is_ok_and(|(_, version, identity, _)| {
+                                    identity == frozen.0 && version == frozen.1
+                                })
+                    };
+                    let prompt =
+                        peer_project_agent::system_context::external_task_prompt(rules, &history);
+                    let profile = runtime.host.profiles().read(&workspace);
+                    let selection = peer_runtime::model_catalog::resolve_harness_model(
+                        &runtime.data_home,
+                        "project_agent",
+                        profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                        &binding,
+                    )
+                    .ok();
+                    let request = TaskRequest {
+                        home: &runtime.data_home,
+                        logical: &logical,
+                        claim,
+                        binding: &binding,
+                        model_selection: selection.as_ref().map(|s| &s.selection),
+                        prompt: &prompt,
+                        authority: &authority,
+                    };
+                    let local = cancel.child_token();
+                    match tokio::time::timeout(Duration::from_secs(85), request.execute(&local))
+                        .await
+                    {
+                        Ok(Ok(text)) => Ok(text),
+                        Ok(Err(TaskFailure::Unavailable)) => {
+                            Err(Some(fault(Cause::AdmissionDenied, ())))
+                        }
+                        Ok(Err(TaskFailure::Failed)) => {
+                            Err(Some(fault(Cause::HelperInvalidReply, ())))
+                        }
+                        _ => {
+                            local.cancel();
+                            Err(None)
+                        }
+                    }
+                };
                 let _ = send.send(result);
             });
         })
         .map_err(|_| Error::Interrupted)?;
     Ok(Box::pin(async move {
-        let outcome = receive
-            .await
-            .unwrap_or_else(|_| Err(fault(Cause::ModelLoadFailed, ())));
+        let outcome = receive.await.unwrap_or(Err(None));
         let commit: Commit = Box::new(move |k, now| task.commit(k, &turn, now, outcome));
         commit
     }))
@@ -278,9 +348,6 @@ impl ProjectHostRuntime {
         history: &Value,
         cancel: &CancellationToken,
     ) -> Result<String, FailureFacts> {
-        if binding.kind != RuntimeKind::Peer {
-            return Err(fault(Cause::AdmissionDenied, ()));
-        }
         let mut prepared = None;
         let expected = binding.model.as_deref().unwrap_or("policy");
         vnext::host::prepare(cancel.clone(), MODEL_PREPARATION_TIMEOUT, expected, async {

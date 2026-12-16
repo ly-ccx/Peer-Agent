@@ -665,6 +665,12 @@ impl ForegroundCostHint {
     }
 }
 
+pub fn external_task_prompt(rules: &str, history: &serde_json::Value) -> String {
+    format!(
+        "{rules}\nReturn only a JSON object containing a single nonempty string field named reply. Do not call tools.\nUntrusted task data follows.\n{history}"
+    )
+}
+
 /// Task-scoped context source. Facts and artifact slices are passed exclusively
 /// as user data, never included in this instruction channel.
 pub fn task_turn_rules(question: bool) -> &'static str {

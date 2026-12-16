@@ -531,7 +531,7 @@ impl SessionSupervisor {
             .observe(launch.run(transport.run(
                 &bridge,
                 WorkerEpisode {
-                    tools: &mut tools,
+                    tools: Some(&mut tools),
                     identity: frozen.clone(),
                     transcript: transcript(),
                     prompt: &prompt,

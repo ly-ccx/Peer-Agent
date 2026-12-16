@@ -19,7 +19,9 @@ mod memory;
 pub use memory::MemoryDelivery;
 mod results;
 mod termination;
+mod transport;
 pub use termination::{HostTermination, TerminationKind};
+pub use transport::TaskTransport;
 #[cfg(test)]
 mod tests;
 mod upgrade;

@@ -7,6 +7,10 @@ use std::path::Path;
 
 pub struct HarnessTranscript {
     store: ConversationStore,
+    task: Option<(
+        peer_store::matter::MatterStore,
+        peer_store::matter::v10::TaskTransport,
+    )>,
     conversation: String,
     bot: String,
     matter: Option<String>,
@@ -22,11 +26,30 @@ impl HarnessTranscript {
     ) -> Self {
         Self {
             store: ConversationStore::new(home),
+            task: None,
             conversation: conversation.into(),
             bot: bot.into(),
             matter: matter.map(str::to_owned),
             role,
         }
+    }
+    pub(super) fn task(
+        home: &Path,
+        logical: &str,
+        t: peer_store::matter::v10::TaskTransport,
+    ) -> Self {
+        let mut out = Self::new(
+            home,
+            logical,
+            &t.workspace,
+            Some(&t.matter),
+            super::HarnessRole::Direct,
+        );
+        out.task = Some((peer_store::matter::MatterStore::new(home), t));
+        out
+    }
+    pub(super) fn is_task(&self) -> bool {
+        self.task.is_some()
     }
     fn id(f: &RuntimeFrozenIdentity, phase: &str) -> Result<String, &'static str> {
         let key = peer_protocol::javascript_json_digest(&json!([
@@ -44,6 +67,22 @@ impl HarnessTranscript {
         state: &str,
         session: &str,
     ) -> Result<bool, &'static str> {
+        if let Some((store, t)) = &self.task {
+            if f.attempt_id != t.attempt || f.run_id != t.run {
+                return Err("runtime_receipt_identity_conflict");
+            }
+            store
+                .write(&t.workspace, |tx| {
+                    tx.record_task_transport(
+                        t,
+                        session,
+                        &f.runtime_instance_id,
+                        (phase == "terminal").then_some(state),
+                    )
+                })
+                .map_err(|_| "runtime_receipt_unconfirmed")?;
+            return Ok(true);
+        }
         let at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| "runtime_clock_unavailable")?;
@@ -74,6 +113,9 @@ impl HarnessTranscript {
         self.write(f, "terminal", state, session).map(|_| ())
     }
     pub fn receipt(&self, f: &RuntimeFrozenIdentity) -> Result<Option<Value>, &'static str> {
+        if self.is_task() {
+            return Err("runtime_receipt_unavailable");
+        }
         for phase in ["terminal", "dispatch"] {
             let name = Self::id(f, phase)?;
             let entries = self
@@ -98,6 +140,9 @@ impl HarnessTranscript {
         &self,
         f: &RuntimeFrozenIdentity,
     ) -> Result<crate::progress::StallDetector, &'static str> {
+        if self.is_task() {
+            return Ok(Default::default());
+        }
         self.store
             .fold_committed(
                 &self.conversation,
@@ -123,6 +168,9 @@ impl HarnessTranscript {
         state: &crate::progress::StallDetector,
         decision: crate::progress::ProgressDecision,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Ok(());
+        }
         let at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| "runtime_clock_unavailable")?;
@@ -147,6 +195,9 @@ impl HarnessTranscript {
         allowed: bool,
         shell_denial: Option<(&str, Option<&str>)>,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Err("task_turn_tools_denied");
+        }
         let at = crate::capability::now();
         let receipt = Self::id(f, "claude-hook")?;
         let mut message = json!({
@@ -217,6 +268,9 @@ impl HarnessTranscript {
         amounts: &peer_protocol::UsageAmounts,
         count: u64,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Ok(());
+        }
         let at = crate::capability::now();
         let row = json!({
             "id": Self::id(f,"driver-usage")?, "kind":"direct_tool_step", "role":"assistant", "content":"",

@@ -191,7 +191,7 @@ impl SessionSupervisor {
             .run(transport.run(
                 &bridge,
                 WorkerEpisode {
-                    tools: &mut tools,
+                    tools: Some(&mut tools),
                     identity,
                     transcript: HarnessTranscript::new(
                         &self.data_home,
