@@ -175,7 +175,7 @@ struct WakeAdmission<'a> {
     workspace_id: &'a str,
 }
 
-struct ConversationAdmission<'a> {
+pub(crate) struct ConversationAdmission<'a> {
     active: &'a Mutex<HashMap<String, String>>,
     conversation: &'a str,
     process_lock: Option<DirectoryLock>,
@@ -973,7 +973,7 @@ impl NativeProjectHost {
             .any(|owner| owner == workspace)
     }
 
-    fn admit_conversation<'a>(
+    pub(crate) fn admit_conversation<'a>(
         &'a self,
         workspace: &str,
         conversation: &'a str,
@@ -4850,35 +4850,6 @@ impl NativeProjectHost {
         binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
         probe_external: bool,
     ) -> Result<ProjectInput, ProjectError> {
-        let answer_to = req.answer_to.as_deref().map(str::trim).unwrap_or("");
-        if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
-            if let Some(conversation) = conversation
-                && self
-                    .profiles
-                    .read(req.workspace_id)
-                    .and_then(|profile| profile.agent_conversation_id)
-                    .as_deref()
-                    != Some(conversation)
-            {
-                return Err(ProjectError::code("INVALID_INPUT"));
-            }
-            let existing = self.inputs.list(req.workspace_id)?;
-            if existing.iter().any(|i| i.input_id == req.input_id) {
-                return self.submit_locked_conversation_input(
-                    req,
-                    conversation,
-                    binding,
-                    probe_external,
-                );
-            }
-            if existing
-                .iter()
-                .any(|i| i.answer_to.as_deref().map(str::trim) == Some(answer_to))
-                || self.directory.question_state(req.workspace_id, qid) != Some(QuestionState::Open)
-            {
-                return Err(ProjectError::code("QUESTION_CLOSED"));
-            }
-        }
         self.submit_locked_conversation_input(req, conversation, binding, probe_external)
     }
 

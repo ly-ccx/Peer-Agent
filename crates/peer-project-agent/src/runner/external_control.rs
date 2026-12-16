@@ -130,6 +130,7 @@ pub(crate) struct MatterControlHost {
 
 #[derive(Clone)]
 pub(crate) struct ExternalControlProvider {
+    pub logical: Option<super::logical::LogicalTurn>,
     pub workspace_id: String,
     pub conversation_id: String,
     pub root: PathBuf,
@@ -545,6 +546,14 @@ impl PreparedEffect for ControlEffect {
             }
             if cancel.is_cancelled() {
                 return EffectOutcome::not_dispatched("CANCELLED");
+            }
+            if self
+                .host
+                .logical
+                .as_ref()
+                .is_some_and(|t| t.check().is_err())
+            {
+                return EffectOutcome::not_dispatched("foreground_attempt_fenced");
             }
             match self.execute(&call, &cancel) {
                 Ok(output) => EffectOutcome {
@@ -1604,6 +1613,7 @@ mod tests {
         let server = PeerControlMcpServer::mount(manifest, scope, broker.clone()).unwrap();
         let mount = server.bind_http().await.unwrap();
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: workspace.clone(),
             conversation_id: main.clone(),
             root: root.clone(),
@@ -1794,6 +1804,7 @@ mod tests {
         )
         .unwrap();
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: SCOPE.into(),
             conversation_id: "conv-ext".into(),
             root: repo.path().to_owned(),
@@ -1944,6 +1955,7 @@ mod tests {
             main_conversation_id: main.clone(),
         };
         let mut provider = ExternalControlProvider {
+            logical: None,
             workspace_id: global.workspace_id.clone(),
             conversation_id: main,
             root: root.clone(),
@@ -2064,6 +2076,7 @@ mod tests {
             main_conversation_id: main.clone(),
         };
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: global.workspace_id.clone(),
             conversation_id: main.clone(),
             root: sandbox.clone(),
@@ -2256,6 +2269,7 @@ mod tests {
         let epoch = host.coordination().lease_epoch(scope).unwrap();
         let supervisor = host.supervisor();
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: scope.clone(),
             conversation_id: conversation.to_owned(),
             root: root.clone(),
@@ -2684,6 +2698,7 @@ mod tests {
             }
         };
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: scope.clone(),
             conversation_id: conversation.into(),
             root: root.clone(),
@@ -3041,6 +3056,7 @@ mod tests {
 
         let repo_a_root = repo_a.path().canonicalize().unwrap();
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: ws_a.workspace_id.clone(),
             conversation_id: conv_a.clone(),
             root: repo_a_root.clone(),
@@ -3919,6 +3935,7 @@ mod tests {
 
         let repo_a_root = repo_a.path().canonicalize().unwrap();
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: ws_a.workspace_id.clone(),
             conversation_id: conv_a.clone(),
             root: repo_a_root.clone(),
@@ -4263,6 +4280,7 @@ mod tests {
 
         let effects = Arc::new(Mutex::new(ExternalMatterEffects::default()));
         let provider = ExternalControlProvider {
+            logical: None,
             workspace_id: ws.workspace_id.clone(),
             conversation_id: conv_id.clone(),
             root: root.clone(),

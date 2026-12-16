@@ -383,6 +383,14 @@ async fn spawn_live_server(
     let shutdown = CancellationToken::new();
     let mut config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
     config.reverse_request_timeout = Duration::from_secs(5);
+    // Freeze the same provider identity that the injected loader returns.
+    let catalog = data_home.join("llm-providers.json");
+    if model_loader.is_some() && !catalog.exists() {
+        fs::create_dir_all(data_home).unwrap();
+        fs::write(catalog,json!({"version":2,
+            "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+            "models":[{"id":"mock-entry","model":"mock-gpt","groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
+    }
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
     let client = LiveTestClient::initialize(client_stream).await;
@@ -659,17 +667,26 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
 
 #[tokio::test]
 async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
+    check_live_foreground_reply(sse_text_response("Mock bot reply: hello user!")).await;
+}
+#[tokio::test]
+async fn live_submit_input_seals_post_reply_and_closes_the_native_tool() {
+    check_live_foreground_reply(sse_tool_call_response(
+        "rich-reply",
+        "post_reply",
+        r#"{"text":"Mock bot reply: hello user!"}"#,
+    ))
+    .await;
+}
+async fn check_live_foreground_reply(response: String) {
+    let rich = response.contains("post_reply");
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("ws-live");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
 
-    let (endpoint, _rec, sse_stop) = spawn_mock_sse_queue(
-        vec![sse_text_response("Mock bot reply: hello user!")],
-        "fallback",
-    )
-    .await;
+    let (endpoint, _rec, sse_stop) = spawn_mock_sse_queue(vec![response], "fallback").await;
     let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
 
     client
@@ -704,7 +721,7 @@ async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
     assert_eq!(sub["delivery"], "queued");
 
     client
@@ -746,13 +763,57 @@ async fn live_submit_input_emits_push_events_and_commits_agent_reply() {
         let has_reply = msgs.iter().any(|m| {
             m["role"] == "assistant"
                 && m["kind"] == "agent_reply"
-                && m["replyTo"] == json!(["input-inp-live-1"])
+                && msgs.iter().any(|input| {
+                    input["inputId"] == "inp-live-1"
+                        && input["id"].is_string()
+                        && m["replyTo"] == json!([input["id"]])
+                })
                 && m["fallback"] == false
                 && m["content"]
                     .as_str()
                     .is_some_and(|c| c.contains("Mock bot reply: hello user!"))
         });
         if has_user && has_reply {
+            let l = res["logicalConversationId"].as_str().unwrap();
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&home).unwrap();
+            let bot = peer_project_agent::BotProfileStore::new(&home)
+                .read(&ws_id)
+                .unwrap()
+                .registration_id
+                .unwrap();
+            let snap = k
+                .read_bot_projection_snapshot(&ws_id, &bot, l, None, 32)
+                .unwrap();
+            if snap.attempts[0].state != "answered" {
+                assert_eq!(snap.attempts[0].state, "running");
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let db = rusqlite::Connection::open_with_flags(
+                home.join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let (closed,proof,evidence):(i64,i64,Option<String>)=db.query_row("SELECT count(*), (SELECT count(*) FROM foreground_execution_records WHERE record_id LIKE 'terminal:%'),r.record_json->>'$.nativeClosure.evidence'
+             FROM foreground_execution_state s JOIN turn_attempts a USING(attempt_id)
+             JOIN foreground_execution_records r ON r.turn_id=s.turn_id AND r.record_id=s.turn_id
+             WHERE s.logical_conversation_id=? AND s.phase='closed' AND a.state='answered' AND a.lease_owner IS NULL AND a.lease_until IS NULL
+             AND r.record_json->>'$.nativeClosure.run.stop.handlesEnded'=1",[l],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(closed, 1);
+            assert_eq!(proof, i64::from(rich));
+            assert_eq!(
+                evidence.is_some_and(|v| v.starts_with("tool-result://")),
+                rich
+            );
+            assert!(!res.to_string().contains("nativeClosure"));
+            assert!(
+                peer_store::ConversationStore::new(&home)
+                    .read_metadata(l)
+                    .unwrap()
+                    .metadata
+                    .is_none()
+            );
             break;
         }
         assert!(
@@ -3512,7 +3573,7 @@ async fn submit_input_preempts_inflight_slow_background_wake_and_replies_promptl
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
 
     // User input must preempt the slow wake and receive its reply well before any model timeout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3617,7 +3678,7 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
             }),
         )
         .await;
-    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["ok"], true, "{sub}");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

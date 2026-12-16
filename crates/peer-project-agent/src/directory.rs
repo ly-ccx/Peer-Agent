@@ -2461,11 +2461,10 @@ impl BotDirectory {
         opts: &ReadConversationOptions,
         quiet: &mut peer_store::QuietWindow,
     ) -> Value {
-        if opts.process_for.is_none()
-            && let Some(profile) = self
-                .profiles
-                .read(workspace_id)
-                .filter(BotProfile::is_active)
+        if let Some(profile) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
             && let Some(bot) = profile.registration_id.as_deref()
         {
             use peer_store::matter::v10::MatterKernelV10;
@@ -2477,7 +2476,7 @@ impl BotDirectory {
             };
             let requested = opts.conversation_id.as_deref();
             if requested == Some(&l)
-                || (requested.is_none()
+                || ((requested.is_none() || requested == profile.agent_conversation_id.as_deref())
                     && k.foreground_head(workspace_id, bot, &l)
                         .is_ok_and(|h| h.next_seq > 1))
             {
@@ -3020,39 +3019,48 @@ impl BotDirectory {
             .profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)?;
-        let conv_id = profile.agent_conversation_id?;
-        let (facts, _) = self
-            .conversations
-            .fold_committed(&conv_id, Vec::new, |facts, row, _| {
-                let kind = message_kind(&row);
-                if row.get("_compaction").is_none_or(|v| !v.is_object())
-                    && row.get("compaction").is_none_or(|v| !v.is_object())
-                    && (matches!(kind, "user_input" | "agent_reply")
-                        || (kind.is_empty()
-                            && matches!(row["role"].as_str(), Some("user" | "assistant"))))
-                {
-                    facts.push(json!({
-                        "id": row["id"], "role": row["role"], "kind": kind,
-                        "inputId": row["inputId"], "answerTo": row["answerTo"],
-                        "question": row["question"], "createdAt": row["createdAt"],
-                    }));
+        let bot = profile.registration_id?;
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()?;
+        let l = k.logical_for_bot(workspace_id, &bot).ok()??;
+        if k.foreground_answer(workspace_id, &bot, &l, question_id)
+            .ok()?
+            .is_some()
+        {
+            return Some(QuestionState::Answered);
+        }
+        let head = k.foreground_head(workspace_id, &bot, &l).ok()?;
+        let mut cursor = None;
+        let mut facts = Vec::new();
+        loop {
+            let page = k
+                .read_conversation_window(workspace_id, &bot, &l, cursor.as_deref(), 100)
+                .ok()?;
+            cursor = page
+                .messages
+                .first()?
+                .get("id")?
+                .as_str()
+                .map(str::to_owned);
+            for row in page.messages.into_iter().rev() {
+                if row["seq"].as_i64()? < head.first_seq {
+                    return None;
                 }
-                Ok(())
-            })
-            .ok()?;
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let states = project_reply_questions(&facts, now_ms);
-        let state = states.get(question_id).map(|s| s.state)?;
-        if state == QuestionState::Open {
-            let queued = InputQueue::new(&self.data_home)
-                .list_unconsumed_meta(workspace_id)
-                .unwrap_or_default();
-            if !queued.is_empty() {
-                let merged = project_reply_questions_with_queued(&facts, &queued, now_ms);
-                return merged.get(question_id).map(|s| s.state);
+                let message = crate::vnext::conversation::message(workspace_id, row)?;
+                let target = message["id"] == question_id;
+                if matches!(message_kind(&message), "user_input" | "agent_reply") {
+                    facts.push(json!({"kind":message["kind"],"id":message["id"],"answerTo":message["answerTo"],"question":message["question"],"createdAt":message["createdAt"]}));
+                }
+                if target {
+                    facts.reverse();
+                    return project_reply_questions(&facts, parse_iso_ms(&now_iso())?)
+                        .get(question_id)
+                        .map(|s| s.state);
+                }
+            }
+            if !page.has_more {
+                return None;
             }
         }
-        Some(state)
     }
 }
 

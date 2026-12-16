@@ -77,17 +77,24 @@ impl ProjectAgentRunner {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
-        let meta = store
-            .read_metadata(opts.conversation_id)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::external_conversation_owned(
-            &profile,
-            opts.conversation_id,
-            &meta,
-        ) {
-            return Err(ProjectError::code("runtime_scope_mismatch"));
-        }
+        let logical = super::logical::current(opts.conversation_id);
+        let matter = if let Some(t) = &logical {
+            t.check()?;
+            None
+        } else {
+            let meta = store
+                .read_metadata(opts.conversation_id)?
+                .metadata
+                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+            if !crate::runtime_binding::external_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            ) {
+                return Err(ProjectError::code("runtime_scope_mismatch"));
+            }
+            (meta["role"] == "matter_thread").then_some(opts.conversation_id)
+        };
         let workspace = opts
             .workspace_path
             .canonicalize()
@@ -98,20 +105,29 @@ impl ProjectAgentRunner {
             .map_err(|error| ProjectError::code(error.0))?;
         let permissions = RuntimePermissionTranslator::from(policy.0).generic_acp();
         let still_admitted = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &epoch)
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
         let turn_id = prepared_input.turn_id.clone();
         let reply_id = format!("{turn_id}-reply");
-        let transcript = HarnessTranscript::new(
-            &self.data_home,
-            opts.conversation_id,
-            opts.workspace_id,
-            None,
-            HarnessRole::Direct,
-        );
+        let transcript = {
+            let transcript = HarnessTranscript::new(
+                &self.data_home,
+                opts.conversation_id,
+                opts.workspace_id,
+                None,
+                HarnessRole::Direct,
+            );
+            if let Some(t) = logical.clone() {
+                transcript.with_foreground(move |m| t.transport(m))
+            } else {
+                transcript
+            }
+        };
         let settings = &selection.instance.instance.settings;
         let config_fingerprint =
             crate::runtime_binding::instance_account_fingerprint(&selection.instance, &workspace);
@@ -121,17 +137,25 @@ impl ProjectAgentRunner {
                 && identity.instance_config_fingerprint.as_deref()
                     == Some(config_fingerprint.as_str())
         };
-        let existing = store
-            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
-        let previous = existing
-            .history
-            .messages
-            .iter()
-            .find_map(|row| row.get("runtimeIdentity"))
-            .cloned()
-            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-            .transpose()
-            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let mut intake_empty = true;
+        let previous = if logical.is_some() {
+            None
+        } else {
+            let existing = store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            intake_empty = existing.history.messages.is_empty();
+            existing
+                .history
+                .messages
+                .iter()
+                .find_map(|row| row.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
+        };
         if previous.is_some()
             && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
         {
@@ -187,7 +211,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -274,7 +298,7 @@ impl ProjectAgentRunner {
                 let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
                 let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
                 external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
                 let approval_cancel = cancel.child_token();
                 let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                     .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
@@ -295,7 +319,7 @@ impl ProjectAgentRunner {
                     // Only a cold restore before intake is replay-safe. A late reply
                     // must never share the stream used for the replacement session.
                     let opened = if matches!(first, Err("runtime_protocol_timeout"))
-                        && existing.history.messages.is_empty()
+                        && intake_empty
                         && resume.is_some()
                         && let Some(timeout) = active.driver().timeout().filter(|t| t.is_resume_response())
                     {

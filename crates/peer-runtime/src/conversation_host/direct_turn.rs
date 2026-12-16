@@ -209,14 +209,28 @@ impl NativeConversationRuntime {
             .await
             .ok_or(HostError("native_recorder_unavailable"))?;
         let store = ConversationStore::new(&self.home);
-        let meta = store
-            .read_metadata(options.conversation_id)?
-            .metadata
-            .ok_or(HostError("conversation_unavailable"))?;
         let bot_meta = store
             .read_metadata(&bot.conversation_id)?
             .metadata
             .ok_or(HostError("conversation_unavailable"))?;
+        let (store, meta) = if let Some(session) = &self.foreground {
+            if external_worker.is_some() || recovery.is_some() {
+                return Err(scope_mismatch());
+            }
+            session.bind(
+                options.workspace_id,
+                options.conversation_id,
+                options.turn_id,
+                &bot_meta,
+            )?;
+            (store.with_foreground(session.clone()), bot_meta.clone())
+        } else {
+            let meta = store
+                .read_metadata(options.conversation_id)?
+                .metadata
+                .ok_or(HostError("conversation_unavailable"))?;
+            (store, meta)
+        };
         let bound_workspace = bot_meta["workspacePath"]
             .as_str()
             .and_then(|path| std::fs::canonicalize(path).ok());

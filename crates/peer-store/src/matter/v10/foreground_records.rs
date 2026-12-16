@@ -14,7 +14,7 @@ pub struct ForegroundExecution<'a> {
     pub lease_generation: i64,
 }
 impl ForegroundExecution<'_> {
-    fn check(&self, db: &Connection, sealed: bool) -> Result<()> {
+    pub(super) fn check(&self, db: &Connection, sealed: bool) -> Result<()> {
         let f = self.fence;
         f.check(db)?;
         if !db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
@@ -32,6 +32,20 @@ impl ForegroundExecution<'_> {
 }
 
 impl MatterKernelV10 {
+    /// The lease captured before the model call may advance exactly once when
+    /// the visible reply is sealed. A failed terminal write cannot undo it.
+    pub fn sealed_attempt_version(
+        &self,
+        f: Fence,
+        l: &str,
+        a: &ClaimedTurnAttempt,
+    ) -> Result<Option<i64>> {
+        f.check(&self.db)?;
+        Ok(self.db.query_row("SELECT a.version FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+         WHERE c.workspace_id=? AND c.logical_conversation_id=? AND a.attempt_id=? AND a.input_ref=? AND a.state='running'
+         AND a.timeline_message_id IS NOT NULL AND a.version=?+1 AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?",
+         params![f.workspace,l,a.attempt_id,a.input_ref,a.version,f.owner,a.lease_generation,f.now],|r|r.get(0)).optional()?)
+    }
     pub fn record_foreground_execution(
         &mut self,
         c: ForegroundExecution,
@@ -39,6 +53,7 @@ impl MatterKernelV10 {
         refs: &[MemoryRef],
     ) -> Result<()> {
         self.write_foreground_record(c, record, refs, false)
+            .map(drop)
     }
     pub fn finish_foreground_reply(
         &mut self,
@@ -46,10 +61,54 @@ impl MatterKernelV10 {
         record: &Value,
         refs: &[MemoryRef],
     ) -> Result<()> {
-        if record["kind"] != "agent_turn" {
+        if record["kind"] != "agent_turn" || record.get("nativeClosure").is_some() {
             return Err(Error::Invalid);
         }
         self.write_foreground_record(c, record, refs, true)
+            .map(drop)
+    }
+    pub fn finish_native_reply(
+        &mut self,
+        c: ForegroundExecution,
+        session: &ForegroundSession,
+        record: &Value,
+        refs: &[MemoryRef],
+    ) -> Result<()> {
+        let result = (|| {
+            if record["kind"] != "agent_turn" || record.get("nativeClosure").is_some() {
+                return Err(Error::Invalid);
+            }
+            let terminal = session.terminal(record).map_err(|_| Error::Fenced)?;
+            self.write_foreground_record(c, &terminal, refs, true)
+                .map(drop)
+        })();
+        if result.is_err() {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            c.check(&tx, true)?;
+            one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL",params![c.fence.now,c.attempt])?)?;
+            tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND turn_id=? AND phase='running'",params![c.attempt,c.turn])?;
+            c.fence.advance(&tx)?;
+            tx.commit()?;
+        }
+        result
+    }
+    pub fn record_foreground_transport(
+        &mut self,
+        c: ForegroundExecution,
+        record: &Value,
+    ) -> Result<bool> {
+        if record["kind"] != "execution_progress"
+            && (record["kind"] != "direct_tool_step"
+                || !matches!(
+                    record["runtimeProtocol"]["phase"].as_str(),
+                    Some("dispatch" | "terminal" | "permission" | "usage_diagnostic")
+                ))
+        {
+            return Err(Error::Invalid);
+        }
+        self.write_foreground_record(c, record, &[], false)
     }
     fn write_foreground_record(
         &mut self,
@@ -57,7 +116,7 @@ impl MatterKernelV10 {
         record: &Value,
         refs: &[MemoryRef],
         terminal: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let id = record["id"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -71,29 +130,25 @@ impl MatterKernelV10 {
         {
             return Err(Error::Invalid);
         }
-        let raw = serde_json::to_string(record)?;
+        let raw = if terminal && record["nativeClosure"]["result"].is_object() {
+            let mut private = record.clone();
+            private["nativeClosure"]["result"] = json!({"recordId":format!("terminal:{}",record["nativeClosure"]["result"]["id"].as_str().ok_or(Error::Invalid)?)});
+            serde_json::to_string(&private)?
+        } else {
+            serde_json::to_string(record)?
+        };
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         c.check(&tx, terminal)?;
-        let mut tokens = std::collections::BTreeSet::new();
-        for r in refs {
-            let key = super::super::erasure::token(&r.scope_key, &r.id);
-            if tx
-                .prepare("SELECT 1 FROM matter_memory_erasures WHERE memory_token=?")?
-                .exists([&key])?
-            {
-                return Err(Error::Fenced);
-            }
-            tokens.insert(tx.query_row("SELECT hex(?)", [key], |row| row.get::<_, String>(0))?);
-        }
-        let tokens = serde_json::to_string(&tokens)?;
+        let tokens = memory_tokens(&tx, record, refs)?;
         let digest = hash(raw.as_bytes());
         let n=tx.execute("INSERT INTO foreground_execution_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
     params![c.logical,c.generation,c.attempt,c.turn,id,digest,raw,tokens])?;
         if n==0 && !tx.prepare("SELECT 1 FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=?
     AND digest=? AND record_json IS NOT NULL AND memory_tokens=?")?.exists(params![c.logical,c.generation,c.attempt,c.turn,id,digest,tokens])?{return Err(Error::OperationConflict)}
         if terminal {
+            super::foreground_state::close(&tx, c, record, &tokens)?;
             one(tx.execute("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,lease_owner=NULL,lease_until=NULL
                 WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL AND lease_generation=? AND model_turn_id=?
                 AND EXISTS(SELECT 1 FROM control_operations o JOIN timeline_outbox t ON t.deterministic_message_id=turn_attempts.timeline_message_id
@@ -103,7 +158,7 @@ impl MatterKernelV10 {
                 params![c.fence.now,c.attempt,c.lease_generation,c.turn,c.fence.workspace,c.bot,c.logical])?)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(n == 1)
     }
     pub fn foreground_execution(&self, c: ForegroundExecution, id: &str) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
@@ -147,6 +202,7 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         c.check(&tx, false)?;
+        super::foreground_state::check_seal(&tx, c)?;
         let (input, key): (String, String) = tx.query_row(
             "SELECT input_ref,idempotency_key FROM turn_attempts WHERE attempt_id=?",
             [c.attempt],
@@ -154,6 +210,12 @@ impl MatterKernelV10 {
         )?;
         let at = crate::lease::stamp(c.fence.now).map_err(|_| Error::Invalid)?;
         let mut public = reply.clone();
+        if let Some(m) = public.as_object_mut() {
+            m.remove("runtimeIdentity");
+            if let Some(meta) = m.get_mut("meta").and_then(Value::as_object_mut) {
+                meta.remove("runtimeIdentity");
+            }
+        }
         public["replyTo"] = json!([input]);
         public["turnId"] = json!(c.turn);
         public["createdAt"] = json!(at);
@@ -177,4 +239,43 @@ impl MatterKernelV10 {
         tx.commit()?;
         Ok(message)
     }
+}
+
+pub(super) fn memory_tokens(tx: &Connection, record: &Value, refs: &[MemoryRef]) -> Result<String> {
+    fn collect(v: &Value, out: &mut Vec<peer_protocol::memory::MemoryRef>) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("scopeKey")
+                    && o.contains_key("id")
+                    && let Ok(r) = serde_json::from_value(v.clone())
+                {
+                    out.push(r)
+                }
+                for child in o.values() {
+                    collect(child, out)
+                }
+            }
+            Value::Array(a) => {
+                for child in a {
+                    collect(child, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut collected = vec![];
+    collect(record, &mut collected);
+    let mut tokens = std::collections::BTreeSet::new();
+    for r in refs.iter().chain(&collected) {
+        let key = super::super::erasure::token(&r.scope_key, &r.id);
+        if tx
+            .prepare("SELECT 1 FROM matter_memory_erasures WHERE memory_token=?")?
+            .exists([&key])?
+        {
+            return Err(Error::Fenced);
+        }
+        tokens.insert(tx.query_row("SELECT hex(?)", [key], |row| row.get::<_, String>(0))?);
+    }
+    let tokens = serde_json::to_string(&tokens)?;
+    Ok(tokens)
 }

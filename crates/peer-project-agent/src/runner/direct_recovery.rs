@@ -113,7 +113,8 @@ pub(super) fn record_intake(
     runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
 ) -> Result<(), ProjectError> {
     let at = now_iso();
-    store.append_message_idempotent(
+    super::logical::record(
+        store,
         opts.conversation_id,
         &json!({
             "id":intake_id(turn), "kind":"direct_tool_step",

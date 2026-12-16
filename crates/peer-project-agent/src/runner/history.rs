@@ -316,6 +316,38 @@ impl TurnHistory {
     }
 }
 
+pub(super) fn logical_history(
+    t: &super::logical::LogicalTurn,
+    anchors: &[String],
+    inputs: &[ProjectInput],
+    progress: &str,
+    allow_public_observation_replies: bool,
+) -> Result<TurnHistory, crate::ProjectError> {
+    let mut history = TurnHistory {
+        progress_key: progress.to_owned(),
+        allow_public_observation_replies,
+        ..TurnHistory::new(inputs)
+    };
+    let deferred = HashSet::new();
+    for m in t.history(&inputs[0])? {
+        let bytes = m.to_string().len();
+        history.observe(m, bytes, anchors, &deferred);
+    }
+    history
+        .model_rows
+        .extend(history.boundary.take().map(|(_, marker)| marker));
+    history
+        .model_rows
+        .extend(history.live.drain(..).map(|(row, _)| row));
+    if history.foreign_runtime {
+        for user in &mut history.users {
+            if !anchors.contains(&user.message_id) {
+                user.text.clear()
+            }
+        }
+    }
+    Ok(history)
+}
 pub(super) fn read_turn_history(
     store: &ConversationStore,
     id: &str,

@@ -1,0 +1,458 @@
+//! Private native tool journal. No conversation file is opened for L.
+//! After sealing, only terminal observations are staged. They become durable
+//! with the final agent_turn, never in a second transaction after answered.
+use super::*;
+use crate::{HistorySnapshot, StoreError, history::ExecutionSource};
+use peer_protocol::{
+    ConversationDispatchPhase as Dispatch, ConversationExecution as Run,
+    ConversationExecutionPhase as Phase,
+};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+pub struct ForegroundSession(Arc<Mutex<Session>>);
+#[derive(Debug)]
+struct Session {
+    home: PathBuf,
+    workspace: String,
+    owner: String,
+    writer: i64,
+    bot: String,
+    logical: String,
+    generation: i64,
+    attempt: String,
+    turn: String,
+    lease: i64,
+    revision: i64,
+    durable: i64,
+    content: u64,
+    run: Option<Run>,
+    meta: Value,
+    rows: Vec<Value>,
+    sealed: bool,
+    result: Option<Value>,
+    evidence: Option<String>,
+    poisoned: bool,
+}
+fn denied<T>(_: T) -> StoreError {
+    StoreError::ExecutionChanged
+}
+fn coordination(run: &Run) -> Result<String> {
+    if !run.valid() || run.usage.is_some() {
+        return Err(Error::Fenced);
+    }
+    Ok(serde_json::to_string(run)?)
+}
+fn reply(run: &Run) -> Result<Option<&peer_protocol::ConversationPendingTool>> {
+    match run.pending_tools.as_slice() {
+        [] => Ok(None),
+        [p] if p.phase == Dispatch::Dispatching
+            && p.capability_id == "local.delegation.post_reply"
+            && p.native_process.is_none() =>
+        {
+            Ok(Some(p))
+        }
+        _ => Err(Error::Fenced),
+    }
+}
+fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i64, Run)>> {
+    let found=db.query_row("SELECT revision,coordination_json FROM foreground_execution_state WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=?",
+      params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
+    found
+        .map(|(rev, s)| Ok((rev, serde_json::from_str(&s)?)))
+        .transpose()
+}
+pub(super) fn check_seal(db: &Connection, c: ForegroundExecution) -> Result<()> {
+    if let Some((_, run)) = state(db, c)? {
+        reply(&run)?;
+        if !matches!(run.phase, Phase::Active | Phase::Stopped) {
+            return Err(Error::Fenced);
+        }
+    }
+    Ok(())
+}
+pub(super) fn close(
+    db: &Connection,
+    c: ForegroundExecution,
+    record: &Value,
+    tokens: &str,
+) -> Result<()> {
+    let Some((rev, prior)) = state(db, c)? else {
+        return Ok(());
+    };
+    let proof = &record["nativeClosure"];
+    let run: Run = serde_json::from_value(proof["run"].clone())?;
+    if proof["revision"] != rev
+        || prior.identity != run.identity
+        || prior.owner != run.owner
+        || !run.permits_new_run()
+        || run.phase != Phase::Stopped
+        || !run.handles.is_empty()
+        || !run.pending_tools.is_empty()
+        || run.stop.as_ref().is_none_or(|s| {
+            !s.handles_ended || !s.runner_idle || !s.admission_closed || s.owner != run.owner
+        })
+    {
+        return Err(Error::Fenced);
+    }
+    if let Some(call) = reply(&prior)? {
+        let m = &proof["result"];
+        let segment = m["segments"]
+            .as_array()
+            .and_then(|v| v.iter().find(|v| v["toolCallId"] == call.tool_call_id))
+            .ok_or(Error::Fenced)?;
+        if m["id"] != call.message_id
+            || m["turnId"] != c.turn
+            || segment["result"]["status"] != "success"
+            || proof["evidence"].as_str().is_none_or(str::is_empty)
+            || proof["call"] != call.tool_call_id
+            || proof["dispatch"] != call.dispatch_id
+        {
+            return Err(Error::Fenced);
+        }
+        let raw = serde_json::to_string(m)?;
+        one(db.execute(
+            "INSERT INTO foreground_execution_records VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                c.logical,
+                c.generation,
+                c.attempt,
+                c.turn,
+                format!("terminal:{}", call.message_id),
+                hash(raw.as_bytes()),
+                raw,
+                tokens
+            ],
+        )?)?;
+    } else if !proof["result"].is_null() {
+        return Err(Error::Fenced);
+    }
+    one(db.execute("UPDATE foreground_execution_state SET phase='closed',revision=revision+1,coordination_json=? WHERE attempt_id=? AND turn_id=? AND revision=? AND phase IN ('running','closed')",
+        params![coordination(&run)?,c.attempt,c.turn,rev])?)
+}
+impl Session {
+    fn token(&self) -> ForegroundExecution<'_> {
+        ForegroundExecution {
+            fence: Fence {
+                workspace: &self.workspace,
+                owner: &self.owner,
+                generation: self.writer,
+                now: chrono::Utc::now().timestamp_millis(),
+            },
+            bot: &self.bot,
+            logical: &self.logical,
+            generation: self.generation,
+            attempt: &self.attempt,
+            turn: &self.turn,
+            lease_generation: self.lease,
+        }
+    }
+    fn check(&mut self, db: &Connection) -> Result<()> {
+        let c = self.token();
+        let sealed = db.query_row(
+            "SELECT timeline_message_id IS NOT NULL FROM turn_attempts WHERE attempt_id=?",
+            [c.attempt],
+            |r| r.get::<_, bool>(0),
+        )?;
+        c.check(db, sealed)?;
+        if self.poisoned || state(db, c)?.map_or(0, |s| s.0) != self.durable {
+            return Err(Error::Fenced);
+        }
+        self.sealed = sealed;
+        Ok(())
+    }
+    fn snapshot(&self) -> HistorySnapshot {
+        let key = hash(
+            format!(
+                "{}:{}:{}:{}",
+                self.logical, self.turn, self.revision, self.content
+            )
+            .as_bytes(),
+        );
+        HistorySnapshot {
+            history: peer_protocol::PersistedHistory {
+                conversation_id: self.logical.clone(),
+                content_revision: self.content,
+                messages: self.rows.clone(),
+                excluded_from_message_id: None,
+                requires_runtime_check: false,
+            },
+            execution: ExecutionSource::new(&key, &self.meta, &[]),
+            source_revision: key,
+            index_version: None,
+        }
+    }
+    fn publish(&mut self, db: &Connection, run: &Run) -> Result<()> {
+        let raw = coordination(run)?;
+        if self.sealed {
+            let prior = self.run.as_ref().ok_or(Error::Fenced)?;
+            if run.handles.iter().any(|h| !prior.handles.contains(h))
+                || run
+                    .pending_tools
+                    .iter()
+                    .any(|p| !prior.pending_tools.contains(p))
+                || (run.pending_tools.len() < prior.pending_tools.len() && self.result.is_none())
+                || (run.handles == prior.handles
+                    && run.pending_tools == prior.pending_tools
+                    && run.phase == prior.phase)
+                || !matches!(run.phase, Phase::Active | Phase::Stopping | Phase::Stopped)
+            {
+                self.poisoned = true;
+                return Err(Error::Fenced);
+            }
+        } else {
+            if self.durable == 0 {
+                one(db.execute("INSERT INTO foreground_execution_state SELECT ?1,?2,count(*),?3,?4,1,'running',?5 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=(SELECT input_id FROM turn_attempts WHERE attempt_id=?3)",params![self.logical,self.generation,self.attempt,self.turn,raw])?)?;
+            } else {
+                let phase = match run.phase {
+                    Phase::Stopped => "closed",
+                    Phase::RecoveryRequired => "unknown",
+                    _ => "running",
+                };
+                one(db.execute("UPDATE foreground_execution_state SET revision=revision+1,coordination_json=?,phase=? WHERE attempt_id=? AND turn_id=? AND revision=? AND phase='running'",params![raw,phase,self.attempt,self.turn,self.durable])?)?;
+            }
+            self.durable += 1;
+        }
+        self.run = Some(run.clone());
+        self.revision += 1;
+        Ok(())
+    }
+}
+impl ForegroundSession {
+    pub fn new(home: &Path, c: ForegroundExecution) -> Result<Self> {
+        let k = MatterKernelV10::open_live(home)?;
+        c.check(&k.db, false)?;
+        Ok(Self(Arc::new(Mutex::new(Session {
+            home: home.into(),
+            workspace: c.fence.workspace.into(),
+            owner: c.fence.owner.into(),
+            writer: c.fence.generation,
+            bot: c.bot.into(),
+            logical: c.logical.into(),
+            generation: c.generation,
+            attempt: c.attempt.into(),
+            turn: c.turn.into(),
+            lease: c.lease_generation,
+            revision: 0,
+            durable: 0,
+            content: 0,
+            run: None,
+            meta: Value::Null,
+            rows: vec![],
+            sealed: false,
+            result: None,
+            evidence: None,
+            poisoned: false,
+        }))))
+    }
+    fn access<T>(
+        &self,
+        op: impl FnOnce(&mut Session, &Connection) -> std::result::Result<T, StoreError>,
+    ) -> std::result::Result<T, StoreError> {
+        let mut s = self.0.lock().map_err(denied)?;
+        let mut k = MatterKernelV10::open_live(&s.home).map_err(denied)?;
+        let tx =
+            k.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(denied)?;
+        s.check(&tx).map_err(denied)?;
+        let out = op(&mut s, &tx)?;
+        tx.commit().map_err(denied)?;
+        Ok(out)
+    }
+    pub fn bind(
+        &self,
+        w: &str,
+        l: &str,
+        turn: &str,
+        meta: &Value,
+    ) -> std::result::Result<(), StoreError> {
+        self.access(|s,_|{
+            if s.workspace!=w || s.logical!=l || s.turn!=turn || s.run.is_some() || meta["workspaceId"]!=w || meta["role"]!="project_agent"{return Err(StoreError::OutOfScope)}
+            s.meta=json!({"id":l,"role":"project_agent","mode":meta["mode"],"workspaceId":w,"workspacePath":meta["workspacePath"]});Ok(())
+        })
+    }
+    pub(crate) fn view(
+        &self,
+        id: &str,
+    ) -> std::result::Result<(HistorySnapshot, Option<Run>, Value), StoreError> {
+        self.access(|s, _| {
+            if s.logical != id {
+                return Err(StoreError::OutOfScope);
+            }
+            Ok((s.snapshot(), s.run.clone(), s.meta.clone()))
+        })
+    }
+    pub(crate) fn publish(
+        &self,
+        run: &Run,
+        prior: &HistorySnapshot,
+    ) -> std::result::Result<HistorySnapshot, StoreError> {
+        self.access(|s, db| {
+            if run.identity.conversation_id != s.logical
+                || run.identity.stream_id != s.turn
+                || !s.snapshot().same_execution_source(prior)
+                || run.revision != s.run.as_ref().map_or(1, |r| r.revision + 1)
+            {
+                return Err(StoreError::ExecutionChanged);
+            }
+            s.publish(db, run).map_err(denied)?;
+            Ok(s.snapshot())
+        })
+    }
+    pub(crate) fn commit(
+        &self,
+        expected: &HistorySnapshot,
+        row: &Value,
+        patch: bool,
+    ) -> std::result::Result<crate::MessageCommit, StoreError> {
+        self.access(|s, db| {
+            let id = row["id"].as_str().ok_or(StoreError::InvalidInput)?;
+            if !s.snapshot().same_execution_source(expected)
+                || row["kind"] != "direct_tool_step"
+                || row["turnId"] != s.turn
+            {
+                return Err(StoreError::VersionChanged);
+            }
+            let index = s.rows.iter().position(|m| m["id"] == id);
+            if index.is_some() != patch {
+                return Err(StoreError::ExecutionChanged);
+            }
+            if s.sealed {
+                let p = reply(s.run.as_ref().ok_or(StoreError::ExecutionChanged)?)
+                    .map_err(denied)?
+                    .ok_or(StoreError::ExecutionChanged)?;
+                if !patch || id != p.message_id || s.result.is_some() {
+                    s.poisoned = true;
+                    return Err(StoreError::ExecutionChanged);
+                }
+                s.result = Some(row.clone());
+            } else {
+                let raw = serde_json::to_string(row).map_err(denied)?;
+                let key = format!("tool:{}:{id}", s.content);
+                let tokens =
+                    super::foreground_records::memory_tokens(db, row, &[]).map_err(denied)?;
+                db.execute(
+                    "INSERT INTO foreground_execution_records VALUES(?,?,?,?,?,?,?,?)",
+                    params![
+                        s.logical,
+                        s.generation,
+                        s.attempt,
+                        s.turn,
+                        key,
+                        hash(raw.as_bytes()),
+                        raw,
+                        tokens
+                    ],
+                )
+                .map_err(denied)?;
+            }
+            if let Some(i) = index {
+                s.rows[i] = row.clone()
+            } else {
+                s.rows.push(row.clone())
+            }
+            s.content += 1;
+            Ok(crate::MessageCommit {
+                snapshot: s.snapshot(),
+                already_committed: false,
+            })
+        })
+    }
+    pub fn evidence(
+        &self,
+        call: &str,
+        evidence: Option<&str>,
+    ) -> std::result::Result<(), StoreError> {
+        self.access(|s, _| {
+            if s.sealed {
+                let p = reply(s.run.as_ref().ok_or(StoreError::ExecutionChanged)?)
+                    .map_err(denied)?
+                    .ok_or(StoreError::ExecutionChanged)?;
+                if p.tool_call_id != call || s.evidence.is_some() {
+                    s.poisoned = true;
+                    return Err(StoreError::ExecutionChanged);
+                }
+                s.evidence = Some(
+                    evidence
+                        .filter(|v| !v.is_empty())
+                        .ok_or(StoreError::ExecutionChanged)?
+                        .into(),
+                );
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn terminal(&self, record: &Value) -> std::result::Result<Value, StoreError> {
+        self.access(|s,db|{
+            let mut m=record.clone();
+            if let Some((revision,prior))=state(db,s.token()).map_err(denied)?{
+                let p=reply(&prior).map_err(denied)?;
+                m["nativeClosure"]=json!({"run":s.run,"revision":revision,"evidence":s.evidence,"result":s.result,"call":p.map(|p|&p.tool_call_id),"dispatch":p.map(|p|&p.dispatch_id)});
+            }
+            Ok(m)
+        })
+    }
+}
+
+impl MatterKernelV10 {
+    /// Approval UI observes one live unsealed run. Recheck the original
+    /// argument digest and policy in the RPC before offering any decision.
+    pub fn foreground_approval(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        now: i64,
+    ) -> Result<Option<(Run, Vec<Value>)>> {
+        let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        let Some((raw,id))=tx.query_row("SELECT s.coordination_json,a.attempt_id FROM foreground_execution_state s
+        JOIN logical_conversations c USING(logical_conversation_id) JOIN workspace_writer w USING(workspace_id)
+        JOIN turn_attempts a ON a.attempt_id=s.attempt_id AND a.model_turn_id=s.turn_id AND a.logical_conversation_id=s.logical_conversation_id
+        WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND w.mode='active' AND w.lease_until>?4
+        AND a.lease_owner=w.owner AND a.state='running' AND a.lease_until>?4 AND a.timeline_message_id IS NULL
+        AND s.phase='running' AND s.generation=coalesce((SELECT max(generation) FROM foreground_boundaries WHERE logical_conversation_id=?3),0)",
+        params![w,b,l,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(None)};
+        let run: Run = serde_json::from_str(&raw)?;
+        if !run.valid() || run.identity.conversation_id != l {
+            return Err(Error::Fenced);
+        }
+        let mut rows = Vec::new();
+        for p in &run.pending_tools {
+            if let Some((raw,digest))=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND logical_conversation_id=? AND record_json->>'id'=? AND record_json->>'kind'='direct_tool_step' ORDER BY rowid DESC LIMIT 1",params![id,run.identity.stream_id,l,p.message_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+                if hash(raw.as_bytes())!=digest{return Err(Error::DigestConflict)}
+                rows.push(serde_json::from_str(&raw)?);
+            }
+        }
+        Ok(Some((run, rows)))
+    }
+    /// Only the legacy process/details reader may project settled tool facts.
+    pub fn settled_foreground_rounds(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        message: &str,
+    ) -> Result<Option<(String, Vec<Value>)>> {
+        super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
+        let row=self.db.query_row("SELECT r.turn_id,r.record_json,r.digest FROM turn_attempts a
+          JOIN logical_conversations c USING(logical_conversation_id)
+          JOIN foreground_execution_records r ON r.logical_conversation_id=a.logical_conversation_id AND r.turn_id=a.model_turn_id AND r.attempt_id=a.attempt_id AND r.record_id=r.turn_id
+          WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.timeline_message_id=? AND a.state='answered' AND r.record_json IS NOT NULL",
+          params![w,b,l,message],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let Some((turn, raw, digest)) = row else {
+            return Ok(None);
+        };
+        if hash(raw.as_bytes()) != digest {
+            return Err(Error::DigestConflict);
+        }
+        let m: Value = serde_json::from_str(&raw)?;
+        if m["kind"] != "agent_turn" || m["turnId"] != turn {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some((
+            turn,
+            m["rounds"].as_array().cloned().unwrap_or_default(),
+        )))
+    }
+}

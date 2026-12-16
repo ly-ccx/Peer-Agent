@@ -358,112 +358,126 @@ impl NativeProjectHost {
         requested: Option<&RuntimeBinding>,
         probe_external: bool,
     ) -> Result<ProjectInput, ProjectError> {
-        let (profile, id, _) = self.direct_scope(req.workspace_id, conversation)?;
-        let workspace_path = self.direct_workspace_path(req.workspace_id)?;
-        let target = thread_target(&profile, &id);
-        self.inputs
-            .submit_guarded(req, target.clone(), requested, |row, queued| {
-                let (profile, _, meta) = self.direct_scope(req.workspace_id, Some(&id))?;
-                let state = self.thread_runtime(&id, &target, &meta, queued)?;
-                let (locked, selection) = match state {
-                    RuntimeState::Locked(locked)
-                        if requested.is_some_and(|req| !same_runtime_target(&locked, req)) =>
-                    {
-                        let requested = requested.expect("checked requested binding");
-                        let selection = DirectRuntimeSelection::resolve_or_discovered(
-                            &self.data_home,
-                            requested,
-                        )?;
-                        self.check_direct_input(&profile, &selection, row, probe_external)?;
-                        let selection = selection.persist_discovered(&self.data_home)?;
-                        let next_lock =
-                            selection.conversation_lock(&workspace_path, row.created_at.clone());
-                        let exact = selection.exact_binding();
-                        self.conversations.set_conversation_runtime(
-                            &id,
-                            Some(&next_lock),
-                            Some(&exact),
-                        )?;
-                        (next_lock, selection)
-                    }
-                    RuntimeState::Locked(locked) => {
-                        let preference = requested
-                            .cloned()
-                            .or_else(|| {
-                                serde_json::from_value(meta["runtimeCandidate"].clone()).ok()
-                            })
-                            .or_else(|| {
-                                queued
-                                    .iter()
-                                    .rev()
-                                    .find(|row| row.thread_target == target)
-                                    .and_then(|row| row.runtime_override.clone())
-                            })
-                            .filter(|preference| same_runtime_target(&locked, preference));
-                        let selection = adopt_locked_selection(
-                            &self.conversations,
-                            &self.data_home,
-                            &workspace_path,
-                            &id,
-                            &locked,
-                            preference.as_ref(),
-                        )?;
-                        self.check_direct_input(
-                            &profile,
-                            &selection,
-                            row,
-                            probe_external && requested.is_some(),
-                        )?;
-                        let row_lock =
-                            selection.conversation_lock(&workspace_path, locked.locked_at.clone());
-                        let row_lock = LockedConversationRuntime {
-                            handoff_origin: locked.handoff_origin.clone(),
-                            ..row_lock
-                        };
-                        if requested.is_some()
-                            || meta.get("lockedRuntime").is_none_or(Value::is_null)
-                        {
-                            self.conversations.set_conversation_runtime(
-                                &id,
-                                Some(&row_lock),
-                                Some(&selection.exact_binding()),
-                            )?;
-                        }
-                        (row_lock, selection)
-                    }
-                    RuntimeState::Empty => {
-                        let candidate: Option<RuntimeBinding> =
-                            serde_json::from_value(meta["runtimeCandidate"].clone()).ok();
-                        let explicit = requested.or(candidate.as_ref());
-                        let mut selection = self.new_direct_runtime(
-                            &profile,
-                            explicit,
-                            self.row_allows_default_external(&profile, row),
-                        )?;
-                        if explicit.is_none()
-                            && profile.runtime_binding.is_none()
-                            && selection.instance.kind() != RuntimeKind::Peer
-                            && row.attachments.as_ref().is_some_and(|items| {
-                                items.iter().any(|item| item["kind"] == "image")
-                            })
-                            && cached_image_input_support(&selection.instance) == Some(false)
-                        {
-                            selection = self.new_direct_runtime(&profile, None, false)?;
-                        }
-                        self.check_direct_input(&profile, &selection, row, probe_external)?;
-                        let selection = selection.persist_discovered(&self.data_home)?;
-                        let next_lock =
-                            selection.conversation_lock(&workspace_path, row.created_at.clone());
-                        self.conversations.set_conversation_runtime(
-                            &id,
-                            Some(&next_lock),
-                            Some(&selection.exact_binding()),
-                        )?;
-                        (next_lock, selection)
-                    }
-                };
-                Ok(Some((locked, selection.exact_binding())))
-            })
+        let w = req.workspace_id;
+        let (profile, _, _) = self.direct_scope(w, conversation)?;
+        let mut fg = Foreground::open(self, &profile)?;
+        crate::verifier::delegated_access(&self.data_home, w)?;
+        let (_, policy_revision) = self
+            .input_principal(w, &fg.bot)
+            .map_err(|_| ProjectError::code("ADMISSION_DENIED"))?;
+        let load = |k: &db::MatterKernelV10| -> Result<Option<ProjectInput>, ProjectError> {
+            k.foreground_submission(w, &fg.bot, &fg.logical, req.input_id.trim())
+                .map_err(|e| match e {
+                    db::Error::OperationConflict => ProjectError::code("INPUT_THREAD_CONFLICT"),
+                    _ => super::foreground::error(e),
+                })?
+                .map(|m| {
+                    serde_json::from_value(m).map_err(|_| ProjectError::code("CORRUPT_INPUT_QUEUE"))
+                })
+                .transpose()
+        };
+        if let Some(row) = load(&fg.kernel)? {
+            if requested.is_some_and(|r| row.runtime_override.as_ref() != Some(r)) {
+                return Err(ProjectError::code("input_runtime_conflict"));
+            }
+            return Ok(row);
+        }
+        let question = req
+            .answer_to
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("card:question:reply:"));
+        if let Some(qid) = question
+            && (fg
+                .kernel
+                .foreground_answer(w, &fg.bot, &fg.logical, qid)
+                .map_err(super::foreground::error)?
+                .is_some()
+                || self.directory.question_state(w, qid) != Some(QuestionState::Open))
+        {
+            return Err(ProjectError::code("QUESTION_CLOSED"));
+        }
+        let (mut row, uploads) =
+            self.inputs
+                .prepare_input(req, ConversationThreadTarget::MainChat, requested)?;
+        let path = self.direct_workspace_path(w)?;
+        let current = fg.head.runtime.as_ref();
+        let explicit = requested.or_else(|| current.map(|r| &r.binding));
+        let mut selection = if let Some(active) =
+            current.filter(|r| requested.is_none_or(|b| same_runtime_target(&r.locked, b)))
+        {
+            DirectRuntimeSelection::for_locked(&self.data_home, &path, &active.locked, explicit)?
+        } else {
+            self.new_direct_runtime(
+                &profile,
+                explicit,
+                self.row_allows_default_external(&profile, &row),
+            )?
+        };
+        if explicit.is_none()
+            && profile.runtime_binding.is_none()
+            && selection.instance.kind() != RuntimeKind::Peer
+            && row
+                .attachments
+                .as_ref()
+                .is_some_and(|items| items.iter().any(|i| i["kind"] == "image"))
+            && cached_image_input_support(&selection.instance) == Some(false)
+        {
+            selection = self.new_direct_runtime(&profile, None, false)?;
+        }
+        self.check_direct_input(
+            &profile,
+            &selection,
+            &row,
+            probe_external && (requested.is_some() || current.is_none()),
+        )?;
+        let selection = selection.persist_discovered(&self.data_home)?;
+        let binding = selection.exact_binding();
+        let locked = selection.conversation_lock(&path, row.created_at.clone());
+        if current.is_some_and(|r| r.binding != binding) {
+            return Err(ProjectError::code("CONVERSATION_RUNTIME_CONFLICT"));
+        }
+        let digest = self
+            .provider_identity(&profile, &binding)
+            .unwrap_or_default();
+        let admission = db::InputAdmission {
+            bot: fg.bot.clone(),
+            generation: fg.head.generation,
+            locked: locked.clone(),
+            binding: binding.clone(),
+            policy_revision,
+            provider_digest: digest,
+            memory_epoch: row.memory_proposal_epoch,
+            memory_admission: json!(row.memory_source_admission),
+        };
+        row.locked_runtime = Some(locked);
+        row.runtime_override = Some(binding);
+        if let Some(staged) = uploads {
+            row.attachments = Some(staged.persist()?);
+        }
+        let mut message = row.conversation_message(row.attachments.as_deref())?;
+        message.as_object_mut().unwrap().remove("lockedRuntime");
+        fg.kernel
+            .admit_foreground_message(
+                db::ForegroundSubmission {
+                    workspace: w,
+                    bot: &fg.bot,
+                    logical: &fg.logical,
+                    generation: fg.head.generation,
+                    input: &row.input_id,
+                    text: row.conversation_text(),
+                    question,
+                    admission: Some(&admission),
+                    now: chrono::Utc::now().timestamp_millis(),
+                },
+                Some(&message),
+            )
+            .map_err(|e| match e {
+                db::Error::Conflict if question.is_some() => ProjectError::code("QUESTION_CLOSED"),
+                db::Error::OperationConflict => ProjectError::code("INPUT_THREAD_CONFLICT"),
+                _ => super::foreground::error(e),
+            })?;
+        load(&fg.kernel)?.ok_or_else(|| ProjectError::code("INPUT_QUEUE_UNAVAILABLE"))
     }
 
     pub(crate) fn new_direct_runtime(

@@ -861,6 +861,9 @@ impl Host<'_> {
         .into_iter()
         .next()
         .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        if let Some(f) = self.store.foreground() {
+            f.evidence(&call_id, evidence_ref.as_deref())?;
+        }
         if let Some(error) = hook_unproven {
             return Err(error);
         }

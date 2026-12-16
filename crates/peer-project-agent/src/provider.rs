@@ -44,6 +44,7 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnExecutionState {
+    pub(crate) logical: Option<crate::runner::logical::LogicalTurn>,
     pub workspace_id: String,
     pub workspace_path: PathBuf,
     pub conversation_id: String,
@@ -995,6 +996,15 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        if let Some(t) = &self
+            .state
+            .lock()
+            .map_err(|_| HostError("turn_state_unavailable"))?
+            .logical
+        {
+            t.check()
+                .map_err(|_| HostError("foreground_attempt_fenced"))?;
+        }
         if crate::routine_tools::CAPABILITIES.contains(&capability) {
             return crate::routine_tools::RoutineEffect::prepare(
                 capability,
@@ -1133,6 +1143,13 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|s| s.logical.as_ref().is_none_or(|t| t.check().is_ok()))
+            {
+                return EffectOutcome::not_dispatched("foreground_attempt_fenced");
+            }
             if self.destructive_review().is_some()
                 || matches!(
                     self.capability.as_str(),
@@ -2146,9 +2163,14 @@ fn commit_reply_pass(
         }));
     }
 
-    ConversationStore::new(data_home)
-        .append_message_idempotent(&state.conversation_id, &msg, &at, None)
-        .map_err(ProjectError::from)?;
+    let reply_id = if let Some(t) = &state.logical {
+        t.seal(&msg)?
+    } else {
+        ConversationStore::new(data_home)
+            .append_message_idempotent(&state.conversation_id, &msg, &at, None)
+            .map_err(ProjectError::from)?;
+        reply_id
+    };
 
     // Policy auto-acceptance for any cited `result_ready` sessions after reply is durably posted.
     for (sid, revision) in ready_sessions.iter().filter(|_| msg["fallback"] != true) {

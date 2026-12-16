@@ -858,6 +858,21 @@ pub(crate) fn prepare_external_direct_turn(
     same_instance: impl Fn(&RuntimeFrozenIdentity) -> bool,
     mode: ExternalResumeMode,
 ) -> Result<ExternalDirectTurnContext, ProjectError> {
+    if let Some(t) = crate::runner::logical::current(conversation) {
+        let mut rows = t.history(input)?;
+        rows.pop();
+        let mut facts = crate::host::conversation_runtime::HandoffFacts::default();
+        for row in rows {
+            facts.observe(&row);
+        }
+        let prompt = build_silent_bridge_prompt(workspace_path, facts, None, &input.text)
+            .unwrap_or_else(|| input.text.clone());
+        return Ok(ExternalDirectTurnContext {
+            resume_session_id: None,
+            prompt,
+            fallback_bridge_prompt: None,
+        });
+    }
     let current_anchor = format!("input-{}", input.input_id);
     let current_digest =
         crate::sha256_json(&json!({"kind":"user","anchors":[current_anchor],"events":[]}));

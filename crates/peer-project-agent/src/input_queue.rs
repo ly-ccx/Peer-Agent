@@ -107,7 +107,10 @@ impl ProjectInput {
         }
     }
 
-    fn conversation_message(&self, attachments: Option<&[Value]>) -> Result<Value, ProjectError> {
+    pub(crate) fn conversation_message(
+        &self,
+        attachments: Option<&[Value]>,
+    ) -> Result<Value, ProjectError> {
         let msg_id = input_message_id(&self.input_id)?;
         let mut msg = json!({
             "id": msg_id,
@@ -466,6 +469,90 @@ impl InputQueue {
         self.submit_guarded(request, target, runtime_override, |_, _| Ok(None))
     }
 
+    pub(crate) fn prepare_input(
+        &self,
+        request: &SubmitInputRequest<'_>,
+        target: ConversationThreadTarget,
+        runtime_override: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<(ProjectInput, Option<crate::attachments::StagedUploads>), ProjectError> {
+        let ws = request.workspace_id.trim();
+        let input_id = request.input_id.trim();
+        if request.answer_to.as_deref().is_some_and(is_handoff_answer) {
+            return Err(ProjectError::code("HANDOFF_ACTION_REQUIRED"));
+        }
+        if !is_valid_workspace_id(ws) {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        if !is_valid_input_id(input_id) {
+            return Err(ProjectError::code("INVALID_INPUT_ID"));
+        }
+        if !valid_surface(request.surface) {
+            return Err(ProjectError::code("INVALID_SURFACE"));
+        }
+        let text = request.text.trim();
+        if let Some(binding) = runtime_override {
+            binding.validate().map_err(ProjectError::code)?;
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(ProjectError::code("INPUT_TOO_LARGE"));
+        }
+        let mut staged = (!request.attachments.is_empty())
+            .then(|| {
+                crate::attachments::StagedUploads::prepare(
+                    &self.runtime_root.join(ws),
+                    &request.attachments,
+                )
+            })
+            .transpose()?;
+        let history_ref = optional_history_token(request.history_ref.as_deref()).map(Value::String);
+        let history_snapshot_id = optional_history_token(request.history_snapshot_id.as_deref());
+        let history_confirmed = (request.history_confirmed == Some(true)).then_some(true);
+        use crate::memory::policy::{PolicyGate, SourceAdmission};
+        let source_gate = self
+            .runtime_root
+            .parent()
+            .and_then(|root| PolicyGate::open(root, ws).ok());
+        let source_admission = source_gate
+            .as_ref()
+            .map_or(SourceAdmission::Blocked, |(_, policy)| {
+                SourceAdmission::from_policy(policy)
+            });
+        let row = ProjectInput {
+            locked_runtime: None,
+            runtime_override: runtime_override.cloned(),
+            input_id: input_id.to_owned(),
+            workspace_id: ws.to_owned(),
+            memory_proposal_epoch: source_gate
+                .as_ref()
+                .and_then(|(_, p)| crate::memory::proposal::available(p).then_some(p.policy_epoch)),
+            memory_source_origin: if target.is_direct() {
+                peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+            } else {
+                peer_protocol::memory::MemorySourceOrigin::MatterDelivery
+            },
+            thread_target: target,
+            surface: request.surface.to_owned(),
+            text: request.text.to_owned(),
+            anchor_refs: request.anchor_refs.clone(),
+            quote_refs: request.quote_refs.clone(),
+            task_refs: request.task_refs.clone(),
+            attachment_refs: request.attachment_refs.clone(),
+            attachments: staged
+                .as_mut()
+                .map(|uploads| std::mem::take(&mut uploads.inline)),
+            resource_feedback: None,
+            created_at: now_iso(),
+            memory_source_admission: Some(source_admission),
+            answer_to: request.answer_to.clone(),
+            history_ref,
+            history_snapshot_id,
+            history_confirmed,
+        };
+        // The history budget covers blob references. Admission additionally
+        // checks image content and per-engine limits before the first write.
+        row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
+        Ok((row, staged))
+    }
     pub(crate) fn submit_guarded(
         &self,
         request: &SubmitInputRequest<'_>,
@@ -496,7 +583,6 @@ impl InputQueue {
         if !valid_surface(request.surface) {
             return Err(ProjectError::code("INVALID_SURFACE"));
         }
-        let text = request.text.trim();
         self.with_lock(ws, |lock| {
             let existing = self.read_inputs_unlocked(ws)?;
             if let Some(found) = existing.iter().find(|r| r.input_id == input_id) {
@@ -518,69 +604,7 @@ impl InputQueue {
                 }
                 return Ok(found.clone());
             }
-            if let Some(binding) = runtime_override {
-                binding.validate().map_err(ProjectError::code)?;
-            }
-            if text.len() > MAX_TEXT_BYTES {
-                return Err(ProjectError::code("INPUT_TOO_LARGE"));
-            }
-            let mut staged = (!request.attachments.is_empty())
-                .then(|| {
-                    crate::attachments::StagedUploads::prepare(
-                        &self.runtime_root.join(ws),
-                        &request.attachments,
-                    )
-                })
-                .transpose()?;
-            let history_ref =
-                optional_history_token(request.history_ref.as_deref()).map(Value::String);
-            let history_snapshot_id =
-                optional_history_token(request.history_snapshot_id.as_deref());
-            let history_confirmed = (request.history_confirmed == Some(true)).then_some(true);
-            use crate::memory::policy::{PolicyGate, SourceAdmission};
-            let source_gate = self
-                .runtime_root
-                .parent()
-                .and_then(|root| PolicyGate::open(root, ws).ok());
-            let source_admission = source_gate
-                .as_ref()
-                .map_or(SourceAdmission::Blocked, |(_, policy)| {
-                    SourceAdmission::from_policy(policy)
-                });
-            let mut row = ProjectInput {
-                locked_runtime: None,
-                runtime_override: runtime_override.cloned(),
-                input_id: input_id.to_owned(),
-                workspace_id: ws.to_owned(),
-                memory_proposal_epoch: source_gate.as_ref().and_then(|(_, p)| {
-                    crate::memory::proposal::available(p).then_some(p.policy_epoch)
-                }),
-                memory_source_origin: if target.is_direct() {
-                    peer_protocol::memory::MemorySourceOrigin::DirectUserChat
-                } else {
-                    peer_protocol::memory::MemorySourceOrigin::MatterDelivery
-                },
-                thread_target: target,
-                surface: request.surface.to_owned(),
-                text: request.text.to_owned(),
-                anchor_refs: request.anchor_refs.clone(),
-                quote_refs: request.quote_refs.clone(),
-                task_refs: request.task_refs.clone(),
-                attachment_refs: request.attachment_refs.clone(),
-                attachments: staged
-                    .as_mut()
-                    .map(|uploads| std::mem::take(&mut uploads.inline)),
-                resource_feedback: None,
-                created_at: now_iso(),
-                memory_source_admission: Some(source_admission),
-                answer_to: request.answer_to.clone(),
-                history_ref,
-                history_snapshot_id,
-                history_confirmed,
-            };
-            // The history budget covers blob references. Admission additionally
-            // checks image content and per-engine limits before the first write.
-            row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
+            let (mut row, staged) = self.prepare_input(request, target, runtime_override)?;
             if let Some((locked, binding)) = admit(&row, &existing)? {
                 row.locked_runtime = Some(locked);
                 row.runtime_override = Some(binding);

@@ -358,8 +358,15 @@ impl ProjectAgentRunner {
             .first()
             .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?
             .clone();
-        let turn_id = super::user_attempt_turn_id(opts.conversation_id, &input.input_id, retry);
-        let anchor = format!("input-{}", input.input_id);
+        let (turn_id, anchor) = if let Some(t) = super::logical::current(opts.conversation_id) {
+            t.check()?;
+            (t.turn, t.input_ref)
+        } else {
+            (
+                super::user_attempt_turn_id(opts.conversation_id, &input.input_id, retry),
+                format!("input-{}", input.input_id),
+            )
+        };
         let intake_digest =
             crate::sha256_json(&json!({"kind": "user", "anchors": [&anchor], "events": []}));
         Ok(ExternalTurnInput {
@@ -563,17 +570,24 @@ impl ProjectAgentRunner {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
-        let meta = store
-            .read_metadata(opts.conversation_id)?
-            .metadata
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::external_conversation_owned(
-            &profile,
-            opts.conversation_id,
-            &meta,
-        ) {
-            return Err(ProjectError::code("runtime_scope_mismatch"));
-        }
+        let logical = super::logical::current(opts.conversation_id);
+        let matter = if let Some(t) = &logical {
+            t.check()?;
+            None
+        } else {
+            let meta = store
+                .read_metadata(opts.conversation_id)?
+                .metadata
+                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+            if !crate::runtime_binding::external_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            ) {
+                return Err(ProjectError::code("runtime_scope_mismatch"));
+            }
+            (meta["role"] == "matter_thread").then_some(opts.conversation_id)
+        };
         let workspace = opts
             .workspace_path
             .canonicalize()
@@ -581,30 +595,45 @@ impl ProjectAgentRunner {
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let policy = access.snapshot().map_err(|err| ProjectError::code(err.0))?;
         let still_admitted = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &epoch)
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
         let turn_id = prepared_input.turn_id.clone();
-        let transcript = HarnessTranscript::new(
-            &self.data_home,
-            opts.conversation_id,
-            opts.workspace_id,
-            None,
-            HarnessRole::Direct,
-        );
-        let existing_intake = store
-            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
-        let previous = existing_intake
-            .history
-            .messages
-            .iter()
-            .find_map(|row| row.get("runtimeIdentity"))
-            .cloned()
-            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-            .transpose()
-            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let transcript = {
+            let transcript = HarnessTranscript::new(
+                &self.data_home,
+                opts.conversation_id,
+                opts.workspace_id,
+                None,
+                HarnessRole::Direct,
+            );
+            if let Some(t) = logical.clone() {
+                transcript.with_foreground(move |m| t.transport(m))
+            } else {
+                transcript
+            }
+        };
+        let previous = if logical.is_some() {
+            None
+        } else {
+            let existing_intake = store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            existing_intake
+                .history
+                .messages
+                .iter()
+                .find_map(|row| row.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
+        };
         if previous.is_some()
             && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
         {
@@ -674,7 +703,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -753,7 +782,7 @@ impl ProjectAgentRunner {
             let mut allowlist: Vec<String> = CodexApprovalBridge::capabilities().into();
             let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
             external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
             let approval_cancel = cancel.child_token();
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                 .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
@@ -1081,7 +1110,8 @@ impl ProjectAgentRunner {
                 if !prepared.matter_wake_event_ids.is_empty() {
                     meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
                 }
-                store.append_message_idempotent(
+                super::logical::record(
+                    &store,
                     opts.conversation_id,
                     &json!({
                         "id": reply_id,
@@ -1141,13 +1171,19 @@ impl ProjectAgentRunner {
                 if let Some(facts) = &diagnostic {
                     meta["diagnostic"] = facts.clone();
                 }
-                store.append_message_idempotent(opts.conversation_id, &json!({
-                    "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
-                    "turnId":turn,"turnKind":turn_kind,"replyTo":prepared.reply_to,"content":message,"createdAt":at,
-                    "meta":meta,
-                    "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
-                        "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
-                }), &at, None)?;
+                super::logical::record(
+                    &store,
+                    opts.conversation_id,
+                    &json!({
+                        "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
+                        "turnId":turn,"turnKind":turn_kind,"replyTo":prepared.reply_to,"content":message,"createdAt":at,
+                        "meta":meta,
+                        "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
+                            "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
+                    }),
+                    &at,
+                    None,
+                )?;
                 (phase, end, hold)
             }
         };
@@ -1182,12 +1218,18 @@ impl ProjectAgentRunner {
         if !prepared.matter_wake_event_ids.is_empty() {
             turn_meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
         }
-        store.append_message_idempotent(opts.conversation_id, &json!({
-            "id":turn,"turnId":turn,"turnKind":turn_kind,"kind":"agent_turn","role":"assistant","content":"",
-            "createdAt":at,"replyTo":prepared.reply_to,"runtimeIdentity":frozen,
-            "meta":turn_meta,
-            "rounds":[{"toolCalls":content.steps}],
-        }), &at, None)?;
+        super::logical::record(
+            &store,
+            opts.conversation_id,
+            &json!({
+                "id":turn,"turnId":turn,"turnKind":turn_kind,"kind":"agent_turn","role":"assistant","content":"",
+                "createdAt":at,"replyTo":prepared.reply_to,"runtimeIdentity":frozen,
+                "meta":turn_meta,
+                "rounds":[{"toolCalls":content.steps}],
+            }),
+            &at,
+            None,
+        )?;
         self.update_activity(opts.workspace_id, |activity| {
             activity.phase = phase.into();
             activity.reply_text = clip_utf8_bytes(reply, MAX_STREAM_TEXT_BYTES).into();

@@ -1,3 +1,4 @@
+DELETE FROM foreground_execution_state WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM foreground_execution_records WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM foreground_boundaries WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM message_index WHERE segment_id IN (SELECT segment_id FROM conversation_segments JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);

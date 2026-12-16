@@ -4,12 +4,13 @@ use crate::ReadConversationOptions;
 use peer_store::QuietWindow;
 use serde_json::{Value, json};
 
-fn message(workspace: &str, row: Value) -> Option<Value> {
+pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     let p = &row["payload"];
     let entity = row["entityKind"].as_str()?;
     let purpose = row["purpose"].as_str()?;
     let mut out = match (entity, purpose) {
         ("legacy", "history") => p["message"].clone(),
+        ("input", "input") if p["message"].is_object() => p["message"].clone(),
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})
         }
@@ -79,6 +80,17 @@ pub fn window(
     opts: &ReadConversationOptions,
     quiet: &mut QuietWindow,
 ) -> Value {
+    let rounds = |id: &str| k.settled_foreground_rounds(main.workspace, main.bot, main.logical, id);
+    if let Some(id) = opts.process_for.as_deref() {
+        let Ok(Some((turn, rows))) = rounds(id) else {
+            return json!({"ok":false,"code":"NOT_FOUND"});
+        };
+        let safe:Vec<_>=rows.iter().map(|r|{
+            let calls:Vec<_>=r["toolCalls"].as_array().into_iter().flatten().map(|c|json!({"toolCallId":c["toolCallId"],"name":c["name"],"evidenceRef":c["evidenceRef"],"status":c["status"]})).collect();
+            json!({"toolCalls":calls})
+        }).collect();
+        return json!({"ok":true,"conversationId":main.logical,"messages":[{"kind":"agent_turn","id":turn,"turnId":turn,"rounds":safe}]});
+    }
     let before = opts.before.as_deref().filter(|id| !id.is_empty());
     let limit = opts.limit.unwrap_or(50).clamp(1, 100);
     let page =
@@ -92,7 +104,7 @@ pub fn window(
     let mut messages = Vec::new();
     let mut cursor = None;
     for row in page.messages {
-        let Some(m) = message(main.workspace, row) else {
+        let Some(mut m) = message(main.workspace, row) else {
             return json!({"ok":false,"code":"UPGRADE_REQUIRED"});
         };
         if page.has_more && cursor.is_none() {
@@ -113,6 +125,15 @@ pub fn window(
         {
             continue;
         }
+        if m["kind"] == "agent_reply"
+            && let Some(id) = m["id"].as_str()
+            && let Ok(Some((_, rows))) = rounds(id)
+        {
+            let steps = crate::direct_steps::project(&rows);
+            if !steps.is_empty() {
+                m["directSteps"] = json!(steps);
+            }
+        }
         messages.push(m)
     }
     quiet.first = messages
@@ -125,5 +146,5 @@ pub fn window(
         return json!({"ok":true,"status":"unchanged","sourceVersion":version});
     }
     json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,
-        "messages":messages,"nextCursor":cursor,"hasMore":page.has_more,"sourceVersion":version})
+        "messages":messages,"cards":messages.iter().filter_map(|m|m["cards"].as_array()).flatten().collect::<Vec<_>>(),"nextCursor":cursor,"hasMore":page.has_more,"sourceVersion":version})
 }

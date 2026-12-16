@@ -149,6 +149,18 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
+        if let Some(f) = &self.foreground {
+            check_request(expected, message, patch, at)?;
+            let snapshot = f.view(&expected.history.conversation_id)?.0;
+            let row = snapshot
+                .history
+                .messages
+                .iter()
+                .find(|m| m["id"] == message)
+                .ok_or(StoreError::ExecutionInvalid)?;
+            return f.commit(expected, &merge(row, patch)?, true);
+        }
+
         self.commit_terminal_inner(
             ExpectedSource::Execution(expected),
             message,
@@ -168,6 +180,18 @@ impl ConversationStore {
         patch: &Value,
         at: &str,
     ) -> Result<MessageCommit, StoreError> {
+        if let Some(f) = &self.foreground {
+            check_request(expected, message, patch, at)?;
+            let snapshot = f.view(&expected.history.conversation_id)?.0;
+            let row = snapshot
+                .history
+                .messages
+                .iter()
+                .find(|m| m["id"] == message)
+                .ok_or(StoreError::ExecutionInvalid)?;
+            return f.commit(expected, &merge(row, patch)?, true);
+        }
+
         self.commit_terminal_inner(
             ExpectedSource::Execution(expected),
             message,

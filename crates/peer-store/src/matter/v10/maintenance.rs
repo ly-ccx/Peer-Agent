@@ -21,6 +21,15 @@ impl MaintenanceWriter {
         let db = upgrade::connect(path)?;
         upgrade::validate(&db)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                Read {
+                    table_name: "foreground_execution_state" | "foreground_execution_records",
+                    ..
+                }
+            ) {
+                return Authorization::Deny;
+            }
             if ctx.accessor.is_none()
                 && matches!(
                     ctx.action,
@@ -117,6 +126,10 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
           AND state IN ('effect_unknown','preparing','running')) OR EXISTS(
+          SELECT 1 FROM foreground_execution_state r JOIN logical_conversations l USING(logical_conversation_id)
+          LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
+          LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id
+          WHERE l.workspace_id=?1 AND (r.phase!='closed' OR i.generation IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled'))) OR EXISTS(
           SELECT 1 FROM foreground_execution_records r JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
           LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id

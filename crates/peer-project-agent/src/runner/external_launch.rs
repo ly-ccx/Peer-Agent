@@ -332,6 +332,7 @@ impl ExternalTurn<'_> {
             .await
             .map_err(ProjectError::code)?;
         let provider = ExternalControlProvider {
+            logical: super::logical::current(self.conversation),
             workspace_id: self.workspace.into(),
             conversation_id: self.conversation.into(),
             root: self.root.to_owned(),

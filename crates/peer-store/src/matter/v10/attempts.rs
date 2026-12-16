@@ -13,6 +13,10 @@ pub struct InputAdmission {
     pub binding: RuntimeBinding,
     pub policy_revision: u64,
     pub provider_digest: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub memory_admission: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_epoch: Option<u64>,
 }
 pub struct ClaimedInput {
     pub admission: InputAdmission,

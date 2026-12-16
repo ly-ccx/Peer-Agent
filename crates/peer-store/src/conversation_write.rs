@@ -718,6 +718,10 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
+        if let Some(f) = &self.foreground {
+            return f.commit(expected, message, false);
+        }
+
         self.commit_inner(
             &expected.history.conversation_id,
             Some(ExpectedSource::Execution(expected)),
@@ -739,6 +743,10 @@ impl ConversationStore {
         message: &Value,
         at: &str,
     ) -> Result<MessageCommit, StoreError> {
+        if let Some(f) = &self.foreground {
+            return f.commit(expected, message, false);
+        }
+
         self.commit_inner(
             &expected.history.conversation_id,
             Some(ExpectedSource::Execution(expected)),

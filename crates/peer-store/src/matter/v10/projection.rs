@@ -567,7 +567,7 @@ impl MatterKernelV10 {
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w,bot,l])?{
             return Err(Error::Fenced)
         }
-        let cursor=before.map(|id|tx.query_row("SELECT seq FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=? AND state IN ('committed','acked')",params![l,id],|r|r.get::<_,i64>(0))).transpose()?;
+        let cursor=before.map(|id|tx.query_row("SELECT seq FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=? AND (state IN ('committed','acked') OR (entity_kind='input' AND purpose='input' AND state='pending'))",params![l,id],|r|r.get::<_,i64>(0))).transpose()?;
         let mut page = self.timeline_page_inner(w, l, cursor, limit)?;
         let mut route=tx.prepare("SELECT entity_kind,entity_id,purpose FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=?")?;
         for m in &mut page.messages {

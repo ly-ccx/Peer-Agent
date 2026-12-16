@@ -20,7 +20,7 @@ struct Turn {
     epoch: String,
     a: db::ClaimedTurnAttempt,
 }
-type Outcome = Result<String, Option<FailureFacts>>;
+type Outcome = Result<Option<String>, Option<FailureFacts>>;
 impl Turn {
     fn fence(&self, now: i64) -> db::Fence<'_> {
         db::Fence {
@@ -124,6 +124,38 @@ impl Turn {
         }
         let turn = uuid::Uuid::new_v4().to_string();
         let checked = self.start(&turn).map_err(failure)?;
+        if checked.matter.is_none() && !checked.isolated {
+            use peer_project_agent::runner::{LogicalInputTurn, TurnEndKind};
+            let worker_selection = self
+                .rt
+                .worker_selection_json(&self.item.workspace_id, cancel)
+                .await;
+            let verifier = self
+                .rt
+                .verifier_model(&self.item.workspace_id, cancel)
+                .await;
+            let token = LogicalInputTurn {
+                fence: self.fence(chrono::Utc::now().timestamp_millis()),
+                bot: &self.item.bot_id,
+                logical: &self.item.key,
+                claim: &self.a,
+                turn: &turn,
+                worker_selection,
+            };
+            let result = self
+                .rt
+                .host
+                .run_logical_input(token, peer.as_ref(), verifier.as_ref(), cancel)
+                .await
+                .map_err(|_| None)?;
+            return match result.end {
+                TurnEndKind::ReplyCommitted { .. } => Ok(None),
+                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen if result.tool_calls == 0 => {
+                    Err(failure(Cause::HelperInvalidReply))
+                }
+                _ => Err(None),
+            };
+        }
         let rules = system_context::isolated_input_rules();
         let history = json!({"messages":[{"role":"user","content":checked.text}]});
         if let Some(model) = peer {
@@ -138,7 +170,7 @@ impl Turn {
             if !response.calls.is_empty() || text.is_empty() || text.len() > 200_000 {
                 return Err(failure(Cause::HelperInvalidReply));
             }
-            return Ok(text.to_owned());
+            return Ok(Some(text.to_owned()));
         }
         let claim = db::InputTransport {
             workspace: self.item.workspace_id.clone(),
@@ -171,7 +203,7 @@ impl Turn {
         };
         let local = cancel.child_token();
         match tokio::time::timeout(Duration::from_secs(85), req.execute(&local)).await {
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(text)) => Ok(Some(text)),
             Ok(Err(TaskFailure::Unavailable)) => Err(failure(Cause::AdmissionDenied)),
             Ok(Err(TaskFailure::Failed)) => Err(failure(Cause::HelperInvalidReply)),
             _ => {
@@ -190,7 +222,18 @@ impl Turn {
             key: &key,
         };
         match outcome {
-            Ok(text) if self.read(k, now).is_ok() => {
+            Ok(None) => {}
+            _ if let Some(version) =
+                k.sealed_attempt_version(op.fence, &self.item.key, &self.a)? =>
+            {
+                k.transition_attempt(
+                    op,
+                    &self.a.attempt_id,
+                    version,
+                    db::Transition::EffectUnknown,
+                )?;
+            }
+            Ok(Some(text)) if self.read(k, now).is_ok() => {
                 k.commit_turn_answer(op, &self.item.bot_id, &self.item.key, &self.a, &text)?;
             }
             Err(Some(f)) => {

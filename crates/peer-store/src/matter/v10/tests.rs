@@ -103,6 +103,13 @@ fn v10_schema_and_upgrade() -> Result<()> {
         let k = MatterKernelV10::open_isolated(dir.path())?;
         assert_eq!(count(&k.db, "SELECT count(*) FROM matters JOIN matter_runs ON active_run_id=run_id JOIN matter_numbers
           USING(scope)"), if v==9{4}else{1});
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM pragma_table_list WHERE name IN ('foreground_execution_records','foreground_execution_state') AND strict=1"
+            ),
+            2
+        );
         assert_eq!(count(&k.db, "SELECT count(*) FROM frozen_review_pairs"), 0);
         assert_eq!(
             count(&k.db, "SELECT count(*) FROM authorized_run_slots"),
@@ -545,7 +552,7 @@ fn v10_timeline_outbox_crash_and_halfline() -> Result<()> {
     assert_eq!(
         count(
             &k.db,
-            "SELECT count(*) FROM turn_attempts WHERE timeline_message_id=input_ref"
+            "SELECT count(*) FROM turn_attempts a JOIN message_index i ON i.message_id=a.input_ref WHERE a.timeline_message_id IS NULL"
         ),
         1
     );
@@ -2205,6 +2212,8 @@ fn input_admission_retry_is_immutable_and_answer_is_fenced() -> Result<()> {
     use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
     let (_dir, mut k, l) = fixture()?;
     let admission = InputAdmission {
+        memory_epoch: None,
+        memory_admission: serde_json::Value::Null,
         bot: "bot".into(),
         generation: 0,
         policy_revision: 7,
@@ -2560,7 +2569,9 @@ fn racing_initial_open_shares_one_schema_and_excludes_offline_installer() -> Res
 
 fn test_admission() -> InputAdmission {
     use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
-    let admission = InputAdmission {
+    InputAdmission {
+        memory_epoch: None,
+        memory_admission: serde_json::Value::Null,
         bot: "bot".into(),
         generation: 0,
         policy_revision: 7,
@@ -2574,9 +2585,7 @@ fn test_admission() -> InputAdmission {
             locked_at: "2026-01-01T00:00:00.000Z".into(),
             handoff_origin: None,
         },
-    };
-
-    admission
+    }
 }
 #[test]
 fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()> {
@@ -2595,6 +2604,7 @@ fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()
             admission: Some(&test_admission()),
             now: F.now,
         })?;
+        assert!(k.commit_next_timeline_item(F, &l)?.is_some());
         let mut a = k.claim_next_due_input(op("claim"), &l, 200)?.unwrap();
         k.transition_attempt(op("running"), &attempt, a.version, Transition::Running("t"))?;
         a.version += 1;
@@ -2609,7 +2619,9 @@ fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()
         };
         k.check_foreground_tool(c)?;
         let reply = json!({"kind":"agent_reply","role":"assistant","content":"visible","cards":[{"kind":"question"}]});
+        assert_eq!(k.sealed_attempt_version(F, &l, &a)?, None);
         let mid = k.seal_foreground_reply(c, &reply)?;
+        assert_eq!(k.sealed_attempt_version(F, &l, &a)?, Some(a.version + 1));
         drop(k);
         let mut k = MatterKernelV10::open_live(home.path())?;
         assert!(k.check_foreground_tool(c).is_err());
@@ -2695,6 +2707,154 @@ fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()
             ),
             1
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_closure_rejects_second_dispatch_and_missing_stop_proof() -> Result<()> {
+    use peer_protocol::{
+        ConversationDispatchPhase, ConversationPendingTool, NativeProcessRecorder,
+    };
+    for second in [false, true] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let f = Fence { now, ..F };
+        let op = |key| Operation { fence: f, key };
+        let l = k.initialize_workspace(f, now + 60000, "bot")?;
+        let id = k.admit_foreground(ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            input: "in",
+            text: "hello",
+            question: None,
+            admission: Some(&test_admission()),
+            now,
+        })?;
+        let claim = k
+            .claim_next_due_input(op("claim"), &l, now + 30000)?
+            .unwrap();
+        k.transition_attempt(op("start"), &id, claim.version, Transition::Running("turn"))?;
+        let c = ForegroundExecution {
+            fence: f,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &id,
+            turn: "turn",
+            lease_generation: claim.lease_generation,
+        };
+        let session = ForegroundSession::new(home.path(), c)?;
+        session
+            .bind(
+                "w",
+                &l,
+                "turn",
+                &json!({"workspaceId":"w","role":"project_agent","mode":"project_agent"}),
+            )
+            .unwrap();
+        let store = crate::ConversationStore::new(home.path()).with_foreground(session.clone());
+        let at = "2026-01-01T00:00:00.000Z";
+        let recorder = NativeProcessRecorder {
+            boot_id: "boot".into(),
+            pid: std::process::id(),
+            pid_start: "started".into(),
+            host_id: "host".into(),
+            acquired_at: at.into(),
+        };
+        let initial = store.read_execution_history(&l).unwrap();
+        let (mut token, _) = store
+            .claim_project_turn_execution(
+                &initial,
+                &crate::NewConversationExecution {
+                    stream_id: "turn",
+                    engine: "peer-native",
+                    owner: &recorder,
+                    attribution: &json!({"id":"turn","workspaceId":"w","role":"project_agent"}),
+                    selected_model: None,
+                    at,
+                },
+                "w",
+                "root",
+                None,
+            )
+            .map_err(|_| Error::Fenced)?;
+        let tool = ConversationPendingTool {
+            tool_call_id: "reply".into(),
+            dispatch_id: "dispatch".into(),
+            message_id: "m".into(),
+            capability_id: "local.delegation.post_reply".into(),
+            args_digest: "a".repeat(64),
+            phase: ConversationDispatchPhase::Prepared,
+            declared_scopes: vec![],
+            admission: None,
+            native_process: None,
+        };
+        if !second {
+            store
+                .prepare_conversation_tool(&mut token, &tool, at, None)
+                .unwrap();
+            store
+                .dispatch_conversation_tool(&mut token, "reply", at, None)
+                .unwrap();
+        }
+        k.seal_foreground_reply(
+            c,
+            &json!({"role":"assistant","kind":"agent_reply","content":"only once"}),
+        )?;
+        if second {
+            assert!(
+                store
+                    .prepare_conversation_tool(&mut token, &tool, at, None)
+                    .is_err()
+            );
+        }
+        let terminal = json!({"id":"turn","turnId":"turn","kind":"agent_turn","content":""});
+        assert!(k.finish_native_reply(c, &session, &terminal, &[]).is_err());
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown' AND lease_owner IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM timeline_outbox WHERE purpose='answer'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM foreground_execution_state WHERE phase='unknown'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&k.db, "SELECT count(*) FROM foreground_execution_records"),
+            0
+        );
+        assert!(k.erase_workspace(f, false).is_err());
+        let maintenance = MaintenanceWriter::open_live(home.path())?;
+        for table in ["foreground_execution_state", "foreground_execution_records"] {
+            assert!(
+                maintenance
+                    .0
+                    .prepare(&format!("SELECT * FROM {table}"))
+                    .is_err()
+            );
+            assert!(
+                maintenance
+                    .0
+                    .execute(&format!("DELETE FROM {table}"), [])
+                    .is_err()
+            );
+        }
     }
     Ok(())
 }

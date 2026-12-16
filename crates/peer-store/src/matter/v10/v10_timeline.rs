@@ -520,9 +520,8 @@ impl MatterKernelV10 {
           finalization_reply_message_id=? AND timeline_delivery_status='pending'",
             params![item.message, item.message],
         )?;
-        tx.execute("UPDATE turn_attempts SET timeline_message_id=?1 WHERE (input_ref=?1 AND parent_attempt_id IS NULL
-          AND timeline_message_id IS NULL) OR attempt_id=(SELECT entity_id FROM timeline_outbox WHERE
-          deterministic_message_id=?1 AND entity_kind='attempt')", [&item.message])?;
+        // Input acknowledgement is proved by input_ref + message_index.
+        // Only the fenced answer transaction may seal timeline_message_id.
         f.advance(&tx)?;
         tx.commit()?;
         Ok(())

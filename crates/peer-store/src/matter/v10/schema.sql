@@ -305,3 +305,14 @@ CREATE TABLE foreground_execution_records(
  memory_tokens TEXT NOT NULL CHECK(json_valid(memory_tokens) AND json_type(memory_tokens)='array'),
  PRIMARY KEY(logical_conversation_id,generation,attempt_id,turn_id,record_id)
 ) STRICT;
+CREATE TABLE foreground_execution_state(
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>=0),
+ attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+ attempt_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts,
+ turn_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts(model_turn_id),
+ revision INTEGER NOT NULL CHECK(revision>0),
+ phase TEXT NOT NULL CHECK(phase IN ('running','closed','unknown')),
+ coordination_json TEXT NOT NULL CHECK(json_valid(coordination_json)),
+ PRIMARY KEY(logical_conversation_id,generation,attempt_no,turn_id)
+) STRICT;

@@ -118,7 +118,11 @@ use peer_protocol::{projection::CauseCode, runtime_harness::RuntimeKind};
 use peer_store::PolicyStore;
 
 impl NativeProjectHost {
-    fn input_principal(&self, w: &str, bot: &str) -> Result<(BotProfile, u64), CauseCode> {
+    pub(crate) fn input_principal(
+        &self,
+        w: &str,
+        bot: &str,
+    ) -> Result<(BotProfile, u64), CauseCode> {
         let profile = self
             .profiles()
             .read_strict(w)
@@ -135,7 +139,7 @@ impl NativeProjectHost {
         }
         Ok((profile, policy.revision))
     }
-    fn provider_identity(
+    pub(crate) fn provider_identity(
         &self,
         p: &BotProfile,
         binding: &RuntimeBinding,
@@ -188,6 +192,8 @@ impl NativeProjectHost {
         };
         let provider_digest = self.provider_identity(&profile, &binding)?;
         Ok(db::InputAdmission {
+            memory_epoch: None,
+            memory_admission: serde_json::Value::Null,
             bot: main.bot.to_owned(),
             generation: h.generation,
             locked,

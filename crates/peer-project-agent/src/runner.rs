@@ -12,6 +12,8 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
+pub(crate) mod logical;
+pub use logical::LogicalInputTurn;
 mod external_control;
 #[cfg(test)]
 mod external_failure_tests;
@@ -980,6 +982,11 @@ impl ProjectAgentRunner {
             meta["inputAutoRetryHeld"] = json!(true);
         }
         let at = now_iso();
+        if logical::current(ctx.conversation_id).is_some() {
+            return TurnEndKind::Failed {
+                code: code.to_owned(),
+            };
+        }
         let card = ctx.conv_store.append_message_idempotent(
             ctx.conversation_id,
             &json!({
@@ -3142,10 +3149,16 @@ impl ProjectAgentRunner {
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let conv_store = ConversationStore::new(&self.data_home);
+        let logical = logical::current(opts.conversation_id);
         let current_input_anchors: Vec<String> = opts
             .user_inputs
             .iter()
-            .map(|input| format!("input-{}", input.input_id))
+            .map(|input| {
+                logical.as_ref().map_or_else(
+                    || format!("input-{}", input.input_id),
+                    |t| t.input_ref.clone(),
+                )
+            })
             .collect();
         let wake_event_ids = if opts.kind == "wake" && opts.user_inputs.is_empty() {
             crate::inbox::wake_event_ids(opts.wake_events).unwrap_or_default()
@@ -3201,13 +3214,14 @@ impl ProjectAgentRunner {
         };
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let runtime = NativeConversationRuntime::new(&self.data_home, access)
+            .with_foreground_session(logical.as_ref().map(|t| t.session.clone()))
             .with_capability_overrides(overrides);
         let intake_digest = crate::sha256_json(&json!({
             "kind":opts.kind, "anchors":current_input_anchors, "events":wake_event_ids,
         }));
         let mut direct_reissue = None;
         let mut recovered_approval = None;
-        let turn_id = match if cancel.is_cancelled() {
+        let turn_id = match if cancel.is_cancelled() || logical.is_some() {
             None
         } else {
             direct_recovery::observe_previous(
@@ -3266,6 +3280,7 @@ impl ProjectAgentRunner {
                     halt_foreground: false,
                 });
             }
+            None if logical.is_some() => logical.as_ref().unwrap().turn.clone(),
             None => match (opts.kind, opts.user_inputs, retry_attempt) {
                 ("user", [input], Some((_, token))) => {
                     user_attempt_turn_id(opts.conversation_id, &input.input_id, Some(token))
@@ -3281,10 +3296,14 @@ impl ProjectAgentRunner {
             &current_input_anchors,
         )
         .map_err(ProjectError::code)?;
-        let conversation_metadata = conv_store
-            .read_metadata(opts.conversation_id)
-            .ok()
-            .and_then(|snapshot| snapshot.metadata);
+        let conversation_metadata = if logical.is_some() {
+            Some(json!({"role":"project_agent","workspaceId":opts.workspace_id}))
+        } else {
+            conv_store
+                .read_metadata(opts.conversation_id)
+                .ok()
+                .and_then(|snapshot| snapshot.metadata)
+        };
         let owned_conversation = conversation_metadata
             .as_ref()
             .filter(|meta| meta["workspaceId"] == opts.workspace_id);
@@ -3423,7 +3442,8 @@ impl ProjectAgentRunner {
                         let content =
                             "代理熔断保护生效中，暂时无法处理这条消息。请稍后再试，或点击重试。";
                         let at = now_iso();
-                        let card = conv_store.append_message_idempotent(
+                        let card = logical::record(
+                            &conv_store,
                             opts.conversation_id,
                             &json!({
                                 "id": format!("{turn_id}-card"),
@@ -3489,7 +3509,7 @@ impl ProjectAgentRunner {
         let mut activity_preview_budget = PreviewBudget::default();
         let conv_dir = self.data_home.join("conversations");
         let conv_file = conv_dir.join(format!("{}.jsonl", opts.conversation_id));
-        if !conv_file.exists() && conversation_metadata.is_some() {
+        if logical.is_none() && !conv_file.exists() && conversation_metadata.is_some() {
             let _ = std::fs::create_dir_all(&conv_dir);
             let _ = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -3505,7 +3525,15 @@ impl ProjectAgentRunner {
             .map(|input| input.input_id.as_str())
             .collect();
         // Queue receipts for deferred inputs cannot enter this turn's context.
-        let selected = if history_allowed {
+        let selected = if let Some(t) = &logical {
+            history::logical_history(
+                t,
+                &current_input_anchors,
+                opts.user_inputs,
+                &intake_digest,
+                global,
+            )?
+        } else if history_allowed {
             history::read_turn_history(
                 &conv_store,
                 opts.conversation_id,
@@ -4283,6 +4311,7 @@ impl ProjectAgentRunner {
         };
 
         let turn_state = Arc::new(Mutex::new(TurnExecutionState {
+            logical: logical.clone(),
             workspace_id: opts.workspace_id.to_owned(),
             workspace_path: opts.workspace_path.to_path_buf(),
             conversation_id: opts.conversation_id.to_owned(),
@@ -5171,6 +5200,9 @@ impl ProjectAgentRunner {
                     .command_preview
                     .as_deref()
                     .or(trace.target_summary.as_deref());
+                if let Some(t) = &logical {
+                    t.check()?;
+                }
                 self.record_activity_tool_start(
                     opts.workspace_id,
                     &call_id,
@@ -5278,7 +5310,8 @@ impl ProjectAgentRunner {
                     }
                     Ok(receipt) => {
                         let handoff = if let Some((facts, receipt)) = receipt {
-                            conv_store.append_message_idempotent(
+                            logical::record(
+                                &conv_store,
                                 opts.conversation_id,
                                 &json!({
                                     "id":handoff_id,
@@ -5747,7 +5780,7 @@ impl ProjectAgentRunner {
                 if decision != ProgressDecision::Continue {
                     row["diagnostic"] = progress.diagnostic();
                 }
-                conv_store.append_message_idempotent(opts.conversation_id, &row, &at, None)?;
+                logical::record(&conv_store, opts.conversation_id, &row, &at, None)?;
                 pending_progress_reminder = decision == ProgressDecision::Remind;
                 if decision == ProgressDecision::Stalled {
                     final_end = self.record_turn_failure_with_detail(
@@ -6161,7 +6194,8 @@ impl ProjectAgentRunner {
 
         // Persist durable hidden agent_turn process record for diagnostics and replay.
         let finished_at = now_iso();
-        if matches!(final_end, TurnEndKind::UserStopped) && !observed_projects {
+        if logical.is_none() && matches!(final_end, TurnEndKind::UserStopped) && !observed_projects
+        {
             let raw_partial = if !live_partial.is_empty() {
                 live_partial
             } else {
@@ -6255,26 +6289,27 @@ impl ProjectAgentRunner {
         if !model_trace.spans.is_empty() {
             diagnostic_timing["modelSpans"] = json!(model_trace.spans);
         }
-        let trace_offloaded = self
-            .supervisor
-            .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
-                write_agent_turn_trace(
-                    &self.data_home,
-                    opts.workspace_id,
-                    &turn_id,
-                    &rounds_record,
-                    &public_updates,
-                    &diagnostic_timing,
-                    provider_checkpoint
-                        .as_ref()
-                        .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
-                )
-            })
-            .unwrap_or_else(|| {
-                rounds_record.clear();
-                public_updates.clear();
-                false
-            });
+        let trace_offloaded = logical.is_none()
+            && self
+                .supervisor
+                .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
+                    write_agent_turn_trace(
+                        &self.data_home,
+                        opts.workspace_id,
+                        &turn_id,
+                        &rounds_record,
+                        &public_updates,
+                        &diagnostic_timing,
+                        provider_checkpoint
+                            .as_ref()
+                            .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    rounds_record.clear();
+                    public_updates.clear();
+                    false
+                });
         if !trace_offloaded && !coordination_sources.is_empty() {
             rounds_record.clear();
             public_updates.clear();
@@ -6436,7 +6471,10 @@ impl ProjectAgentRunner {
                     meta["role"] == "bus_delivery" && meta["parentConversationId"] == *id
                 })
             });
-        let recorded = {
+        let recorded = if let Some(t) = &logical {
+            t.private(&agent_turn_msg)?;
+            true
+        } else {
             let home = self.data_home.clone();
             let conversation = opts.conversation_id.to_owned();
             let at = finished_at.clone();

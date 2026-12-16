@@ -1707,6 +1707,7 @@ fn committed_prefix_stable(reader: &InteractionReader<'_>) -> Result<(), StoreEr
 fn build(request: &BuildRequest) -> Result<(), StoreError> {
     log::check_cancel(Some(&request.cancel))?;
     let store = ConversationStore {
+        foreground: None,
         directory: request.directory.clone(),
     };
     let reader = store.interaction_reader(&request.workspace, &request.id, request.project)?;
