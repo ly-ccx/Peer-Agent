@@ -20,6 +20,8 @@ pub struct Registration {
 }
 #[derive(Clone, Serialize)]
 pub struct SourceFile {
+    /// Number of distinct messages preceding this physical segment, excluding aliases.
+    pub ordinal_base: i64,
     pub scope: ArchiveScope,
     pub bound_to: Option<ArchiveScope>,
     pub kind: ArchiveRecordKind,
@@ -188,7 +190,7 @@ fn stage(
             .ok_or(Error::Unknown)?;
         let ordinal = m
             .get("original_ordinal")
-            .map_or(Some(index as i64), Value::as_i64)
+            .map_or_else(|| f.ordinal_base.checked_add(index as i64), Value::as_i64)
             .filter(|o| *o >= 0 && prev.is_none_or(|p| p < *o))
             .ok_or(Error::Unknown)?;
         prev = Some(ordinal);
@@ -242,6 +244,7 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         let state = if f.bound_to.is_none()
             || registration.is_none()
             || f.expected_digest.as_ref().is_some_and(|d| *d != e.digest)
+            || f.ordinal_base < 0
             || f.generation < 0
         {
             "unknown"
@@ -592,5 +595,7 @@ pub fn import_snapshot(
     Ok(progress)
 }
 mod facts;
+mod physical;
 mod receipts;
 use facts::import_facts;
+pub use physical::conversation_sources;

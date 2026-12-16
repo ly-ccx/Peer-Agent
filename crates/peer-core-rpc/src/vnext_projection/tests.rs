@@ -151,6 +151,7 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         let path = home.path().join(key);
         fs::write(&path, format!("{body}\n")).unwrap();
         files.push(SourceFile {
+            ordinal_base: 0,
             scope: scope.clone(),
             bound_to: Some(scope.clone()),
             kind,

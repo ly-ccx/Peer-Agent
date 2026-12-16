@@ -39,6 +39,7 @@ fn sample(dir: &Path, w: &str, n: usize) -> Result<SnapshotSource> {
         }
         buf.flush()?;
         files.push(SourceFile {
+            ordinal_base: 0,
             scope: r.scope.clone(),
             bound_to: Some(r.scope.clone()),
             kind,
@@ -771,5 +772,75 @@ fn legacy_effects_separate_memory_control_and_timeline() -> Result<()> {
         assert_eq!(report.unknown, 2);
         assert_eq!(report.business_diff, 0, "{report:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn real_rotated_history_preserves_ordinals_and_archive_paging() -> Result<()> {
+    use crate::{files, segments};
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("conversations");
+    fs::create_dir(&dir)?;
+    let mut r = reg("w");
+    r.chain.truncate(1);
+    r.siblings.clear();
+    let mut sources = vec![];
+    for (c, kind, key) in [
+        ("root", ArchiveRecordKind::Root, "root"),
+        ("M", ArchiveRecordKind::MatterThread, "m"),
+    ] {
+        let base = dir.join(format!("{c}.jsonl"));
+        let mut log = fs::File::create(&base)?;
+        for i in 0..2000 {
+            writeln!(
+                log,
+                "{}",
+                json!({"id":i.to_string(),"message_created_at_utc_ms":100})
+            )?;
+        }
+        drop(log);
+        let digest = file_digest(&base)?;
+        segments::append(
+            &base,
+            2000,
+            &files::identity(&base).unwrap(),
+            b"{\"id\":\"last\",\"message_created_at_utc_ms\":100}\n",
+            None,
+        )
+        .unwrap();
+        sources.extend(conversation_sources(home.path(), &r, c, kind, None, key)?);
+        assert_eq!(digest, file_digest(&base)?);
+    }
+    sources.reverse();
+    let root = home.path().join("candidate");
+    let src = SnapshotSource {
+        database: None,
+        registrations: vec![r.clone()],
+        files: sources,
+    };
+    assert!(import_snapshot(&src, &root, &options())?.complete);
+    let k = MatterKernelV10::open_isolated(&root)?;
+    let report = k.verify_shadow(&src)?.remove(0);
+    assert!(!report.quarantined(), "{report:?}");
+    assert_eq!(report.alias, 1);
+    let page = k.read_logical_timeline_page("w", &r.logical_conversation_id, None, 2)?;
+    assert_eq!(page.messages.last().unwrap()["seq"], 2001);
+    let archive = root.join("legacy_archive");
+    let reader = open_read_only(&archive).unwrap();
+    let page = reader
+        .read_legacy_matter_thread(&r.scope, "m", None, Some(1999), 1)
+        .unwrap();
+    assert_eq!(page.messages[0]["id"], "1999");
+    assert_eq!(page.next_cursor, Some(2000));
+    let tail = reader
+        .read_legacy_matter_thread(&r.scope, "m", None, page.next_cursor, 1)
+        .unwrap();
+    assert_eq!(tail.messages[0]["id"], "last");
+    assert_eq!(tail.next_cursor, None);
+    fs::remove_file(archive.join(file_digest(&dir.join("M/active.jsonl"))?))?;
+    assert!(matches!(
+        reader.read_legacy_matter_thread(&r.scope, "m", None, None, 1),
+        Err(ArchiveError::HistoricalSourceUnavailable { .. })
+    ));
     Ok(())
 }

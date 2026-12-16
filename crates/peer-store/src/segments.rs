@@ -37,12 +37,12 @@ pub(crate) struct Seal {
     pub start: u64,
     pub end: u64,
     pub messages: u64,
-    sha256: String,
+    pub(crate) sha256: String,
     alias: bool,
     legacy_id: String,
 }
 impl Seal {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("seg-{:06}.jsonl", self.number)
     }
 }

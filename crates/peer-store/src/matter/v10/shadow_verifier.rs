@@ -252,7 +252,7 @@ impl MatterKernelV10 {
                                 v["id"],
                                 v.get("original_ordinal")
                                     .cloned()
-                                    .unwrap_or_else(|| json!(index))
+                                    .unwrap_or_else(|| json!(f.ordinal_base + index as i64))
                             ])
                             .to_string();
                             let l = src.logical(&f.scope)?.to_owned();

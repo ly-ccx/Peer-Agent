@@ -88,7 +88,7 @@ impl MatterService {
                     .map_err(|_| MatterError::Rejected("INVALID_CURSOR"))
             })
             .transpose()?;
-        let page = archive
+        let mut page = archive
             .read_legacy_matter_thread(
                 &ArchiveScope {
                     workspace_id: scope.to_owned(),
@@ -100,6 +100,12 @@ impl MatterService {
                 limit.clamp(1, 100),
             )
             .map_err(|_| unavailable())?;
+        page.messages.retain(|row| {
+            matches!(
+                row["kind"].as_str(),
+                Some("user_input" | "agent_reply" | "system_card")
+            )
+        });
         Ok(
             json!({"ok":true,"messages":page.messages,"nextCursor":page.next_cursor.map(|n|n.to_string())}),
         )

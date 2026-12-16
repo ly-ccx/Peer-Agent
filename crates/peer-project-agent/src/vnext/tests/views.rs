@@ -158,6 +158,7 @@ fn vnext_projection_legacy_anchors() {
             };
             fs::write(&path, format!("{row}\n")).unwrap();
             files.push(SourceFile {
+                ordinal_base: 0,
                 scope: scope.clone(),
                 bound_to: Some(scope.clone()),
                 kind,
