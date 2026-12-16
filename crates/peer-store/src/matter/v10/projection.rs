@@ -176,6 +176,7 @@ lease_until:Option<i64>,
 lease_generation:i64,
 version:i64});
 pub struct RunAuthorityRecord {
+    pub is_active_run: bool,
     pub run: RunRecord,
     pub matter: MatterRecord,
 }
@@ -216,7 +217,15 @@ fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
         params![run.scope, run.matter_id],
         MatterRecord::read,
     )?;
-    Ok(RunAuthorityRecord { run, matter })
+    let is_active_run = matter.active_run_id.as_deref() == Some(run.run_id.as_str())
+        && matter.brief_revision == run.brief_revision
+        && matches!(run.state.as_str(), "reserved" | "running" | "waiting")
+        && matches!(matter.status.as_str(), "in_progress" | "waiting");
+    Ok(RunAuthorityRecord {
+        run,
+        matter,
+        is_active_run,
+    })
 }
 impl MatterKernelV10 {
     pub fn resolve_run_authority(
@@ -227,12 +236,25 @@ impl MatterKernelV10 {
         a: i64,
     ) -> Result<Option<RunAuthorityRecord>> {
         let tx = self.db.unchecked_transaction()?;
-        tx.query_row("SELECT r.* FROM matter_runs r JOIN matters m ON m.active_run_id=r.run_id AND
-            m.brief_revision=r.brief_revision WHERE r.scope=? AND session_id=? AND epoch=? AND attempt_no=? AND
-            r.state IN ('reserved','running','waiting') AND m.status IN ('in_progress','waiting')", params![w, s, e, a], RunRecord::read)
-            .optional()?
-            .map(|r| authority(&tx, r))
-            .transpose()
+        tx.query_row(
+            "SELECT * FROM matter_runs WHERE scope=? AND session_id=? AND epoch=? AND attempt_no=?",
+            params![w, s, e, a],
+            RunRecord::read,
+        )
+        .optional()?
+        .map(|r| authority(&tx, r))
+        .transpose()
+    }
+    pub fn resolve_active_run_authority(
+        &self,
+        workspace: &str,
+        session_id: &str,
+        epoch: i64,
+        attempt_no: i64,
+    ) -> Result<Option<RunAuthorityRecord>> {
+        Ok(self
+            .resolve_run_authority(workspace, session_id, epoch, attempt_no)?
+            .filter(|r| r.is_active_run))
     }
     pub fn read_task_turn_context(
         &self,
@@ -331,8 +353,7 @@ impl MatterKernelV10 {
             ORDER BY x.created_at DESC,run_id,seq DESC LIMIT ?", params![l, n])?,
             activities: rows(&tx, "SELECT x.* FROM matter_activities x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
             AND NOT EXISTS(SELECT 1 FROM legacy_map a WHERE a.workspace_id=matters.scope AND a.kind='activity'
-            AND a.old_key=x.activity_id AND a.disposition='alias') ORDER BY x.created_at DESC,seq
-            DESC,activity_id LIMIT ?", params![l, n])?,
+            AND a.old_key=x.activity_id AND a.disposition='alias') ORDER BY x.created_at DESC,x.seq DESC,x.activity_id DESC LIMIT ?", params![l, n])?,
             timeline: rows(&tx, "SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state!='acked' UNION ALL
             SELECT * FROM (SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND
             state='acked' ORDER BY seq DESC LIMIT ?2) ORDER BY seq", params![l, n])?,

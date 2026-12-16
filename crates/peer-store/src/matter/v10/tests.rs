@@ -859,7 +859,8 @@ fn v10_scheduler_leases_projection_and_context() -> Result<()> {
     assert_eq!(p.attempts[0].attempt_id, id);
     assert_eq!(p.mailbox.len(), 1);
     let mut busy = DueScheduleFilter::default();
-    busy.busy_bots.insert(("w".into(), "bot".into()));
+    busy.busy_background_bots.insert(("w".into(), "bot".into()));
+    busy.busy_foreground_bots.insert(("w".into(), "bot".into()));
     let schedule = k.peek_next_due_work(100, &busy)?;
     assert!(
         schedule
@@ -986,5 +987,73 @@ UPDATE model_breakers SET probe_at=101;")?;
         ),
         2
     );
+    Ok(())
+}
+#[test]
+fn v10_independent_foreground_and_background() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    k.enqueue_input(op("input"), &l, "in", "hello")?;
+    k.post_notice(op("mail"), R, &json!({}))?;
+    for lane in 0..3 {
+        let mut f = DueScheduleFilter::default();
+        let blocked = match lane {
+            0 => &mut f.busy_foreground_bots,
+            1 => &mut f.busy_background_bots,
+            _ => &mut f.open_breaker_bots,
+        };
+        blocked.insert(("w".into(), "bot".into()));
+        let ready = k.peek_next_due_work(100, &f)?.ready_items;
+        assert_eq!(ready.iter().any(|i| i.kind == DueKind::Input), lane != 0);
+        assert_eq!(ready.iter().any(|i| i.kind == DueKind::Mail), lane == 0);
+    }
+    Ok(())
+}
+#[test]
+fn v10_committed_unleased_head_recovers_before_pending() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    for key in ["first", "next"] {
+        k.enqueue_input(op(key), &l, key, key)?;
+    }
+    let first = k.commit_next_timeline_item(F, &l)?.unwrap();
+    // Preserve the durable index and bytes, removing only the final ack.
+    k.db.execute(
+        "UPDATE timeline_outbox SET state='committed',lease_until=NULL WHERE seq=1",
+        [],
+    )?;
+    let ready = k.peek_next_due_work(100, &Default::default())?.ready_items;
+    assert!(
+        ready
+            .iter()
+            .any(|i| i.kind == DueKind::TimelineExpiry && i.key == l)
+    );
+    assert!(!ready.iter().any(|i| i.kind == DueKind::Timeline));
+    assert_eq!(k.commit_next_timeline_item(F, &l)?, Some(first));
+    assert!(
+        k.peek_next_due_work(100, &Default::default())?
+            .ready_items
+            .iter()
+            .any(|i| i.kind == DueKind::Timeline)
+    );
+    assert!(k.commit_next_timeline_item(F, &l)?.is_some());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE state='acked'"
+        ),
+        2
+    );
+    Ok(())
+}
+#[test]
+fn v10_settled_authority_is_read_only() -> Result<()> {
+    let (_tmp, mut k, _) = fixture()?;
+    assert!(k.resolve_active_run_authority("w", "s", 0, 1)?.is_some());
+    k.settle_run(op("end"), R, evidence("report"))?;
+    let rec = k.resolve_run_authority("w", "s", 0, 1)?.unwrap();
+    assert!(!rec.is_active_run);
+    assert_eq!(rec.run.state, "settled");
+    assert!(k.resolve_active_run_authority("w", "s", 0, 1)?.is_none());
+    assert!(k.resolve_run_authority("other", "s", 0, 1)?.is_none());
+    assert!(k.resolve_run_authority("w", "s", 1, 1)?.is_none());
     Ok(())
 }

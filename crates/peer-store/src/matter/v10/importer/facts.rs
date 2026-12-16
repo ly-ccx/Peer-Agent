@@ -206,7 +206,8 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
         a @ ("answered" | "cancelled") => a,
         _ => "effect_unknown",
     };
-    let manual = v["state"] == "unexecuted";
+    let retryable = v["state"] == "unexecuted"
+        || (state == "failed" && v["retryable"].as_bool().unwrap_or(false));
     let failed = state == "failed";
     let time = num(v, "at")?;
     db.execute(
@@ -225,7 +226,7 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
             failed.then(|| v["cause"].as_str().unwrap_or("UNKNOWN")),
             v.to_string(),
             failed.then_some("消息已保留"),
-            manual,
+            retryable,
             time,
             time,
             v["turn"].as_str()
@@ -280,8 +281,8 @@ fn journal(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
         return Err(Error::Unknown);
     }
     let seq: i64 = db.query_row(
-        "SELECT coalesce(max(seq),0)+1 FROM worker_mailbox WHERE run_id=?",
-        [&r],
+        "SELECT coalesce(max(seq),0)+1 FROM worker_mailbox WHERE run_id=? AND epoch=?",
+        params![r, epoch],
         |row| row.get(0),
     )?;
     let done: bool = db.query_row("SELECT status IN ('delivered','cancelled') OR active_run_id IS NOT ? FROM matters WHERE matter_id=?", params![r, text(v, "matter")?], |row| row.get(0))?;
@@ -342,7 +343,7 @@ pub(super) fn import_facts(
                 .entry(json!([v["workId"], v["epoch"], v["eventId"]]).to_string())
                 .or_insert(0) += 1;
             *sequences
-                .entry((v["workId"].to_string(), *seq))
+                .entry((v["workId"].to_string(), v["epoch"].as_i64(), *seq))
                 .or_insert(0) += 1;
         }
     }
@@ -355,7 +356,11 @@ pub(super) fn import_facts(
                     && v["workId"].is_string()
                     && v["sourceSeq"].is_i64()
                     && events[&json!([v["workId"], v["epoch"], v["eventId"]]).to_string()] == 1
-                    && sequences[&(v["workId"].to_string(), v["sourceSeq"].as_i64())] == 1 =>
+                    && sequences[&(
+                        v["workId"].to_string(),
+                        v["epoch"].as_i64(),
+                        v["sourceSeq"].as_i64(),
+                    )] == 1 =>
             {
                 journal(db, s, &v, &key)
             }

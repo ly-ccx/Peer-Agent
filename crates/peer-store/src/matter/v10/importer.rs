@@ -9,6 +9,8 @@ use std::{
 };
 #[derive(Clone, Serialize)]
 pub struct Registration {
+    /// Explicit v9 scope. Otherwise match the registered workspace or bot key.
+    pub legacy_scope: Option<String>,
     pub scope: ArchiveScope,
     pub chain: Vec<String>,
     pub siblings: BTreeSet<String>,
@@ -435,9 +437,10 @@ pub fn import_snapshot(
     )?;
     let dest = root.join("candidate.sqlite");
     if !dest.try_exists()? {
-        upgrade_v9_to_v10_candidate(
+        upgrade::upgrade_registered(
             source_db.as_ref().map(|d| archive.join(d)).as_deref(),
             &dest,
+            Some(&src.registrations),
         )?
     }
     let mut k = MatterKernelV10::open_isolated(root)?;

@@ -358,7 +358,7 @@ impl MatterKernelV10 {
         f.check(&self.db)?;
         let Some(item) = self
             .db
-            .query_row("SELECT deterministic_message_id,seq,payload_digest,payload_json,state,version,next_due_at FROM
+            .query_row("SELECT deterministic_message_id,seq,payload_digest,payload_json,state,version,CASE WHEN state='committed' THEN lease_until ELSE next_due_at END FROM
               timeline_outbox JOIN logical_conversations ON
               target_logical_conversation_id=logical_conversation_id WHERE workspace_id=? AND
               logical_conversation_id=? AND state!='acked' ORDER BY seq LIMIT 1", params![f.workspace, l], |r| {
@@ -369,7 +369,7 @@ impl MatterKernelV10 {
                     payload: r.get(3)?,
                     state: r.get(4)?,
                     version: r.get(5)?,
-                    due: r.get(6)?,
+                    due: r.get::<_,Option<i64>>(6)?.unwrap_or(f.now),
                 })
             })
             .optional()?

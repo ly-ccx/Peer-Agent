@@ -93,6 +93,13 @@ fn open(path: &Path, fresh: bool) -> Result<Connection> {
 }
 /// Publish a fresh candidate only after the entire rebuild validates. Source is an offline copy.
 pub fn upgrade_v9_to_v10_candidate(source: Option<&Path>, destination: &Path) -> Result<()> {
+    upgrade_registered(source, destination, None)
+}
+pub(super) fn upgrade_registered(
+    source: Option<&Path>,
+    destination: &Path,
+    registrations: Option<&[importer::Registration]>,
+) -> Result<()> {
     let dir = tempfile::tempdir_in(destination.parent().ok_or(Error::Invalid)?)?;
     let old = dir.path().join(MATTER_DATABASE);
     if let Some(path) = source {
@@ -143,6 +150,7 @@ pub fn upgrade_v9_to_v10_candidate(source: Option<&Path>, destination: &Path) ->
         }
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         schema(&tx)?;
+        bindings::prepare(&tx, registrations)?;
         tx.execute_batch(include_str!("import.sql"))?;
         for name in [
             "matter_numbers",

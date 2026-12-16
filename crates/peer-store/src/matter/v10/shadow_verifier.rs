@@ -126,10 +126,42 @@ impl MatterKernelV10 {
                 }
             }
             if let Some(old) = &old {
+                let mut keys = vec![];
+                for key in old
+                    .prepare("SELECT DISTINCT scope FROM matters")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                {
+                    let key = key?;
+                    if bindings::workspace(&src.registrations, &key) == w {
+                        keys.push(key)
+                    }
+                }
+                let scopes = json!(keys).to_string();
+                let mut bots = std::collections::BTreeSet::new();
+                let owners = pairs::<String>(
+                    tx,
+                    "SELECT matter_id,owner_bot_id FROM matters WHERE scope=?",
+                    &w,
+                )?;
+                let mut source=old.prepare("SELECT matter_id,scope,document FROM matters WHERE scope IN (SELECT value FROM json_each(?))")?;
+                let mut records = source.query([&scopes])?;
+                while let Some(row) = records.next()? {
+                    let id: String = row.get(0)?;
+                    let scope: String = row.get(1)?;
+                    let document = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                    if let Some(bot) = bindings::owner(&src.registrations, &scope, &document) {
+                        if owners.get(&id) != Some(&bot) {
+                            report.diffs.push(format!("owner/{id}"))
+                        }
+                        bots.insert(bot);
+                    } else {
+                        report.diffs.push(format!("unbound/{id}"))
+                    }
+                }
                 let original = pairs::<i64>(
                     old,
-                    "SELECT matter_id,number FROM matters WHERE scope=?",
-                    &w,
+                    "SELECT matter_id,number FROM matters WHERE scope IN (SELECT value FROM json_each(?))",
+                    &scopes,
                 )?;
                 for id in original.keys().chain(report.matters.keys()) {
                     if original.get(id) != report.matters.get(id) {
@@ -139,13 +171,13 @@ impl MatterKernelV10 {
                 if report.statuses
                     != pairs(
                         old,
-                        "SELECT status,count(*) FROM matters WHERE scope=? GROUP BY status",
-                        &w,
+                        "SELECT status,count(*) FROM matters WHERE scope IN (SELECT value FROM json_each(?)) GROUP BY status",
+                        &scopes,
                     )?
                 {
                     report.diffs.push("statuses".into())
                 }
-                let total: i64 = old.query_row("SELECT count(*) FROM matter_activities JOIN matters USING(matter_id) WHERE scope=?", [&w], |r| r.get(0))?;
+                let total: i64 = old.query_row("SELECT count(*) FROM matter_activities JOIN matters USING(matter_id) WHERE scope IN (SELECT value FROM json_each(?))", [&scopes], |r| r.get(0))?;
                 expected += total;
                 if total != report.activities {
                     report.diffs.push("activities".into())
@@ -161,14 +193,14 @@ impl MatterKernelV10 {
                         .exists([table])?
                     {
                         expected += old.query_row(
-                            &format!("SELECT count(*) FROM {table} WHERE scope=?"),
-                            [&w],
+                            &format!("SELECT count(*) FROM {table} WHERE scope IN (SELECT value FROM json_each(?))"),
+                            [&scopes],
                             |r| r.get::<_, i64>(0),
                         )?;
                     }
                 }
-                expected += old.query_row("SELECT count(*) FROM matter_outbox JOIN matters USING(matter_id) WHERE scope=?", [&w], |r| r.get::<_, i64>(0))?;
-                expected += i64::from(!original.is_empty());
+                expected += old.query_row("SELECT count(*) FROM matter_outbox JOIN matters USING(matter_id) WHERE scope IN (SELECT value FROM json_each(?))", [&scopes], |r| r.get::<_, i64>(0))?;
+                expected += bots.len() as i64;
             }
             let mut message = tx.prepare("SELECT 1 FROM legacy_map a JOIN timeline_outbox t ON t.deterministic_message_id=a.new_id WHERE
             workspace_id=? AND kind='message' AND old_key=? AND source_digest=? AND disposition='mapped' AND

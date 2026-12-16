@@ -2,6 +2,7 @@ use super::{importer::*, legacy_archive::*, *};
 use std::{fs, io::Write, time::Instant};
 fn reg(w: &str) -> Registration {
     Registration {
+        legacy_scope: None,
         scope: ArchiveScope {
             workspace_id: w.into(),
             bot_id: w.into(),
@@ -460,5 +461,159 @@ fn replay_round_52(p: &Value) -> Result<()> {
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
         9
     );
+    Ok(())
+}
+
+#[test]
+fn r08_registered_workspace_and_bot_scopes() -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore, tests::document};
+    for mode in ["shared", "bot", "explicit", "single", "ambiguous"] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let root = dir.join("candidate");
+        let db = MatterStore::new(dir).connect(true).unwrap().unwrap();
+        let mut src = SnapshotSource {
+            database: Some(dir.join(MATTER_DATABASE)),
+            registrations: vec![],
+            files: vec![],
+        };
+        let w = "ws-real";
+        for (i, bot) in ["bot-alpha", "bot-beta"].iter().copied().enumerate() {
+            if mode == "single" && i == 1 {
+                break;
+            }
+            let mut data = sample(dir, bot, 1)?;
+            let mut reg = data.registrations.remove(0);
+            reg.scope.workspace_id = w.into();
+            let key = match mode {
+                "bot" => bot,
+                "explicit" => {
+                    reg.legacy_scope = Some(format!("key-{i}"));
+                    reg.legacy_scope.as_deref().unwrap()
+                }
+                _ => w,
+            };
+            let mut doc = document(bot);
+            if mode == "shared" {
+                doc["ownerBotId"] = json!(bot)
+            }
+            db.execute(
+                "INSERT INTO matters(matter_id,scope,number,document) VALUES(?,?,?,?)",
+                params![bot, key, i + 1, doc.to_string()],
+            )?;
+            db.execute("INSERT INTO matter_numbers VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET last_number=excluded.last_number",params![key,i+1])?;
+            for mut f in data.files {
+                f.scope = reg.scope.clone();
+                f.bound_to = Some(f.scope.clone());
+                src.files.push(f)
+            }
+            src.registrations.push(reg);
+        }
+        import_snapshot(&src, &root, &options())?;
+        let mut k = MatterKernelV10::open_isolated(&root)?;
+        let reports = k.verify_and_mark(&src, 120)?;
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.workspace_id, w);
+        assert!(
+            !k.db
+                .prepare("SELECT 1 FROM logical_conversations WHERE bot_id=workspace_id")?
+                .exists([])?
+        );
+        if mode == "ambiguous" {
+            assert!(report.quarantined());
+            assert_eq!(report.unknown, 2);
+            assert!(report.matters.is_empty());
+            assert_eq!(
+                k.workspace_writer_state(w)?.unwrap().mode,
+                WorkspaceMode::Paused
+            );
+            assert!(
+                k.db.prepare("SELECT 1 FROM data_migration_markers WHERE state='quarantined'")?
+                    .exists([])?
+            );
+            continue;
+        }
+        assert_eq!(report.business_diff, 0, "{mode} {report:?}");
+        assert!(!report.quarantined());
+        let mut anchors = std::collections::HashSet::new();
+        for reg in &src.registrations {
+            let bot = &reg.scope.bot_id;
+            let l = logical(&reg.scope);
+            let snap = k.read_bot_projection_snapshot(w, bot, &l, None, 10)?;
+            assert_eq!(snap.matters.len(), 1);
+            assert_eq!(&snap.matters[0].matter_id, bot);
+            assert_eq!(&snap.matters[0].owner_bot_id, bot);
+            assert_eq!(
+                k.read_logical_timeline_page(w, &l, None, 10)?
+                    .messages
+                    .len(),
+                5
+            );
+            let LegacyAnchorResolution::Resolved {
+                logical_conversation_id,
+                deterministic_message_id,
+                ..
+            } = k.resolve_legacy_anchor(w, bot, "a", "shared", Some(0))?
+            else {
+                panic!()
+            };
+            assert_eq!(logical_conversation_id, l);
+            assert!(anchors.insert(deterministic_message_id));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn r08_retryable_failure_and_epoch_local_journal() -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore, tests::document};
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let mut src = sample(dir, "w", 1)?;
+    let db = MatterStore::new(dir).connect(true).unwrap().unwrap();
+    src.database = Some(dir.join(MATTER_DATABASE));
+    db.execute(
+        "INSERT INTO matters(matter_id,scope,number,document) VALUES('m','w',1,?)",
+        [document("work").to_string()],
+    )?;
+    db.execute_batch("INSERT INTO matter_numbers VALUES('w',1);INSERT INTO matter_session_owners VALUES('w','s','m');INSERT INTO matter_contracts VALUES('w','s','{}','digest');")?;
+    let mut journal = String::new();
+    for epoch in [1, 2] {
+        db.execute("INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES('m','w','s',?,?)",params![epoch,json!({"role":"worker","state":"running","executionMode":"write"}).to_string()])?;
+        for seq in [1, 2] {
+            journal.push_str(&format!("{}\n",json!({"eventId":seq.to_string(),"workId":"work","session":"s","epoch":epoch,"attempt":1,"matter":"m","kind":"notice","sourceSeq":seq,"at":9})));
+        }
+    }
+    let mut queue = String::new();
+    for state in ["failed", "unknown"] {
+        queue.push_str(&format!("{}\n",json!({"conversationKind":"direct","inputId":state,"inputRef":"ref","at":12,"state":state,"retryable":true})));
+    }
+    for (kind, key, body) in [
+        (ArchiveRecordKind::Journal, "journal", journal),
+        (ArchiveRecordKind::Queue, "queue", queue),
+    ] {
+        let mut f = src.files[0].clone();
+        f.kind = kind;
+        f.path = dir.join(key);
+        f.legacy_key = key.into();
+        f.physical_id = key.into();
+        fs::write(&f.path, body)?;
+        src.files.push(f)
+    }
+    let root = dir.join("candidate");
+    import_snapshot(&src, &root, &options())?;
+    let k = MatterKernelV10::open_isolated(&root)?;
+    let snap = k.read_bot_projection_snapshot("w", "w", &logical(&reg("w").scope), None, 10)?;
+    assert_eq!(snap.attempts.len(), 2);
+    for a in snap.attempts {
+        assert_eq!(a.retryable, i64::from(a.input_id == "failed"));
+    }
+    let mut mail = snap
+        .mailbox
+        .iter()
+        .map(|m| (m.epoch, m.seq))
+        .collect::<Vec<_>>();
+    mail.sort();
+    assert_eq!(mail, [(1, 1), (1, 2), (2, 1), (2, 2)]);
     Ok(())
 }

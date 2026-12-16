@@ -32,8 +32,9 @@ pub(super) fn writer(db: &Connection, w: &str) -> Result<Option<WorkspaceWriterS
 }
 #[derive(Default)]
 pub struct DueScheduleFilter {
-    pub busy_bots: HashSet<(String, String)>,
-    pub open_breakers: HashSet<(String, String)>,
+    pub busy_foreground_bots: HashSet<(String, String)>,
+    pub busy_background_bots: HashSet<(String, String)>,
+    pub open_breaker_bots: HashSet<(String, String)>,
 }
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DueKind {
@@ -291,10 +292,11 @@ impl MatterKernelV10 {
         use DueKind::*;
         let tx = self.db.unchecked_transaction()?;
         let mut out = DueScheduleSnapshot::default();
-        let blocked = json!(
+        let foreground = json!(filter.busy_foreground_bots).to_string();
+        let background = json!(
             filter
-                .busy_bots
-                .union(&filter.open_breakers)
+                .busy_background_bots
+                .union(&filter.open_breaker_bots)
                 .collect::<Vec<_>>()
         )
         .to_string();
@@ -411,19 +413,26 @@ impl MatterKernelV10 {
                 ("l.workspace_id", "l.bot_id")
             };
             let extra = if join == timeline { ordered } else { "" };
-            let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
-            s.workspace_id={w} WHERE {condition} AND {due} IS NOT NULL AND s.mode='active' {extra} AND
-            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?)) ORDER BY {due} LIMIT 1");
-            let skip = if matches!(kind, Input | Mail) {
-                &blocked
+            // SQLite sorts NULL first. An indexed committed head without a
+            // lease is immediately recoverable after a crash before ack.
+            let deadline = if kind == TimelineExpiry {
+                String::new()
             } else {
-                "[]"
+                format!("AND {due} IS NOT NULL")
+            };
+            let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
+            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' {extra} AND
+            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?)) ORDER BY {due} LIMIT 1");
+            let skip = match kind {
+                Input => foreground.as_str(),
+                Mail => background.as_str(),
+                _ => "[]",
             };
             if let Some(item) = tx
                 .prepare_cached(&sql)?
                 .query_row([skip], |r| {
                     Ok(DueItem {
-                        due_at_ms: r.get(0)?,
+                        due_at_ms: r.get::<_, Option<i64>>(0)?.unwrap_or(now),
                         workspace_id: r.get(1)?,
                         bot_id: r.get(2)?,
                         kind,
