@@ -576,6 +576,14 @@ impl MatterKernelV10 {
         bot: &str,
         l: &str,
     ) -> Result<LogicalTimelinePage> {
+        self.directory_snapshot(w, bot, l).map(|(page, _)| page)
+    }
+    pub fn directory_snapshot(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<(LogicalTimelinePage, ForegroundHead)> {
         let tx = self.db.unchecked_transaction()?;
         let mut page = self.conversation_window_in(&tx, w, bot, l, None, 100)?;
         let facts = Self::question_facts(&tx, l, None)?;
@@ -586,7 +594,8 @@ impl MatterKernelV10 {
                 page.messages.insert(0, question.clone());
             }
         }
-        Ok(page)
+        let head = super::foreground::head(&tx, w, bot, l)?;
+        Ok((page, head))
     }
 
     pub fn read_question_facts(&self, w: &str, bot: &str, l: &str, id: &str) -> Result<Vec<Value>> {

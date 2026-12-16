@@ -155,7 +155,9 @@ fn project(row: Value) -> Value {
         origin["supersededBy"] = row["successor"].clone();
     }
     let binding = if selected {
-        run["deliveryBinding"].clone()
+        // The compatibility run document decorates the binding with the
+        // cleanup receipt. Revalidate only the original frozen binding.
+        row["binding"].clone()
     } else {
         json!({"requestedIsolation":resume["requestedIsolation"],"isolationDiagnostic":row["diagnostic"]})
     };

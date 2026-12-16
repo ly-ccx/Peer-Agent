@@ -1283,6 +1283,13 @@ impl DirectoryFacts {
 type DirectoryHistories =
     crate::search_cache::SearchSourceCache<(String, String), [SourceRevision; 2], DirectoryFacts>;
 
+#[derive(Default)]
+struct LogicalSummary {
+    logical: Option<String>,
+    runtime: Option<RuntimeBinding>,
+    messages: Vec<Value>,
+}
+
 pub struct BotDirectory {
     data_home: PathBuf,
     profiles: BotProfileStore,
@@ -1500,15 +1507,8 @@ impl BotDirectory {
     /// candidate. Peer is returned as peer so the sidebar does not fall back
     /// to the bot's default engine.
     fn active_runtime_binding(&self, profile: &BotProfile) -> Option<RuntimeBinding> {
-        if let Some(bot) = profile.registration_id.as_deref() {
-            let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()?;
-            let w = &profile.workspace_id;
-            let l = k.logical_for_bot(w, bot).ok()??;
-            return k
-                .foreground_head(w, bot, &l)
-                .ok()?
-                .runtime
-                .map(|f| f.binding);
+        if profile.registration_id.is_some() {
+            return None;
         }
         let id = Self::summary_conversation_id(profile)?;
         let metadata = self.conversations.read_metadata(id).ok()?.metadata?;
@@ -1594,12 +1594,19 @@ impl BotDirectory {
     }
 
     fn logical_summary(&self, profile: &BotProfile) -> Result<Option<Vec<Value>>, ProjectError> {
-        let Some(bot) = profile.registration_id.as_deref() else {
+        if profile.registration_id.is_none() {
             return Ok(None);
-        };
-        let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        }
         let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
-            .map_err(|_| unavailable())?;
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        Self::read_summary(&k, profile).map(|r| Some(r.messages))
+    }
+    fn read_summary(
+        k: &peer_store::matter::v10::MatterKernelV10,
+        profile: &BotProfile,
+    ) -> Result<LogicalSummary, ProjectError> {
+        let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let bot = profile.registration_id.as_deref().ok_or_else(unavailable)?;
         let w = &profile.workspace_id;
         let l = k
             .logical_for_bot(w, bot)
@@ -1607,19 +1614,24 @@ impl BotDirectory {
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         // The directory only needs the tail. Historical pages are loaded
         // through an explicit cursor, never by walking every sealed segment.
-        let page = k
-            .read_directory_window(w, bot, &l)
+        let (page, head) = k
+            .directory_snapshot(w, bot, &l)
             .map_err(|_| unavailable())?;
         #[cfg(test)]
         interleave_read();
-        page.messages
+        let messages = page
+            .messages
             .into_iter()
             .map(|m| {
                 crate::vnext::conversation::message(w, m)
                     .ok_or_else(|| ProjectError::code("INCOMPATIBLE_PROJECTION"))
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(LogicalSummary {
+            logical: Some(l),
+            runtime: head.runtime.map(|f| f.binding),
+            messages,
+        })
     }
     fn summary_messages_for_profile(&self, profile: &BotProfile) -> Vec<Value> {
         self.summary_messages(profile, self.conversations.indexed_full_message_reader())
@@ -1657,6 +1669,45 @@ impl BotDirectory {
             .unwrap_or_default()
     }
 
+    // One guarded connection per catalog pass. Every row gets its own
+    // authorized snapshot covering preview, attention and frozen runtime.
+    fn catalog_row(
+        &self,
+        kernel: &std::cell::OnceCell<Option<peer_store::matter::v10::MatterKernelV10>>,
+        profile: BotProfile,
+        sessions: &HashMap<String, Vec<BotListSession>>,
+        now: i64,
+    ) -> (BotRowProjection, Vec<Value>) {
+        let facts = kernel
+            .get_or_init(|| {
+                peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()
+            })
+            .as_ref()
+            .and_then(|k| Self::read_summary(k, &profile).ok())
+            .unwrap_or_default();
+        self.summary_row(profile, facts, sessions, now)
+    }
+
+    fn summary_row(
+        &self,
+        mut profile: BotProfile,
+        facts: LogicalSummary,
+        sessions: &HashMap<String, Vec<BotListSession>>,
+        now: i64,
+    ) -> (BotRowProjection, Vec<Value>) {
+        profile.active_conversation_id = facts.logical.clone();
+        let preview = last_summary_message(&facts.messages);
+        let mut row = self.project_row_with_preview(
+            profile,
+            &facts.messages,
+            preview.as_ref(),
+            sessions,
+            now,
+        );
+        row.item.active_runtime_binding = facts.runtime;
+        row.item.logical_conversation_id = facts.logical;
+        (row, facts.messages)
+    }
     fn project_row(
         &self,
         profile: BotProfile,
@@ -1808,11 +1859,10 @@ impl BotDirectory {
         );
         let cursor = self.read_cursor(&workspace_id);
         let active_runtime_binding = self.active_runtime_binding(&profile);
-        let (logical, head) = crate::vnext::projection::directory_head(&self.data_home, &profile)
-            .map(|(l, m)| (Some(l), m))
-            .unwrap_or_default();
-        let preview = head.as_ref().map(project_bot_list_message);
-        let last_msg = preview.as_ref().or(last_msg);
+        let logical = profile
+            .registration_id
+            .as_ref()
+            .and(profile.active_conversation_id.clone());
         let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
             && logical.is_none()
@@ -3024,6 +3074,7 @@ impl BotDirectory {
         let mut cache = self.histories.lock().unwrap_or_else(|e| e.into_inner());
         let index = self.conversations.full_history_index().ok();
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let kernel = std::cell::OnceCell::new();
         let mut rows = Vec::new();
         for workspace in self.profiles.list_workspace_ids() {
             let Some(profile) = self.profiles.read(&workspace).filter(BotProfile::is_active) else {
@@ -3033,8 +3084,10 @@ impl BotDirectory {
                 continue;
             }
             if profile.registration_id.is_some() {
-                let messages = self.summary_messages_for_profile(&profile);
-                rows.push(self.project_row(profile, &messages, sessions_by_workspace, now_ms));
+                rows.push(
+                    self.catalog_row(&kernel, profile, sessions_by_workspace, now_ms)
+                        .0,
+                );
                 continue;
             }
             let profile = self.presented_profile(profile);
@@ -3101,6 +3154,7 @@ impl BotDirectory {
     ) -> Vec<BotRowProjection> {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let reader = self.conversations.indexed_full_message_reader();
+        let kernel = std::cell::OnceCell::new();
         let mut out = Vec::new();
         for workspace_id in self.profiles.list_workspace_ids() {
             let Some(profile) = self.profiles.read(&workspace_id) else {
@@ -3109,6 +3163,13 @@ impl BotDirectory {
             if !profile.is_active()
                 || crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace_id)
             {
+                continue;
+            }
+            if profile.registration_id.is_some() {
+                let (row, messages) =
+                    self.catalog_row(&kernel, profile, sessions_by_workspace, now_ms);
+                out.push(row);
+                observe(&workspace_id, messages);
                 continue;
             }
             let messages = self.summary_messages(&profile, &reader);
@@ -3185,17 +3246,25 @@ impl BotDirectory {
             return Err(ProjectError::code("ARCHIVED"));
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let presented = self.presented_profile(snapshot.profile.clone());
-        let read_profile = Self::profile_for_summary_read(&presented);
-        if let Some(messages) = self.logical_summary(&read_profile)? {
+        if snapshot.profile.registration_id.is_some() {
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+            let facts = Self::read_summary(&k, &snapshot.profile)?;
+            let (row, _) = self.summary_row(
+                snapshot.profile.clone(),
+                facts,
+                sessions_by_workspace,
+                now_ms,
+            );
             snapshot.check()?;
-            let row = self.project_row(presented.clone(), &messages, sessions_by_workspace, now_ms);
             return Ok(BotDetail {
+                profile: row.item.profile.clone(),
                 item: row.item,
                 path: self.workspace_path(workspace_id),
-                profile: presented,
             });
         }
+        let presented = self.presented_profile(snapshot.profile.clone());
+        let read_profile = Self::profile_for_summary_read(&presented);
         let reader = self.interaction_reader(&read_profile)?;
         let facts = reader
             .as_ref()
@@ -3241,6 +3310,15 @@ impl BotDirectory {
             let Some(profile) = self.profiles.read(ws).filter(BotProfile::is_active) else {
                 return Err(ProjectError::code("NOT_FOUND"));
             };
+            if profile.registration_id.is_some() {
+                let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+                let facts = Self::read_summary(&k, &profile)?;
+                return Ok(self
+                    .summary_row(profile, facts, sessions_by_workspace, now_ms)
+                    .0
+                    .attention);
+            }
             let messages = self.summary_messages_for_profile(&profile);
             return Ok(self
                 .project_row(profile, &messages, sessions_by_workspace, now_ms)

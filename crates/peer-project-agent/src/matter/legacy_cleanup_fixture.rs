@@ -44,6 +44,25 @@ fn install_case(
     let run = json!({"runId":session,"workspaceId":f.scope,"sessionId":session,"planId":p["planId"],"followUpEpoch":0,"attemptNo":1,"briefRevision":p["delegationOrigin"]["matterBriefRevision"],
         "workerConversationId":p["delegationOrigin"]["workerConversationId"],"role":"worker","executionMode":"write","state":"settled","hostStatus":status,"startedAt":at,"endedAt":at,
         "failureCode":p["failure"]["code"],"git":{"repo":b["repoRoot"],"baseBranch":b["targetBranch"],"baseSha":b["baselineCommit"],"taskBranch":b["branch"],"isolation":"worktree"}});
+    // v9 had an indexed physical root. The v10 allocator above does not
+    // create one, so reconstruct that historical registration explicitly.
+    f.host
+        .conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(&f.parent),
+                title: "Legacy parent",
+                workspace_id: &f.scope,
+                workspace_path: f.repo.path().to_str(),
+                role: "project_agent",
+                parent_conversation_id: None,
+                mode: "project_agent",
+                created_at: at,
+            },
+            None,
+            None,
+        )
+        .unwrap();
     f.host.close();
     let path = home.join(MATTER_DATABASE);
     let old = Connection::open(&path).unwrap();

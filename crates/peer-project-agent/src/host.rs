@@ -4961,27 +4961,22 @@ mod tests {
         assert_eq!(reused["reused"], true);
 
         // Question closure guard on submit_user_input_full
-        let conv_id = host
-            .profiles()
-            .read(&entry.workspace_id)
+        let ws = &entry.workspace_id;
+        let mut fg = foreground::Foreground::open(&host, &prof).unwrap();
+        let fence = fg.fence(&host, ws).unwrap();
+        let question=fg.kernel.enqueue_digest(fence,&fg.bot,&fg.logical,&json!({
+            "id":format!("digest:{ws}:2026-11-22"),"meta":{"surfacing":"digest","digestDate":"2026-11-22"},
+            "role":"assistant","kind":"agent_reply","content":"Choose?",
+            "question":{"prompt":"Choose?","options":["A","B"]},"createdAt":"2026-11-22T01:00:00.000Z"
+        })).unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &fg.logical)
             .unwrap()
-            .agent_conversation_id
-            .unwrap();
-        host.conversations()
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": "q-1",
-                    "role": "assistant",
-                    "kind": "agent_reply",
-                    "content": "Choose?",
-                    "question": { "prompt": "Choose?", "options": ["A", "B"] },
-                    "createdAt": "2026-11-22T01:00:00.000Z",
-                }),
-                "2026-11-22T01:00:00.000Z",
-                None,
-            )
-            .unwrap();
+            .is_some()
+        {}
+        let answer = format!("card:question:reply:{}", question["id"].as_str().unwrap());
+        drop(fg);
         let ans = host
             .submit_user_input_full(&SubmitInputRequest {
                 workspace_id: &entry.workspace_id,
@@ -4993,7 +4988,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5012,7 +5007,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5031,7 +5026,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5058,6 +5053,48 @@ mod tests {
         );
     }
 
+    fn fail_queued(
+        host: &NativeProjectHost,
+        profile: &BotProfile,
+        facts: peer_protocol::projection::FailureFacts,
+    ) -> String {
+        use peer_store::matter::v10 as db;
+        let mut fg = foreground::Foreground::open(host, profile).unwrap();
+        let fence = fg.fence(host, &profile.workspace_id).unwrap();
+        let claim = fg
+            .kernel
+            .claim_queued_attempt(
+                db::Operation {
+                    key: &uuid::Uuid::new_v4().to_string(),
+                    fence,
+                },
+                &fg.logical,
+                fence.now + 60000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let failed = bind_attempt_failure(facts, &claim.attempt_id);
+        fg.kernel
+            .transition_attempt(
+                db::Operation {
+                    key: &uuid::Uuid::new_v4().to_string(),
+                    fence,
+                },
+                &claim.attempt_id,
+                claim.version,
+                db::Transition::Failed(&failed),
+            )
+            .unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &fg.logical)
+            .unwrap()
+            .is_some()
+        {}
+        claim.attempt_id
+    }
+
     #[test]
     fn retry_failure_card_keeps_safe_attempt_and_cause_retryability() {
         use peer_protocol::projection::{
@@ -5075,50 +5112,31 @@ mod tests {
             let (entry, profile) = host.bind_workspace(workspace.path(), Some("Test")).unwrap();
             let ws = &entry.workspace_id;
             host.ensure_lease(ws).unwrap();
-            let conv = profile.agent_conversation_id.unwrap();
             let input = host
                 .submit_user_input(ws, "retry-input", "Retry", None)
                 .unwrap();
-            host.inputs()
-                .consume(ws, &conv, host.conversations(), true)
-                .unwrap();
-            assert!(
-                host.inputs()
-                    .requeue_for_retry(ws, &input.input_id, true, Some(&"x".repeat(100)))
-                    .unwrap()
+            let first = fail_queued(
+                &host,
+                &profile,
+                FailureFacts::new(S::ModelLoad, C::PreparationTimeout),
             );
-            let token = host
-                .inputs()
-                .explicit_retry_turn(ws, &input.input_id)
-                .unwrap()
-                .unwrap();
-            assert!(token.contains('~') && token.len() > 96);
+            assert!(host.retry_stopped_input(ws, &input.input_id).unwrap());
+            assert!(!host.retry_stopped_input(ws, &first).unwrap());
             let facts = FailureFacts::new(stage, cause);
-            assert!(
-                host.record_host_input_failure_with_runtime(
-                    ws,
-                    "MODEL_UNAVAILABLE",
-                    None,
-                    Some(facts)
-                )
-                .unwrap()
-            );
-            let (cards, _) = host
-                .conversations()
-                .fold_committed(&conv, Vec::new, |cards, row, _| {
-                    if row["card"] == "agent_unavailable" {
-                        cards.push(row["meta"]["failure"].clone());
-                    }
-                    Ok(())
+            let second = fail_queued(&host, &profile, facts);
+            assert_ne!(first, second);
+            let page = host.directory().read_interactions(ws, 50, None).unwrap();
+            let cards: Vec<_> = page
+                .messages
+                .iter()
+                .filter(|row| {
+                    row["card"] == "agent_unavailable" && row["meta"]["attemptId"] == second
                 })
-                .unwrap();
+                .collect();
             assert_eq!(cards.len(), 1);
-            let failure = &cards[0];
+            let failure = &cards[0]["meta"]["diagnostic"];
             serde_json::from_value::<FailureV1>(failure.clone()).unwrap();
-            assert_eq!(
-                failure["subject"]["attemptId"],
-                format!("att-{}", &crate::sha256_json(&json!(token))[..32])
-            );
+            assert_eq!(failure["subject"]["attemptId"], second);
             assert_eq!(failure["causeCode"], json!(cause));
             assert_eq!(failure["retryable"], retryable);
             assert_eq!(
@@ -5146,32 +5164,14 @@ mod tests {
         let inp = host
             .submit_user_input(ws, "retry-inp-1", "do thing", None)
             .unwrap();
-        let conv_id = profile.agent_conversation_id.unwrap();
-        let consumed = host
-            .inputs()
-            .consume(ws, &conv_id, host.conversations(), true)
-            .unwrap();
-        assert_eq!(consumed.pending_execution.len(), 1);
-        host.inputs()
-            .mark_executed(ws, std::slice::from_ref(&inp.input_id), &[], true)
-            .unwrap();
-        host.conversations()
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": "turn-failed-1",
-                    "role": "assistant",
-                    "kind": "agent_turn",
-                    "turnId": "turn-failed-1",
-                    "userInputs": [format!("input-{}", inp.input_id)],
-                    "replyTo": [format!("input-{}", inp.input_id)],
-                    "createdAt": "2026-11-22T01:05:00.000Z",
-                }),
-                "2026-11-22T01:05:00.000Z",
-                None,
-            )
-            .unwrap();
-        let ret = host.retry_turn(ws, "turn-failed-1").unwrap();
+        let conv_id = host.logical_main(&profile).unwrap();
+        use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
+        let attempt = fail_queued(
+            &host,
+            &profile,
+            FailureFacts::new(FailureStage::ModelLoad, CauseCode::PreparationTimeout),
+        );
+        let ret = host.retry_turn(ws, &attempt).unwrap();
         assert_eq!(ret["ok"], true);
         assert_eq!(ret["requeued"], 1);
         assert!(host.inputs().has_pending(ws));
@@ -5384,12 +5384,9 @@ mod tests {
         host.inbox()
             .commit_batch(&f.scope, batch.through_seq, true)
             .unwrap();
-        let parent = host
-            .profiles()
-            .read(&f.scope)
-            .unwrap()
-            .agent_conversation_id
-            .unwrap();
+        let profile = host.profiles().read(&f.scope).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
+        assert!(host.pending_wake_target(&f.scope, Some(&f.id)).is_none());
         let busy = host
             .admit_conversation(&f.scope, &f.id, None)
             .unwrap()
