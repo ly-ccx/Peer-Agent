@@ -386,6 +386,81 @@ fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
         read["activities"][1]["payload"]["originalSource"],
         "historic-message"
     );
+    assert_eq!(read["runs"][0]["historical"], true);
+    assert_eq!(read["runs"][0]["readOnly"], true);
+    assert!(read["runs"][0]["endedAt"].is_null());
+    assert_eq!(
+        service
+            .claim_legacy_session(
+                &supervisor,
+                scope,
+                "same-owner",
+                ClaimSession {
+                    session_id: "historic-run".into(),
+                    matter_id: Some(id.to_owned()),
+                    brief: None,
+                    revision: Some(1)
+                }
+            )
+            .unwrap()
+            .receipt["alreadyClaimed"],
+        true
+    );
+    assert_eq!(
+        supervisor
+            .message_session(scope, "historic-run", "resume", "followup", true)
+            .unwrap_err()
+            .code,
+        "HISTORICAL_SESSION_READ_ONLY"
+    );
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    for table in [
+        "matter_runs",
+        "matter_results",
+        "worker_mailbox",
+        "dispatch_preparations",
+        "matter_run_leases",
+        "worker_checkpoints",
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    assert!(
+        db.execute("UPDATE historical_session_claims SET epoch=3", [])
+            .is_err()
+    );
+    let mut unfinished = original.clone();
+    unfinished["planId"] = json!("unfinished");
+    unfinished["conversationId"] = json!("unfinished-worker");
+    unfinished["delegationOrigin"]["sessionId"] = json!("unfinished-run");
+    unfinished["delegationOrigin"]["phase"] = json!("running");
+    supervisor.save_plan_json(&unfinished).unwrap();
+    assert!(
+        service
+            .claim_legacy_session(
+                &supervisor,
+                scope,
+                "unfinished",
+                ClaimSession {
+                    session_id: "unfinished-run".into(),
+                    ..claim()
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM historical_session_claims", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
     assert_eq!(supervisor.read_plan("historic-plan").unwrap(), preserved);
 }
 

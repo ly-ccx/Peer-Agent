@@ -197,6 +197,7 @@ fn v10_maintenance_authorizer_r01() -> Result<()> {
     );
     for name in [
         "matters",
+        "historical_session_claims",
         "matter_runs",
         "matter_results",
         "turn_attempts",

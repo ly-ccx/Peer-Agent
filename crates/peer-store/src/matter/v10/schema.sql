@@ -335,3 +335,20 @@ CREATE TABLE foreground_execution_state(
  coordination_json TEXT NOT NULL CHECK(json_valid(coordination_json)),
  PRIMARY KEY(logical_conversation_id,generation,attempt_no,turn_id)
 ) STRICT;
+
+CREATE TABLE historical_session_claims(
+ scope TEXT NOT NULL, session_id TEXT NOT NULL, matter_id TEXT NOT NULL,
+ epoch INTEGER NOT NULL CHECK(epoch>=0), plan_id TEXT NOT NULL CHECK(length(plan_id)>0),
+ anchor_id TEXT NOT NULL CHECK(length(anchor_id)>0),
+ source_digest TEXT NOT NULL CHECK(length(source_digest)=64 AND source_digest NOT GLOB '*[^0-9a-f]*'),
+ PRIMARY KEY(scope,session_id), UNIQUE(scope,plan_id),
+ FOREIGN KEY(scope,session_id,matter_id) REFERENCES matter_session_owners(scope,session_id,matter_id)) STRICT;
+CREATE INDEX historical_by_matter ON historical_session_claims(scope,matter_id,session_id);
+CREATE TRIGGER historical_claim_immutable BEFORE UPDATE ON historical_session_claims
+ BEGIN SELECT RAISE(ABORT,'immutable historical source'); END;
+CREATE TRIGGER historical_claim_no_run BEFORE INSERT ON matter_runs
+ WHEN EXISTS(SELECT 1 FROM historical_session_claims WHERE scope=NEW.scope AND session_id=NEW.session_id)
+ BEGIN SELECT RAISE(ABORT,'historical session is read only'); END;
+CREATE TRIGGER historical_claim_no_preparation BEFORE INSERT ON dispatch_preparations
+ WHEN EXISTS(SELECT 1 FROM historical_session_claims WHERE scope=NEW.scope AND session_id=NEW.session_id)
+ BEGIN SELECT RAISE(ABORT,'historical session is read only'); END;

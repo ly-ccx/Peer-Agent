@@ -441,3 +441,65 @@ impl crate::matter::MatterStore {
         Ok(records)
     }
 }
+
+impl MatterWrite<'_> {
+    pub fn claim_historical_session(
+        &self,
+        matter: &str,
+        session: &str,
+        epoch: u64,
+        plan: &str,
+        anchor: &str,
+        digest: &str,
+    ) -> Stored<()> {
+        self.fence
+            .ok_or(E::Unavailable)?
+            .check(self.db)
+            .map_err(|_| E::Unavailable)?;
+        if self
+            .db
+            .prepare(
+                "SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND session_id=?2
+            UNION ALL SELECT 1 FROM matter_runs WHERE scope=?1 AND session_id=?2
+            UNION ALL SELECT 1 FROM historical_session_claims WHERE scope=?1 AND plan_id=?3",
+            )?
+            .exists(params![self.scope, session, plan])?
+            || self.session_owner(session)?.is_some()
+        {
+            return Err(E::SessionOwned);
+        }
+        self.db.execute(
+            "INSERT INTO matter_session_owners VALUES(?,?,?)",
+            params![self.scope, session, matter],
+        )?;
+        self.db.execute(
+            "INSERT INTO historical_session_claims VALUES(?,?,?,?,?,?,?)",
+            params![self.scope, session, matter, epoch, plan, anchor, digest],
+        )?;
+        Ok(())
+    }
+}
+
+impl MatterRead<'_> {
+    pub fn is_historical_claim(&self, matter: &str, session: &str) -> Stored<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM historical_session_claims WHERE scope=? AND matter_id=? AND session_id=?")?.exists(params![self.scope,matter,session])?)
+    }
+    // Display only. Never expose claimed history to execution or settlement queries.
+    pub fn historical_session_page(
+        &self,
+        matter: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Stored<Vec<Value>> {
+        let mut q = self.db.prepare(
+            "SELECT session_id,epoch,plan_id,anchor_id FROM historical_session_claims
+            WHERE scope=?1 AND matter_id=?2 ORDER BY session_id LIMIT ?3 OFFSET max(0,?4-
+            (SELECT count(*) FROM legacy_run_reads WHERE scope=?1 AND matter_id=?2))",
+        )?;
+        Ok(q.query_map(params![self.scope,matter,limit.min(101),offset],|r|Ok(json!({
+            "sessionId":r.get::<_,String>(0)?,"followUpEpoch":r.get::<_,u64>(1)?,
+            "planId":r.get::<_,String>(2)?,"originalSource":r.get::<_,String>(3)?,
+            "state":"settled","role":"worker","historical":true,"readOnly":true,"endedAt":null
+        })))?.collect::<rusqlite::Result<_>>()?)
+    }
+}

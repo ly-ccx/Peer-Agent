@@ -25,6 +25,7 @@ DELETE FROM worktree_refs WHERE worktree_id IN (SELECT worktree_id FROM managed_
 DELETE FROM managed_worktrees WHERE scope=?;
 UPDATE matters SET active_run_id=NULL WHERE scope=?;
 DELETE FROM matter_runs WHERE scope=?;
+DELETE FROM historical_session_claims WHERE scope=?;
 DELETE FROM matter_session_owners WHERE scope=?;
 DELETE FROM matter_view_meta WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?);
 DELETE FROM matter_activity_admissions WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?);

@@ -197,6 +197,16 @@ pub struct ClaimSession {
 }
 
 impl MatterService {
+    pub(crate) fn historical_session(&self, scope: &str, session: &str) -> Result<bool> {
+        self.store.read(scope, |r| {
+            let Some(r) = r else { return Ok(false) };
+            let Some(owner) = r.session_owner(session)? else {
+                return Ok(false);
+            };
+            Ok(r.is_historical_claim(&owner, session)?)
+        })
+    }
+
     pub fn claim_legacy_session(
         &self,
         supervisor: &SessionSupervisor,
@@ -211,12 +221,38 @@ impl MatterService {
             actor: Actor::User,
             memory_refs: &[],
         };
-        // Read the original host fact before opening the Matter writer transaction.
+        let _transition = supervisor.transition_lock_for_matter()?;
+        // Resolve by exact identity. Classic also allows aliases for lookup, never for ownership.
         let plan = supervisor.find_plan_by_session(scope, &claim.session_id);
+        let summary = supervisor.list_sessions(scope);
         self.mutate(&op, &json!(["claim", claim]), |tx| {
-            let plan = plan.as_ref().ok_or(MatterStoreError::NotFound)?;
-            if tx.session_owner(&claim.session_id)?.is_some() {
+            if let Some(owner)=tx.session_owner(&claim.session_id)? {
+                if claim.matter_id.as_deref()==Some(&owner) && claim.brief.is_none()
+                    && tx.is_historical_claim(&owner,&claim.session_id)? {
+                    let doc=tx.get(&owner)?;
+                    return Ok(json!({"ok":true,"version":VERSION,"workspaceId":scope,"matterId":owner,
+                        "number":doc["number"],"revision":doc["revision"],"briefRevision":doc["briefRevision"],
+                        "status":doc["status"],"alreadyClaimed":true}));
+                }
                 return Err(MatterStoreError::SessionOwned.into());
+            }
+            let plan = plan.as_ref().ok_or(MatterStoreError::NotFound)?;
+            let origin=&plan["delegationOrigin"];
+            let plan_id=plan["planId"].as_str().ok_or_else(invalid)?;
+            let anchor=origin["anchorMessageId"].as_str().ok_or_else(invalid)?;
+            validate_key(plan_id)?;
+            validate_key(anchor)?;
+            let epoch=origin["followUpEpoch"].as_u64().ok_or_else(invalid)?;
+            let mut summaries=summary.iter().filter(|s|s.session_id==claim.session_id);
+            if origin["workspaceId"]!=scope || origin["sessionId"]!=claim.session_id
+                || !origin["matterId"].is_null() || !plan["matterId"].is_null()
+                || !matches!((plan["status"].as_str(),origin["phase"].as_str()),
+                    (Some("completed"),Some("completed")) | (Some("failed"),Some("failed")) |
+                    (Some("cancelled"),Some("cancelled")) | (Some("superseded"),Some("superseded")))
+                || !summaries.next().is_some_and(|s|s.plan_id==plan_id &&
+                    matches!(s.status.as_str(),"accepted"|"result_ready"|"cancelled"|"failed"|"superseded"))
+                || summaries.next().is_some() {
+                return Err(MatterError::Rejected("SESSION_NOT_SETTLED"));
             }
             let (mut doc, existing) = match (&claim.matter_id, &claim.brief, claim.revision) {
                 (Some(id), None, Some(revision)) => {
@@ -231,27 +267,8 @@ impl MatterService {
                 }
                 _ => return Err(invalid()),
             };
-            let origin = &plan["delegationOrigin"];
-            let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
             let id = matter_id(&doc)?.to_owned();
-            if !matches!(supervisor.list_sessions(scope).iter()
-                .find(|session| session.session_id == claim.session_id)
-                .map(|session| session.status.as_str()),
-                Some("accepted" | "result_ready" | "cancelled" | "failed" | "superseded"))
-            {
-                return Err(MatterError::Rejected("SESSION_NOT_SETTLED"));
-            }
-            let mut run = json!({
-                "sessionId":claim.session_id, "followUpEpoch":epoch, "role":"worker",
-                "state":"settled", "executionMode": if origin["readOnly"] == true { "read_only_review" } else { "write" },
-                "briefRevision":null,
-                "supersedesSessionId":origin["supersedes"],"startedAt":run_started_at(plan, epoch),
-                "endedAt":plan["updatedAt"], "git":git_lineage(plan),
-            });
-            if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
-                run["runtimeIdentity"] = identity.clone();
-            }
-            tx.link_run(&id, &claim.session_id, epoch, &run)?;
+            tx.claim_historical_session(&id,&claim.session_id,epoch,plan_id,anchor,&crate::sha256_json(plan))?;
             let activity = op.record(tx, &doc, "session_claimed", "", json!({
                 "sessionId":claim.session_id,"followUpEpoch":epoch,
                 "planId":plan["planId"],"originalSource":origin["anchorMessageId"],

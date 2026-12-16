@@ -550,7 +550,7 @@ impl MatterService {
                 None
             };
             let mut runs = read.runs(&id, offset, run_limit + 1, false)?;
-            let next_run = if runs.len() > run_limit as usize {
+            let mut next_run = if runs.len() > run_limit as usize {
                 runs.pop();
                 Some(offset.saturating_add(run_limit))
             } else {
@@ -615,6 +615,17 @@ impl MatterService {
                 None
             };
             crate::orchestration::project_detail(read, &id, &mut doc)?;
+            if next_run.is_none() {
+                runs.extend(read.historical_session_page(
+                    &id,
+                    offset,
+                    run_limit + 1 - runs.len() as u32,
+                )?);
+                if runs.len() > run_limit as usize {
+                    runs.pop();
+                    next_run = Some(offset.saturating_add(run_limit));
+                }
+            }
             let mut detail = json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,

@@ -262,6 +262,14 @@ impl SessionSupervisor {
         };
         self.authorize_plan(&plan)?;
         let origin = &plan["delegationOrigin"];
+        if let Some(session) = origin["sessionId"].as_str()
+            && origin["matterId"].is_null()
+            && crate::matter::MatterService::new(&self.data_home)
+                .historical_session(req.workspace_id, session)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+        {
+            return Err(ProjectError::code("HISTORICAL_SESSION_READ_ONLY"));
+        }
         if origin["matterId"].is_string()
             && req.intent == "followup"
             && matter

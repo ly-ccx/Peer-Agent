@@ -122,6 +122,10 @@ impl MatterKernelV10 {
           OR EXISTS(SELECT 1 FROM timeline_outbox JOIN logical_conversations ON logical_conversation_id=target_logical_conversation_id
           WHERE workspace_id=?1 AND state='dead_letter')
           OR EXISTS(SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined')  OR
+          EXISTS(SELECT 1 FROM historical_session_claims h WHERE h.scope=?1 AND (
+            NOT EXISTS(SELECT 1 FROM matter_session_owners o WHERE o.scope=h.scope AND o.session_id=h.session_id AND o.matter_id=h.matter_id) OR
+            EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=h.scope AND r.session_id=h.session_id) OR
+            EXISTS(SELECT 1 FROM dispatch_preparations p WHERE p.scope=h.scope AND p.session_id=h.session_id))) OR
           EXISTS(SELECT 1 FROM worker_checkpoints c JOIN matter_runs r USING(run_id) WHERE r.scope=?1
             AND NOT EXISTS(SELECT 1 FROM worker_plan_heads h JOIN matter_runs n USING(run_id)
               WHERE h.plan_id=c.plan_id AND n.scope=r.scope AND n.matter_id=r.matter_id AND n.session_id=r.session_id
