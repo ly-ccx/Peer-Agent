@@ -1758,16 +1758,13 @@ impl ProjectHostRuntime {
             let tick_res = FOREGROUND_SLICE
                 .scope(
                     Arc::clone(&slice),
-                    Box::pin(
-                        self.host
-                            .tick_foreground_after_delivery_without_candidate_reviews(
-                                workspace_id,
-                                (bot_model.as_ref(), verifier_model.as_ref()),
-                                worker_sel.clone(),
-                                &turn_cancel,
-                                prepared.take(),
-                            ),
-                    ),
+                    Box::pin(self.host.tick_foreground_after_delivery(
+                        workspace_id,
+                        (bot_model.as_ref(), verifier_model.as_ref()),
+                        worker_sel.clone(),
+                        &turn_cancel,
+                        prepared.take(),
+                    )),
                 )
                 .await;
             let resume = tick_res.as_ref().is_ok_and(|report| {

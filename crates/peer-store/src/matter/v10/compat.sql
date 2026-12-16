@@ -25,7 +25,20 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
        WHEN 'settled' THEN coalesce(t.execution_outcome,'unknown') ELSE r.state END,
    '$.startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.started_at/1000.0,'unixepoch'),
    '$.endedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch'),
+   '$.resultId',t.result_id,'$.resultRevision',t.result_id,'$.resultVersion',t.version,
+   '$.resultAt',strftime('%Y-%m-%dT%H:%M:%fZ',t.ended_at/1000.0,'unixepoch'),
+   '$.hostStatus',CASE WHEN t.execution_outcome='completed' AND t.verification_status IN ('blocked','rejected','infra_unavailable') THEN 'verification_failed'
+     WHEN t.execution_outcome='completed' THEN 'result_ready' WHEN t.execution_outcome IS NOT NULL THEN t.execution_outcome
+     WHEN r.state='effect_unknown' THEN 'awaiting_outcome' ELSE coalesce(x.resource_json->>'hostStatus',r.state) END,
+   '$.replyMessageId',CASE WHEN t.timeline_delivery_status='acked' AND EXISTS(SELECT 1 FROM message_index i WHERE i.message_id=t.finalization_reply_message_id) THEN t.finalization_reply_message_id END,
+   '$.finalizationSummary',t.finalization_summary,'$.finalizationFailure',json(t.finalization_error_json),
    '$.executionOutcome',t.execution_outcome,'$.verificationStatus',t.verification_status,
    '$.finalizationStatus',t.finalization_status,'$.timelineDeliveryStatus',t.timeline_delivery_status) AS document
  FROM main.matter_runs r JOIN matter_documents m USING(matter_id)
  LEFT JOIN main.run_resources x USING(run_id) LEFT JOIN main.matter_results t USING(run_id);
+CREATE TEMP VIEW IF NOT EXISTS execution_intents AS
+ SELECT c.rowid AS id,c.scope,c.subject_id AS matter_id,c.operation_id AS activity_id,
+ c.method AS kind,CASE c.state WHEN 'committed' THEN 'settled' ELSE c.state END AS state,
+ x.request_json AS payload_json FROM control_operations c
+ JOIN execution_requests x USING(scope,principal,operation_id)
+ JOIN matter_documents m ON m.scope=c.scope AND m.matter_id=c.subject_id;

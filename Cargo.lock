@@ -3066,6 +3066,7 @@ dependencies = [
  "peer-runtime",
  "peer-store",
  "rcgen",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

@@ -439,17 +439,17 @@ fn apply_gate(
     activity.payload["priorRun"] = json!(run_ref);
     tx.activity(id, &mut activity)?;
     if ask {
-        tx.enqueue(
+        tx.publish_card(
             id,
             &activity.activity_id,
-            "emit_decision_gate",
+            "decision_gate",
             &json!({"gateId":gate,"createdAt":activity.created_at}),
         )?;
     } else {
         let wake = json!({"wakeKind":"decision_gate_answered","gateId":gate,
             "answeredAt":activity.created_at,"priorRun":run_ref,
             "receiptId":activity.activity_id,"summary":body});
-        tx.enqueue(id, &activity.activity_id, "wake_matter_thread", &wake)?;
+        tx.notify_task(id, &activity.activity_id, &wake)?;
     }
     bump(&mut doc, true);
     tx.replace(id, versions, &doc)?;
@@ -476,7 +476,7 @@ mod tests {
     }
     fn fixture() -> (tempfile::TempDir, MatterService, String) {
         let home = tempfile::tempdir().unwrap();
-        let s = MatterService::new(home.path());
+        let s = MatterService::fixture(home.path(), "ws");
         let created = s
             .create_user(
                 "ws",

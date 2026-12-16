@@ -152,7 +152,7 @@ fn existing_thread_rejects_foreign_role_workspace_and_parent() {
     let f = Fixture::new();
     f.ask();
     assert!(f.prepare(100).is_empty());
-    f.host.ensure_matter_thread(&f.scope, &f.id).unwrap();
+    f.host.assert_no_physical_task(&f.scope, &f.id).unwrap();
     let original = f.meta().unwrap();
     for (key, value) in [
         ("role", "work_session"),

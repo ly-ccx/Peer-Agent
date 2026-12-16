@@ -710,7 +710,7 @@ impl MatterService {
             let activity = op.record(tx, &doc, "run_dispatched", "", json!({
                 "state":"requested", "targetRevision":doc["briefRevision"],
             }))?;
-            tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
+            tx.request_dispatch(id, &activity.activity_id, &json!({
                 "briefRevision":doc["briefRevision"], "executionMode":request.execution_mode,
                 "operationId":op.id, "sessionId":request.session_id, "expectedEpoch":request.expected_epoch,
                 "executionContract":contract,
@@ -903,6 +903,7 @@ impl MatterService {
                 ));
             }
             let new_run = reservation.payload["sessionId"].as_str() != Some(session);
+            let mut bound_run = run.clone();
             if new_run && !reservation.payload["executionContract"].is_null() {
                 use super::contract::{ExecutionContract, Isolation};
                 let mut frozen: ExecutionContract =
@@ -915,9 +916,9 @@ impl MatterService {
                 } else {
                     Isolation::None
                 };
-                tx.freeze_contract(session, &json!(frozen))?;
+                bound_run["executionContract"] = json!(frozen);
             }
-            tx.link_run(id, session, epoch, run)?;
+            tx.link_run(id, session, epoch, &bound_run)?;
             record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?
                 && !tx.set_intent_state(intent, "unknown", "settled")?
@@ -1628,7 +1629,7 @@ mod tests {
         service.mutate(&op, &json!(["dispatch",id,original.revision,request()]), |tx| {
             let mut doc = tx.get(id)?;
             let activity = op.record(tx, &doc, "run_dispatched", "", json!({"state":"requested"}))?;
-            tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
+            tx.request_dispatch(id, &activity.activity_id, &json!({
                 "briefRevision":1, "executionMode":"write", "operationId":op.id, "sessionId":null, "expectedEpoch":null,
             }))?;
             let intent = tx.dispatch_intent(id, &activity.activity_id)?.unwrap();

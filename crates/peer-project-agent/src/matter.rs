@@ -636,6 +636,38 @@ fn current_versions(doc: &Value) -> MatterVersions {
 }
 
 impl MatterService {
+    #[cfg(test)]
+    pub(crate) fn fixture(home: &Path, ws: &str) -> Self {
+        use peer_store::{HostIdentity, HostLeaseStore, HostSurface, matter::v10::MatterKernelV10};
+        let (profile, _) = crate::BotProfileStore::new(home)
+            .create(&crate::profile::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "Matter fixture",
+                managed: false,
+                agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
+                avatar_salt: "fixture",
+            })
+            .unwrap();
+        let mut k = MatterKernelV10::open_live(home).unwrap();
+        k.register_bot(ws, profile.registration_id.as_deref().unwrap())
+            .unwrap();
+        let lease = HostLeaseStore::new(home);
+        let now = chrono::Utc::now().timestamp_millis();
+        let host =
+            HostIdentity::new("fixture", HostSurface::Tui, std::process::id(), "test").unwrap();
+        lease.acquire(ws, &host, now).unwrap();
+        let owner = lease.inspect(ws).unwrap().unwrap();
+        let state = k.workspace_writer_state(ws).unwrap().unwrap();
+        k.acquire_or_renew_workspace_lease(
+            ws,
+            &owner.host_id,
+            Some(state.generation),
+            now,
+            600_000,
+        )
+        .unwrap();
+        Self::new(home)
+    }
     pub fn new(home: &Path) -> Self {
         Self {
             store: MatterStore::new(home)
@@ -760,10 +792,9 @@ impl MatterService {
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
             if doc["originChatId"].is_string() {
-                tx.enqueue(
+                tx.notify_task(
                     matter_id(&doc)?,
                     &activity.activity_id,
-                    "wake_matter_thread",
                     &json!({"wakeKind":"matter_created", "sourceMessageId":doc["originMessageId"]}),
                 )?;
             }
@@ -1181,10 +1212,9 @@ impl MatterService {
                 doc["latestSeq"] = json!(event.seq);
             }
             let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
-            tx.enqueue(
+            tx.notify_task(
                 id,
                 &activity.activity_id,
-                "wake_matter_thread",
                 &json!({
                     "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
                 }),
@@ -1345,7 +1375,7 @@ impl MatterService {
                         reason,
                         json!({"cancelSettling":true}),
                     )?;
-                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    tx.request_stop(id, &activity.activity_id)?;
                     activity
                 } else {
                     finalize_cancel(&mut doc)?;

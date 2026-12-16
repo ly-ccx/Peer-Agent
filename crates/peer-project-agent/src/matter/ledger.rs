@@ -83,10 +83,9 @@ impl MatterService {
                     json!({"status":doc["status"], "waitingOn":doc["waitingOn"]}),
                 )?;
                 if doc["status"] == "in_progress" {
-                    tx.enqueue(
+                    tx.notify_task(
                         id,
                         &activity.activity_id,
-                        "wake_matter_thread",
                         &json!({"wakeKind":"matter_wait_source", "source":{"kind":"external"}}),
                     )?;
                 }
@@ -268,7 +267,7 @@ impl MatterService {
                 let audit = json!({"forceReason":reason, "closingBlockers":blockers, "cancelSettling":settling});
                 let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
                 if settling {
-                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    tx.request_stop(id, &activity.activity_id)?;
                 } else {
                     finalize_cancel(&mut doc)?;
                 }
@@ -395,22 +394,12 @@ impl MatterService {
         let id = matter_id(doc)?;
         tx.cancel_pending_notices(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
-        tx.enqueue(
-            id,
-            &activity.activity_id,
-            "emit_delivery_light_card",
-            &delivery,
-        )?;
+        tx.publish_card(id, &activity.activity_id, "delivery", &delivery)?;
         if delivery["evidenceRefs"]
             .as_array()
             .is_some_and(|refs| !refs.is_empty())
         {
-            tx.enqueue(
-                id,
-                &activity.activity_id,
-                "memory_delivery_candidate",
-                &delivery,
-            )?;
+            tx.queue_memory_delivery(id, &activity.activity_id, &delivery)?;
         }
         Ok(activity)
     }

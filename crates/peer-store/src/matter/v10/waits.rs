@@ -89,6 +89,7 @@ impl<'a> WaitLedger<'a> {
             k.db.transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
         let write = MatterWrite {
+            fence,
             read: MatterRead {
                 db: &tx,
                 scope: ws,

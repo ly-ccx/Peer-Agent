@@ -204,7 +204,13 @@ fn bound_gc_and_card_recovery_never_rewrite_goal_plan() {
     let now = chrono::Utc::now().timestamp_millis();
     let owner = host.host_id();
     let state = k
-        .acquire_or_renew_workspace_lease(w, owner, Some(1), now, 60_000)
+        .acquire_or_renew_workspace_lease(
+            w,
+            owner,
+            Some(k.workspace_writer_state(w).unwrap().unwrap().generation),
+            now,
+            60_000,
+        )
         .unwrap();
     let fence = db::Fence {
         workspace: w,

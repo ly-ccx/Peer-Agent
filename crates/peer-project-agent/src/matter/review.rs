@@ -199,7 +199,7 @@ impl MatterService {
             {
                 let status = facts.plan.as_ref().map(|plan| supervisor.summarize(plan).status)
                     .unwrap_or_default();
-                tx.enqueue(id, &activity.activity_id, "wake_matter_thread", &json!({
+                tx.notify_task(id, &activity.activity_id, &json!({
                     "wakeKind": if status == "accepted" { "matter_run_accepted" } else { "result_ready" },
                     "sessionId":version.session_id, "followUpEpoch":version.follow_up_epoch,
                     "deliveryRevision":version.result_revision, "status":status,

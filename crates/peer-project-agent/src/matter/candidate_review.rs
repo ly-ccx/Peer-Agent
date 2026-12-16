@@ -122,34 +122,6 @@ fn wake_key(home: &Path, matter: &str, wake: &str) -> ActiveReviewKey {
     (home.to_path_buf(), matter.to_owned(), wake.to_owned())
 }
 
-pub(super) fn active_started_at(home: &Path, matter: &str, wake: &str) -> Option<String> {
-    ACTIVE_REVIEWS
-        .lock()
-        .ok()
-        .and_then(|a| a.get(&wake_key(home, matter, wake)).cloned())
-}
-
-pub(super) fn real_reply(row: &Value, revision: &str) -> bool {
-    row["kind"] == "agent_reply"
-        && row["role"] == "assistant"
-        && row["fallback"] != true
-        && row["id"].as_str().is_some_and(|id| {
-            !id.is_empty()
-                && !id.starts_with("reply-wake-fallback")
-                && !id.starts_with("wake-fallback-")
-        })
-        && row["content"].as_str().is_some_and(|s| {
-            !crate::quiet_reply::parse_quiet_reply(s)
-                .leading_text
-                .trim()
-                .is_empty()
-        })
-        && row["createdAt"]
-            .as_str()
-            .and_then(crate::parse_iso_ms)
-            .is_some_and(|at| crate::parse_iso_ms(revision).is_some_and(|result| at >= result))
-}
-
 fn phase(review: &Value, value: Phase) -> bool {
     review["phase"] == json!(value)
 }
@@ -210,10 +182,6 @@ pub(super) fn project_review(
         }
         return Ok(Value::Null);
     };
-    let id = matter_id(doc)?;
-    let session = candidate["runId"].as_str().ok_or_else(invalid)?;
-    let epoch = candidate["followUpEpoch"].as_u64().ok_or_else(invalid)?;
-    let revision = candidate["resultRevision"].as_str().ok_or_else(invalid)?;
     let mut review = json!({
         "phase":Phase::AwaitingReview,"candidate":candidate,
         "verification":run["candidateVerifierOutcome"],
@@ -236,45 +204,20 @@ pub(super) fn project_review(
     {
         return Ok(saved_review(saved));
     }
-    let wake = tx.candidate_wake(id, session, epoch, revision)?;
-    let Some((activity, state, payload)) = wake else {
-        return Ok(
-            if saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
-                saved_review(saved)
-            } else {
-                review
-            },
-        );
-    };
-    let wake_id = format!("matter-wake-{activity}");
-    if let Ok(active) = ACTIVE_REVIEWS.lock()
-        && let Some(started_at) = active.get(&wake_key(home, id, &wake_id))
-    {
-        review["phase"] = json!(Phase::Reviewing);
-        if !started_at.trim().is_empty() {
-            review["startedAt"] = json!(started_at);
+    if let Some(state) = super::finalization::projection(tx, doc, run, home, None, read_reply)? {
+        match state["kind"].as_str() {
+            Some("running") => review["phase"] = json!(Phase::Reviewing),
+            Some("exhausted" | "unknown") => {
+                review["phase"] = json!(Phase::ReviewFailed);
+                review["reasonCode"] = state["lastErrorCode"].clone();
+            }
+            Some("completed") => {
+                review["phase"] = json!(Phase::AwaitingConfirmation);
+                review["replyMessageId"] = state["replyMessageId"].clone();
+                review["leadSummary"] = state["summary"].clone();
+            }
+            _ => {}
         }
-        return Ok(review);
-    }
-    if state != "pending" && saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
-        review = saved_review(saved);
-    }
-    if state == "unknown" && payload["wakeRetry"]["exhausted"] == true {
-        review["phase"] = json!(Phase::ReviewFailed);
-        review["reasonCode"] = payload["wakeRetry"]["lastError"]
-            .as_str()
-            .filter(|code| super::validate_key(code).is_ok())
-            .map_or(Value::Null, |code| json!(code));
-        // An already committed reply below takes precedence over exhaustion.
-    }
-    // The committed row is authoritative across both historical settled wake
-    // receipts and a crash after committing the reply but before settling the wake.
-    if read_reply && let (Some(reply), _) = super::finalization::receipt(home, id, &wake_id, run)? {
-        return Ok(json!({
-            "phase":Phase::AwaitingConfirmation,"candidate":candidate,
-            "replyMessageId":reply["id"],"verification":run["candidateVerifierOutcome"],
-            "leadSummary":safe_excerpt(reply["content"].as_str().unwrap_or_default()),
-        }));
     }
     Ok(review)
 }
@@ -430,32 +373,6 @@ impl MatterService {
             }
         }
         Ok(recovered_acceptance)
-    }
-
-    pub(crate) fn unresolved_review_wakes(
-        &self,
-        scope: &str,
-        id: &str,
-        events: &[Value],
-    ) -> Result<Vec<Value>> {
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            let Some(run) = read.runs(id, 0, 1, false)?.into_iter().next() else {
-                return Ok(Vec::new());
-            };
-            let projected = review_projection(&self.home, read, &doc, &run)?;
-            if !phase(&projected, Phase::AwaitingReview) {
-                return Ok(Vec::new());
-            }
-            Ok(events
-                .iter()
-                .filter(|event| {
-                    event["payload"]["candidateReview"]["candidate"] == projected["candidate"]
-                })
-                .map(|event| event["eventId"].clone())
-                .collect())
-        })
     }
 
     fn recover_candidate_acceptance(
@@ -652,7 +569,7 @@ mod tests {
             doc["revision"] = json!(84);
             tx.replace(id, versions, &doc)?;
             tx.link_run(id, "result-ready", 0, &run)?;
-            tx.enqueue(id, activity, "wake_matter_thread", &json!({
+            tx.notify_task(id, activity, &json!({
                 "sessionId":"result-ready","status":"result_ready","followUpEpoch":0,"resultRevision":at,
             }))?;
             Ok(())
@@ -661,7 +578,7 @@ mod tests {
             service.get(scope, id, &DetailPage::default()).unwrap()["matter"]["candidateReview"]["phase"],
             "awaiting_review"
         );
-        host.ensure_matter_thread(scope, id).unwrap();
+        host.assert_no_physical_task(scope, id).unwrap();
         let conversations = ConversationStore::new(home.path());
         let handoff = "handoff-candidate-origin";
         conversations
@@ -1026,10 +943,9 @@ mod tests {
                 doc["activeRunId"] = json!("run-timing");
                 tx.replace(id, versions, &doc)?;
                 tx.link_run(id, "run-timing", 0, &run)?;
-                tx.enqueue(
+                tx.notify_task(
                     id,
                     activity,
-                    "wake_matter_thread",
                     &json!({
                         "sessionId": "run-timing",
                         "wakeKind": "session_ended",
@@ -1136,10 +1052,9 @@ mod tests {
                     doc["activeRunId"] = json!(session);
                     tx.replace(&id, versions, &doc)?;
                     tx.link_run(&id, &session, 0, &run)?;
-                    tx.enqueue(
+                    tx.notify_task(
                         &id,
                         &activity,
-                        "wake_matter_thread",
                         &json!({
                             "sessionId": session,
                             "status": "result_ready",
@@ -1379,10 +1294,9 @@ mod tests {
                     doc["activeRunId"] = json!(session);
                     tx.replace(&id, versions, &doc)?;
                     tx.link_run(&id, session, 0, &run)?;
-                    tx.enqueue(
+                    tx.notify_task(
                         &id,
                         &activity,
-                        "wake_matter_thread",
                         &json!({
                             "sessionId": session,
                             "status": "result_ready",
@@ -1403,7 +1317,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let dummy_model = mock_model("http://127.0.0.1:9/v1/chat/completions");
         let skipped = host
-            .tick_foreground_after_delivery_without_candidate_reviews(
+            .tick_foreground_after_delivery(
                 &scope,
                 (Some(&dummy_model), None),
                 Value::Null,
@@ -1582,7 +1496,7 @@ mod tests {
 
         // Tick 1: first preemption transition swaps false -> true and sets continue_user_inputs.
         let tick1 = host
-            .tick_foreground_after_delivery_without_candidate_reviews(
+            .tick_foreground_after_delivery(
                 &scope,
                 (Some(&model), None),
                 Value::Null,
@@ -1602,7 +1516,7 @@ mod tests {
         // Tick 2 (permit still held to simulate slow unwind): swap sees true -> false,
         // so continue_user_inputs stays false and preempt_candidate_review returns false.
         let tick2 = host
-            .tick_foreground_after_delivery_without_candidate_reviews(
+            .tick_foreground_after_delivery(
                 &scope,
                 (Some(&model), None),
                 Value::Null,
@@ -1620,7 +1534,7 @@ mod tests {
         // Once unwind completes and drops the permit, the next tick immediately completes input.
         drop(permit);
         let tick3 = host
-            .tick_foreground_after_delivery_without_candidate_reviews(
+            .tick_foreground_after_delivery(
                 &scope,
                 (Some(&model), None),
                 Value::Null,

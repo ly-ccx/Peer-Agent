@@ -59,6 +59,7 @@ impl MatterStore {
         let started = std::time::Instant::now();
         let before = tx.total_changes();
         let result = apply(&MatterWrite {
+            fence: Some(f),
             read: MatterRead {
                 scope,
                 version: 10,
@@ -95,6 +96,18 @@ impl MatterStore {
     }
 }
 impl MatterKernelV10 {
+    pub(in crate::matter) fn bus_receipt<T>(
+        &mut self,
+        command: impl FnOnce(&Connection) -> Stored<T>,
+    ) -> Stored<T> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx).map_err(local)?;
+        let result = command(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
     pub(super) fn admit(&self, bot: Option<&str>) -> Stored<()> {
         self.db.execute_batch(include_str!("compat.sql"))?;
         self.db.execute("DELETE FROM caller", [])?;
@@ -181,11 +194,18 @@ impl MatterWrite<'_> {
         } else {
             "none"
         };
-        let delivery = run["deliveryContract"]
+        let delivery = run["executionContract"]["deliveryContract"]
             .as_str()
+            .or_else(|| run["deliveryContract"].as_str())
             .or_else(|| doc["deliveryContract"].as_str())
             .ok_or(E::Invalid)?;
-        let contract=json!({"executionMode":run["executionMode"],"isolation":isolation,"deliveryContract":delivery,"executionContract":run["executionContract"],"supersedesSessionId":run["supersedesSessionId"]}).to_string();
+        let contract = if run["executionContract"].is_object() {
+            run["executionContract"].to_string()
+        } else if let Some(previous) = self.execution_contract(session)? {
+            previous.to_string()
+        } else {
+            json!({"executionMode":run["executionMode"],"isolation":isolation,"deliveryContract":delivery,"supersedesSessionId":run["supersedesSessionId"]}).to_string()
+        };
         let digest = hash(contract.as_bytes());
         let attempt = run["attemptNo"].as_u64().unwrap_or(1);
         let existing:Option<(String,String,String)>=self.db.query_row("SELECT run_id,state,contract_digest FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND attempt_no=?",params![self.scope,id,session,epoch,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;

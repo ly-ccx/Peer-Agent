@@ -2549,311 +2549,18 @@ impl NativeProjectHost {
                 .filter(BotProfile::is_active)
                 .and_then(|p| p.agent_conversation_id)
         })?;
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let matter_service = MatterService::new(&self.data_home);
-        let mut pending = self
-            .supervisor
-            .prepare_coordination_wakes(workspace_id, now_ms)
-            .unwrap_or_default();
-        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
-        let main_held = self.conversation_busy(&main_id) || self.is_wake_held(workspace_id, now_ms);
-        let main_work = pending
-            .iter()
-            .any(|event| event["targetConversationId"] == main_id)
-            || self.inbox.has_pending(workspace_id)
-            || self.has_due_delivery(workspace_id, now_ms);
-        let target = if (!main_work || main_held)
-            && let Some(thread) = pending.iter().find_map(|event| {
-                let target = event["targetConversationId"].as_str()?;
-                if target == main_id
-                    || crate::matter::is_candidate_review_wake(event)
-                    || self.is_candidate_review_active(workspace_id, target)
-                    || self.conversation_busy(target)
-                    || self.is_wake_held(
-                        &Self::thread_hold_key(workspace_id, &main_id, target),
-                        now_ms,
-                    )
-                {
-                    return None;
-                }
-                Some(target)
-            }) {
-            thread.to_owned()
-        } else {
-            main_id
-        };
-        Some(target)
+        Some(main_id)
     }
 
-    /// Run one read-only candidate review wake for a specific `matter_id` thread under a
-    /// pre-claimed [`CandidateReviewPermit`], without contending on the workspace's serial
-    /// main-conversation wake slot.
+    /// Physical task conversations are never admitted as model targets.
     pub async fn run_candidate_review_wake(
         &self,
-        workspace_id: &str,
-        permit: &CandidateReviewPermit,
-        models: (Option<&NativeModel>, Option<&NativeModel>),
-        worker_model_selection: Value,
+        _workspace_id: &str,
+        _permit: &CandidateReviewPermit,
+        _models: (Option<&NativeModel>, Option<&NativeModel>),
+        _worker_model_selection: Value,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
-        if permit.workspace_id != workspace_id {
-            return Err(ProjectError::code("INVALID_WORKSPACE"));
-        }
-        let matter_id = permit.matter_id();
-        let wake_cancel = &permit.cancel;
-        if wake_cancel.is_cancelled()
-            || !self.holds_lease(workspace_id)
-            || self.takeover_requested(workspace_id)
-        {
-            return Ok(None);
-        }
-        let Some(epoch) = self.lease_epoch(workspace_id) else {
-            return Ok(None);
-        };
-        if !self.holds_lease_generation(workspace_id, &epoch) {
-            return Ok(None);
-        }
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let parent_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if matter_id == parent_id {
-            return Ok(None);
-        }
-        if self
-            .inputs
-            .has_pending_for_conversation(workspace_id, &parent_id, matter_id)
-        {
-            return Ok(None);
-        }
-        let ws_entry = self
-            .registry
-            .get(workspace_id)?
-            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
-        let ws_path = PathBuf::from(&ws_entry.path);
-        self.ensure_matter_thread(workspace_id, matter_id)?;
-        let Some(_conversation) = self.admit_conversation(workspace_id, matter_id, None)? else {
-            return Ok(None);
-        };
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let matter_service = MatterService::new(&self.data_home);
-        let mut events: Vec<_> = matter_service
-            .wake_events_at(workspace_id, now_ms)
-            .map_err(|err| err.project_error())?
-            .into_iter()
-            .filter(|event| {
-                event["targetConversationId"] == matter_id
-                    && crate::matter::is_candidate_review_wake(event)
-            })
-            .take(4)
-            .collect();
-        if events.is_empty() {
-            return Ok(None);
-        }
-        matter_service
-            .reconcile_wake_receipts(workspace_id, matter_id, &mut events)
-            .map_err(|error| error.project_error())?;
-        if events.is_empty() {
-            return Ok(None);
-        }
-        let hold_key = Self::thread_hold_key(workspace_id, &parent_id, matter_id);
-        if self.is_wake_held(&hold_key, now_ms) || wake_cancel.is_cancelled() {
-            return Ok(None);
-        }
-        if self
-            .inputs
-            .has_pending_for_conversation(workspace_id, &parent_id, matter_id)
-        {
-            return Ok(None);
-        }
-        let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let wake_selection =
-            match self.resolve_conversation_runtime_selection(workspace_id, matter_id) {
-                Ok(selection) => selection,
-                Err(err) => {
-                    self.record_matter_failure(workspace_id, &events, now_ms, err.code, None)
-                        .map_err(|error| error.project_error())?;
-                    self.pump_matter_async(workspace_id, Some(&parent_id), wake_cancel)
-                        .await;
-                    return Err(err);
-                }
-            };
-        let candidate_review = matter_service
-            .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
-            .map_err(|err| err.project_error())?;
-        let review_changes: Vec<_> = events
-            .iter()
-            .filter_map(|event| {
-                let facts = &event["payload"]["candidateReview"];
-                Some(json!({
-                    "matterId": facts["candidate"]["matterId"].as_str()?,
-                    "revision": facts["matterRevision"].as_u64()?,
-                }))
-            })
-            .collect();
-        self.publish_matter_changes(workspace_id, &review_changes);
-        let (model, verifier_model) = models;
-        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
-            &RunTurnOptions {
-                workspace_id,
-                workspace_path: &ws_path,
-                conversation_id: matter_id,
-                kind: "wake",
-                user_inputs: &[],
-                wake_events: &events,
-                worker_model_selection,
-                holds_lease: true,
-                manual_trial: timed_trial,
-            },
-            model,
-            verifier_model,
-            TurnAdmission {
-                preempted: Some(&permit.preempted),
-                ..Default::default()
-            },
-            &wake_selection,
-            wake_cancel,
-        ))
-        .await;
-        drop(candidate_review);
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                if !wake_cancel.is_cancelled() {
-                    self.record_matter_failure(
-                        workspace_id,
-                        &events,
-                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                        error.code,
-                        None,
-                    )
-                    .map_err(|error| error.project_error())?;
-                    self.pump_matter_async(workspace_id, Some(&parent_id), wake_cancel)
-                        .await;
-                }
-                return Err(error);
-            }
-        };
-        if !self.holds_lease_generation(workspace_id, &epoch) {
-            return Err(ProjectError::code("LEASE_REQUIRED"));
-        }
-        self.record_failure_hold(
-            &hold_key,
-            &outcome,
-            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-        );
-        if matches!(outcome.end, TurnEndKind::Preempted) {
-            return Ok(Some(outcome));
-        }
-        self.publish_matter_changes(workspace_id, &outcome.matter_changes);
-        self.settle_matter_thread_wake_outcome(
-            &matter_service,
-            workspace_id,
-            &parent_id,
-            matter_id,
-            &events,
-            &outcome,
-            wake_cancel,
-            now_ms,
-        )
-        .await?;
-        Ok(Some(outcome))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn settle_matter_thread_wake_outcome(
-        &self,
-        matter_service: &MatterService,
-        workspace_id: &str,
-        parent_id: &str,
-        conv_id: &str,
-        events: &[Value],
-        outcome: &AgentTurnOutcome,
-        wake_cancel: &CancellationToken,
-        now_ms: i64,
-    ) -> Result<(), ProjectError> {
-        let quiet = matches!(outcome.end, TurnEndKind::QuietSettled { .. });
-        let observed = outcome.failure_hold.is_none()
-            && !matches!(
-                outcome.end,
-                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen | TurnEndKind::UserStopped
-            );
-        let rendered: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["eventId"].as_str().is_some_and(|id| {
-                    outcome
-                        .coordination_event_ids
-                        .iter()
-                        .any(|rendered| rendered == id)
-                })
-            })
-            .cloned()
-            .collect();
-        let should_settle = observed && !wake_cancel.is_cancelled() && !rendered.is_empty();
-        if should_settle {
-            if let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
-                matter_service
-                    .publish_failure_reply(workspace_id, parent_id, conv_id, &rendered, message_id)
-                    .map_err(|error| error.project_error())?;
-            }
-            let mut delivered = rendered.clone();
-            if quiet {
-                let unresolved = matter_service
-                    .unresolved_review_wakes(workspace_id, conv_id, &delivered)
-                    .map_err(|error| error.project_error())?;
-                delivered.retain(|event| !unresolved.contains(&event["eventId"]));
-                let missing: Vec<_> = events
-                    .iter()
-                    .filter(|event| unresolved.contains(&event["eventId"]))
-                    .cloned()
-                    .collect();
-                self.record_matter_failure(
-                    workspace_id,
-                    &missing,
-                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                    "review_disposition_missing",
-                    None,
-                )
-                .map_err(|error| error.project_error())?;
-            }
-            matter_service
-                .settle_wakes(workspace_id, &delivered)
-                .map_err(|error| error.project_error())?;
-        } else if !wake_cancel.is_cancelled() && !matches!(outcome.end, TurnEndKind::UserStopped) {
-            let reason = match &outcome.end {
-                TurnEndKind::Failed { code } => code.as_str(),
-                TurnEndKind::CircuitOpen => "circuit_open",
-                _ => "wake_not_observed",
-            };
-            self.record_matter_failure(
-                workspace_id,
-                events,
-                parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                reason,
-                Some(&outcome.turn_id),
-            )
-            .map_err(|error| error.project_error())?;
-        }
-        self.pump_matter_async(workspace_id, Some(parent_id), wake_cancel)
-            .await;
-        if should_settle && let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
-            matter_service
-                .publish_delivery_reply(
-                    workspace_id,
-                    parent_id,
-                    conv_id,
-                    &rendered,
-                    &outcome.matter_changes,
-                    message_id,
-                )
-                .map_err(|error| error.project_error())?;
-        }
-        Ok(())
+        Err(ProjectError::code("UPGRADE_REQUIRED"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2865,7 +2572,6 @@ impl NativeProjectHost {
         models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
-        allow_candidate_review_wake: bool,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
         // User-input priority preemption: skip wake turns if fresh user inputs await execution.
         if self.has_runnable_input(workspace_id)?
@@ -2881,20 +2587,17 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let matter_service = MatterService::new(&self.data_home);
-        let mut pending = self
+        let pending = self
             .supervisor
-            .prepare_coordination_wakes(workspace_id, now_ms)?;
-
-        // The compatibility inbox predates Matter. Its per-session hints must
-        // never carry a Matter Worker report into the parent Bot's main chat.
+            .coordination_wakes(workspace_id, Some(conv_id), now_ms)?;
         let mut root_batch = self.inbox.take_batch(workspace_id, now_ms, true);
-        if let Ok(changes) =
-            matter_service.admit_wake_sources(workspace_id, now_ms, &root_batch.events)
-        {
+        if let Ok(changes) = MatterService::new(&self.data_home).admit_wait_signals(
+            workspace_id,
+            now_ms,
+            &root_batch.events,
+        ) {
             self.publish_matter_changes(workspace_id, &changes);
         }
-        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
         let matter_targets: HashMap<_, String> = self
             .supervisor
             .workspace_matter_plans(workspace_id)
@@ -2910,92 +2613,24 @@ impl NativeProjectHost {
         let matter_target = |event: &Value| {
             crate::wake_envelope::wake_event_session_id(event).and_then(|id| matter_targets.get(id))
         };
-        // Queue admission records Matter wake sources durably. A held Matter
-        // still fences the compatibility inbox cursor until it can be retried.
-        if let Some(index) = root_batch.events.iter().position(|event| {
-            matter_target(event).is_some_and(|target| {
-                self.is_wake_held(
-                    &Self::thread_hold_key(workspace_id, conv_id, target),
-                    now_ms,
-                )
-            })
-        }) {
-            root_batch.events.truncate(index);
-            root_batch.through_seq = root_batch
-                .events
-                .last()
-                .and_then(|event| event["seq"].as_u64())
-                .unwrap_or_else(|| self.inbox.read_cursor(workspace_id).seq);
-        }
         let original_events = root_batch.events.len();
         root_batch.events.retain(|event| {
             matter_target(event).is_none() && event["payload"].get("workerEvent").is_none()
         });
         let filtered_presentation_hints = root_batch.events.len() < original_events;
-        let mut target = conv_id.to_owned();
-        let main_held = self.conversation_busy(conv_id) || self.is_wake_held(workspace_id, now_ms);
-        let main_work = pending
-            .iter()
-            .any(|event| event["targetConversationId"] == conv_id)
-            || !root_batch.events.is_empty()
-            || self.has_due_delivery(workspace_id, now_ms);
-        let review_slots_full =
-            self.active_candidate_review_count(workspace_id) >= MAX_CONCURRENT_CANDIDATE_REVIEWS;
-        if (!main_work || main_held)
-            && let Some(thread) = pending.iter().find_map(|event| {
-                let target = event["targetConversationId"].as_str()?;
-                if target == conv_id
-                    || self.is_candidate_review_active(workspace_id, target)
-                    || (crate::matter::is_candidate_review_wake(event)
-                        && (!allow_candidate_review_wake || review_slots_full))
-                    || self.conversation_busy(target)
-                    || self.is_wake_held(
-                        &Self::thread_hold_key(workspace_id, conv_id, target),
-                        now_ms,
-                    )
-                {
-                    return None;
-                }
-                Some(target)
-            })
-        {
-            target = thread.to_owned();
-        }
-        let matter_thread = target != conv_id;
-        let parent_id = conv_id;
-        if matter_thread
-            && pending.iter().any(|event| {
-                event["targetConversationId"] == target && event["matterOutboxId"].is_number()
-            })
-        {
-            self.ensure_matter_thread(workspace_id, &target)?;
-        }
-        let conv_id = target.as_str();
-        let global_main = !matter_thread
-            && self
-                .profiles
-                .read(workspace_id)
-                .is_some_and(|p| p.is_global());
-        let scope = (!matter_thread).then_some(if global_main { workspace_id } else { conv_id });
+        let global_main = self
+            .profiles
+            .read(workspace_id)
+            .is_some_and(|p| p.is_global());
+        let scope = Some(if global_main { workspace_id } else { conv_id });
         let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, scope)? else {
             return Ok(None);
         };
-        let mut coordination_events: Vec<_> = pending
+        let coordination_events: Vec<_> = pending
             .into_iter()
-            .filter(|event| {
-                event["targetConversationId"] == conv_id
-                    && (allow_candidate_review_wake
-                        || !matter_thread
-                        || !crate::matter::is_candidate_review_wake(event))
-            })
-            .take(if matter_thread { 4 } else { usize::MAX })
+            .filter(|event| event["targetConversationId"] == conv_id)
             .collect();
-        let hold_key = Self::thread_hold_key(workspace_id, parent_id, conv_id);
-        if matter_thread {
-            matter_service
-                .reconcile_wake_receipts(workspace_id, conv_id, &mut coordination_events)
-                .map_err(|error| error.project_error())?;
-        }
+        let hold_key = workspace_id.to_owned();
         if self.is_wake_held(&hold_key, now_ms) {
             self.supervisor.settle_coordination_wakes(
                 workspace_id,
@@ -3017,39 +2652,24 @@ impl NativeProjectHost {
             active: &self.active_wake_trials,
             workspace_id,
         };
-        let (batch, failed) = if matter_thread {
-            (
-                crate::inbox::InboxBatch {
-                    events: vec![],
-                    through_seq: self.inbox.read_cursor(workspace_id).seq,
-                    wait_ms: 0,
-                },
-                None,
-            )
-        } else {
-            let mut batch = root_batch;
-            let failed = self
-                .inbox
-                .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
-            (batch, failed)
-        };
+        let mut batch = root_batch;
+        let failed = self
+            .inbox
+            .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
         if batch.events.is_empty()
             && coordination_events.is_empty()
             && !self.has_due_delivery(workspace_id, now_ms)
         {
-            if !matter_thread && filtered_presentation_hints {
+            if filtered_presentation_hints {
                 self.inbox
                     .commit_batch(workspace_id, batch.through_seq, true)?;
             }
             return Ok(None);
         }
         let sessions = self.supervisor.list_sessions(workspace_id);
-        let mut ready = if matter_thread {
-            vec![]
-        } else {
-            self.reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
-                .due
-        };
+        let mut ready = self
+            .reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
+            .due;
         ready.retain(|session| !matter_targets.contains_key(&session.session_id));
         if let Some(failed) = failed.as_ref().filter(|failed| failed.retry_requested) {
             let pending = self
@@ -3164,8 +2784,7 @@ impl NativeProjectHost {
             conv_id,
             &mut events,
         )?;
-        if events.is_empty()
-            || (!matter_thread && failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
+        if events.is_empty() || (failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
             self.inbox
                 .commit_batch(workspace_id, batch.through_seq, true)?;
@@ -3176,23 +2795,8 @@ impl NativeProjectHost {
             .filter(|failed| failed.retry_requested)
             .map(|failed| failed.turn_id.as_str());
         let (model, verifier_model) = models;
-        let is_matter_candidate_review = allow_candidate_review_wake
-            && matter_thread
-            && events.iter().any(crate::matter::is_candidate_review_wake);
-        let candidate_permit = if is_matter_candidate_review {
-            let Some(permit) = self.try_claim_candidate_review(workspace_id, conv_id, cancel)
-            else {
-                return Ok(None);
-            };
-            Some(permit)
-        } else {
-            None
-        };
-        let (wake_cancel, preempted) = if let Some(permit) = &candidate_permit {
-            (permit.cancel.clone(), Arc::clone(&permit.preempted))
-        } else {
-            (cancel.child_token(), Arc::new(AtomicBool::new(false)))
-        };
+        let wake_cancel = cancel.child_token();
+        let preempted = Arc::new(AtomicBool::new(false));
         if let Ok(mut active) = self.active_wakes.lock() {
             active.insert(
                 workspace_id.to_owned(),
@@ -3234,23 +2838,9 @@ impl NativeProjectHost {
                             Some(err.code),
                         )?;
                     }
-                    self.record_matter_failure(workspace_id, &events, now_ms, err.code, None)
-                        .map_err(|error| error.project_error())?;
                     return Err(err);
                 }
             };
-        let candidate_review = matter_service
-            .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
-            .map_err(|err| err.project_error())?;
-        let review_changes: Vec<_> = events
-            .iter()
-            .filter_map(|event| {
-                let facts = &event["payload"]["candidateReview"];
-                Some(json!({"matterId":facts["candidate"]["matterId"].as_str()?,
-                        "revision":facts["matterRevision"].as_u64()?}))
-            })
-            .collect();
-        self.publish_matter_changes(workspace_id, &review_changes);
         let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
@@ -3274,7 +2864,6 @@ impl NativeProjectHost {
             &wake_cancel,
         ))
         .await;
-        drop(candidate_review);
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -3293,14 +2882,6 @@ impl NativeProjectHost {
                         &events,
                         Some(error.code),
                     )?;
-                    self.record_matter_failure(
-                        workspace_id,
-                        &events,
-                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                        error.code,
-                        None,
-                    )
-                    .map_err(|error| error.project_error())?;
                 }
                 return Err(error);
             }
@@ -3354,20 +2935,6 @@ impl NativeProjectHost {
                 .retry_coordination_wakes(workspace_id, conv_id, &events, failure)?;
         }
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
-        if matter_thread {
-            self.settle_matter_thread_wake_outcome(
-                &matter_service,
-                workspace_id,
-                parent_id,
-                conv_id,
-                &events,
-                &outcome,
-                &wake_cancel,
-                now_ms,
-            )
-            .await?;
-            return Ok(Some(outcome));
-        }
         if events.iter().any(|event| event["botWaitId"].is_string()) {
             crate::orchestration::services::event_waits::recovery::recheck(
                 &self.data_home,
@@ -3456,52 +3023,10 @@ impl NativeProjectHost {
     pub async fn tick_foreground_after_delivery(
         &self,
         workspace_id: &str,
-        models: (Option<&NativeModel>, Option<&NativeModel>),
-        worker_model_selection: Value,
-        cancel: &CancellationToken,
-        prepared: Option<PreparedInputDelivery>,
-    ) -> Result<ForegroundTickReport, ProjectError> {
-        self.tick_foreground_after_delivery_inner(
-            workspace_id,
-            models,
-            worker_model_selection,
-            cancel,
-            prepared,
-            true,
-        )
-        .await
-    }
-
-    /// Foreground tick variant for runtimes (such as `ProjectHostRuntime`) that dispatch
-    /// concurrent Matter candidate reviews off `workspace_lock`: skips synchronous candidate
-    /// review wakes inside the serialized foreground tick.
-    pub async fn tick_foreground_after_delivery_without_candidate_reviews(
-        &self,
-        workspace_id: &str,
-        models: (Option<&NativeModel>, Option<&NativeModel>),
-        worker_model_selection: Value,
-        cancel: &CancellationToken,
-        prepared: Option<PreparedInputDelivery>,
-    ) -> Result<ForegroundTickReport, ProjectError> {
-        self.tick_foreground_after_delivery_inner(
-            workspace_id,
-            models,
-            worker_model_selection,
-            cancel,
-            prepared,
-            false,
-        )
-        .await
-    }
-
-    async fn tick_foreground_after_delivery_inner(
-        &self,
-        workspace_id: &str,
         (model, verifier_model): (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
         prepared: Option<PreparedInputDelivery>,
-        allow_candidate_review_wake: bool,
     ) -> Result<ForegroundTickReport, ProjectError> {
         let Some((conv_id, ws_path, mut report, stopped)) = self
             .run_user_input_phase(
@@ -3553,7 +3078,6 @@ impl NativeProjectHost {
                 (model, verifier_model),
                 worker_model_selection,
                 cancel,
-                allow_candidate_review_wake,
             )
             .await?
         {
@@ -3791,7 +3315,6 @@ impl NativeProjectHost {
                 (Some(model), None),
                 worker_model_selection,
                 cancel,
-                true,
             )
             .await?
         {
@@ -5430,21 +4953,22 @@ impl NativeProjectHost {
         self.submit_locked_conversation_input(req, conversation, binding, probe_external)
     }
 
-    pub(crate) fn ensure_matter_thread(
+    #[cfg(test)]
+    pub(crate) fn assert_no_physical_task(
         &self,
         workspace: &str,
         id: &str,
     ) -> Result<(), ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let parent = profile
-            .agent_conversation_id
-            .as_deref()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        MatterService::new(&self.data_home).ensure_thread(workspace, id, parent)
+        MatterService::new(&self.data_home)
+            .safe_item(workspace, id)
+            .map_err(|_| ProjectError::code("MATTER_NOT_AVAILABLE"))?;
+        assert!(
+            peer_store::ConversationStore::new(&self.data_home)
+                .read_metadata(id)?
+                .metadata
+                .is_none()
+        );
+        Ok(())
     }
 
     pub fn act_handoff_card(&self, request: &crate::acceptance::HandoffCardRequest) -> Value {
@@ -5657,30 +5181,64 @@ impl NativeProjectHost {
         Ok(projected)
     }
 
-    /// Release only the target Matter thread after the durable claim succeeds.
     pub fn retry_finalization(
         &self,
         scope: &str,
         id: &str,
         request: &Value,
     ) -> Result<peer_store::matter::MatterCommit, crate::matter::MatterError> {
-        let target = crate::matter::ConversationThreadTarget::Matter(id.to_owned());
-        let commit = self
-            .inputs
-            .with_thread_snapshot(scope, &target, |queue| {
-                let service = MatterService::new(&self.data_home);
-                if queue.pending_for(&target).next().is_some() {
-                    return Ok(service.pending_input_conflict(scope, id));
-                }
-                Ok(service.retry_finalization(scope, id, request))
-            })
-            .map_err(crate::matter::MatterError::RuntimeRejected)??;
-        if !commit.replay {
-            self.runner
-                .reset_circuit_breaker_for_thread(scope, Some(id));
-            self.clear_failure_hold(&format!("{scope}/matter/{id}"));
+        use crate::{
+            matter::MatterError,
+            vnext::{actions, projection::Main},
+        };
+        let reject = || MatterError::Rejected("UPGRADE_REQUIRED");
+        let bot = self
+            .profiles
+            .read(scope)
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+            .ok_or_else(reject)?;
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+            .map_err(|_| MatterError::Rejected("MATTER_UNAVAILABLE"))?;
+        let logical = k
+            .logical_for_bot(scope, &bot)
+            .map_err(|_| reject())?
+            .ok_or_else(reject)?;
+        let action = request["actionId"].as_str().ok_or_else(reject)?;
+        let run = MatterService::new(&self.data_home).get(scope, id, &Default::default())?["runs"]
+            [0]
+        .clone();
+        if run["finalizationState"]["actionId"] != action {
+            return Err(MatterError::Rejected("VERSION_CONFLICT"));
         }
-        Ok(commit)
+        let q = actions::Command {
+            workspace_id: scope.to_owned(),
+            bot_id: bot.clone(),
+            logical_conversation_id: logical.clone(),
+            action_id: action.to_owned(),
+            operation_id: request["operationId"]
+                .as_str()
+                .ok_or_else(reject)?
+                .to_owned(),
+            expected_version: request["expectedVersion"].as_i64().ok_or_else(reject)?,
+            answers: None,
+        };
+        let reply = actions::execute(
+            self,
+            &mut k,
+            Main {
+                workspace: scope,
+                bot: &bot,
+                logical: &logical,
+            },
+            "retry_finalization",
+            &q,
+        )
+        .map_err(|_| MatterError::Rejected("VERSION_CONFLICT"))?;
+        Ok(peer_store::matter::MatterCommit {
+            receipt: json!({"ok":true,"matterId":id,"claimed":true,"receipt":reply}),
+            replay: false,
+        })
     }
     /// Retry a stopped/failed Bot turn by clearing its circuit breaker and
     /// requeuing its inputs or marking its existing durable wake batch.
@@ -5695,15 +5253,6 @@ impl NativeProjectHost {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
         self.require_held_or_acquire_lease(workspace_id)?;
-        if let Some((id, wake)) = MatterService::new(&self.data_home)
-            .failed_card(workspace_id, trimmed)
-            .map_err(|e| e.project_error())?
-        {
-            return self
-                .retry_finalization(workspace_id, &id, &wake)
-                .map(|c| c.receipt)
-                .map_err(|e| e.project_error());
-        }
         if let Some(conv_id) = profile.agent_conversation_id.as_deref()
             && self
                 .inbox
@@ -6828,7 +6377,6 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
-                true,
             )
             .await
             .unwrap_err();
@@ -6849,7 +6397,6 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
-                true,
             )
             .await
             .unwrap()
@@ -6867,7 +6414,6 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
-                true,
             )
             .await
             .unwrap_err();
@@ -6890,7 +6436,6 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
-                true,
             )
             .await
             .unwrap_err();

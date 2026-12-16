@@ -4,7 +4,7 @@ impl MatterRead<'_> {
         let record: Option<(String, String)> = self
             .db
             .query_row(
-                "SELECT contract,digest FROM matter_contracts WHERE scope=? AND run_id=?",
+                "SELECT contract_json,contract_digest FROM run_documents WHERE scope=?1 AND (run_id=?2 OR session_id=?2) ORDER BY (run_id=?2) DESC,epoch DESC,attempt_no DESC LIMIT 1",
                 params![self.scope, run],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -48,7 +48,7 @@ impl MatterRead<'_> {
     }
 
     pub fn pending_handoffs(&self) -> MatterStoreResult<Vec<Value>> {
-        let mut stmt=self.db.prepare("SELECT json_extract(document,'$.pendingHandoff.request') FROM matters WHERE scope=? AND json_type(document,'$.pendingHandoff')='object'")?;
+        let mut stmt=self.db.prepare("SELECT json_extract(document,'$.pendingHandoff.request') FROM matter_documents WHERE scope=? AND json_type(document,'$.pendingHandoff')='object'")?;
         documents(stmt.query_map([self.scope], |row| row.get(0))?)
     }
 
@@ -97,22 +97,6 @@ impl MatterWrite<'_> {
             "INSERT OR IGNORE INTO matter_reply_repairs VALUES(?,?)",
             params![self.scope, turn],
         )? == 1)
-    }
-    pub fn freeze_contract(&self, run: &str, contract: &Value) -> MatterStoreResult<()> {
-        let body = encode(contract)?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO matter_contracts VALUES(?,?,?,?)",
-            params![
-                self.scope,
-                run,
-                body,
-                format!("{:x}", Sha256::digest(body.as_bytes()))
-            ],
-        )?;
-        if self.execution_contract(run)?.as_ref() != Some(contract) {
-            return Err(MatterStoreError::Unavailable);
-        }
-        Ok(())
     }
     pub fn advance_successor(
         &self,

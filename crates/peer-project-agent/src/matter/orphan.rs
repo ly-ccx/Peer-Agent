@@ -59,7 +59,7 @@ fn blocker(
     {
         return Ok(Some("waiting"));
     }
-    if read.has_other_wake(id)? {
+    if read.has_pending_task_mail(id)? {
         return Ok(Some("wake_in_flight"));
     }
     Ok(None)
@@ -232,7 +232,7 @@ fn inspect(
         created_at: super::now(),
     };
     tx.activity(id, &mut activity)?;
-    tx.enqueue(id, &activity.activity_id, "wake_matter_thread", &payload)?;
+    tx.notify_task(id, &activity.activity_id, &payload)?;
     bump(&mut doc, false);
     tx.replace(id, versions, &doc)?;
     if admission() != Some(true) {

@@ -169,3 +169,8 @@ CREATE TABLE finalization_failures(
  result_id TEXT NOT NULL REFERENCES matter_results, version INTEGER NOT NULL,
  error_json TEXT NOT NULL CHECK(json_valid(error_json)), recorded_at INTEGER NOT NULL,
  PRIMARY KEY(result_id,version)) STRICT;
+CREATE TABLE execution_requests(
+ scope TEXT NOT NULL,principal TEXT NOT NULL DEFAULT 'matter-execution' CHECK(principal='matter-execution'),
+ operation_id TEXT NOT NULL,request_json TEXT NOT NULL CHECK(json_valid(request_json)),
+ PRIMARY KEY(scope,operation_id),FOREIGN KEY(scope,principal,operation_id)
+ REFERENCES control_operations(scope,principal,operation_id) ON DELETE CASCADE) STRICT;

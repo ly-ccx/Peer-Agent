@@ -379,7 +379,6 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &CancellationToken::new(),
-                true,
             )
             .await
             .unwrap();

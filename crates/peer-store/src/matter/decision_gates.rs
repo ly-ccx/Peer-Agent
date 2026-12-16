@@ -80,16 +80,18 @@ impl MatterRead<'_> {
     }
 
     pub fn orphan_run_block(&self, id: &str) -> MatterStoreResult<Option<String>> {
-        Ok(self.db.query_row("SELECT CASE WHEN state IN ('unknown','stopping') OR json_extract(document,'$.hostStatus')='awaiting_outcome' THEN 'unknown_stop' ELSE 'active_run' END AS reason
-          FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND
-          (state NOT IN ('completed','cancelled','failed','succeeded','settled','stopped','accepted','rejected','superseded')
-           OR json_extract(document,'$.hostStatus') IN ('queued','preparing','running','finishing','verifying','awaiting_outcome','awaiting_approval','waiting_user'))
+        Ok(self.db.query_row("SELECT CASE WHEN state IN ('effect_unknown','stopping') THEN 'unknown_stop' ELSE 'active_run' END AS reason
+          FROM run_documents WHERE scope=?1 AND matter_id=?2 AND state!='settled'
           ORDER BY reason DESC LIMIT 1",params![self.scope,id],|r|r.get(0)).optional()?)
     }
-
-    pub fn has_other_wake(&self, id: &str) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM matter_outbox JOIN matters USING(matter_id)
-        WHERE scope=?1 AND matter_id=?2 AND kind='wake_matter_thread' AND state IN ('pending','dispatched') AND json_extract(payload_json,'$.wakeKind') IS NOT 'matter_orphaned_in_progress')",params![self.scope,id],|r|r.get(0))?)
+    pub fn has_pending_task_mail(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM worker_mailbox b JOIN matter_documents m USING(matter_id)
+         WHERE m.scope=? AND m.matter_id=? AND b.state IN ('pending','leased','unknown')",
+            )?
+            .exists(params![self.scope, id])?)
     }
 }
 
@@ -221,6 +223,7 @@ mod tests {
             Err(MatterStoreError::Schema { .. })
         ));
         let tx = MatterWrite {
+            fence: None,
             read: read("ws", 8),
             hook: None,
         };
@@ -282,6 +285,7 @@ mod tests {
             if version >= 1 {
                 db.execute_batch(include_str!("schema.sql"))?;
                 let tx = MatterWrite {
+                    fence: None,
                     read: MatterRead {
                         db: &db,
                         scope: "ws",

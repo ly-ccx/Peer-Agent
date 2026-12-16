@@ -968,11 +968,7 @@ impl MatterRead<'_> {
 
     pub fn outbox(&self, limit: u32) -> MatterStoreResult<Vec<OutboxIntent>> {
         let mut stmt = self.db.prepare(
-            "SELECT id,matter_id,activity_id,kind,state,payload_json FROM (
-                SELECT o.*, row_number() OVER (PARTITION BY o.kind ORDER BY o.state='unknown',o.id) AS position
-                FROM matter_outbox o JOIN matters m USING (matter_id)
-                WHERE m.scope=?1 AND o.state<>'settled'
-             ) ORDER BY state='unknown', position, id LIMIT ?2",
+            "SELECT id,matter_id,activity_id,kind,state,payload_json FROM execution_intents WHERE scope=?1 AND state!='settled' ORDER BY state='unknown',id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![self.scope, limit.min(100)], |r| {
             Ok((
@@ -1088,8 +1084,7 @@ impl MatterRead<'_> {
         activity: &str,
     ) -> MatterStoreResult<Option<OutboxIntent>> {
         let row: Option<(i64, String, String)> = self.db.query_row(
-            "SELECT o.id,o.state,o.payload_json FROM matter_outbox o JOIN matters m USING(matter_id)
-             WHERE m.scope=?1 AND m.matter_id=?2 AND o.activity_id=?3 AND o.kind='dispatch_run'",
+            "SELECT o.id,o.state,o.payload_json FROM execution_intents o WHERE o.scope=?1 AND o.matter_id=?2 AND o.activity_id=?3 AND o.kind='dispatch_run'",
             params![self.scope,matter,activity], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         ).optional()?;
         row.map(|(id, state, payload)| {
@@ -1107,8 +1102,7 @@ impl MatterRead<'_> {
 
     pub fn has_dispatch_intent(&self, id: &str) -> MatterStoreResult<bool> {
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM matter_outbox o JOIN matters m USING(matter_id)
-             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind='dispatch_run' AND o.state<>'settled')",
+            "SELECT EXISTS(SELECT 1 FROM execution_intents o WHERE o.scope=?1 AND o.matter_id=?2 AND o.kind='dispatch_run' AND o.state<>'settled')",
             params![self.scope, id],
             |r| r.get(0),
         )?)
@@ -1166,6 +1160,7 @@ fn documents(
 
 /// Restricted transaction methods keep scope, sequence and CAS in the store.
 pub struct MatterWrite<'a> {
+    fence: Option<v10::Fence<'a>>,
     hook: Option<RevisionHook>,
     read: MatterRead<'a>,
 }
@@ -1425,11 +1420,19 @@ impl MatterWrite<'_> {
         expected: &str,
         state: &str,
     ) -> MatterStoreResult<bool> {
-        Ok(self.db.execute(
-            "UPDATE matter_outbox SET state=?1 WHERE id=?2 AND state=?3
-            AND matter_id IN (SELECT matter_id FROM matters WHERE scope=?4)",
-            params![state, id, expected, self.scope],
-        )? == 1)
+        // Admission becomes unknown before launching the external effect.
+        // Only its matching host receipt can commit a reserved operation.
+        let (from, to) = match (expected, state) {
+            ("pending", "dispatched" | "unknown") => ("pending", "unknown"),
+            ("dispatched", "unknown") => ("unknown", "unknown"),
+            ("dispatched" | "unknown", "settled") => ("unknown", "committed"),
+            ("pending", "settled") => ("pending", "committed"),
+            _ => return Err(MatterStoreError::Invalid),
+        };
+        Ok(self.db.execute("UPDATE control_operations SET state=?1,updated_at_ms=?2,
+            receipt_json=CASE WHEN ?1='committed' THEN json_object('activityId',operation_id,'matterId',subject_id) ELSE NULL END
+            WHERE rowid=?3 AND scope=?4 AND state=?5 AND principal='matter-execution' AND subject_id IN (SELECT matter_id FROM matter_documents WHERE scope=?4)",
+            params![to,chrono::Utc::now().timestamp_millis(),id,self.scope,from])?==1)
     }
 }
 
@@ -1465,6 +1468,7 @@ mod tests {
             db.execute_batch("CREATE TEMP VIEW matter_documents AS SELECT * FROM main.matters")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&MatterWrite {
+                fence: None,
                 read: MatterRead {
                     scope,
                     db: &tx,

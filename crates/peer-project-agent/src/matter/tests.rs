@@ -35,6 +35,7 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
         let service = MatterService::new(home.path());
         let host = NativeProjectHost::new(home.path(), "before-restart", Some(1)).unwrap();
         let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+        host.ensure_lease(&entry.workspace_id).unwrap();
         let scope = &entry.workspace_id;
         let created = service.create_user(scope, "create", brief()).unwrap();
         let matter = created.receipt["matterId"].as_str().unwrap();
@@ -159,7 +160,7 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
 #[test]
 fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-test");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "matter-test";
     let created = service.create_user(scope, "create", brief()).unwrap();
@@ -296,7 +297,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     };
 
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-candidate");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "matter-candidate";
     let created = service.create_user(scope, "create", brief()).unwrap();
@@ -457,7 +458,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
 #[test]
 fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "legacy-matter");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "legacy-matter";
     let at = now();
@@ -508,7 +509,7 @@ fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
 #[test]
 fn matter_read_export_and_recovery_fence_revoked_and_erased_memory() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-memory");
     let db = crate::memory::migration::open_memory_governance(home.path()).unwrap();
     let scope = "matter-memory";
     let reference = MemoryRef {
@@ -576,7 +577,7 @@ fn matter_read_export_and_recovery_fence_revoked_and_erased_memory() {
 #[test]
 fn matter_model_tools_cannot_switch_a_frozen_target_by_reading() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-tools");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "matter-tools";
     let a = service.create_user(scope, "a", brief()).unwrap();
@@ -713,7 +714,7 @@ fn create_brief_args(title: &str, goal: &str) -> Value {
 #[test]
 fn main_bot_reuses_an_active_matter_with_the_same_title_and_goal() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-dedup");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "matter-dedup";
     let mut state = bot_turn(scope);
@@ -766,7 +767,7 @@ fn main_bot_reuses_an_active_matter_with_the_same_title_and_goal() {
 #[test]
 fn main_bot_can_cancel_only_a_never_started_empty_draft() {
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), "matter-empty-cancel");
     let supervisor = SessionSupervisor::new(home.path(), None);
     let scope = "matter-empty-cancel";
     let mut state = bot_turn(scope);
@@ -815,6 +816,7 @@ fn main_bot_can_cancel_only_a_never_started_empty_draft() {
 
     let mut started = bot_turn("matter-started-cancel");
     let scope = "matter-started-cancel";
+    let service = MatterService::fixture(home.path(), scope);
     let created = service
         .execute_tool(
             &supervisor,
@@ -884,6 +886,7 @@ fn lifecycle_projection_and_long_report_page_without_loss() {
     let service = MatterService::new(home.path());
     let host = crate::NativeProjectHost::new(home.path(), "lifecycle", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    host.ensure_lease(&entry.workspace_id).unwrap();
     let created = service
         .create_user(&entry.workspace_id, "create-life", brief())
         .unwrap();
@@ -932,6 +935,7 @@ fn record_worker_delivery_registers_report_and_diff_sha256() {
     let service = MatterService::new(home.path());
     let host = crate::NativeProjectHost::new(home.path(), "artifacts", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    host.ensure_lease(&entry.workspace_id).unwrap();
     let created = service
         .create_user(&entry.workspace_id, "create-art", brief())
         .unwrap();
@@ -1011,6 +1015,7 @@ fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
     let service = MatterService::new(home.path());
     let host = crate::NativeProjectHost::new(home.path(), "cancel-blank", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    host.ensure_lease(&entry.workspace_id).unwrap();
     let scope = entry.workspace_id.as_str();
     let open = |operation: &str| {
         let created = service.create_user(scope, operation, brief()).unwrap();
@@ -1150,6 +1155,7 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
     let service = MatterService::new(home.path());
     let host = crate::NativeProjectHost::new(home.path(), "delivery-gap", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    host.ensure_lease(&entry.workspace_id).unwrap();
     let created = service
         .create_user(&entry.workspace_id, "create-gap", brief())
         .unwrap();
@@ -1195,7 +1201,7 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
 fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
     let home = tempfile::tempdir().unwrap();
     let scope = "matter-vf-projection";
-    let service = MatterService::new(home.path());
+    let service = MatterService::fixture(home.path(), scope);
     let supervisor = crate::SessionSupervisor::new(home.path(), None);
 
     let failed_matter = service

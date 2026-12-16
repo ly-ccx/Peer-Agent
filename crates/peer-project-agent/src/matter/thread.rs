@@ -1,6 +1,5 @@
 use super::*;
-use crate::ProjectError;
-use peer_store::{ConversationStore, NewProjectConversation, StoreError};
+use peer_store::ConversationStore;
 
 impl MatterService {
     pub(super) fn verified_origin(&self, scope: &str, chat: &str, source: &str) -> Option<String> {
@@ -17,52 +16,6 @@ impl MatterService {
             .iter()
             .any(|row| row["id"] == source && row["role"] == "user" && row["kind"] == "user_input")
             .then(|| chat.to_owned())
-    }
-
-    pub(crate) fn ensure_thread(
-        &self,
-        scope: &str,
-        id: &str,
-        parent: &str,
-    ) -> std::result::Result<(), ProjectError> {
-        self.safe_item(scope, id)
-            .map_err(|_| ProjectError::code("MATTER_NOT_AVAILABLE"))?;
-        let conversations = ConversationStore::new(&self.home);
-        let read = || {
-            let meta = conversations.read_metadata(id)?.metadata;
-            if let Some(meta) = meta {
-                if meta["role"] != "matter_thread"
-                    || meta["workspaceId"] != scope
-                    || meta["parentConversationId"] != parent
-                {
-                    return Err(ProjectError::code("MATTER_THREAD_CONFLICT"));
-                }
-                return Ok(true);
-            }
-            Ok(false)
-        };
-        if read()? {
-            return Ok(());
-        }
-        // The generic title keeps Matter brief text out of the conversation index.
-        match conversations.create_project_conversation(
-            &NewProjectConversation {
-                id: Some(id),
-                title: "Matter thread",
-                workspace_id: scope,
-                workspace_path: None,
-                role: "matter_thread",
-                parent_conversation_id: Some(parent),
-                mode: "project_agent",
-                created_at: &now(),
-            },
-            None,
-            None,
-        ) {
-            Ok(_) => Ok(()),
-            Err(StoreError::VersionChanged) if read()? => Ok(()),
-            Err(e) => Err(e.into()),
-        }
     }
 
     pub fn thread_history(

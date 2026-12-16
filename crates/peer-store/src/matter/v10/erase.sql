@@ -29,7 +29,7 @@ DELETE FROM matter_orphan_epochs WHERE scope=?;
 DELETE FROM matter_successors WHERE scope=?;
 DELETE FROM matter_dispatch_slots WHERE scope=?;
 DELETE FROM matter_delivery_candidates WHERE scope=?;
-DELETE FROM control_operations WHERE scope=? AND NOT (method IN ('project.wait.create','project.wait.cancel') AND EXISTS(
+DELETE FROM control_operations WHERE scope=? AND method NOT IN ('bus.send','bus.reply','host_lease_request','host_lease_release','bus_broadcast') AND NOT (method IN ('project.wait.create','project.wait.cancel') AND EXISTS(
  SELECT 1 FROM event_waits w WHERE w.scope=control_operations.scope AND w.wait_id=control_operations.subject_id AND w.matter_id IS NULL));
 DELETE FROM matter_idempotency WHERE scope=?;
 DELETE FROM matter_numbers WHERE scope=?;

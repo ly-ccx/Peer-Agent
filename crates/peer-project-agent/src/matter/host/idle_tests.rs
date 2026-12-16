@@ -103,7 +103,7 @@ fn idle_matter_scale() {
             &host.supervisor().projected_delegated_summaries()
         ));
         let id = &ids[0];
-        host.ensure_matter_thread(scope, id).unwrap();
+        host.assert_no_physical_task(scope, id).unwrap();
         let at = "2026-12-01T00:00:00Z";
         ConversationStore::new(home.path()).append_message_idempotent(id,
             &json!({"id":"late-reply","kind":"agent_reply","role":"assistant","createdAt":at,"content":"done"}),at,None).unwrap();

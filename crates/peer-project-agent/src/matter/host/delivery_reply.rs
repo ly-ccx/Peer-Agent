@@ -296,7 +296,7 @@ mod tests {
                 })
                 .unwrap();
             self.host
-                .ensure_matter_thread(&self.scope, &matter_id)
+                .assert_no_physical_task(&self.scope, &matter_id)
                 .unwrap();
             let mut events = self.service.wake_events(&self.scope).unwrap();
             events.retain(|e| e["targetConversationId"] == matter_id);
@@ -466,7 +466,7 @@ mod tests {
                     | "awaiting_confirmation"
             ) {
                 assert!(
-                    f.service
+                    f.host
                         .retry_finalization(&f.scope, &id, &request)
                         .unwrap()
                         .replay,
@@ -534,7 +534,7 @@ mod tests {
                     .unwrap(),
             }
             assert!(
-                f.service
+                f.host
                     .retry_finalization(&f.scope, &id, wake)
                     .unwrap()
                     .replay,
@@ -1194,86 +1194,5 @@ mod tests {
                     && i["payload"]["verificationReceiptId"] == card["cardId"]),
             "{items}"
         );
-    }
-
-    #[test]
-    fn legacy_verification_silent_crash_replay_late_reply_and_foreign_origin() {
-        for foreign in [false, true] {
-            let fx = Fixture::new();
-            let home = fx._home.path();
-            let scope = &fx.scope;
-            let other = tempfile::tempdir().unwrap();
-            let (_, bot) = fx.host.bind_workspace(other.path(), Some("Other")).unwrap();
-            let other_main = bot.agent_conversation_id.unwrap();
-            let origin = if foreign { &other_main } else { &fx.main };
-            let (id, _, events) =
-                fx.seed_candidate("legacy", "session", "2026-12-14T04:00:00.000Z");
-            let plans = home.join("goal-plans");
-            std::fs::create_dir_all(&plans).unwrap();
-            std::fs::write(plans.join("legacy.json"), json!({
-                "planId":"legacy","delegationOrigin":{"workspaceId":scope,"sessionId":"session",
-                "followUpEpoch":0,"matterId":id,"matterBriefRevision":1,"parentConversationId":origin}
-            }).to_string()).unwrap();
-            let service = &fx.service;
-            service
-                .store
-                .write(scope, |tx| -> Result<()> {
-                    let mut doc = tx.get(&id)?;
-                    doc["candidateReview"] = Value::Null;
-                    tx.replace(&id, current_versions(&doc), &doc)?;
-                    let mut run = tx.run(&id, "session", 0)?;
-                    run["hostStatus"] = json!("verification_failed");
-                    run["planId"] = json!("legacy");
-                    tx.link_run(&id, "session", 0, &run)?;
-                    Ok(())
-                })
-                .unwrap();
-            let append = |key: &str, content: &str| {
-                let at = now();
-                let row = json!({"id":key,"turnId":key,"kind":"agent_reply","role":"assistant",
-                    "content":content,"createdAt":at,"meta":{"matterWakeEventIds":[events[0]["eventId"]]}});
-                fx.host
-                    .conversations()
-                    .append_message_idempotent(&id, &row, &at, None)
-                    .unwrap();
-            };
-            append("reply-quiet", "NO_REPLY");
-            service.settle_wakes(scope, &events).unwrap();
-            let intent = service
-                .read(scope, |r| {
-                    Ok(r.unwrap().verification_notifications(0, 1)?)
-                })
-                .unwrap()
-                .remove(0);
-            // Deliberately lose the acknowledgement after appending the card.
-            let change = service
-                .publish_verification(scope, &intent, &mut Value::Null)
-                .unwrap();
-            assert_eq!(change.is_some(), !foreign);
-            let restarted = MatterService::new(home);
-            restarted
-                .publish_verification_notices(scope, &mut vec![])
-                .unwrap();
-            assert!(fx.messages(&other_main).is_empty());
-            let rows = fx.messages(&fx.main);
-            if foreign {
-                assert!(rows.is_empty());
-                continue;
-            }
-            assert_eq!(rows.len(), 1);
-            let card = &rows[0]["cards"][0];
-            assert!(card["summary"].is_null() && card["replyMessageId"].is_null());
-            append("reply-late", "Review the original commits.");
-            let link = restarted
-                .read(scope, |r| {
-                    let r = r.unwrap();
-                    Ok(finalization::verification_reply(home, r, &r.get(&id)?))
-                })
-                .unwrap()
-                .unwrap();
-            assert_eq!(link["verificationReceiptId"], card["cardId"]);
-            assert_eq!(link["replyMessageId"], "reply-late", "{link}");
-            assert_eq!(fx.messages(&fx.main).len(), 1);
-        }
     }
 }

@@ -373,7 +373,7 @@ impl MatterService {
                         "state":"requested", "targetRevision":expected.brief_revision,
                     }),
                 )?;
-                tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
+                tx.request_dispatch(id, &activity.activity_id, &json!({
                     "briefRevision":expected.brief_revision, "executionMode":execution_mode,
                     "operationId":operation, "executionContract":frozen,
                     "runtimeHandoff":{

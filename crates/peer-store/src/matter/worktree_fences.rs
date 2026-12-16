@@ -310,6 +310,7 @@ mod tests {
     use super::*;
     fn fixture(db: &Connection) -> MatterWrite<'_> {
         MatterWrite {
+            fence: None,
             read: MatterRead {
                 db,
                 scope: "ws",

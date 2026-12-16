@@ -11,7 +11,6 @@ mod delivery_reply;
 mod failure_receipt;
 #[cfg(test)]
 mod idle_tests;
-mod verification;
 
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
@@ -433,8 +432,7 @@ impl MatterService {
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
                     || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?
-                    || !read.verification_notifications(now_ms, 1)?.is_empty()),
+                    || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -463,8 +461,7 @@ impl MatterService {
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
                     || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?
-                    || !read.verification_notifications(now_ms, 1)?.is_empty()),
+                    || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -592,7 +589,7 @@ impl MatterService {
         let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
         self.reconcile_active_activity(supervisor, scope, None)?;
         let initial = changed.len();
-        self.publish_verification_notices(scope, &mut changed)?;
+
         let mut dirty = HashSet::new();
         runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;
         let intents = self.outbox(scope)?;
@@ -1154,10 +1151,9 @@ impl MatterService {
                     } else {
                         "matter_run_gate_settled"
                     };
-                    tx.enqueue(
+                    tx.notify_task(
                         id,
                         &updated.activity_id,
-                        "wake_matter_thread",
                         &json!({
                             "sessionId":summary.session_id, "followUpEpoch":epoch,
                             "status":summary.status,
@@ -1285,10 +1281,9 @@ impl MatterService {
                 });
                 let activity = op.record(tx, &doc, "status_changed", "", payload.clone())?;
                 if require_active(&doc).is_ok() {
-                    tx.enqueue(
+                    tx.notify_task(
                         matter_id,
                         &activity.activity_id,
-                        "wake_matter_thread",
                         &json!({
                             "sessionId": session_id,
                             "followUpEpoch": epoch,
@@ -1482,7 +1477,7 @@ impl MatterService {
                                         | "needs_owner_decision"
                                 )
                             )
-                            || super::finalization::has_reply(&self.home, target, id, &run)?
+                            || run["replyMessageId"].is_string()
                         {
                             observed.insert(id.to_owned());
                         } else {
@@ -1832,13 +1827,13 @@ impl MatterService {
         }
     }
 
-    pub(crate) fn admit_wake_sources(
+    pub(crate) fn admit_wait_signals(
         &self,
         scope: &str,
         now_ms: i64,
         events: &[Value],
     ) -> Result<Vec<Value>> {
-        let mut changes = self.record_source_wake(scope, "timer", &now_ms.to_string(), None)?;
+        let mut changes = self.record_wait_signal(scope, "timer", &now_ms.to_string(), None)?;
         for event in events {
             if event["kind"] != "objective_signal" || event["workspaceId"] != scope {
                 continue;
@@ -1849,7 +1844,7 @@ impl MatterService {
                 continue;
             };
             for kind in ["objective_watch", "pr_ci_watch"] {
-                changes.extend(self.record_source_wake(
+                changes.extend(self.record_wait_signal(
                     scope,
                     kind,
                     &format!("{objective}:{watch}"),
@@ -1860,7 +1855,7 @@ impl MatterService {
         Ok(changes)
     }
 
-    fn record_source_wake(
+    fn record_wait_signal(
         &self,
         scope: &str,
         kind: &str,
@@ -1904,7 +1899,7 @@ impl MatterService {
                         "",
                         json!({"wakeSource":due_source,"eventId":event_id}),
                     )?;
-                    tx.enqueue(id,&activity.activity_id,"wake_matter_thread",&json!({
+                    tx.notify_task(id, &activity.activity_id, &json!({
                     "wakeKind":"matter_wait_source","source":due_source,"hostEventId":event_id,
                 }))?;
                     bump(&mut doc, true);
@@ -2174,182 +2169,6 @@ mod fair_delivery_tests {
         assert_eq!(after_pump["runs"][0]["state"], "unknown");
         assert_eq!(after_pump["runs"][0]["hostStatus"], "interrupted");
         assert_eq!(after_pump["runs"][0]["endedAt"], ended_at);
-    }
-
-    #[test]
-    fn wake_matter_thread_outbox_uses_bounded_backoff_and_stops_after_exhaustion() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, _profile) = host
-            .bind_workspace(workspace.path(), Some("BackoffBot"))
-            .unwrap();
-        let scope = &entry.workspace_id;
-        let service = MatterService::new(home.path());
-        let opened = service
-            .create_user(
-                scope,
-                "create-backoff",
-                Brief {
-                    title: "Bounded wake backoff".into(),
-                    goal: "Stop infinite wake storms".into(),
-                    constraints: vec![],
-                    done_means: DoneMeans::Text("Back off 15s -> 60s -> exhausted".into()),
-                },
-            )
-            .unwrap();
-        let matter = matter_id(&opened.receipt).unwrap();
-        let at = "2026-12-10T02:00:00.000Z";
-        service
-            .store
-            .write(scope, |tx| -> Result<()> {
-                tx.activity(
-                    matter,
-                    &mut peer_store::matter::Activity {
-                        activity_id: "act-wake-1".into(),
-                        seq: 0,
-                        kind: "status_changed".into(),
-                        actor_kind: "host".into(),
-                        body: String::new(),
-                        payload: json!({}),
-                        operation_id: "op-wake-1".into(),
-                        created_at: at.into(),
-                    },
-                )?;
-                tx.enqueue(
-                    matter,
-                    "act-wake-1",
-                    "wake_matter_thread",
-                    &json!({"sessionId":"sess-1","wakeKind":"session_ended","followUpEpoch":0,"resultRevision":"rev","status":"result_ready"}),
-                )?;
-                tx.link_run(matter, "sess-1", 0, &json!({
-                    "sessionId":"sess-1","role":"worker","executionMode":"write","state":"settled",
-                    "hostStatus":"verification_failed","followUpEpoch":0,"resultRevision":"rev",
-                    "briefRevision":tx.get(matter)?["briefRevision"],"updatedAt":at,
-                    "verificationV2":{"delivery_validity":"valid","deterministic_gate":{
-                        "state":"blocked","codes":["no_code_changes"]
-                    }}
-                }))?;
-                Ok(())
-            })
-            .unwrap();
-
-        let t0 = 1_765_332_000_000_i64;
-        // Attempt 0: immediately due.
-        assert!(service.has_work_at(scope, t0));
-        let due0 = service.wake_events_at(scope, t0).unwrap();
-        assert_eq!(due0.len(), 1);
-
-        // Failure 1 -> 15s backoff.
-        assert_eq!(
-            service
-                .record_wake_failure(scope, &due0, t0, "model_unavailable")
-                .unwrap(),
-            1
-        );
-        assert!(!service.has_work_at(scope, t0 + 14_999));
-        assert!(
-            service
-                .wake_events_at(scope, t0 + 14_999)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(service.has_work_at(scope, t0 + 15_000));
-        let due1 = service.wake_events_at(scope, t0 + 15_000).unwrap();
-        assert_eq!(due1.len(), 1);
-
-        // Failure 2 -> 60s backoff.
-        let t1 = t0 + 15_000;
-        assert_eq!(
-            service
-                .record_wake_failure(scope, &due1, t1, "model_unavailable")
-                .unwrap(),
-            1
-        );
-        assert!(!service.has_work_at(scope, t1 + 59_999));
-        assert!(
-            service
-                .wake_events_at(scope, t1 + 59_999)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(service.has_work_at(scope, t1 + 60_000));
-        let due2 = service.wake_events_at(scope, t1 + 60_000).unwrap();
-        assert_eq!(due2.len(), 1);
-
-        // Failure 3 -> exhausted, no more retries ever.
-        let t2 = t1 + 60_000;
-        assert_eq!(
-            service
-                .record_wake_failure(scope, &due2, t2, "model_unavailable")
-                .unwrap(),
-            1
-        );
-        assert!(!service.has_work_at(scope, t2 + 10_000_000));
-        assert!(
-            service
-                .wake_events_at(scope, t2 + 10_000_000)
-                .unwrap()
-                .is_empty()
-        );
-        let intents = service.outbox(scope).unwrap();
-        let intent = intents
-            .iter()
-            .find(|i| i.activity_id == "act-wake-1")
-            .unwrap();
-        assert_eq!(intent.payload["wakeRetry"]["attempts"], 3);
-        assert_eq!(intent.payload["wakeRetry"]["exhausted"], true);
-        assert_eq!(intent.payload["wakeRetry"]["status"], "exhausted");
-        let service = MatterService::new(home.path());
-        let detail = service.get(scope, matter, &Default::default()).unwrap();
-        let wake = &detail["runs"][0]["exhaustedWake"];
-        assert_eq!(wake["canRetry"], true, "{detail}");
-        let mut stale = wake.clone();
-        stale["followUpEpoch"] = json!(1);
-        assert!(
-            service
-                .retry_finalization(scope, matter, &stale)
-                .unwrap()
-                .replay
-        );
-        let claimed = std::thread::scope(|threads| {
-            let claim = || {
-                !service
-                    .retry_finalization(scope, matter, wake)
-                    .unwrap()
-                    .replay
-            };
-            let a = threads.spawn(claim);
-            let b = threads.spawn(claim);
-            usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
-        });
-        assert_eq!(claimed, 1);
-        let summary = || service.list(scope, &ListPage::default()).unwrap()["active"][0].clone();
-        assert_eq!(summary()["finalizationState"]["kind"], "queued");
-        assert_eq!(summary()["candidateReview"]["phase"], "awaiting_review");
-        let mut due = service.wake_events_at(scope, i64::MAX).unwrap();
-        let guard = service
-            .begin_candidate_review(host.supervisor(), scope, &mut due)
-            .unwrap();
-        assert_eq!(summary()["candidateReview"]["phase"], "reviewing");
-        drop(guard);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0]["payload"]["wakeRetry"]["manualRetryCount"], 1);
-        assert_eq!(
-            due[0]["payload"]["wakeRetry"]["history"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-        service.settle_wakes(scope, &due).unwrap();
-        assert!(
-            service
-                .retry_finalization(scope, matter, wake)
-                .unwrap()
-                .replay
-        );
-        assert!(service.wake_events_at(scope, i64::MAX).unwrap().is_empty());
     }
 
     #[test]
@@ -3176,3 +2995,6 @@ mod fair_delivery_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod receipt_tests;

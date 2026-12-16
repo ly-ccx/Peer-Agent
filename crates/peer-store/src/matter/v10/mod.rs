@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
 mod compat;
+mod effects;
 mod waits;
 pub(super) use waits::suppress_wait_notices;
 pub use waits::{WaitLedger, WaitTransaction};

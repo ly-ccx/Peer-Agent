@@ -21,6 +21,7 @@ impl Fixture {
         let host = NativeProjectHost::new(home.path(), "supersession", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
         let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
         let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
         let opened = service
@@ -1440,10 +1441,9 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
                     memory_refs: &[],
                 };
                 let activity = op.record(tx, &doc, "status_changed", "", json!({}))?;
-                tx.enqueue(
+                tx.notify_task(
                     &f.matter,
                     &activity.activity_id,
-                    "wake_matter_thread",
                     &json!({"status":status,"resultRevision":"candidate"}),
                 )?;
             }

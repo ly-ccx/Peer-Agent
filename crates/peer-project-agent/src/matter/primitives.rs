@@ -213,12 +213,12 @@ impl MatterService {
             .map_err(file_error)?;
         self.with_doc(scope, &matter_id, |tx, doc| {
             activate_run(doc, &run_id)?;
-            tx.link_run(
-                &matter_id,
-                &session_id,
-                0,
-                &run_document(execution_mode, "running", "running", &session_id, &run_id),
-            )?;
+            tx.link_run(&matter_id, &session_id, 0, &{
+                let mut row =
+                    run_document(execution_mode, "running", "running", &session_id, &run_id);
+                row["executionContract"] = json!(frozen);
+                row
+            })?;
             Ok(())
         })?;
         self.append_event(
@@ -1970,10 +1970,9 @@ impl MatterService {
                 "",
                 json!({"wakeKind": wake_kind, "runId": run_id}),
             )?;
-            tx.enqueue(
+            tx.notify_task(
                 id,
                 &activity.activity_id,
-                "wake_matter_thread",
                 &json!({"sessionId": run_id, "wakeKind": wake_kind}),
             )?;
             Ok(())
@@ -2935,7 +2934,6 @@ impl MatterService {
             .as_deref()
             .and_then(|previous_id| self.meta(matter_id, previous_id)["epoch"].as_u64());
         self.with_doc(scope, matter_id, |tx, doc| {
-            tx.freeze_contract(session_id, &json!(frozen))?;
             if previous.is_none() {
                 doc["initialExecutionContract"] = json!(frozen);
             }
@@ -2998,12 +2996,13 @@ impl MatterService {
                     tx.release_settled_run_lease(matter_id, previous_id, meta_epoch, settled_ms)?;
                 }
             }
-            let run = super::execution::run_fact(
+            let mut run = super::execution::run_fact(
                 plan,
                 summary,
                 execution_mode,
                 doc["briefRevision"].as_u64().unwrap_or(1),
             );
+            run["executionContract"] = json!(frozen);
             let epoch = meta["epoch"].as_u64().unwrap_or(0);
             if previous.is_some() && doc["candidateReview"]["candidate"].is_object() {
                 doc["candidateReview"]["phase"] =
@@ -3682,7 +3681,7 @@ mod tests {
     #[test]
     fn dispatch_replays_the_same_fingerprint_and_conflicts_on_a_different_spec() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let first = dispatch(&service, "op-dispatch", "Full specification.\n");
         let mut changed = args("op-dispatch", "Full specification.\n");
         changed["deliveryContract"] = json!("conditional_fix");
@@ -3715,7 +3714,7 @@ mod tests {
     #[test]
     fn six_state_cycle_keeps_one_run() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(
             &service,
             "op-cycle",
@@ -3812,7 +3811,7 @@ mod tests {
     #[test]
     fn late_submit_during_cancel_settling_does_not_reopen() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-late", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let before = service
@@ -3855,7 +3854,7 @@ mod tests {
     #[test]
     fn resolve_without_a_report_stays_reviewable() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-evidence", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let current = service
@@ -3880,7 +3879,7 @@ mod tests {
     #[test]
     fn matter_read_projects_run_scalars_and_retains_full_ui_detail() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-projection", "Short spec.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let session = format!("s-{}", opened["runId"].as_str().unwrap());
@@ -3965,7 +3964,7 @@ mod tests {
     #[test]
     fn matter_read_keeps_only_the_latest_run_after_cancellation() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-cancel-summary", "Specification.\n");
         let matter = &opened["matterId"];
         service
@@ -3989,7 +3988,7 @@ mod tests {
     #[test]
     fn matter_list_uses_the_stored_update_clock_in_every_group() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         for (group, status, needs_you) in [
             ("active", "in_progress", false),
             ("needsYou", "in_progress", true),
@@ -4056,7 +4055,7 @@ mod tests {
         host.ensure_lease(scope).unwrap();
         let parent = profile.agent_conversation_id.unwrap();
         let supervisor = host.supervisor();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {
             let mut request = args(scenario, "Specification.\n");
             request["isolation"] = json!("worktree");
@@ -4237,7 +4236,7 @@ mod tests {
     #[test]
     fn handoff_pack_is_a_pointer_and_the_brief_reads_back() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-hand", "Original specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let handed = service
@@ -4272,7 +4271,7 @@ mod tests {
     #[test]
     fn external_exit_synthesizes_the_report_and_a_dead_session_degrades() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-auto", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4317,7 +4316,7 @@ mod tests {
     #[test]
     fn expired_run_lease_does_not_release_unknown_claims() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-lease", "Specification.\n");
         let run = opened["runId"].as_str().unwrap();
         let token = opened["leaseToken"].as_i64().unwrap();
@@ -4373,7 +4372,7 @@ mod tests {
     #[test]
     fn latest_seq_matches_the_event_stream_after_every_step() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-seq", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         assert_latest_seq(&service, matter, 1);
@@ -4441,7 +4440,7 @@ mod tests {
     #[test]
     fn report_and_spec_previews_are_opt_in_and_cut_on_utf8_boundaries() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-preview", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let prefix = "a".repeat(MATTER_PREVIEW_BYTES as usize - 1);
@@ -4489,7 +4488,7 @@ mod tests {
     #[test]
     fn report_and_spec_pages_reassemble_at_utf8_boundaries_and_end_at_eof() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let heading = format!(
             "deliveryContract: \"research_report\"\n{}\n\n# Ship the bus\n\nHand the full specification to the worker.\n\n",
             super::super::contract::REPORT_FORMAT
@@ -4569,7 +4568,7 @@ mod tests {
     #[test]
     fn report_versions_stay_immutable_and_the_latest_pointer_follows_the_newest_run() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-version", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4682,7 +4681,7 @@ mod tests {
     #[test]
     fn guarded_submission_retries_partial_write_and_rejects_stale_authority() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "guarded-submit", "Fixture specification.");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4802,7 +4801,7 @@ mod tests {
     #[test]
     fn bound_worker_spec_pages_reassemble_the_exact_registered_revision() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "bound-pages", &"设计🙂 fixture\n".repeat(4300));
         let matter = opened["matterId"].as_str().unwrap();
         let spec =
@@ -4851,7 +4850,7 @@ mod tests {
     #[test]
     fn external_stub_is_quarantined_and_submission_waits_for_protocol_success() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "stub-check", "Spec.");
         let id = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
@@ -4943,7 +4942,7 @@ mod tests {
     #[test]
     fn auto_submit_uses_supervisor_nested_scope_and_does_not_duplicate() {
         let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
+        let service = MatterService::fixture(home.path(), SCOPE);
         let opened = dispatch(&service, "op-canonical", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();

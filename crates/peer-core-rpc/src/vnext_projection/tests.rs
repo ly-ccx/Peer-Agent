@@ -47,7 +47,7 @@ fn vnext_projection_roundtrip() {
 fn vnext_projection_reads_wave3a_history_and_queue() {
     use peer_protocol::projection::{AttemptState, GateState, ProjectionValidity, ReviewState};
     use peer_store::matter::{
-        Activity, MATTER_DATABASE, MatterStore, MatterStoreResult,
+        MATTER_DATABASE, MatterStore,
         v10::{
             importer::*,
             legacy_archive::{ArchiveRecordKind::*, ArchiveScope},
@@ -88,42 +88,47 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         "role":"worker","state":"completed","executionMode":"write","briefRevision":2,
         "attemptNo":1,"startedAt":"1970-01-01T00:00:00.001Z","endedAt":"1970-01-01T00:00:00.010Z"
     });
-    MatterStore::new(home.path())
-        .write("w", |tx| -> MatterStoreResult<()> {
-            for n in 1..=58 {
-                tx.create(&n.to_string(), document.clone())?;
-            }
-            tx.link_run("58", "s", 1, &run)?;
-            tx.freeze_contract("s", &json!({}))?;
-            for seq in 1..=20 {
-                let (kind, payload) = match seq {
-                    18 => ("run_settled", execution.clone()),
-                    19 => ("comment", proof["gc"].clone()),
-                    20 => ("run_settled", alias.clone()),
-                    _ => ("comment", json!({})),
-                };
-                let mut activity = Activity {
-                    activity_id: seq.to_string(),
-                    seq,
-                    kind: kind.into(),
-                    actor_kind: "host".into(),
-                    body: String::new(),
-                    payload,
-                    operation_id: "op".into(),
-                    created_at: at.into(),
-                };
-                tx.activity("58", &mut activity)?;
-            }
-            for (id, activity, payload) in [
-                (1, "18", &proof["first"]["wake"]),
-                (2, "20", &proof["second"]["audit"]),
-            ] {
-                tx.enqueue("58", activity, "wake", payload)?;
-                assert!(tx.set_intent_state(id, "pending", "settled")?);
-            }
-            Ok(())
-        })
+    {
+        use rusqlite::{Connection, params};
+        use sha2::{Digest, Sha256};
+        MatterStore::new(home.path())
+            .create_legacy_fixture()
+            .unwrap();
+        let mut db = Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO matter_numbers VALUES('w',58)", [])
+            .unwrap();
+        for n in 1..=58 {
+            let mut doc = document.clone();
+            doc["matterId"] = json!(n.to_string());
+            doc["number"] = json!(n);
+            tx.execute("INSERT INTO matters(matter_id,scope,number,document,activity_seq) VALUES(?,'w',?,?,?)",params![n.to_string(),n,doc.to_string(),if n==58 {20}else{0}]).unwrap();
+        }
+        tx.execute("INSERT INTO matter_session_owners VALUES('w','s','58')", [])
+            .unwrap();
+        tx.execute("INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES('58','w','s',1,?)",[run.to_string()]).unwrap();
+        tx.execute(
+            "INSERT INTO matter_contracts VALUES('w','s','{}',?)",
+            [format!("{:x}", Sha256::digest(b"{}"))],
+        )
         .unwrap();
+        for seq in 1..=20 {
+            let (kind, payload) = match seq {
+                18 => ("run_settled", execution.clone()),
+                19 => ("comment", proof["gc"].clone()),
+                20 => ("run_settled", alias.clone()),
+                _ => ("comment", json!({})),
+            };
+            tx.execute("INSERT INTO matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at) VALUES(?,'58',?,?,'host','',?,'op',?)",params![seq.to_string(),seq,kind,payload.to_string(),at]).unwrap();
+        }
+        for (id, activity, payload) in [
+            (1, "18", &proof["first"]["wake"]),
+            (2, "20", &proof["second"]["audit"]),
+        ] {
+            tx.execute("INSERT INTO matter_outbox(id,matter_id,activity_id,kind,state,payload_json) VALUES(?,'58',?,'wake','settled',?)",params![id,activity,payload.to_string()]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
     let scope = ArchiveScope {
         workspace_id: "w".into(),
         bot_id: "reviewer".into(),

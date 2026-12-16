@@ -1337,7 +1337,7 @@ mod tests {
             )
             .unwrap();
         let matter = item.receipt["matterId"].as_str().unwrap();
-        host.ensure_matter_thread(scope, matter).unwrap();
+        host.assert_no_physical_task(scope, matter).unwrap();
         let metadata = host
             .conversations
             .read_metadata(matter)
@@ -1954,7 +1954,7 @@ mod tests {
             .create_user(&workspace, "create-matter", brief)
             .unwrap();
         let matter = created.receipt["matterId"].as_str().unwrap();
-        host.ensure_matter_thread(&workspace, matter).unwrap();
+        host.assert_no_physical_task(&workspace, matter).unwrap();
         let matter_meta = host
             .conversations
             .read_metadata(matter)
