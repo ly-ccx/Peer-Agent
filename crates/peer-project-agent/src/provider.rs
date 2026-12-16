@@ -2214,6 +2214,32 @@ fn commit_reply_pass(
     }))
 }
 
+fn search_messages(
+    data_home: &Path,
+    state: &TurnExecutionState,
+    conversation: &str,
+) -> Result<Vec<Value>, CapFailure> {
+    if let Some(turn) = &state.logical {
+        if conversation != turn.logical {
+            return Err(ProjectError::code("working_context_unavailable").into());
+        }
+        let mut rows = turn.search_history()?;
+        // The current admitted input can precede the segment writer. Never
+        // include later queued inputs that this execution hasn't seen.
+        if let Some(text) = state.memory_inputs.get(&turn.input_ref)
+            && !rows.iter().any(|row| row["id"] == turn.input_ref)
+        {
+            rows.push(
+                json!({"id":turn.input_ref,"kind":"user_input","role":"user","content":text}),
+            );
+        }
+        Ok(rows)
+    } else {
+        crate::read_full_conversation_messages(&ConversationStore::new(data_home), conversation)
+            .map_err(|e| ProjectError::from(e).into())
+    }
+}
+
 fn execute_search_conversation(
     args: &Value,
     data_home: &Path,
@@ -2231,26 +2257,7 @@ fn execute_search_conversation(
             .map(str::to_owned)
             .collect()
     });
-    let messages = if let Some(turn) = &state.logical {
-        let mut rows = turn.search_history()?;
-        // The current admitted input can precede the segment writer. Never
-        // include later queued inputs that this execution hasn't seen.
-        if let Some(text) = state.memory_inputs.get(&turn.input_ref)
-            && !rows.iter().any(|row| row["id"] == turn.input_ref)
-        {
-            rows.push(
-                json!({"id":turn.input_ref,"kind":"user_input","role":"user","content":text}),
-            );
-        }
-        rows
-    } else {
-        crate::read_full_conversation_messages(
-            &ConversationStore::new(data_home),
-            &state.conversation_id,
-        )
-        .map_err(ProjectError::from)?
-    };
-
+    let messages = search_messages(data_home, state, &state.conversation_id)?;
     let mut docs = Vec::new();
     let mut row_by_id: std::collections::HashMap<String, (&str, Value)> =
         std::collections::HashMap::new();
@@ -2982,9 +2989,7 @@ fn execute_continuity_capability(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-            let messages =
-                crate::read_full_conversation_messages(&ConversationStore::new(data_home), conv_id)
-                    .map_err(ProjectError::from)?;
+            let messages = search_messages(data_home, state, conv_id)?;
             let mut matches = Vec::new();
             let mut seen_before = before.is_none();
             for m in messages.iter().rev() {

@@ -1174,7 +1174,7 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     .await;
     let target = &created["matter"]["matterId"];
     assert_eq!(client.call("project.bot.submitInput",json!({"workspaceId":scope,"matterId":target,"inputId":"direct-check","text":"Read proof.txt, review the evidence and deliver."})).await["ok"],true);
-    let result = wait_for_matter(&mut client, scope, "#1", |result| {
+    let result = wait_for_matter_with_limit(&mut client, scope, "#1", 60, |result| {
         result["matter"]["status"] == "delivered"
     })
     .await;

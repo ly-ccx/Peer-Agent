@@ -165,6 +165,9 @@ async fn check(restart: bool, workbench: bool) {
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
     wait_for_worker_review(home, &ws, id).await;
+    // The business receipt can precede the terminal execution record. Do not
+    // shut down a still-running foreground attempt during the restart test.
+    wait_for_answered(home, &anchor_main(home, &ws), "accept-433").await;
     let run = &detail["runs"][0];
     let checkout = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
     let branch = run["deliveryBinding"]["taskBranch"].as_str().unwrap();

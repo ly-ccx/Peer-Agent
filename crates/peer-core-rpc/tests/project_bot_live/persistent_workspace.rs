@@ -846,6 +846,39 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
 
 #[tokio::test]
 async fn phase1a_daemon_file_directory_and_git_rules() {
+    async fn expect_completion(
+        daemon: &mut WorkspaceDaemon,
+        model: &WorkspaceModel,
+        bot: &str,
+        tool: &str,
+    ) {
+        // Git records several process completions before returning the snapshot.
+        let completion = Duration::from_secs(if tool == "git_query" { 90 } else { 15 });
+        let terminal = daemon
+            .wait_until("presence.changed", completion, |params| {
+                params["entityId"] == bot
+                    && matches!(
+                        params["state"].as_str(),
+                        Some("done_recent" | "idle" | "blocked")
+                    )
+            })
+            .await;
+        assert_eq!(
+            terminal["state"],
+            "done_recent",
+            "{tool}: {:?}",
+            model
+                .requests
+                .lock()
+                .await
+                .last()
+                .and_then(|req| req["messages"]
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "tool"))
+        );
+    }
     let home = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
     init_committed_task_repo(repo.path());
@@ -902,19 +935,11 @@ async fn phase1a_daemon_file_directory_and_git_rules() {
         );
         let decided = daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"allow_always","operationId":input,"expectedPolicyRevision":card["policyRevision"]})).await;
         assert!(decided["ruleId"].is_string(), "{tool}: {decided}");
-        daemon
-            .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "done_recent"
-            })
-            .await;
+        expect_completion(&mut daemon, &model, &bot, tool).await;
         let next = format!("next-{tool}");
         model.tool(&next, tool, json!({"path":path})).await;
         daemon.submit(&bot, &next).await;
-        daemon
-            .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "done_recent"
-            })
-            .await;
+        expect_completion(&mut daemon, &model, &bot, tool).await;
         assert!(
             model.requests.lock().await.iter().any(|request| {
                 let payload = request.to_string();

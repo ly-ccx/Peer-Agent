@@ -383,15 +383,21 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             assert!(!tree.join("worker-prompt-observed").exists());
             continue;
         }
-        let result = host
-            .run_promoted_external_worker(
-                scope,
-                session,
-                None,
-                &mut Approve,
-                &CancellationToken::new(),
-            )
-            .await;
+        // This fixture drives the worker directly without the daemon heartbeat.
+        let epoch = host.lease_epoch(scope).unwrap();
+        let result = {
+            let cancel = CancellationToken::new();
+            let mut approve = Approve;
+            let work =
+                host.run_promoted_external_worker(scope, session, None, &mut approve, &cancel);
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    result=&mut work => break result,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(2))=>host.heartbeat_logical_input(scope,&epoch).unwrap(),
+                }
+            }
+        };
         if let Some(failure) = failure {
             let error = result
                 .err()

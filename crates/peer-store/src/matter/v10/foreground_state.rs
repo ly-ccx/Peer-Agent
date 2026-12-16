@@ -9,8 +9,16 @@ use peer_protocol::{
 };
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug)]
-pub struct ForegroundSession(Arc<Mutex<Session>>);
+// Keep the version guard and connection for exactly this execution. Each
+// recorder operation still opens a fresh transaction and checks the lease.
+// Reopening SQLite for every process observation can exhaust the Git budget.
+#[derive(Clone)]
+pub struct ForegroundSession(Arc<Mutex<(Session, MatterKernelV10)>>);
+impl std::fmt::Debug for ForegroundSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForegroundSession").finish_non_exhaustive()
+    }
+}
 #[derive(Debug)]
 struct Session {
     surrendered: Option<(Run, Value, Value)>,
@@ -331,7 +339,7 @@ impl ForegroundSession {
             durable = revision;
             surrendered = Some((run, serde_json::from_str(&raw)?, saved));
         }
-        Ok(Self(Arc::new(Mutex::new(Session {
+        let session = Session {
             surrendered,
             home: home.into(),
             workspace: c.fence.workspace.into(),
@@ -353,19 +361,20 @@ impl ForegroundSession {
             result: None,
             evidence: None,
             poisoned: false,
-        }))))
+        };
+        Ok(Self(Arc::new(Mutex::new((session, k)))))
     }
     fn access<T>(
         &self,
         op: impl FnOnce(&mut Session, &Connection) -> std::result::Result<T, StoreError>,
     ) -> std::result::Result<T, StoreError> {
-        let mut s = self.0.lock().map_err(denied)?;
-        let mut k = MatterKernelV10::open_live(&s.home).map_err(denied)?;
+        let mut locked = self.0.lock().map_err(denied)?;
+        let (s, k) = &mut *locked;
         let tx =
             k.db.transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(denied)?;
         s.check(&tx).map_err(denied)?;
-        let out = op(&mut s, &tx)?;
+        let out = op(s, &tx)?;
         tx.commit().map_err(denied)?;
         Ok(out)
     }
@@ -388,11 +397,11 @@ impl ForegroundSession {
         &self,
         id: &str,
     ) -> std::result::Result<(HistorySnapshot, Option<Run>, Value), StoreError> {
-        let mut s = self.0.lock().map_err(denied)?;
+        let mut locked = self.0.lock().map_err(denied)?;
+        let (s, k) = &mut *locked;
         if s.logical != id {
             return Err(StoreError::OutOfScope);
         }
-        let k = MatterKernelV10::open_live(&s.home).map_err(denied)?;
         let tx = k.db.unchecked_transaction().map_err(denied)?;
         if s.check(&tx).is_err() {
             let c = s.token();
