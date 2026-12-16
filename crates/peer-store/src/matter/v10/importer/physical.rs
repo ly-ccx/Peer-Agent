@@ -97,3 +97,26 @@ pub fn conversation_sources(
     }
     Ok(files)
 }
+
+/// Read the legacy index without populating the online index or resuming deliveries.
+pub fn conversation_index(home: &Path) -> Result<BTreeMap<String, Value>> {
+    let path = home.join("conversations/index.jsonl");
+    let mut index = BTreeMap::new();
+    if !path.try_exists()? {
+        return Ok(index);
+    }
+    if path.canonicalize()? != path || !path.is_file() {
+        return Err(Error::Invalid);
+    }
+    for row in crate::durable_jsonl::read_records(&path, None).map_err(|_| Error::Corrupt)? {
+        let id = row["id"]
+            .as_str()
+            .filter(|id| crate::valid_id(id, false))
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        if index.insert(id, row).is_some() {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(index)
+}

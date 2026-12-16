@@ -608,4 +608,4 @@ mod facts;
 mod physical;
 mod receipts;
 use facts::import_facts;
-pub use physical::conversation_sources;
+pub use physical::{conversation_index, conversation_sources};

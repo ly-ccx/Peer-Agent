@@ -5,6 +5,7 @@ pub mod context;
 pub mod engine;
 pub mod host;
 pub mod input;
+pub mod offline;
 pub mod projection;
 pub mod scheduler;
 use peer_store::matter::v10 as db;

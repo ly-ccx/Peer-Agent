@@ -285,8 +285,9 @@ async fn read_projection_v1_live_route_and_registration_guard() {
     let b = p.registration_id.unwrap();
     let l = MatterKernelV10::open_live(home.path())
         .unwrap()
-        .register_bot(&w.workspace_id, &b)
-        .unwrap();
+        .logical_for_bot(&w.workspace_id, &b)
+        .unwrap()
+        .expect("binding registers the logical conversation");
     let list = crate::project_bot_read::handle_bot_list(&ctx, json!({})).unwrap();
     let item = list["items"]
         .as_array()
@@ -364,7 +365,7 @@ async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
     let w = &w.workspace_id;
     let bot = p.registration_id.unwrap();
     let mut k = MatterKernelV10::open_live(home.path()).unwrap();
-    let l = k.register_bot(w, &bot).unwrap();
+    let l = k.logical_for_bot(w, &bot).unwrap().unwrap();
     let writer = k
         .acquire_or_renew_workspace_lease(w, "fixture", Some(1), 1, 100)
         .unwrap();

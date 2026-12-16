@@ -11,7 +11,9 @@ pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(
     }
     let kernel = match MatterKernelV10::open_live(&ctx.config.data_home) {
         Ok(k) => k,
-        Err(peer_store::matter::v10::Error::Version(1..=9)) => return Ok(()),
+        Err(peer_store::matter::v10::Error::Version(0..=9)) => {
+            return Err(RpcError::internal_error("offline_cutover_required"));
+        }
         Err(_) => return Err(RpcError::internal_error("Projection unavailable")),
     };
     for item in items {

@@ -366,3 +366,18 @@ impl OfflineIsolation {
         c.install()
     }
 }
+
+impl OfflineIsolation {
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Retain both locks while the installer binds the migrated registrations.
+    pub fn installed_kernel(&self) -> Result<MatterKernelV10> {
+        let c = &self.cutover;
+        if c.manifest()?.phase != Phase::Installed {
+            return Err(Error::Conflict);
+        }
+        MatterKernelV10::open_guarded(&c.root, &c.live(), c._guard.try_clone()?)
+    }
+}

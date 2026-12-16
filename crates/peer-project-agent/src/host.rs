@@ -849,6 +849,7 @@ impl NativeProjectHost {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
             }
+            let existing = self.bind_logical_bot(existing)?;
             return Ok((entry, existing));
         }
         let default_name = workspace_path
@@ -881,6 +882,7 @@ impl NativeProjectHost {
             agent_conversation_id: conv_id,
             avatar_salt: "",
         })?;
+        let profile = self.bind_logical_bot(profile)?;
         // Ensure bot-access SQLite policy store is initialized for this data home.
         let _ = PolicyStore::new(&self.data_home);
         Ok((entry, profile))
@@ -5022,6 +5024,22 @@ impl NativeProjectHost {
         self.ensure_registered_bot(&entry, managed, display_name)
     }
 
+    fn bind_logical_bot(&self, profile: BotProfile) -> Result<BotProfile, ProjectError> {
+        use peer_store::matter::v10::{Error, MatterKernelV10};
+        let mut k = MatterKernelV10::open_live(&self.data_home).map_err(|err| match err {
+            Error::Version(0..=9) => ProjectError::code("offline_cutover_required"),
+            _ => ProjectError::code("MATTER_STORE_UNAVAILABLE"),
+        })?;
+        let w = &profile.workspace_id;
+        if let Some(bot) = &profile.registration_id {
+            k.register_bot(w, bot)
+                .map_err(|_| ProjectError::code("REGISTRATION_CONFLICT"))?;
+            Ok(profile)
+        } else {
+            self.profiles.bind_installed_registration(w, &k)
+        }
+    }
+
     pub(crate) fn ensure_registered_bot(
         &self,
         entry: &ProjectRegistryEntry,
@@ -5033,7 +5051,7 @@ impl NativeProjectHost {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
             }
-            return Ok((existing, false));
+            return Ok((self.bind_logical_bot(existing)?, false));
         }
         let default_name = Path::new(&entry.path)
             .file_name()
@@ -5069,7 +5087,7 @@ impl NativeProjectHost {
             avatar_salt: "",
         })?;
         let _ = PolicyStore::new(&self.data_home);
-        Ok((profile, created))
+        Ok((self.bind_logical_bot(profile)?, created))
     }
 
     /// Accept a Bot's offered README generation task (`bot-lifecycle.mjs#acceptReadme`).
