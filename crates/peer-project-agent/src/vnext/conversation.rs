@@ -9,7 +9,7 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     let entity = row["entityKind"].as_str()?;
     let purpose = row["purpose"].as_str()?;
     let mut out = match (entity, purpose) {
-        ("legacy", "history") => p["message"].clone(),
+        ("legacy", "history") | ("digest", "summary") => p["message"].clone(),
         ("input", "input") if p["message"].is_object() => p["message"].clone(),
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})
@@ -102,6 +102,10 @@ pub fn window(
             }
             Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
         };
+    let Ok(turns) = k.quiet_background_turns(main.workspace, main.bot, main.logical) else {
+        return json!({"ok":false,"code":"HistoricalSourceUnavailable"});
+    };
+    quiet.turns.extend(turns);
     let mut messages = Vec::new();
     let mut cursor = None;
     for row in page.messages {

@@ -83,7 +83,7 @@ impl LogicalTurn {
         }
         Ok(())
     }
-    pub(crate) fn history(&self, row: &ProjectInput) -> Result<Vec<Value>, ProjectError> {
+    pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
         let k = self.kernel()?;
         k.check_foreground_tool(self.token())
             .map_err(|_| denied())?;
@@ -95,7 +95,7 @@ impl LogicalTurn {
                 &self.workspace,
                 &self.bot,
                 &self.logical,
-                Some(&self.input_ref),
+                row.map(|_| self.input_ref.as_str()),
                 100,
             )
             .map_err(|_| denied())?;
@@ -108,6 +108,7 @@ impl LogicalTurn {
                 crate::vnext::conversation::message(&self.workspace, item).ok_or_else(denied)?;
             history.push(message);
         }
+        let Some(row) = row else { return Ok(history) };
         let mut current = row.conversation_message(row.attachments.as_deref())?;
         current["id"] = json!(self.input_ref);
         history.push(current);
@@ -123,6 +124,146 @@ pub struct LogicalInputTurn<'a> {
     pub worker_selection: Value,
 }
 impl crate::NativeProjectHost {
+    async fn drive_logical(
+        &self,
+        ctx: &LogicalTurn,
+        running: &CancellationToken,
+        runner: impl std::future::Future<Output = Result<AgentTurnOutcome, ProjectError>>,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let w = &ctx.workspace;
+        let epoch = self.lease_epoch(w).ok_or_else(denied)?;
+        tokio::pin!(runner);
+        loop {
+            tokio::select! {
+                biased;
+                value=&mut runner=>break value,
+                _=tokio::time::sleep(std::time::Duration::from_secs(4)), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
+                    if self.heartbeat_logical_input(w,&epoch).is_err() ||
+                       ctx.kernel().and_then(|mut k|k.heartbeat_foreground(ctx.token()).map_err(|_|denied())).is_err(){
+                        running.cancel();
+                    }
+                }
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_logical_background(
+        &self,
+        fence: db::Fence<'_>,
+        bot: &str,
+        generation: i64,
+        opts: &RunTurnOptions<'_>,
+        model: Option<&NativeModel>,
+        verifier: Option<&NativeModel>,
+        admission: TurnAdmission<'_>,
+        selection: &crate::host::DirectRuntimeSelection,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let l = opts.conversation_id;
+        let w = opts.workspace_id;
+        if fence.workspace != w || fence.owner != self.host_id() || !self.holds_lease(w) {
+            return Err(denied());
+        }
+        let events = crate::inbox::wake_event_ids(opts.wake_events).ok_or_else(denied)?;
+        let mut k = db::MatterKernelV10::open_live(self.data_home()).map_err(|_| denied())?;
+        let (attempt, turn) = match k
+            .admit_background(fence, bot, l, generation, &events)
+            .map_err(|_| denied())?
+        {
+            db::BackgroundClaim::New { attempt, turn } => (attempt, turn),
+            db::BackgroundClaim::Completed { turn, message } => {
+                return Ok(AgentTurnOutcome {
+                    turn_id: turn,
+                    end: match message {
+                        Some(message_id) => TurnEndKind::ReplyCommitted { message_id },
+                        None => TurnEndKind::QuietSettled {
+                            reason: "batch_already_committed".into(),
+                        },
+                    },
+                    spawned_session_ids: vec![],
+                    messaged_session_ids: vec![],
+                    coordination_event_ids: events,
+                    matter_wake_pending: false,
+                    matter_changes: vec![],
+                    tool_calls: 0,
+                    evidenced_results: vec![],
+                    question: None,
+                    failure_hold: None,
+                    failure_card_in_thread: false,
+                    delivery_commit_failed: false,
+                    halt_foreground: false,
+                });
+            }
+        };
+        let session = db::ForegroundSession::new(
+            self.data_home(),
+            db::ForegroundExecution {
+                fence,
+                bot,
+                logical: l,
+                generation,
+                attempt: &attempt,
+                turn: &turn,
+                lease_generation: 1,
+            },
+        )
+        .map_err(|_| denied())?;
+        let ctx = LogicalTurn {
+            home: self.data_home().into(),
+            workspace: w.into(),
+            owner: fence.owner.into(),
+            writer: fence.generation,
+            bot: bot.into(),
+            logical: l.into(),
+            turn,
+            input_ref: String::new(),
+            attempt,
+            generation,
+            lease: 1,
+            session,
+            phase: Arc::new(AtomicU8::new(0)),
+        };
+        let running = cancel.child_token();
+        let runner = LOGICAL.scope(
+            ctx.clone(),
+            self.runner()
+                .run_foreground_wake_turn(opts, model, verifier, admission, selection, &running),
+        );
+        let result = self.drive_logical(&ctx, &running, runner).await;
+        if ctx.phase.load(Ordering::Acquire) != 2 {
+            let end = match &result {
+                Ok(o) if matches!(&o.end,TurnEndKind::ReplyCommitted{message_id} if super::non_chat_delivery(message_id)) => {
+                    db::BackgroundEnd::Silent
+                }
+                Ok(o)
+                    if matches!(
+                        o.end,
+                        TurnEndKind::QuietSettled { .. } | TurnEndKind::AwaitingChildren { .. }
+                    ) =>
+                {
+                    db::BackgroundEnd::Silent
+                }
+                Ok(o)
+                    if o.tool_calls == 0
+                        && matches!(o.end, TurnEndKind::Preempted | TurnEndKind::CircuitOpen) =>
+                {
+                    db::BackgroundEnd::Undispatched
+                }
+                _ => db::BackgroundEnd::Unknown,
+            };
+            k.end_background(ctx.token(), end).map_err(|_| denied())?;
+        } else {
+            for _ in 0..64 {
+                if k.commit_next_timeline_item(ctx.token().fence, l)
+                    .map_err(|_| denied())?
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        }
+        result
+    }
     pub async fn run_logical_input(
         &self,
         t: LogicalInputTurn<'_>,
@@ -198,7 +339,6 @@ impl crate::NativeProjectHost {
             holds_lease: true,
             manual_trial: true,
         };
-        let epoch = self.lease_epoch(w).ok_or_else(denied)?;
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
             ctx.clone(),
@@ -211,19 +351,7 @@ impl crate::NativeProjectHost {
                 &running,
             ),
         );
-        tokio::pin!(runner);
-        let result = loop {
-            tokio::select! {
-                biased;
-                value=&mut runner=>break value?,
-                _=tokio::time::sleep(std::time::Duration::from_secs(4)), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
-                    if self.heartbeat_logical_input(w,&epoch).is_err() ||
-                       ctx.kernel().and_then(|mut k|k.heartbeat_foreground(ctx.token()).map_err(|_|denied())).is_err(){
-                        running.cancel();
-                    }
-                }
-            }
-        };
+        let result = self.drive_logical(&ctx, &running, runner).await?;
         if matches!(result.end, TurnEndKind::ReplyCommitted { .. })
             && ctx.phase.load(Ordering::Acquire) != 2
         {

@@ -196,3 +196,23 @@ impl LegacyArchiveReader {
         })
     }
 }
+
+impl MatterKernelV10 {
+    /// Only a mapped member of this registration's verified direct chain
+    /// may stand as the original principal of an existing obligation.
+    pub fn proves_legacy_principal(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        original: &str,
+    ) -> Result<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM logical_conversations c
+        JOIN legacy_map r ON r.workspace_id=c.workspace_id AND r.kind='conversation' AND r.old_key=c.bot_id AND r.new_id=c.logical_conversation_id AND r.disposition='mapped'
+        JOIN legacy_map s ON s.workspace_id=c.workspace_id AND s.kind='source' AND s.new_id=c.logical_conversation_id AND s.disposition='mapped'
+        WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=?
+        AND s.proof_json->>'$[0].scope.bot_id'=c.bot_id AND s.proof_json->>'$[0].scope.workspace_id'=c.workspace_id
+        AND s.proof_json->>'$[0].conversation'=? AND s.proof_json->>'$[0].kind' IN ('Root','H')
+        AND s.proof_json->>'$[1].digest'=s.source_digest")?.exists(params![w,bot,l,original])?)
+    }
+}

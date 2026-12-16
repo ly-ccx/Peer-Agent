@@ -363,7 +363,7 @@ impl MatterKernelV10 {
             logical_conversation_id=? ORDER BY run_id", [l])?,
             views: rows(&tx, "SELECT x.* FROM matter_view_meta x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
             ORDER BY matter_id", [l])?,
-            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
+            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
             gates: rows(&tx, "SELECT g.* FROM decision_gates g JOIN matters USING(matter_id) WHERE logical_conversation_id=? AND
             g.status IN ('open','answered') ORDER BY g.status DESC,g.updated_at DESC,gate_id", [l])?,
             mailbox: rows(&tx, "SELECT x.* FROM worker_mailbox x JOIN matters USING(matter_id) WHERE logical_conversation_id=?

@@ -108,7 +108,8 @@ CREATE INDEX mail_due ON worker_mailbox(state,next_due_at,run_id,epoch,seq);
 CREATE INDEX mail_expiry ON worker_mailbox(state,lease_until,run_id);
 CREATE TABLE turn_attempts(
  model_turn_id TEXT UNIQUE, attempt_id TEXT PRIMARY KEY, logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
- input_id TEXT NOT NULL, input_ref TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+ attempt_kind TEXT NOT NULL DEFAULT 'foreground' CHECK(attempt_kind IN ('foreground','background')),
+ input_id TEXT, input_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
  parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
  state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','answered','failed','cancelled','effect_unknown')),
  failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
@@ -119,7 +120,18 @@ CREATE TABLE turn_attempts(
  FOREIGN KEY(logical_conversation_id,input_id,parent_attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
  FOREIGN KEY(logical_conversation_id,input_id,superseded_by_attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
  CHECK(state!='failed' OR (failure_stage IS NOT NULL AND failure_cause_code IS NOT NULL AND user_safe_message IS NOT NULL)),
+ CHECK((attempt_kind='foreground' AND input_id IS NOT NULL AND input_ref IS NOT NULL)
+    OR (attempt_kind='background' AND input_id IS NULL AND input_ref IS NULL AND parent_attempt_id IS NULL
+        AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled'))),
  CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
+CREATE TABLE background_admissions(
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, generation INTEGER NOT NULL CHECK(generation>=0),
+ source_event_batch_digest TEXT NOT NULL CHECK(length(source_event_batch_digest)=64),
+ attempt_no INTEGER NOT NULL CHECK(attempt_no>0), attempt_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts,
+ PRIMARY KEY(logical_conversation_id,generation,source_event_batch_digest,attempt_no)
+) STRICT;
+CREATE TRIGGER immutable_background_admission BEFORE UPDATE ON background_admissions
+ BEGIN SELECT RAISE(ABORT,'immutable_background_admission'); END;
 CREATE UNIQUE INDEX one_input ON turn_attempts(logical_conversation_id,input_id) WHERE parent_attempt_id IS NULL;
 CREATE INDEX input_due ON turn_attempts(state,created_at,logical_conversation_id,attempt_id);
 CREATE INDEX input_lease ON turn_attempts(state,lease_until,attempt_id);

@@ -4739,7 +4739,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
             SpawnSessionRequest {
                 workspace_id: entry.workspace_id.clone(),
                 workspace_path: ws.path().to_path_buf(),
-                parent_conversation_id: conv_id,
+                parent_conversation_id: conv_id.clone(),
                 anchor_message_ids: vec![anchor_setup],
                 input_id: "in-obl-setup".into(),
                 surface: "tui".into(),
@@ -4968,12 +4968,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
     assert_eq!(fg2.wake_turns_run, 1);
 
     // Direct idempotent replay with the same key & items returns replayed == true.
-    let conv = host
-        .profiles()
-        .read(&entry.workspace_id)
-        .unwrap()
-        .agent_conversation_id
-        .unwrap();
+    let conv = conv_id;
     let replay = host
         .obligation_service()
         .resolve(

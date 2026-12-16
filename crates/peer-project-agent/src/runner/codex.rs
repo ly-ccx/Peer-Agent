@@ -258,7 +258,9 @@ impl ProjectAgentRunner {
                     retry
                 ]))
             };
-            let turn_id = format!("turn-{wake_hash}");
+            let turn_id = super::logical::current(opts.conversation_id)
+                .map(|t| t.turn)
+                .unwrap_or_else(|| format!("turn-{wake_hash}"));
             let intake_digest = crate::sha256_json(&json!({
                 "kind": "wake",
                 "anchors": [],

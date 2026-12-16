@@ -6,6 +6,7 @@ DELETE FROM timeline_outbox WHERE target_logical_conversation_id IN (SELECT logi
 DELETE FROM effect_proofs WHERE attempt_id IN (SELECT attempt_id FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);
 DELETE FROM foreground_answers WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM input_admissions WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
+DELETE FROM background_admissions WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM turn_attempts WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM conversation_segments WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM gate_continuation WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?);

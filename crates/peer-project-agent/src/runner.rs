@@ -12,6 +12,9 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
+fn non_chat_delivery(id: &str) -> bool {
+    matches!(id, "suppressed" | "silent") || id.starts_with("digest:")
+}
 pub(crate) mod logical;
 pub use logical::LogicalInputTurn;
 mod external_control;
@@ -6037,7 +6040,7 @@ impl ProjectAgentRunner {
                 message_id: msg_id.clone(),
             };
             if visible_activity {
-                if msg_id == "suppressed" || msg_id == "silent" || msg_id.starts_with("digest:") {
+                if non_chat_delivery(&msg_id) {
                     self.dispose_activity(opts.workspace_id);
                 } else {
                     self.set_activity_phase(opts.workspace_id, "done", None, true);
@@ -6264,7 +6267,7 @@ impl ProjectAgentRunner {
             _ => "done",
         };
         let quiet_summary = (matches!(&final_end, TurnEndKind::QuietSettled { .. })
-            || matches!(&final_end,TurnEndKind::ReplyCommitted{message_id} if message_id=="silent"))
+            || matches!(&final_end,TurnEndKind::ReplyCommitted{message_id} if non_chat_delivery(message_id)))
         .then(|| {
             crate::quiet_feed::summarize(
                 &rounds_record,

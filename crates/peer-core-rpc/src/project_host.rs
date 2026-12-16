@@ -1468,7 +1468,10 @@ impl ProjectHostRuntime {
         else {
             return false;
         };
-        let conv_id = profile.agent_conversation_id;
+        let Ok(logical) = self.host.logical_main(&profile) else {
+            return false;
+        };
+        let conv_id = Some(logical);
         if loop_cancel.is_cancelled() || !self.is_enabled() {
             return false;
         }

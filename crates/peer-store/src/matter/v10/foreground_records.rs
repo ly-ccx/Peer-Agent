@@ -18,10 +18,11 @@ impl ForegroundExecution<'_> {
         let f = self.fence;
         f.check(db)?;
         if !db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
-          JOIN input_admissions i USING(logical_conversation_id,input_id)
-          JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
-          WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND i.generation=? AND i.binding_json->>'bot'=l.bot_id
-          AND i.generation=coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=l.logical_conversation_id),0)
+          LEFT JOIN input_admissions i USING(logical_conversation_id,input_id)
+          LEFT JOIN background_admissions b ON b.logical_conversation_id=a.logical_conversation_id AND b.attempt_id=a.attempt_id
+          LEFT JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
+          WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND coalesce(i.generation,b.generation)=? AND ((a.attempt_kind='foreground' AND i.binding_json->>'bot'=l.bot_id AND o.entity_kind='input') OR (a.attempt_kind='background' AND b.source_event_batch_digest=a.fingerprint))
+          AND coalesce(i.generation,b.generation)=coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=l.logical_conversation_id),0)
           AND a.attempt_id=? AND a.model_turn_id=? AND a.state='running' AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
           AND json_type(o.payload_json,'$.matterId') IS NULL AND (a.timeline_message_id IS NOT NULL)=?")?
           .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,f.owner,self.lease_generation,f.now,sealed])?{
@@ -216,7 +217,7 @@ impl MatterKernelV10 {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         c.check(&tx, false)?;
         super::foreground_state::check_seal(&tx, c)?;
-        let (input, key): (String, String) = tx.query_row(
+        let (input, key): (Option<String>, String) = tx.query_row(
             "SELECT input_ref,idempotency_key FROM turn_attempts WHERE attempt_id=?",
             [c.attempt],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -229,7 +230,7 @@ impl MatterKernelV10 {
                 meta.remove("runtimeIdentity");
             }
         }
-        public["replyTo"] = json!([input]);
+        public["replyTo"] = json!(input.iter().collect::<Vec<_>>());
         public["turnId"] = json!(c.turn);
         public["createdAt"] = json!(at);
         public["id"] = json!(deterministic_message_id(
@@ -240,7 +241,7 @@ impl MatterKernelV10 {
             c.attempt,
             "answer"
         ));
-        let body = json!({"text":text,"replyTo":[input],"attemptId":c.attempt,"createdAt":at,"message":public});
+        let body = json!({"text":text,"replyTo":public["replyTo"],"attemptId":c.attempt,"createdAt":at,"message":public});
         let message = v10_timeline::enqueue(
             &tx, c.fence, c.logical, "attempt", c.attempt, "answer", &body,
         )?;

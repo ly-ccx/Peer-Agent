@@ -79,14 +79,28 @@ impl NativeProjectHost {
         let mut next = BTreeMap::new();
         let mut due = Vec::new();
         if !sessions.is_empty() {
-            let (reported, _) = self.conversations.fold_committed(
-                conversation_id,
-                std::collections::HashSet::new,
-                |reported, row, _| {
+            let profile = self
+                .profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            let fg = foreground::Foreground::open(self, &profile)?;
+            if conversation_id != fg.logical {
+                return Err(ProjectError::code("UPGRADE_REQUIRED"));
+            }
+            let mut reported = std::collections::HashSet::new();
+            let mut before = None;
+            loop {
+                let page = fg
+                    .kernel
+                    .read_logical_timeline_page(workspace_id, conversation_id, before, 256)
+                    .map_err(foreground::error)?;
+                for item in page.messages {
+                    let row = &item["payload"]["message"];
                     if row["kind"] == "agent_reply" {
                         for session in &sessions {
                             if reports_result_revision(
-                                &row,
+                                row,
                                 &session.session_id,
                                 &session.updated_at,
                             ) {
@@ -94,9 +108,16 @@ impl NativeProjectHost {
                             }
                         }
                     }
-                    Ok(())
-                },
-            )?;
+                }
+                if !page.has_more || reported.len() == sessions.len() {
+                    break;
+                }
+                before = Some(
+                    page.next_before_seq
+                        .filter(|v| Some(*v) != before)
+                        .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?,
+                );
+            }
             let digest = self.digests.pending_messages(workspace_id);
             for session in sessions {
                 let sid = &session.session_id;

@@ -1931,6 +1931,53 @@ impl BotDirectory {
         let familiarize_offer = (before.is_none()
             && (!profile.is_global() && profile.familiarize.is_none()))
         .then(default_familiarize_offer);
+        if let Some(bot) = profile.registration_id.as_deref() {
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+            let w = &profile.workspace_id;
+            let l = k
+                .logical_for_bot(w, bot)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+                .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+            let mut quiet = Default::default();
+            let mut page = crate::vnext::conversation::window(
+                &k,
+                crate::vnext::projection::Main {
+                    workspace: w,
+                    bot,
+                    logical: &l,
+                },
+                &ReadConversationOptions {
+                    limit: Some(limit),
+                    before: before.map(str::to_owned),
+                    ..opts.clone()
+                },
+                &mut quiet,
+            );
+            let source_version = page["sourceVersion"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?
+                .to_owned();
+            let change = if page["status"] == "unchanged" {
+                InteractionChange::Unchanged
+            } else if opts.source_version.is_some() {
+                InteractionChange::Refresh
+            } else {
+                InteractionChange::Window
+            };
+            return Ok(InteractionPage {
+                quiet,
+                messages: page["messages"]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
+                next_cursor: page["nextCursor"].as_str().map(str::to_owned),
+                window_source_version: source_version.clone(),
+                source_version,
+                change,
+                familiarize_offer,
+            });
+        }
         let cap = limit.clamp(1, 200);
         let query = json!([
             cap,

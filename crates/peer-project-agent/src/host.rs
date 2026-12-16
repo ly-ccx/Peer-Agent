@@ -673,27 +673,21 @@ impl NativeProjectHost {
         }
     }
 
-    fn pump_matter(&self, workspace: &str, _main: &str) {
-        if let Ok(receipts) =
-            MatterService::new(&self.data_home).reconcile_controls(&self.supervisor, workspace)
-        {
-            self.publish_matter_changes(workspace, &receipts);
-        }
+    pub fn logical_main(&self, profile: &BotProfile) -> Result<String, ProjectError> {
+        Ok(foreground::Foreground::open(self, profile)?.logical)
     }
 
     pub fn settle_worker_matter(&self, workspace: &str) {
-        if !self.holds_lease(workspace) {
-            return;
-        }
-        let Some(profile) = self.profiles.read(workspace).filter(BotProfile::is_active) else {
-            return;
-        };
-        if let Some(main) =
-            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                self.conversations.read_metadata(id).ok()?.metadata
-            })
+        if self.holds_lease(workspace)
+            && self
+                .profiles
+                .read(workspace)
+                .filter(BotProfile::is_active)
+                .is_some_and(|p| self.logical_main(&p).is_ok())
+            && let Ok(receipts) =
+                MatterService::new(&self.data_home).reconcile_controls(&self.supervisor, workspace)
         {
-            self.pump_matter(workspace, &main);
+            self.publish_matter_changes(workspace, &receipts);
         }
     }
 
@@ -1208,10 +1202,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = foreground::Foreground::open(self, &profile)?.logical;
         let ws_entry = self
             .registry
             .get(workspace_id)?
@@ -1929,6 +1920,15 @@ impl NativeProjectHost {
                 Some(&runtime.binding),
             );
         }
+        if conversation_id == fg.logical {
+            return DirectRuntimeSelection::resolve(
+                &self.data_home,
+                profile.runtime_binding.as_ref(),
+                None,
+                true,
+            )
+            .map_err(|error| ProjectError::code(error.code));
+        }
         let meta = self.conversations.read_metadata(conversation_id)?.metadata;
         let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
             .as_ref()
@@ -2011,12 +2011,14 @@ impl NativeProjectHost {
         workspace_id: &str,
         main_conversation: Option<&str>,
     ) -> Option<String> {
-        let main_id = main_conversation.map(str::to_owned).or_else(|| {
-            self.profiles
-                .read(workspace_id)
-                .filter(BotProfile::is_active)
-                .and_then(|p| p.agent_conversation_id)
-        })?;
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)?;
+        let main_id = foreground::Foreground::open(self, &profile).ok()?.logical;
+        if main_conversation.is_some_and(|id| id != main_id) {
+            return None;
+        }
         Some(main_id)
     }
 
@@ -2299,7 +2301,20 @@ impl NativeProjectHost {
                     return Err(err);
                 }
             };
-        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        if fg.logical != conv_id {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        let fence = fg.fence(self, workspace_id)?;
+        let outcome = Box::pin(self.run_logical_background(
+            fence,
+            &fg.bot,
+            fg.head.generation,
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -3044,10 +3059,8 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        let conv_id = fg.logical.clone();
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -3066,8 +3079,21 @@ impl NativeProjectHost {
         if let Some(obj) = msg.as_object_mut() {
             obj.entry("createdAt").or_insert_with(|| json!(created_at));
         }
-        self.conversations
-            .append_message_idempotent(&conv_id, &msg, &created_at, None)?;
+        let fence = fg.fence(self, workspace_id)?;
+        let msg = fg
+            .kernel
+            .enqueue_digest(fence, &fg.bot, &conv_id, &msg)
+            .map_err(foreground::error)?;
+        for _ in 0..64 {
+            if fg
+                .kernel
+                .commit_next_timeline_item(fence, &conv_id)
+                .map_err(foreground::error)?
+                .is_none()
+            {
+                break;
+            }
+        }
         self.reconcile_deliveries(
             workspace_id,
             &conv_id,
@@ -3227,9 +3253,7 @@ impl NativeProjectHost {
             .map(|e| PathBuf::from(e.path))
             .unwrap_or_default();
 
-        let conv_id_opt = profile
-            .as_ref()
-            .and_then(|p| p.agent_conversation_id.clone());
+        let conv_id_opt = profile.as_ref().map(|p| self.logical_main(p)).transpose()?;
 
         let epoch = self.lease_epoch(workspace_id);
         self.recovery
@@ -3251,15 +3275,11 @@ impl NativeProjectHost {
                                 let _ = MatterService::new(&self.data_home).resume_memory_erasure();
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
+                            // Per-turn lease expiry is owned by UnifiedScheduler. No
+                            // physical conversation journal is opened during recovery.
                             "inputs" => {
-                                if let Some(conv_id) = conv_id_opt.as_deref() {
-                                    self.recover_direct_journals(
-                                        workspace_id,
-                                        conv_id,
-                                        &[],
-                                        cancel,
-                                    )
-                                    .await?;
+                                if cancel.is_cancelled() || !self.holds_lease(workspace_id) {
+                                    return Err(ProjectError::code("LEASE_REQUIRED"));
                                 }
                             }
                             "inbox" => {
@@ -3334,76 +3354,6 @@ impl NativeProjectHost {
             .await
     }
 
-    async fn recover_direct_journals(
-        &self,
-        workspace: &str,
-        parent: &str,
-        inputs: &[ProjectInput],
-        cancel: &CancellationToken,
-    ) -> Result<(), ProjectError> {
-        let targets: HashSet<_> = std::iter::once(parent)
-            .chain(
-                inputs
-                    .iter()
-                    .map(|input| input.thread_target.conversation(parent)),
-            )
-            .collect();
-        let Some(epoch) = self.lease_epoch(workspace) else {
-            return Err(ProjectError::code("LEASE_REQUIRED"));
-        };
-        let access = crate::verifier::delegated_access(&self.data_home, workspace)?;
-        let runtime = peer_runtime::conversation_host::NativeConversationRuntime::new(
-            &self.data_home,
-            access,
-        );
-        for conversation in targets {
-            if cancel.is_cancelled() || !self.holds_lease_generation(workspace, &epoch) {
-                return Err(ProjectError::code("LEASE_REQUIRED"));
-            }
-            if self.conversation_busy(conversation)
-                || !self
-                    .conversations
-                    .read_conversation_execution(conversation)?
-                    .is_some_and(|run| {
-                        run.owner.host_id != epoch
-                            && !run.permits_new_run()
-                            && run.attribution["workspaceId"] == workspace
-                            && matches!(run.attribution["role"].as_str(), Some("project_agent"))
-                    })
-            {
-                continue;
-            }
-            let global_main = conversation == parent
-                && self
-                    .profiles
-                    .read(workspace)
-                    .is_some_and(|profile| profile.is_global());
-            let direct = self
-                .conversations
-                .read_metadata(conversation)?
-                .metadata
-                .is_some_and(|meta| {
-                    peer_store::is_project_direct_conversation(&meta, workspace, parent)
-                });
-            let scope = direct.then_some(if global_main { workspace } else { conversation });
-            let Some(_admission) = self.admit_conversation(workspace, conversation, scope)? else {
-                continue;
-            };
-            // A still-live owner or unresolved effect fences its original thread;
-            // other threads can use the workspace lease without replaying it.
-            match runtime.recover(conversation, cancel).await {
-                Ok(_)
-                | Err(peer_runtime::capability::CapabilityError(
-                    "native_execution_owner_live"
-                    | "native_execution_owner_unknown"
-                    | "native_execution_stop_unproven",
-                )) => (),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    }
-
     pub fn pending_obligation_grants(&self, workspace_id: &str) -> Vec<Value> {
         let Some(profile) = self
             .profiles
@@ -3412,12 +3362,14 @@ impl NativeProjectHost {
         else {
             return Vec::new();
         };
-        let parent_conv = profile.agent_conversation_id.as_deref();
+        let Ok(fg) = foreground::Foreground::open(self, &profile) else {
+            return Vec::new();
+        };
         if !self.holds_lease(workspace_id) {
             return Vec::new();
         }
         self.obligation_service()
-            .pending_grants(workspace_id, parent_conv)
+            .pending_grants(workspace_id, Some(&fg.logical))
     }
 
     pub fn confirm_obligation_grant(
@@ -3443,7 +3395,7 @@ impl NativeProjectHost {
         let res = if confirm {
             let out = svc.confirm_grant(
                 workspace_id,
-                profile.agent_conversation_id.as_deref(),
+                Some(&foreground::Foreground::open(self, &profile)?.logical),
                 grant_id,
             )?;
             let _ = self.inbox.append(
@@ -3626,7 +3578,8 @@ impl NativeProjectHost {
             plans = self.supervisor.workspace_maintenance_plans(workspace_id);
         }
 
-        if let Some(conversation_id) = &profile.agent_conversation_id {
+        {
+            let conversation_id = &self.logical_main(&profile)?;
             self.pump_matter_async(workspace_id, Some(conversation_id), cancel)
                 .await;
             report.settled_deliveries = self

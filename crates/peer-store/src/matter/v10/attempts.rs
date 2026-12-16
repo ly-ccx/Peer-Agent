@@ -159,7 +159,7 @@ impl MatterKernelV10 {
                   turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
                   SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'queued',?,?,attempt_id FROM
                   turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE attempt_id=? AND
-                  turn_attempts.version=? AND workspace_id=? AND state='failed' AND retryable=1 AND
+                  turn_attempts.version=? AND workspace_id=? AND attempt_kind='foreground' AND state='failed' AND retryable=1 AND
                   superseded_by_attempt_id IS NULL",
                 params![
                     attempt,
@@ -220,7 +220,7 @@ impl MatterKernelV10 {
                 let (state, parent, l, key): (String, Option<String>, String, String) = db
                     .query_row(
                         "SELECT state,parent_attempt_id,logical_conversation_id,idempotency_key FROM turn_attempts JOIN
-                          logical_conversations USING(logical_conversation_id) WHERE attempt_id=? AND version=? AND
+                          logical_conversations USING(logical_conversation_id) WHERE attempt_kind='foreground' AND attempt_id=? AND version=? AND
                           workspace_id=? AND (lease_until IS NULL OR state='effect_unknown' OR
                           (lease_owner=? AND lease_until>?))",
                         params![attempt, version, op.fence.workspace,op.fence.owner,op.fence.now],

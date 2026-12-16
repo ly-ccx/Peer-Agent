@@ -190,7 +190,7 @@ impl MatterKernelV10 {
         key: &str,
     ) -> Result<Option<(String, i64)>> {
         let mut q=self.db.prepare("SELECT a.attempt_id,a.version FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
-         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND a.state='failed' AND a.retryable=1
+         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND a.attempt_kind='foreground' AND a.state='failed' AND a.retryable=1
          AND a.superseded_by_attempt_id IS NULL AND ?4 IN (a.model_turn_id,a.input_ref,a.attempt_id,a.input_id)
          AND NOT EXISTS(SELECT 1 FROM turn_attempts n WHERE n.parent_attempt_id=a.attempt_id) LIMIT 2")?;
         let mut rows = q.query(params![w, b, l, key])?;
@@ -243,10 +243,10 @@ impl MatterKernelV10 {
         self.db.query_row("SELECT
             count(*) FILTER(WHERE state='queued'),
             count(*) FILTER(WHERE state IN ('preparing','running')),
-            (SELECT input_id FROM turn_attempts WHERE logical_conversation_id=?3 ORDER BY created_at DESC,attempt_id DESC LIMIT 1),
-            (SELECT input_id FROM turn_attempts WHERE logical_conversation_id=?3 AND state IN ('answered','failed','cancelled') ORDER BY updated_at DESC,attempt_id DESC LIMIT 1)
+            (SELECT input_id FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=?3 ORDER BY created_at DESC,attempt_id DESC LIMIT 1),
+            (SELECT input_id FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=?3 AND state IN ('answered','failed','cancelled') ORDER BY updated_at DESC,attempt_id DESC LIMIT 1)
             FROM turn_attempts JOIN logical_conversations c USING(logical_conversation_id)
-            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND state IN ('queued','preparing','running')
+            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND attempt_kind='foreground' AND state IN ('queued','preparing','running')
             HAVING EXISTS(SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND bot_id=?2 AND logical_conversation_id=?3)",
             params![w,b,l],|r|Ok(QueueDepth{queued:r.get(0)?,executing:r.get(1)?,latest:r.get(2)?,terminal:r.get(3)?})).map_err(Into::into)
     }

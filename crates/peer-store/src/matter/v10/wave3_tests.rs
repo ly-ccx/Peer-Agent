@@ -143,6 +143,15 @@ fn r08_deterministic_siblings_and_legacy_archive() -> Result<()> {
         assert_eq!(import_snapshot(&resumed, &root, &opt)?.segments_written, 0);
         let k = MatterKernelV10::open_isolated(&root)?;
         assert!(!k.verify_shadow(&resumed)?[0].quarantined());
+        let logical = &src.registrations[0].logical_conversation_id;
+        for source in ["root", "h", "h2"] {
+            assert!(k.proves_legacy_principal("w", "w", logical, source)?);
+        }
+        for source in ["a", "b", "unregistered"] {
+            assert!(!k.proves_legacy_principal("w", "w", logical, source)?);
+        }
+        assert!(!k.proves_legacy_principal("w", "other", logical, "root")?);
+        assert!(!k.proves_legacy_principal("w", "w", "other", "root")?);
         let page = k.read_logical_timeline_page(
             "w",
             &src.registrations[0].logical_conversation_id,

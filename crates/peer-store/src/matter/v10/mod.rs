@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 pub use worker_launch::WorkerLaunch;
 mod attempts;
+mod background;
+pub use background::*;
 mod foreground_state;
 pub use foreground_state::ForegroundSession;
 mod foreground_records;

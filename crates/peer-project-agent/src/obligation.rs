@@ -893,6 +893,26 @@ impl<'a> ExecutionObligationService<'a> {
         }
     }
 
+    fn matches_principal(&self, w: &str, l: &str, original: Option<&str>) -> bool {
+        let Some(original) = original else {
+            return false;
+        };
+        let Some(bot) = crate::BotProfileStore::new(self.data_home)
+            .read(w)
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+        else {
+            return false;
+        };
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(self.data_home) else {
+            return false;
+        };
+        k.logical_for_bot(w, &bot).ok().flatten().as_deref() == Some(l)
+            && (original == l
+                || k.proves_legacy_principal(w, &bot, l, original)
+                    .unwrap_or(false))
+    }
+
     fn build_item_view(
         &self,
         plan: &Value,
@@ -1146,7 +1166,11 @@ impl<'a> ExecutionObligationService<'a> {
             match found {
                 Some(plan)
                     if parent_conv_id.is_none_or(|pcid| {
-                        plan["delegationOrigin"]["parentConversationId"].as_str() == Some(pcid)
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            plan["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
                     }) =>
                 {
                     out.push(Ok((target_id, plan)));
@@ -1227,6 +1251,9 @@ impl<'a> ExecutionObligationService<'a> {
         parent_conv_id: &str,
         items: &[Value],
     ) -> Result<Value, ProjectError> {
+        if !self.matches_principal(workspace_id, parent_conv_id, Some(parent_conv_id)) {
+            return Err(ProjectError::code("authorization_scope_mismatch"));
+        }
         if items.is_empty() {
             return Err(ProjectError::code("obligation_scope_empty"));
         }
@@ -1524,8 +1551,13 @@ impl<'a> ExecutionObligationService<'a> {
         map.values()
             .filter(|g| {
                 g["status"] == "pending"
-                    && parent_conv_id.is_none_or(|pcid| {
-                        g["principal"]["parentConversationId"].as_str() == Some(pcid)
+                    && g["principal"]["workspaceId"] == workspace_id
+                    && parent_conv_id.is_some_and(|pcid| {
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            g["principal"]["parentConversationId"].as_str(),
+                        )
                     })
                     && g["expiresAt"]
                         .as_str()
@@ -1551,8 +1583,13 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_pending"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || parent_conv_id
-                .is_some_and(|p| grant["principal"]["parentConversationId"].as_str() != Some(p))
+            || parent_conv_id.is_none_or(|p| {
+                !self.matches_principal(
+                    workspace_id,
+                    p,
+                    grant["principal"]["parentConversationId"].as_str(),
+                )
+            })
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1658,7 +1695,11 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_found"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || grant["principal"]["parentConversationId"].as_str() != Some(parent_conv_id)
+            || !self.matches_principal(
+                workspace_id,
+                parent_conv_id,
+                grant["principal"]["parentConversationId"].as_str(),
+            )
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1759,8 +1800,11 @@ impl<'a> ExecutionObligationService<'a> {
                 .find(|p| {
                     p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
                         && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
-                        && p["delegationOrigin"]["parentConversationId"].as_str()
-                            == Some(parent_conv_id)
+                        && self.matches_principal(
+                            workspace_id,
+                            parent_conv_id,
+                            p["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
                 })
                 .cloned()
                 .or_else(|| {
@@ -1774,9 +1818,11 @@ impl<'a> ExecutionObligationService<'a> {
                         .supervisor
                         .read_plan(related["execution"]["planId"].as_str()?)
                         .ok()?;
-                    (plan["delegationOrigin"]["parentConversationId"].as_str()
-                        == Some(parent_conv_id)
-                        && legacy_claims::matches_plan(&related, &plan))
+                    (self.matches_principal(
+                        workspace_id,
+                        parent_conv_id,
+                        plan["delegationOrigin"]["parentConversationId"].as_str(),
+                    ) && legacy_claims::matches_plan(&related, &plan))
                     .then_some(plan)
                 });
             let Some(plan) = plan else {

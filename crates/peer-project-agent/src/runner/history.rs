@@ -329,7 +329,7 @@ pub(super) fn logical_history(
         ..TurnHistory::new(inputs)
     };
     let deferred = HashSet::new();
-    for m in t.history(&inputs[0])? {
+    for m in t.history(inputs.first())? {
         let bytes = m.to_string().len();
         history.observe(m, bytes, anchors, &deferred);
     }

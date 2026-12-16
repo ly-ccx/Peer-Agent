@@ -24,7 +24,13 @@ impl MaintenanceWriter {
             if matches!(
                 ctx.action,
                 Read {
-                    table_name: "foreground_execution_state" | "foreground_execution_records",
+                    table_name: "foreground_execution_state"
+                        | "foreground_execution_records"
+                        | "background_admissions"
+                        | "turn_attempts"
+                        | "input_admissions"
+                        | "foreground_answers"
+                        | "foreground_boundaries",
                     ..
                 }
             ) {
@@ -129,18 +135,21 @@ impl MatterKernelV10 {
           SELECT 1 FROM foreground_execution_state r JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
           LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id
-          WHERE l.workspace_id=?1 AND (r.phase!='closed' OR i.generation IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled'))) OR EXISTS(
+          LEFT JOIN background_admissions b ON b.attempt_id=a.attempt_id AND b.logical_conversation_id=l.logical_conversation_id
+          WHERE l.workspace_id=?1 AND (r.phase!='closed' OR coalesce(i.generation,b.generation) IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled'))) OR EXISTS(
           SELECT 1 FROM foreground_execution_records r JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
           LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id
-          WHERE l.workspace_id=?1 AND (i.generation IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled'))) OR EXISTS(
+          LEFT JOIN background_admissions b ON b.attempt_id=a.attempt_id AND b.logical_conversation_id=l.logical_conversation_id
+          WHERE l.workspace_id=?1 AND (coalesce(i.generation,b.generation) IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled'))) OR EXISTS(
           SELECT 1 FROM foreground_answers q JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN input_admissions i USING(logical_conversation_id,input_id)
           LEFT JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
           WHERE l.workspace_id=?1 AND (o.payload_json->>'questionId' IS NOT q.question_id OR o.payload_json->>'input' IS NOT q.input_id)) OR EXISTS(
           SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN input_admissions i USING(logical_conversation_id,input_id) WHERE l.workspace_id=?1
-          AND (i.original_attempt_id IS NULL OR a.input_ref!=i.input_ref))  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources
+          AND ((a.attempt_kind='foreground' AND (i.original_attempt_id IS NULL OR a.input_ref!=i.input_ref))
+          OR (a.attempt_kind='background' AND NOT EXISTS(SELECT 1 FROM background_admissions b WHERE b.attempt_id=a.attempt_id AND b.logical_conversation_id=l.logical_conversation_id))))  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources
           USING(run_id) WHERE scope=?1 AND (state='effect_unknown' OR worktree_cleanup_state='unknown'))  OR
           EXISTS(SELECT 1 FROM matter_results WHERE workspace_id=?1 AND 'unknown' IN
           (execution_outcome,verification_status,finalization_status,timeline_delivery_status))  OR

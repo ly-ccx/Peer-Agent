@@ -867,7 +867,7 @@ pub(crate) fn prepare_external_direct_turn(
     mode: ExternalResumeMode,
 ) -> Result<ExternalDirectTurnContext, ProjectError> {
     if let Some(t) = crate::runner::logical::current(conversation) {
-        let mut rows = t.history(input)?;
+        let mut rows = t.history(Some(input))?;
         rows.pop();
         let mut facts = crate::host::conversation_runtime::HandoffFacts::default();
         for row in rows {

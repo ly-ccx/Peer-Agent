@@ -202,7 +202,7 @@ impl Session {
             }
         } else {
             if self.durable == 0 {
-                one(db.execute("INSERT INTO foreground_execution_state SELECT ?1,?2,count(*),?3,?4,1,'running',?5 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=(SELECT input_id FROM turn_attempts WHERE attempt_id=?3)",params![self.logical,self.generation,self.attempt,self.turn,raw])?)?;
+                one(db.execute("INSERT INTO foreground_execution_state SELECT ?1,?2,coalesce((SELECT attempt_no FROM background_admissions WHERE attempt_id=?3),count(*)),?3,?4,1,'running',?5 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=(SELECT input_id FROM turn_attempts WHERE attempt_id=?3)",params![self.logical,self.generation,self.attempt,self.turn,raw])?)?;
             } else {
                 let phase = match run.phase {
                     Phase::Stopped => "closed",

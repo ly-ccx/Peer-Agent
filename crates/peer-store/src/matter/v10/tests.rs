@@ -2994,3 +2994,96 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
     }
     Ok(())
 }
+
+#[test]
+fn background_admission_is_private_idempotent_and_fenced() -> Result<()> {
+    for silent in [true, false] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let l = k.initialize_workspace(F, 10000, "bot")?;
+        let events = ["inbox:1".to_owned(), "bus:2".to_owned()];
+        assert!(k.admit_background(F, "bot", &l, 1, &events).is_err());
+        let BackgroundClaim::New { attempt, turn } =
+            k.admit_background(F, "bot", &l, 0, &events)?
+        else {
+            panic!()
+        };
+        let c = ForegroundExecution {
+            fence: F,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: 1,
+        };
+        k.heartbeat_foreground(c)?;
+        assert!(
+            k.check_foreground_tool(ForegroundExecution {
+                lease_generation: 2,
+                ..c
+            })
+            .is_err()
+        );
+        assert!(k.admit_background(F, "bot", &l, 0, &events).is_err());
+        assert!(k.claim_next_due_input(op("claim"), &l, 200)?.is_none());
+        let rev = [events[1].clone(), events[0].clone()];
+        if silent {
+            k.record_foreground_execution(c,&json!({"id":"private","turnId":turn,"kind":"agent_turn","quietSummary":{"title":"silent"},"rounds":["private"]}),&[])?;
+            k.end_background(c, BackgroundEnd::Silent)?;
+            assert!(matches!(
+                k.admit_background(F, "bot", &l, 0, &rev)?,
+                BackgroundClaim::Completed { message: None, .. }
+            ));
+            let summaries = k.quiet_background_turns("w", "bot", &l)?;
+            assert_eq!(summaries.len(), 1);
+            assert!(summaries[0].get("rounds").is_none());
+        } else {
+            assert!(matches!(
+                k.end_background(c, BackgroundEnd::Unknown),
+                Err(Error::Unknown)
+            ));
+            assert!(matches!(
+                k.admit_background(F, "bot", &l, 0, &rev),
+                Err(Error::Unknown)
+            ));
+            assert!(k.erase_workspace(F, false).is_err());
+        }
+        assert!(k.check_foreground_tool(c).is_err());
+        for t in ["input_admissions", "timeline_outbox", "foreground_answers"] {
+            assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {t}")), 0);
+        }
+        let maintenance = MaintenanceWriter::open_live(home.path())?;
+        assert!(
+            maintenance
+                .0
+                .prepare("SELECT * FROM background_admissions")
+                .is_err()
+        );
+        k.db.execute("UPDATE workspace_writer SET mode='paused'", [])?;
+        assert!(
+            k.admit_background(F, "bot", &l, 0, &["other".into()])
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn background_digest_replay_keeps_original_timestamp_and_anchor() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_live(home.path())?;
+    let l = k.initialize_workspace(F, 10000, "bot")?;
+    let mut msg = json!({"id":"digest:w:2026-11-20","role":"assistant","kind":"agent_reply","content":"summary","meta":{"surfacing":"digest","digestDate":"2026-11-20"},"createdAt":"2026-11-20T09:05:00Z"});
+    let first = k.enqueue_digest(F, "bot", &l, &msg)?;
+    msg["createdAt"] = json!("2026-11-20T09:10:00Z");
+    assert_eq!(first, k.enqueue_digest(F, "bot", &l, &msg)?);
+    assert_eq!(first["id"], k.commit_next_timeline_item(F, &l)?.unwrap());
+    msg["content"] = json!("conflict");
+    assert!(matches!(
+        k.enqueue_digest(F, "bot", &l, &msg),
+        Err(Error::OperationConflict)
+    ));
+    assert_eq!(count(&k.db, "SELECT count(*) FROM timeline_outbox"), 1);
+    Ok(())
+}

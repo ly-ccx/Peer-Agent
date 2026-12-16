@@ -94,7 +94,7 @@ impl QuietFeedProjector<'_> {
             ));
         }
         let page = k.read_logical_timeline_page(main.workspace, main.logical, None, 512)?;
-        let messages = page
+        let mut messages = page
             .messages
             .into_iter()
             .map(|mut m| {
@@ -106,6 +106,7 @@ impl QuietFeedProjector<'_> {
                 }
             })
             .collect::<Vec<_>>();
+        messages.extend(k.quiet_background_turns(main.workspace, main.bot, main.logical)?);
         let mut turns = vec![];
         for e in
             sources::collect_turn_items(&messages, window).map_err(|_| VNextError::Incompatible)?
