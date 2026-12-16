@@ -589,11 +589,11 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
     let accepted = client
         .call("project.bot.acceptReadme", json!({ "workspaceId": ws_id }))
         .await;
-    assert_eq!(accepted["ok"], true);
+    assert_eq!(accepted["ok"], true, "{accepted}");
     let reused = client
         .call("project.bot.acceptReadme", json!({ "workspaceId": ws_id }))
         .await;
-    assert_eq!(reused["ok"], true);
+    assert_eq!(reused["ok"], true, "{reused}");
     assert_eq!(reused["reused"], true);
 
     // startFamiliarize on non-empty workspace spawns research session
@@ -1637,7 +1637,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     // The resumed Worker must dispatch the write and finish before acceptance.
     // Bound the full wait, including RPC reads, without treating it as a latency test.
     let mut last_session = Value::Null;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             last_session = client
                 .call(

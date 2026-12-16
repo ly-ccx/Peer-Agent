@@ -846,38 +846,14 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
 
 #[tokio::test]
 async fn phase1a_daemon_file_directory_and_git_rules() {
-    async fn expect_completion(
-        daemon: &mut WorkspaceDaemon,
-        model: &WorkspaceModel,
-        bot: &str,
-        tool: &str,
-    ) {
-        // Git records several process completions before returning the snapshot.
+    async fn expect_completion(daemon: &mut WorkspaceDaemon, bot: &str, tool: &str) {
+        // An idle notification between tools is not the terminal receipt.
         let completion = Duration::from_secs(if tool == "git_query" { 90 } else { 15 });
-        let terminal = daemon
+        daemon
             .wait_until("presence.changed", completion, |params| {
-                params["entityId"] == bot
-                    && matches!(
-                        params["state"].as_str(),
-                        Some("done_recent" | "idle" | "blocked")
-                    )
+                params["entityId"] == bot && params["state"] == "done_recent"
             })
             .await;
-        assert_eq!(
-            terminal["state"],
-            "done_recent",
-            "{tool}: {:?}",
-            model
-                .requests
-                .lock()
-                .await
-                .last()
-                .and_then(|req| req["messages"]
-                    .as_array()?
-                    .iter()
-                    .rev()
-                    .find(|m| m["role"] == "tool"))
-        );
     }
     let home = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
@@ -935,11 +911,11 @@ async fn phase1a_daemon_file_directory_and_git_rules() {
         );
         let decided = daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"allow_always","operationId":input,"expectedPolicyRevision":card["policyRevision"]})).await;
         assert!(decided["ruleId"].is_string(), "{tool}: {decided}");
-        expect_completion(&mut daemon, &model, &bot, tool).await;
+        expect_completion(&mut daemon, &bot, tool).await;
         let next = format!("next-{tool}");
         model.tool(&next, tool, json!({"path":path})).await;
         daemon.submit(&bot, &next).await;
-        expect_completion(&mut daemon, &model, &bot, tool).await;
+        expect_completion(&mut daemon, &bot, tool).await;
         assert!(
             model.requests.lock().await.iter().any(|request| {
                 let payload = request.to_string();
@@ -1128,10 +1104,26 @@ async fn phase1a_daemon_blocks_destructive_command_before_approval() {
             params["entityId"] == bot && params["state"] == "idle"
         })
         .await;
+    // The denial belongs to the private tool journal. Public history can
+    // include its safe summary, but must never expose the execution record.
+    let logical = anchor_main(home.path(), &bot);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let records = logical_fixture::private_records(home.path(), &logical);
+            if records.iter().any(|row| {
+                row["kind"] == "direct_tool_step" && row.to_string().contains("destructive_command")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("missing governed destructive command denial");
     let conversation = daemon
         .rpc("project.bot.readConversation", json!({"workspaceId":bot}))
         .await;
-    assert!(conversation.to_string().contains("destructive_command"));
+    assert!(!conversation.to_string().contains("direct_tool_step"));
     let refused = daemon.rpc("vault.rules.upsert",json!({"operationId":"delete-for-ever","rule":{"botScope":{"kind":"bot","botId":bot},"capability":"local.shell.exec","scopeConstraint":{"kind":"exact_path","path":sentinel.canonicalize().unwrap()},"decision":"allow_always"}})).await;
     assert_eq!(refused["code"], "PERSISTENT_RULE_NOT_ALLOWED");
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "approved content");

@@ -11,6 +11,20 @@ async fn submit(
     runtime: Value,
 ) {
     if matches!(id, "second" | "third") {
+        // Activity can end before the published answer enters the snapshot.
+        // Wait for the prior input's durable anchor before previewing the pack.
+        let prior = if id == "second" { "first" } else { "second" };
+        let logical = anchor_main(home, workspace);
+        let db = rusqlite::Connection::open_with_flags(
+            home.join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(15),async{
+            while !db.prepare("SELECT 1 FROM turn_attempts a JOIN message_index i ON i.message_id=a.timeline_message_id WHERE a.logical_conversation_id=? AND a.input_id=? AND a.state='answered'").unwrap().exists([logical.as_str(),prior]).unwrap(){
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("prior answer missing from L");
         let mut change = json!({"workspaceId":workspace,"sourceConversationId":anchor_main(home,workspace),
             "targetInstanceId":runtime["instanceId"].as_str().unwrap_or("peer-builtin"),
             "targetModel":runtime["model"],"targetEffort":runtime["effort"]});
