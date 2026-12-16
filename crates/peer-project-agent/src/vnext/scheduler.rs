@@ -117,10 +117,7 @@ impl UnifiedScheduler {
         stop: CancellationToken,
     ) -> Result<()> {
         use db::DueKind::*;
-        let mut slots = db::DueScheduleFilter::default();
-        let mut background = HashMap::<Bot, CancellationToken>::new();
-        let mut jobs = JoinSet::new();
-        let mut pending = HashSet::new();
+        let mut flight = InFlight::default();
         let mut woke = false;
         let mut last = None;
         loop {
@@ -132,13 +129,13 @@ impl UnifiedScheduler {
             notified.as_mut().enable();
             let now = clock.wall_ms();
             self.counters.scheduler_polls.fetch_add(1, Relaxed);
-            slots.open_breaker_bots = open_breakers(k, d.bindings(), now)?;
-            for bot in &slots.busy_foreground_bots {
+            flight.slots.open_breaker_bots = open_breakers(k, d.bindings(), now)?;
+            for bot in &flight.slots.busy_foreground_bots {
                 if d.single_concurrency(bot) {
-                    slots.open_breaker_bots.insert(bot.clone());
+                    flight.slots.open_breaker_bots.insert(bot.clone());
                 }
             }
-            let mut due = k.peek_next_due_work(now, &slots)?;
+            let mut due = k.peek_next_due_work(now, &flight.slots)?;
             due.ready_items.sort_by_key(|i| {
                 (
                     i.kind != Input,
@@ -150,44 +147,15 @@ impl UnifiedScheduler {
             let mut started = 0;
             for item in due.ready_items.into_iter().take(32) {
                 let bot = (item.workspace_id.clone(), item.bot_id.clone());
-                let token = stop.child_token();
-                let lane = match item.kind {
-                    Input => {
-                        if d.single_concurrency(&bot)
-                            && let Some(bg) = background.get(&bot)
-                        {
-                            bg.cancel()
-                        }
-                        slots.busy_foreground_bots.insert(bot.clone());
-                        0
-                    }
-                    Mail => {
-                        if d.single_concurrency(&bot) && slots.busy_foreground_bots.contains(&bot) {
-                            continue;
-                        }
-                        background.insert(bot.clone(), token.clone());
-                        slots.busy_background_bots.insert(bot.clone());
-                        1
-                    }
-                    _ => 2,
-                };
-                let key = (
-                    bot.clone(),
-                    lane,
-                    format!("{:?}", item.kind),
-                    item.key.clone(),
-                );
-                if !pending.insert(key.clone()) {
+                if !flight.dispatch(k, d, item, now, &stop)? {
                     continue;
                 }
-                let job = d.claim(k, item, now, token)?;
-                jobs.spawn(async move { (key, job.await) });
                 last = Some(bot);
                 started += 1;
             }
             if started > 0 {
                 self.counters.executed_batches.fetch_add(1, Relaxed);
-            } else if woke && jobs.is_empty() {
+            } else if woke && flight.jobs.is_empty() {
                 self.counters.empty_wakeups.fetch_add(1, Relaxed);
             }
             woke = false;
@@ -201,20 +169,104 @@ impl UnifiedScheduler {
                 }
             };
             tokio::select! {
-            biased;
-            _=stop.cancelled()=>return Ok(()),
-            Some(done)=jobs.join_next(),if !jobs.is_empty()=>{
-            let (key,commit)=done.map_err(|_|Error::EffectUnknown)?;
-            pending.remove(&key);
-            let (bot,lane,..)=key;
-            if lane==0{slots.busy_foreground_bots.remove(&bot);}
-            if lane==1{background.remove(&bot);slots.busy_background_bots.remove(&bot);}
-            commit(k,clock.wall_ms())?;
-            }
-            _=&mut notified=>woke=true,
-            _=wait=>{},
-            _=tokio::task::yield_now(),if started>0=>{}
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                Some(done) = flight.jobs.join_next(), if !flight.jobs.is_empty() => {
+                    let (key,commit) = done.map_err(|_| Error::EffectUnknown)?;
+                    flight.release(key);
+                    commit(k, clock.wall_ms())?;
+                }
+                _ = &mut notified => woke = true,
+                _ = wait => {},
+                _ = tokio::task::yield_now(), if started > 0 => {}
             }
         }
     }
 }
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Lane {
+    Foreground,
+    Background,
+    Other(std::mem::Discriminant<db::DueKind>),
+}
+type Key = (Bot, Lane, String);
+
+#[derive(Default)]
+struct InFlight {
+    slots: db::DueScheduleFilter,
+    background: HashMap<Bot, CancellationToken>,
+    pending: HashSet<Key>,
+    jobs: JoinSet<(Key, Commit)>,
+}
+
+impl InFlight {
+    fn dispatch(
+        &mut self,
+        k: &mut db::MatterKernelV10,
+        d: &mut impl Dispatcher,
+        item: db::DueItem,
+        now: i64,
+        stop: &CancellationToken,
+    ) -> Result<bool> {
+        use Lane::{Background, Foreground};
+        let bot = (item.workspace_id.clone(), item.bot_id.clone());
+        let single = d.single_concurrency(&bot);
+        let lane = match item.kind {
+            db::DueKind::Input => Foreground,
+            db::DueKind::Mail => Background,
+            _ => Lane::Other(std::mem::discriminant(&item.kind)),
+        };
+        let key = (bot.clone(), lane, item.key.clone());
+        if self.pending.contains(&key)
+            || match key.1 {
+                Foreground => self.slots.busy_foreground_bots.contains(&bot),
+                Background => {
+                    self.slots.busy_background_bots.contains(&bot)
+                        || single && self.slots.busy_foreground_bots.contains(&bot)
+                }
+                _ => false,
+            }
+        {
+            return Ok(false);
+        }
+        let token = stop.child_token();
+        let job = d.claim(k, item, now, token.clone())?;
+        // Publish occupancy and preemption together, only after a durable claim.
+        self.pending.insert(key.clone());
+        match key.1 {
+            Foreground => {
+                self.slots.busy_foreground_bots.insert(bot.clone());
+                if single && let Some(bg) = self.background.get(&bot) {
+                    bg.cancel();
+                }
+            }
+            Background => {
+                self.slots.busy_background_bots.insert(bot.clone());
+                self.background.insert(bot, token);
+            }
+            _ => {}
+        }
+        self.jobs.spawn(async move { (key, job.await) });
+        Ok(true)
+    }
+
+    fn release(&mut self, key: Key) {
+        self.pending.remove(&key);
+        let (bot, kind, _) = key;
+        match kind {
+            Lane::Foreground => {
+                self.slots.busy_foreground_bots.remove(&bot);
+            }
+            Lane::Background => {
+                self.background.remove(&bot);
+                self.slots.busy_background_bots.remove(&bot);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/scheduler.rs"]
+mod tests;

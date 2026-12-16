@@ -372,6 +372,7 @@ async fn r04_concurrent_race_and_context_isolation() {
 }
 // ps reports accumulated process CPU in centiseconds on Darwin. A dedicated
 // child keeps the rest of the test harness outside the measurement.
+#[cfg(unix)]
 fn cpu() -> f64 {
     let out = Command::new("ps")
         .args(["-p", &std::process::id().to_string(), "-o", "time="])
@@ -383,6 +384,28 @@ fn cpu() -> f64 {
         .trim()
         .split(':')
         .fold(0., |s, x| s * 60. + x.parse::<f64>().unwrap())
+}
+#[cfg(windows)]
+fn cpu() -> f64 {
+    let query = format!(
+        "(Get-Process -Id {}).TotalProcessorTime.TotalSeconds",
+        std::process::id()
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &query])
+        .output()
+        .expect("PowerShell is required for Windows process CPU time");
+    assert!(
+        out.status.success(),
+        "Get-Process failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    // PowerShell formats fractional seconds using the current culture.
+    raw.trim()
+        .replace(',', ".")
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid Get-Process TotalProcessorTime.TotalSeconds: {raw:?}"))
 }
 #[tokio::test]
 async fn vnext_projection_and_idle_cpu_proof() {

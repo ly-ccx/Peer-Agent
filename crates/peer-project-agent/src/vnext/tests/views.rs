@@ -218,3 +218,163 @@ fn vnext_projection_legacy_anchors() {
         );
     }
 }
+
+#[test]
+fn vnext_projection_legacy_verdicts_and_invalid_envelopes() {
+    use ProjectionStatus as S;
+    let (_dir, mut k, l) = fixture("peer");
+    let id = k.settle_run(op("settle"), R, evidence()).unwrap();
+    for (i, (status, l1, l2, validity)) in [
+        (
+            S::Pending,
+            GateState::Pending,
+            None,
+            ProjectionValidity::Missing,
+        ),
+        (
+            S::Unknown,
+            GateState::Pending,
+            None,
+            ProjectionValidity::Missing,
+        ),
+        (
+            S::Blocked,
+            GateState::Blocked,
+            None,
+            ProjectionValidity::Incomplete,
+        ),
+        (
+            S::Passed,
+            GateState::Passed,
+            Some(ReviewState::Passed),
+            ProjectionValidity::Valid,
+        ),
+        (
+            S::Rejected,
+            GateState::Passed,
+            Some(ReviewState::Rejected),
+            ProjectionValidity::Valid,
+        ),
+        (
+            S::InfraUnavailable,
+            GateState::Passed,
+            Some(ReviewState::InfraUnavailable),
+            ProjectionValidity::Valid,
+        ),
+        (
+            S::Skipped,
+            GateState::Passed,
+            Some(ReviewState::Skipped),
+            ProjectionValidity::Valid,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = snap(&k, &l).results[0].version;
+        k.record_verification(
+            op(&format!("history-{i}")),
+            SETTLED,
+            &id,
+            version,
+            json!(status).as_str().unwrap(),
+            &json!({"legacy":"private"}),
+        )
+        .unwrap();
+        let v = &projection(&k, &l).items[0].verification;
+        assert_eq!(
+            (v.status, v.l1, v.l2, v.delivery_validity),
+            (status, l1, l2, validity)
+        );
+    }
+    let main = projection::Main {
+        workspace: "w",
+        bot: "bot",
+        logical: &l,
+    };
+    let request = ReadProjectionV1Request {
+        workspace_id: "w".into(),
+        bot_id: "bot".into(),
+        logical_conversation_id: l.clone(),
+        limit: 10,
+        locale: "zh".into(),
+        after_seq: None,
+        cursor: None,
+    };
+    for (i,bad) in [
+        json!({"status":"blocked","deliveryValidity":"incomplete","l1":"blocked","l2":"passed","reasonCodes":[]}),
+        json!({"status":"pending","deliveryValidity":"missing","l1":"pending","l2":null,"reasonCodes":[]}),
+        json!({"reasonCodes":[]}),json!({"deliveryValidity":"valid"}),json!({"l1":"blocked"})
+    ].into_iter().enumerate(){
+        let version=snap(&k,&l).results[0].version;
+        k.record_verification(op(&format!("damaged-{i}")),SETTLED,&id,version,"blocked",&bad).unwrap();
+        assert_eq!(projection::read(&k,main,&request,vec![]),Err(VNextError::Incompatible));
+    }
+}
+
+#[test]
+fn vnext_projection_legacy_finalization_never_exports_raw_diagnostics() {
+    for (status, error) in [
+        ("failed", json!({"stderr":"private","old":"secret"})),
+        ("no_reply", json!({"subject":"ignored"})),
+        ("failed", json!({"failureStage":"config"})),
+    ] {
+        let (_dir, mut k, l) = fixture("peer");
+        let id = k.settle_run(op("settle"), R, evidence()).unwrap();
+        let receipt = k
+            .claim_finalization(op("claim"), SETTLED, &id, 1, 500)
+            .unwrap();
+        let [seq, generation, version] = serde_json::from_str(&receipt).unwrap();
+        let damaged = error.get("failureStage").is_some();
+        k.commit_finalization(
+            op("finish"),
+            SETTLED,
+            &id,
+            2,
+            db::Lease {
+                seq,
+                generation,
+                version,
+                owner: F.owner,
+            },
+            &db::Conclusion {
+                status,
+                summary: None,
+                error: Some(error),
+                action: None,
+            },
+        )
+        .unwrap();
+        let p = projection::read(
+            &k,
+            projection::Main {
+                workspace: "w",
+                bot: "bot",
+                logical: &l,
+            },
+            &ReadProjectionV1Request {
+                workspace_id: "w".into(),
+                bot_id: "bot".into(),
+                logical_conversation_id: l.clone(),
+                limit: 10,
+                locale: "zh".into(),
+                after_seq: None,
+                cursor: None,
+            },
+            vec![],
+        );
+        if damaged {
+            assert_eq!(p, Err(VNextError::Incompatible));
+            continue;
+        }
+        let p = p.unwrap();
+        let failure = &p.items[0].finalization.failure;
+        if status == "failed" {
+            assert_eq!(json!(failure)["causeCode"], "UNKNOWN");
+            assert_eq!(json!(failure)["subject"]["mailSeq"], seq);
+            assert!(!json!(p).to_string().contains("private"));
+        } else {
+            assert!(failure.is_none())
+        }
+    }
+}

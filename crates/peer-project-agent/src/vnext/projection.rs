@@ -122,26 +122,111 @@ fn action(
     }
 }
 fn verification(r: Option<&db::ResultRecord>) -> Result<ProjectionVerification> {
+    use ProjectionStatus as Status;
     let status = state(r.map_or("pending", |x| &x.verification_status))?;
-    if let Some(x) = r
-        && x.verification_json != "{}"
-    {
-        let v: ProjectionVerification = decode(&x.verification_json)?;
-        if v.status != status || v.l1 == GateState::Blocked && v.l2.is_some() {
-            return Err(Error::Incompatible);
+    if let Some(x) = r {
+        let value: serde_json::Value = decode(&x.verification_json)?;
+        let fields = value.as_object().ok_or(Error::Incompatible)?;
+        if ["l1", "deliveryValidity", "reasonCodes"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+        {
+            let v: ProjectionVerification =
+                serde_json::from_value(value).map_err(|_| Error::Incompatible)?;
+            if v.status != status || v.l1 == GateState::Blocked && v.l2.is_some() {
+                return Err(Error::Incompatible);
+            }
+            return Ok(v);
         }
-        return Ok(v);
     }
+    // Wave 3A preserved the entire execution evidence here. Only the status
+    // column represents an admitted verdict; never expose evidence fields.
+    let l2 = match status {
+        Status::Passed => Some(ReviewState::Passed),
+        Status::Rejected => Some(ReviewState::Rejected),
+        Status::InfraUnavailable => Some(ReviewState::InfraUnavailable),
+        Status::Skipped => Some(ReviewState::Skipped),
+        Status::Blocked | Status::Pending | Status::Unknown => None,
+    };
+    let (l1, delivery_validity) = match status {
+        Status::Blocked => (GateState::Blocked, ProjectionValidity::Incomplete),
+        Status::Pending | Status::Unknown => (GateState::Pending, ProjectionValidity::Missing),
+        _ => (GateState::Passed, ProjectionValidity::Valid),
+    };
     Ok(ProjectionVerification {
         status,
-        delivery_validity: ProjectionValidity::Missing,
-        l1: if status == ProjectionStatus::Blocked {
-            GateState::Blocked
-        } else {
-            GateState::Pending
-        },
-        l2: None,
+        delivery_validity,
+        l1,
+        l2,
         reason_codes: vec![],
+    })
+}
+
+fn failure(raw: Option<&str>, legacy: impl FnOnce() -> Result<FailureV1>) -> Result<FailureV1> {
+    if let Some(raw) = raw {
+        let value: serde_json::Value = decode(raw)?;
+        let fields = value.as_object().ok_or(Error::Incompatible)?;
+        // retryable also occurs on legacy queue entries.
+        if [
+            "subject",
+            "failureStage",
+            "causeCode",
+            "diagnosticId",
+            "helperLookupSource",
+            "helperExitKind",
+            "helperExists",
+            "userSafeMessage",
+            "providerRef",
+        ]
+        .iter()
+        .any(|k| fields.contains_key(*k))
+        {
+            return serde_json::from_value(value).map_err(|_| Error::Incompatible);
+        }
+    }
+    legacy()
+}
+
+fn historical_failure(
+    subject: FailureSubjectV1,
+    stage: FailureStage,
+    cause: CauseCode,
+    retryable: bool,
+    safe: Option<&str>,
+) -> Result<FailureV1> {
+    // Projection reads must not mint a new diagnostic ID on every refresh.
+    let id = digest(json!([subject, stage, cause]).to_string());
+    let zh = safe != Some(user_safe_message(stage, cause, false));
+    serde_json::from_value(json!({
+        "subject":subject,"failureStage":stage,"causeCode":cause,
+        "helperLookupSource":HelperLookupSource::None,"helperExists":null,"helperExitKind":null,
+        "durationMs":0,"retryable":retryable,"diagnosticId":id,
+        "userSafeMessage":user_safe_message(stage,cause,zh)
+    }))
+    .map_err(|_| Error::Incompatible)
+}
+
+fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
+    failure(a.diagnostic_json.as_deref(), || {
+        let stage = a
+            .failure_stage
+            .as_deref()
+            .and_then(|s| state(s).ok())
+            .unwrap_or(FailureStage::ModelLoad);
+        let cause = a
+            .failure_cause_code
+            .as_deref()
+            .and_then(|s| state(s).ok())
+            .unwrap_or(CauseCode::Unknown);
+        historical_failure(
+            FailureSubjectV1::Attempt {
+                attempt_id: a.attempt_id.clone(),
+            },
+            stage,
+            cause,
+            a.retryable != 0,
+            a.user_safe_message.as_deref(),
+        )
     })
 }
 fn item(
@@ -149,22 +234,40 @@ fn item(
     m: &db::MatterRecord,
     actions: &mut Vec<NeedsYouActionProjection>,
 ) -> Result<MatterProjectionV2> {
-    let run = s
-        .runs
-        .iter()
-        .find(|r| m.active_run_id.as_ref() == Some(&r.run_id));
-    let r = s
-        .results
-        .iter()
-        .find(|r| m.active_run_id.as_ref() == Some(&r.run_id));
+    let run = s.runs.iter().find(|r| {
+        r.matter_id == m.matter_id && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
+    });
+    let r = s.results.iter().find(|r| {
+        r.matter_id == m.matter_id && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
+    });
     let verification = verification(r)?;
+    let status = state(r.map_or("pending", |r| &r.finalization_status))?;
     let finalization = ProjectionFinalization {
-        status: state(r.map_or("pending", |r| &r.finalization_status))?,
+        status,
         reply_ref: r.and_then(|r| r.finalization_reply_message_id.clone()),
         summary: r.and_then(|r| r.finalization_summary.clone()),
         failure: r
-            .and_then(|r| r.finalization_error_json.as_deref())
-            .map(decode)
+            .filter(|_| status == FinalizationState::Failed)
+            .map(|x| {
+                failure(x.finalization_error_json.as_deref(), || {
+                    // Imported results can predate settled mail. Zero is outside the one-based mailbox.
+                    let mail_seq = s
+                        .mailbox
+                        .iter()
+                        .find(|b| b.run_id == x.run_id && b.epoch == x.epoch && b.kind == "settled")
+                        .map_or(0, |b| b.seq as u64);
+                    historical_failure(
+                        FailureSubjectV1::ResultMail {
+                            result_id: x.result_id.clone(),
+                            mail_seq,
+                        },
+                        FailureStage::ModelLoad,
+                        CauseCode::Unknown,
+                        false,
+                        None,
+                    )
+                })
+            })
             .transpose()?,
     };
     let timeline = ProjectionTimeline {
@@ -232,7 +335,9 @@ fn item(
         matter_id: m.matter_id.clone(),
         number: m.number as u64,
         brief_revision: m.brief_revision as u64,
-        run_id: m.active_run_id.clone(),
+        run_id: run
+            .map(|x| x.run_id.clone())
+            .or_else(|| m.active_run_id.clone()),
         epoch: run.map(|x| x.epoch as u64),
         result_id: r.map(|x| x.result_id.clone()),
         version: r.map_or(m.revision, |r| r.version) as u64,
@@ -243,7 +348,7 @@ fn item(
         resource_availability: s
             .resources
             .iter()
-            .find(|x| Some(&x.run_id) == m.active_run_id.as_ref())
+            .find(|x| run.is_some_and(|r| x.run_id == r.run_id))
             .map_or("unknown".into(), |x| x.worktree_cleanup_state.clone()),
         action_ids: actions[start..]
             .iter()
@@ -337,7 +442,7 @@ pub fn read(
                 attempt_id: None,
                 semantic_code: x.semantic_code.clone(),
                 display: x.display.clone(),
-                actor_label: "Bot".into(),
+                actor_label: m.owner_bot_id.clone(),
                 folded_into_message_id: if x.timeline.status == TimelineState::Acked {
                     x.timeline.message_id.clone()
                 } else {
@@ -396,7 +501,9 @@ pub fn read(
             replacement_state: replacement.map(|x| x.state.clone()),
             state: st,
             version: a.version as u64,
-            failure: a.diagnostic_json.as_deref().map(decode).transpose()?,
+            failure: (st == AttemptState::Failed)
+                .then(|| attempt_failure(a))
+                .transpose()?,
             retryable: a.retryable != 0,
             message_id: a.timeline_message_id.clone(),
             action_ids: ids,
