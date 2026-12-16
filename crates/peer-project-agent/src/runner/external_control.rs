@@ -2636,10 +2636,26 @@ mod tests {
         assert_eq!(&run["blockReason"], reason, "{detail}");
         assert_eq!(&run["failureCode"], reason, "{detail}");
         let events = detail["events"].as_array().unwrap();
-        assert_eq!(events.len(), 2, "{detail}");
-        assert_eq!(events[1]["kind"], "progress", "{detail}");
-        assert_eq!(events[1]["payload"]["state"], "blocked", "{detail}");
-        assert_eq!(events[1]["payload"]["code"], run["failureCode"], "{detail}");
+        let blockers = events
+            .iter()
+            .filter(|e| e["kind"] == "progress" && e["payload"]["state"] == "blocked")
+            .collect::<Vec<_>>();
+        assert_eq!(blockers.len(), 1, "{detail}");
+        assert_eq!(blockers[0]["payload"]["code"], run["failureCode"]);
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM matter_runs WHERE matter_id=?",
+                [blocked["matterId"].as_str().unwrap()],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
         std::fs::remove_file(&worktrees).unwrap();
 
         let opened = dispatch("choose", "worktree", Some("Peer-Agent")).unwrap();
@@ -2887,7 +2903,7 @@ mod tests {
                 assert_eq!(read["latestRun"]["state"], "blocked", "{read}");
                 assert!(read["latestRun"]["failureCode"].is_string(), "{read}");
                 assert_eq!(
-                    read["events"][1]["payload"]["code"],
+                    read["events"].as_array().unwrap().iter().find(|e|e["kind"]=="progress" && e["payload"]["state"]=="blocked").unwrap()["payload"]["code"],
                     read["latestRun"]["failureCode"]
                 );
                 std::fs::remove_file(&worktrees).unwrap();
@@ -4530,7 +4546,7 @@ mod tests {
                 let store = host.conversations();
                 let worker = store
                     .create_project_conversation(&NewProjectConversation {
-                        id:None,title:"Worker",workspace_id:&ws.workspace_id,workspace_path:root.to_str(),role:"work_session",parent_conversation_id:Some(&conv_id),mode:"chat",created_at:at
+                        id:None,title:"Worker",workspace_id:&ws.workspace_id,workspace_path:root.to_str(),role:"work_session",parent_conversation_id:Some(&conv_id),mode:"goal",created_at:at
                     },None,None)
                     .unwrap();
                 let worker_id = worker["id"].as_str().unwrap().to_owned();
@@ -4543,7 +4559,7 @@ mod tests {
                     acquired_at: at.into(),
                 };
                 let (mut exec_token, _) = store
-                    .claim_conversation_execution(
+                    .claim_worker_tool_execution(
                         &history,
                         &NewConversationExecution {
                             stream_id: "s-ext",
@@ -4551,13 +4567,13 @@ mod tests {
                             owner: &owner,
                             attribution: &json!({
                                 "id":"s-ext","streamId":"s-ext","at":at,"modelProviderId":"test::test",
-                                "model":"test","role":"chat","runId":handed_plan["planId"],"attemptId":"a-0",
+                                "model":"test","role":"work_session","workspaceId":ws.workspace_id,"runId":handed_plan["planId"],"attemptId":"a-0",
                                 "runtimeKind":"peer","runtimeInstanceId":"peer-builtin","source":"peer_provider",
                             }),
                             selected_model: None,
                             at,
                         },
-                        None,
+                        &ws.workspace_id,&conv_id,
                     )
                     .unwrap();
                 store.stop_conversation_admission(&mut exec_token, at).unwrap();

@@ -386,30 +386,32 @@ fn small_candidate_l1() {
 async fn blocked_candidates_never_send_verifier_http() {
     use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
     use crate::test_model::{mock_model, sse_text, start_mock_server};
-    let f = Fixture::new();
-    init(f.workspace.path());
-    let (_, mut plan) = f.spawn("auto", None, None);
-    let sup = f.host.supervisor();
-    let service = crate::matter::MatterService::new(&sup.data_home);
-    let id = service
-        .create_user(
-            &f.scope,
-            "gate-test",
-            serde_json::from_value(
-                json!({"title":"Gate","goal":"Check files","constraints":[],"doneMeans":"Commit"}),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-        .receipt["matterId"]
-        .clone();
-    plan["delegationOrigin"]["matterId"] = id;
-    plan["status"] = json!("completed");
-    plan["delegationOrigin"]["phase"] = json!("completed");
-    let path = tree(&plan["deliveryBinding"]).to_owned();
     let server = start_mock_server(vec![Box::new(|_| sse_text("{}"))]);
     let model = mock_model(&server.endpoint);
     for case in ["missing", "stub", "no_commit", "dirty"] {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let service = crate::matter::MatterService::new(&sup.data_home);
+        let parent = f
+            .host
+            .logical_main(&f.host.profiles().read(&f.scope).unwrap())
+            .unwrap();
+        let opened=service.dispatch_supervised(sup,&crate::matter::LiveDispatch{scope:&f.scope,workspace:f.workspace.path(),conversation_id:&parent,anchors:&["input".to_string()],holds_lease:true},&json!({"operationId":"gate-test","title":"Gate","goal":"Check files","doneMeans":"Commit","specBody":"Verify worktree changes","deliveryContract":"code_patch","isolation":"worktree"})).unwrap();
+        let session = opened["runId"].as_str().unwrap();
+        let lease = peer_store::matter::MatterStore::new(&sup.data_home)
+            .acquire_worker_run_lease(
+                &f.scope,
+                opened["matterId"].as_str().unwrap(),
+                session,
+                0,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        let mut plan = sup.find_plan_by_session(&f.scope, session).unwrap();
+        plan["status"] = json!("completed");
+        plan["delegationOrigin"]["phase"] = json!("completed");
+        let path = tree(&plan["deliveryBinding"]).to_owned();
         match case {
             "stub" => crate::matter::record_worker_delivery(
                 &sup.data_home,
@@ -425,6 +427,11 @@ async fn blocked_candidates_never_send_verifier_http() {
                 "Fixed HTTP 404. Evidence: test passed.",
             ),
             "dirty" => {
+                crate::matter::record_worker_delivery(
+                    &sup.data_home,
+                    &mut plan,
+                    "Fixed HTTP 404. Evidence: test passed.",
+                );
                 std::fs::write(path.join("change"), "test").unwrap();
                 git(&path, &["add", "."]);
                 commit(&path, "change");
@@ -449,13 +456,37 @@ async fn blocked_candidates_never_send_verifier_http() {
             copy["verificationV2"]["deterministic_gate"]["codes"][0], code,
             "{case}"
         );
-        sup.save_plan_json(&plan).unwrap();
-        let persisted = sup.read_plan(plan["planId"].as_str().unwrap()).unwrap();
         let err = sup
-            .reverify_session(persisted, None, &model, &CancellationToken::new(), || true)
+            .reverify_session(
+                plan.clone(),
+                None,
+                &model,
+                &CancellationToken::new(),
+                || true,
+            )
             .await
             .unwrap_err();
-        assert_eq!(err.code, "candidate_changed", "{case}");
+        assert_eq!(err.code, "UPGRADE_REQUIRED");
+        sup.persist_matter_terminal(&mut copy, Some(lease.fencing_token))
+            .unwrap();
+        if case == "missing" {
+            assert_eq!(copy["delegationOrigin"]["runtimeOutcome"], "unknown");
+        } else {
+            let persisted = sup.find_plan_by_session(&f.scope, session).unwrap();
+            let error = sup
+                .verify_requested_session(
+                    persisted,
+                    None,
+                    Some(&model),
+                    &CancellationToken::new(),
+                    || true,
+                    Some("verify"),
+                    Some(2),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "candidate_changed", "{case}");
+        }
         assert!(server.requests.lock().unwrap().is_empty());
     }
 }
