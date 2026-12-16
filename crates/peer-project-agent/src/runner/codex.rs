@@ -86,7 +86,6 @@ pub(super) struct ExternalTurnInput {
     pub(super) reply_to: Vec<String>,
     pub(super) intake_digest: String,
     pub(super) wake_event_ids: Vec<String>,
-    pub(super) matter_wake_event_ids: Vec<String>,
     pub(super) is_wake: bool,
 }
 
@@ -229,35 +228,12 @@ impl ProjectAgentRunner {
                 .iter()
                 .filter_map(|event| event["eventId"].as_str().map(str::to_owned))
                 .collect();
-            let matter_wake_event_ids: Vec<String> = opts
-                .wake_events
-                .iter()
-                .filter(|event| event["matterOutboxId"].is_number())
-                .filter_map(|event| event["eventId"].as_str().map(str::to_owned))
-                .collect();
-            let matter_retry_attempt = opts
-                .wake_events
-                .iter()
-                .filter(|event| event["matterOutboxId"].is_number())
-                .filter_map(|event| event["payload"]["wakeRetry"]["attempts"].as_u64())
-                .max()
-                .filter(|attempts| *attempts > 0);
-            let wake_hash = if let Some(attempt) = matter_retry_attempt.filter(|_| retry.is_none())
-            {
-                crate::sha256_json(&json!([
-                    "wake",
-                    opts.conversation_id,
-                    &wake_event_ids,
-                    format!("matter-wake-retry-{attempt}")
-                ]))
-            } else {
-                crate::sha256_json(&json!([
-                    "wake",
-                    opts.conversation_id,
-                    &wake_event_ids,
-                    retry
-                ]))
-            };
+            let wake_hash = crate::sha256_json(&json!([
+                "wake",
+                opts.conversation_id,
+                &wake_event_ids,
+                retry
+            ]));
             let turn_id = super::logical::current(opts.conversation_id)
                 .map(|t| t.turn)
                 .unwrap_or_else(|| format!("turn-{wake_hash}"));
@@ -351,7 +327,6 @@ impl ProjectAgentRunner {
                 reply_to: Vec::new(),
                 intake_digest,
                 wake_event_ids,
-                matter_wake_event_ids,
                 is_wake: true,
             });
         }
@@ -377,7 +352,6 @@ impl ProjectAgentRunner {
             reply_to: vec![anchor],
             intake_digest,
             wake_event_ids: Vec::new(),
-            matter_wake_event_ids: Vec::new(),
             is_wake: false,
         })
     }
@@ -573,22 +547,20 @@ impl ProjectAgentRunner {
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
         let logical = super::logical::current(opts.conversation_id);
-        let matter = if let Some(t) = &logical {
+        if let Some(t) = &logical {
             t.check()?;
-            None
         } else {
             let meta = store
                 .read_metadata(opts.conversation_id)?
                 .metadata
                 .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-            if !crate::runtime_binding::external_conversation_owned(
+            if !crate::runtime_binding::direct_conversation_owned(
                 &profile,
                 opts.conversation_id,
                 &meta,
             ) {
                 return Err(ProjectError::code("runtime_scope_mismatch"));
             }
-            (meta["role"] == "matter_thread").then_some(opts.conversation_id)
         };
         let workspace = opts
             .workspace_path
@@ -705,7 +677,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter,
+            matter: None,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile
@@ -1032,7 +1004,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: vec![],
             messaged_session_ids: vec![],
             coordination_event_ids: prepared.wake_event_ids.clone(),
-            matter_wake_pending: false,
             matter_changes: vec![],
             tool_calls: 0,
             evidenced_results: vec![],
@@ -1108,9 +1079,6 @@ impl ProjectAgentRunner {
                 });
                 if !prepared.wake_event_ids.is_empty() {
                     meta["wakeEventIds"] = json!(prepared.wake_event_ids);
-                }
-                if !prepared.matter_wake_event_ids.is_empty() {
-                    meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
                 }
                 super::logical::record(
                     &store,
@@ -1217,9 +1185,6 @@ impl ProjectAgentRunner {
         if phase == "done" && !prepared.wake_event_ids.is_empty() {
             turn_meta["wakeEventIds"] = json!(prepared.wake_event_ids);
         }
-        if !prepared.matter_wake_event_ids.is_empty() {
-            turn_meta["matterWakeEventIds"] = json!(prepared.matter_wake_event_ids);
-        }
         super::logical::record(
             &store,
             opts.conversation_id,
@@ -1247,7 +1212,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: matter_effects.spawned_session_ids,
             messaged_session_ids: matter_effects.messaged_session_ids,
             coordination_event_ids: prepared.wake_event_ids.clone(),
-            matter_wake_pending: false,
             matter_changes: matter_effects.matter_changes,
             tool_calls: content.visible_count,
             evidenced_results: vec![],
@@ -1713,7 +1677,7 @@ mod tests {
         let runner = host.runner();
         let events = [
             json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
-            json!({"eventId":"matter-wake-m","matterOutboxId":1,"kind":"matter_wake"}),
+            json!({"eventId":"notice","kind":"session_ended"}),
         ];
         let opts = RunTurnOptions {
             workspace_id: &entry.workspace_id,
@@ -1763,7 +1727,6 @@ mod tests {
                 .find(|m| m["kind"] == "agent_turn" && m["turnId"] == prepared.turn_id)
                 .unwrap();
             assert_eq!(turn["meta"]["diagnosticTiming"]["outcome"], phase);
-            assert_eq!(turn["meta"]["matterWakeEventIds"], json!(["matter-wake-m"]));
             if phase == "done" {
                 assert_eq!(turn["meta"]["wakeEventIds"], json!(prepared.wake_event_ids));
             } else {
@@ -1792,9 +1755,8 @@ mod tests {
                 }
             }),
             json!({
-                "eventId": "ev-matter-2",
-                "kind": "matter_wake",
-                "matterOutboxId": 42,
+                "eventId": "notice-2",
+                "kind": "session_ended",
                 "payload": {
                     "summary": "Review completed."
                 }
@@ -1814,8 +1776,7 @@ mod tests {
         let prepared = runner.prepare_external_turn_input(&opts, None).unwrap();
         assert!(prepared.is_wake);
         assert!(prepared.reply_to.is_empty());
-        assert_eq!(prepared.wake_event_ids, vec!["ev-worker-1", "ev-matter-2"]);
-        assert_eq!(prepared.matter_wake_event_ids, vec!["ev-matter-2"]);
+        assert_eq!(prepared.wake_event_ids, vec!["ev-worker-1", "notice-2"]);
         assert!(prepared.input.text.contains("sess-worker-1"));
         assert!(
             !prepared

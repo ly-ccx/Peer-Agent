@@ -307,6 +307,9 @@ impl crate::NativeProjectHost {
         if fence.workspace != w || fence.owner != self.host_id() || !self.holds_lease(w) {
             return Err(denied());
         }
+        if super::retired_outbox_input(opts.wake_events) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let events = crate::inbox::wake_event_ids(opts.wake_events).ok_or_else(denied)?;
         let mut k = db::MatterKernelV10::open_live(self.data_home()).map_err(|_| denied())?;
         crate::verifier::delegated_access(self.data_home(), w)?;
@@ -350,7 +353,6 @@ impl crate::NativeProjectHost {
                     spawned_session_ids: vec![],
                     messaged_session_ids: vec![],
                     coordination_event_ids: events,
-                    matter_wake_pending: false,
                     matter_changes: vec![],
                     tool_calls: 0,
                     evidenced_results: vec![],

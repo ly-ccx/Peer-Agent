@@ -339,6 +339,7 @@ mod tests {
             workspace.path(),
             false,
             claim.input_ref.clone(),
+            &claim.input_id,
         );
         host.supervisor.promote_queued(&ws, true).unwrap();
         let server = start_mock_server(vec![
@@ -544,7 +545,6 @@ mod tests {
             spawned_session_ids: Vec::new(),
             messaged_session_ids: Vec::new(),
             coordination_event_ids: Vec::new(),
-            matter_wake_pending: false,
             matter_changes: Vec::new(),
             tool_calls: 16,
             evidenced_results: Vec::new(),

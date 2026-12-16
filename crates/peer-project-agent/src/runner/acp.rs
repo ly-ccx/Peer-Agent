@@ -78,22 +78,20 @@ impl ProjectAgentRunner {
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let store = ConversationStore::new(&self.data_home);
         let logical = super::logical::current(opts.conversation_id);
-        let matter = if let Some(t) = &logical {
+        if let Some(t) = &logical {
             t.check()?;
-            None
         } else {
             let meta = store
                 .read_metadata(opts.conversation_id)?
                 .metadata
                 .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-            if !crate::runtime_binding::external_conversation_owned(
+            if !crate::runtime_binding::direct_conversation_owned(
                 &profile,
                 opts.conversation_id,
                 &meta,
             ) {
                 return Err(ProjectError::code("runtime_scope_mismatch"));
             }
-            (meta["role"] == "matter_thread").then_some(opts.conversation_id)
         };
         let workspace = opts
             .workspace_path
@@ -211,7 +209,7 @@ impl ProjectAgentRunner {
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
-            matter,
+            matter: None,
             matter_run_id: None,
             role: HarnessRole::Direct,
             steward: profile

@@ -49,7 +49,15 @@ fn delegated(
         .claim_next_due_input(op("claim"), parent, fence.now + 90000)
         .unwrap()
         .unwrap();
-    let child = spawn_readme_at_anchor(host, ws, parent, root, false, claim.input_ref.clone());
+    let child = spawn_readme_at_anchor(
+        host,
+        ws,
+        parent,
+        root,
+        false,
+        claim.input_ref.clone(),
+        &claim.input_id,
+    );
     if answered {
         k.transition_attempt(
             op("run"),

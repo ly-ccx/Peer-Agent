@@ -140,7 +140,6 @@ pub struct AgentTurnOutcome {
     pub spawned_session_ids: Vec<String>,
     pub(crate) messaged_session_ids: Vec<String>,
     pub(crate) coordination_event_ids: Vec<String>,
-    pub(crate) matter_wake_pending: bool,
     pub matter_changes: Vec<Value>,
     pub tool_calls: usize,
     pub evidenced_results: Vec<String>,
@@ -159,10 +158,6 @@ impl AgentTurnOutcome {
 
     pub fn has_in_thread_failure_card(&self) -> bool {
         self.failure_card_in_thread
-    }
-
-    pub fn has_pending_matter_wake(&self) -> bool {
-        self.matter_wake_pending
     }
 }
 
@@ -1087,7 +1082,7 @@ impl Drop for TrialGuard<'_> {
     }
 }
 
-fn has_durable_matter_wake(events: &[Value]) -> bool {
+fn retired_outbox_input(events: &[Value]) -> bool {
     events
         .iter()
         .any(|event| event["matterOutboxId"].is_number())
@@ -1100,11 +1095,7 @@ fn should_settle_quiet_wake_empty_response(
     total_tool_calls: usize,
     wake_events: &[Value],
 ) -> bool {
-    if turn_kind != "wake"
-        || error_code != "model_empty_response"
-        || cancelled
-        || has_durable_matter_wake(wake_events)
-    {
+    if turn_kind != "wake" || error_code != "model_empty_response" || cancelled {
         return false;
     }
     if total_tool_calls > 0 {
@@ -3295,7 +3286,6 @@ impl ProjectAgentRunner {
                     spawned_session_ids: vec![],
                     messaged_session_ids: vec![],
                     coordination_event_ids: vec![],
-                    matter_wake_pending: false,
                     matter_changes: vec![],
                     tool_calls: 0,
                     evidenced_results: Vec::new(),
@@ -3515,7 +3505,6 @@ impl ProjectAgentRunner {
                         spawned_session_ids: vec![],
                         messaged_session_ids: vec![],
                         coordination_event_ids: vec![],
-                        matter_wake_pending: false,
                         matter_changes: vec![],
                         tool_calls: 0,
                         evidenced_results: Vec::new(),
@@ -3582,12 +3571,8 @@ impl ProjectAgentRunner {
             opts.workspace_id,
             opts.conversation_id,
             history_allowed
-                && owned_conversation.is_some_and(|meta| {
-                    matches!(
-                        meta["role"].as_str(),
-                        Some("project_agent" | "matter_thread")
-                    )
-                }),
+                && owned_conversation
+                    .is_some_and(|meta| matches!(meta["role"].as_str(), Some("project_agent"))),
         );
         let mut valid_user_ids = selected.user_ids;
         let answered_user_ids = selected.answered_ids;
@@ -4425,14 +4410,6 @@ impl ProjectAgentRunner {
                 .map(str::to_owned)
                 .collect(),
             wake_reports: Arc::new(wake_reports),
-            matter_review_wake_ids: opts
-                .wake_events
-                .iter()
-                .filter(|event| event["payload"]["candidateReview"].is_object())
-                .filter_map(|event| event["eventId"].as_str())
-                .filter(|id| coordination_event_ids.iter().any(|seen| seen == *id))
-                .map(str::to_owned)
-                .collect(),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
             memory_inputs: opts
@@ -6498,30 +6475,6 @@ impl ProjectAgentRunner {
                 meta["wakeEventIds"] = json!(markers);
             }
         }
-        let matter_wake = thread.is_some() && opts.kind == "wake";
-        if matter_wake {
-            if cancel.is_cancelled()
-                || !matches!(
-                    final_end,
-                    TurnEndKind::ReplyCommitted { .. }
-                        | TurnEndKind::QuietSettled { .. }
-                        | TurnEndKind::AwaitingChildren { .. }
-                )
-            {
-                coordination_event_ids.clear();
-            }
-            let committed_candidate_reply = matches!(&final_end, TurnEndKind::ReplyCommitted { message_id }
-                if message_id.starts_with("reply-"));
-            let wake_markers: Vec<_> = coordination_event_ids
-                .iter()
-                .filter(|id| {
-                    !committed_candidate_reply || !snapshot.matter_review_wake_ids.contains(id)
-                })
-                .collect();
-            if !wake_markers.is_empty() {
-                meta["matterWakeEventIds"] = json!(wake_markers);
-            }
-        }
         let mut agent_turn_msg = json!({
             "id": turn_id,
             "role": "assistant",
@@ -6596,12 +6549,6 @@ impl ProjectAgentRunner {
             .await
             .unwrap_or(false)
         };
-        if matter_wake && !recorded {
-            coordination_event_ids.clear();
-        }
-        let matter_wake_pending = matter_wake
-            && coordination_event_ids.is_empty()
-            && has_durable_matter_wake(opts.wake_events);
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield && !recorded {
             final_end = self.record_turn_failure(&failure_ctx, "yield_record_write_failed", cancel);
             self.set_activity_phase(
@@ -6695,7 +6642,6 @@ impl ProjectAgentRunner {
             spawned_session_ids: snapshot.spawned_session_ids,
             messaged_session_ids: snapshot.messaged_session_ids,
             coordination_event_ids,
-            matter_wake_pending,
             matter_changes: snapshot.matter_changes,
             tool_calls: total_tool_calls,
             evidenced_results,
@@ -7613,18 +7559,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_response_does_not_observe_a_matter_outbox_event_after_tools() {
+    fn old_outbox_events_are_ineligible_for_background_admission() {
         for kind in ["matter_run_accepted", "matter_run_gate_settled"] {
-            let events = [json!({"kind": kind, "matterOutboxId": 1})];
-            for tool_calls in [0, 1] {
-                assert!(!should_settle_quiet_wake_empty_response(
-                    "wake",
-                    "model_empty_response",
-                    false,
-                    tool_calls,
-                    &events,
-                ));
-            }
+            assert!(retired_outbox_input(&[
+                json!({"kind":kind,"matterOutboxId":1})
+            ]));
         }
     }
 }

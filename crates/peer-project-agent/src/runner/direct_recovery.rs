@@ -210,10 +210,7 @@ pub(super) async fn observe_previous(
         return Ok(None);
     };
     if previous.attribution["workspaceId"] != opts.workspace_id
-        || !matches!(
-            previous.attribution["role"].as_str(),
-            Some("project_agent" | "matter_thread")
-        )
+        || !matches!(previous.attribution["role"].as_str(), Some("project_agent"))
     {
         return Err(ProjectError::code("conversation_scope_changed"));
     }

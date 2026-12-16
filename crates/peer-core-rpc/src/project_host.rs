@@ -1750,15 +1750,10 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
-                let matter_wake_pending = report
-                    .last_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.has_pending_matter_wake());
                 if ended_in_failure
                     && self.host.inputs().has_pending(workspace_id)
                     && !held
                     && !delivery_retry_scheduled
-                    && !matter_wake_pending
                     && !report.continue_user_inputs
                 {
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {

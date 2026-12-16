@@ -72,7 +72,6 @@ pub struct TurnExecutionState {
     pub cancelled_session_ids: Vec<String>,
     pub coordination_notice_sessions: HashSet<String>,
     pub wake_reports: Arc<HashMap<String, crate::WorkSessionReport>>,
-    pub(crate) matter_review_wake_ids: Vec<String>,
     pub published_interactive_refs: Vec<String>,
     pub activated_packs: Vec<String>,
     pub(crate) mounted_tools: Vec<MountedTool>,
@@ -2097,9 +2096,6 @@ fn commit_reply_pass(
     let mut msg = composed.message;
     let fallback = fallback || msg["fallback"] == true;
     msg["createdAt"] = json!(at);
-    if !fallback && !state.matter_review_wake_ids.is_empty() {
-        msg["meta"]["matterWakeEventIds"] = json!(state.matter_review_wake_ids);
-    }
     if !fallback {
         capture_explicit_requests(data_home, state);
     }

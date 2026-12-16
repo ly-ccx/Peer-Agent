@@ -9964,14 +9964,10 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
     let waiting = host.supervisor().read_plan(&child.plan_id).unwrap();
     let worker_conv = waiting["delegationOrigin"]["workerConversationId"].clone();
     let chat_messages = || {
-        host.conversations()
-            .read_committed(&parent_id, None, 8 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&ws_id, 100, None)
             .unwrap()
-            .history
             .messages
-            .into_iter()
-            .filter(peer_project_agent::is_visible_bot_message)
-            .collect::<Vec<_>>()
     };
     let baseline = chat_messages();
     let sid_to_answer = sid.clone();
@@ -11756,21 +11752,6 @@ async fn completed_delivery_fixture(
     fs::write(workspace.join("readme.md"), "Delivery fixture").unwrap();
     host.ensure_lease(ws_id).unwrap();
     let session = spawn_autonomy_fixture(host, ws_id, conv_id, workspace);
-    let stamp = peer_project_agent::now_iso();
-    host.conversations().append_message_idempotent(conv_id, &json!({
-        "id": format!("dispatch-{}", session.session_id),
-        "role": "assistant",
-        "kind": "agent_reply",
-        "replyTo": session.anchor_message_ids,
-        "sources": [session.session_id],
-        "content": "I’ve started the README research.",
-        "meta": {
-            "reportFactKeys": [format!("session:{}:queued:{}", session.session_id, session.updated_at)],
-            "sessionStates": [{
-                "sessionId": session.session_id, "status": "queued", "sourceRevision": session.updated_at
-            }]
-        }
-    }), &stamp, None).unwrap();
     host.supervisor().promote_queued(ws_id, true).unwrap();
     let worker = start_mock_server(vec![
         Box::new(|_| sse_tool_call("read", "read_file", &json!({"path": "readme.md"}))),
@@ -11923,10 +11904,9 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
     );
     assert_eq!(server.requests.lock().unwrap().len(), 10);
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     assert_eq!(
         messages

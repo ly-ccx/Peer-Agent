@@ -1,8 +1,6 @@
 //! Local SSE and project fixtures shared by Rust unit and integration tests.
 
-use peer_project_agent::{
-    NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id,
-};
+use peer_project_agent::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest};
 use peer_runtime::{
     CancellationToken,
     model::{
@@ -287,27 +285,91 @@ pub(crate) fn spawn_readme_session(
     workspace_path: &std::path::Path,
     worktree: bool,
 ) -> peer_project_agent::WorkSessionSummary {
-    host.submit_user_input(
-        workspace_id,
-        "auto-input",
-        "Check the project readme.",
-        None,
+    use peer_store::matter::v10 as db;
+    let profile = host.profiles().read(workspace_id).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    assert!(parent_id == logical || profile.agent_conversation_id.as_deref() == Some(parent_id));
+    if !host.data_home().join("llm-providers.json").exists() {
+        seed_injected_model(host.data_home());
+    }
+    host.ensure_lease(workspace_id).unwrap();
+    let input = format!("auto-{}", uuid::Uuid::new_v4());
+    host.submit_user_input(workspace_id, &input, "Check the project readme.", None)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+    let writer = k.workspace_writer_state(workspace_id).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let fence = db::Fence {
+        workspace: workspace_id,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now,
+    };
+    let a = k
+        .claim_next_due_input(
+            db::Operation {
+                fence,
+                key: &format!("claim-{input}"),
+            },
+            &logical,
+            now + 120000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.input_id, input);
+    let turn = uuid::Uuid::new_v4().to_string();
+    k.transition_attempt(
+        db::Operation {
+            fence,
+            key: &format!("run-{input}"),
+        },
+        &a.attempt_id,
+        a.version,
+        db::Transition::Running(&turn),
     )
     .unwrap();
-    host.inputs()
-        .consume(workspace_id, parent_id, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(workspace_id, &["auto-input".to_owned()], &[], true)
-        .unwrap();
-    spawn_readme_at_anchor(
+    let session = spawn_readme_at_anchor(
         host,
         workspace_id,
-        parent_id,
+        &logical,
         workspace_path,
         worktree,
-        input_message_id("auto-input").unwrap(),
+        a.input_ref,
+        &input,
+    );
+    let c = db::ForegroundExecution {
+        fence,
+        bot: profile.registration_id.as_deref().unwrap(),
+        logical: &logical,
+        generation: k
+            .foreground_head(
+                workspace_id,
+                profile.registration_id.as_deref().unwrap(),
+                &logical,
+            )
+            .unwrap()
+            .generation,
+        attempt: &a.attempt_id,
+        turn: &turn,
+        lease_generation: a.lease_generation,
+    };
+    k.seal_foreground_reply(c,&json!({
+        "kind":"agent_reply","role":"assistant","content":"I’ve started the README research.","sources":[session.session_id],
+        "meta":{"reportFactKeys":[format!("session:{}:queued:{}",session.session_id,session.updated_at)],
+            "sessionStates":[{"sessionId":session.session_id,"status":"queued","sourceRevision":session.updated_at}]}
+    })).unwrap();
+    k.finish_foreground_reply(
+        c,
+        &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+        &[],
     )
+    .unwrap();
+    while k
+        .commit_next_timeline_item(fence, &logical)
+        .unwrap()
+        .is_some()
+    {}
+    session
 }
 
 pub(crate) fn spawn_readme_at_anchor(
@@ -317,6 +379,7 @@ pub(crate) fn spawn_readme_at_anchor(
     workspace_path: &std::path::Path,
     worktree: bool,
     anchor: String,
+    input: &str,
 ) -> peer_project_agent::WorkSessionSummary {
     host.supervisor()
         .spawn_session(
@@ -325,7 +388,7 @@ pub(crate) fn spawn_readme_at_anchor(
                 workspace_path: workspace_path.into(),
                 parent_conversation_id: parent_id.into(),
                 anchor_message_ids: vec![anchor],
-                input_id: "auto-input".into(),
+                input_id: input.into(),
                 surface: "desktop".into(),
                 title: "Check the readme".into(),
                 brief: "Check whether readme.md exists.".into(),

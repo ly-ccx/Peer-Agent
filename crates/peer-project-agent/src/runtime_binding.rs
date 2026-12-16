@@ -251,15 +251,6 @@ pub(crate) fn matter_conversation_owned(profile: &BotProfile, id: &str, metadata
             .is_some_and(|root| metadata["parentConversationId"] == root)
 }
 
-pub(crate) fn external_conversation_owned(
-    profile: &BotProfile,
-    id: &str,
-    metadata: &Value,
-) -> bool {
-    direct_conversation_owned(profile, id, metadata)
-        || matter_conversation_owned(profile, id, metadata)
-}
-
 const ACTIVE_DIRECT_HANDOFF_LIMIT: usize = 32;
 
 /// The Bot's current direct thread. Prefer a stored active id when that
