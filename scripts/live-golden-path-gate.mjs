@@ -15,11 +15,11 @@ import { attachments, healing, interruption, permissions, switching } from './li
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const checks = [
   ['Four engines, model and effort persistence', switching, true],
-  ['Silent bridge and expired session recovery', healing, true],
+  ['Context isolation, safe resume and replay fencing', healing, true],
   ['Permissions, tool effects and telemetry', permissions, true],
-  ['Stream cancellation and immediate next input', interruption, false],
-  ['PNG attachments and exact error presentation', attachments, false],
-  ['External Matter control and automatic delivery wake', matterDelivery, false],
+  ['Stream cancellation and immediate next input', interruption, true],
+  ['PNG attachments and exact error presentation', attachments, true],
+  ['External Matter control and single logical receipt', matterDelivery, false],
   ['Expired worker lease recovery', leaseRecovery, false],
   ['Independent verifier timeout and queue isolation', verificationAndQueue, false],
 ];

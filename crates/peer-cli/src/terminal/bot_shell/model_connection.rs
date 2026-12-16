@@ -13,11 +13,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, task::JoinHandle};
 
 const KEY_BYTES: usize = 8192;
@@ -480,16 +476,7 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
 }
 
 fn credential_helper(home: &Path) -> std::result::Result<HelperClient, &'static str> {
-    let path = match std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .map_err(|_| "credential_helper_unavailable")?
-            .parent()
-            .ok_or("credential_helper_unavailable")?
-            .join("peer-credential-helper"),
-    };
-    HelperClient::new(&path, home, Duration::from_secs(10))
-        .map_err(|_| "credential_helper_unavailable")
+    HelperClient::for_home(home).map_err(|_| "credential_helper_unavailable")
 }
 
 fn open_browser(url: &str) -> std::io::Result<()> {

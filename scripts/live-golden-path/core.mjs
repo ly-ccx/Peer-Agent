@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { coreLaunch } from './isolation.mjs';
+import { coreLaunch, ownedGroups } from './isolation.mjs';
 
 export async function until(description, read, timeout = 15_000) {
   const deadline = performance.now() + timeout;
@@ -29,6 +29,7 @@ export class Core {
     this.#child = spawn(command, args, {
       cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
     });
+    if (this.#child.pid) ownedGroups.add(this.#child.pid);
     const fail = error => {
       this.#failure ??= error;
       for (const pending of this.#pending.values()) pending.reject(error);
@@ -154,11 +155,23 @@ export class Project {
 
   async submit(text, params = {}) {
     const inputId = randomUUID();
-    await this.core.ok('project.bot.submitInput', {
+    const { input } = await this.core.ok('project.bot.submitInput', {
       workspaceId: this.workspaceId, conversationId: this.conversationId,
       surface: 'desktop', inputId, text, ...params,
     });
-    return 'input-' + inputId;
+    const history = await this.bot('readConversation', {conversationId:this.conversationId, latest:true});
+    const anchor = history.messages.find(row => row.inputId === inputId)?.id;
+    assert.ok(anchor, JSON.stringify(Object.keys(input)));
+    (this.inputs ??= new Map()).set(anchor, inputId);
+    return anchor;
+  }
+
+  async projection() {
+    const view = await this.bot('readProjectionV1', { botId: this.botId, logicalConversationId: this.conversationId, limit: 100, locale: 'en' });
+    assert.equal(view.logicalConversationId, this.conversationId);
+    for (const key of ['items', 'attempts', 'rail', 'actions']) assert.ok(Array.isArray(view[key]));
+    assert.doesNotMatch(JSON.stringify(view), /peer · completed/i);
+    return view;
   }
 
   activity(anchor, phases, timeout) {
@@ -174,13 +187,19 @@ export class Project {
     const stored = await until('persisted conversation turn', async () => {
       const history = await this.bot('readConversation', { conversationId: this.conversationId, latest: true });
       const reply = history.messages.find(row => match(row) && row.kind === 'agent_reply');
-      const failure = history.messages.find(row => match(row) && row.card === 'agent_unavailable');
-      const stopped = history.messages.find(row => match(row) && row.card === 'agent_stopped');
+      const attempt = (await this.projection()).attempts.find(row => row.inputId === this.inputs.get(anchor));
+      const failure = attempt?.failure;
+      const stopped = attempt?.state === 'cancelled' && attempt;
+      if (attempt?.state === 'effect_unknown') {
+        assert.equal(attempt.retryable, false);
+        assert.ok(attempt.actionIds.some(id => id.startsWith('reconcile-')));
+        return { history, unknown: attempt };
+      }
       if (!reply && !failure && !stopped) return null;
       return { history, reply, failure, stopped };
     });
     assert.equal(activity.phase, expectedPhase,
-      `Turn ended as ${activity.phase}: ${stored.failure?.meta?.errorCode ?? ''}`);
+      `Turn ended as ${activity.phase}: ${stored.failure?.causeCode ?? ''}`);
     return { activity, ...stored };
   }
 
@@ -192,7 +211,12 @@ export class Project {
 export async function createProject(core, path) {
   const created = await core.ok('project.bot.create', { path, name: 'Live golden path', startFamiliarize: false });
   await core.call('project.bot.hostConfigure', { enabled: true, heartbeatIntervalMs: 100 });
-  return new Project(core, created.profile.workspaceId, created.profile.agentConversationId);
+  const { items } = await core.call('project.bot.list');
+  const bot = items.find(row => row.workspaceId === created.profile.workspaceId);
+  assert.ok(bot.logicalConversationId && bot.botId);
+  const project = new Project(core, bot.workspaceId, bot.logicalConversationId);
+  project.botId = bot.botId;
+  return project;
 }
 
 export async function registerRuntime(core, instance) {

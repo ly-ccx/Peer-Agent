@@ -1,5 +1,7 @@
 const { existsSync, readdirSync, statSync } = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { regular, verify } = require('../electron/main/signed-bundle.cjs');
 const { extractFile, listPackage } = require('@electron/asar');
 
 const WORKSPACE_SCOPE = '@peer-agent/';
@@ -118,13 +120,21 @@ function assertPackagedDockIcons(archivePath) {
 function assertPackagedNativeBinaries(archivePath) {
   const binDirectory = path.join(path.dirname(archivePath), 'bin');
   for (const baseName of ['peer-credential-helper', 'peer-native']) {
-    const candidates = [
-      path.join(binDirectory, baseName),
-      path.join(binDirectory, `${baseName}.exe`),
-    ];
-    if (!candidates.some((candidate) => existsSync(candidate))) {
-      throw new Error(`${archivePath}: packaged native binary is missing: ${candidates.join(' or ')}`);
+    const file = path.join(binDirectory, baseName);
+    regular(process.platform === 'win32' ? file + '.exe' : file);
+  }
+  const contents = path.resolve(binDirectory, '../..');
+  const app = path.dirname(contents);
+  if (process.platform === 'darwin' && app.endsWith('.app')) {
+    const result = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', app], { encoding: 'utf8' });
+    if (result.status === 0) {
+      const details = result.stdout + result.stderr;
+      if (/^Signature=adhoc$/m.test(details)) {
+        const valid = spawnSync('/usr/bin/codesign', ['--verify', '--strict', app]);
+        if (valid.status !== 0) throw Error('Invalid ad-hoc package');
+      } else verify(path.join(contents, 'MacOS', 'Peer Agent'));
     }
+    else if (!result.stderr?.includes('not signed at all')) throw Error('Cannot establish package signature');
   }
 
   console.log(`[packaged-runtime] verified native binaries in ${binDirectory}`);

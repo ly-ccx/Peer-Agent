@@ -29,6 +29,7 @@ export function validProjectionRequest(method, p) {
 }
 
 export function projectionError(error) {
+  if (error?.causeCode === 'BINDING_INVALID') return {ok: false, code: 'BINDING_INVALID'};
   const {code, userVersion} = error?.data ?? {};
   if (code === 'offline_cutover_required' && integer(userVersion)) return {ok: false, code, userVersion};
   const known = ['HistoricalSourceUnavailable', 'QuarantinedUnknown', 'PermissionDenied', 'VERSION_CONFLICT', 'UPGRADE_REQUIRED'];

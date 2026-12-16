@@ -165,8 +165,8 @@ export function createProjectAgentApplicationService({
   }
 
   function list(payload = {}) {
-    const cutover = classicCoreBridge?.getOfflineCutover?.();
-    if (cutover) return cutover;
+    const block = classicCoreBridge?.getStartupBlock?.();
+    if (block) return block;
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     const hasQuery = typeof payload?.query === 'string' && payload.query.trim().length > 0;
@@ -196,8 +196,8 @@ export function createProjectAgentApplicationService({
   }
 
   function get(payload = {}) {
-    const cutover = classicCoreBridge?.getOfflineCutover?.();
-    if (cutover) return cutover;
+    const block = classicCoreBridge?.getStartupBlock?.();
+    if (block) return block;
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     return classicCoreBridge.projectBotGet({ workspaceId: payload?.workspaceId }).then(decorateBotDetail, projectionError);
@@ -578,8 +578,8 @@ export function createProjectAgentApplicationService({
   }
 
   async function projection(method, port, payload) {
-    const cutover = classicCoreBridge?.getOfflineCutover?.();
-    if (cutover) return cutover;
+    const block = classicCoreBridge?.getStartupBlock?.();
+    if (block) return block;
     if (!open()) return disabled();
     if (!validProjectionRequest(method, payload)) return { ok: false, code: 'INVALID_INPUT' };
     if (!coreAvailable()) return { ok: false, code: 'UNAVAILABLE' };

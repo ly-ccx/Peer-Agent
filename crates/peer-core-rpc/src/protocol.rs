@@ -191,7 +191,17 @@ fn validate_identifier(value: &str, label: &str) -> Result<(), RpcError> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct BundleIdentity {
+    pub executable: std::path::PathBuf,
+    pub resources: std::path::PathBuf,
+    pub native_cdhash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleIdentity>,
     pub protocol_version: u32,
     pub client: ClientInfo,
     #[serde(default)]
@@ -249,6 +259,8 @@ pub struct CoreCapabilitiesSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_cdhash: Option<String>,
     pub protocol_version: u32,
     pub server: ServerInfo,
     pub pid: u32,

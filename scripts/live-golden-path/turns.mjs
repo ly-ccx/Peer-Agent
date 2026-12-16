@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -7,12 +8,12 @@ import { until } from './core.mjs';
 export const canary = 'PEER-CANARY-9421';
 export const liveCanary = 'PEER-LIVE-9421';
 
-export function transcriptPath(box, project) {
-  return join(box.dataHome, 'conversations', project.conversationId + '.jsonl');
-}
-
 export async function transcript(box, project) {
-  return (await readFile(transcriptPath(box, project), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const db = new DatabaseSync(join(box.dataHome, 'project-runtime', 'matters.sqlite'), {readOnly:true});
+  try {
+    return db.prepare('SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=? AND record_json IS NOT NULL ORDER BY rowid')
+      .all(project.conversationId).map(row => JSON.parse(row.record_json));
+  } finally { db.close(); }
 }
 
 export const persistedTurn = (box, project, turnId) => until('persisted agent_turn', async () =>
@@ -50,13 +51,8 @@ export async function expireSession(box, project, turnId, kind) {
   assert.deepEqual(sessionRows.map(row => row.runtimeProtocol.phase), ['dispatch', 'terminal']);
   const old = sessionRows[0].runtimeProtocol.sessionId;
   assert.ok(old);
-  const expired = kind === 'claude_code' ? '00000000-0000-4000-8000-00000000dead'
-    : kind === 'codex' ? '00000000-0000-4000-8000-00000000dead' : 'gate-session-dead';
-  assert.notEqual(old, expired);
-  for (const row of sessionRows) row.runtimeProtocol.sessionId = expired;
-  // Core must be stopped while a test mutates its private transcript.
-  await writeFile(transcriptPath(box, project), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-  return expired;
+  await writeFile(join(box.path, 'expired-session'), old);
+  return old;
 }
 
 export async function accessLevel(project, accessLevel) {

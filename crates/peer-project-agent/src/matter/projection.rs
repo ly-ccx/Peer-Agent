@@ -384,6 +384,14 @@ fn row_summary(
         "latestRunHostStatus": latest_host_status,
         "lifecycleState": lifecycle,
     });
+    if let Some(active) = doc["activeRunId"].as_str()
+        && (matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
+            || runs
+                .iter()
+                .any(|r| (r["runId"] == active || r["sessionId"] == active) && !matter_run_live(r)))
+    {
+        summary["activeRunId"] = Value::Null;
+    }
     if let Some(waiting) = waiting_on {
         summary["waitingOn"] = json!(waiting);
     }

@@ -1,3 +1,4 @@
+import signed from './signed-bundle.cjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
@@ -5,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readMemoryWriterGuard } from './host-runtime/data-store.mjs';
 import {
+  ownsUnixEndpoint,
   offlineCutoverError,
   daemonConnectOptions,
   daemonHandoffError,
@@ -232,6 +234,9 @@ export function createPeerCoreClient(options = {}) {
     maxRestarts = DEFAULT_MAX_RESTARTS,
   } = options;
 
+  const bundle = options.signedBundle;
+  let boundIdentity;
+  let bindingError;
   let state = 'idle'; // 'idle' | 'starting' | 'ready' | 'exited' | 'disposing' | 'disposed'
   let channel = null; // { kind: 'stdio' | 'daemon', generation, writeStream, child?, socket?, endpoint?, descriptor? }
   let activeTransport = transport === 'daemon' ? 'daemon' : 'stdio';
@@ -262,6 +267,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   function resolveBinary() {
+    if (bundle) return bundle.resolve().native;
     if (typeof binaryPath === 'string' && binaryPath.trim()) {
       return binaryPath.trim();
     }
@@ -826,6 +832,12 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function connectToDaemonDescriptor(descriptor, generation, { owned = false, handoff = null } = {}) {
+    const identity = bundle?.resolve().identity;
+    if (bundle) {
+      if (descriptor.serverVersion !== expectedServerVersion
+        || !await (bundle.ownsEndpoint ?? ownsUnixEndpoint)(descriptor, Date.now() + DAEMON_HANDOFF_TIMEOUT_MS)) throw signed.blocked();
+      bundle.loaded(descriptor.pid, identity.nativeCdhash);
+    }
     // Windows publishes the pipe descriptor before Core starts accepting.
     // Concurrent clients can wait for another pipe instance during startup.
     const connectTimeoutMs = daemonConnectTimeoutMs ?? (descriptor.transport === 'named_pipe'
@@ -860,6 +872,7 @@ export function createPeerCoreClient(options = {}) {
         client: clientInfo,
         externalCapabilities: versionMatches ? externalCapabilities : [],
         authToken: descriptor.authToken,
+        ...(identity ? { bundle: identity } : {}),
       }, {
         timeoutMs: expectedServerVersion === null ? requestTimeoutMs : initializeTimeoutMs,
       });
@@ -868,6 +881,12 @@ export function createPeerCoreClient(options = {}) {
       }
       if (!isSocketAlive(socket)) throw new Error('Peer Core daemon closed before initialization');
       const actualVersion = initResult?.server?.version;
+      if (bundle) {
+        if (actualVersion !== expectedServerVersion || initResult?.pid !== descriptor.pid
+          || initResult?.boundCdhash !== identity.nativeCdhash) throw signed.blocked();
+        bundle.loaded(descriptor.pid, identity.nativeCdhash);
+        boundIdentity = identity;
+      }
       if (expectedServerVersion !== null && initResult?.pid !== descriptor.pid) {
         throw daemonHandoffError('peer_core_daemon_identity_mismatch', 'Peer Core daemon handshake PID does not match its descriptor');
       }
@@ -1058,6 +1077,7 @@ export function createPeerCoreClient(options = {}) {
         });
         if (initialized) return initialized;
       } catch (err) {
+        if (bundle) throw signed.blocked();
         if (err?.daemonHandoff || err?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
           throw err;
@@ -1105,10 +1125,16 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function startInternal() {
-    if (transport === 'daemon') {
+    if (bundle || transport === 'daemon') {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
+        if (bundle) {
+          state = 'exited';
+          if (cutoverError) throw cutoverError;
+          bindingError = signed.blocked();
+          throw bindingError;
+        }
         if (cutoverError || daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
@@ -1124,6 +1150,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function start() {
+    if (bindingError) throw bindingError;
     if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
@@ -1150,6 +1177,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function ensureStarted() {
+    if (bindingError) throw bindingError;
     if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
@@ -1184,9 +1212,33 @@ export function createPeerCoreClient(options = {}) {
     }
   }
 
+  function rejectBinding(target) {
+    if (target && target === channel) {
+      boundIdentity = null;
+      bindingError = signed.blocked();
+      target.socket.destroy();
+      options.onBindingInvalid?.();
+    }
+    return Promise.reject(signed.blocked());
+  }
+
   function request(method, params = {}, optionsArg = {}) {
     if (state !== 'ready' || !isChannelAlive()) {
       return Promise.reject(new Error(`Peer Core client is not ready (state=${state})`));
+    }
+    if (bundle) {
+      try {
+        const identity = bundle.resolve().identity;
+        if (identity !== boundIdentity) {
+          const target = channel;
+          bundle.loaded(activePid, identity.nativeCdhash);
+          return sendRequestOnChannel(target, 'core.rebindBundle', identity).then(reply => {
+            if (target !== channel || reply?.boundCdhash !== identity.nativeCdhash) return rejectBinding(target);
+            boundIdentity = identity;
+            return sendRequestOnChannel(target, method, params, optionsArg);
+          }, () => rejectBinding(target));
+        }
+      } catch { return rejectBinding(channel); }
     }
     return sendRequestOnChannel(channel, method, params, optionsArg);
   }

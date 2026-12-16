@@ -131,16 +131,18 @@ export async function clean(root) {
   await assert.rejects(lstat(root), { code: 'ENOENT' });
 }
 
-export async function stopOrphans(root) {
+// Every Core is spawned detached. Probe only our own process groups.
+export const ownedGroups = new Set();
+export async function stopOrphans() {
   if (process.platform === 'win32') return;
-  const owned = async () => {
-    const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,stat=,command=']);
-    return stdout.split('\n').flatMap(line => {
-      const match = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
-      return match && !match[2].startsWith('Z') && match[3].includes(root + sep)
-        ? [Number(match[1])] : [];
-    });
-  };
+  const owned = () => [...ownedGroups].filter(pid => {
+    try { process.kill(-pid, 0); return true; }
+    catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+      ownedGroups.delete(pid);
+      return false;
+    }
+  });
   const deadline = performance.now() + 1500;
   let remaining;
   do {
@@ -149,7 +151,7 @@ export async function stopOrphans(root) {
     await delay(40);
   } while (performance.now() < deadline);
   for (const pid of remaining) {
-    try { process.kill(pid, 'SIGKILL'); } catch (error) {
+    try { process.kill(-pid, 'SIGKILL'); } catch (error) {
       if (error.code !== 'ESRCH') throw error;
     }
   }

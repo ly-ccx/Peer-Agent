@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { access, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { until } from './core.mjs';
+import { createProject, until } from './core.mjs';
 import { binding, probeFixture } from './fixtures.mjs';
 import { peerBinding } from './provider.mjs';
 import { accessLevel, assertCircuitClosed, assertRouting, canary, exactReply, expireSession, persistedTurn, png, rejectInput, routing, transcript, turnIdentity } from './turns.mjs';
@@ -42,16 +42,28 @@ export async function healing({ box, project, fixtures, restart }) {
     const before = (await project.bot('readConversation', { conversationId: project.conversationId, view: 'interactions' })).messages;
     await project.select(binding(runtime));
     const round = await project.run('[gate:recall] What was the canary?');
-    exactReply(round, canary);
+    // A runtime rotation preserves visible history but isolates the new engine.
+    exactReply(round, 'missing context');
     const after = (await project.bot('readConversation', { conversationId: project.conversationId, view: 'interactions' })).messages;
     assert.deepEqual(after.slice(0, before.length).map(row => row.id), before.map(row => row.id));
-    assert.deepEqual(after.slice(before.length).map(row => row.kind), ['user_input', 'agent_reply']);
-    await restart(() => expireSession(box, project, round.activity.turnId, runtime.kind));
-    const healed = await project.run('[gate:recall] What was the canary again?');
-    exactReply(healed, canary);
+    assert.deepEqual(after.slice(before.length).filter(row => row.kind !== 'context_boundary').map(row => row.kind), ['user_input', 'agent_reply']);
+    let expired;
+    await restart(async () => { expired = await expireSession(box, project, round.activity.turnId, runtime.kind); });
+    const anchor = await project.submit('[gate:recall] What was the canary again?');
+    if (runtime.kind === 'claude_code') {
+      const outcome = await project.turn(anchor, 'error');
+      assert.ok(outcome.unknown);
+      const attempts = (await fixtures.observations()).filter(row => row.resume === expired);
+      assert.equal(attempts.length, 1);
+      assert.equal((await transcript(box, project)).find(row => row.turnId === outcome.activity.turnId && row.kind === 'agent_turn').meta.externalFailureCode, 'claude_session_missing');
+      evidence.push({ engine: runtime.kind, state: outcome.unknown.state });
+      continue;
+    }
+    const healed = await project.turn(anchor);
+    exactReply(healed, 'missing context');
     const diagnostic = healed.reply.meta.runtimeResumeDiagnostic;
     assert.ok(diagnostic, runtime.kind + ' missing cold-resume repair diagnostic');
-    assert.ok((await fixtures.observations()).some(row => row.engine === runtime.engine && row.resume?.endsWith('dead')));
+    assert.ok((await fixtures.observations()).some(row => row.engine === runtime.engine && row.resume === expired));
     await turnIdentity(box, project, healed, runtime);
     evidence.push({ engine: runtime.kind, diagnostic });
   }
@@ -151,7 +163,7 @@ export async function permissions({ box, project, fixtures, provider }) {
 export async function interruption({ box, project, fixtures }) {
   const [acp] = fixtures.runtimes;
   assert.equal((await probeFixture(project.core, acp)).admitted, true);
-  await project.select(binding(acp));
+  await project.select(peerBinding);
   const first = await project.submit('[gate:stop]');
   const activity = await project.activity(first, ['responding']);
   assert.match(activity.replyText, /Gate stream is active/);
@@ -164,14 +176,26 @@ export async function interruption({ box, project, fixtures }) {
   const follow = await project.submit('[gate:after-stop]');
   const followUpMs = performance.now() - start;
   assert.ok(followUpMs < 1000, `Follow-up took ${followUpMs} ms`);
-  exactReply(await project.turn(follow), 'acp:after-stop');
+  exactReply(await project.turn(follow), 'peer:after-stop');
+  await project.select(binding(acp));
+  const external = await project.submit('[gate:stop]');
+  const stream = await project.activity(external, ['responding']);
+  assert.match(stream.replyText, /Gate stream is active/);
+  await project.core.ok('project.bot.stopResponse', {workspaceId:project.workspaceId, turnId:stream.turnId});
+  const ended = await project.turn(external, 'stopped');
+  assert.ok(ended.unknown);
+  const later = await project.bot('submitInput', {inputId:'after-fence',conversationId:project.conversationId,text:'[gate:fenced]'});
+  const view = await project.projection();
+  assert.ok(view.attempts.some(row => row.attemptId === ended.unknown.attemptId && row.state === 'effect_unknown'));
+  if (later.ok) assert.equal(view.attempts.find(row => row.inputId === 'after-fence').state, 'queued');
+  assert.ok(!(await fixtures.observations()).some(row => row.command === 'fenced'));
   await assertCircuitClosed(box, project);
   const page = await project.bot('readConversation', { view: 'interactions', conversationId: project.conversationId });
   assert.ok(!page.deliveryBlocker);
   return { followUpMs: Math.round(followUpMs), stoppedTurnId: activity.turnId };
 }
 
-export async function attachments({ project, fixtures }) {
+export async function attachments({ box, project, fixtures }) {
   for (const runtime of fixtures.runtimes) assert.equal((await probeFixture(project.core, runtime)).admitted, true);
   for (const runtime of fixtures.runtimes.slice(0, 3)) {
     await project.select(binding(runtime));
@@ -191,11 +215,27 @@ export async function attachments({ project, fixtures }) {
     codes.push(code);
   }
   for (const [runtime, code] of [[fixtures.runtimes[1], 'codex_unauthorized'], [fixtures.runtimes[2], 'claude_unauthorized']]) {
-    await project.select(binding(runtime));
-    const failed = await project.turn(await project.submit('[gate:unauthorized]'), 'error');
-    assert.equal(failed.failure.meta.errorCode, code);
+    const root = join(box.path, code);
+    await mkdir(root);
+    const isolated = await createProject(project.core, root);
+    await isolated.select(binding(runtime));
+    const failed = await isolated.turn(await isolated.submit('[gate:unauthorized]'), 'error');
+    const trace = await persistedTurn(box, isolated, failed.activity.turnId);
+    assert.equal(trace.meta.externalFailureCode, code);
+    assert.ok(failed.unknown || failed.failure);
+    const projection = await isolated.projection();
+    assert.ok(!JSON.stringify(projection).includes(box.path));
+    assert.doesNotMatch(JSON.stringify(projection), /HTTP 401|synthetic-gate-provider-key|Authorization:|Unauthorized/i);
     codes.push(code);
   }
+  // Post-dispatch external failures stay fenced. A fresh Peer attempt exercises
+  // the failed-attempt FailureV1 path without reusing either ambiguous turn.
+  await project.select(peerBinding);
+  const denied = await project.turn(await project.submit('[gate:peer-unauthorized]'), 'error');
+  assert.ok(denied.failure?.diagnosticId && denied.failure.userSafeMessage && denied.failure.causeCode);
+  const safe = JSON.stringify(await project.projection());
+  assert.ok(!safe.includes(box.path));
+  assert.doesNotMatch(safe, /HTTP 401|synthetic-gate-provider-key|Authorization:|RAW_AUTH_ERROR/i);
   const { checkPresentation } = await import('./presentation.mjs');
   await checkPresentation(codes);
   return { pngEngines: (await fixtures.observations()).filter(row => row.imageBytes).map(row => row.engine), codes };

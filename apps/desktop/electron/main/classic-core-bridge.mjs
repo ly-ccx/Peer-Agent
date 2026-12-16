@@ -109,7 +109,7 @@ async function writeRuntimeInstance(client, method, params) {
 
 export function createClassicCoreBridge({
   getClient,
-  getOfflineCutover = () => null,
+  getStartupBlock = () => null,
   computerUseHotkeyStatus = () => false,
   getLocalToolHost = () => null,
   broadcast: publish = null,
@@ -1708,7 +1708,7 @@ export function createClassicCoreBridge({
 
   return Object.freeze({
     isAvailable,
-    getOfflineCutover,
+    getStartupBlock,
     isProjectBotHostActive,
     isProjectBotHostOwnedOrPending,
     isProjectBotWorkspaceOnline,

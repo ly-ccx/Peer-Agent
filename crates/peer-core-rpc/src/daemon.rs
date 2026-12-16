@@ -7,7 +7,7 @@
 
 use crate::{
     client::DaemonClient,
-    server::{CoreEngine, CoreServerConfig, DaemonRuntimeMeta, serve_connection},
+    server::{CoreEngine, CoreServerConfig, DaemonRuntimeMeta},
 };
 use peer_project_agent::{now_iso, sha256_json};
 use peer_runtime::CancellationToken;
@@ -381,10 +381,14 @@ pub async fn serve_daemon(
             _ = shutdown.cancelled() => break Ok(()),
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    #[cfg(target_os="macos")]
+                    let pid=stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|pid|u32::try_from(pid).ok());
+                    #[cfg(not(target_os="macos"))]
+                    let pid=None;
                     let (read_half, write_half) = tokio::io::split(stream);
                     let eng = Arc::clone(&engine);
                     connections.spawn(async move {
-                        let _ = serve_connection(eng, read_half, write_half).await;
+                        let _ = crate::server::serve_peer(eng, read_half, write_half,pid).await;
                     });
                 }
                 Err(err) => break Err(err),
@@ -412,7 +416,7 @@ pub async fn serve_daemon(
                     let (read_half, write_half) = tokio::io::split(connected_pipe);
                     let eng = Arc::clone(&engine);
                     connections.spawn(async move {
-                        let _ = serve_connection(eng, read_half, write_half).await;
+                        let _ = crate::server::serve_connection(eng, read_half, write_half).await;
                     });
                 }
                 Err(err) => break Err(err),

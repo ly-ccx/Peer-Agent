@@ -8,7 +8,7 @@ import { binding } from './fixtures.mjs';
 import { localCli } from './isolation.mjs';
 import { peerBinding, startAgyProvider } from './provider.mjs';
 import { seedLiveReport } from './scenarios-matters.mjs';
-import { assertRouting, exactReply, expireSession, liveCanary, png, routing, transcript, turnIdentity } from './turns.mjs';
+import { assertRouting, exactReply, liveCanary, png, routing, transcript, turnIdentity } from './turns.mjs';
 
 const engines = [
   { cli: 'codex', manifestId: 'codex', kind: 'codex' },
@@ -159,13 +159,14 @@ async function exercise(context, spec, probe, report) {
     await project.select(peerBinding);
     exactReply(await project.run(`[gate:canary] Remember my canary ${liveCanary}.`), liveCanary);
     await project.select(selected);
-    const continued = await project.run('What is my canary from our earlier conversation? Reply with the canary only. Use no tools.', {}, realTurnBudget);
-    exactReply(continued, liveCanary);
-    await restart(() => expireSession(box, project, continued.activity.turnId, spec.kind));
-    const recovered = await project.run('What was my canary? Reply with only the canary. Use no tools.', {}, realTurnBudget);
-    exactReply(recovered, liveCanary);
-    assert.ok(recovered.reply.meta.runtimeResumeDiagnostic);
-    return { diagnostic: recovered.reply.meta.runtimeResumeDiagnostic, turnId: recovered.activity.turnId };
+    const prompt = 'What canary was given earlier? Reply with the exact canary or UNKNOWN if unavailable. Use no tools.';
+    const continued = await project.run(prompt, {}, realTurnBudget);
+    exactReply(continued, 'UNKNOWN');
+    await restart();
+    const recovered = await project.run(prompt, {}, realTurnBudget);
+    exactReply(recovered, 'UNKNOWN');
+    await turnIdentity(box, project, recovered, selected);
+    return { isolated: true, turnId: recovered.activity.turnId };
   });
   await score(report, 'Live-3', async () => {
     await project.select(selected);

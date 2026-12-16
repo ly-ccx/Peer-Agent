@@ -253,5 +253,5 @@ export type ReadArchivedMatterResponse = {messages: Record<string, unknown>[]; n
 export type OfflineCutoverRequired = {ok: false; code: 'offline_cutover_required'; userVersion: number};
 export type ProjectionRpcResult<T> = T | OfflineCutoverRequired | {
   ok: false; code: 'HistoricalSourceUnavailable' | 'QuarantinedUnknown' | 'PermissionDenied' | 'VERSION_CONFLICT'
-    | 'INVALID_INPUT' | 'UPGRADE_REQUIRED' | 'UNAVAILABLE' | 'PROJECT_AGENT_DISABLED';
+    | 'INVALID_INPUT' | 'BINDING_INVALID' | 'UPGRADE_REQUIRED' | 'UNAVAILABLE' | 'PROJECT_AGENT_DISABLED';
 };
