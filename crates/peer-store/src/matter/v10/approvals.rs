@@ -6,7 +6,7 @@ pub(super) fn prepared(
     db: &Connection,
     c: ForegroundExecution,
     call: &str,
-) -> Result<(i64, String)> {
+) -> Result<(i64, String, bool)> {
     let (rev, run) = foreground_state::state(db, c)?.ok_or(Error::Fenced)?;
     let [p] = run.pending_tools.as_slice() else {
         return Err(Error::Fenced);
@@ -21,7 +21,6 @@ pub(super) fn prepared(
         || p.admission
             .as_ref()
             .is_none_or(|a| a.workspace_id != c.fence.workspace)
-        || !run.handles.is_empty()
     {
         return Err(Error::Fenced);
     }
@@ -29,7 +28,48 @@ pub(super) fn prepared(
     if hash(raw.as_bytes()) != digest {
         return Err(Error::DigestConflict);
     }
-    Ok((rev, hash(&serde_json::to_vec(&(p, digest))?)))
+    if run.handles.is_empty() {
+        return Ok((rev, hash(&serde_json::to_vec(&(p, digest))?), true));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for handle in &run.handles {
+        let hook = &handle["metadata"]["nativeHook"];
+        let process = peer_protocol::conversation_hook_process(handle).ok_or(Error::Fenced)?;
+        if hook["event"] != "PreToolUse"
+            || !hook["ruleDigest"]
+                .as_str()
+                .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !process.valid_conversation(&run.identity)
+            || process.owner != run.owner
+            || process.tool_call_id != call
+            || process.dispatch_id != p.dispatch_id
+            || !seen.insert(process.handle_id)
+            || peer_protocol::conversation_hook_observation(handle).is_none()
+        {
+            return Err(Error::Fenced);
+        }
+    }
+    let proof = (
+        p,
+        digest,
+        &run.handles,
+        c.fence.owner,
+        c.fence.generation,
+        c.attempt,
+        c.turn,
+        c.lease_generation,
+    );
+    Ok((rev, hash(&serde_json::to_vec(&proof)?), false))
+}
+
+fn revoke(db: &Connection, attempt: &str, now: i64) -> Result<()> {
+    one(db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=? WHERE attempt_id=? AND state IN ('parked','running')",params![now,attempt])?)?;
+    close_unknown(db, attempt)
+}
+fn close_unknown(db: &Connection, attempt: &str) -> Result<()> {
+    db.execute("UPDATE foreground_approvals SET phase='unknown',version=version+1 WHERE attempt_id=? AND phase NOT IN ('closed','unknown')",[attempt])?;
+    db.execute("UPDATE foreground_execution_state SET phase='unknown' WHERE attempt_id=? AND phase='running'",[attempt])?;
+    Ok(())
 }
 impl MatterKernelV10 {
     pub fn park_approval(&mut self, c: ForegroundExecution, approval: &Value) -> Result<()> {
@@ -39,21 +79,28 @@ impl MatterKernelV10 {
         c.check(&tx, false)?;
         let call = approval["toolCallId"].as_str().ok_or(Error::Invalid)?;
         let id = approval["approvalId"].as_str().ok_or(Error::Invalid)?;
-        let (revision, digest) = prepared(&tx, c, call)?;
         let (_, run) = foreground_state::state(&tx, c)?.ok_or(Error::Fenced)?;
         if approval["turnId"] != c.turn
             || approval["conversationId"] != c.logical
             || approval["workspaceId"] != c.fence.workspace
-            || approval["operationArgsDigest"] != run.pending_tools[0].args_digest
+            || !run
+                .pending_tools
+                .iter()
+                .any(|p| p.tool_call_id == call && approval["operationArgsDigest"] == p.args_digest)
             || approval["state"] != "open"
             || id.is_empty()
         {
             return Err(Error::Fenced);
         }
-        one(tx.execute("INSERT INTO foreground_approvals(attempt_id,turn_id,tool_call_id,approval_id,prepared_revision,prepared_digest,phase) VALUES(?,?,?,?,?,?,'parked')
+        let Ok((revision, digest, reissuable)) = prepared(&tx, c, call) else {
+            revoke(&tx, c.attempt, c.fence.now)?;
+            tx.commit()?;
+            return Err(Error::Fenced);
+        };
+        one(tx.execute("INSERT INTO foreground_approvals(attempt_id,turn_id,tool_call_id,approval_id,prepared_revision,prepared_digest,phase,reissuable) VALUES(?,?,?,?,?,?,'parked',?)
         ON CONFLICT(attempt_id,turn_id,tool_call_id) DO UPDATE SET approval_id=excluded.approval_id,
             prepared_revision=excluded.prepared_revision,prepared_digest=excluded.prepared_digest,
-            phase='parked',version=version+1 WHERE phase='yielded' AND approval_id<>excluded.approval_id",params![c.attempt,c.turn,call,id,revision,digest])?)?;
+            phase='parked',version=version+1 WHERE phase='yielded' AND reissuable=1 AND excluded.reissuable=1 AND approval_id<>excluded.approval_id",params![c.attempt,c.turn,call,id,revision,digest,reissuable])?)?;
         one(tx.execute("UPDATE turn_attempts SET state='parked' WHERE attempt_id=? AND state='running' AND attempt_kind='foreground' AND timeline_message_id IS NULL",[c.attempt])?)?;
         tx.commit()?;
         Ok(())
@@ -68,9 +115,15 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         c.check_state(&tx, false, "parked")?;
-        let (revision, digest) = prepared(&tx, c, call)?;
+        let expected:(i64,String,bool)=tx.query_row("SELECT prepared_revision,prepared_digest,reissuable FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND approval_id=? AND phase='parked'",params![c.attempt,c.turn,call,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        if prepared(&tx, c, call).ok().as_ref() != Some(&expected) {
+            revoke(&tx, c.attempt, c.fence.now)?;
+            tx.commit()?;
+            return Err(Error::Fenced);
+        }
+        let (revision, digest, reissuable) = expected;
         if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('preparing','running') AND attempt_kind='foreground'")?.exists([c.logical])?{return Ok(false)}
-        one(tx.execute("UPDATE foreground_approvals SET phase='resumed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND approval_id=? AND phase='parked' AND prepared_revision=? AND prepared_digest=?",params![c.attempt,c.turn,call,id,revision,digest])?)?;
+        one(tx.execute("UPDATE foreground_approvals SET phase='resumed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND approval_id=? AND phase='parked' AND prepared_revision=? AND prepared_digest=? AND reissuable=?",params![c.attempt,c.turn,call,id,revision,digest,reissuable])?)?;
         one(tx.execute(
             "UPDATE turn_attempts SET state='running' WHERE attempt_id=? AND state='parked'",
             [c.attempt],
@@ -107,8 +160,11 @@ impl MatterKernelV10 {
                 lease_generation,
             };
             c.check_state(&tx, false, "parked")?;
-            let (rev, digest) = prepared(&tx, c, &call)?;
-            one(tx.execute("UPDATE foreground_approvals SET phase='yielded',version=version+1 WHERE attempt_id=? AND turn_id=? AND approval_id=? AND phase='parked' AND prepared_revision=? AND prepared_digest=?",
+            let Ok((rev, digest, true)) = prepared(&tx, c, &call) else {
+                revoke(&tx, &attempt, f.now)?;
+                continue;
+            };
+            one(tx.execute("UPDATE foreground_approvals SET phase='yielded',version=version+1 WHERE attempt_id=? AND turn_id=? AND approval_id=? AND phase='parked' AND reissuable=1 AND prepared_revision=? AND prepared_digest=?",
                 params![attempt,turn,approval,rev,digest])?)?;
             one(tx.execute("UPDATE turn_attempts SET lease_until=NULL,version=version+1,lease_generation=lease_generation+1 WHERE attempt_id=? AND state='parked'",[attempt])?)?;
         }
@@ -129,8 +185,12 @@ pub(super) fn transfer(db: &Connection, w: &str, owner: &str, now: i64) -> Resul
         WHERE state='running' AND logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?1)
         AND EXISTS(SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase IN ('resumed','dispatched'))",params![w,now])?;
     db.execute("UPDATE turn_attempts SET state=CASE WHEN lease_until IS NULL AND lease_owner<>?2 AND EXISTS(
-        SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase='yielded') THEN 'queued' ELSE 'effect_unknown' END,
+        SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase='yielded' AND p.reissuable=1) THEN 'queued' ELSE 'effect_unknown' END,
         lease_until=NULL,lease_owner=NULL,version=version+1,updated_at=?3 WHERE state='parked' AND logical_conversation_id IN
         (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?1)",params![w,owner,now])?;
+    let ids=db.prepare("SELECT DISTINCT a.attempt_id FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id) JOIN foreground_approvals p USING(attempt_id) WHERE l.workspace_id=? AND a.state='effect_unknown' AND p.phase NOT IN ('closed','unknown')")?.query_map([w],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        close_unknown(db, &id)?;
+    }
     Ok(())
 }

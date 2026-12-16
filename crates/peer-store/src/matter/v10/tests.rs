@@ -3685,7 +3685,7 @@ fn unproven_takeover_and_dispatched_grants_never_requeue() -> Result<()> {
             params![l, attempt],
         )?;
         k.db.execute(
-            "INSERT INTO foreground_approvals VALUES(?,'turn','call','approval',1,?, ?,1)",
+            "INSERT INTO foreground_approvals VALUES(?,'turn','call','approval',1,?, ?,1,0)",
             params![attempt, "0".repeat(64), phase],
         )?;
         if phase == "parked" {

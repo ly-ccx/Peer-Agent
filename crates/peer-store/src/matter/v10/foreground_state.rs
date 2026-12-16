@@ -233,10 +233,8 @@ impl Session {
                         db.execute("UPDATE foreground_approvals SET phase='closed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase IN ('resumed','dispatched')",params![self.attempt,self.turn,p.tool_call_id])?;
                     } else if p.phase == Dispatch::Prepared
                         && next.is_some_and(|n| n.phase == Dispatch::Dispatching)
-                    {
-                        if db.prepare("SELECT 1 FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND tool_call_id=?")?.exists(params![self.attempt,self.turn,p.tool_call_id])? {
+                        && db.prepare("SELECT 1 FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND tool_call_id=?")?.exists(params![self.attempt,self.turn,p.tool_call_id])? {
                             one(db.execute("UPDATE foreground_approvals SET phase='dispatched',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase='resumed'",params![self.attempt,self.turn,p.tool_call_id])?)?;
-                        }
                     }
                 }
             }
@@ -266,7 +264,7 @@ impl ForegroundSession {
         let mut surrendered = None;
         if let Some((revision, run)) = state(&k.db, c)? {
             let (id,call,digest):(String,String,String)=k.db.query_row("SELECT approval_id,tool_call_id,prepared_digest FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND phase='yielded' AND prepared_revision=?",params![c.attempt,c.turn,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if approvals::prepared(&k.db, c, &call)? != (revision, digest) {
+            if approvals::prepared(&k.db, c, &call)? != (revision, digest, true) {
                 return Err(Error::Fenced);
             }
             let step_id = &run.pending_tools[0].message_id;

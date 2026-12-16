@@ -396,6 +396,7 @@ CREATE TABLE foreground_approvals(
  prepared_revision INTEGER NOT NULL, prepared_digest TEXT NOT NULL CHECK(length(prepared_digest)=64),
  phase TEXT NOT NULL CHECK(phase IN ('parked','resumed','dispatched','closed','yielded','unknown')),
  version INTEGER NOT NULL DEFAULT 1,
+ reissuable INTEGER NOT NULL CHECK(reissuable IN (0,1) AND (phase<>'yielded' OR reissuable=1)),
  FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id),
  PRIMARY KEY(attempt_id,turn_id,tool_call_id)
 ) STRICT;
