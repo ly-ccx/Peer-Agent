@@ -22,6 +22,7 @@ pub use gates::GateLease;
 mod compat;
 mod effects;
 mod preparation;
+mod progress;
 mod repair;
 pub use preparation::{DispatchPreparation, PreparedWorker, WorkerCheckpoint};
 pub use repair::RepairCard;

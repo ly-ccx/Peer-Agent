@@ -279,73 +279,6 @@ impl SessionSupervisor {
         let mut denials = Vec::<(Option<String>, Value)>::new();
         let mut cancelled_steps = std::collections::BTreeSet::<String>::new();
         let mut protocol_stop = None;
-        let publish = |event: WorkerEvent<'_>| {
-            if owns() && !local_cancel.is_cancelled() {
-                self.emit_event(workspace, "session_progress", session, json!({
-                    "runId":plan_id, "attemptId":frozen.attempt_id, "followUpEpoch":epoch, "workerEvent":event,
-                }));
-            }
-        };
-        let mut observe = |event| match event {
-            WorkerObservation::Text(text) => {
-                if spec.is_some() {
-                    let limit = peer_store::MAX_MATTER_ARTIFACT_BYTES as usize;
-                    report_bytes = report_bytes.saturating_add(text.len());
-                    if report_bytes <= limit {
-                        content.push_str(&text);
-                    } else {
-                        output_exceeded_limit = true;
-                        content.clear();
-                    }
-                } else {
-                    content.push_str(crate::runner::clip_utf8_bytes(
-                        &crate::redact_shell_output(&text),
-                        64_000_usize.saturating_sub(content.len()),
-                    ));
-                }
-                let now = std::time::Instant::now();
-                if !text.is_empty()
-                    && last_text
-                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
-                {
-                    last_text = Some(now);
-                    let preview = crate::redact_shell_output(&content);
-                    publish(WorkerEvent::Text {
-                        preview: crate::runner::clip_utf8_bytes(&preview, 1024),
-                    });
-                }
-            }
-            WorkerObservation::Tool { id, name, state } => {
-                if state == "running" {
-                    tool_calls = tool_calls.saturating_add(1);
-                }
-                let step = crate::sha256_hex(id.as_bytes());
-                let state = match state.as_str() {
-                    "running" | "completed" | "failed" | "cancelled" => state.as_str(),
-                    _ => "running",
-                };
-                if state == "cancelled" && cancelled_steps.len() < 128 {
-                    cancelled_steps.insert(step.clone());
-                }
-                if state == "completed" {
-                    denials.retain(|(id, _)| id.as_deref() != Some(step.as_str()));
-                }
-                let name = crate::redact_shell_output(&name);
-                publish(WorkerEvent::Tool {
-                    step_id: &step,
-                    name: crate::runner::clip_utf8_bytes(&name, 120),
-                    state,
-                });
-            }
-            WorkerObservation::PermissionDenied { id, denial } => {
-                let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
-                if denials.len() < 32 && !denials.iter().any(|(id, _)| *id == step) {
-                    denials.push((step.clone(), json!({"stepId":step,"denial":denial})));
-                }
-            }
-            WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
-            WorkerObservation::Thinking(_) => {}
-        };
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
         let resume_choice = matter_id.and_then(|matter| {
             crate::matter::external_resume(&self.data_home, workspace, matter, session).ok()
@@ -468,6 +401,83 @@ impl SessionSupervisor {
                 lease_token.map(|token| (epoch, token)),
             );
         }
+        let publish = |event: WorkerEvent<'_>| {
+            if owns() && !local_cancel.is_cancelled() {
+                if let (Some(run), Some(token)) = (lease_run.as_deref(), lease_token) {
+                    let _ = super::checkpoint::worker_store(&self.data_home)
+                        .write(workspace, |tx| {
+                            tx.worker_progress(run, epoch, token, &event)
+                        });
+                    return;
+                }
+                if matter_id.is_some() {
+                    return;
+                }
+                self.emit_event(workspace, "session_progress", session, json!({
+                    "runId":plan_id, "attemptId":frozen.attempt_id, "followUpEpoch":epoch, "workerEvent":event,
+                }));
+            }
+        };
+        let mut observe = |event| match event {
+            WorkerObservation::Text(text) => {
+                if spec.is_some() {
+                    let limit = peer_store::MAX_MATTER_ARTIFACT_BYTES as usize;
+                    report_bytes = report_bytes.saturating_add(text.len());
+                    if report_bytes <= limit {
+                        content.push_str(&text);
+                    } else {
+                        output_exceeded_limit = true;
+                        content.clear();
+                    }
+                } else {
+                    content.push_str(crate::runner::clip_utf8_bytes(
+                        &crate::redact_shell_output(&text),
+                        64_000_usize.saturating_sub(content.len()),
+                    ));
+                }
+                let now = std::time::Instant::now();
+                if !text.is_empty()
+                    && last_text
+                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
+                {
+                    last_text = Some(now);
+                    let preview = crate::redact_shell_output(&content);
+                    publish(WorkerEvent::Text {
+                        preview: crate::runner::clip_utf8_bytes(&preview, 1024),
+                    });
+                }
+            }
+            WorkerObservation::Tool { id, name, state } => {
+                if state == "running" {
+                    tool_calls = tool_calls.saturating_add(1);
+                }
+                let step = crate::sha256_hex(id.as_bytes());
+                let state = match state.as_str() {
+                    "running" | "completed" | "failed" | "cancelled" => state.as_str(),
+                    _ => "running",
+                };
+                if state == "cancelled" && cancelled_steps.len() < 128 {
+                    cancelled_steps.insert(step.clone());
+                }
+                if state == "completed" {
+                    denials.retain(|(id, _)| id.as_deref() != Some(step.as_str()));
+                }
+                let name = crate::redact_shell_output(&name);
+                publish(WorkerEvent::Tool {
+                    step_id: &step,
+                    name: crate::runner::clip_utf8_bytes(&name, 120),
+                    state,
+                });
+            }
+            WorkerObservation::PermissionDenied { id, denial } => {
+                let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
+                if denials.len() < 32 && !denials.iter().any(|(id, _)| *id == step) {
+                    denials.push((step.clone(), json!({"stepId":step,"denial":denial})));
+                }
+            }
+            WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
+            WorkerObservation::Thinking(_) => {}
+        };
         let mut last_frozen = None;
         let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
             let _transition = self.transition_lock().map_err(|error| error.code)?;

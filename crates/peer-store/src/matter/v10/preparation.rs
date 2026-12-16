@@ -275,15 +275,30 @@ impl MatterWrite<'_> {
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
         c.validate()?;
-        if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=?,updated_at=? WHERE run_id=? AND plan_id=? AND version=? AND EXISTS(
+        let prior=self.db.query_row("SELECT r.matter_id,coalesce(c.progress_json->>'phase','queued') FROM worker_checkpoints c
+            JOIN matter_runs r USING(run_id) WHERE c.run_id=? AND r.scope=? AND r.state='running'",params![run,self.scope],
+            |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
+        if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=json_set(?,'$.workerEvents',json(coalesce(progress_json->'workerEvents','[]'))),updated_at=? WHERE run_id=? AND plan_id=? AND version=? AND EXISTS(
            SELECT 1 FROM authorized_run_slots r JOIN worker_plan_heads h USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND r.run_id=? AND r.state NOT IN ('settled','effect_unknown') AND r.brief_revision=m.brief_revision)",
            params![c.resume.to_string(),c.progress.to_string(),f.now,run,c.plan_id,c.version,self.scope,run])?!=1 {return Err(E::OperationConflict)}
+        if let Some((matter, previous)) = prior
+            && let Some(next) = c.progress["phase"].as_str()
+        {
+            let from = if previous == "verifying" {
+                "verifying"
+            } else {
+                "running"
+            };
+            if matches!(next, "running" | "verifying") && from != next {
+                self.worker_transition(&matter, run, from, next)?;
+            }
+        }
         Ok(c.version + 1)
     }
 }
 impl MatterRead<'_> {
     pub fn worker_checkpoint(&self, plan: &str) -> Stored<Option<WorkerCheckpoint>> {
-        self.db.query_row("SELECT c.version,c.resume_json,c.progress_json FROM worker_checkpoints c JOIN worker_plan_heads USING(plan_id,run_id) JOIN matter_runs r USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND c.plan_id=?",params![self.scope,plan],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.map(|(version,resume,progress)|Ok(WorkerCheckpoint{plan_id:plan.into(),version,resume:serde_json::from_str(&resume).map_err(|_|E::Invalid)?,progress:serde_json::from_str(&progress).map_err(|_|E::Invalid)?})).transpose()
+        self.db.query_row("SELECT c.version,c.resume_json,json_remove(c.progress_json,'$.workerEvents') FROM worker_checkpoints c JOIN worker_plan_heads USING(plan_id,run_id) JOIN matter_runs r USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND c.plan_id=?",params![self.scope,plan],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?.map(|(version,resume,progress)|Ok(WorkerCheckpoint{plan_id:plan.into(),version,resume:serde_json::from_str(&resume).map_err(|_|E::Invalid)?,progress:serde_json::from_str(&progress).map_err(|_|E::Invalid)?})).transpose()
     }
 }
 

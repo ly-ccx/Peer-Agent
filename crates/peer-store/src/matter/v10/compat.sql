@@ -16,13 +16,17 @@ SELECT m.*,coalesce(m.cancel_json->>'settling',0) AS cancel_settling,coalesce(m.
  WHERE NOT EXISTS(SELECT 1 FROM caller) OR m.owner_bot_id=(SELECT bot FROM caller);
 CREATE TEMP VIEW IF NOT EXISTS run_documents AS
 SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
- json_set(coalesce(x.resource_json,'{}'),'$.matterId',r.matter_id,'$.sessionId',r.session_id,
+ json_set(CASE WHEN x.worktree_cleanup_state='cleaned'
+      THEN json_set(x.resource_json,'$.deliveryBinding.worktreeCleanup',json(x.resource_json->'worktreeLifecycle'->'worktreeCleanup'))
+      ELSE coalesce(x.resource_json,'{}') END,'$.matterId',r.matter_id,'$.sessionId',r.session_id,
    '$.runId',r.run_id,'$.followUpEpoch',r.epoch,'$.attemptNo',r.attempt_no,'$.briefRevision',r.brief_revision,
    '$.executionMode',CASE WHEN r.execution_mode='write' THEN 'write'
      WHEN r.contract_json->>'kind'='review' OR r.contract_json->>'executionMode'='read_only_review' THEN 'read_only_review' ELSE 'read_only_research' END,
    '$.isolation',r.isolation,'$.deliveryContract',r.delivery_contract,
    '$.state',CASE r.state WHEN 'reserved' THEN 'queued' WHEN 'effect_unknown' THEN 'unknown'
        ELSE r.state END,
+   '$.workerEvents',json(coalesce(c.progress_json->'workerEvents','[]')),
+   '$.liveIsolationLost',json(CASE WHEN x.worktree_cleanup_state='cleaned' THEN 'true' ELSE 'false' END),
    '$.engine',coalesce(c.resume_json->>'$.workerRuntimeSelection.manifestId',x.resource_json->>'engine'),
    '$.model',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.model',x.resource_json->>'model'),
    '$.effort',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.effort',x.resource_json->>'effort'),
@@ -54,6 +58,7 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
      WHEN r.state='running' AND (SELECT e.kind FROM matter_events e WHERE e.matter_id=r.matter_id
        AND e.run_id=r.run_id AND e.kind IN ('submission','revision_request','run_started')
        AND coalesce(e.payload_json->>'late',0)=0 ORDER BY e.seq DESC LIMIT 1)='submission' THEN 'result_ready'
+     WHEN r.state='running' AND c.progress_json->>'phase'='verifying' THEN 'verifying'
      WHEN r.state='waiting' AND m.waiting_json->>'run'=r.run_id THEN 'waiting_agent'
      WHEN r.state='effect_unknown' THEN 'awaiting_outcome' ELSE coalesce(x.resource_json->>'hostStatus',r.state) END,
    '$.replyMessageId',CASE WHEN t.timeline_delivery_status='acked' AND EXISTS(SELECT 1 FROM message_index i WHERE i.message_id=t.finalization_reply_message_id) THEN t.finalization_reply_message_id END,

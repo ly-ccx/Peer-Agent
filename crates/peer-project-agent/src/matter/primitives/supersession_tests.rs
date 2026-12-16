@@ -279,26 +279,8 @@ fn fresh_dispatch_clears_the_failed_run_question() {
     assert_eq!(fixture.open()[0]["eventId"], question["eventId"]);
     fixture.assert_lifecycle("waiting_input", json!("parent_bot"));
 
-    let op = Operation {
-        scope: &fixture.scope,
-        id: "fresh-dispatch",
-        actor: Actor::Host,
-        memory_refs: &[],
-    };
-    let mut turn = crate::provider::TurnExecutionState {
-        holds_lease: true,
-        workspace_id: fixture.scope.clone(),
-        workspace_path: fixture.workspace.path().to_owned(),
-        conversation_id: fixture.parent.clone(),
-        current_input_anchors: vec!["redispatch-input".to_owned()],
-        ..Default::default()
-    };
-    let result = fixture.service.dispatch_run(
-        fixture.supervisor(), &mut turn, &op, &fixture.matter,
-        current_versions(&fixture.document()),
-        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
-    ).unwrap();
-    let run = &result.receipt["run"]["sessionId"];
+    let result = fresh_dispatch(&fixture);
+    let run = &result["run"]["sessionId"];
     assert_ne!(run, &json!(fixture.run));
     assert_eq!(fixture.detail()["runs"][0]["sessionId"], *run);
     assert!(fixture.open().is_empty());
@@ -1802,4 +1784,197 @@ fn live_delivery_replay_conflict_and_illegal_patch_precede_effects() {
         f.plan(opened["runId"].as_str().unwrap())["status"],
         "cancelled"
     );
+}
+
+fn fresh_dispatch(fixture: &Fixture) -> Value {
+    let op = Operation {
+        scope: &fixture.scope,
+        id: "fresh-dispatch",
+        actor: Actor::Host,
+        memory_refs: &[],
+    };
+    let mut turn = crate::provider::TurnExecutionState {
+        holds_lease: true,
+        workspace_id: fixture.scope.clone(),
+        workspace_path: fixture.workspace.path().to_owned(),
+        conversation_id: fixture.parent.clone(),
+        current_input_anchors: vec!["redispatch-input".to_owned()],
+        ..Default::default()
+    };
+    let result = fixture.service.dispatch_run(
+        fixture.supervisor(), &mut turn, &op, &fixture.matter,
+        current_versions(&fixture.document()),
+        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
+    ).unwrap();
+    result.receipt
+}
+
+#[test]
+fn reconcile_runs_keeps_prior_settlement_across_auto_gc_while_successor_waits() {
+    use peer_store::matter::v10::MaintenanceWriter;
+    let f = Fixture::new();
+    f.question("prior");
+    f.waiting(&f.run);
+    let second = f.handoff()["runId"].as_str().unwrap().to_owned();
+    f.fail(&second);
+    let third = fresh_dispatch(&f)["run"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.question("latest");
+    f.waiting(&third);
+    let read = |id: &str| {
+        f.service
+            .store
+            .read(&f.scope, |r| r.unwrap().run(&f.matter, id, 0))
+            .unwrap()
+    };
+    let before = f.detail();
+    let prior = read(&f.run);
+    let (k, _, _) = f.kernel();
+    let ctx = k
+        .read_task_turn_context(&f.scope, &f.matter, &f.run, 0, None, 0)
+        .unwrap();
+    let resources = ctx.resources.unwrap();
+    let mut data: Value = serde_json::from_str(&resources.resource_json).unwrap();
+    data["worktreeLifecycle"]["worktreeCleanup"] = json!({"reason":"auto_gc","status":"cleaned"});
+    MaintenanceWriter::open_live(f.home.path())
+        .unwrap()
+        .update_run_resource(
+            &f.run,
+            resources.resource_revision,
+            "cleaned",
+            "auto_gc",
+            &data,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        f.pump();
+        let after = f.detail();
+        assert_eq!(after["activities"], before["activities"]);
+        assert_eq!(after["matter"]["revision"], before["matter"]["revision"]);
+        assert_eq!(after["matter"]["activeRunId"], third);
+        let cleaned = read(&f.run);
+        assert!(prior["resultId"].is_string());
+        for k in ["endedAt", "resultId", "resultRevision", "hostStatus"] {
+            assert_eq!(prior[k], cleaned[k]);
+        }
+        assert_eq!(cleaned["liveIsolationLost"], true);
+        assert_eq!(
+            cleaned["deliveryBinding"]["worktreeCleanup"]["reason"],
+            "auto_gc"
+        );
+        assert_eq!(read(&second)["hostStatus"], "failed");
+        assert_eq!(read(&third)["hostStatus"], "waiting_agent");
+    }
+}
+
+#[test]
+fn reconcile_runs_updates_worker_events_quietly_without_status_changed_spam() {
+    use peer_protocol::runtime_harness::WorkerEvent;
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let lease = store
+        .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
+        .unwrap();
+    let before = f.detail();
+    let seq = || {
+        f.kernel()
+            .0
+            .workspace_writer_state(&f.scope)
+            .unwrap()
+            .unwrap()
+            .projection_seq
+    };
+    let start = seq();
+    let emit = |token, event: WorkerEvent<'_>| {
+        store.write(&f.scope, |tx| tx.worker_progress(&f.run, 0, token, &event))
+    };
+    assert!(
+        emit(
+            lease.fencing_token + 1,
+            WorkerEvent::Text { preview: "stale" }
+        )
+        .is_err()
+    );
+    assert_eq!(seq(), start);
+    emit(
+        lease.fencing_token,
+        WorkerEvent::Text {
+            preview: "Inspecting reconcile_runs",
+        },
+    )
+    .unwrap();
+    for (idx, (name, state)) in [("run_command", "running"), ("edit_file", "completed")]
+        .into_iter()
+        .enumerate()
+    {
+        emit(
+            lease.fencing_token,
+            WorkerEvent::Tool {
+                step_id: "step",
+                name,
+                state,
+            },
+        )
+        .unwrap();
+        let detail = f.detail();
+        let events = detail["runs"][0]["workerEvents"].as_array().unwrap();
+        assert_eq!(events.len(), idx + 2);
+        assert_eq!(events[0]["preview"], "Inspecting reconcile_runs");
+        assert_eq!(events[idx + 1]["name"], name);
+        assert_eq!(events[idx + 1]["state"], state);
+        assert_eq!(before["matter"]["revision"], detail["matter"]["revision"]);
+        assert_eq!(before["activities"], detail["activities"]);
+        let current = seq();
+        assert_eq!(current, start + idx as i64 + 2);
+        assert_eq!(current, seq());
+    }
+}
+
+#[test]
+fn reconcile_runs_records_previous_state_and_host_status_on_real_transition() {
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let initial = f.detail()["activities"].as_array().unwrap().len();
+    store
+        .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
+        .unwrap();
+    let plan = f.plan(&f.run);
+    let plan_id = plan["planId"].as_str().unwrap();
+    let first = f.detail();
+    assert!(first["runs"][0].get("previousState").is_none());
+    assert!(first["runs"][0].get("from").is_none());
+    for phase in ["running", "verifying", "verifying"] {
+        store
+            .write(&f.scope, |tx| {
+                let mut c = tx.worker_checkpoint(plan_id)?.unwrap();
+                c.progress["phase"] = json!(phase);
+                tx.checkpoint_worker(&f.run, &c)
+            })
+            .unwrap();
+    }
+    let detail = f.detail();
+    assert_eq!(detail["runs"][0]["hostStatus"], "verifying");
+    let mut events = detail["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] == "status_changed" && v["payload"]["previousState"].is_string())
+        .collect::<Vec<_>>();
+    events.sort_by_key(|e| e["seq"].as_u64());
+    assert_eq!(detail["activities"].as_array().unwrap().len(), initial + 2);
+    assert_eq!(events.len(), 2);
+    for (event, (from, to)) in events
+        .iter()
+        .zip([("queued", "running"), ("running", "verifying")])
+    {
+        let payload = &event["payload"];
+        for k in ["previousState", "previousHostStatus", "from"] {
+            assert_eq!(payload[k], from)
+        }
+        assert_eq!(payload["state"], "running");
+        assert_eq!(payload["to"], to);
+        assert_eq!(payload["hostStatus"], to);
+    }
 }

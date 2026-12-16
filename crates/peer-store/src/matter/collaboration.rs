@@ -323,6 +323,9 @@ impl MatterStore {
                     AND EXISTS(SELECT 1 FROM authorized_run_slots a WHERE a.matter_id=?3 AND a.run_id=?6 AND a.epoch=?5)",
                     params![now_ms,scope,matter_id,session,epoch,run_id])?;
                 if updated!=1 {return Err(MatterStoreError::Invalid)}
+                if bound.as_ref().is_some_and(|row|row["state"]=="queued") {
+                    tx.worker_transition(matter_id,run_id,"queued","running")?;
+                }
                 if let Some(lease) = &existing {
                     if lease.matter_id != matter_id {
                         return Err(MatterStoreError::Invalid);

@@ -318,6 +318,8 @@ fn scrub(db: &Connection, key: &[u8]) -> MatterStoreResult<()> {
         ) WHERE matter_id=?2",
             params![ERASED, id],
         )?;
+        db.execute("UPDATE worker_checkpoints SET progress_json=json_remove(progress_json,'$.workerEvents')
+            WHERE run_id IN (SELECT run_id FROM matter_runs WHERE matter_id=?)",[id])?;
         db.execute(
             "UPDATE memory_delivery_candidates SET payload_json='{\"memoryErased\":true}',
             state=CASE WHEN state='settled' THEN state ELSE 'unknown' END WHERE matter_id=?1",
