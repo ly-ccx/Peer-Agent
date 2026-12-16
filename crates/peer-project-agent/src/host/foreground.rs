@@ -193,7 +193,10 @@ impl NativeProjectHost {
                 )
                 .map_err(error)?;
         } else {
-            let turn = uuid::Uuid::new_v4().to_string();
+            let turn = input
+                .reissue_turn
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             fg.kernel
                 .transition_attempt(
                     db::Operation {

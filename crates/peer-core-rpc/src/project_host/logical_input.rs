@@ -54,7 +54,7 @@ impl Turn {
         let input = self.read(&k, now)?;
         k.transition_attempt(
             db::Operation {
-                key: &format!("start:{}", self.a.attempt_id),
+                key: &format!("start:{}:{}", self.a.attempt_id, self.a.lease_generation),
                 fence: self.fence(now),
             },
             &self.a.attempt_id,
@@ -119,7 +119,10 @@ impl Turn {
         if cancel.is_cancelled() {
             return Err(failure(Cause::AdmissionDenied));
         }
-        let turn = uuid::Uuid::new_v4().to_string();
+        let turn = input
+            .reissue_turn
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let checked = self.start(&turn).map_err(failure)?;
         if !checked.isolated && (checked.matter.is_none() || peer.is_some()) {
             use peer_project_agent::runner::{LogicalInputTurn, TurnEndKind};

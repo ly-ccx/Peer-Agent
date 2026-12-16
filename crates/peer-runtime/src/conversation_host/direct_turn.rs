@@ -222,10 +222,7 @@ impl NativeConversationRuntime {
             .as_str()
             .ok_or(HostError("conversation_unavailable"))?;
         let (store, meta) = if let Some(session) = &self.foreground {
-            if external_worker.is_some()
-                || recovery.is_some()
-                || bot_parent != options.conversation_id
-            {
+            if external_worker.is_some() || bot_parent != options.conversation_id {
                 return Err(scope_mismatch());
             }
             session.bind(

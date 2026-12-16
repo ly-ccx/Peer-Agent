@@ -15,6 +15,9 @@ pub struct ForegroundExecution<'a> {
 }
 impl ForegroundExecution<'_> {
     pub(super) fn check(&self, db: &Connection, sealed: bool) -> Result<()> {
+        self.check_state(db, sealed, "running")
+    }
+    pub(super) fn check_state(&self, db: &Connection, sealed: bool, expected: &str) -> Result<()> {
         let f = self.fence;
         f.check(db)?;
         if !db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
@@ -23,14 +26,14 @@ impl ForegroundExecution<'_> {
           LEFT JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
           WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND coalesce(i.generation,b.generation)=? AND ((a.attempt_kind='foreground' AND i.binding_json->>'bot'=l.bot_id AND o.entity_kind='input') OR (a.attempt_kind='background' AND b.source_event_batch_digest=a.fingerprint))
           AND coalesce(i.generation,b.generation)=coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=l.logical_conversation_id),0)
-          AND a.attempt_id=? AND a.model_turn_id=? AND a.state='running' AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
+          AND a.attempt_id=? AND a.model_turn_id=? AND a.state=? AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
           AND (json_type(o.payload_json,'$.matterId') IS NULL OR EXISTS(
             SELECT 1 FROM matters m WHERE m.scope=l.workspace_id AND m.owner_bot_id=l.bot_id
             AND m.logical_conversation_id=l.logical_conversation_id AND m.matter_id=o.payload_json->>'matterId'
             AND m.brief_revision=o.payload_json->>'briefRevision' AND i.input_ref=a.input_ref
             AND o.purpose='input' AND i.binding_json->>'$.binding.kind'='peer'))
           AND (a.timeline_message_id IS NOT NULL)=?")?
-          .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,f.owner,self.lease_generation,f.now,sealed])?{
+          .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,expected,f.owner,self.lease_generation,f.now,sealed])?{
             return Err(Error::Fenced)
         }
         Ok(())
@@ -45,8 +48,9 @@ impl MatterKernelV10 {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        c.check(&tx, false)?;
-        one(tx.execute("UPDATE turn_attempts SET lease_until=max(lease_until,?) WHERE attempt_id=? AND lease_generation=? AND state='running' AND timeline_message_id IS NULL",params![until,c.attempt,c.lease_generation])?)?;
+        c.check(&tx, false)
+            .or_else(|_| c.check_state(&tx, false, "parked"))?;
+        one(tx.execute("UPDATE turn_attempts SET lease_until=max(lease_until,?) WHERE attempt_id=? AND lease_generation=? AND state IN ('running','parked') AND timeline_message_id IS NULL",params![until,c.attempt,c.lease_generation])?)?;
         tx.commit()?;
         Ok(())
     }

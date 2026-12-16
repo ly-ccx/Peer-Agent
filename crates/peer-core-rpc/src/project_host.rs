@@ -412,12 +412,15 @@ impl ProjectHostRuntime {
                 });
             }
         }));
+        let due_work = Arc::new(Notify::new());
         host.runner().set_direct_permission_factory(Arc::new({
+            let due = due_work.clone();
             let approvals = Arc::clone(&live_approvals);
             let peer = peer.clone();
             let home = data_home.clone();
             move |workspace_id| {
                 Box::new(DirectApprovalPermissionInput {
+                    due: due.clone(),
                     data_home: home.clone(),
                     workspace_id: workspace_id.to_owned(),
                     approvals: Arc::clone(&approvals),
@@ -443,7 +446,7 @@ impl ProjectHostRuntime {
             active_workers: Mutex::new(HashMap::new()),
             active_maintenance: Mutex::new(HashMap::new()),
             candidate_reviews_changed: Arc::new(Notify::new()),
-            due_work: Arc::new(Notify::new()),
+            due_work,
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
@@ -1169,6 +1172,17 @@ impl ProjectHostRuntime {
                     self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
                 }
                 if self.host.takeover_requested(&ws_id) {
+                    use peer_store::matter::v10::{Fence, MatterKernelV10};
+                    if let Ok(mut k) = MatterKernelV10::open_live(&self.data_home)
+                        && let Ok(Some(writer)) = k.workspace_writer_state(&ws_id)
+                    {
+                        let _ = k.yield_approvals(Fence {
+                            workspace: &ws_id,
+                            owner: self.host.host_id(),
+                            generation: writer.generation,
+                            now: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
                     self.quiesce_workspace(&ws_id).await;
                     let _ = self.host.release_lease(&ws_id);
                     let _ = std::fs::remove_file(
@@ -2101,6 +2115,7 @@ impl ProjectHostRuntime {
                     result
                 } else {
                     let mut permission = DirectApprovalPermissionInput {
+                        due: self.due_work.clone(),
                         data_home: self.data_home.clone(),
                         workspace_id: workspace_id.to_owned(),
                         approvals: Arc::clone(&self.live_approvals),
@@ -2704,6 +2719,7 @@ impl ProjectHostRuntime {
 }
 
 struct DirectApprovalPermissionInput {
+    due: Arc<Notify>,
     data_home: PathBuf,
     workspace_id: String,
     approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
@@ -2789,6 +2805,7 @@ impl PermissionInput for DirectApprovalPermissionInput {
             {
                 return Unavailable;
             }
+            self.due.notify_one();
             let _ = FOREGROUND_SLICE.try_with(|slice| slice.park(approval));
             let decision = tokio::select! {
                 biased;

@@ -262,7 +262,7 @@ impl ConversationStore {
                 let id = &expected.history.conversation_id;
                 let (_, prior, meta) = f.view(id)?;
                 if prior.is_some()
-                    || recovery_from.is_some()
+                    || f.surrendered()?.as_ref().map(|(run, _, _)| run) != recovery_from
                     || meta["workspaceId"] != workspace
                     || intent.engine != "peer-native"
                     || !timestamp(intent.at)

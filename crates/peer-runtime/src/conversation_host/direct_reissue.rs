@@ -24,6 +24,82 @@ impl DirectTurnRecovery {
 }
 
 impl NativeConversationRuntime {
+    /// An explicit handoff revokes the prior writer at the prepared boundary.
+    /// The private slot, not caller-provided tool data, is the source of intent.
+    pub fn inspect_surrendered_approval(
+        &self,
+        workspace: &str,
+        epoch: &str,
+    ) -> Result<DirectTurnRecovery, HostError> {
+        let denied = || HostError("project_reissue_scope_changed");
+        let (prior, row, record) = self
+            .foreground
+            .as_ref()
+            .ok_or_else(denied)?
+            .surrendered()?
+            .ok_or_else(denied)?;
+        let [pending] = prior.pending_tools.as_slice() else {
+            return Err(denied());
+        };
+        let binding = pending.admission.as_ref().ok_or_else(denied)?;
+        let saved = &record["continuation"];
+        let approval = &saved["approval"];
+        if prior.owner.host_id == epoch
+            || prior.attribution["workspaceId"] != workspace
+            || !prior.handles.is_empty()
+            || pending.phase != ConversationDispatchPhase::Prepared
+            || pending.native_process.is_some()
+            || binding.host_epoch != prior.owner.host_id
+            || binding.workspace_id != workspace
+            || !ApprovalStore::is_project_turn(approval)
+            || approval["conversationId"] != prior.identity.conversation_id
+            || approval["turnId"] != prior.identity.stream_id
+            || approval["toolCallId"] != pending.tool_call_id
+            || approval["capabilityId"] != pending.capability_id
+            || approval["operationArgsDigest"] != pending.args_digest
+            || approval["argsDigest"] != pending.args_digest
+            || approval["policyRevision"] != binding.policy_revision
+            || saved["preparedMessageId"] != pending.message_id
+            || row["id"] != pending.message_id
+            || row["kind"] != "direct_tool_step"
+        {
+            return Err(denied());
+        }
+        let created =
+            OffsetDateTime::parse(approval["createdAt"].as_str().ok_or_else(denied)?, &Rfc3339)
+                .map_err(|_| denied())?;
+        let expires_at = created + Duration::minutes(30);
+        if !(created..expires_at).contains(&OffsetDateTime::now_utc()) {
+            return Err(denied());
+        }
+        let step = row["segments"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s["toolCallId"] == pending.tool_call_id && s["result"].is_null())
+            })
+            .ok_or_else(denied)?;
+        let arguments = step["args"].clone();
+        if peer_protocol::approval_args_digest(&arguments)
+            .ok()
+            .as_deref()
+            != Some(&pending.args_digest)
+        {
+            return Err(denied());
+        }
+        Ok(DirectTurnRecovery {
+            pending: pending.clone(),
+            stopped: prior,
+            expires_at,
+            scope: approval["approvalScope"].clone(),
+            call: ModelToolCall {
+                name: step["tool"].as_str().ok_or_else(denied)?.into(),
+                arguments,
+                native_chat: None,
+            },
+        })
+    }
+
     pub fn inspect_direct_reissue(
         &self,
         stopped: &ConversationExecution,

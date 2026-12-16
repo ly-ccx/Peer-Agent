@@ -4991,6 +4991,23 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         ));
     }
     assert_eq!(observed.lock().await.len(), 2);
+    let both = client
+        .call(
+            "project.bot.listApprovals",
+            json!({"workspaceId":ws,"directTurn":true,"conversationId":logical}),
+        )
+        .await;
+    assert_eq!(both["directCards"].as_array().unwrap().len(), 2);
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot_id = peer_project_agent::BotProfileStore::new(home.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let queue = k.handoff_queue(ws, &bot_id, &logical).unwrap();
+    assert_eq!(queue.blockers, ["active_run"]);
+    assert!(queue.discardable.is_empty());
+    drop(k);
     let first = &matters[0];
     let second = &matters[1];
     let decision = client
@@ -5108,7 +5125,7 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        db.query_row("SELECT lease_owner FROM turn_attempts WHERE input_id='handoff-input' AND state='running'",[],|r|r.get::<_,String>(0)).unwrap()
+        db.query_row("SELECT lease_owner FROM turn_attempts WHERE input_id='handoff-input' AND state='parked'",[],|r|r.get::<_,String>(0)).unwrap()
     };
     let old_owner = owner();
     let requester =
@@ -5141,6 +5158,8 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
         new_card["refs"]["approvalId"],
         old_card["refs"]["approvalId"]
     );
+    let stale=second.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":old_card["refs"]["approvalId"],"decision":"approve","duration":"once"})).await;
+    assert_eq!(stale["ok"], false, "{stale}");
     assert_ne!(old_owner, owner());
     assert_eq!(observed.lock().await.len(), 1);
     assert!(!checkout.path().join("handoff.txt").exists());

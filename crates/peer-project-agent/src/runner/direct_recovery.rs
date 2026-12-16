@@ -42,6 +42,7 @@ pub(super) enum InterruptedTurn {
 }
 
 pub(super) struct ContinuationPermission {
+    pub logical: Option<super::logical::LogicalTurn>,
     pub port: Box<dyn PermissionInput>,
     pub pending: Arc<Mutex<Option<ApprovalContinuation>>>,
 }
@@ -59,7 +60,23 @@ impl PermissionInput for ContinuationPermission {
             if !self.save(&prompt) {
                 return LocalPermissionDecision::Unavailable;
             }
-            self.port.decide(prompt, cancel).await
+            let Some(turn) = self.logical.as_ref().filter(|t| !t.input_ref.is_empty()) else {
+                return self.port.decide(prompt, cancel).await;
+            };
+            let approval = prompt["approval"].clone();
+            if turn.park(&approval).is_err() {
+                return LocalPermissionDecision::Unavailable;
+            }
+            let decision = self.port.decide(prompt, cancel).await;
+            loop {
+                match turn.resume(&approval) {
+                    Ok(true) => return decision,
+                    Ok(false) if !cancel.is_cancelled() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                    }
+                    _ => return LocalPermissionDecision::Cancel,
+                }
+            }
         })
     }
 
@@ -91,8 +108,16 @@ impl ContinuationPermission {
         let Ok(bytes) = serde_json::to_vec(&receipt) else {
             return false;
         };
-        bytes.len() as u64 <= super::provider_checkpoint::MAX_BYTES
-            && atomic_write(&pending.path, &bytes).is_ok()
+        if bytes.len() as u64 > super::provider_checkpoint::MAX_BYTES {
+            return false;
+        }
+        if let Some(t) = &self.logical {
+            let Some(id) = prompt["approval"]["approvalId"].as_str() else {
+                return false;
+            };
+            return t.private(&json!({"id":format!("approval:{id}"),"kind":"execution_progress","turnId":t.turn,"continuation":receipt})).is_ok();
+        }
+        atomic_write(&pending.path, &bytes).is_ok()
     }
 }
 
@@ -138,6 +163,40 @@ pub(super) struct RecoveryContext<'a> {
     pub model: &'a NativeModel,
     pub anchors: &'a [String],
     pub events: &'a [String],
+}
+
+pub(super) fn surrendered(
+    session: &peer_store::matter::v10::ForegroundSession,
+    runtime: &NativeConversationRuntime,
+    opts: &RunTurnOptions<'_>,
+    model: &NativeModel,
+    anchors: &[String],
+    host_epoch: &str,
+) -> Result<Option<InterruptedTurn>, ProjectError> {
+    let Some((_, _, record)) = session.surrendered()? else {
+        return Ok(None);
+    };
+    let denied = || ProjectError::code("project_reissue_scope_changed");
+    let saved: SavedApproval =
+        serde_json::from_value(record["continuation"].clone()).map_err(|_| denied())?;
+    if saved.schema_version != 1
+        || opts.user_inputs.iter().any(|i| i.surface == "remote")
+        || !saved
+            .provider_checkpoint
+            .matches(model, opts.conversation_id, anchors)
+        || !saved.provider_checkpoint.wake_event_ids.is_empty()
+        || saved.native_id.is_empty()
+        || saved.native_id.len() > 512
+        || saved.provider_checkpoint.has_call_id(&saved.native_id)
+        || (!saved.provider_checkpoint.messages.is_empty()
+            && saved.provider_checkpoint.canonical_messages().is_none())
+    {
+        return Err(denied());
+    }
+    let proof = runtime
+        .inspect_surrendered_approval(opts.workspace_id, host_epoch)
+        .map_err(|_| denied())?;
+    Ok(Some(InterruptedTurn::Reissue(Box::new((proof, saved)))))
 }
 
 pub(super) async fn observe_previous(

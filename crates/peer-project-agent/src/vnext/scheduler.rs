@@ -136,6 +136,15 @@ impl UnifiedScheduler {
             notified.as_mut().enable();
             let now = clock.wall_ms();
             self.counters.scheduler_polls.fetch_add(1, Relaxed);
+            let mut lent = Vec::new();
+            for key in &flight.pending {
+                if key.1 == Lane::Foreground && k.foreground_lent(&key.2)? {
+                    lent.push(key.clone());
+                }
+            }
+            for key in lent {
+                flight.release(key);
+            }
             flight.slots.open_breaker_bots = open_breakers(k, d.bindings(), now)?;
             for bot in &flight.slots.busy_foreground_bots {
                 if d.single_concurrency(bot) {
@@ -259,7 +268,9 @@ impl InFlight {
     }
 
     fn release(&mut self, key: Key) {
-        self.pending.remove(&key);
+        if !self.pending.remove(&key) {
+            return;
+        }
         let (bot, kind, _) = key;
         match kind {
             Lane::Foreground => {

@@ -119,6 +119,9 @@ impl MatterKernelV10 {
                 if (takeover || expected.is_some()) && expected != Some(s.generation) {
                     return Err(Error::Fenced);
                 }
+                if takeover && s.mode == WorkspaceMode::Active {
+                    approvals::transfer(&tx, w, owner, now)?;
+                }
                 one(tx.execute("UPDATE workspace_writer SET owner=?,lease_until=?,generation=generation+? WHERE workspace_id=? AND
             generation=?", params![owner, until, takeover, w, s.generation])?)?;
             }
@@ -243,7 +246,7 @@ impl MatterKernelV10 {
             left -= mail;
             let inputs = db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,updated_at=?1 WHERE
             rowid IN (SELECT t.rowid FROM turn_attempts t JOIN logical_conversations
-            USING(logical_conversation_id) WHERE state IN ('running','preparing') AND lease_until<=?1 AND
+            USING(logical_conversation_id) WHERE state IN ('running','preparing','parked') AND lease_until<=?1 AND
             workspace_id=?2 ORDER BY lease_until LIMIT ?3)", params![f.now, f.workspace, left])?;
             left -= inputs;
             let runs = expire_runs(db,f,left)?;
@@ -341,6 +344,15 @@ impl MatterKernelV10 {
                 "x.created_at",
                 input,
                 "x.logical_conversation_id",
+            ),
+            (
+                InputExpiry,
+                "turn_attempts",
+                "input_lease",
+                "x.state='parked' AND x.lease_until IS NOT NULL",
+                "x.lease_until",
+                input,
+                "x.attempt_id",
             ),
             (
                 InputExpiry,

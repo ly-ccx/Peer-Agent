@@ -1684,6 +1684,33 @@ async fn decide_approval_legacy(
     }
     let direct = ApprovalStore::is_project_turn(&current);
     if direct
+        && let Some(l) = current["conversationId"].as_str()
+        && let Some(bot) = peer_project_agent::BotProfileStore::new(data_home)
+            .read(workspace_id)
+            .and_then(|p| p.registration_id)
+    {
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(data_home) else {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        };
+        if k.logical_for_bot(workspace_id, &bot)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(l)
+            && !k
+                .approval_live(
+                    workspace_id,
+                    l,
+                    current["turnId"].as_str().unwrap_or_default(),
+                    approval_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .unwrap_or(false)
+        {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        }
+    }
+    if direct
         && current["capabilityId"] == "local.project.concierge.create"
         && (params["decision"] == "reject"
             || (decision == "approved" && params["duration"] != "once")

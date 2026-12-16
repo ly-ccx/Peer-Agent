@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub struct ForegroundSession(Arc<Mutex<Session>>);
 #[derive(Debug)]
 struct Session {
+    surrendered: Option<(Run, Value, Value)>,
     home: PathBuf,
     workspace: String,
     owner: String,
@@ -55,7 +56,7 @@ fn reply(run: &Run) -> Result<Option<&peer_protocol::ConversationPendingTool>> {
         _ => Err(Error::Fenced),
     }
 }
-fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i64, Run)>> {
+pub(super) fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i64, Run)>> {
     let found=db.query_row("SELECT revision,coordination_json FROM foreground_execution_state WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=?",
       params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
     found
@@ -213,6 +214,23 @@ impl Session {
                 return Err(Error::Fenced);
             }
         } else {
+            if let Some(prior) = &self.run {
+                for p in &prior.pending_tools {
+                    let next = run
+                        .pending_tools
+                        .iter()
+                        .find(|n| n.tool_call_id == p.tool_call_id);
+                    if next.is_none() {
+                        db.execute("UPDATE foreground_approvals SET phase='closed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase IN ('resumed','dispatched')",params![self.attempt,self.turn,p.tool_call_id])?;
+                    } else if p.phase == Dispatch::Prepared
+                        && next.is_some_and(|n| n.phase == Dispatch::Dispatching)
+                    {
+                        if db.prepare("SELECT 1 FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND tool_call_id=?")?.exists(params![self.attempt,self.turn,p.tool_call_id])? {
+                            one(db.execute("UPDATE foreground_approvals SET phase='dispatched',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase='resumed'",params![self.attempt,self.turn,p.tool_call_id])?)?;
+                        }
+                    }
+                }
+            }
             if self.durable == 0 {
                 one(db.execute("INSERT INTO foreground_execution_state SELECT ?1,?2,coalesce((SELECT attempt_no FROM background_admissions WHERE attempt_id=?3),count(*)),?3,?4,1,'running',?5 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=(SELECT input_id FROM turn_attempts WHERE attempt_id=?3)",params![self.logical,self.generation,self.attempt,self.turn,raw])?)?;
             } else {
@@ -234,7 +252,32 @@ impl ForegroundSession {
     pub fn new(home: &Path, c: ForegroundExecution) -> Result<Self> {
         let k = MatterKernelV10::open_live(home)?;
         c.check(&k.db, false)?;
+        let mut durable = 0;
+        let mut content = 0;
+        let mut surrendered = None;
+        if let Some((revision, run)) = state(&k.db, c)? {
+            let (id,call,digest):(String,String,String)=k.db.query_row("SELECT approval_id,tool_call_id,prepared_digest FROM foreground_approvals WHERE attempt_id=? AND turn_id=? AND phase='yielded' AND prepared_revision=?",params![c.attempt,c.turn,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if approvals::prepared(&k.db, c, &call)? != (revision, digest) {
+                return Err(Error::Fenced);
+            }
+            let step_id = &run.pending_tools[0].message_id;
+            let (raw,hash_value):(String,String)=k.db.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND record_json->>'id'=? ORDER BY rowid DESC LIMIT 1",params![c.attempt,c.turn,step_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            if hash(raw.as_bytes()) != hash_value {
+                return Err(Error::DigestConflict);
+            }
+            let saved = k
+                .foreground_execution(c, &format!("approval:{id}"))?
+                .ok_or(Error::Fenced)?;
+            content = k.db.query_row(
+                "SELECT count(*) FROM foreground_execution_records WHERE attempt_id=?",
+                [c.attempt],
+                |r| r.get(0),
+            )?;
+            durable = revision;
+            surrendered = Some((run, serde_json::from_str(&raw)?, saved));
+        }
         Ok(Self(Arc::new(Mutex::new(Session {
+            surrendered,
             home: home.into(),
             workspace: c.fence.workspace.into(),
             owner: c.fence.owner.into(),
@@ -246,8 +289,8 @@ impl ForegroundSession {
             turn: c.turn.into(),
             lease: c.lease_generation,
             revision: 0,
-            durable: 0,
-            content: 0,
+            durable,
+            content,
             run: None,
             meta: Value::Null,
             rows: vec![],
@@ -271,6 +314,9 @@ impl ForegroundSession {
         tx.commit().map_err(denied)?;
         Ok(out)
     }
+    pub fn surrendered(&self) -> std::result::Result<Option<(Run, Value, Value)>, StoreError> {
+        self.access(|s, _| Ok(s.surrendered.clone()))
+    }
     pub fn bind(
         &self,
         w: &str,
@@ -287,12 +333,25 @@ impl ForegroundSession {
         &self,
         id: &str,
     ) -> std::result::Result<(HistorySnapshot, Option<Run>, Value), StoreError> {
-        self.access(|s, _| {
-            if s.logical != id {
-                return Err(StoreError::OutOfScope);
+        let mut s = self.0.lock().map_err(denied)?;
+        if s.logical != id {
+            return Err(StoreError::OutOfScope);
+        }
+        let k = MatterKernelV10::open_live(&s.home).map_err(denied)?;
+        let tx = k.db.unchecked_transaction().map_err(denied)?;
+        if s.check(&tx).is_err() {
+            let c = s.token();
+            c.check_state(&tx, false, "parked").map_err(denied)?;
+            if s.poisoned
+                || state(&tx, c)
+                    .map_err(denied)?
+                    .as_ref()
+                    .is_none_or(|(v, r)| *v != s.durable || s.run.as_ref() != Some(r))
+            {
+                return Err(StoreError::ExecutionChanged);
             }
-            Ok((s.snapshot(), s.run.clone(), s.meta.clone()))
-        })
+        }
+        Ok((s.snapshot(), s.run.clone(), s.meta.clone()))
     }
     pub(crate) fn publish(
         &self,
@@ -409,34 +468,40 @@ impl ForegroundSession {
 impl MatterKernelV10 {
     /// Approval UI observes one live unsealed run. Recheck the original
     /// argument digest and policy in the RPC before offering any decision.
-    pub fn foreground_approval(
+    pub fn foreground_approvals(
         &self,
         w: &str,
         b: &str,
         l: &str,
         now: i64,
-    ) -> Result<Option<(Run, Vec<Value>)>> {
+    ) -> Result<Vec<(Run, Vec<Value>)>> {
         let tx = self.db.unchecked_transaction()?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
-        let Some((raw,id))=tx.query_row("SELECT s.coordination_json,a.attempt_id FROM foreground_execution_state s
+        let mut query=tx.prepare("SELECT s.coordination_json,a.attempt_id FROM foreground_execution_state s
         JOIN logical_conversations c USING(logical_conversation_id) JOIN workspace_writer w USING(workspace_id)
         JOIN turn_attempts a ON a.attempt_id=s.attempt_id AND a.model_turn_id=s.turn_id AND a.logical_conversation_id=s.logical_conversation_id
         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND w.mode='active' AND w.lease_until>?4
-        AND a.lease_owner=w.owner AND a.state='running' AND a.lease_until>?4 AND a.timeline_message_id IS NULL
-        AND s.phase='running' AND s.generation=coalesce((SELECT max(generation) FROM foreground_boundaries WHERE logical_conversation_id=?3),0)",
-        params![w,b,l,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(None)};
-        let run: Run = serde_json::from_str(&raw)?;
-        if !run.valid() || run.identity.conversation_id != l {
-            return Err(Error::Fenced);
-        }
-        let mut rows = Vec::new();
-        for p in &run.pending_tools {
-            if let Some((raw,digest))=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND logical_conversation_id=? AND record_json->>'id'=? AND record_json->>'kind'='direct_tool_step' ORDER BY rowid DESC LIMIT 1",params![id,run.identity.stream_id,l,p.message_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+        AND a.lease_owner=w.owner AND a.state IN ('parked','running') AND a.lease_until>?4 AND a.timeline_message_id IS NULL
+        AND s.phase='running' AND s.generation=coalesce((SELECT max(generation) FROM foreground_boundaries WHERE logical_conversation_id=?3),0)")?;
+        let mut result = Vec::new();
+        for row in query.query_map(params![w, b, l, now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (raw, id) = row?;
+            let run: Run = serde_json::from_str(&raw)?;
+            if !run.valid() || run.identity.conversation_id != l {
+                return Err(Error::Fenced);
+            }
+            let mut rows = Vec::new();
+            for p in &run.pending_tools {
+                if let Some((raw,digest))=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND logical_conversation_id=? AND record_json->>'id'=? AND record_json->>'kind'='direct_tool_step' ORDER BY rowid DESC LIMIT 1",params![id,run.identity.stream_id,l,p.message_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
                 if hash(raw.as_bytes())!=digest{return Err(Error::DigestConflict)}
                 rows.push(serde_json::from_str(&raw)?);
             }
+            }
+            result.push((run, rows));
         }
-        Ok(Some((run, rows)))
+        Ok(result)
     }
     /// Only the legacy process/details reader may project settled tool facts.
     pub fn settled_foreground_rounds(

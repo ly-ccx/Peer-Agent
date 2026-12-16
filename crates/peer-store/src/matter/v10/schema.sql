@@ -111,7 +111,7 @@ CREATE TABLE turn_attempts(
  attempt_kind TEXT NOT NULL DEFAULT 'foreground' CHECK(attempt_kind IN ('foreground','background')),
  input_id TEXT, input_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
  parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
- state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','answered','failed','cancelled','effect_unknown')),
+ state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','answered','failed','cancelled','effect_unknown')),
  failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
  user_safe_message TEXT, retryable INTEGER NOT NULL DEFAULT 0 CHECK(retryable IN (0,1)),
  timeline_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -335,6 +335,18 @@ CREATE TABLE foreground_execution_state(
  coordination_json TEXT NOT NULL CHECK(json_valid(coordination_json)),
  PRIMARY KEY(logical_conversation_id,generation,attempt_no,turn_id)
 ) STRICT;
+
+CREATE TABLE foreground_approvals(
+ attempt_id TEXT NOT NULL REFERENCES foreground_execution_state(attempt_id),
+ turn_id TEXT NOT NULL REFERENCES foreground_execution_state(turn_id),
+ tool_call_id TEXT NOT NULL, approval_id TEXT NOT NULL UNIQUE,
+ prepared_revision INTEGER NOT NULL, prepared_digest TEXT NOT NULL CHECK(length(prepared_digest)=64),
+ phase TEXT NOT NULL CHECK(phase IN ('parked','resumed','dispatched','closed','yielded','unknown')),
+ version INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(attempt_id,turn_id,tool_call_id)
+) STRICT;
+CREATE UNIQUE INDEX foreground_active_slot ON turn_attempts(logical_conversation_id)
+ WHERE attempt_kind='foreground' AND state IN ('preparing','running');
 
 CREATE TABLE historical_session_claims(
  scope TEXT NOT NULL, session_id TEXT NOT NULL, matter_id TEXT NOT NULL,

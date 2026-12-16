@@ -257,11 +257,11 @@ impl MatterKernelV10 {
     pub fn foreground_depth(&self, w: &str, b: &str, l: &str) -> Result<QueueDepth> {
         self.db.query_row("SELECT
             count(*) FILTER(WHERE state='queued'),
-            count(*) FILTER(WHERE state IN ('preparing','running')),
+            count(*) FILTER(WHERE state IN ('preparing','running','parked')),
             (SELECT input_id FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=?3 ORDER BY created_at DESC,attempt_id DESC LIMIT 1),
             (SELECT input_id FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=?3 AND state IN ('answered','failed','cancelled') ORDER BY updated_at DESC,attempt_id DESC LIMIT 1)
             FROM turn_attempts JOIN logical_conversations c USING(logical_conversation_id)
-            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND attempt_kind='foreground' AND state IN ('queued','preparing','running')
+            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND attempt_kind='foreground' AND state IN ('queued','preparing','running','parked')
             HAVING EXISTS(SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND bot_id=?2 AND logical_conversation_id=?3)",
             params![w,b,l],|r|Ok(QueueDepth{queued:r.get(0)?,executing:r.get(1)?,latest:r.get(2)?,terminal:r.get(3)?})).map_err(Into::into)
     }
@@ -278,7 +278,7 @@ impl MatterKernelV10 {
         Ok(self.db.query_row("SELECT count(*) FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
             JOIN timeline_outbox t ON t.target_logical_conversation_id=c.logical_conversation_id AND t.deterministic_message_id=a.input_ref
             WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_kind='foreground'
-            AND a.state IN ('queued','preparing','running') AND t.entity_kind='input' AND (t.payload_json->>'matterId') IS ?",
+            AND a.state IN ('queued','preparing','running','parked') AND t.entity_kind='input' AND (t.payload_json->>'matterId') IS ?",
             params![w,bot,l,matter],|r|r.get(0))?)
     }
 }

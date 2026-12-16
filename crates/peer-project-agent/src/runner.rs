@@ -3238,8 +3238,17 @@ impl ProjectAgentRunner {
         }));
         let mut direct_reissue = None;
         let mut recovered_approval = None;
-        let turn_id = match if cancel.is_cancelled() || logical.is_some() {
+        let turn_id = match if cancel.is_cancelled() {
             None
+        } else if let Some(t) = &logical {
+            direct_recovery::surrendered(
+                &t.session,
+                &runtime,
+                opts,
+                model,
+                &current_input_anchors,
+                &host_epoch,
+            )?
         } else {
             direct_recovery::observe_previous(
                 &conv_store,
@@ -3366,13 +3375,18 @@ impl ProjectAgentRunner {
         let admission = if cancel.is_cancelled() {
             Ok(None)
         } else if direct_reissue.is_some() {
-            let snapshot = conv_store.read_committed_message(
-                opts.conversation_id,
-                &direct_recovery::intake_id(&turn_id),
-            )?;
-            let identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity> = snapshot
-                .history
-                .messages
+            let messages = if let Some(t) = &logical {
+                vec![t.private_intake(&intake_digest)?]
+            } else {
+                conv_store
+                    .read_committed_message(
+                        opts.conversation_id,
+                        &direct_recovery::intake_id(&turn_id),
+                    )?
+                    .history
+                    .messages
+            };
+            let identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity> = messages
                 .iter()
                 .find_map(|m| m.get("runtimeIdentity"))
                 .cloned()
@@ -4582,6 +4596,7 @@ impl ProjectAgentRunner {
         }
         let pending_approval = Arc::new(Mutex::new(None));
         let mut permission = direct_recovery::ContinuationPermission {
+            logical: logical.clone(),
             port: permission_port,
             pending: Arc::clone(&pending_approval),
         };

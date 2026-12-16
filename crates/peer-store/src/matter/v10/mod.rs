@@ -10,6 +10,7 @@ mod attempts;
 mod background;
 mod bus_quiet;
 pub use background::*;
+mod approvals;
 mod foreground_state;
 pub use foreground_state::ForegroundSession;
 mod foreground_records;

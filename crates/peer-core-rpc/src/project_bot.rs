@@ -1215,147 +1215,150 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
             }
             Some((
                 l.clone(),
-                k.foreground_approval(workspace, &b, &l, chrono::Utc::now().timestamp_millis())
-                    .ok()
-                    .flatten(),
+                k.foreground_approvals(workspace, &b, &l, chrono::Utc::now().timestamp_millis())
+                    .unwrap_or_default(),
             ))
         });
     let conversation = logical.as_ref().map_or(conversation, |(l, _)| l.as_str());
-    let (run, private) = match logical.as_ref() {
-        Some((_, Some((run, rows)))) => (Some(run.clone()), Some(rows)),
-        Some((_, None)) => (None, None),
-        None => (
-            store
-                .read_conversation_execution(conversation)
-                .ok()
-                .flatten(),
-            None,
-        ),
+    let runs = match logical.as_ref() {
+        Some((_, rows)) => rows
+            .iter()
+            .map(|(run, rows)| (run.clone(), Some(rows)))
+            .collect::<Vec<_>>(),
+        None => store
+            .read_conversation_execution(conversation)
+            .ok()
+            .flatten()
+            .into_iter()
+            .map(|run| (run, None))
+            .collect(),
     };
-    if let Some(run) = run
-        && run.attribution["workspaceId"] == workspace
-        && matches!(
-            run.attribution["role"].as_str(),
-            Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
-        )
-        && let Ok(approvals) = ApprovalStore::new(home).list_project_turn(
-            workspace,
-            conversation,
-            &run.identity.stream_id,
-        )
-    {
-        for approval in approvals {
-            if approval["state"] != "open" {
-                if approval["capabilityId"]
-                    .as_str()
-                    .and_then(peer_protocol::browser::BrowserCapability::from_id)
-                    .is_some()
-                    && !matches!(approval["state"].as_str(), Some("approved" | "denied"))
+    for (run, private) in runs {
+        if run.attribution["workspaceId"] == workspace
+            && matches!(
+                run.attribution["role"].as_str(),
+                Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
+            )
+            && let Ok(approvals) = ApprovalStore::new(home).list_project_turn(
+                workspace,
+                conversation,
+                &run.identity.stream_id,
+            )
+        {
+            for approval in approvals {
+                if approval["state"] != "open" {
+                    if approval["capabilityId"]
+                        .as_str()
+                        .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                        .is_some()
+                        && !matches!(approval["state"].as_str(), Some("approved" | "denied"))
+                    {
+                        continue;
+                    }
+                    if let Some(card) =
+                        peer_project_agent::cards::project_direct_tool_approval_card(&approval, "")
+                    {
+                        cards.push(card);
+                    }
+                    continue;
+                }
+                if run.phase != peer_protocol::ConversationExecutionPhase::Active
+                    || approval["approvalId"]
+                        .as_str()
+                        .and_then(|id| ctx.project_host.is_live_approval_mirrored(id))
+                        != Some(false)
                 {
                     continue;
                 }
-                if let Some(card) =
-                    peer_project_agent::cards::project_direct_tool_approval_card(&approval, "")
+                let Some(pending) = run.pending_tools.iter().find(|pending| {
+                    let browser =
+                        peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
+                            .is_some();
+                    let phase_bound = match pending.phase {
+                        peer_protocol::ConversationDispatchPhase::Prepared if browser => {
+                            approval["capabilityId"] == pending.capability_id
+                        }
+                        peer_protocol::ConversationDispatchPhase::Prepared => {
+                            approval["argsDigest"] == pending.args_digest
+                        }
+                        peer_protocol::ConversationDispatchPhase::Dispatching => {
+                            pending.capability_id == "local.git.query"
+                                && approval["approvalScope"].is_object()
+                                && approval["argsDigest"] != pending.args_digest
+                        }
+                        _ => false,
+                    };
+                    phase_bound
+                        && approval["toolCallId"] == pending.tool_call_id
+                        && approval["operationArgsDigest"] == pending.args_digest
+                        && pending.admission.as_ref().is_some_and(|admission| {
+                            admission.workspace_id == workspace
+                                && (!browser || admission.host_epoch == run.owner.host_id)
+                                && approval["policyRevision"] == admission.policy_revision
+                        })
+                }) else {
+                    continue;
+                };
+                let messages = if let Some(rows) = private {
+                    rows.iter()
+                        .filter(|m| m["id"] == pending.message_id)
+                        .cloned()
+                        .collect()
+                } else if let Ok(snapshot) =
+                    store.read_committed_message(conversation, &pending.message_id)
+                {
+                    snapshot.history.messages
+                } else {
+                    continue;
+                };
+                let Some(step) = messages
+                    .iter()
+                    .flat_map(|row| row["segments"].as_array().into_iter().flatten())
+                    .find(|step| {
+                        step["type"] == "tool-call"
+                            && step["toolCallId"] == pending.tool_call_id
+                            && peer_protocol::browser::matches_recorded_arguments(
+                                &pending.capability_id,
+                                &step["args"],
+                                &pending.args_digest,
+                            )
+                    })
+                else {
+                    continue;
+                };
+                let Some(mut review) = approval["approvalReview"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .filter(Value::is_object)
+                else {
+                    continue;
+                };
+                if let Some(cap) =
+                    peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
+                {
+                    let Some(arguments) = browser_card_arguments(ctx, &approval, pending) else {
+                        continue;
+                    };
+                    if step["tool"] != cap.names().0 {
+                        continue;
+                    }
+                    review["arguments"] = arguments;
+                } else if pending.capability_id == "local.page.update" {
+                    let args = &review["arguments"];
+                    review["arguments"] = json!({"pageId":args["pageId"],"expectedRevision":args["expectedRevision"],"restoreRevision":args["restoreRevision"]});
+                }
+                review["writeScopes"] = json!(pending.declared_scopes);
+                review["approvalScope"] = approval["approvalScope"].clone();
+                let show = serde_json::to_string_pretty(&review).unwrap_or_default();
+                // A truncated command or path must not be offered for confirmation.
+                if show.len() <= 32_768
+                    && !show.is_empty()
+                    && let Some(card) = peer_project_agent::cards::project_direct_tool_approval_card(
+                        &approval, &show,
+                    )
                 {
                     cards.push(card);
                 }
-                continue;
-            }
-            if run.phase != peer_protocol::ConversationExecutionPhase::Active
-                || approval["approvalId"]
-                    .as_str()
-                    .and_then(|id| ctx.project_host.is_live_approval_mirrored(id))
-                    != Some(false)
-            {
-                continue;
-            }
-            let Some(pending) = run.pending_tools.iter().find(|pending| {
-                let browser =
-                    peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
-                        .is_some();
-                let phase_bound = match pending.phase {
-                    peer_protocol::ConversationDispatchPhase::Prepared if browser => {
-                        approval["capabilityId"] == pending.capability_id
-                    }
-                    peer_protocol::ConversationDispatchPhase::Prepared => {
-                        approval["argsDigest"] == pending.args_digest
-                    }
-                    peer_protocol::ConversationDispatchPhase::Dispatching => {
-                        pending.capability_id == "local.git.query"
-                            && approval["approvalScope"].is_object()
-                            && approval["argsDigest"] != pending.args_digest
-                    }
-                    _ => false,
-                };
-                phase_bound
-                    && approval["toolCallId"] == pending.tool_call_id
-                    && approval["operationArgsDigest"] == pending.args_digest
-                    && pending.admission.as_ref().is_some_and(|admission| {
-                        admission.workspace_id == workspace
-                            && (!browser || admission.host_epoch == run.owner.host_id)
-                            && approval["policyRevision"] == admission.policy_revision
-                    })
-            }) else {
-                continue;
-            };
-            let messages = if let Some(rows) = private {
-                rows.iter()
-                    .filter(|m| m["id"] == pending.message_id)
-                    .cloned()
-                    .collect()
-            } else if let Ok(snapshot) =
-                store.read_committed_message(conversation, &pending.message_id)
-            {
-                snapshot.history.messages
-            } else {
-                continue;
-            };
-            let Some(step) = messages
-                .iter()
-                .flat_map(|row| row["segments"].as_array().into_iter().flatten())
-                .find(|step| {
-                    step["type"] == "tool-call"
-                        && step["toolCallId"] == pending.tool_call_id
-                        && peer_protocol::browser::matches_recorded_arguments(
-                            &pending.capability_id,
-                            &step["args"],
-                            &pending.args_digest,
-                        )
-                })
-            else {
-                continue;
-            };
-            let Some(mut review) = approval["approvalReview"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .filter(Value::is_object)
-            else {
-                continue;
-            };
-            if let Some(cap) =
-                peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
-            {
-                let Some(arguments) = browser_card_arguments(ctx, &approval, pending) else {
-                    continue;
-                };
-                if step["tool"] != cap.names().0 {
-                    continue;
-                }
-                review["arguments"] = arguments;
-            } else if pending.capability_id == "local.page.update" {
-                let args = &review["arguments"];
-                review["arguments"] = json!({"pageId":args["pageId"],"expectedRevision":args["expectedRevision"],"restoreRevision":args["restoreRevision"]});
-            }
-            review["writeScopes"] = json!(pending.declared_scopes);
-            review["approvalScope"] = approval["approvalScope"].clone();
-            let show = serde_json::to_string_pretty(&review).unwrap_or_default();
-            // A truncated command or path must not be offered for confirmation.
-            if show.len() <= 32_768
-                && !show.is_empty()
-                && let Some(card) =
-                    peer_project_agent::cards::project_direct_tool_approval_card(&approval, &show)
-            {
-                cards.push(card);
             }
         }
     }

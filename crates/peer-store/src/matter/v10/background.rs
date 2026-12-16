@@ -96,7 +96,7 @@ impl MatterKernelV10 {
             None if previous_turn.is_none() => 1,
             None => return Err(Error::Fenced),
         };
-        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
+        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
         let attempt = id();
         let turn = id();
         let key = hash(&serde_json::to_vec(&(

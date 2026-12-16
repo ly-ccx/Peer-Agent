@@ -19,6 +19,7 @@ pub struct InputAdmission {
     pub memory_epoch: Option<u64>,
 }
 pub struct ClaimedInput {
+    pub reissue_turn: Option<String>,
     pub admission: InputAdmission,
     pub isolated: bool,
     pub text: String,
@@ -321,6 +322,7 @@ impl MatterKernelV10 {
                 let to = match next {
                     Transition::Preparing if state == "queued" => "preparing",
                     Transition::Running(turn) if state == "preparing" && !turn.is_empty() => {
+                        if db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL AND model_turn_id<>?")?.exists(params![attempt,turn])?{return Err(Error::Fenced)}
                         model = Some(turn);
                         "running"
                     }
@@ -444,7 +446,9 @@ impl MatterKernelV10 {
         {
             return Err(Error::Corrupt);
         }
+        let reissue_turn=self.db.query_row("SELECT p.turn_id FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) WHERE a.attempt_id=? AND p.phase='yielded' AND a.model_turn_id=p.turn_id",[&a.attempt_id],|r|r.get(0)).optional()?;
         Ok(Some(ClaimedInput {
+            reissue_turn,
             admission,
             isolated: current != generation,
             text: text.to_owned(),

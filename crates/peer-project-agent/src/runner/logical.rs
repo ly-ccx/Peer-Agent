@@ -103,8 +103,24 @@ impl LogicalTurn {
             })
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
-    pub(crate) fn check(&self) -> Result<(), ProjectError> {
-        if self.task.is_some() {
+    pub(super) fn park(&self, approval: &Value) -> Result<(), ProjectError> {
+        self.account()?;
+        self.kernel()?
+            .park_approval(self.token(), approval)
+            .map_err(|_| denied())
+    }
+    pub(super) fn resume(&self, approval: &Value) -> Result<bool, ProjectError> {
+        self.account()?;
+        self.kernel()?
+            .resume_approval(
+                self.token(),
+                approval["toolCallId"].as_str().ok_or_else(denied)?,
+                approval["approvalId"].as_str().ok_or_else(denied)?,
+            )
+            .map_err(|_| denied())
+    }
+    fn account(&self) -> Result<(), ProjectError> {
+        if !self.input_ref.is_empty() {
             let (revision, digest, binding) = self.task_account.as_ref().ok_or_else(denied)?;
             crate::vnext::input::check_task_account(
                 &self.home,
@@ -116,6 +132,10 @@ impl LogicalTurn {
             )
             .map_err(|_| denied())?;
         }
+        Ok(())
+    }
+    pub(crate) fn check(&self) -> Result<(), ProjectError> {
+        self.account()?;
         self.kernel()?
             .check_foreground_tool(self.token())
             .map_err(|_| denied())
@@ -127,6 +147,20 @@ impl LogicalTurn {
             .map_err(|_| denied())?;
         self.phase.store(1, Ordering::Release);
         Ok(id)
+    }
+    pub(super) fn private_intake(&self, digest: &str) -> Result<Value, ProjectError> {
+        let row = self
+            .kernel()?
+            .foreground_execution(self.token(), &super::direct_recovery::intake_id(&self.turn))
+            .map_err(|_| denied())?
+            .ok_or_else(denied)?;
+        if row["directIntakeDigest"] != digest
+            || row["turnId"] != self.turn
+            || !row["runtimeIdentity"].is_object()
+        {
+            return Err(denied());
+        }
+        Ok(row)
     }
     pub(super) fn private(&self, m: &Value) -> Result<(), ProjectError> {
         let mut k = self.kernel()?;
@@ -439,7 +473,7 @@ impl crate::NativeProjectHost {
         })
         .map_err(|_| denied())?;
         let _active = self
-            .admit_conversation(w, t.logical, Some(w))?
+            .admit_conversation(w, t.turn, None)?
             .ok_or_else(denied)?;
         let path = self.direct_workspace_path(w)?;
         let selection = crate::runtime_binding::DirectRuntimeSelection::for_locked(
@@ -449,12 +483,12 @@ impl crate::NativeProjectHost {
             Some(&a.binding),
         )?;
         let mut ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
+        ctx.task_account = Some((
+            a.policy_revision,
+            a.provider_digest.clone(),
+            a.binding.clone(),
+        ));
         if let Some(id) = checked.matter {
-            ctx.task_account = Some((
-                a.policy_revision,
-                a.provider_digest.clone(),
-                a.binding.clone(),
-            ));
             ctx.task = Some((id, checked.brief_revision.ok_or_else(denied)?));
         }
         ctx.check()?;

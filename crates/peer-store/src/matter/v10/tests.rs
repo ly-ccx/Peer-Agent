@@ -2976,6 +2976,7 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
         "retry_input",
         "preparing",
         "running",
+        "parked",
         "effect_unknown",
     ] {
         let (_d, mut k, l) = fixture()?;
@@ -3035,7 +3036,7 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
                     snapshot.blockers,
                     vec![match kind {
                         "answerTo" => "question_answer",
-                        "preparing" | "running" => "active_run",
+                        "preparing" | "running" | "parked" => "active_run",
                         "effect_unknown" => "unknown_outcome",
                         other => other,
                     }]
@@ -3511,5 +3512,55 @@ fn bus_quiet_missing_commit_is_scoped_and_cannot_certify_erasure() -> Result<()>
         )
         .unwrap();
     assert!(!receipt.covered);
+    Ok(())
+}
+
+#[test]
+fn unproven_takeover_and_dispatched_grants_never_requeue() -> Result<()> {
+    for phase in ["parked", "resumed", "dispatched"] {
+        let (_dir, mut k, l) = fixture()?;
+        let attempt = k.enqueue_input(op("submit"), &l, "input", "test")?;
+        let a = k.claim_next_due_input(op("claim"), &l, 500)?.unwrap();
+        k.transition_attempt(
+            op("start"),
+            &attempt,
+            a.version,
+            Transition::Running("turn"),
+        )?;
+        k.db.execute(
+            "INSERT INTO foreground_execution_state VALUES(?,0,1,?,'turn',1,'running','{}')",
+            params![l, attempt],
+        )?;
+        k.db.execute(
+            "INSERT INTO foreground_approvals VALUES(?,'turn','call','approval',1,?, ?,1)",
+            params![attempt, "0".repeat(64), phase],
+        )?;
+        if phase == "parked" {
+            k.db.execute(
+                "UPDATE turn_attempts SET state='parked' WHERE attempt_id=?",
+                [&attempt],
+            )?;
+        }
+        assert!(
+            k.rotate_foreground(op("rotate"), "bot", &l, 0, "rotation", None)
+                .is_err()
+        );
+        assert!(
+            k.yield_approvals(Fence {
+                owner: "foreign",
+                ..F
+            })
+            .is_err()
+        );
+        k.acquire_or_renew_workspace_lease("w", "next", Some(F.generation), 11000, 1000)?;
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown' AND retryable=0"
+            ),
+            1
+        );
+        assert!(!k.approval_live("w", &l, "turn", "approval", 11000)?);
+    }
     Ok(())
 }
