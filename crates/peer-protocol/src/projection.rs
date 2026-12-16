@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
-fn opaque(s: &str) -> bool {
+pub fn is_opaque_reference(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     (1..=96).contains(&s.len())
         && s.bytes()
@@ -15,7 +15,7 @@ fn opaque(s: &str) -> bool {
 }
 fn identifier<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let s = String::deserialize(d)?;
-    opaque(&s)
+    is_opaque_reference(&s)
         .then_some(s)
         .ok_or_else(|| serde::de::Error::custom("invalid reference"))
 }
@@ -227,8 +227,10 @@ pub struct FailureV1(FailureFields);
 impl TryFrom<FailureFields> for FailureV1 {
     type Error = &'static str;
     fn try_from(f: FailureFields) -> Result<Self, Self::Error> {
-        if !opaque(&f.diagnostic_id)
-            || f.provider_ref.as_deref().is_some_and(|v| !opaque(v))
+        if !is_opaque_reference(&f.diagnostic_id)
+            || f.provider_ref
+                .as_deref()
+                .is_some_and(|v| !is_opaque_reference(v))
             || ![true, false].iter().any(|zh| {
                 user_safe_message(f.failure_stage, f.cause_code, *zh) == f.user_safe_message
             })
@@ -249,6 +251,13 @@ pub struct FailureFacts {
     pub duration_ms: u64,
 }
 impl FailureFacts {
+    pub fn default_retryable(&self) -> bool {
+        !matches!(
+            self.cause,
+            CauseCode::AdmissionDenied | CauseCode::BindingInvalid | CauseCode::ProfileMissing
+        )
+    }
+
     pub fn new(stage: FailureStage, cause: CauseCode) -> Self {
         Self {
             stage,
@@ -267,7 +276,7 @@ impl FailureFacts {
         retryable: bool,
         zh: bool,
     ) -> Result<FailureV1, &'static str> {
-        if !opaque(match &subject {
+        if !is_opaque_reference(match &subject {
             FailureSubjectV1::Attempt { attempt_id } => attempt_id,
             FailureSubjectV1::ResultMail { result_id, .. } => result_id,
         }) {

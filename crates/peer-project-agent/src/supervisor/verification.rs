@@ -65,7 +65,6 @@ pub(super) fn attempt_failure(
     plan: &Value,
     facts: peer_protocol::projection::FailureFacts,
 ) -> Option<peer_protocol::projection::FailureV1> {
-    use peer_protocol::projection::FailureSubjectV1;
     let origin = &plan["delegationOrigin"];
     let session = origin["sessionId"].as_str()?;
     let attempt_id = origin["runtimeAdmission"]["identity"]["attemptId"]
@@ -78,9 +77,7 @@ pub(super) fn attempt_failure(
                 origin["executionGeneration"]
             ]))
         });
-    facts
-        .bind(FailureSubjectV1::Attempt { attempt_id }, None, true, true)
-        .ok()
+    Some(crate::host::bind_attempt_failure(facts, &attempt_id))
 }
 
 impl SessionSupervisor {

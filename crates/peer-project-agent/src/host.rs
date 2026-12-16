@@ -448,6 +448,26 @@ fn reap_stale_resource_claims(home: &Path, current_host_epoch: &str) -> Result<(
     Ok(())
 }
 
+pub(crate) fn bind_attempt_failure(
+    facts: peer_protocol::projection::FailureFacts,
+    turn_id: &str,
+) -> peer_protocol::projection::FailureV1 {
+    use peer_protocol::projection::{FailureSubjectV1, is_opaque_reference};
+    let attempt_id = if is_opaque_reference(turn_id) {
+        turn_id.to_owned()
+    } else {
+        format!("att-{}", &crate::sha256_json(&json!(turn_id))[..32])
+    };
+    facts
+        .bind(
+            FailureSubjectV1::Attempt { attempt_id },
+            None,
+            facts.default_retryable(),
+            true,
+        )
+        .expect("validated attempt and host-generated diagnostic references")
+}
+
 impl NativeProjectHost {
     pub async fn run_isolated_bot_turn(
         &self,
@@ -2035,17 +2055,14 @@ impl NativeProjectHost {
         let at = now_iso();
         let mut meta = json!({"errorCode": code});
         if let Some(facts) = facts {
-            use peer_protocol::projection::FailureSubjectV1;
-            if let Ok(failure) = facts.bind(
-                FailureSubjectV1::Attempt {
-                    attempt_id: turn_id.clone(),
-                },
-                None,
-                true,
-                true,
-            ) {
-                meta["failure"] = json!(failure);
-            }
+            let retry = self.inputs.explicit_retry_turn(
+                workspace_id,
+                first_anchor.strip_prefix("input-").unwrap_or(first_anchor),
+            )?;
+            meta["failure"] = json!(bind_attempt_failure(
+                facts,
+                retry.as_deref().unwrap_or(&turn_id)
+            ));
         }
         if let Some(denial) = denial {
             meta["runtimeAdmission"] = json!(denial);
@@ -6344,6 +6361,76 @@ mod tests {
                 .deletion_cleanup
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retry_failure_card_keeps_safe_attempt_and_cause_retryability() {
+        use peer_protocol::projection::{
+            CauseCode as C, FailureFacts, FailureStage as S, FailureV1,
+        };
+        for (stage, cause, retryable) in [
+            (S::Admission, C::AdmissionDenied, false),
+            (S::Selection, C::BindingInvalid, false),
+            (S::Profile, C::ProfileMissing, false),
+            (S::ModelLoad, C::PreparationTimeout, true),
+        ] {
+            let home = tempdir().unwrap();
+            let workspace = tempdir().unwrap();
+            let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+            let (entry, profile) = host.bind_workspace(workspace.path(), Some("Test")).unwrap();
+            let ws = &entry.workspace_id;
+            host.ensure_lease(ws).unwrap();
+            let conv = profile.agent_conversation_id.unwrap();
+            let input = host
+                .submit_user_input(ws, "retry-input", "Retry", None)
+                .unwrap();
+            host.inputs()
+                .consume(ws, &conv, host.conversations(), true)
+                .unwrap();
+            assert!(
+                host.inputs()
+                    .requeue_for_retry(ws, &input.input_id, true, Some(&"x".repeat(100)))
+                    .unwrap()
+            );
+            let token = host
+                .inputs()
+                .explicit_retry_turn(ws, &input.input_id)
+                .unwrap()
+                .unwrap();
+            assert!(token.contains('~') && token.len() > 96);
+            let facts = FailureFacts::new(stage, cause);
+            assert!(
+                host.record_host_input_failure_with_runtime(
+                    ws,
+                    "MODEL_UNAVAILABLE",
+                    None,
+                    Some(facts)
+                )
+                .unwrap()
+            );
+            let (cards, _) = host
+                .conversations()
+                .fold_committed(&conv, Vec::new, |cards, row, _| {
+                    if row["card"] == "agent_unavailable" {
+                        cards.push(row["meta"]["failure"].clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(cards.len(), 1);
+            let failure = &cards[0];
+            serde_json::from_value::<FailureV1>(failure.clone()).unwrap();
+            assert_eq!(
+                failure["subject"]["attemptId"],
+                format!("att-{}", &crate::sha256_json(&json!(token))[..32])
+            );
+            assert_eq!(failure["causeCode"], json!(cause));
+            assert_eq!(failure["retryable"], retryable);
+            assert_eq!(
+                json!(bind_attempt_failure(facts, "attempt-1"))["subject"]["attemptId"],
+                "attempt-1"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,25 @@
 use super::*;
 use std::fs::{File, OpenOptions};
 
+// Only a separately authorized write upgrade can strengthen the delivery obligation.
+fn upgraded_delivery(
+    parent: DeliveryContract,
+    requested: Option<&Value>,
+) -> Result<DeliveryContract> {
+    use DeliveryContract::*;
+    let explicit = requested
+        .cloned()
+        .map(serde_json::from_value::<DeliveryContract>)
+        .transpose()
+        .map_err(|_| invalid())?;
+    match (parent, explicit) {
+        (ResearchReport, None) | (_, Some(CodePatch)) => Ok(CodePatch),
+        (ResearchReport | ConditionalFix, Some(ConditionalFix)) => Ok(ConditionalFix),
+        (contract, None) => Ok(contract),
+        _ => Err(MatterError::Rejected("delivery_contract_frozen")),
+    }
+}
+
 #[cfg(test)]
 thread_local! { pub(super) static INTERRUPT:std::cell::Cell<&'static str>=const{std::cell::Cell::new("")}; }
 
@@ -99,6 +118,7 @@ impl MatterService {
         parent: &ExecutionContract,
     ) -> Result<(ValidatedContract, String, Option<String>)> {
         let delegated = args.get("upgradeToWrite").is_some();
+        let delivery = upgraded_delivery(parent.delivery(), args.get("deliveryContract"))?;
         let request: Upgrade = if delegated {
             let input = &args["upgradeToWrite"];
             Upgrade {
@@ -173,6 +193,7 @@ impl MatterService {
             args["matterId"],
             previous,
             parent,
+            delivery,
             args["operationId"],
             args["brief"],
             args["targetRuntime"],
@@ -187,7 +208,7 @@ impl MatterService {
             selection.binding
         ]));
         let mut root = ExecutionContract::root(false, "worktree", &digest)?;
-        root.delivery_contract = Some(parent.delivery());
+        root.delivery_contract = Some(delivery);
         root.validate_delivery(true)?;
         root.grant_origin = format!("upgrade:{digest}");
         root.target_repo = Some(repo);
@@ -437,9 +458,10 @@ impl MatterService {
         )
         .map_err(|_| invalid())?;
         parent.delivery_contract = Some(parent.delivery());
-        if args
-            .get("deliveryContract")
-            .is_some_and(|v| *v != json!(parent.delivery()))
+        if !upgrade
+            && args
+                .get("deliveryContract")
+                .is_some_and(|v| *v != json!(parent.delivery()))
         {
             return Err(MatterError::Rejected("delivery_contract_frozen"));
         }
@@ -665,7 +687,9 @@ impl MatterService {
                             .chars()
                             .take(60)
                             .collect(),
-                        brief: assignment,
+                        brief: if upgrade {
+                            format!("Authorized write upgrade. Current deliveryContract={} supersedes the original spec delivery type.\n{assignment}",json!(c.delivery()))
+                        } else { assignment },
                         kind: c.kind.clone(),
                         read_only: c.read_only,
                         resource_tags: Vec::new(),

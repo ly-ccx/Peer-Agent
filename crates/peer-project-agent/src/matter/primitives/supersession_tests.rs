@@ -1546,7 +1546,31 @@ fn six_changing_diffs_hit_absolute_limit_without_counting_replays() {
 #[test]
 fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
     use peer_protocol::LocalAccessLevel::*;
-    for level in [RestrictedLocal, AskBeforeLocal, SessionLocal, FullLocal] {
+    for (level, parent, requested, expected) in [
+        (RestrictedLocal, "conditional_fix", None, "conditional_fix"),
+        (AskBeforeLocal, "conditional_fix", None, "conditional_fix"),
+        (SessionLocal, "conditional_fix", None, "conditional_fix"),
+        (FullLocal, "conditional_fix", None, "conditional_fix"),
+        (FullLocal, "research_report", None, "code_patch"),
+        (
+            SessionLocal,
+            "research_report",
+            Some("conditional_fix"),
+            "conditional_fix",
+        ),
+        (
+            FullLocal,
+            "research_report",
+            Some("code_patch"),
+            "code_patch",
+        ),
+        (
+            SessionLocal,
+            "conditional_fix",
+            Some("code_patch"),
+            "code_patch",
+        ),
+    ] {
         let f = Fixture::new();
         for args in [
             vec!["init", "-q"],
@@ -1571,13 +1595,16 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             );
         }
         let turn = f.retry_turn();
-        let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"deliveryContract":"conditional_fix","operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
+        let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"deliveryContract":parent,"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
         let old = opened["runId"].as_str().unwrap();
         let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
         peer_store::PolicyStore::new(f.home.path())
             .update_existing(&f.scope, policy.snapshot().unwrap().1, level, &now())
             .unwrap();
-        let args = json!({"operationId":"write-upgrade","matterId":opened["matterId"],"brief":"Apply the edit.","upgradeToWrite":{"targetRepo":"."}});
+        let mut args = json!({"operationId":"write-upgrade","matterId":opened["matterId"],"brief":"Apply the edit.","upgradeToWrite":{"targetRepo":"."}});
+        if let Some(target) = requested {
+            args["deliveryContract"] = json!(target);
+        }
         let call = |args: &Value| f.service.handoff_supervised(f.supervisor(), &turn, args);
         let mut invalid = args.clone();
         invalid["narrow"] = json!({});
@@ -1599,6 +1626,13 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             assert_ne!(f.plan(old)["status"], "cancelled");
             continue;
         }
+        let mut downgrade = args.clone();
+        downgrade["deliveryContract"] = json!("research_report");
+        assert!(matches!(
+            call(&downgrade),
+            Err(MatterError::Rejected("delivery_contract_frozen"))
+        ));
+        assert_ne!(f.plan(old)["status"], "cancelled");
         let result = call(&args).unwrap();
         let new = result["runId"].as_str().unwrap();
         let contract = f
@@ -1607,7 +1641,7 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             .read(&f.scope, |r| r.unwrap().execution_contract(new))
             .unwrap()
             .unwrap();
-        assert_eq!(contract["deliveryContract"], "conditional_fix");
+        assert_eq!(contract["deliveryContract"], expected);
         assert_eq!(contract["execution_mode"], "write");
         assert_eq!(contract["read_only"], false);
         assert_eq!(contract["isolation"], "worktree");
@@ -1627,6 +1661,17 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
         let replay = call(&args).unwrap();
         assert_eq!(replay["deduped"], true);
         assert_eq!(replay["runId"], new);
+        for lower in ["research_report", "conditional_fix"] {
+            if lower == expected {
+                continue;
+            }
+            let change = json!({"operationId":"downgrade","matterId":opened["matterId"],"brief":"Continue","deliveryContract":lower});
+            assert!(matches!(
+                call(&change),
+                Err(MatterError::Rejected("delivery_contract_frozen"))
+            ));
+            assert_ne!(f.plan(new)["status"], "cancelled");
+        }
         let mut again = args.clone();
         again["operationId"] = json!("again");
         assert!(matches!(

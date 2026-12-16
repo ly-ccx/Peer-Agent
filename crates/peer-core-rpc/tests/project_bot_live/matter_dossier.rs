@@ -227,8 +227,8 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             import subprocess
             subprocess.run(["git", "add", "fixture-effect.txt"], check=True)
             subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()"#
-                ).replace(r#""text": "Fixture reply""#,&format!(r#""text": json.dumps(dict(commit=head, tests="fixture write")) if "head" in locals() else '{REVIEW}'"#));
+            assert pathlib.Path("fixture-effect.txt").read_text() == "applied""#
+                ).replace(r#""text": "Fixture reply""#,&format!(r#""text": "Verified the fixture write." if mode == "allow" else '{REVIEW}'"#));
                 fs::write(&binary, script).unwrap();
             }
         }
@@ -1344,7 +1344,8 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
                 if let Some(receipt) = tool_output(body, "worker-write") {
                     assert_ne!(receipt["ok"], false, "{receipt}");
                     if let Some(commit) = tool_output(body, "worker-commit") {
-                        return sse_text_response(&format!("I wrote result.txt with choice 5.\n{}",json!({"commit":commit["commitSha"],"tests":"checked result.txt"})));
+                        assert!(commit["commitSha"].is_string(), "{commit}");
+                        return sse_text_response("I wrote result.txt with choice 5 and checked the result.");
                     }
                     return call("worker-commit", "commit_task_changes", json!({"paths":["result.txt"],"message":"Record choice"}));
                 }

@@ -1,4 +1,5 @@
 //! Native Helper v1 port. The renderer never receives secrets or invokes this.
+use peer_protocol::projection::{FailureFacts, HelperLookupSource};
 use peer_protocol::{JsonLimits, decode_json_bounded};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -99,6 +100,7 @@ fn valid_revision(revision: &str) -> bool {
 }
 
 pub struct HelperClient {
+    lookup_source: HelperLookupSource,
     executable: PathBuf,
     data_home: PathBuf,
     deadline: Duration,
@@ -166,16 +168,41 @@ impl std::io::Write for RequestWriter {
 }
 
 impl HelperClient {
-    pub(crate) fn for_home(home: &Path) -> Result<Self, CredentialError> {
-        let path = match std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()
-                .map_err(|_| CredentialError::Unavailable)?
-                .parent()
-                .ok_or(CredentialError::Unavailable)?
-                .join("peer-credential-helper"),
+    pub(crate) fn for_home(home: &Path) -> Result<Self, FailureFacts> {
+        Self::lookup(
+            home,
+            std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from),
+            std::env::current_exe().ok().as_deref(),
+        )
+    }
+
+    fn lookup(
+        home: &Path,
+        override_path: Option<PathBuf>,
+        executable: Option<&Path>,
+    ) -> Result<Self, FailureFacts> {
+        use peer_protocol::projection::{CauseCode, FailureStage, HelperExitKind};
+        let mut missing = FailureFacts::new(FailureStage::HelperLookup, CauseCode::HelperNotFound);
+        missing.exit = Some(HelperExitKind::Missing);
+        let (path, source) = if let Some(path) = override_path {
+            (path, HelperLookupSource::VerifiedOverride)
+        } else {
+            let dir = executable.and_then(Path::parent).ok_or(missing)?;
+            let source = if dir.ends_with("Resources/bin") {
+                HelperLookupSource::BundleSibling
+            } else {
+                HelperLookupSource::NativeSibling
+            };
+            (dir.join("peer-credential-helper"), source)
         };
-        Self::new(&path, home, Duration::from_secs(10))
+        missing.source = source;
+        let mut client = Self::new(&path, home, Duration::from_secs(10)).map_err(|_| missing)?;
+        client.lookup_source = source;
+        if matches!(path.try_exists(), Ok(false)) {
+            missing.exists = Some(false);
+            return Err(missing);
+        }
+        Ok(client)
     }
     /// The host resolves the existing explicit-path/adjacent executable policy.
     /// Absolute paths avoid searching PATH or invoking a shell.
@@ -193,6 +220,7 @@ impl HelperClient {
         }
         Ok(Self {
             executable: executable.to_owned(),
+            lookup_source: HelperLookupSource::None,
             data_home: data_home.to_owned(),
             deadline,
             permits: Semaphore::new(4),
@@ -670,7 +698,6 @@ impl HelperClient {
         use CredentialError::*;
         use peer_protocol::projection::{
             CauseCode as C, FailureFacts, FailureStage as S, HelperExitKind as E,
-            HelperLookupSource as L,
         };
         let (stage, cause, exit) = match error {
             Some(NotFound) => (S::HelperLookup, C::HelperNotFound, Some(E::Missing)),
@@ -686,27 +713,16 @@ impl HelperClient {
             None => (S::HelperGet, C::CredentialMissing, Some(E::Empty)),
             _ => (S::HelperGet, C::HelperExitFailed, None),
         };
-        let source = if std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").is_some() {
-            if self.executable.is_absolute() && self.executable.is_file() {
-                L::VerifiedOverride
-            } else {
-                L::None
-            }
-        } else if self
-            .executable
-            .parent()
-            .is_some_and(|p| p.ends_with("Resources/bin"))
-        {
-            L::BundleSibling
-        } else {
-            L::NativeSibling
-        };
         FailureFacts {
             provider_digest: None,
             stage,
             cause,
-            source,
-            exists: self.executable.try_exists().ok(),
+            source: self.lookup_source,
+            exists: if error == Some(NotFound) {
+                Some(false)
+            } else {
+                self.executable.try_exists().ok()
+            },
             exit,
             duration_ms: 0,
         }
@@ -719,6 +735,44 @@ mod diagnostic_tests {
     use peer_protocol::projection::{
         CauseCode as C, FailureFacts, FailureStage as S, FailureSubjectV1, HelperExitKind as E,
     };
+    #[test]
+    fn missing_helper_preserves_selected_route_without_paths() {
+        use HelperLookupSource::*;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sk-CANARY-SECRET-999");
+        for (explicit, relative, expected) in [
+            (Some(dir.join("override")), "peer-native", VerifiedOverride),
+            (Option::None, "peer-native", NativeSibling),
+            (Option::None, "Resources/bin/peer-native", BundleSibling),
+        ] {
+            let facts = HelperClient::lookup(home.path(), explicit, Some(&dir.join(relative)))
+                .err()
+                .unwrap();
+            assert_eq!(
+                (facts.stage, facts.cause),
+                (S::HelperLookup, C::HelperNotFound)
+            );
+            assert_eq!(
+                (facts.source, facts.exists, facts.exit),
+                (expected, Some(false), Some(E::Missing))
+            );
+            let diagnostic = facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: "a1".into(),
+                    },
+                    Option::None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            let wire = serde_json::to_string(&diagnostic).unwrap();
+            for secret in ["CANARY", home.path().to_str().unwrap()] {
+                assert!(!wire.contains(secret) && !format!("{facts:?}").contains(secret));
+            }
+        }
+    }
+
     #[test]
     fn helper_failure_is_honest_and_canaries_never_cross_wire_or_log() {
         let home = tempfile::tempdir().unwrap();

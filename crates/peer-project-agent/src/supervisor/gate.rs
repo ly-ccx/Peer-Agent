@@ -76,7 +76,7 @@ impl SessionSupervisor {
         let run = crate::matter::spec_files::canonical_matter_run_id(p).unwrap_or_default();
         let scope = o["workspaceId"].as_str().unwrap_or_default();
         let mut codes = vec![];
-        let mut manifest = None;
+        let mut manifest = Ok(Value::Null);
         let mut validity = DeliveryValidity::Missing;
         let rows = peer_store::matter::MatterStore::new(&self.data_home)
             .latest_matter_artifacts(scope, id)
@@ -148,12 +148,7 @@ impl SessionSupervisor {
             } else {
                 crate::worktree::report_checkout(binding, &frozen)
             };
-            match delivery_gate(
-                delivery,
-                read_only,
-                manifest.as_ref().unwrap_or(&Value::Null),
-                head,
-            ) {
+            match manifest.and_then(|m| delivery_gate(delivery, read_only, &m, head)) {
                 Ok(head) => head,
                 Err(code) => {
                     codes.push(code.into());
@@ -357,11 +352,10 @@ fn small_candidate_l1() {
     std::fs::remove_file(marker).unwrap();
     git(&path, &["add", "."]);
     commit(&path, "ten files");
-    let head = crate::worktree::candidate_gate_head(&plan["deliveryBinding"]).unwrap();
     crate::matter::record_worker_delivery(
         &sup.data_home,
         &mut plan,
-        &json!({"commit":head,"tests":"ten files"}).to_string(),
+        "# Changes\nUpdated ten files. Git checks passed.",
     );
     std::fs::write(path.join("untracked"), "dirty").unwrap();
     assert!(!sup.admit_review(&mut plan));
@@ -467,16 +461,63 @@ async fn blocked_candidates_never_send_verifier_http() {
 }
 
 use peer_protocol::projection::DeliveryContract;
-fn report_manifest(body: &str) -> Option<Value> {
+fn report_manifest(body: &str) -> Result<Value, &'static str> {
     if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
-        return Some(v);
+        return Ok(v);
     }
-    let mut rows = body
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(Value::is_object);
-    let row = rows.next()?;
-    rows.next().is_none().then_some(row)
+    let mut fenced = None;
+    let mut inline = None;
+    let mut lines = body.lines();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let (candidate, slot) = if let Some(tag) = line.strip_prefix("```") {
+            let mut block = String::new();
+            let recognized = matches!(tag.trim(), "peer-delivery" | "json");
+            for inner in lines.by_ref() {
+                if inner.trim() == "```" {
+                    break;
+                }
+                if recognized {
+                    block.push_str(inner);
+                    block.push('\n');
+                }
+            }
+            if !recognized {
+                continue;
+            }
+            (serde_json::from_str::<Value>(&block), &mut fenced)
+        } else if line.starts_with('{') {
+            (serde_json::from_str::<Value>(line), &mut inline)
+        } else {
+            continue;
+        };
+        let Ok(object @ Value::Object(_)) = candidate else {
+            continue;
+        };
+        if ![
+            "scope",
+            "method",
+            "evidence",
+            "counterexamples",
+            "uncovered",
+            "reproduction",
+            "conclusion",
+            "commit",
+        ]
+        .iter()
+        .any(|key| object.get(*key).is_some())
+        {
+            continue;
+        }
+        if slot.as_ref().is_some_and(|old| old != &object) {
+            return Err("incomplete_manifest");
+        }
+        *slot = Some(object);
+    }
+    if fenced.is_some() && inline.is_some() && fenced != inline {
+        return Err("incomplete_manifest");
+    }
+    Ok(fenced.or(inline).unwrap_or_default())
 }
 fn delivery_gate(
     delivery: DeliveryContract,
@@ -536,15 +577,14 @@ fn delivery_gate(
         return Err("upgrade_required");
     }
     let commit = head?;
-    require(&["commit", "tests"])?;
-    if m["commit"] != commit {
+    if m.get("commit").is_some_and(|claimed| *claimed != commit) {
         return Err("commit_mismatch");
     }
     Ok(Some(commit))
 }
 #[test]
 fn conditional_branches_and_hidden_changes() {
-    let mut m = json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect","blocker":"permission","nextAction":"request","commit":"abc","tests":"suite"});
+    let mut m = json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect","blocker":"permission","nextAction":"request"});
     let check = |m: &Value, h| delivery_gate(DeliveryContract::ConditionalFix, false, m, h);
     let clean = Err(worktree_gate::NO_CODE_CHANGES);
     assert_eq!(check(&m, clean.clone()), Ok(None));
@@ -581,4 +621,69 @@ fn research_manifest_requires_counterevidence_and_unchanged_checkout() {
         ),
         Err("incomplete_manifest")
     );
+}
+
+#[test]
+fn markdown_patch_uses_host_commit_and_rejects_forgery() {
+    let check = |body| {
+        report_manifest(body)
+            .and_then(|m| delivery_gate(DeliveryContract::CodePatch, false, &m, Ok("abc".into())))
+    };
+    assert_eq!(check("# Changes\nTests passed."), Ok(Some("abc".into())));
+    assert_eq!(check(r#"{"commit":"abc"}"#), Ok(Some("abc".into())));
+    assert_eq!(
+        check(
+            r#"Changes
+```peer-delivery
+{"commit":"fake"}
+```"#
+        ),
+        Err("commit_mismatch")
+    );
+    assert_eq!(
+        check("Changes\n{\"commit\":\"abc\"}\n{\"commit\":\"fake\"}"),
+        Err("incomplete_manifest")
+    );
+}
+
+#[test]
+fn fenced_delivery_ignores_unrelated_examples_and_rejects_conflicts() {
+    for (delivery, fields) in [
+        (
+            DeliveryContract::ResearchReport,
+            json!({"scope":"src","method":"read","evidence":"lib:1","counterexamples":"none","uncovered":"none"}),
+        ),
+        (
+            DeliveryContract::ConditionalFix,
+            json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect"}),
+        ),
+    ] {
+        for tag in ["peer-delivery", "json"] {
+            let report = format!(
+                "# Report\n{{\"ok\":true}}\n```{tag}\n{fields:#}\n```\n```json\n{{\"ok\":false}}\n```"
+            );
+            let manifest = report_manifest(&report).unwrap();
+            assert_eq!(
+                delivery_gate(
+                    delivery,
+                    true,
+                    &manifest,
+                    Err(worktree_gate::NO_CODE_CHANGES)
+                ),
+                Ok(None)
+            );
+            assert_eq!(
+                report_manifest(&format!("{report}\n{fields}")),
+                Ok(fields.clone())
+            );
+            assert_eq!(
+                report_manifest(&format!("{report}\n```json\n{{\"commit\":\"other\"}}\n```")),
+                Err("incomplete_manifest")
+            );
+        }
+        assert_eq!(
+            report_manifest(&format!("{{\"ok\":true}}\n{fields}")),
+            Ok(fields)
+        );
+    }
 }

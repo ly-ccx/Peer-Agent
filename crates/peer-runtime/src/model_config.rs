@@ -413,12 +413,8 @@ async fn load_prepared(
         None
     };
     let secret = if resolved.auth_method == "api_key" && resolved.key_configured {
-        let client = HelperClient::for_home(home).map_err(|_| {
-            classify(
-                ModelError::new("credential_helper_unavailable"),
-                FailureFacts::new(S::HelperLookup, C::HelperNotFound),
-            )
-        })?;
+        let client = HelperClient::for_home(home)
+            .map_err(|facts| classify(ModelError::new("credential_helper_unavailable"), facts))?;
         Some(
             client
                 .get(&resolved.credential_key, cancel)
