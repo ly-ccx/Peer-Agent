@@ -329,3 +329,54 @@ impl MatterKernelV10 {
         Ok(id)
     }
 }
+
+impl MatterKernelV10 {
+    /// A bot wait is acknowledged only by a closed background attempt on
+    /// this registration. No foreground message or uncommitted draft counts.
+    pub fn observed_waits(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        ids: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        let tx = self.db.unchecked_transaction()?;
+        foreground::head(&tx, w, bot, l)?;
+        let mut q=tx.prepare("SELECT r.record_json,r.digest FROM foreground_execution_records r
+            JOIN background_admissions b USING(logical_conversation_id,generation,attempt_id)
+            JOIN turn_attempts a ON a.attempt_id=b.attempt_id AND a.logical_conversation_id=b.logical_conversation_id
+            WHERE a.logical_conversation_id=? AND a.state='answered' AND a.attempt_kind='background'
+            AND r.turn_id=a.model_turn_id AND r.record_id=r.turn_id AND r.record_json->>'kind'='agent_turn'
+            AND json_type(r.record_json,'$.meta.wakeEventIds')='array'
+            AND EXISTS(SELECT 1 FROM json_each(r.record_json,'$.meta.wakeEventIds') e WHERE e.value IN (SELECT value FROM json_each(?)))")?;
+        let mut rows = q.query(params![l, json!(ids).to_string()])?;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            if hash(raw.as_bytes()) != row.get::<_, String>(1)? {
+                return Err(Error::Corrupt);
+            }
+            let record: Value = serde_json::from_str(&raw)?;
+            let meta = &record["meta"];
+            if !meta["errorCode"].is_null()
+                || matches!(
+                    meta["diagnosticTiming"]["outcome"].as_str(),
+                    Some("stopped" | "error" | "cancelled")
+                )
+            {
+                continue;
+            }
+            for event in meta["wakeEventIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if ids.contains(&event) {
+                    seen.insert(event.to_owned());
+                }
+            }
+        }
+        Ok(seen)
+    }
+}

@@ -23,6 +23,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let data = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(data.path());
         let repo = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeProjectHost::new(data.path(), "wait-fixture", Some(1)).unwrap());
         let (record, profile) = host
@@ -30,12 +31,78 @@ impl Fixture {
             .unwrap();
         let ws = record.workspace_id;
         host.ensure_lease(&ws).unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         Self {
             _data: data,
             _repo: repo,
             host,
             ws,
-            conversation: profile.agent_conversation_id.unwrap(),
+            conversation,
+        }
+    }
+    fn record(&self, event: &Value, id: &str, kind: &str, mut meta: Value) {
+        use peer_store::matter::v10 as db;
+        let bot = registration(self.home(), &self.ws).unwrap();
+        let mut k = db::MatterKernelV10::open_live(self.home()).unwrap();
+        let l = &self.conversation;
+        let fence = db::Fence {
+            workspace: &self.ws,
+            owner: self.host.host_id(),
+            generation: k
+                .workspace_writer_state(&self.ws)
+                .unwrap()
+                .unwrap()
+                .generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let generation = k.foreground_head(&self.ws, &bot, l).unwrap().generation;
+        let db::BackgroundClaim::New { attempt, turn } = k
+            .claim_background(
+                fence,
+                &bot,
+                l,
+                generation,
+                &[event["eventId"].as_str().unwrap().to_owned(), id.into()],
+                &"a".repeat(64),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let c = db::ForegroundExecution {
+            fence,
+            bot: &bot,
+            logical: l,
+            generation,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: 1,
+        };
+        meta["wakeEventIds"] = json!([event["eventId"]]);
+        let record =
+            json!({"id":turn,"turnId":turn,"kind":"agent_turn","role":"assistant","meta":meta});
+        if kind == "agent_reply" {
+            k.seal_foreground_reply(
+                c,
+                &json!({"role":"assistant","kind":"agent_reply","content":"fixture","meta":meta}),
+            )
+            .unwrap();
+            k.finish_foreground_reply(c, &record, &[]).unwrap();
+        } else {
+            k.record_foreground_execution(c, &record, &[]).unwrap();
+            k.end_background(
+                c,
+                if kind == "agent_turn"
+                    && meta["errorCode"].is_null()
+                    && meta["diagnosticTiming"]["outcome"] == "done"
+                {
+                    db::BackgroundEnd::Silent
+                } else {
+                    db::BackgroundEnd::Undispatched
+                },
+            )
+            .unwrap();
         }
     }
     fn home(&self) -> &Path {
@@ -114,8 +181,12 @@ fn adr160_deadline_equality_races_cancel_and_restart_without_duplicate_wakes() {
         .unwrap();
     assert!(recovery::dispatch(&f.host, &f.ws).unwrap());
     assert_eq!(f.host.inbox().list_recent(&f.ws, 10).len(), 1);
-    let at = crate::now_iso();
-    f.host.conversations().append_message_idempotent(&f.conversation,&json!({"id":"turn-w","kind":"agent_turn","role":"assistant","turnId":"turn-w","content":"","createdAt":at,"meta":{"wakeEventIds":[event["eventId"]]}}),&at,None).unwrap();
+    f.record(
+        &event,
+        "turn-w",
+        "agent_turn",
+        json!({"diagnosticTiming":{"outcome":"done"}}),
+    );
     assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
     assert!(f.wakes().is_empty());
     let mut batch = vec![event];
@@ -479,15 +550,7 @@ fn adr160_failed_and_stopped_turns_are_not_bot_wait_receipts() {
             )
             .unwrap()
         };
-        let append = |id: &str, kind: &str, mut meta: Value| {
-            meta["wakeEventIds"] = json!([event["eventId"]]);
-            let at = crate::now_iso();
-            let row = json!({"id":id,"turnId":id,"kind":kind,"role":"assistant","content":"fixture","createdAt":at,"meta":meta});
-            f.host
-                .conversations()
-                .append_message_idempotent(&f.conversation, &row, &at, None)
-                .unwrap();
-        };
+        let append = |id: &str, kind: &str, meta: Value| f.record(&event, id, kind, meta);
         let mut batch = vec![event.clone()];
         for (id, kind, meta) in [
             (
@@ -620,14 +683,25 @@ async fn quiet_wait_turn_records_summary_without_reply() {
         )
         .await
         .unwrap();
-    let rows = f
+    let visible = f
         .host
-        .conversations()
-        .read_committed(&f.conversation, None, 8 * 1024 * 1024)
+        .directory()
+        .read_interactions(&f.ws, 50, None)
+        .unwrap();
+    assert!(
+        !visible
+            .messages
+            .iter()
+            .any(|r| r["kind"] == "agent_reply" || r["kind"] == "agent_turn")
+    );
+    let rows = peer_store::matter::v10::MatterKernelV10::open_live(f.home())
         .unwrap()
-        .history
-        .messages;
-    assert!(!rows.iter().any(|r| r["kind"] == "agent_reply"));
+        .quiet_background_turns(
+            &f.ws,
+            &registration(f.home(), &f.ws).unwrap(),
+            &f.conversation,
+        )
+        .unwrap();
     let turn = rows.iter().find(|r| r["kind"] == "agent_turn").unwrap();
     assert_eq!(turn["quietSummary"]["triggerKind"], "event_wait");
 }

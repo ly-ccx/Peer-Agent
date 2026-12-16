@@ -154,35 +154,15 @@ fn complete(home: &Path, w: &EventWait, end: End, clock: &dyn Clock) -> StoreRes
     Ok(())
 }
 
-fn observed(home: &Path, target: &str, events: &[Value]) -> StoreResult<HashSet<String>> {
-    let (seen, _) = peer_store::ConversationStore::new(home)
-        .fold_committed(target, HashSet::new, |seen, row, _| {
-            // Older external turns also stamped wake IDs on failed attempts.
-            let meta = &row["meta"];
-            let committed = row["kind"] == "agent_reply"
-                || (row["kind"] == "agent_turn"
-                    && meta["errorCode"].is_null()
-                    && !matches!(
-                        meta["diagnosticTiming"]["outcome"].as_str(),
-                        Some("error" | "stopped")
-                    ));
-            if !committed {
-                return Ok(());
-            }
-            for id in meta["wakeEventIds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if events.iter().any(|e| e["eventId"] == id) {
-                    seen.insert(id.to_owned());
-                }
-            }
-            Ok(())
-        })
-        .map_err(|_| Error::Unavailable)?;
-    Ok(seen)
+fn observed(home: &Path, ws: &str, target: &str, events: &[Value]) -> StoreResult<HashSet<String>> {
+    let bot = registration(home, ws).ok_or(Error::Unavailable)?;
+    let ids = events
+        .iter()
+        .filter_map(|e| e["eventId"].as_str())
+        .collect::<Vec<_>>();
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .and_then(|k| k.observed_waits(ws, &bot, target, &ids))
+        .map_err(|_| Error::Unavailable)
 }
 pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> {
     let home = host.data_home();
@@ -191,15 +171,13 @@ pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> 
     if events.is_empty() {
         return Ok(false);
     }
-    let Some(target) = host
-        .profiles()
-        .read(ws)
-        .filter(|p| p.is_active())
-        .and_then(|p| p.agent_conversation_id)
-    else {
+    let Some(profile) = host.profiles().read(ws).filter(|p| p.is_active()) else {
         return Ok(false);
     };
-    let seen = observed(home, &target, &events)?;
+    let target = host
+        .logical_main(&profile)
+        .map_err(|_| Error::Unavailable)?;
+    let seen = observed(home, ws, &target, &events)?;
     let mut wake = false;
     for event in &events {
         let id = event["eventId"].as_str().ok_or(Error::Invalid)?;
@@ -239,7 +217,7 @@ pub(crate) fn recheck(
         // Only the main inbox uses wakeEventIds. A cancelled Matter can have
         // no conversation at all if it was closed before its first wake.
         let seen = if events.iter().any(|e| e["botWaitId"].is_string()) {
-            observed(home, target, events)?
+            observed(home, ws, target, events)?
         } else {
             HashSet::new()
         };

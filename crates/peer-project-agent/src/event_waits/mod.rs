@@ -214,10 +214,10 @@ fn command(
         (None, None) if p["kind"] != "timer_once" => None,
         _ => return Err(invalid()),
     };
-    let main = crate::BotProfileStore::new(home)
-        .read(ws)
-        .filter(|p| p.is_active())
-        .and_then(|p| p.agent_conversation_id)
+    let bot = registration(home, ws).ok_or_else(|| failure("PERMISSION_DENIED"))?;
+    let main = peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .and_then(|k| k.logical_for_bot(ws, &bot))
+        .map_err(|_| failure("PERMISSION_DENIED"))?
         .ok_or_else(|| failure("PERMISSION_DENIED"))?;
     if p.get("conversationId").is_some_and(|c| c != &main) {
         return Err(failure("PERMISSION_DENIED"));
