@@ -1,9 +1,10 @@
 use super::*;
 use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
 
-pub struct MaintenanceWriter(pub(super) Connection);
+pub struct MaintenanceWriter(pub(super) Connection, #[allow(dead_code)] std::fs::File);
 impl MaintenanceWriter {
     pub fn open_isolated(root: &Path) -> Result<Self> {
+        let guard = cutover::writer_guard(root)?;
         let db = upgrade::connect(&root.join("candidate.sqlite"))?;
         upgrade::validate(&db)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| {
@@ -34,7 +35,7 @@ impl MaintenanceWriter {
                 Authorization::Deny
             }
         }));
-        Ok(Self(db))
+        Ok(Self(db, guard))
     }
     pub fn update_run_resource(
         &mut self,

@@ -127,8 +127,9 @@ impl MatterKernelV10 {
                     .query_row(
                         "SELECT state,parent_attempt_id,logical_conversation_id,idempotency_key FROM turn_attempts JOIN
                           logical_conversations USING(logical_conversation_id) WHERE attempt_id=? AND version=? AND
-                          workspace_id=?",
-                        params![attempt, version, op.fence.workspace],
+                          workspace_id=? AND (lease_until IS NULL OR state='effect_unknown' OR
+                          (lease_owner=? AND lease_until>?))",
+                        params![attempt, version, op.fence.workspace,op.fence.owner,op.fence.now],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?

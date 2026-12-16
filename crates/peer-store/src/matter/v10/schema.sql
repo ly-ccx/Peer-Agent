@@ -153,3 +153,5 @@ CREATE TABLE owner_retry_resets(event_id TEXT PRIMARY KEY REFERENCES matter_even
  matter_id TEXT NOT NULL REFERENCES matters, revision INTEGER NOT NULL, UNIQUE(matter_id,revision)) STRICT;
 CREATE INDEX timeline_unacked ON timeline_outbox(target_logical_conversation_id,seq) WHERE state!='acked';
 CREATE INDEX timeline_durable ON timeline_outbox(target_logical_conversation_id,seq) WHERE state IN ('acked','committed');
+CREATE INDEX run_expiry ON matter_run_leases(state,heartbeat_at_ms+ttl_ms);
+CREATE INDEX legacy_anchor ON legacy_map(workspace_id,proof_json->>'bot_id',proof_json->>'source_legacy_conversation_id',proof_json->>'original_message_id') WHERE kind='message';

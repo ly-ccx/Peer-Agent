@@ -2,7 +2,7 @@
 INSERT INTO workspace_writer(workspace_id,generation,owner,lease_until,mode)
  SELECT DISTINCT scope,1,'migration',0,'paused' FROM legacy.matters;
 INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
- SELECT lower(hex(randomblob(16))),workspace_id,workspace_id FROM workspace_writer;
+ SELECT sha256(json_array('logical',workspace_id,workspace_id)),workspace_id,workspace_id FROM workspace_writer;
 INSERT INTO legacy_map
  SELECT workspace_id,'conversation',bot_id,logical_conversation_id,sha256(bot_id),'{}','mapped' FROM logical_conversations;
 INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,

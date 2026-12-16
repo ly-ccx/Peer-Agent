@@ -1,0 +1,464 @@
+use super::{importer::*, legacy_archive::*, *};
+use std::{fs, io::Write, time::Instant};
+fn reg(w: &str) -> Registration {
+    Registration {
+        scope: ArchiveScope {
+            workspace_id: w.into(),
+            bot_id: w.into(),
+        },
+        chain: vec!["root".into(), "h".into(), "h2".into()],
+        siblings: ["a".into(), "b".into()].into(),
+        threads: [("m".into(), "M".into())].into(),
+    }
+}
+fn sample(dir: &Path, w: &str, n: usize) -> Result<SnapshotSource> {
+    use ArchiveRecordKind::*;
+    let r = reg(w);
+    let mut files = vec![];
+    for (kind, c, parent) in [
+        (Root, "root", None),
+        (H, "h", Some("root")),
+        (H, "h2", Some("h")),
+        (Sibling, "b", None),
+        (Sibling, "a", None),
+        (MatterThread, "M", None),
+        (Worker, "worker", None),
+        (GroupChat, "group", None),
+        (Detached, "detached", None),
+    ] {
+        let path = dir.join(format!("{w}-{c}"));
+        let mut buf = std::io::BufWriter::new(fs::File::create(&path)?);
+        for i in 0..if c == "root" { n } else { 1 } {
+            writeln!(
+                buf,
+                "{}",
+                json!({"id":if i==0{"shared".to_string()}else{i.to_string()},"message_created_at_utc_ms":100+i,"original_ordinal":i,"text":c})
+            )?;
+        }
+        buf.flush()?;
+        files.push(SourceFile {
+            scope: r.scope.clone(),
+            bound_to: Some(r.scope.clone()),
+            kind,
+            conversation: c.into(),
+            parent: parent.map(String::from),
+            physical_id: format!("{w}-{c}"),
+            path,
+            generation: 1,
+            legacy_key: if c == "M" { "m".into() } else { c.into() },
+            summary: "citation".into(),
+            expected_digest: None,
+        });
+    }
+    let mut alias = files[1].clone();
+    alias.legacy_key = "manifest".into();
+    files.push(alias);
+    Ok(SnapshotSource {
+        database: None,
+        registrations: vec![r],
+        files,
+    })
+}
+fn options() -> ImportOptions {
+    ImportOptions {
+        max_segment_messages: 1024,
+        batch_budget: None,
+        now_ms: 100,
+    }
+}
+#[test]
+fn r08_migration_and_perf() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("isolated");
+    let src = sample(tmp.path(), "w", 66668)?;
+    let mut opt = options();
+    opt.batch_budget = Some(1);
+    assert!(!import_snapshot(&src, &root, &opt)?.complete);
+    opt.batch_budget = None;
+    assert!(import_snapshot(&src, &root, &opt)?.complete);
+    assert_eq!(import_snapshot(&src, &root, &opt)?.segments_written, 0);
+    let l = logical(&reg("w").scope);
+    let k = MatterKernelV10::open_isolated(&root)?;
+    let report = k.verify_shadow(&src)?.remove(0);
+    assert_eq!(report.business_diff, 0, "{report:?}");
+    assert!(!report.quarantined());
+    println!(
+        "R08 source={} mapped={} alias={} archive={} unknown={} business_diff={}",
+        report.source_total,
+        report.mapped,
+        report.alias,
+        report.archive,
+        report.unknown,
+        report.business_diff
+    );
+    for cold in [true, false] {
+        let mut samples = vec![];
+        let mut bytes = 0;
+        let mut opened = 0;
+        for _ in 0..20 {
+            let fresh = if cold {
+                Some(MatterKernelV10 {
+                    root: root.clone(),
+                    _guard: cutover::writer_guard(&root)?,
+                    db: upgrade::connect(&root.join("candidate.sqlite"))?,
+                })
+            } else {
+                None
+            };
+            let reader = fresh.as_ref().unwrap_or(&k);
+            let start = Instant::now();
+            let page = reader.read_logical_timeline_page("w", &l, None, 50)?;
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(page.messages.len(), 50);
+            assert_eq!(page.messages[49]["seq"], 66672);
+            assert!(page.segments_opened_count <= 2);
+            bytes = page.bytes_read;
+            opened = page.segments_opened_count;
+        }
+        samples.sort();
+        println!(
+            "R08 count=66672 fresh_connection={cold} p50={}us p95={}us bytes={bytes} opened={opened}",
+            samples[9], samples[18]
+        );
+    }
+    Ok(())
+}
+#[test]
+fn r08_deterministic_siblings_and_legacy_archive() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut src = sample(tmp.path(), "w", 1)?;
+    let scope = reg("w").scope;
+    let digest = file_digest(&src.files[3].path)?;
+    let mut baseline = None;
+    for i in 0..3 {
+        src.files.rotate_left(3);
+        let root = tmp.path().join(i.to_string());
+        let opt = options();
+        import_snapshot(&src, &root, &opt)?;
+        let k = MatterKernelV10::open_isolated(&root)?;
+        let page = k.read_logical_timeline_page("w", &logical(&scope), None, 10)?;
+        assert_eq!(page.messages.len(), 5);
+        for (i, c) in ["a", "b", "h", "h2", "root"].iter().enumerate() {
+            let msg = &page.messages[i];
+            assert_eq!(msg["seq"], i + 1);
+            assert_eq!(
+                msg["payload"]["source"]["source_legacy_conversation_id"],
+                *c
+            );
+            let LegacyAnchorResolution::Resolved {
+                seq,
+                deterministic_message_id,
+                source_provenance,
+                ..
+            } = k.resolve_legacy_anchor("w", "w", c, "shared", Some(0))?
+            else {
+                panic!()
+            };
+            assert_eq!(seq, i as i64 + 1);
+            assert_eq!(deterministic_message_id, msg["id"]);
+            assert_eq!(source_provenance, msg["payload"]["source"]);
+        }
+        assert_eq!(
+            baseline.get_or_insert(page.messages.clone()),
+            &page.messages
+        );
+        let dir = root.join("legacy_archive");
+        assert!(fs::read_to_string(dir.join("retention.json"))?.contains(&digest));
+        let a = open_read_only(&dir).unwrap();
+        assert_eq!(
+            a.read_legacy_matter_thread(&scope, "m", None, None, 1)
+                .unwrap()
+                .messages[0]["text"],
+            "M"
+        );
+        assert!(matches!(
+            a.read_legacy_matter_thread(&reg("other").scope, "m", None, None, 1),
+            Err(ArchiveError::Unauthorized)
+        ));
+        let entry = a
+            .locate_archived_artifact(&scope, ArchiveRecordKind::MatterThread, "m")
+            .unwrap();
+        fs::remove_file(dir.join(&entry.digest))?;
+        assert!(matches!(
+            a.read_legacy_matter_thread(&scope, "m", None, None, 1),
+            Err(ArchiveError::HistoricalSourceUnavailable { .. })
+        ));
+    }
+    assert_eq!(file_digest(&tmp.path().join("w-b"))?, digest);
+    Ok(())
+}
+#[test]
+fn r08_local_quarantine() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("isolated");
+    let mut src = sample(tmp.path(), "ok", 1)?;
+    let bad = sample(tmp.path(), "bad", 1)?;
+    fs::write(&bad.files[3].path, b"{\"id\":\"bad\"}\n")?;
+    for i in 0..3 {
+        let mut f = bad.files[4].clone();
+        f.legacy_key = format!("excluded-{i}");
+        f.physical_id = f.legacy_key.clone();
+        f.bound_to = match i {
+            0 => None,
+            1 => Some(reg("foreign").scope),
+            _ => Some(ArchiveScope {
+                workspace_id: "bad".into(),
+                bot_id: "foreign".into(),
+            }),
+        };
+        src.files.push(f);
+    }
+    src.files.extend(bad.files);
+    src.registrations.extend(bad.registrations);
+    import_snapshot(&src, &root, &options())?;
+    let mut k = MatterKernelV10::open_isolated(&root)?;
+    for report in k.verify_and_mark(&src, 200)? {
+        let w = &report.workspace_id;
+        assert_eq!(report.business_diff, 0, "{report:?}");
+        assert_eq!(report.quarantined(), w == "bad");
+        if w == "bad" {
+            assert_eq!(report.unknown, 2);
+            assert_eq!(
+                k.read_logical_timeline_page(w, &logical(&reg(w).scope), None, 32)?
+                    .messages
+                    .len(),
+                4
+            );
+            assert_eq!(
+                k.resolve_legacy_anchor(w, w, "b", "shared", None)?,
+                LegacyAnchorResolution::QuarantinedUnknown
+            );
+        }
+        let s = k.acquire_or_renew_workspace_lease(w, "owner", Some(1), 200, 1000)?;
+        assert_eq!(
+            k.set_workspace_mode(w, "owner", s.generation, 201, WorkspaceMode::Active)
+                .is_ok(),
+            w == "ok"
+        );
+        let snap = k.read_bot_projection_snapshot(w, w, &logical(&reg(w).scope), None, 10)?;
+        assert_eq!(snap.writer_mode == WorkspaceMode::Paused, w == "bad");
+    }
+    fs::write(&src.files[0].path, b"{}\n")?;
+    assert!(matches!(
+        import_snapshot(&src, &root, &options()),
+        Err(Error::DigestConflict)
+    ));
+    Ok(())
+}
+#[test]
+fn r08_cutover_and_rollback() -> Result<()> {
+    use cutover::*;
+    for scenario in 0..6 {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let db = super::super::MatterStore::new(root)
+            .connect(true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            9
+        );
+        drop(db);
+        let runtime = root.join("project-runtime");
+        let root = runtime.as_path();
+        let path = root.join("matters.sqlite");
+        let mut src = sample(tmp.path(), "source", 1)?;
+        src.database = Some(path.clone());
+        import_snapshot(&src, root, &options())?;
+        let mut k = MatterKernelV10::open_isolated(root)?;
+        assert!(!k.verify_and_mark(&src, 90)?[0].quarantined());
+        assert!(Cutover::acquire(root).is_err());
+        drop(k);
+        if scenario == 5 {
+            Connection::open(&path)?.execute("INSERT INTO matter_numbers VALUES('late',1)", [])?;
+            assert!(matches!(
+                Cutover::acquire(root)?.prepare(100),
+                Err(Error::DigestConflict)
+            ));
+            continue;
+        }
+        let guard = writer_guard(root)?;
+        assert!(Cutover::acquire(root).is_err());
+        drop(guard);
+        let c = Cutover::acquire(root)?;
+        c.prepare(100)?;
+        drop(c);
+        let c = Cutover::acquire(root)?;
+        assert_eq!(c.recover()?, Phase::Prepared);
+        if scenario == 0 {
+            assert_eq!(c.rollback(EffectAudit::ProvenEmpty)?, Phase::Restored);
+            continue;
+        }
+        if scenario == 1 {
+            fs::rename(root.join("candidate.sqlite"), &path)?;
+            assert_eq!(c.recover()?, Phase::Installed)
+        } else {
+            assert_eq!(c.install()?, Phase::Installed)
+        }
+        if scenario == 3 {
+            let db = upgrade::connect(&path)?;
+            db.execute(
+                "INSERT INTO workspace_writer VALUES('w',1,'x',100,'active',1)",
+                [],
+            )?;
+        }
+        let phase = c.rollback(if scenario == 4 {
+            EffectAudit::ChangedOrUnknown
+        } else {
+            EffectAudit::ProvenEmpty
+        })?;
+        if scenario >= 3 {
+            assert_eq!(phase, Phase::Frozen);
+            assert!(
+                !upgrade::connect(&path)?
+                    .prepare("SELECT 1 FROM workspace_writer WHERE mode='active'")?
+                    .exists([])?
+            )
+        } else {
+            assert_eq!(phase, Phase::Restored);
+            assert_eq!(file_digest(&path)?, file_digest(&root.join("v9.backup"))?)
+        }
+    }
+    Ok(())
+}
+#[test]
+fn r02_alias_proof() -> Result<()> {
+    use alias_proof::*;
+    let x = json!({"workspace":"w","bot":"w","matter":"58","session":"s","epoch":1,"attempt":1,"briefRevision":2,"verificationRevision":3,"verification":"rejected","startedAt":1,"endedAt":10,"updatedAt":18,"resultRevision":18,"taskHead":"abc","base":"base","outcome":"completed","reportDigest":"report","commits":["abc"],"evidence":["proof"]});
+    let mut y = x.clone();
+    y["updatedAt"] = json!(20);
+    y["resultRevision"] = json!(20);
+    y["liveIsolationLost"] = json!(true);
+    let p = json!({"first":{"execution":x,"seq":18,"outbox":246,"wake":{"activity":18,"matter":"58","outbox":246,"turn":"t"},"reply":{"matter":"58","turn":"t","id":"reply","summary":"failed"},"card":{"matter":"58","outbox":246,"conversation":"h","ordinal":0,"segment":12868,"replyMessageId":"reply","summary":"failed","id":"card"}},"second":{"execution":y,"seq":20,"outbox":247,"validReplies":[],"audit":["MODEL_UNAVAILABLE","MODEL_UNAVAILABLE","MODEL_UNAVAILABLE",{},"unknown","notice.sent"]},"gc":{"kind":"worktree_gc","matter":"58","seq":19,"at":19,"taskHead":"abc","base":"base","codeChanged":false,"discard":false},"completeInterval":true,"between":[{"kind":"foreground_input","executed":false,"changedTask":false}],"gates":[9,11],"qa":[59,60]});
+    replay_round_52(&p)?;
+    let digest = hash(p.to_string().as_bytes());
+    assert_eq!(
+        prove_maintenance_alias(&p),
+        AliasDecision::Canonical {
+            canonical: 246,
+            alias: 247
+        }
+    );
+    assert_eq!(digest, hash(p.to_string().as_bytes()));
+    for (pointer, value) in [
+        ("/gc", Value::Null),
+        ("/second/execution/epoch", json!(2)),
+        ("/second/execution/reportDigest", json!("other")),
+        ("/second/execution/endedAt", json!(11)),
+        ("/between/0/changedTask", json!(true)),
+        ("/second/execution/commits", json!(["abc", "new"])),
+        ("/second/validReplies", json!([{"id":"other"}])),
+        ("/first/reply/turn", json!("wrong")),
+    ] {
+        let mut altered = p.clone();
+        *altered.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            prove_maintenance_alias(&altered),
+            AliasDecision::Unknown,
+            "{pointer}"
+        );
+    }
+    Ok(())
+}
+
+fn replay_round_52(p: &Value) -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore, tests::document};
+    let home = tempfile::tempdir()?;
+    let mut src = sample(home.path(), "w", 1)?;
+    let db = MatterStore::new(home.path())
+        .connect(true)
+        .unwrap()
+        .unwrap();
+    let mut doc = document("review");
+    doc["briefRevision"] = json!(2);
+    doc["activeRunId"] = json!("s");
+    db.execute("INSERT INTO matters(matter_id,scope,number,document,activity_seq) VALUES('58','w',58,?,20)",[doc.to_string()])?;
+    db.execute_batch("INSERT INTO matter_numbers VALUES('w',58);INSERT INTO matter_session_owners VALUES('w','s','58');INSERT INTO matter_contracts VALUES('w','s','{}','digest');")?;
+    let run = json!({"role":"worker","state":"completed","executionMode":"write","briefRevision":2,"attemptNo":1,"startedAt":"1970-01-01T00:00:00.001Z","endedAt":"1970-01-01T00:00:00.010Z"});
+    db.execute("INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES('58','w','s',1,?)",[run.to_string()])?;
+    for (seq, kind, payload) in [
+        (9, "decision_asked", json!({"question":"continue?"})),
+        (11, "decision_answered", json!({"answer":"yes"})),
+        (18, "run_settled", p["first"]["execution"].clone()),
+        (19, "comment", p["gc"].clone()),
+        (20, "run_settled", p["second"]["execution"].clone()),
+    ] {
+        db.execute("INSERT INTO matter_activities VALUES(?,'58',?,?,'host','',?,'op','1970-01-01T00:00:00.020Z',NULL)",params![seq.to_string(),seq,kind,payload.to_string()])?;
+    }
+    for (id, seq, body) in [
+        (246, "18", &p["first"]["wake"]),
+        (247, "20", &p["second"]["audit"]),
+    ] {
+        db.execute(
+            "INSERT INTO matter_outbox VALUES(?,'58',?,'wake','settled',?)",
+            params![id, seq, body.to_string()],
+        )?;
+    }
+    src.database = Some(home.path().join(MATTER_DATABASE));
+    src.registrations[0].threads = [("58".into(), "M".into())].into();
+    src.files[5].legacy_key = "58".into();
+    fs::write(&src.files[5].path, format!("{}\n", p["first"]["reply"]))?;
+    fs::write(
+        &src.files[1].path,
+        format!(
+            "{}\n",
+            json!({"id":"card","original_ordinal":0,"message_created_at_utc_ms":100,"card":p["first"]["card"]})
+        ),
+    )?;
+    let mut q = json!({"eventId":"q","workId":"work","session":"s","epoch":1,"attempt":1,"matter":"58","kind":"question","sourceSeq":59,"at":9,"body":"question"});
+    let mut journal = format!("{q}\n");
+    q["eventId"] = json!("a");
+    q["replyTo"] = json!("q");
+    q["sourceSeq"] = json!(60);
+    q["kind"] = json!("answer");
+    q["body"] = json!("answer");
+    journal.push_str(&format!("{q}\n"));
+    for (kind, key, body) in [
+        (ArchiveRecordKind::AliasEvidence, "proof", format!("{p}\n")),
+        (ArchiveRecordKind::Journal, "journal", journal),
+        (
+            ArchiveRecordKind::Queue,
+            "queue",
+            format!(
+                "{}\n",
+                json!({"conversationKind":"direct","inputId":"input","inputRef":"ref","at":12,"state":"unexecuted"})
+            ),
+        ),
+    ] {
+        let mut f = src.files[0].clone();
+        f.kind = kind;
+        f.path = home.path().join(key);
+        f.legacy_key = key.into();
+        f.physical_id = key.into();
+        fs::write(&f.path, body)?;
+        src.files.push(f)
+    }
+    let root = home.path().join("candidate");
+    import_snapshot(&src, &root, &options())?;
+    let k = MatterKernelV10::open_isolated(&root)?;
+    let report = k.verify_shadow(&src)?.remove(0);
+    assert!(!report.quarantined(), "{report:?}");
+    assert_eq!(report.unobserved, 1);
+    assert_eq!(report.recoverable_inputs, 1);
+    let snap = k.read_bot_projection_snapshot("w", "w", &logical(&reg("w").scope), None, 10)?;
+    assert_eq!(snap.results.len(), 1);
+    let result = &snap.results[0];
+    assert_eq!(result.execution_outcome, "completed");
+    assert_eq!(result.verification_status, "rejected");
+    assert_eq!(result.finalization_status, "completed");
+    assert_eq!(result.timeline_delivery_status, "acked");
+    assert_eq!(snap.activities.len(), 4);
+    assert_eq!(snap.mailbox.len(), 2);
+    assert_eq!(snap.mailbox[0].reply_to_seq, Some(1));
+    let audit:String=k.db.query_row("SELECT proof_json FROM legacy_map WHERE kind='wake' AND old_key='247' AND disposition='alias'",[],|r|r.get(0))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit)?["payload"],
+        p["second"]["audit"]
+    );
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        9
+    );
+    Ok(())
+}

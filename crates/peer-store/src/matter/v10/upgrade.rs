@@ -49,7 +49,7 @@ fn baseline() -> Result<String> {
  CREATE INDEX activity_clock ON matter_activities(created_at DESC,seq DESC,activity_id DESC);")?;
     signature(&db)
 }
-fn integrity(db: &Connection) -> Result<()> {
+pub(super) fn integrity(db: &Connection) -> Result<()> {
     if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
     {
