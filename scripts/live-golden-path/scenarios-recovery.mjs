@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { until } from './core.mjs';
 import { peerBinding } from './provider.mjs';
 import { createMatter, externalLead, matter, projections } from './scenarios-matters.mjs';
-import { assertCircuitClosed, exactReply, transcript } from './turns.mjs';
+import { assertCircuitClosed, exactReply, rejectInput } from './turns.mjs';
 
 const dbPath = box => join(box.dataHome, 'project-runtime', 'matters.sqlite');
 
@@ -50,31 +49,28 @@ export async function leaseRecovery(context) {
     const observed = await projections(project, matterId, { sessionId });
     return observed.run.state === 'unknown' && observed;
   }, 45_000);
-  assert.equal(after.run.hostStatus, 'interrupted');
-  assert.ok(after.run.endedAt);
-  assert.ok(after.detail.matter.activeRunId == null);
-  assert.equal(after.listed.lifecycleState, after.detail.matter.lifecycleState);
+  assert.equal(after.run.hostStatus, 'awaiting_outcome');
   assert.notEqual(after.detail.matter.lifecycleState.toLowerCase(), 'working');
+  assert.equal(after.listed.lifecycleState, after.detail.matter.lifecycleState);
+  const event = withDatabase(box, database => database.prepare(
+    "SELECT count(*) n FROM matter_activities WHERE matter_id=? AND projection_kind='execution_unknown' AND json_extract(payload_json, '$.reason')='run_lease_expired' AND json_extract(payload_json, '$.runId')=?",
+  ).get(matterId, sessionId));
+  assert.equal(event.n, 1);
   assert.equal(after.session.actionRight, 'paused');
   assert.equal(after.session.nextAction, 'resume');
   assert.equal(after.session.cancelable, true);
-  const event = withDatabase(box, database => database.prepare(
-    "SELECT payload_json FROM matter_outbox WHERE matter_id = ? AND json_extract(payload_json, '$.wakeKind') = ?",
-  ).get(matterId, 'worker_lease_expired'));
-  assert.ok(event);
-  exactReply(await project.run(`[gate:matter-cancel] cancel=${matterId}`), 'Recovered Matter cancelled');
-  const cancelled = await projections(project, matterId, { sessionId });
-  assert.equal(cancelled.detail.matter.status, 'cancelled');
-  return { workerPid: worker.pid, sessionId, matterId, runState: after.run.state, wakeKind: 'worker_lease_expired' };
+  exactReply(await project.run(`[gate:matter-cancel] cancel=${matterId}`), 'Unknown worker remains fenced');
+  const fenced = await projections(project, matterId, { sessionId });
+  assert.equal(fenced.run.state, 'unknown');
+  assert.notEqual(fenced.detail.matter.status, 'cancelled');
+  return { workerPid: worker.pid, sessionId, matterId, runState: after.run.state, reason: 'run_lease_expired' };
 }
 
-async function queueAfterFailure({ box, project, provider }, matterId, sessionId) {
+async function queueAfterFailure({ box, project, provider, restart }, matterId, sessionId) {
   await project.select(peerBinding);
-  const queue = join(box.dataHome, 'project-runtime', project.workspaceId, 'input-queue.jsonl');
   const first = await project.submit('[gate:fail-once]');
-  const row = (await readFile(queue, 'utf8')).trim().split('\n').map(JSON.parse).find(row => 'input-' + row.inputId === first);
-  assert.ok(row);
-  await appendFile(queue, JSON.stringify({ ...row, inputId: 'gate-poison', text: '\ufeff' }) + '\n');
+  await rejectInput(project, 'EMPTY_INPUT', {text:'\ufeff'});
+  await rejectInput(project, 'INVALID_ATTACHMENT', {attachments:[{dataUrl:'invalid'}]});
   const second = await project.submit('[gate:queue-two]');
   const third = await project.submit('[gate:queue-three]');
   const failure = await project.turn(first, 'error');
@@ -82,14 +78,22 @@ async function queueAfterFailure({ box, project, provider }, matterId, sessionId
   exactReply(await project.turn(second), 'peer:queue-two');
   exactReply(await project.turn(third), 'peer:queue-three');
   await assertCircuitClosed(box, project);
-  const cursor = JSON.parse(await readFile(join(box.dataHome, 'project-runtime', project.workspaceId, 'input-cursor.json'), 'utf8'));
-  assert.equal(cursor.quarantinedInputs['gate-poison'], 'EMPTY_INPUT');
-  assert.ok((await transcript(box, project)).every(row => row.id !== 'input-gate-poison'));
-  assert.equal(provider.observations.filter(row => row.command === 'fail-once').length, 1);
+  const ids = [first, second, third].map(anchor => project.inputs.get(anchor));
+  const rows = withDatabase(box, db => db.prepare(
+    'SELECT input_id,state FROM turn_attempts WHERE logical_conversation_id=? AND input_id IN (?,?,?) ORDER BY rowid'
+  ).all(project.conversationId, ...ids));
+  assert.deepEqual(rows.map(r => r.input_id), ids);
+  assert.deepEqual(rows.map(r => r.state), ['failed','answered','answered']);
+  assert.deepEqual(provider.observations.filter(row => ['fail-once','queue-two','queue-three'].includes(row.command)).map(r=>r.command),
+    ['fail-once','queue-two','queue-three']);
+  await restart();
+  const recovered = await project.projection();
+  assert.deepEqual(ids.map(id => recovered.attempts.find(row => row.inputId === id)?.state),
+    ['failed', 'answered', 'answered']);
   const projected = await projections(project, matterId, { sessionId });
   assert.ok(!projected.main.deliveryBlocker);
   assert.ok(!JSON.stringify(projected.main).includes('heartbeat_paused_inputs'));
-  return { failure: failure.failure.meta.errorCode, quarantine: 'EMPTY_INPUT', delivered: [second, third] };
+  return { failure: failure.failure.causeCode, rejected: 'EMPTY_INPUT', delivered: [second, third] };
 }
 
 export async function verificationAndQueue(context) {
@@ -102,19 +106,25 @@ export async function verificationAndQueue(context) {
     return state.detail.matter.lifecycleState === 'in_review' && state;
   });
   assert.equal(inFlight.listed.lifecycleState, 'in_review');
-  const verification = await until('production verifier timeout to settle the Matter', async () => {
-    const state = await projections(project, matterId, { sessionId });
-    return state.run?.hostStatus === 'verification_failed' && state;
+  await until('production verifier timeout to settle the Matter', async () => {
+    // Read one snapshot while the verifier and the mailbox are still committing.
+    const item = (await project.projection()).items.find(row => row.matterId === matterId);
+    return item?.verification.status === 'infra_unavailable' && item.timeline.status === 'acked';
   }, 325_000);
+  const verification = await projections(project, matterId, { sessionId });
   assert.notEqual(verification.detail.matter.lifecycleState, 'in_review');
-  const plan = JSON.parse(await readFile(join(box.dataHome, 'goal-plans', verification.session.planId + '.json'), 'utf8'));
-  assert.equal(plan.delegationOrigin.independentVerifier, 'failed');
-  assert.equal(plan.verificationReport.error, 'verifier_timeout');
-  const wake = withDatabase(box, database => database.prepare(
-    "SELECT payload_json FROM matter_outbox WHERE matter_id = ? AND json_extract(payload_json, '$.wakeKind') = ?",
-  ).get(matterId, 'verification_timeout'));
-  assert.ok(wake, 'Verification timed out without writing a verification_timeout wake');
+  const result = withDatabase(box, db => db.prepare(
+    'SELECT verification_json FROM matter_results WHERE result_id=? AND run_id=?'
+  ).get(verification.item.resultId, sessionId));
+  const receipt = JSON.parse(result.verification_json).verifierReceipt;
+  assert.equal(verification.item.verification.status, 'infra_unavailable');
+  assert.equal(receipt.status, 'interrupted');
+  assert.equal(receipt.error, 'verifier_timeout');
+  const mail = withDatabase(box, db => db.prepare(
+    "SELECT state FROM worker_mailbox WHERE matter_id=? AND run_id=? AND kind='settled'"
+  ).all(matterId,sessionId));
+  assert.deepEqual(mail.map(m=>m.state), ['acked']);
   await restart(undefined, { peer: true });
   const queue = await queueAfterFailure(context, matterId, sessionId);
-  return { matterId, sessionId, timeout: plan.verificationReport.error, queue };
+  return { matterId, sessionId, timeout: receipt.error, queue };
 }

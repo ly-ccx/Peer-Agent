@@ -897,6 +897,11 @@ export function BotListShell({
   const headerRuntime = opened && liveAvatar?.workspaceId === opened.workspaceId
     ? liveAvatar
     : catalogRuntime(opened ?? { profile: { kind: 'global' } });
+  if (list.bindingInvalid) return <main className="projection-card" role="alert">
+    <strong>{isZh ? '无法验证应用与本地服务的签名绑定' : 'Could not verify the signed app and local service'}</strong>
+    <p>{isZh ? '已阻止凭据访问。请退出应用，确认安装的是同一版本，再重启并更新绑定。' :
+      'Credential access is blocked. Quit the app, check that both versions match, then restart and update the binding.'}</p>
+  </main>;
   if (list.cutover !== undefined) return <main className="projection-card" role="status">
     <strong>{isZh ? '需要离线升级本地数据' : 'Offline data upgrade required'}</strong>
     <p>{isZh ? '检测到旧版本地数据。请先退出应用，完成离线迁移后重新打开。原文件已保留。' :

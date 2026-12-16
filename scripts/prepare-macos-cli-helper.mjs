@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -46,7 +45,6 @@ export function prepareMacosCliHelper({
   artifactDir = join(repositoryRoot, 'signed-desktop'),
   distDir = join(repositoryRoot, 'cli-native-dist'),
   platform = process.platform,
-  temporaryRoot = tmpdir(),
   runCommand: run = runCommand,
 } = {}) {
   if (platform !== 'darwin') throw new Error('Signed CLI helper assembly requires macOS');
@@ -55,22 +53,27 @@ export function prepareMacosCliHelper({
   }
   const archive = join(artifactDir, `Peer-Agent-${expectedVersion}-arm64.zip`);
   if (!existsSync(archive)) throw new Error(`Same-version signed desktop archive missing: ${archive}`);
-  if (!statSync(distDir).isDirectory()) throw new Error('CLI dist must be an existing directory');
+  if (!lstatSync(distDir).isDirectory()) throw new Error('CLI dist must be an existing directory');
 
-  const extraction = mkdtempSync(join(temporaryRoot, 'peer-cli-desktop-'));
+  const extraction = mkdtempSync(join(distDir, '.peer-staging-'));
   let staging;
   try {
+    chmodSync(extraction, 0o700);
     run('/usr/bin/ditto', ['-x', '-k', archive, extraction]);
     const app = join(extraction, 'Peer Agent.app');
     const version = run('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(app, 'Contents/Info.plist')]).trim();
     if (version !== expectedVersion) throw new Error(`Desktop version mismatch: expected ${expectedVersion}, got ${version}`);
     run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', app]);
     const source = join(app, 'Contents/Resources/bin/peer-credential-helper');
+    run('/usr/bin/xcrun', ['stapler', 'validate', app]);
+    if (!lstatSync(source).isFile() || realpathSync(source) !== join(realpathSync(extraction),
+      'Peer Agent.app/Contents/Resources/bin/peer-credential-helper')) throw new Error('Invalid helper location');
     verifySignedHelper(source, run);
     const sourceSha256 = sha256(source);
 
     // Verify the complete replacement before replacing the original built helper.
     staging = mkdtempSync(join(distDir, '.peer-cli-helper-'));
+    chmodSync(staging, 0o700);
     const stagedHelper = join(staging, 'peer-credential-helper');
     copyFileSync(source, stagedHelper);
     chmodSync(stagedHelper, 0o755);
@@ -80,8 +83,8 @@ export function prepareMacosCliHelper({
     renameSync(stagedHelper, helperPath);
     return { version, helperPath, sha256: sourceSha256, identifier: 'peer-credential-helper', teamIdentifier };
   } finally {
-    if (staging) rmSync(staging, { recursive: true, force: true });
-    rmSync(extraction, { recursive: true, force: true });
+    try { if (staging) rmSync(staging, { recursive: true, force: true }); }
+    finally { rmSync(extraction, { recursive: true, force: true }); }
   }
 }
 

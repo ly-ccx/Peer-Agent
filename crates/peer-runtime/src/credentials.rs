@@ -16,6 +16,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod sibling;
+#[cfg(target_os = "macos")]
+pub use sibling::mac::bind as bind_signed_bundle;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_SECRET: usize = 256 * 1024;
@@ -168,36 +171,46 @@ impl std::io::Write for RequestWriter {
 }
 
 impl HelperClient {
-    pub(crate) fn for_home(home: &Path) -> Result<Self, FailureFacts> {
-        Self::lookup(
-            home,
-            std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from),
-            std::env::current_exe().ok().as_deref(),
-        )
+    pub fn for_home(home: &Path) -> Result<Self, FailureFacts> {
+        use peer_protocol::projection::{CauseCode, FailureStage};
+        let exe = sibling::current_native().map_err(|_| {
+            FailureFacts::new(FailureStage::HelperLookup, CauseCode::BindingInvalid)
+        })?;
+        let explicit = std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from);
+        let source = if explicit.is_some() {
+            HelperLookupSource::VerifiedOverride
+        } else if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Resources/bin"))
+        {
+            HelperLookupSource::BundleSibling
+        } else {
+            HelperLookupSource::NativeSibling
+        };
+        let path = sibling::resolve(&exe, explicit).map_err(|_| {
+            FailureFacts::new(FailureStage::HelperLookup, CauseCode::BindingInvalid)
+        })?;
+        Self::lookup(home, path, source)
     }
 
     fn lookup(
         home: &Path,
-        override_path: Option<PathBuf>,
-        executable: Option<&Path>,
+        path: PathBuf,
+        source: HelperLookupSource,
     ) -> Result<Self, FailureFacts> {
         use peer_protocol::projection::{CauseCode, FailureStage, HelperExitKind};
         let mut missing = FailureFacts::new(FailureStage::HelperLookup, CauseCode::HelperNotFound);
         missing.exit = Some(HelperExitKind::Missing);
-        let (path, source) = if let Some(path) = override_path {
-            (path, HelperLookupSource::VerifiedOverride)
-        } else {
-            let dir = executable.and_then(Path::parent).ok_or(missing)?;
-            let source = if dir.ends_with("Resources/bin") {
-                HelperLookupSource::BundleSibling
-            } else {
-                HelperLookupSource::NativeSibling
-            };
-            (dir.join("peer-credential-helper"), source)
-        };
         missing.source = source;
         let mut client = Self::new(&path, home, Duration::from_secs(10)).map_err(|_| missing)?;
         client.lookup_source = source;
+        if source == HelperLookupSource::BundleSibling
+            && matches!(sibling::regular(&path), Err(CredentialError::Denied))
+        {
+            missing.cause = CauseCode::BindingInvalid;
+            missing.exit = Some(HelperExitKind::Denied);
+            return Err(missing);
+        }
         if matches!(path.try_exists(), Ok(false)) {
             missing.exists = Some(false);
             return Err(missing);
@@ -432,7 +445,22 @@ impl HelperClient {
             .permits
             .try_acquire()
             .map_err(|_| CredentialError::Busy)?;
-        let mut child = Command::new(&self.executable)
+        let path = sibling::checked_path(|| {
+            if self.lookup_source == HelperLookupSource::BundleSibling {
+                sibling::resolve(&sibling::current_native()?, None)
+            } else {
+                Ok(self.executable.clone())
+            }
+        })?;
+        #[cfg(target_os = "macos")]
+        let signature = if self.lookup_source == HelperLookupSource::BundleSibling
+            || !cfg!(any(debug_assertions, feature = "test-fixtures"))
+        {
+            Some(sibling::mac::verify(&path)?)
+        } else {
+            None
+        };
+        let mut child = Command::new(&path)
             .env("PEER_AGENT_HOME", &self.data_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -446,6 +474,11 @@ impl HelperClient {
                     CredentialError::SpawnFailed
                 }
             })?;
+        // Authenticate the running image before sending even a key name.
+        #[cfg(target_os = "macos")]
+        if let Some(hash) = signature {
+            sibling::mac::loaded(child.id().ok_or(CredentialError::Denied)?, &hash)?;
+        }
         let mut stdin = child.stdin.take().ok_or(CredentialError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(CredentialError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(CredentialError::Unavailable)?;
@@ -702,6 +735,9 @@ impl HelperClient {
         let (stage, cause, exit) = match error {
             Some(NotFound) => (S::HelperLookup, C::HelperNotFound, Some(E::Missing)),
             Some(SpawnFailed) => (S::HelperSpawn, C::HelperExitFailed, None),
+            Some(Denied) if self.lookup_source == HelperLookupSource::BundleSibling => {
+                (S::HelperLookup, C::BindingInvalid, Some(E::Denied))
+            }
             Some(Denied) => (S::HelperGet, C::HelperDenied, Some(E::Denied)),
             Some(Timeout) => (S::HelperGet, C::HelperTimeout, Some(E::Timeout)),
             Some(Signal) => (S::HelperGet, C::HelperExitFailed, Some(E::Signal)),
@@ -745,9 +781,13 @@ mod diagnostic_tests {
             (Option::None, "peer-native", NativeSibling),
             (Option::None, "Resources/bin/peer-native", BundleSibling),
         ] {
-            let facts = HelperClient::lookup(home.path(), explicit, Some(&dir.join(relative)))
-                .err()
-                .unwrap();
+            let facts = HelperClient::lookup(
+                home.path(),
+                explicit.unwrap_or_else(|| dir.join(relative)),
+                expected,
+            )
+            .err()
+            .unwrap();
             assert_eq!(
                 (facts.stage, facts.cause),
                 (S::HelperLookup, C::HelperNotFound)

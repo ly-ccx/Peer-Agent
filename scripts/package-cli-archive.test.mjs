@@ -36,12 +36,15 @@ describe('macOS CLI signed helper assembly', () => {
       runCommand(command, args) {
         commands.push({ command, args });
         if (command.endsWith('/ditto')) {
+          assert.ok(args.at(-1).startsWith(join(distDir, '.peer-staging-')));
+          if (process.platform !== 'win32') assert.equal(statSync(args.at(-1)).mode & 0o777, 0o700);
           if (overrides.extractError) throw new Error('extraction failed');
           const contents = join(args.at(-1), 'Peer Agent.app', 'Contents');
           mkdirSync(join(contents, 'Resources', 'bin'), { recursive: true });
           writeFileSync(join(contents, 'Info.plist'), 'version fixture');
           writeFileSync(join(contents, 'Resources', 'bin', 'peer-credential-helper'), signedBytes);
         }
+        if (command.endsWith('/xcrun') && overrides.noTicket) throw Error('missing notarization');
         if (command.endsWith('/PlistBuddy')) return overrides.version ?? '0.1.0-rc.2\n';
         if (command.endsWith('/lipo')) return overrides.arch ?? 'arm64\n';
         if (command.endsWith('/codesign') && args.includes('--verify')) {
@@ -61,7 +64,7 @@ describe('macOS CLI signed helper assembly', () => {
 
   function assertClean(f) {
     assert.deepEqual(readdirSync(f.temporaryRoot), []);
-    assert.deepEqual(readdirSync(f.distDir).filter((name) => name.startsWith('.peer-cli-helper-')), []);
+    assert.deepEqual(readdirSync(f.distDir).filter((name) => name.startsWith('.peer-')), []);
   }
 
   it('keeps signed bytes through verification, replacement and the final archive', (t) => {
@@ -86,6 +89,7 @@ describe('macOS CLI signed helper assembly', () => {
 
   for (const [label, overrides, pattern] of [
     ['wrong version', { version: '0.1.0-rc.1' }, /version mismatch/],
+    ['missing ticket', { noTicket: true }, /missing notarization/],
     ['ad-hoc signature', { identity: 'Identifier=peer-credential-helper\nSignature=adhoc\nTeamIdentifier=not set\n' }, /Developer ID/],
     ['wrong team', { identity: 'Identifier=peer-credential-helper\nAuthority=Developer ID Application: Other\nTeamIdentifier=OTHER\n' }, /TeamIdentifier/],
     ['unstable identifier', { identity: 'Identifier=peer-credential-helper-UUID\nAuthority=Developer ID Application: Test\nTeamIdentifier=82672N97RP\n' }, /Identifier/],

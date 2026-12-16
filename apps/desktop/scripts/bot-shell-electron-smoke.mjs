@@ -62,7 +62,7 @@ import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
-const mode = parseSmokeMode(process.argv.slice(2), process.env.PEER_ENFORCE_CATALOG_PERF);
+const mode = parseSmokeMode(process.argv.slice(2).filter(arg => arg !== '--hidden'), process.env.PEER_ENFORCE_CATALOG_PERF);
 const { args, catalogPerfEnforced } = mode;
 const l1Smoke = mode.kind === 'l1';
 const l2Shard = mode.kind === 'l2';
@@ -85,7 +85,7 @@ const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only')
 const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
 const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
-const assertHidden = l1Smoke || l2Shard || l2Focused || process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const assertHidden = process.argv.includes('--hidden') || process.env.PEER_ELECTRON_SHOW_WINDOW === '0' || l1Smoke || l2Shard || l2Focused || process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
 const offscreen = process.platform === 'linux' && (l2Shard || l2Focused);
 const inspectNativeWindow = assertHidden || hiddenReplyDetailsAudit || hiddenWorkPanelAudit;
 const checkConsole = assertHidden || workPanelAudit || l1Smoke || replyDetailsAudit;
@@ -164,7 +164,7 @@ if (focusedInterruptedQueue) {
 }
 const recoveryHistories = recoveryOnly ? await Promise.all(fixture.bots.map(bot => seedHistoryRecovery({ home, bot }))) : [];
 if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
-const historyFixtures = workSurfaces ? seedHistoryFixtures({ home }) : [];
+const historyFixtures = workSurfaces && !l1Smoke ? seedHistoryFixtures({ home }) : [];
 const model = await startBotShellModelFixture();
 const fixtureVault = process.env.PEER_SMOKE_VAULT_PATH ?? path.join(source, 'target/debug/examples/vault-fixture');
 const nativeCore = process.env.PEER_SMOKE_CORE_PATH ?? path.join(source, 'target/release/peer-native');
@@ -581,7 +581,7 @@ app.whenReady().then(()=>{
 }).catch(error=>{console.error(error);app.exit(1)});
 `);
 // Seed static conversations before the native host snapshots the index.
-const taskSurfaces = l2Shard ? mode.suites.includes('task-surfaces') : workSurfaces;
+const taskSurfaces = l1Smoke ? false : l2Shard ? mode.suites.includes('task-surfaces') : workSurfaces;
 const taskFixture = taskSurfaces && seedTaskWorkspace(home, fixture.bots[0]);
 const accessChild = taskSurfaces && seedAccessChild(home, fixture.bots);
 
@@ -721,6 +721,29 @@ function warnPerfAdvisory(name, measurement) {
     console.warn(`[bot-shell] perf-advisory: ${name} p50 ${measurement.median.toFixed(1)}ms must be below ${measurement.budget}ms to pass the performance budget`);
   }
 }
+// Historical JSONL fixture rows are read-only. All new sends and quote writes
+// must target a real registration and its single v10 logical conversation.
+let liveBot;
+async function openLiveBot() {
+  if (liveBot) {
+    await selectBotByName(page, 'Wave Five');
+    return liveBot;
+  }
+  const streamBot = await page.evaluate(() => window.peerAgent.projectAgentCreate({ kind: 'managed', name: 'Wave Five' }));
+  assert.ok(streamBot.ok, JSON.stringify(streamBot));
+  await selectBotByName(page, 'Wave Five');
+  const composer = page.locator('.bot-composer textarea');
+  await composer.waitFor();
+  const selected = await page.evaluate(async workspaceId => {
+    const { items } = await window.peerAgent.projectAgentList();
+    const bot = items.find(row => row.workspaceId === workspaceId);
+    return window.peerAgent.projectAgentSetConversationRuntime({workspaceId, conversationId:bot.logicalConversationId, runtimeBinding:{kind:'peer',instanceId:'peer-builtin'}});
+  }, streamBot.workspaceId);
+  assert.ok(selected.ok, JSON.stringify(selected));
+  liveBot = streamBot;
+  return streamBot;
+}
+
 let ranFullSuites = false;
 const fullSuites = [
   { id: 'updater', run: async () => {
@@ -817,8 +840,7 @@ const fullSuites = [
     await checkBotMessageColors({ page, until, report, captureDirectory: root });
   }},
   { id: 'durable-sends', run: async () => {
-    if (l2Shard) await selectBotByName(page, 'project-000');
-    const workspaceId = fixture.bots[0].workspaceId;
+    const { workspaceId } = await openLiveBot();
     for (let i = 0; i < 5; i++) {
       const text = `RC_UI_RECEIPT_${i}`;
       const composer = page.locator('.bot-composer textarea');
@@ -920,7 +942,7 @@ const fullSuites = [
   }},
   { id: 'reply-and-streaming', run: async () => {
     await selectBotByName(page, 'project-000');
-    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId, openLiveBot });
     if (args.includes('--streaming')) {
       await checkNativeBotStreaming({ page, model, until, report, captureDirectory: root });
       await checkNativeBotRetry({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
@@ -1007,8 +1029,14 @@ const fullSuites = [
     if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
     // Shell mount precedes its asynchronous visible-list projection after settings.
     // Keyboard checks must target the complete real rows, not the loading shell.
-    await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
-    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots + 1);
+    // selectBotByName may have filtered the catalog, which survives settings.
+    const search = page.locator('.bot-search');
+    if (await search.isVisible()) {
+      await search.fill('');
+    }
+    const expectedBots = fixture.scale.bots + Number(Boolean(liveBot));
+    await until(() => page.locator('.bot-row').count(), count => count === expectedBots);
+    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, expectedBots + 1);
     report.checks.push('bot shell returns with all persisted identities');
     if (args.includes('--accessibility')) await checkBotShellAccessibility({ page, app, until, report,
       captureDirectory: root, fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
@@ -1040,14 +1068,12 @@ async function runL1Smoke() {
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
   await checkBotReplyWidths({ page, report, captureDirectory: artifactDirectory ?? root });
   await selectBotByName(page, 'project-000');
-  await page.getByText('此对话保留为只读历史', { exact: true }).waitFor();
+  await page.locator('#bot-msg-rc-message-15').waitFor();
 
   // The seeded history has no trustworthy engine provenance. Exercise the
   // first-send lock on a fresh thread and leave those legacy records readable.
-  const streamBot = fixture.bots[2];
-  await selectBotByName(page, path.basename(streamBot.path));
+  const streamBot = await openLiveBot();
   const composer = page.locator('.bot-composer textarea');
-  await page.locator('.bot-composer button').filter({ hasText: 'Peer Core' }).first().waitFor();
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
@@ -1092,10 +1118,22 @@ async function runL1Smoke() {
     brief: { title: '核查历史任务完成情况', goal: '整理可核验的交付记录', doneMeans: '历史结果可追溯' },
   }), workspaceId);
   assert.equal(created.ok, true, JSON.stringify(created));
+  const snapshot = await page.evaluate(async workspaceId => {
+    const { items } = await window.peerAgent.projectAgentList();
+    const { botId, logicalConversationId } = items.find(row => row.workspaceId === workspaceId);
+    return window.peerAgent.projectAgentReadProjectionV1({ workspaceId, botId, logicalConversationId, locale: 'zh', limit: 100 });
+  }, workspaceId);
+  assert.equal(snapshot.logicalConversationId, read.conversationId);
+  for (const key of ['items', 'attempts', 'rail', 'actions']) assert.ok(Array.isArray(snapshot[key]));
+  assert.ok(snapshot.items.some(item => item.matterId === created.matterId));
+  assert.doesNotMatch(JSON.stringify(snapshot), /peer · completed/i);
   await page.setViewportSize({ width: 760, height: 780 });
   await openWorkPanel(page);
   const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
-  await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
+  const projected = snapshot.items.find(item => item.matterId === created.matterId);
+  const card = panel.locator('.projection-card').filter({hasText:projected.display.zh});
+  await card.getByRole('button', {name:'查看详情'}).click();
+  await page.locator(`#matter-input-${created.matterId}`).waitFor();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[data-matter-phase="detail"]').waitFor();
   await page.locator('.bot-work-panel .matter-ledger-bar').getByRole('button', { name: '关闭面板', exact: true }).click();
@@ -1332,7 +1370,7 @@ try {
       fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
   } else if (focusedReplyQuote) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId, openLiveBot });
   } else if (args.includes('--selection-quote-only')) {
     const unexpectedDialog = dialog => {
       report.pageErrors.push(`Unexpected ${dialog.type()} dialog during selection quote: ${dialog.message()}`);

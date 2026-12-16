@@ -339,3 +339,16 @@ test('projection ports enforce scope, page bounds and safe structured RPC failur
   assert.equal(calls.length,2);
   assert.deepEqual(await call('retry-attempt',{...scope,actionId:'a',expectedVersion:1,operationId:'o'}),{ok:false,code:'VERSION_CONFLICT'});
 });
+
+test('signed binding rejection reaches the Bot list and projection without fallback or private data', async () => {
+  const block = { ok: false, code: 'BINDING_INVALID' };
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: { getStartupBlock: () => block, isAvailable: () => false },
+  });
+  const handlers = new Map();
+  createProjectAgentIpcRegistrations({projectAgent:service})[0].register({handle:(k,fn)=>handlers.set(k,fn)});
+  for (const method of ['list', 'get', 'read-projection-v1']) {
+    assert.deepEqual(await handlers.get('project-agent:' + method)({}, {}), block);
+  }
+});

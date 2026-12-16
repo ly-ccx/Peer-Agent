@@ -193,6 +193,7 @@ import {
   closeMainWindowForQuit,
   createDesktopCompositionRoot,
 } from './desktop-composition-root.mjs';
+import signed from './signed-bundle.cjs';
 import {
   createPeerCoreClient,
   isPeerCoreDaemonEnabled,
@@ -362,7 +363,7 @@ function readyWindows() {
 }
 
 let peerCoreStartupPending = true;
-let offlineCutover = null;
+let coreStartupBlock = null;
 let peerCoreDisposing = false;
 const settingsStore = createSettingsStore({
   onChange: (partial) => {
@@ -505,7 +506,7 @@ const classicCoreBridge = createClassicCoreBridge({
     void trayPopoverController?.publish?.();
   },
   getClient: () => peerCoreClient,
-  getOfflineCutover: () => offlineCutover,
+  getStartupBlock: () => coreStartupBlock,
   computerUseHotkeyStatus: computerUseHotkey.status,
   getLocalToolHost: () => localToolHost,
   broadcast: broadcastToAllWindows,
@@ -1096,7 +1097,7 @@ const hostLeases = createHostLease({
   surface: 'desktop', hostId: randomUUID(), pid: process.pid, appVersion: app.getVersion(),
   projectAgentEnabled: () => (
     !peerCoreDisposing
-    && !offlineCutover && !peerCoreStartupPending
+    && !coreStartupBlock && !peerCoreStartupPending
     && !classicCoreBridge.isProjectBotHostOwnedOrPending()
   ),
   botWorkspaceIds: listBotWorkspaceIds,
@@ -4107,7 +4108,8 @@ function notifyBotBus(notice) {
 }
 
 async function startPeerCoreBridge() {
-  const binaryPath = resolvePeerCoreBinaryPath({
+  const signedBundle = isPackaged && process.platform === 'darwin' ? signed.production(app.getVersion()) : null;
+  const binaryPath = signedBundle ? undefined : resolvePeerCoreBinaryPath({
     resourcesPath: isPackaged ? process.resourcesPath : undefined,
     executablePath: app.getPath('exe'),
     repositoryRoot: isPackaged ? undefined : workspaceRoot,
@@ -4115,6 +4117,11 @@ async function startPeerCoreBridge() {
   });
   const externalCapabilities = collectDesktopExternalCapabilities();
   const client = createPeerCoreClient({
+    signedBundle,
+    onBindingInvalid() {
+      coreStartupBlock = { ok: false, code: 'BINDING_INVALID' };
+      broadcastToAllWindows('project-agent:changed', { workspaceIds: [] });
+    },
     onFrameWarning: diagnosticWriter(dataHome, 'core-frames.log'),
     binaryPath,
     dataHome,
@@ -4175,8 +4182,10 @@ async function startPeerCoreBridge() {
     peerCoreStartupPending = false;
     if (peerCoreClient === client) peerCoreClient = null;
     await client.dispose().catch(() => {});
-    if (error?.data?.code === 'offline_cutover_required') {
-      offlineCutover = { ok: false, code: 'offline_cutover_required', userVersion: error.data.userVersion };
+    if (signedBundle && error?.causeCode === 'BINDING_INVALID') {
+      coreStartupBlock = { ok: false, code: 'BINDING_INVALID' };
+    } else if (error?.data?.code === 'offline_cutover_required') {
+      coreStartupBlock = { ok: false, code: 'offline_cutover_required', userVersion: error.data.userVersion };
     } else if (!peerCoreDisposing) hostLeases.pulse();
     throw error;
   }

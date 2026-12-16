@@ -101,7 +101,7 @@ function matchesRecordedStart(psStart, recordedStart) {
   return difference >= -1_000 && difference < 30_000;
 }
 
-async function ownsUnixEndpoint({ pid, endpoint }, deadline) {
+export async function ownsUnixEndpoint({ pid, endpoint }, deadline) {
   try {
     if (process.platform === 'linux') {
       const socketTable = await readFile('/proc/net/unix', 'utf8');

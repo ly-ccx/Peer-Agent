@@ -23,10 +23,6 @@ export function replyFor(text, images) {
     record({ imageBytes: image.length });
     return 'PNG received';
   }
-  if (text.includes('[Host background wake notification') || text.includes('project wake event(s)')) {
-    record({ wake: true });
-    return text.includes('event=session_ended') ? 'Background Worker completed' : 'Background Matter observed';
-  }
   return `${engine}:${scenario ?? 'ready'}`;
 }
 
@@ -106,7 +102,7 @@ export async function runMatterControl(url, authorization, text) {
     assert.ok(!encoded.includes('local_tool_result_ref') && !encoded.includes('read_tool_result'));
     const receipt = JSON.parse(result.content[0].text);
     assert.deepEqual(result.structuredContent, receipt);
-    assert.notEqual(result.isError, true);
+    assert.notEqual(result.isError, true, name + " rejected " + receipt.error);
     record({ tool: name, ok: receipt.output?.ok ?? receipt.ok, evidence: Boolean(receipt.evidenceRef) });
     assert.equal(receipt.output?.ok, true, `${name}: ${JSON.stringify(receipt.output ?? receipt.error)}`);
     assert.ok(receipt.evidenceRef, `${name} has no Evidence`);
@@ -134,10 +130,12 @@ export async function runMatterControl(url, authorization, text) {
   if (scenario === 'matter-cancel') {
     const matterId = text.match(/cancel=(\S+)/)?.[1];
     assert.ok(matterId);
-    const result = await tool('matter_cancel', { matter_id: matterId, operation_id: 'gate-recovered-cancel',
-      scope: 'matter', reason: 'Close the recovered fixture Matter' });
-    assert.equal(result.status, 'cancelled');
-    return 'Recovered Matter cancelled';
+    const result = await rpc('tools/call', call('matter_cancel', { matter_id: matterId, operation_id: 'gate-recovered-cancel',
+      scope: 'matter', reason: 'Close the recovered fixture Matter' }));
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.error, 'OPERATION_CONFLICT');
+    assert.ok(result.structuredContent.evidenceRef);
+    return 'Unknown worker remains fenced';
   }
   if (scenario !== 'matter-close') {
     assert.match(text, /Active Peer Matters/);
@@ -160,9 +158,9 @@ export async function runMatterControl(url, authorization, text) {
     record({ dispatch: outcome });
     return 'Worker dispatched';
   }
-  const match = text.match(/resolve=(\S+)\s+cancel=(\S+)/);
+  const match = text.match(/resolve=(\S+)\s+cancel=(\S+)\s+active=(\S+)/);
   assert.ok(match);
-  const [, resolveId, cancelId] = match;
+  const [, resolveId, cancelId, activeId] = match;
   const invalid = { code: -32001, message: 'INVALID_ARGUMENTS' };
   for (const params of [
     { ...call('matter_list', {}), _meta: ['bad'] },
@@ -195,6 +193,12 @@ export async function runMatterControl(url, authorization, text) {
     sha256: createHash('sha256').update(assembled).digest('hex') } });
   await tool('matter_resolve', { matter_id: resolveId, operation_id: 'gate-resolve', outcome: 'done',
     expected_revision: ready.revision, summary: 'Accept the worktree report' });
+  // An unconfirmed stop advances the revision and cannot release the worker fence.
+  const stopped = await rpc('tools/call', call('matter_cancel', { matter_id: activeId,
+    operation_id: 'gate-stop', scope: 'matter', reason: 'Stop the live external worker' }));
+  assert.equal(stopped.isError, true);
+  assert.equal(stopped.structuredContent.error, 'REVISION_CONFLICT');
+  assert.ok(stopped.structuredContent.evidenceRef);
   for (let attempt = 0; attempt < 2; attempt++) {
     const cancelled = await tool('matter_cancel', { matter_id: cancelId, operation_id: 'gate-cancel', scope: 'matter', reason: 'Close the fixture Matter' });
     assert.equal(cancelled.deduped, attempt > 0);

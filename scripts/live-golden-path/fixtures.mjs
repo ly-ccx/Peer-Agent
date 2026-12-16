@@ -15,6 +15,7 @@ export const fixtureRuntimes = [
 export async function installFixtures(box) {
   const directory = join(box.home, '.local', 'bin');
   const trace = join(box.path, 'engine-observations.jsonl');
+  await mkdir(join(box.home, '.claude'), { recursive: true, mode: 0o700 });
   await mkdir(directory, { recursive: true });
   const node = join(directory, 'gate-node');
   await symlink(process.execPath, node);

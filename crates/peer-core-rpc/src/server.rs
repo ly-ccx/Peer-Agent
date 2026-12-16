@@ -1107,7 +1107,35 @@ impl ServerContext {
         .spawn(spawn_fn)
     }
 
-    fn initialize(&self, params_value: Value) -> Result<Value, RpcError> {
+    fn authenticate_bundle(
+        &self,
+        bundle: crate::protocol::BundleIdentity,
+        pid: Option<u32>,
+    ) -> Result<String, RpcError> {
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = pid
+            && self.engine.daemon_meta.is_some()
+            && bundle
+                .executable
+                .parent()
+                .and_then(std::path::Path::parent)
+                .is_some_and(|c| c.join("Resources") == bundle.resources)
+            && let Ok(hash) = peer_runtime::credentials::bind_signed_bundle(
+                &bundle.executable,
+                pid,
+                &bundle.native_cdhash,
+            )
+        {
+            return Ok(hash);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (bundle, pid);
+        Err(RpcError::unauthorized(
+            "BINDING_INVALID: restart and update the bundle binding",
+        ))
+    }
+
+    fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
         let mut params: InitializeParams = serde_json::from_value(params_value)
             .map_err(|err| RpcError::invalid_params(format!("Invalid initialize params: {err}")))?;
         params.validate()?;
@@ -1123,6 +1151,13 @@ impl ServerContext {
                 ));
             }
         }
+        if self.engine.hub.is_client_initialized(self.client_id) {
+            return Err(RpcError::already_initialized());
+        }
+        let bound_cdhash = params
+            .bundle
+            .map(|bundle| self.authenticate_bundle(bundle, pid))
+            .transpose()?;
         // Older Desktop clients can still connect with their other capabilities.
         // Retired external-browser tools cannot re-enter the runtime projection.
         params.external_capabilities.retain(|cap| {
@@ -1143,6 +1178,7 @@ impl ServerContext {
         )?;
 
         let result = InitializeResult {
+            bound_cdhash,
             protocol_version: PROTOCOL_VERSION,
             server: ServerInfo {
                 name: "peer-core".into(),
@@ -1820,6 +1856,19 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_peer(engine, reader, writer, None).await
+}
+
+pub(crate) async fn serve_peer<R, W>(
+    engine: Arc<CoreEngine>,
+    reader: R,
+    writer: W,
+    pid: Option<u32>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let mut line_reader = BoundedLineReader::new(reader);
     let writer_handle = FrameWriterHandle::spawn(writer);
     let client_writer = writer_handle.writer();
@@ -1986,10 +2035,17 @@ where
             // Request with valid `"id"`.
             Some(Some(id)) => match method {
                 "core.initialize" => {
-                    let response = format_reply(id, context.initialize(params));
+                    let response = format_reply(id, context.initialize(params, pid));
                     if let Err(write_err) = client_writer.send_value(&response).await {
                         break Err(write_err);
                     }
+                }
+                "core.rebindBundle" if engine.hub.is_client_initialized(client_id) => {
+                    let result = serde_json::from_value(params)
+                        .map_err(|_| RpcError::invalid_params("Invalid bundle"))
+                        .and_then(|bundle| context.authenticate_bundle(bundle, pid))
+                        .map(|h| json!({"boundCdhash":h}));
+                    client_writer.send_value(&format_reply(id, result)).await?;
                 }
                 "core.shutdown" => match context.begin_shutdown(&params) {
                     Ok((val, will_stop)) => {

@@ -336,7 +336,12 @@ impl WorkerTransport<'_> {
                             }
                             observe(ClaudeObservation::Text(streamed));
                         } else if let Some(text) = result {
-                            observe(ClaudeObservation::Text(text));
+                            // Worker/verifier observers already received partial text.
+                            // A repeated final JSON document would be ambiguous.
+                            let suffix = text.strip_prefix(&streamed).unwrap_or(&text);
+                            if !suffix.is_empty() {
+                                observe(ClaudeObservation::Text(suffix.to_owned()));
+                            }
                         }
                         return Ok(if success {
                             WorkerCompletion::Completed
@@ -349,6 +354,12 @@ impl WorkerTransport<'_> {
                             return Err("task_turn_reply_too_large");
                         }
                         streamed.push_str(&text);
+                    }
+                    ClaudeObservation::Text(text) => {
+                        if streamed.len().saturating_add(text.len()) <= 65536 {
+                            streamed.push_str(&text);
+                        }
+                        observe(ClaudeObservation::Text(text));
                     }
                     ClaudeObservation::Approval(request) => {
                         bridge

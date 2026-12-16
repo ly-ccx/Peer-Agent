@@ -239,3 +239,24 @@ async fn aborting_the_caller_cleans_up_the_native_child() {
     fs::write(root.path().join("mode"), "good").unwrap();
     client.ping(&CancellationToken::new()).await.unwrap();
 }
+
+#[tokio::test]
+async fn rejects_directory_and_non_executable_or_linked_helpers_before_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("helper");
+    let client = HelperClient::new(&path, root.path(), Duration::from_secs(1)).unwrap();
+    let cancel = CancellationToken::new();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(client.ping(&cancel).await, Err(CredentialError::Denied));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::remove_dir(&path).unwrap();
+        symlink(env!("CARGO_BIN_EXE_helper-test-fixture"), &path).unwrap();
+        assert_eq!(client.ping(&cancel).await, Err(CredentialError::Denied));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "inert").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(client.ping(&cancel).await, Err(CredentialError::Denied));
+    }
+}

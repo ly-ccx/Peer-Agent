@@ -2,10 +2,15 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyTool, args, command, engine, flag, isWorker, record, replyFor, reportBody, runMatterControl, send, toolRequest } from './fixture-io.mjs';
+import { trace, applyTool, args, command, engine, flag, isWorker, record, replyFor, reportBody, runMatterControl, send, toolRequest } from './fixture-io.mjs';
+
+function expired(id) {
+  const file = join(dirname(trace), 'expired-session');
+  return id && (id.endsWith('dead') || (existsSync(file) && readFileSync(file, 'utf8') === id));
+}
 
 const versions = { acp: 'gate-acp v2.4.5', 'acp-text': 'gate-acp v2.4.5', codex: 'codex-cli 0.175.0', claude: '2.1.335 (Claude Code)' };
 const names = { acp: 'gate-acp-model', 'acp-text': 'gate-acp-model', codex: 'gate-codex-model', claude: 'gate-claude-model' };
@@ -67,7 +72,7 @@ async function acp() {
       case 'session/load':
       case 'session/resume':
         record({ resume: p.sessionId });
-        if (p.sessionId.endsWith('dead')) {
+        if (expired(p.sessionId)) {
           error(frame, -32002, 'Session not found');
           break;
         }
@@ -97,7 +102,7 @@ async function acp() {
         assert.equal(p.sessionId, session);
         const text = p.prompt.find(block => block.type === 'text').text;
         const images = p.prompt.filter(block => block.type === 'image').map(block => Buffer.from(block.data, 'base64'));
-        record({ command: command(text), session, level, worker: isWorker() });
+        record({ command: command(text), session, level, worker: isWorker(), receipt: text.startsWith('Write a concise final receipt') });
         update('agent_thought_chunk', { content: { type: 'text', text: 'Inspecting the fixture input.' } });
         update('usage_update', { used: 10, size: 1000 });
         if (command(text) === 'stop' || (isWorker() && text.includes('GATE_CRASH_WORKER'))) {
@@ -135,11 +140,16 @@ async function acp() {
             content: [{ type: 'content', content: { type: 'text', text: result } }] });
           if (worker) {
             assert.equal(allowed, true, 'The worker must receive an actual edit grant');
+            for (const argv of [['add', '--', 'report.md'], ['-c', 'commit.gpgsign=false', 'commit', '-m', 'Fixture report']]) {
+              execFileSync('/usr/bin/git', argv, { stdio: 'pipe' });
+            }
             record({ report: path, cwd: process.cwd() });
             result = await runMatterControl(port?.url, port?.headers?.[0].value, text);
           }
         } else {
-          result = await runMatterControl(port?.url, port?.headers?.[0].value, text) ?? replyFor(text, images);
+          result = text.startsWith('Write a concise final receipt')
+            ? JSON.stringify({reply:'Gate Worker report received.'})
+            : await runMatterControl(port?.url, port?.headers?.[0].value, text) ?? replyFor(text, images);
         }
         textDelta(result);
         await delay(40);
@@ -173,7 +183,7 @@ async function codex() {
         break;
       case 'thread/resume':
         record({ resume: p.threadId });
-        if (p.threadId.endsWith('dead')) {
+        if (expired(p.threadId)) {
           error(frame, -32600, 'no rollout found for thread id ' + p.threadId);
           break;
         }
@@ -197,7 +207,7 @@ async function codex() {
         if (command(text) === 'unauthorized') {
           event('turn/completed', { turn: { id: turnId, status: 'failed',
             error: { message: 'HTTP 401', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } } } });
-          break;
+          process.exit(0);
         }
         event('item/reasoning/summaryTextDelta', { itemId: 'reason', summaryIndex: 0, delta: 'Gate thought' });
         event('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 4, outputTokens: 3, totalTokens: 7 },
@@ -252,7 +262,7 @@ async function claude() {
     response: { models: [{ value: model, supportsVision: true, supportedEffortLevels: levels }] } } });
   const frame = await next();
   if (!frame) return;
-  if (resume?.endsWith('dead')) {
+  if (expired(resume)) {
     record({ resume });
     event('result', { subtype: 'error_during_execution', is_error: true, errors: ['No conversation found'] });
     return;
@@ -274,7 +284,7 @@ async function claude() {
   }
   if (command(text) === 'unauthorized') {
     event('result', { subtype: 'error_during_execution', is_error: true, errors: ['HTTP 401 Unauthorized'] });
-    await next();
+    process.exit(0);
     return;
   }
   const request = verifying ? toolRequest('[gate:tool-read] ' + join(process.cwd(), 'report.md')) : toolRequest(text);
@@ -299,6 +309,7 @@ async function claude() {
     if (verifying) {
       const passed = allowed && result === reportBody.trim();
       const refs = JSON.parse(text.match(/Known Worker Evidence Refs: (\[[^\n]*\])/)[1]);
+      assert.ok(passed, 'The independent verifier must read the complete worktree report');
       result = JSON.stringify({ passed, failedCriteria: [], missingEvidence: [],
         risks: [], evidenceRefs: passed ? (refs.length ? refs.slice(0, 1) : ['tool-result://' + tool.id]) : [],
         summary: passed ? 'Observed worktree report in independent verifier.' : 'Could not read the worktree report.' });
@@ -309,7 +320,7 @@ async function claude() {
     result = await runMatterControl(url, 'Bearer ' + process.env.PEER_CONTROL_MCP_TOKEN, text) ?? replyFor(text, images);
   }
   event('stream_event', { event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: result } } });
-  event('assistant', { message: { id: 'gate-message', content: [{ type: 'text', text: result }] } });
+  event('assistant', { message: { id: 'msg-gate', content: [{ type: 'text', text: result }] } });
   await delay(40);
   event('result', { subtype: 'success', is_error: false, result, uuid: randomUUID(),
     usage: { input_tokens: 7, output_tokens: 3, cache_read_input_tokens: 2 }, total_cost_usd: 0.001 });

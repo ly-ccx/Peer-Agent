@@ -35,7 +35,7 @@ async function selectReplyBody(page, reply) {
 }
 
 /** Production reply rendering and callbacks; no model, tool or Evidence claims. */
-export async function checkBotShellReply({ app, page, until, report, captureDirectory, workspaceId }) {
+export async function checkBotShellReply({ app, page, until, report, captureDirectory, workspaceId, openLiveBot }) {
   const checks = report.replyInteraction = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, reply);
@@ -237,18 +237,35 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   await cancel.press('Enter'); await composerQuote.waitFor({ state: 'detached' });
   assert.equal(await composer.inputValue(), '保留我的草稿');
   await composer.fill('');
-  // Submit a real explicit quote through the existing composer and durable IPC.
-  await selectReplyBody(page, reply);
+  // Seeded history is read-only. Quote a real v10 reply on the registered logical chat.
+  const live = await openLiveBot();
+  await page.locator('.bot-thread[aria-busy="false"]').waitFor();
+  const submit = async text => {
+    await composer.fill(text);
+    await until(() => page.evaluate(async ({ workspaceId, text }) => {
+      const draft = await window.peerAgent.projectAgentReadInputDraft({ workspaceId, surface: 'desktop' });
+      return draft?.ok && draft.snapshot.draft.text === text && draft.snapshot.pending.length === 0;
+    }, { workspaceId: live.workspaceId, text }), Boolean);
+    await composer.press('Enter');
+  };
+  await submit('RC_QUOTE_SOURCE');
+  const liveReply = page.locator('article[data-kind="agent_reply"]').filter({
+    has: page.getByText('RC scripted reply: RC_QUOTE_SOURCE', { exact: true }),
+  });
+  await liveReply.waitFor();
+  const sourceId = await liveReply.getAttribute('id');
+  assert.ok(sourceId);
+  const liveSelection = await selectReplyBody(page, liveReply);
   await page.locator('.bot-selection-quote').click();
   const explicitText = '针对这段原文补充说明';
-  await composer.fill(explicitText); await composer.press('Enter');
+  await submit(explicitText);
   await composerQuote.waitFor({ state: 'detached' });
   const explicit = page.locator('.bot-user').filter({ has: page.getByText(explicitText, { exact: true }) });
   const explicitQuote = explicit.locator('.bot-user-quote');
   await explicitQuote.waitFor();
-  assert.equal(await explicitQuote.locator('.bot-reply-bar-label').textContent(), 'project-000');
-  assert.equal(await explicitQuote.locator('.bot-reply-bar-excerpt').textContent(), selectedPreview);
-  assert.ok((await explicitQuote.getAttribute('title')).endsWith(selected));
+  assert.equal(await explicitQuote.locator('.bot-reply-bar-label').textContent(), 'Wave Five');
+  assert.equal(await explicitQuote.locator('.bot-reply-bar-excerpt').textContent(), liveSelection);
+  assert.ok((await explicitQuote.getAttribute('title')).endsWith(liveSelection));
   assert.notEqual(await explicitQuote.evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
   assert.equal(await explicitQuote.evaluate(node => getComputedStyle(node).borderInlineStartWidth), '0px');
   assert.equal(await page.locator('.bot-convo').evaluate(node => node.scrollWidth <= node.clientWidth), true);
@@ -259,7 +276,7 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
     .getByText(`RC scripted reply: ${explicitText}`, { exact: true }).waitFor();
   await page.setViewportSize({ width: 1280, height: 780 });
   await explicit.scrollIntoViewIfNeeded();
-  await openReplyDetails(page, reply);
+  await openReplyDetails(page, liveReply);
   await assertQuoteInsideColumn(explicitQuote);
   await closeReplyDetails(page);
   for (const theme of ['dark', 'light']) {
@@ -274,7 +291,7 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
     for (const key of ['theme', 'palette']) if (original[key] === undefined) delete document.documentElement.dataset[key]; else document.documentElement.dataset[key] = original[key];
   }, originalTheme);
   await explicitQuote.press('Enter');
-  await page.locator('#bot-msg-rc-message-9999.is-anchored').waitFor();
+  await page.locator(`[id="${sourceId}"].is-anchored`).waitFor();
   await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
   if (originalViewport) await page.setViewportSize(originalViewport);
   checks.push('selected quote shows its actual source, fits a 760px viewport and cancels by keyboard without losing the draft');

@@ -22,6 +22,11 @@ export async function startProvider() {
         .findLast(message => message.role === 'tool');
       const sentTool = Boolean(toolReply);
       observations.push({ command, sentTool, effort: body.reasoning_effort });
+      if (command === 'peer-unauthorized') {
+        response.writeHead(401, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'RAW_AUTH_ERROR Authorization: synthetic-gate-provider-key' } }));
+        return;
+      }
       if (command === 'fail-once') {
         response.writeHead(400, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({ error: { message: 'Controlled invalid model request', code: 'invalid_request_error' } }));
@@ -33,6 +38,10 @@ export async function startProvider() {
           id: 'gate-completion', choices: [{ index: 0, delta, finish_reason: finish }], usage,
         }) + '\n\n');
       };
+      if (command === 'stop') {
+        chunk({role:'assistant', content:'Gate stream is active'}, null);
+        return;
+      }
       if (command === 'peer-tool' && !sentTool) {
         const tool = body.tools.find(tool => /^(?:read_file|read_files|read)$/.test(tool.function.name));
         assert.ok(tool, 'Peer file reader missing from the real runtime projection');
