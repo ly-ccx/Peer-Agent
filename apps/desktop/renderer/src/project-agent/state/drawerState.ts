@@ -6,8 +6,8 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { MatterRun, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
-import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import type { MatterGit, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding, worktreeGateReason } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
 import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
@@ -68,6 +68,7 @@ export interface DrawerSession {
   readonly sourceRevision?: string;
   readonly observationRevision?: string;
   readonly verification?: SessionVerificationDetail;
+  readonly verificationV2?: VerificationV2;
   readonly verificationActive?: boolean;
   readonly verificationProgress?: VerificationProgress;
   readonly coordination?: CoordinationSessionFacts;
@@ -266,6 +267,62 @@ export function isVerificationFailed(session: TaskStatusFacts): boolean {
     || (session.status === 'result_ready' && session.followUp?.reason === 'verification_failed');
 }
 
+export function deterministicGateBlockedCode(
+  verificationV2?: VerificationV2,
+  git?: MatterGit | null,
+): string | undefined {
+  const gate = verificationV2?.deterministic_gate;
+  if (gate?.state !== 'blocked') return undefined;
+  const raw = gate.codes?.[0];
+  if (!raw) return 'blocked';
+  return worktreeGateReason(raw, git) ?? raw;
+}
+
+export function formatDeterministicGateFact(code: string, isZh: boolean): string {
+  const zh: Record<string, string> = {
+    dirty_worktree: '工作树有未提交改动',
+    no_code_changes: '本次未产生代码提交',
+    invalid_or_dirty_commit: '提交记录异常或工作树未清理',
+    invalid_worktree_binding: '托管工作树绑定异常',
+    invalid_report: '报告未完整保存',
+    commit_mismatch: '声明提交与工作树不一致',
+    host_diff_mismatch: '代码差异与提交不一致',
+    baseline_mismatch: '工作树基线不一致',
+    upgrade_required: '只读任务无法交付代码改动',
+    unexpected_changes: '调研工作树出现未预期改动',
+  };
+  const en: Record<string, string> = {
+    dirty_worktree: 'Worktree has uncommitted changes',
+    no_code_changes: 'No code commit created',
+    invalid_or_dirty_commit: 'Invalid commit or dirty worktree',
+    invalid_worktree_binding: 'Managed worktree binding invalid',
+    invalid_report: 'Report missing or incomplete',
+    commit_mismatch: 'Declared commit does not match HEAD',
+    host_diff_mismatch: 'Host diff does not match commit',
+    baseline_mismatch: 'Worktree baseline mismatch',
+    upgrade_required: 'Read-only task cannot deliver code',
+    unexpected_changes: 'Unexpected changes in research worktree',
+  };
+  return (isZh ? zh[code] : en[code]) ?? (isZh ? '交付事实待确认' : 'Delivery facts need attention');
+}
+
+/**
+ * Only sessions that genuinely ran an independent LLM verifier (and were not blocked
+ * by objective L1 worktree/report facts) may expose the "Re-verify (n/3)" action.
+ */
+export function canReverifySession(
+  session: Pick<DrawerSession, 'status' | 'followUp' | 'verification' | 'verificationV2'>,
+  verificationV2?: VerificationV2,
+): boolean {
+  const v2 = verificationV2 ?? session.verificationV2;
+  if (v2?.deterministic_gate?.state === 'blocked') return false;
+  if (!isVerificationFailed(session)) return false;
+  const attempts = session.verification?.reviewAttempts.length ?? 0;
+  if (attempts >= 3) return false;
+  const semantic = v2?.semantic_verification?.state;
+  return attempts > 0 || semantic === 'rejected' || semantic === 'infra_unavailable';
+}
+
 export function isActivelyVerifying(session: TaskStatusFacts): boolean {
   // The desktop session and lightweight directory projections can omit the boolean.
   // Their canonical lifecycle status already encodes active verification.
@@ -308,8 +365,9 @@ export function isStalledRunningStatusLabel(status: string, statusLabel?: string
 }
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
-  fallback?: string, parentActive = false): string {
+  fallback?: string, parentActive = false, verificationV2?: VerificationV2, matterGit?: MatterGit | null): string {
   const known = WORK_SESSION_STATUSES.find(status => status === session.status);
+  const blockedCode = deterministicGateBlockedCode(verificationV2 ?? session.verificationV2, matterGit);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
   if (session.blockedReason && session.coordinationWakeFailure && !parentActive) {
     const { code, retryAtMs } = session.coordinationWakeFailure;
@@ -320,6 +378,7 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   }
   if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason, parentActive);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
+  if (blockedCode) return formatDeterministicGateFact(blockedCode, i18n.locale.startsWith('zh'));
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
   if (session.status === 'blocked') return i18n.t('projectAgent.lineage.blocked');
@@ -407,6 +466,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ? record.report as Record<string, unknown>
     : {};
   const verification = readVerification(report.verification, sessionId);
+  const verificationV2 = readVerificationV2(record.verificationV2);
   const progress = record.verificationProgress as VerificationProgress | undefined;
   const validProgress = progress && typeof progress.continuationId === 'string'
     && Number.isSafeInteger(progress.observationCount) && progress.observationCount >= 0
@@ -430,6 +490,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     sourceRevision: readString(record.sourceRevision),
     observationRevision: readString(record.observationRevision),
     ...(verification ? { verification } : {}),
+    ...(verificationV2 ? { verificationV2 } : {}),
     ...(typeof record.verificationActive === 'boolean' ? { verificationActive: record.verificationActive } : {}),
     ...(validProgress ? { verificationProgress: progress } : {}),
     ...(readFollowUpProjection(record.followUp) ? { followUp: readFollowUpProjection(record.followUp) } : {}),
@@ -603,6 +664,39 @@ function readSessionFailure(
   }
   const fallback = readString(originError);
   return fallback ? { code: fallback } : undefined;
+}
+
+function readVerificationV2(value: unknown): VerificationV2 | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as Record<string, unknown>;
+  const gate = row.deterministic_gate;
+  if (!gate || typeof gate !== 'object') return undefined;
+  const gateRecord = gate as Record<string, unknown>;
+  const state = gateRecord.state;
+  if (state !== 'passed' && state !== 'pending' && state !== 'blocked') return undefined;
+  const codes = state === 'blocked'
+    ? (Array.isArray(gateRecord.codes) ? gateRecord.codes.filter((c): c is string => typeof c === 'string' && c.trim() !== '') : [])
+    : undefined;
+  const deterministic_gate: VerificationV2['deterministic_gate'] = state === 'blocked'
+    ? { state: 'blocked', codes: codes ?? [] }
+    : { state };
+  const semRaw = row.semantic_verification;
+  let semantic_verification: VerificationV2['semantic_verification'] = null;
+  if (semRaw && typeof semRaw === 'object') {
+    const sem = semRaw as Record<string, unknown>;
+    if (sem.state === 'passed' || sem.state === 'rejected' || sem.state === 'infra_unavailable' || sem.state === 'skipped') {
+      semantic_verification = sem as VerificationV2['semantic_verification'];
+    }
+  }
+  const execStatus = typeof row.execution_status === 'string' ? row.execution_status : 'completed';
+  const validity = typeof row.delivery_validity === 'string' ? row.delivery_validity : 'valid';
+  return {
+    revision: typeof row.revision === 'string' ? row.revision : '',
+    execution_status: execStatus as VerificationV2['execution_status'],
+    delivery_validity: validity as VerificationV2['delivery_validity'],
+    deterministic_gate,
+    semantic_verification,
+  };
 }
 
 function readVerification(value: unknown, sessionId: string): SessionVerificationDetail | undefined {

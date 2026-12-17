@@ -338,6 +338,37 @@ test('task status distinguishes live verification, pending reports, failures and
     assert.ok(session);
     assert.equal(formatDrawerSessionStatus(session, i18n), label);
   }
+
+  const dirtyBlocked = readDrawerSession({
+    sessionId: 'dirty',
+    status: 'result_ready',
+    followUp: { ...awaitingReport, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'r1',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  });
+  assert.ok(dirtyBlocked);
+  assert.equal(formatDrawerSessionStatus(dirtyBlocked, i18n), '工作树有未提交改动');
+  assert.equal(formatDrawerSessionStatus(dirtyBlocked, createI18n('en-US')), 'Worktree has uncommitted changes');
+
+  const noCommitBlocked = readDrawerSession({
+    sessionId: 'empty',
+    status: 'result_ready',
+    followUp: { ...awaitingReport, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'r2',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['no_code_changes'] },
+      semantic_verification: null,
+    },
+  });
+  assert.ok(noCommitBlocked);
+  assert.equal(formatDrawerSessionStatus(noCommitBlocked, i18n), '本次未产生代码提交');
 });
 
 test('working plan accepts bounded host facts and normalizes nullable optional fields', () => {

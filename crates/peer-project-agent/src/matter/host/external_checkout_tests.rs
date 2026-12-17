@@ -200,6 +200,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                     "instruction":"write the fixture", "doneMeans":["Fixture file exists"],
                     "specBody":"Offline worktree test", "workspaceMode":"worktree",
                     "isolation":"worktree", "baseRef":"refs/heads/main",
+                    "requireIndependentVerifier":true,
                     "subgoalId":operation,"operationId":operation, "runtimeSpec":{"instanceId":select_from(operation)},
                 }),
             )

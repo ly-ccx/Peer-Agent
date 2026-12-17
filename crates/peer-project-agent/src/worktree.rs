@@ -568,29 +568,6 @@ fn verify_worktree(
         && run_git(&canonical, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok()
 }
 
-/// In-place reports cannot establish ownership of a patch. Reject observed checkout changes.
-pub(crate) fn report_checkout(binding: &Value, frozen: &Value) -> Result<String, &'static str> {
-    use peer_protocol::verification::worktree_gate::*;
-    if let Some(root) = binding["executionRoot"].as_str().map(Path::new)
-        && root
-            .join(".git")
-            .try_exists()
-            .map_err(|_| INVALID_BINDING)?
-    {
-        let head = resolve_commit(root, "HEAD").ok_or(INVALID_BINDING)?;
-        if frozen["base_ref"]
-            .as_str()
-            .or_else(|| binding["baselineCommit"].as_str())
-            .is_some_and(|base| base != head)
-            || !local_checkout_git(root, &["status", "--porcelain", "--untracked-files=all"])
-                .map_err(|_| INVALID_BINDING)?
-                .is_empty()
-        {
-            return Err(DIRTY_WORKTREE);
-        }
-    }
-    Err(NO_CODE_CHANGES)
-}
 /// Capture L1 identity without rendering the binary patch. The independent
 /// review and merge paths still require the full registered checkout snapshot.
 pub(crate) fn candidate_gate_head(binding: &Value) -> Result<String, &'static str> {

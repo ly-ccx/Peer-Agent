@@ -530,7 +530,7 @@ test('saved report and exhausted finalization are visible before a bot reply', (
     },
   });
   assert.match(markup, /未产生代码提交.*验收唤醒异常.*重试收尾.*完整报告/s);
-  assert.doesNotMatch(markup, /no_code_changes|model_timeout|verification_failed/);
+  assert.doesNotMatch(markup, /no_code_changes|model_timeout|verification_failed|核验未通过：/);
 });
 
 test('tool-only streaming shows elapsed time and a normal delivered report has no recovery bar', () => {

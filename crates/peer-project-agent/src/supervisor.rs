@@ -3145,9 +3145,6 @@ impl SessionSupervisor {
                 origin["requireIndependentVerifier"] = true.into();
             }
         }
-        if external {
-            origin["requireIndependentVerifier"] = true.into();
-        }
         if let Some(dispatch) = dispatch.as_ref() {
             if !blocked {
                 origin["phase"] = json!("coordination_dispatch_pending");
@@ -4949,13 +4946,19 @@ impl SessionSupervisor {
                     // A failed mechanical check keeps its repair path; nothing else
                     // claims an independent verdict that was never requested.
                     updated["delegationOrigin"]["independentVerifier"] = json!("not_required");
-                    if updated["verificationV2"].is_object()
-                        && updated["delegationOrigin"]["readOnly"] == true
-                    {
+                    if updated["verificationV2"].is_object() {
+                        let reason = if updated["delegationOrigin"]["readOnly"] == true {
+                            "read_only_web_evidence"
+                        } else {
+                            "owner_review_direct"
+                        };
                         updated["verificationV2"]["semantic_verification"] =
-                            json!({"state":"skipped","reason":"read_only_web_evidence"});
+                            json!({"state":"skipped","reason":reason});
                     }
-                } else if gate_passed && updated["verificationV2"].is_object() {
+                } else if gate_passed
+                    && !verifier_not_required
+                    && updated["verificationV2"].is_object()
+                {
                     updated["verificationReport"] = json!({"error":"MODEL_UNAVAILABLE"});
                     updated["delegationOrigin"]["independentVerifier"] = json!("infra_unavailable");
                     updated["verificationV2"]["semantic_verification"] =

@@ -384,10 +384,75 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(verifying, /data-icon="stop"><\/svg><span>停止<\/span>/);
   assert.doesNotMatch(verifying, /撤回任务/);
 
-  const failed = renderWorkspace({ status: 'result_ready', followUp: { ...followUp, reason: 'verification_failed' } });
-  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">核对未通过/);
-  assert.match(failed, /重新核验/);
-  assert.doesNotMatch(failed, /motion-spin|待汇报/);
+  const failedWithL2 = renderWorkspace({
+    status: 'result_ready',
+    followUp: { ...followUp, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-1',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'passed' },
+      semantic_verification: { state: 'rejected', failed_criteria: ['test'], missing_evidence: [], summary: 'Test failed', risks: [] },
+    },
+  });
+  assert.match(failedWithL2, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">核对未通过/);
+  assert.match(failedWithL2, /重新核验 \(1\/3\)/);
+  assert.doesNotMatch(failedWithL2, /motion-spin|待汇报/);
+
+  const dirtyWorktreeBlocked = renderWorkspace({
+    status: 'result_ready',
+    cancelable: true,
+    followUp: { ...followUp, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-dirty',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  });
+  assert.match(dirtyWorktreeBlocked, /data-tone="warn"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">工作树有未提交改动<\/span>/);
+  assert.match(dirtyWorktreeBlocked, /关闭任务/);
+  assert.match(dirtyWorktreeBlocked, /起草重跑请求/);
+  assert.doesNotMatch(dirtyWorktreeBlocked, /重新核验|Re-verify|核对未通过/);
+
+  const noCommitBlocked = renderWorkspace({
+    status: 'result_ready',
+    cancelable: true,
+    followUp: { ...followUp, reason: 'verification_failed' },
+  }, 'zh-CN', {
+    sessionId: 'task',
+    verificationV2: {
+      revision: 'rev-empty',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['no_code_changes'] },
+      semantic_verification: null,
+    },
+  });
+  assert.match(noCommitBlocked, /bot-tb-status-text">本次未产生代码提交<\/span>/);
+  assert.match(noCommitBlocked, /起草重跑请求/);
+  assert.doesNotMatch(noCommitBlocked, /重新核验|Re-verify/);
+
+  const cleanResearchDelivered = renderWorkspace({
+    status: 'result_ready',
+    resultRevision: 'rev-research',
+    followUp,
+    verificationV2: {
+      revision: 'rev-research',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'passed' },
+      semantic_verification: { state: 'skipped', reason: 'read_only_web_evidence' },
+    },
+  }, 'zh-CN', {
+    sessionId: 'task',
+    resultRevision: 'rev-research',
+    finalizationState: { kind: 'completed', summary: '已汇报调研结论', replyMessageId: 'msg-1' },
+  });
+  assert.match(cleanResearchDelivered, /data-tone="good"[^>]*><svg data-icon="check"><\/svg><\/span><span class="bot-tb-status-text">已汇报，待确认<\/span>/);
+  assert.match(cleanResearchDelivered, /引用回对话.*起草重跑请求/);
+  assert.doesNotMatch(cleanResearchDelivered, /核对未通过|重新核验/);
 
   const streaming = renderWorkspace({ status: 'running', workerPhase: { phase: 'streaming', chars: 1200, elapsedMs: 3200 } });
   assert.match(streaming, /role="status">正在生成回复与报告…<span>已接收 1,200 字 · 3s<\/span>/);
