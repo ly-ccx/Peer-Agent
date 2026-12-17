@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptSnapshot, readSnapshot } from './projectionSnapshot.ts';
+import { quarantineMessage, acceptSnapshot, readSnapshot } from './projectionSnapshot.ts';
 import type { ReadProjectionV1Response as Snapshot } from '@peer-agent/protocol';
 
 const scope = {workspaceId:'w',botId:'b',logicalConversationId:'L'};
@@ -24,4 +24,17 @@ test('unknown diagnostics preserve the failed turn without exposing arbitrary te
   const incoming = {...base, attempts: [{...base.attempts[0], failure: {causeCode:'NEW', stderr:'/private'}}]} as unknown as Snapshot;
   const value = await readSnapshot(scope,'zh',async () => incoming,()=>true);
   assert.deepEqual(value,base);
+});
+
+test('quarantine copy only renders localized, closed reasons', () => {
+  for (const locale of ['zh', 'en'] as const) {
+    const known = quarantineMessage('legacy_unknown', locale);
+    const fallback = quarantineMessage(undefined, locale);
+    assert.notEqual(known, fallback);
+    for (const raw of ['["/private/tmp/profile.json"]', 'future_code', '未验证内容']) {
+      assert.equal(quarantineMessage(raw, locale), fallback);
+    }
+    assert.match(known, locale === 'zh' ? /历史记录/ : /History/);
+    assert.doesNotMatch(known + fallback, /[_/]/);
+  }
 });

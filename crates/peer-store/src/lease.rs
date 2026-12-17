@@ -158,8 +158,10 @@ thread_local! {
 
 fn temporary(directory: &Path, value: &Value) -> Result<NamedTempFile, StoreError> {
     let mut file = NamedTempFile::new_in(directory).map_err(|_| StoreError::ReadFailed)?;
-    serde_json::to_writer(file.as_file_mut(), value).map_err(|_| StoreError::ReadFailed)?;
-    file.write_all(b"\n").map_err(|_| StoreError::ReadFailed)?;
+    // Publish the same newline-terminated record without a syscall per JSON token.
+    let mut bytes = serde_json::to_vec(value).map_err(|_| StoreError::ReadFailed)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes).map_err(|_| StoreError::ReadFailed)?;
     file.as_file()
         .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
@@ -342,7 +344,8 @@ impl LeaseToken {
         let current = self.current()?;
         let directory = self.path.parent().ok_or(StoreError::InvalidInput)?;
         let mut next = current.raw;
-        next["heartbeatAt"] = stamp(now)?.into();
+        let heartbeat_at = stamp(now)?;
+        next["heartbeatAt"] = heartbeat_at.clone().into();
         let temp = temporary(directory, &next)?;
         if files::identity(&self.path)?.as_ref() != Some(&current.identity) {
             return Err(StoreError::LeaseOwnershipLost);
@@ -352,7 +355,7 @@ impl LeaseToken {
         temp.persist(&self.path)
             .map_err(|_| StoreError::ReadFailed)?;
         sync_directory(directory)?;
-        self.record.heartbeat_at = stamp(now)?;
+        self.record.heartbeat_at = heartbeat_at;
         Ok(())
     }
     pub fn takeover_requested(&self) -> Result<bool, StoreError> {

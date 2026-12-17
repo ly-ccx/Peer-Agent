@@ -423,7 +423,7 @@ pub fn read(
             "Workspace quarantined, read-only reconciliation",
         );
         a.enabled = false;
-        a.blocked_reason = Some(s.quarantine_reasons.join(", "));
+        a.blocked_reason = Some("legacy_unknown".into());
         actions.push(a)
     }
     let mut items = vec![];

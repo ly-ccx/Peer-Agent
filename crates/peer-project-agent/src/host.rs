@@ -826,6 +826,54 @@ impl NativeProjectHost {
         self.renew_writer(w, now)
     }
 
+    /// Fast path for already-owned, quiescent workspaces. Never admits new work.
+    pub fn heartbeat_idle(
+        &self,
+        workspace: &str,
+        slot: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) -> bool {
+        let Ok(Some(profile)) = self.profiles.read_strict(workspace) else {
+            return false;
+        };
+        if !profile.is_active() {
+            return false;
+        }
+        let Some(bot) = profile.registration_id else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        // renew_idle rejects *any* Matter in the workspace under the writer
+        // transaction. Worker inventory joins those same Matters, so only
+        // classic sessions can add work that this transaction cannot see.
+        if self
+            .supervisor
+            .has_classic_session(workspace, |s| s.status == "queued")
+            || self.has_delivery_work(workspace, now)
+            || !matches!(self.coordination.heartbeat(workspace, now), Ok(true))
+        {
+            return false;
+        }
+        if slot.is_none() {
+            *slot = peer_store::matter::v10::WorkspaceHeartbeat::open(&self.data_home).ok();
+        }
+        let Some(heartbeat) = slot else { return false };
+        match heartbeat.renew_idle(&self.data_home, workspace, &bot, self.host_id(), now) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(_) => {
+                *slot = None;
+                return false;
+            }
+        }
+        if let Some(bus) = self.supervisor.scheduler().existing_bus()
+            && let Some(epoch) = self.lease_epoch(workspace)
+            && bus.heartbeat_holder(workspace, &epoch).is_err()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
     pub fn ensure_lease(&self, workspace_id: &str) -> Result<LeaseStatus, ProjectError> {
         let archived = || {
@@ -1030,8 +1078,12 @@ impl NativeProjectHost {
             .list_sessions(workspace_id)
             .iter()
             .any(|s| s.status == "queued")
-            || self.inbox.has_pending(workspace_id)
+            || self.has_delivery_work(workspace_id, now_ms)
             || MatterService::new(&self.data_home).has_work_at(workspace_id, now_ms)
+    }
+
+    fn has_delivery_work(&self, workspace_id: &str, now_ms: i64) -> bool {
+        self.inbox.has_pending(workspace_id)
             || self
                 .supervisor
                 .has_due_coordination_wakes(workspace_id, now_ms)
@@ -3310,7 +3362,23 @@ impl NativeProjectHost {
         let epoch = self
             .lease_epoch(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        let mut plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        // Worker projections join matters. Without either kind of session
+        // there are no plans to verify or worktrees to reclaim. A stranded
+        // delivery cursor still needs reconciliation independently.
+        let fg = foreground::Foreground::open(self, &profile)?;
+        let has_matters = fg
+            .kernel
+            .has_workspace_matters(workspace_id)
+            .map_err(foreground::error)?;
+        let logical = fg.logical;
+        drop(fg.kernel);
+        let has_sessions =
+            has_matters || self.supervisor.has_classic_session(workspace_id, |_| true);
+        let mut plans = if has_sessions {
+            self.supervisor.workspace_maintenance_plans(workspace_id)
+        } else {
+            Vec::new()
+        };
         report.recovered_verifications =
             self.supervisor
                 .recover_orphan_verifications(workspace_id, &plans, || {
@@ -3319,15 +3387,21 @@ impl NativeProjectHost {
         if report.recovered_verifications > 0 {
             plans = self.supervisor.workspace_maintenance_plans(workspace_id);
         }
-
-        {
-            let conversation_id = &self.logical_main(&profile)?;
-            self.pump_matter_async(workspace_id, Some(conversation_id), cancel)
+        if has_matters {
+            self.pump_matter_async(workspace_id, Some(&logical), cancel)
                 .await;
+        }
+        if has_sessions
+            || !self
+                .inbox
+                .read_cursor_document(workspace_id)
+                .pending_deliveries
+                .is_empty()
+        {
             report.settled_deliveries = self
                 .reconcile_deliveries(
                     workspace_id,
-                    conversation_id,
+                    &logical,
                     parse_iso_ms(at_iso).unwrap_or(0),
                     true,
                     &[],
@@ -3415,7 +3489,8 @@ impl NativeProjectHost {
         }
 
         // 6. Throttled, non-blocking automatic GC sweep for idle terminal worktrees
-        if !cancel.is_cancelled()
+        if has_sessions
+            && !cancel.is_cancelled()
             && !self.workspace_busy(workspace_id)
             && !self.inputs.has_pending(workspace_id)
             && self.holds_lease_generation(workspace_id, &epoch)

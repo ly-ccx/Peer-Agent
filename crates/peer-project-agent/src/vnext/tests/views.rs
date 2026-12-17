@@ -196,12 +196,14 @@ fn vnext_projection_legacy_anchors() {
             logical: &l,
         };
         if broken {
-            assert!(
-                projection(&k, &l)
-                    .actions
-                    .iter()
-                    .any(|a| a.kind == "quarantine" && !a.enabled && a.blocked_reason.is_some())
-            );
+            let snapshot = projection(&k, &l);
+            assert!(snapshot.actions.iter().any(|a| a.kind == "quarantine"
+                && !a.enabled
+                && a.blocked_reason.as_deref() == Some("legacy_unknown")));
+            let encoded = serde_json::to_string(&snapshot).unwrap();
+            for forbidden in ["/", "\\", ".json", "input-queue", "workspace_id", "bot_id"] {
+                assert!(!encoded.contains(forbidden), "{forbidden}");
+            }
             continue;
         }
         let anchor =

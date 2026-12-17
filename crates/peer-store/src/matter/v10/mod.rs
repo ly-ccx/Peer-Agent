@@ -1,5 +1,7 @@
 //! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
+mod heartbeat;
 mod worker_launch;
+pub use heartbeat::WorkspaceHeartbeat;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};

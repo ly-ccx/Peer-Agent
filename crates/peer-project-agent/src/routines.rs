@@ -58,7 +58,7 @@ pub struct ClaimedRoutine {
 pub struct DueRoutines {
     pub jobs: Vec<ClaimedRoutine>,
     pub changed: Vec<(String, u64)>,
-    pub next_check: Duration,
+    pub next_check: Option<Duration>,
 }
 
 impl RoutineService {
@@ -559,7 +559,7 @@ impl RoutineService {
             let mut batch = DueRoutines {
                 jobs: Vec::new(),
                 changed: Vec::new(),
-                next_check: Duration::from_secs(30),
+                next_check: None,
             };
             if tx.setting("globally_paused")? == Some(json!(true)) {
                 return Ok(batch);
@@ -659,7 +659,7 @@ impl RoutineService {
                 tx.put(&entry)?;
             }
             if let Some(next) = tx.next_due(&boundary)? {
-                batch.next_check = delay(now, instant(&next)?);
+                batch.next_check = Some(delay(now, instant(&next)?));
             }
             Ok(batch)
         })

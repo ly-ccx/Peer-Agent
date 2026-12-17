@@ -319,7 +319,7 @@ fn routine_due_window_preserves_ties_next_wake_and_invalid_time_errors() {
     ids.sort();
     let idle = f.service.claim_due(f.now).unwrap();
     assert!(idle.jobs.is_empty());
-    assert_eq!(idle.next_check, std::time::Duration::from_secs(5));
+    assert_eq!(idle.next_check, Some(std::time::Duration::from_secs(5)));
     let first = f.service.claim_due(anchor).unwrap();
     assert_eq!(first.jobs.len(), 1);
     assert_eq!(first.jobs[0].routine.id, ids[0]);
@@ -328,7 +328,7 @@ fn routine_due_window_preserves_ties_next_wake_and_invalid_time_errors() {
         .service
         .claim_due(anchor + TimeDelta::seconds(57))
         .unwrap();
-    assert_eq!(idle.next_check, std::time::Duration::from_secs(3));
+    assert_eq!(idle.next_check, Some(std::time::Duration::from_secs(3)));
 
     let store = RoutineStore::new(f.home.path());
     for bad in ["!invalid-due", "zzz-invalid-future"] {

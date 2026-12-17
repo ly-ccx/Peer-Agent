@@ -1,3 +1,4 @@
+use super::store_wake::StoreWake;
 use super::{MODEL_PREPARATION_TIMEOUT, ProjectHostRuntime};
 use peer_project_agent::{
     TurnEndKind, bot_bus::BotBus, host::IsolatedBotTurn, runner::IsolatedBotContext,
@@ -28,7 +29,8 @@ impl ProjectHostRuntime {
             let mut events = bus.subscribe();
             let mut cursor = bus.store.transaction(|tx| tx.cursor()).unwrap_or_default();
             let mut prune = Instant::now();
-            let mut reconciled = None;
+            let mut watch =
+                StoreWake::new(&runtime.data_home.join("coordination/bot-bus.sqlite-wal"));
             let mut last_heartbeat = None;
             loop {
                 if stop.is_cancelled() {
@@ -87,11 +89,10 @@ impl ProjectHostRuntime {
                 }
                 let mut targets = bus.take_wake_targets(at);
                 // An independent stdio or TUI host cannot signal the daemon in memory.
-                if reconciled.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1)) {
-                    if let Ok(external) = bus.store.transaction(|tx| tx.ready(at)) {
-                        targets.extend(external);
-                    }
-                    reconciled = Some(Instant::now());
+                let ready = bus.store.transaction(|tx| tx.ready(at));
+                let retry = !matches!(&ready, Ok(bots) if bots.is_empty());
+                if let Ok(external) = ready {
+                    targets.extend(external);
                 }
                 if runtime.is_enabled() {
                     targets.sort();
@@ -100,17 +101,29 @@ impl ProjectHostRuntime {
                         runtime.dispatch_bus(&bus, &bot);
                     }
                 }
-                let delay = bus
+                let remaining = Duration::from_secs(6 * 3600).saturating_sub(prune.elapsed());
+                let delay = match bus
                     .store
-                    .transaction(|tx| tx.next_due(at))
-                    .ok()
-                    .flatten()
-                    .map_or(1000, |t| (t - at).clamp(1, 1000));
+                    .transaction(|tx| Ok((tx.next_due(at)?, tx.maintenance_due(at)?)))
+                {
+                    Ok((due, false)) if !retry => due.map_or(remaining, |t| {
+                        Duration::from_millis((t - at).max(1) as u64).min(remaining)
+                    }),
+                    // Outstanding ownership, busy recipients and failed reads still need recovery.
+                    other => Duration::from_millis(
+                        other
+                            .ok()
+                            .and_then(|(due, _)| due)
+                            .map_or(1000, |t| (t - at).clamp(1, 1000))
+                            as u64,
+                    ),
+                };
                 tokio::select! {
                     _=stop.cancelled()=>break,
                     _=bus.wake.notified()=>{},
                     res=events.recv()=>{if channel_closed(res){break}},
-                    _=tokio::time::sleep(Duration::from_millis(delay as u64))=>{}
+                    _=StoreWake::wait(&mut watch,Duration::from_secs(1))=>{},
+                    _=tokio::time::sleep(delay)=>{}
                 }
             }
         });

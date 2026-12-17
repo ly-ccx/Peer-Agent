@@ -49,3 +49,9 @@ export function acceptSnapshot(previous: Snapshot | undefined, next: Snapshot) {
     && (a.state === 'failed' || a.state === 'effect_unknown'));
   return retained.length ? {...next, attempts: [...retained, ...next.attempts]} : next;
 }
+
+export function quarantineMessage(reason: string | undefined, locale: 'zh' | 'en') {
+  if (reason === 'legacy_unknown') return locale === 'zh'
+    ? '部分历史记录尚待核验，工作区已设为只读并暂停派单。' : 'History requires review. This workspace is read-only and dispatch is paused.';
+  return locale === 'zh' ? '工作区暂为只读，已暂停派单。请刷新状态。' : 'This workspace is read-only. Dispatch is paused. Refresh the status.';
+}
