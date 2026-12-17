@@ -620,6 +620,7 @@
 .bot-work-status-dot:is([data-status="attention"], [data-status="review"], [data-status="waiting"]) { --work-status-dot: var(--state-warning); }
 .bot-work-status-dot:is([data-status="running"], [data-status="delivered"]) { --work-status-dot: var(--state-success); }
 .bot-work-status-dot:is([data-status="verification_failed"], [data-status="blocked"], [data-status="failed"], [data-review-phase="review_failed"]) { --work-status-dot: var(--state-danger); }
+.bot-work-status-dot[data-tone="warn"] { --work-status-dot: var(--state-warning); }
 .bot-work-status-dot[data-status="idle"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--graphite-soft); }
 .bot-work-status-dot[data-active="true"] {
   --motion-pulse-floor: 0.72;

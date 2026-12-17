@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
-import { formatDrawerSessionStatus } from '../state/drawerState';
+import { deterministicGateBlockedCode, formatDeterministicGateFact, formatDrawerSessionStatus } from '../state/drawerState';
 import { isActiveMatterStatus, matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
 import { canQuickCancelMatter } from '../matter/collaboration';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
@@ -51,7 +51,8 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   onOpen: (row: WorkPanelRow) => void;
   onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
-  const relative = workPanelRelativeTime(row.timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
+  const isZh = Boolean(i18n.locale?.startsWith('zh'));
+  const relative = workPanelRelativeTime(row.timestamp, now, isZh);
   const status = i18n.t(sessionStatusKey[row.status]);
   const detail = row.session ? formatDrawerSessionStatus(row.session, i18n, row.session.statusLabel || status) : status;
   const signal = row.status === 'attention' || !unread ? null
@@ -62,8 +63,21 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       ? { ...row.target.matter, workSessions: row.target.workSessions }
       : row.target.matter)
     : null;
-  const matterStatus = presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
-  const matterHint = presented?.hintKey ? i18n.t(presented.hintKey) : '';
+  const matterBlockedSession = isMatter && row.target.kind === 'matter'
+    ? row.target.workSessions?.find(session => Boolean(deterministicGateBlockedCode(session.verificationV2)))
+    : undefined;
+  const blockedCode = isMatter
+    ? (presented?.display === 'verification_failed' || row.status === 'verification_failed'
+        ? deterministicGateBlockedCode((matterBlockedSession ?? row.session)?.verificationV2)
+        : undefined)
+    : (row.session && row.status !== 'delivered' && row.status !== 'cancelled'
+        ? deterministicGateBlockedCode(row.session.verificationV2)
+        : undefined);
+  const blockedTone = blockedCode ? (blockedCode === 'invalid_report' ? 'danger' : 'warn') : undefined;
+  const matterStatus = blockedCode
+    ? formatDeterministicGateFact(blockedCode, isZh)
+    : presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
+  const matterHint = blockedCode ? '' : presented?.hintKey ? i18n.t(presented.hintKey) : '';
   const dotStatus = presented?.display ?? row.status;
   const dotActive = isActiveMatterStatus(dotStatus, presented?.reviewPhase);
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
@@ -79,7 +93,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} /><span className="bot-work-panel-row-title-text">{title}</span></span>
-    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
+    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-tone={blockedTone} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
       {matterHint || matterStatus}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
@@ -87,16 +101,16 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   </>;
   if (quickCancel && row.matterNumber !== undefined) {
     return <div className="bot-work-panel-row bot-work-matter-row"
-      data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
+      data-matter-row={row.matterId} data-status={row.status} data-tone={blockedTone} aria-current={selected ? 'true' : undefined}>
       <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
         aria-label={rowLabel} title={tooltip}
         onClick={() => onOpen(row)}>{body}</button>
-      <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
+      <MatterQuickClose number={row.matterNumber} isZh={isZh} onCancel={() => onQuickCancel(row)} />
     </div>;
   }
   return <button type="button" className="bot-work-panel-row"
     data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
-    data-status={row.status} aria-current={selected ? 'true' : undefined}
+    data-status={row.status} data-tone={blockedTone} aria-current={selected ? 'true' : undefined}
     aria-label={rowLabel} title={tooltip}
     onClick={() => onOpen(row)}>{body}</button>;
 }

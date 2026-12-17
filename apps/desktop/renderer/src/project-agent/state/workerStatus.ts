@@ -1,16 +1,33 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
-import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
-import { isActivelyVerifying, isAwaitingBotReport, isVerificationFailed, type TaskStatusFacts } from './drawerState.ts';
+import { WORK_SESSION_STATUSES, type MatterGit } from '@peer-agent/protocol';
+import {
+  deterministicGateBlockedCode,
+  formatDeterministicGateFact,
+  isActivelyVerifying,
+  isAwaitingBotReport,
+  isVerificationFailed,
+  type TaskStatusFacts,
+} from './drawerState.ts';
 
 type WorkerTone = 'warn' | 'danger' | 'active' | 'good' | 'queued' | 'muted' | 'waiting';
 
 export function workerStatus(
   task: TaskStatusFacts,
   i18n: Pick<I18nRuntime, 'locale' | 't'>,
+  matterGit?: MatterGit | null,
 ): { readonly text: string; readonly tone: WorkerTone } {
   const isZh = Boolean(i18n.locale?.startsWith('zh'));
   const { status, followUp } = task;
+  const blockedCode = status !== 'accepted' && status !== 'cancelled' && status !== 'superseded'
+    ? deterministicGateBlockedCode(task.verificationV2, matterGit)
+    : undefined;
+  if (blockedCode) {
+    return {
+      text: formatDeterministicGateFact(blockedCode, isZh),
+      tone: blockedCode === 'invalid_report' ? 'danger' : 'warn',
+    };
+  }
   if (isVerificationFailed(task)) {
     return { text: i18n.t('projectAgent.chat.work.verificationFailed'), tone: 'danger' };
   }

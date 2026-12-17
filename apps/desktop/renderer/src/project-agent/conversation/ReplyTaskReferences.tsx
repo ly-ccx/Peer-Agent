@@ -122,7 +122,10 @@ export function ReplyTaskReferences({ rows, i18n, onOpen }: {
         const title = row.session?.title && row.session.title !== row.id
           ? row.session.title
           : i18n.t('projectAgent.chat.work.related');
-        const status = workerStatus(row.verificationReceipt ? { status: 'verification_failed' } : row.session ?? { status: row.status }, i18n);
+        const statusInput = row.verificationReceipt
+          ? { ...(row.session ?? {}), status: 'verification_failed' as const }
+          : row.session ?? { status: row.status };
+        const status = workerStatus(statusInput, i18n);
         const showDot = status.tone !== 'muted';
         const elapsedSpec = resolveInlineWorkerElapsed(row.session, status.tone);
         if (elapsedSpec?.kind === 'live') {

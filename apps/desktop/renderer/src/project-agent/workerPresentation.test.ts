@@ -55,6 +55,7 @@ const executors = loadComponent<typeof import('./ExecutorIcon')>('./ExecutorIcon
 const ExecutorIcon: typeof Executor = executors.ExecutorIcon;
 const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),
+  CraftedObjectIcon: ({ kind }: { kind: string }) => createElement('svg', { 'data-crafted-kind': kind }),
 };
 const { BotSidebarTasks } = loadComponent<{ BotSidebarTasks: typeof SidebarTree }>('./BotSidebarTasks.tsx', {
   './ExecutorIcon': executors,
@@ -935,4 +936,216 @@ test('inline worker elapsed subscribes to visibleClock only for live rows and ad
   t.mock.timers.tick(750);
   assert.deepEqual(rendered, ['5m38s', '5m39s']);
   stop();
+});
+
+test('workerStatus aligns L1 deterministic worktree facts with warn/danger tones and reserves verificationFailed for L2 rejection', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const blocked = (code: string) => ({
+    revision: `rev-${code}`,
+    execution_status: 'completed' as const,
+    delivery_validity: 'valid' as const,
+    deterministic_gate: { state: 'blocked' as const, codes: [code] },
+    semantic_verification: null,
+  });
+  const followUpFailed = { owner: 'bot' as const, inCurrentList: true, reason: 'verification_failed' as const };
+
+  assert.deepEqual(
+    status.workerStatus({ status: 'result_ready', followUp: followUpFailed, verificationV2: blocked('dirty_worktree') }, zh),
+    { text: '工作树有未提交改动', tone: 'warn' },
+  );
+  assert.deepEqual(
+    status.workerStatus({ status: 'result_ready', followUp: followUpFailed, verificationV2: blocked('dirty_worktree') }, en),
+    { text: 'Worktree has uncommitted changes', tone: 'warn' },
+  );
+
+  assert.deepEqual(
+    status.workerStatus({ status: 'verification_failed', verificationV2: blocked('no_code_changes') }, zh),
+    { text: '本次未产生代码提交', tone: 'warn' },
+  );
+  assert.deepEqual(
+    status.workerStatus({ status: 'verification_failed', verificationV2: blocked('no_code_changes') }, en),
+    { text: 'No code commit created', tone: 'warn' },
+  );
+
+  assert.deepEqual(
+    status.workerStatus({ status: 'verification_failed', verificationV2: blocked('invalid_report') }, zh),
+    { text: '报告未完整保存', tone: 'danger' },
+  );
+  assert.deepEqual(
+    status.workerStatus({ status: 'verification_failed', verificationV2: blocked('invalid_report') }, en),
+    { text: 'Report missing or incomplete', tone: 'danger' },
+  );
+
+  const l2Rejected = {
+    revision: 'rev-l2',
+    execution_status: 'completed' as const,
+    delivery_validity: 'valid' as const,
+    deterministic_gate: { state: 'passed' as const, codes: [] },
+    semantic_verification: {
+      state: 'rejected' as const,
+      failed_criteria: [],
+      missing_evidence: [],
+      summary: 'Tests failed',
+      risks: [],
+    },
+  };
+  assert.deepEqual(
+    status.workerStatus({ status: 'result_ready', followUp: followUpFailed, verificationV2: l2Rejected }, zh),
+    { text: '核对未通过', tone: 'danger' },
+  );
+  assert.deepEqual(
+    status.workerStatus({ status: 'result_ready', followUp: followUpFailed, verificationV2: l2Rejected }, en),
+    { text: 'Verification failed', tone: 'danger' },
+  );
+
+  // Cancelled tasks keep stopped semantics even if historical L1 gate data remains attached.
+  assert.deepEqual(
+    status.workerStatus({ status: 'cancelled', verificationV2: blocked('dirty_worktree') }, zh),
+    { text: '已停止', tone: 'muted' },
+  );
+});
+
+test('ReplyTaskReferences keeps L1 dirty_worktree warn fact and static elapsed even when verificationReceipt is present', () => {
+  const dirtySession = readDrawerSession({
+    sessionId: 'dirty-inline',
+    matterId: 'matter-dirty',
+    followUpEpoch: 0,
+    resultRevision: 'res-1',
+    status: 'result_ready',
+    title: '托管工作树改动检查',
+    spawnedAt: '2026-12-17T10:40:50.000Z',
+    startedAt: '2026-12-17T10:40:55.384Z',
+    endedAt: '2026-12-17T10:40:56.643Z',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-dirty',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  })!;
+  const subSecondSession = readDrawerSession({
+    sessionId: 'dirty-fast',
+    status: 'verification_failed',
+    title: '快速工作树检查',
+    startedAt: '2026-12-17T10:40:55.000Z',
+    endedAt: '2026-12-17T10:40:55.420Z',
+    verificationV2: {
+      revision: 'rev-fast',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  })!;
+  const receipt: protocol.MatterVerificationReceipt = {
+    matterId: 'matter-dirty',
+    number: 2,
+    title: '托管工作树改动检查',
+    sessionId: 'dirty-inline',
+    followUpEpoch: 0,
+    resultRevision: 'res-1',
+    briefRevision: 1,
+    noCodeChanges: false,
+  };
+
+  const html = renderToStaticMarkup(createElement(ReplyTaskReferences, {
+    rows: [
+      { id: dirtySession.sessionId, session: dirtySession, status: 'result_ready', verificationReceipt: receipt },
+      { id: subSecondSession.sessionId, session: subSecondSession, status: 'result_ready' },
+    ],
+    i18n,
+    onOpen() {},
+  }));
+
+  const buttons = [...html.matchAll(/<button\b[^>]*data-session-id="([^"]+)"[^>]*>.*?<\/button>/g)];
+  assert.equal(buttons.length, 2);
+  assert.match(buttons[0]![0], /data-tone="warn"/);
+  assert.ok(buttons[0]![0].includes('工作树有未提交改动'), buttons[0]![0]);
+  assert.match(buttons[0]![0], /<span class="bot-inline-worker-elapsed">1s<\/span>/);
+  assert.ok(!buttons[0]![0].includes('核对未通过'), buttons[0]![0]);
+
+  assert.match(buttons[1]![0], /data-tone="warn"/);
+  assert.ok(buttons[1]![0].includes('工作树有未提交改动'), buttons[1]![0]);
+  assert.match(buttons[1]![0], /<span class="bot-inline-worker-elapsed">&lt;1s<\/span>/);
+  assert.ok(!buttons[1]![0].includes('核对未通过'), buttons[1]![0]);
+});
+
+test('Work Panel matter row and sidebar task show objective dirty_worktree warn fact instead of verificationFailed', () => {
+  const dirtySession = readDrawerSession({
+    sessionId: 'sess-dirty-matter',
+    matterId: 'matter-2',
+    status: 'result_ready',
+    title: '托管工作树改动检查',
+    spawnedAt: '2026-12-17T10:40:50.000Z',
+    startedAt: '2026-12-17T10:40:55.384Z',
+    endedAt: '2026-12-17T10:40:56.643Z',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-dirty',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  })!;
+  const matter: protocol.MatterSummary = {
+    matterId: 'matter-2',
+    number: 2,
+    title: '托管工作树改动检查',
+    status: 'in_progress',
+    lifecycleState: 'in_review',
+    latestRunHostStatus: 'verification_failed',
+    needsYou: false,
+    revision: 2,
+    briefRevision: 1,
+    waitReason: null,
+    cancelReason: null,
+    cancelSettling: false,
+    lastEffectiveChangeAt: '2026-12-17T10:40:56.643Z',
+  };
+  const work = indexBotWork([dirtySession], true);
+  const groups = workPanelState.workPanelGroups({
+    needsYou: [],
+    active: [matter],
+    delivered: [],
+    cancelled: [],
+    needsYouCursor: null,
+    activeCursor: null,
+    deliveredCursor: null,
+    cancelledCursor: null,
+    activeCount: 1,
+    cancelledCount: 0,
+  }, work);
+  assert.equal(groups.doing.length, 1);
+
+  const panelHtml = renderToStaticMarkup(createElement(BotWorkSessionRow, {
+    row: groups.doing[0]!,
+    now: Date.parse('2026-12-17T10:41:00.000Z'),
+    i18n,
+    onOpen() {},
+  }));
+  assert.match(panelHtml, /data-tone="warn"/);
+  assert.ok(panelHtml.includes('#2 托管工作树改动检查'), panelHtml);
+  assert.ok(panelHtml.includes('工作树有未提交改动'), panelHtml);
+  assert.ok(!panelHtml.includes('核对未通过'), panelHtml);
+
+  const botItem = { workspaceId: 'ws', activeSessions: [], activeSessionTotal: 0 } as unknown as BotListItem;
+  const sidebarRows = sidebarActiveSessionsOf(botItem, [dirtySession]);
+  const sidebarHtml = renderToStaticMarkup(createElement(BotSidebarTasks, {
+    workspaceId: 'ws',
+    botName: 'Peer',
+    tasks: sidebarRows.items,
+    total: sidebarRows.total,
+    activeSessionId: null,
+    expandedMore: false,
+    i18n,
+    onOpenTask() {},
+    onToggleMore() {},
+  }));
+  assert.match(sidebarHtml, /data-task-tone="warn"/);
+  assert.ok(sidebarHtml.includes('工作树有未提交改动'), sidebarHtml);
+  assert.ok(!sidebarHtml.includes('核对未通过'), sidebarHtml);
 });
