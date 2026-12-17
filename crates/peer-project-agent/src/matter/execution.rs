@@ -361,13 +361,80 @@ impl MatterService {
             "Follow the registered Matter specification (sha256:{}).",
             artifact.sha256
         );
+        let requested_read_only = args
+            .get("accessMode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m == "read_only")
+            || args
+                .get("workspaceMode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "read_only")
+            || args
+                .get("isolation")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "read_only");
+        let requested_isolation = args
+            .get("workspaceBinding")
+            .and_then(Value::as_str)
+            .and_then(super::contract::Isolation::parse_compat)
+            .or_else(|| {
+                args.get("isolation")
+                    .and_then(Value::as_str)
+                    .and_then(super::contract::Isolation::parse_compat)
+            })
+            .or_else(|| {
+                args.get("workspaceMode")
+                    .and_then(Value::as_str)
+                    .and_then(|m| match m {
+                        "in_place" | "shared_workspace" | "read_only" => {
+                            Some(super::contract::Isolation::None)
+                        }
+                        "git_worktree" => Some(super::contract::Isolation::Worktree),
+                        _ => None,
+                    })
+            })
+            .map(|iso| iso.name().to_owned())
+            .unwrap_or_else(|| {
+                if requested_read_only {
+                    "none".to_owned()
+                } else {
+                    "auto".to_owned()
+                }
+            });
+        let target_repo = args
+            .get("targetRepo")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let base_ref = args
+            .get("baseRef")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let runtime_spec = args.get("runtimeSpec").cloned().map(parse).transpose()?;
+        let admitted_repo = supervisor
+            .admit_matter_dispatch(
+                (&scope, &state.workspace_path),
+                &requested_isolation,
+                requested_read_only,
+                (target_repo.as_deref(), base_ref.as_deref()),
+                runtime_spec.as_ref(),
+            )
+            .map_err(MatterError::RuntimeRejected)?;
+        let effective_isolation = if admitted_repo.is_some() {
+            "worktree".to_owned()
+        } else {
+            "none".to_owned()
+        };
         let request = Dispatch {
             delivery_contract: args
                 .get("deliveryContract")
                 .cloned()
                 .map(parse)
                 .transpose()?,
-            execution_mode: ExecutionMode::Write,
+            execution_mode: if requested_read_only {
+                ExecutionMode::ReadOnlyResearch
+            } else {
+                ExecutionMode::Write
+            },
             instruction,
             resource_tags: vec![],
             required_capabilities: vec![],
@@ -375,21 +442,12 @@ impl MatterService {
             expected_epoch: None,
             review_commit: None,
             require_independent_verifier: false,
-            isolation: Some("worktree".into()),
-            target_repo: None,
-            base_ref: None,
-            runtime_spec: args.get("runtimeSpec").cloned().map(parse).transpose()?,
+            isolation: Some(effective_isolation),
+            target_repo: admitted_repo.or(target_repo),
+            base_ref,
+            runtime_spec,
             handoff: None,
         };
-        supervisor
-            .admit_matter_dispatch(
-                (&scope, &state.workspace_path),
-                "worktree",
-                false,
-                (None, None),
-                request.runtime_spec.as_ref(),
-            )
-            .map_err(MatterError::RuntimeRejected)?;
         let op = Operation {
             scope: &scope,
             id: operation,
@@ -533,36 +591,84 @@ impl MatterService {
         // Preserve the admitted root in the reservation so foreground and
         // restart reconciliation freeze exactly the same successor ceiling.
         let contract = if request.session_id.is_none() {
-            use super::contract::{ContractRequest, ExecutionContract, build_contract};
-            let mut root = ExecutionContract::root(
-                request.execution_mode != ExecutionMode::Write,
-                request.isolation.as_deref().unwrap_or("auto"),
-                op.id,
-            )?;
-            if request.delivery_contract.is_some() {
-                root.delivery_contract = request.delivery_contract;
+            if !state.holds_lease {
+                return Err(MatterError::Rejected("invalid_execution_contract"));
             }
-            root.validate_delivery(request.isolation.as_deref() != Some("none"))?;
-            if !root.read_only
-                && root.delivery() != super::contract::DeliveryContract::ResearchReport
-            {
+            use super::contract::{
+                AccessMode, ContractRequest, DeliveryContract, ExecutionContract, Isolation,
+                TaskKind, WorkspaceBinding, build_contract,
+            };
+            let requested_iso = request
+                .isolation
+                .as_deref()
+                .and_then(Isolation::parse_compat)
+                .map(Isolation::name)
+                .unwrap_or("auto");
+            let read_only = request.execution_mode != ExecutionMode::Write;
+            let mut expects_worktree = false;
+            let mut blocked_multi_repo = false;
+            if !read_only {
                 match supervisor.admit_matter_dispatch(
                     (op.scope, &state.workspace_path),
-                    request.isolation.as_deref().unwrap_or("auto"),
+                    requested_iso,
                     false,
                     (request.target_repo.as_deref(), request.base_ref.as_deref()),
                     request.runtime_spec.as_ref(),
                 ) {
-                    Ok(Some(_)) => {}
+                    Ok(Some(_)) => expects_worktree = true,
                     // Existing multi-repository selection creates a blocked reservation, never a running worker.
-                    Err(error) if error.code == "TARGET_REPO_REQUIRED" => {}
-                    Err(error) => return Err(MatterError::RuntimeRejected(error)),
-                    Ok(None) => {
-                        return Err(MatterError::Rejected(
-                            "delivery_requires_authorized_worktree",
-                        ));
+                    Err(error) if error.code == "TARGET_REPO_REQUIRED" => {
+                        expects_worktree = true;
+                        blocked_multi_repo = true;
                     }
+                    Err(error) => return Err(MatterError::RuntimeRejected(error)),
+                    Ok(None) => expects_worktree = false,
                 }
+            } else {
+                supervisor
+                    .admit_matter_dispatch(
+                        (op.scope, &state.workspace_path),
+                        "none",
+                        true,
+                        (request.target_repo.as_deref(), request.base_ref.as_deref()),
+                        request.runtime_spec.as_ref(),
+                    )
+                    .map_err(MatterError::RuntimeRejected)?;
+            }
+            let workspace_binding = if expects_worktree {
+                WorkspaceBinding::GitWorktree
+            } else {
+                WorkspaceBinding::InPlace
+            };
+            let task_kind = if read_only {
+                TaskKind::Research
+            } else if expects_worktree {
+                TaskKind::Code
+            } else {
+                TaskKind::General
+            };
+            let delivery = request.delivery_contract.unwrap_or(if read_only {
+                DeliveryContract::ResearchReport
+            } else if !expects_worktree {
+                DeliveryContract::ConditionalFix
+            } else {
+                DeliveryContract::CodePatch
+            });
+            let mut root = ExecutionContract::root_orthogonal(
+                task_kind,
+                if read_only {
+                    AccessMode::ReadOnly
+                } else {
+                    AccessMode::WorkspaceWrite
+                },
+                workspace_binding,
+                delivery,
+                op.id,
+            )?;
+            if !blocked_multi_repo {
+                root.validate_delivery(expects_worktree)?;
+            } else {
+                root.validate_delivery(true)?;
             }
             root.capability_ceiling
                 .extend(request.required_capabilities.iter().cloned());
@@ -1570,7 +1676,7 @@ mod tests {
             memory_refs: &[],
         };
         let request = || Dispatch {
-            delivery_contract: Some(peer_protocol::projection::DeliveryContract::ResearchReport),
+            delivery_contract: Some(peer_protocol::projection::DeliveryContract::ConditionalFix),
             execution_mode: ExecutionMode::Write,
             instruction: "Run the checks".into(),
             resource_tags: Vec::new(),
@@ -1756,7 +1862,7 @@ mod tests {
         let pending = dispatch(
             cancel_id,
             "cancel-blocked",
-            json!({"executionMode":"write","instruction":"Update a repo"}),
+            json!({"executionMode":"write","isolation":"worktree","instruction":"Update a repo"}),
         )
         .unwrap();
         let cancelled_session = pending.receipt["run"]["sessionId"].as_str().unwrap();
@@ -1832,7 +1938,7 @@ mod tests {
         let blocked = dispatch(
             id,
             "blocked",
-            json!({"executionMode":"write","instruction":"Update Peer-Agent"}),
+            json!({"executionMode":"write","isolation":"worktree","instruction":"Update Peer-Agent"}),
         )
         .unwrap()
         .receipt;

@@ -262,7 +262,9 @@ impl CapabilityProvider for CodexApprovalBridge {
         let home = home
             .canonicalize()
             .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
-        let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
+        let managed = self.2
+            && (workspace.starts_with(home.join("goal-plans/worktrees"))
+                || workspace == home.join("global-workspace"));
         let (permission, scopes) = match capability {
             COMMAND => {
                 command_cwd(workspace, &args)

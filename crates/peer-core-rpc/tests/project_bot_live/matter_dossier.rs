@@ -2119,7 +2119,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             {
                 return call("item-381-start", "matter_start_run", json!({
                     "matterId":id,"operationId":format!("start-{}",id.as_str().unwrap()),"expectedRevision":matter["revision"],"run":{
-                        "deliveryContract":if scenario == "non-Git" {"research_report"} else {"code_patch"},
+                        "deliveryContract":if scenario == "non-Git" {"conditional_fix"} else {"code_patch"},
                         "executionMode":"write","instruction":if scenario == "non-Git" {"Write the non-Git canary in place."} else {"Fail the source Run without reporting."},
                         "isolation":if scenario == "non-Git" {"none"} else {"worktree"},"requireIndependentVerifier":true,
                         "runtimeSpec":if scenario == "non-Git" {

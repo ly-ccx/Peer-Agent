@@ -46,15 +46,46 @@ impl SessionSupervisor {
             .lease_epoch(workspace)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         let delivery = &plan["deliveryBinding"];
-        if delivery["effectiveIsolation"] != "worktree"
-            || !crate::worktree::verify_binding(delivery)
-        {
-            return Err(ProjectError::code("runtime_worker_worktree_required"));
-        }
-        let cwd = delivery["worktreePath"]
-            .as_str()
-            .map(Path::new)
-            .ok_or_else(|| ProjectError::code("runtime_checkout_unverified"))?;
+        let is_worktree = match delivery["effectiveIsolation"].as_str() {
+            Some("worktree") => true,
+            Some("none") => false,
+            _ => return Err(ProjectError::code("runtime_checkout_unverified")),
+        };
+        let cwd_buf = if is_worktree {
+            if !crate::worktree::verify_binding(delivery) {
+                return Err(ProjectError::code("runtime_checkout_unverified"));
+            }
+            PathBuf::from(
+                delivery["worktreePath"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("runtime_checkout_unverified"))?,
+            )
+        } else {
+            let raw = delivery["executionRoot"]
+                .as_str()
+                .or_else(|| delivery["targetWorkspacePath"].as_str())
+                .ok_or_else(|| ProjectError::code("runtime_checkout_unverified"))?;
+            let canonical = Path::new(raw)
+                .canonicalize()
+                .map_err(|_| ProjectError::code("runtime_checkout_unverified"))?;
+            if !canonical.is_dir()
+                || !self.workspace_binding_current(workspace, &canonical)
+                || !crate::worktree::verify_target(&self.data_home, &canonical, delivery)
+            {
+                return Err(ProjectError::code("runtime_checkout_unverified"));
+            }
+            canonical
+        };
+        let cwd = cwd_buf.as_path();
+        let verify_checkout = || -> bool {
+            if is_worktree {
+                crate::worktree::verify_binding(delivery)
+            } else {
+                cwd.is_dir()
+                    && self.workspace_binding_current(workspace, cwd)
+                    && crate::worktree::verify_target(&self.data_home, cwd, delivery)
+            }
+        };
         let access = delegated_access(&self.data_home, workspace)?;
         let policy = access.snapshot()?;
         let permission = RuntimePermissionTranslator::ReadOnly;
@@ -69,8 +100,13 @@ impl SessionSupervisor {
         if !authority() {
             return Err(ProjectError::code("runtime_authority_changed"));
         }
-        let (dev, ino) = peer_store::path_dev_ino(cwd)
-            .map_err(|_| ProjectError::code("runtime_checkout_unverified"))?;
+        let worktree_id = if is_worktree {
+            let (dev, ino) = peer_store::path_dev_ino(cwd)
+                .map_err(|_| ProjectError::code("runtime_checkout_unverified"))?;
+            Some(format!("{dev:x}-{ino:x}"))
+        } else {
+            None
+        };
         let identity = RuntimeFrozenIdentity {
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
@@ -84,7 +120,7 @@ impl SessionSupervisor {
             profile_revision: None,
             account_scope: None,
             account_usage_revision: None,
-            worktree_id: Some(format!("{dev:x}-{ino:x}")),
+            worktree_id,
             run_id: plan_id.to_owned(),
             turn_id: run_id.to_owned(),
             attempt_id: run_id.to_owned(),
@@ -226,7 +262,7 @@ impl SessionSupervisor {
                     cancel: &local_cancel,
                     authority: &authority,
                     freeze: &mut |identity, _| {
-                        if !authority() || !crate::worktree::verify_binding(delivery) {
+                        if !authority() || !verify_checkout() {
                             return Err("runtime_authority_changed");
                         }
                         frozen = Some(identity.clone());

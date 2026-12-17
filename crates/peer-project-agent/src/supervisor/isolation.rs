@@ -14,34 +14,42 @@ impl SessionSupervisor {
         if !self.workspace_binding_current(workspace_id, workspace) {
             return Err(ProjectError::code("target_not_authorized"));
         }
-        let selection = self.resolve_worker_selection_for_isolation(
+        let _selection = self.resolve_worker_selection_for_isolation(
             workspace_id,
             runtime_spec,
             read_only,
             isolation != "none",
         )?;
-        let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
-        if external && isolation == "none" {
-            return Err(ProjectError::code("runtime_worker_worktree_required"));
-        }
-        let effective = if external || isolation == "worktree" {
+        let effective = if isolation == "worktree" {
             "worktree"
-        } else if read_only {
+        } else if read_only || isolation == "none" {
             "none"
         } else {
             isolation
         };
+        let lease_mode = if read_only {
+            crate::matter::path_lease::PathLeaseMode::ReadOnly
+        } else {
+            crate::matter::path_lease::PathLeaseMode::Write
+        };
         if effective == "none" && target_repo.is_none() && base_ref.is_none() {
             worktree::workbench::guard_path(&self.data_home, workspace, Path::new(""), "")?;
+            self.path_leases
+                .check_conflict(workspace, Some(workspace), lease_mode, None)?;
             return Ok(None);
         }
-        worktree::admit_matter_dispatch(
+        let target = worktree::admit_matter_dispatch(
             &self.data_home,
             (workspace_id, workspace),
             effective,
             target_repo,
             base_ref,
-        )
+        )?;
+        if target.is_none() {
+            self.path_leases
+                .check_conflict(workspace, Some(workspace), lease_mode, None)?;
+        }
+        Ok(target)
     }
 
     pub(super) fn workspace_binding_current(&self, workspace_id: &str, workspace: &Path) -> bool {

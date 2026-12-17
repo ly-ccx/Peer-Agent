@@ -574,6 +574,7 @@ impl PreparedEffect for ControlEffect {
                                 | "WORKTREE_REQUIRES_GIT_REPO"
                                 | "INVALID_TARGET_REPO"
                                 | "WORKTREE_ADMISSION_REJECTED"
+                                | "WORKSPACE_WRITE_LOCKED"
                         )
                     {
                         let mut outcome = EffectOutcome::not_dispatched(error.code);
@@ -2606,7 +2607,6 @@ mod tests {
             error["candidateRepos"],
             json!(["Peer-Agent", "Peer-Knowledge"])
         );
-        reject(dispatch("auto", "auto", None), "TARGET_REPO_REQUIRED");
         for target in ["not-a-repo", "../outside", "unborn", "linked-outside"] {
             reject(
                 dispatch("invalid-target", "worktree", Some(target)),
@@ -2614,6 +2614,13 @@ mod tests {
             );
         }
         assert_eq!(service.list(scope, &ListPage::default()).unwrap(), before);
+        // ADR 164: auto on a multi-repo parent without target_repo falls back to in_place.
+        let auto_ok = dispatch("auto", "auto", None).unwrap();
+        assert_eq!(auto_ok["ok"], true);
+        let auto_run = auto_ok["runId"].as_str().unwrap();
+        host.supervisor()
+            .cancel_session_by_agent(scope, auto_run, "release test lease", true)
+            .unwrap();
 
         // Force a real preparation failure after repository and baseline admission.
         let worktrees = home.path().join("goal-plans/worktrees");

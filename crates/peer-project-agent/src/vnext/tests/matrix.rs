@@ -92,43 +92,35 @@ fn r07_orthogonal_contracts_5_engines() {
                     let write = !read_only && worktree;
                     let cases = match contract {
                         ResearchReport => vec![
-                            (research.to_string(), clean.clone(), true),
+                            (research.to_string(), clean.clone(), read_only),
                             // Dirty main repo never blocks non-worktree research_report; dirty managed worktree does.
-                            (research.to_string(), dirty.clone(), !worktree),
+                            (research.to_string(), dirty.clone(), read_only && !worktree),
                             (String::new(), clean.clone(), false),
                             (json!({"error":"stub"}).to_string(), clean.clone(), false),
                         ],
                         ConditionalFix => vec![
-                            // Clean markdown with no code changes passes when admitted (read_only or worktree).
-                            (
-                                conditional_markdown.to_string(),
-                                clean.clone(),
-                                read_only || worktree,
-                            ),
-                            // Clean commit in managed worktree passes for write runs; non-worktree read-only ignores git head.
+                            // Clean markdown with no code changes passes for both in_place and git_worktree.
+                            (conditional_markdown.to_string(), clean.clone(), true),
+                            // Clean commit in managed worktree passes for write runs; in_place never inspects git head.
                             (
                                 conditional_markdown.to_string(),
                                 patch.clone(),
-                                write || (read_only && !worktree),
+                                write || !worktree,
                             ),
-                            // Dirty managed worktree blocks; non-worktree read-only ignores main repo dirty state.
-                            (
-                                conditional_markdown.to_string(),
-                                dirty.clone(),
-                                read_only && !worktree,
-                            ),
+                            // Dirty worktree passes L3 Settle (guarded at L4 Merge); in_place never inspects git head.
+                            (conditional_markdown.to_string(), dirty.clone(), true),
                             // Forged explicit peer-delivery commit blocks when a managed worktree commit exists;
-                            // non-worktree read-only never inspects git commits.
+                            // in_place never inspects git commits.
                             (
                                 "# Fix\n```peer-delivery\n{\"commit\":\"forged\"}\n```".to_string(),
                                 patch.clone(),
-                                read_only && !worktree,
+                                !worktree,
                             ),
                         ],
                         CodePatch => vec![
-                            ("patch".into(), clean.clone(), false),
-                            ("patch".into(), dirty.clone(), false),
-                            ("untracked".into(), dirty.clone(), false),
+                            ("patch".into(), clean.clone(), write),
+                            ("patch".into(), dirty.clone(), write),
+                            ("untracked".into(), dirty.clone(), write),
                             ("tested".into(), patch.clone(), write),
                         ],
                     };
@@ -145,11 +137,9 @@ fn r07_orthogonal_contracts_5_engines() {
                             assert_eq!(calls, usize::from(pass));
                             assert_eq!(v.l2, pass.then_some(review));
                             assert_eq!(v.l1 == GateState::Blocked, !pass);
-                            if contract == CodePatch && write && head == clean {
-                                assert_eq!(v.reason_codes, [NO_CODE_CHANGES]);
-                            }
                         }
                         if contract == ResearchReport && pass {
+                            // ADR 164: 0-commit CodePatch on a managed worktree now passes L1 Settle.
                             assert_eq!(
                                 c.inspect(
                                     Delivery {
@@ -158,11 +148,11 @@ fn r07_orthogonal_contracts_5_engines() {
                                         worktree: true
                                     },
                                     clean.clone(),
-                                    |_| panic!()
+                                    |_| Skipped
                                 )
                                 .l1,
-                                GateState::Blocked
-                            )
+                                GateState::Passed
+                            );
                         }
                     }
                 }

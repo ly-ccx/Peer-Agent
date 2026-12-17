@@ -116,7 +116,8 @@ impl SessionSupervisor {
             json!({"disposition":"cancelled","fenced":false,"runId":proof.run,"sessionId":proof.session,"followUpEpoch":epoch}),
         )
     }
-    pub(super) fn persist_matter_terminal(
+    #[inline(never)]
+    pub(crate) fn persist_matter_terminal(
         &self,
         plan: &mut Value,
         token: Option<i64>,
@@ -260,7 +261,12 @@ impl SessionSupervisor {
         } else {
             None
         };
+        self.release_path_lease(session);
         if let (Some(report), Some(lease_token)) = (report, token) {
+            // Collect host evidence and optional worktree facts BEFORE settle_run so no
+            // subprocess latency sits between settle_run (which wakes the scheduler) and
+            // record_verification (which CAS-updates matter_results version=1).
+            let inspection = self.inspect_candidate_details(plan);
             let mut refs = self.indexed_evidence_refs_for_plan(plan);
             refs.insert(format!("artifact:sha256:{}", report.sha256));
             let result = k
@@ -276,10 +282,20 @@ impl SessionSupervisor {
                     },
                 )
                 .map_err(|_| unconfirmed())?;
-            let review = &plan["verificationV2"];
-            let status = if outcome != "completed"
-                || crate::acceptance::independent_verifier_not_required(plan) && review.is_null()
+            let mut review = plan["verificationV2"].clone();
+            if outcome == "completed"
+                && review.is_null()
+                && let Some(details) = inspection.as_deref()
             {
+                let mut synthesized = details.verification.clone();
+                if synthesized.deterministic_gate == DeterministicGate::Passed {
+                    synthesized.semantic_verification = Some(SemanticVerification::Skipped {
+                        reason: "not_required".into(),
+                    });
+                }
+                review = json!(synthesized);
+            }
+            let status = if outcome != "completed" {
                 "skipped"
             } else if let Ok(check) = serde_json::from_value::<VerificationV2>(review.clone()) {
                 if check.deterministic_gate != DeterministicGate::Passed {
@@ -288,20 +304,35 @@ impl SessionSupervisor {
                     match check.semantic_verification {
                         Some(SemanticVerification::Passed) => "passed",
                         Some(SemanticVerification::Rejected { .. }) => "rejected",
-                        Some(SemanticVerification::Skipped { .. }) => "skipped",
+                        Some(SemanticVerification::Skipped { .. }) => "passed",
+                        None if crate::acceptance::independent_verifier_not_required(plan) => {
+                            "passed"
+                        }
                         _ => "infra_unavailable",
                     }
                 }
+            } else if crate::acceptance::independent_verifier_not_required(plan) {
+                "passed"
             } else {
                 "infra_unavailable"
             };
-            let mut verified = review.clone();
-            if verified.is_object()
-                && let Some(receipt) = plan["runner"]["verifierRuns"]
-                    .as_array()
-                    .and_then(|r| r.last())
+            let mut verified = if review.is_object() {
+                review.clone()
+            } else {
+                json!({})
+            };
+            if let Some(receipt) = plan["runner"]["verifierRuns"]
+                .as_array()
+                .and_then(|r| r.last())
             {
                 verified["verifierReceipt"] = receipt.clone();
+            }
+            if let Some(details) = inspection.as_deref() {
+                verified["evidenceFacts"] = json!(details.evidence_facts);
+                if let Some(wf) = &details.worktree_facts {
+                    verified["worktreeFacts"] = json!(wf);
+                }
+                verified["attentionFlags"] = json!(details.attention_flags);
             }
             k.record_verification(
                 db::Operation {

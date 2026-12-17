@@ -195,6 +195,19 @@ impl SessionSupervisor {
         id
     }
 
+    #[inline(never)]
+    pub(super) fn verify_plan_boxed<'a>(
+        &'a self,
+        updated: &'a mut Value,
+        ev_refs: &'a mut HashSet<String>,
+        verifier_run_id: &'a str,
+        focus: Option<&'a str>,
+        model: Option<&'a NativeModel>,
+        cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+        Box::pin(self.verify_plan(updated, ev_refs, verifier_run_id, focus, model, cancel))
+    }
+
     pub(super) async fn verify_plan(
         &self,
         updated: &mut Value,

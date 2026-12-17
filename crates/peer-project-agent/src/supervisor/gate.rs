@@ -1,19 +1,81 @@
 use super::*;
+use peer_protocol::projection::{
+    AttentionFlag, EvidenceCommandOutcome, EvidenceCommandSample, ExecutionEvidenceFact,
+    WorktreeFacts,
+};
 use peer_protocol::verification::*;
 use sha2::{Digest, Sha256};
 
-pub(crate) fn error_envelope(body: &str) -> bool {
-    let s = body.trim();
-    if s.is_empty() {
-        return false;
-    }
-    if let Some(warning) = s.strip_prefix("⚠").and_then(|w| w.strip_suffix(')'))
-        && !warning.contains(['\n', '\r'])
-        && let Some((msg, code)) = warning.rsplit_once(" (code ")
-    {
-        return !msg.trim().is_empty()
-            && code.parse::<u16>().is_ok_and(|v| (400..600).contains(&v));
-    }
+const MULTILINE_ERROR_PREFIXES: &[&str] = &[
+    "error:",
+    "apierror:",
+    "api error:",
+    "provider error",
+    "upstream error",
+    "request failed",
+    "fatal:",
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 400",
+    "status 401",
+    "status 403",
+    "status 404",
+    "status 429",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    "status code: 4",
+    "status code: 5",
+    "⚠",
+];
+
+const MULTILINE_ERROR_TOKENS: &[&str] = &[
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "429 too many requests",
+    "too many requests",
+    "rate_limit_exceeded",
+    "rate limit exceeded",
+    "insufficient_quota",
+    "quota exceeded",
+    "invalid_api_key",
+    "invalid api key",
+    "authentication_error",
+    "authentication failed",
+    "overloaded_error",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "billing_hard_limit",
+    "credit balance is too low",
+    "error: 400",
+    "error: 401",
+    "error: 403",
+    "error: 404",
+    "error: 429",
+    "error: 500",
+    "error: 502",
+    "error: 503",
+    "error: 504",
+];
+
+fn is_json_error_shell(s: &str) -> bool {
     let Ok(Value::Object(obj)) = serde_json::from_str(s) else {
         return false;
     };
@@ -26,6 +88,71 @@ pub(crate) fn error_envelope(body: &str) -> bool {
                 && obj
                     .get("code")
                     .is_some_and(|v| v.is_string() || v.is_number())))
+}
+
+fn has_analytical_markdown_structure(s: &str) -> bool {
+    s.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("# ")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("### ")
+            || trimmed.starts_with("```")
+    })
+}
+
+pub(crate) fn error_envelope(body: &str) -> bool {
+    error_envelope_with_tools(body, 0)
+}
+
+pub(crate) fn error_envelope_with_tools(body: &str, tool_call_count: u64) -> bool {
+    let s = body.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(warning) = s.strip_prefix("⚠").and_then(|w| w.strip_suffix(')'))
+        && !warning.contains(['\n', '\r'])
+        && let Some((msg, code)) = warning.rsplit_once(" (code ")
+    {
+        return !msg.trim().is_empty()
+            && code.parse::<u16>().is_ok_and(|v| (400..600).contains(&v));
+    }
+    if is_json_error_shell(s) {
+        return true;
+    }
+    // Multiline provider/CLI error shell detection applies only when zero tools
+    // executed and the body does not look like a structured Markdown report.
+    if tool_call_count > 0 || s.len() > 2048 || has_analytical_markdown_structure(s) {
+        return false;
+    }
+    let first_line = s
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let first_lower = first_line.to_ascii_lowercase();
+    let lower = s.to_ascii_lowercase();
+    let starts_like_error = MULTILINE_ERROR_PREFIXES
+        .iter()
+        .any(|prefix| first_lower.starts_with(prefix))
+        || MULTILINE_ERROR_TOKENS
+            .iter()
+            .any(|token| first_lower.starts_with(token));
+    if !starts_like_error {
+        return false;
+    }
+    if MULTILINE_ERROR_TOKENS
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        return true;
+    }
+    // Also detect multi-line error prefix followed by a raw JSON error object.
+    if let Some(brace) = s.find('{')
+        && is_json_error_shell(s[brace..].trim())
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn verdict(report: &Value) -> SemanticVerification {
@@ -69,8 +196,156 @@ pub(crate) fn verdict(report: &Value) -> SemanticVerification {
     }
 }
 
+pub(super) struct CandidateInspection {
+    pub verification: VerificationV2,
+    pub evidence_facts: ExecutionEvidenceFact,
+    pub worktree_facts: Option<WorktreeFacts>,
+    pub attention_flags: Vec<AttentionFlag>,
+}
+
+pub(crate) fn compute_attention_flags(
+    read_only: bool,
+    evidence: &ExecutionEvidenceFact,
+    succeeded_tool_count: u64,
+    worktree_facts: Option<&WorktreeFacts>,
+    report_truncated: bool,
+) -> Vec<AttentionFlag> {
+    let mut flags = Vec::new();
+    if !read_only && evidence.evidence_captured && evidence.tool_call_count == 0 {
+        flags.push(AttentionFlag::ZeroToolExecution);
+    }
+    if evidence.denied_tool_count > 0
+        || (evidence.failed_tool_count > 0 && succeeded_tool_count > 0)
+    {
+        flags.push(AttentionFlag::PartialExecutionWithDenials);
+    }
+    if worktree_facts.is_some_and(|facts| {
+        facts.dirty_count > 0 || facts.untracked_count > 0 || facts.unfinished_git_op.is_some()
+    }) {
+        flags.push(AttentionFlag::UncommittedWorktreeChanges);
+    }
+    if report_truncated {
+        flags.push(AttentionFlag::ReportTruncated);
+    }
+    flags
+}
+
+fn summarize_provenance_row(row: &Value) -> String {
+    if let Some(text) = row["bodyPreview"]["text"].as_str()
+        && let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        let redacted = crate::redact_shell_output(first);
+        return redacted.chars().take(160).collect();
+    }
+    let cap = row["capabilityId"]
+        .as_str()
+        .or_else(|| row["toolName"].as_str())
+        .unwrap_or("tool");
+    crate::redact_shell_output(cap).chars().take(160).collect()
+}
+
 impl SessionSupervisor {
-    pub(super) fn inspect_candidate(&self, p: &Value) -> Option<VerificationV2> {
+    pub(super) fn collect_execution_evidence(
+        &self,
+        p: &Value,
+        worktree_facts: Option<&WorktreeFacts>,
+    ) -> (ExecutionEvidenceFact, u64) {
+        let external = external_worker::external(p);
+        let rows = peer_store::ToolProvenance::new(&self.data_home)
+            .list_for_plan_record(p, None)
+            .unwrap_or_default();
+        let mut seen_calls = std::collections::HashSet::new();
+        let mut touched_paths = std::collections::HashSet::new();
+        let mut tool_call_count = 0u64;
+        let mut failed_tool_count = 0u64;
+        let mut denied_tool_count = 0u64;
+        let mut succeeded_tool_count = 0u64;
+        let mut command_samples = Vec::new();
+        for row in &rows {
+            if let Some(artifacts) = row["artifactRefs"].as_array() {
+                for a in artifacts.iter().filter_map(Value::as_str) {
+                    touched_paths.insert(a.to_owned());
+                }
+            }
+            if let Some(artifacts) = row["userArtifacts"].as_array() {
+                for a in artifacts.iter().filter_map(|v| v["path"].as_str()) {
+                    touched_paths.insert(a.to_owned());
+                }
+            }
+            let call_id = row["toolCallId"]
+                .as_str()
+                .or_else(|| row["evidenceRef"].as_str())
+                .unwrap_or_default();
+            if !call_id.is_empty() && !seen_calls.insert(call_id.to_owned()) {
+                continue;
+            }
+            tool_call_count += 1;
+            let outcome = match row["status"].as_str() {
+                Some("success") => {
+                    succeeded_tool_count += 1;
+                    EvidenceCommandOutcome::Ok
+                }
+                Some("failed") => {
+                    failed_tool_count += 1;
+                    EvidenceCommandOutcome::Failed
+                }
+                Some("denied") => {
+                    denied_tool_count += 1;
+                    EvidenceCommandOutcome::Denied
+                }
+                _ => EvidenceCommandOutcome::Unknown,
+            };
+            if command_samples.len() < 12 {
+                command_samples.push(EvidenceCommandSample {
+                    tool: row["toolName"]
+                        .as_str()
+                        .or_else(|| row["capabilityId"].as_str())
+                        .unwrap_or("tool")
+                        .to_owned(),
+                    summary: summarize_provenance_row(row),
+                    exit_code: None,
+                    outcome,
+                });
+            }
+        }
+        if let Some(wf) = worktree_facts {
+            for path in &wf.changed_files {
+                touched_paths.insert(path.clone());
+            }
+        }
+        if external {
+            let observed = p["deliveryToolCount"].as_u64().unwrap_or(0);
+            if observed > tool_call_count {
+                tool_call_count = observed;
+            }
+            let ext_denials = p["delegationOrigin"]["workerDiagnostic"]["permissionDenials"]
+                .as_array()
+                .map(|arr| arr.len() as u64)
+                .unwrap_or(0);
+            if ext_denials > denied_tool_count {
+                denied_tool_count = ext_denials;
+            }
+        }
+        (
+            ExecutionEvidenceFact {
+                evidence_captured: !external,
+                tool_call_count,
+                failed_tool_count,
+                denied_tool_count,
+                touched_path_count: touched_paths.len() as u64,
+                command_samples,
+                overflow_artifact_ref: None,
+            },
+            succeeded_tool_count,
+        )
+    }
+
+    pub(crate) fn inspect_candidate(&self, p: &Value) -> Option<VerificationV2> {
+        self.inspect_candidate_details(p).map(|d| d.verification)
+    }
+
+    #[inline(never)]
+    pub(super) fn inspect_candidate_details(&self, p: &Value) -> Option<Box<CandidateInspection>> {
         let o = &p["delegationOrigin"];
         let id = o["matterId"].as_str()?;
         let run = crate::matter::spec_files::canonical_matter_run_id(p).unwrap_or_default();
@@ -78,6 +353,15 @@ impl SessionSupervisor {
         let mut codes = vec![];
         let mut manifest = Ok(Value::Null);
         let mut validity = DeliveryValidity::Missing;
+        let binding = &p["deliveryBinding"];
+        let has_worktree = binding["worktreePath"].is_string();
+        let worktree_facts = if binding["executionIsolation"] == "worktree" || has_worktree {
+            crate::worktree::collect_worktree_facts(binding)
+        } else {
+            None
+        };
+        let (evidence_facts, succeeded_tool_count) =
+            self.collect_execution_evidence(p, worktree_facts.as_ref());
         let rows = peer_store::matter::MatterStore::new(&self.data_home)
             .latest_matter_artifacts(scope, id)
             .unwrap_or_default();
@@ -101,14 +385,13 @@ impl SessionSupervisor {
                 && !body.trim().is_empty()
             {
                 manifest = report_manifest(body);
-                validity = if error_envelope(body) {
+                validity = if error_envelope_with_tools(body, evidence_facts.tool_call_count) {
                     DeliveryValidity::ErrorStubRejected
                 } else {
                     DeliveryValidity::Valid
                 };
             }
         }
-        let binding = &p["deliveryBinding"];
         let frozen =
             peer_store::matter::MatterStore::new(&self.data_home).read(scope, |read| match read {
                 Some(r) => r.execution_contract(run),
@@ -124,12 +407,16 @@ impl SessionSupervisor {
         let read_only = frozen["read_only"]
             .as_bool()
             .unwrap_or(o["readOnly"] == true);
+        let is_in_place = binding["executionIsolation"] != "worktree"
+            && !has_worktree
+            && frozen["isolation"] != "worktree";
         let delivery = match frozen.get("deliveryContract") {
             Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|_| {
                 codes.push("invalid_contract".into());
-                DeliveryContract::CodePatch
+                DeliveryContract::ConditionalFix
             }),
             None if read_only => DeliveryContract::ResearchReport,
+            None if is_in_place => DeliveryContract::ConditionalFix,
             None => DeliveryContract::CodePatch,
         };
         if frozen["base_ref"].is_string()
@@ -141,8 +428,13 @@ impl SessionSupervisor {
         let snapshot = if validity != DeliveryValidity::Valid {
             codes.push("invalid_report".into());
             None
+        } else if is_in_place {
+            // In-place runs perform zero Git checks during Settle (ADR 164 L3).
+            if let Err(code) = manifest {
+                codes.push(code.into());
+            }
+            None
         } else {
-            let has_worktree = binding["worktreePath"].is_string();
             let managed = has_worktree || frozen["isolation"] == "worktree";
             let head = match delivery {
                 DeliveryContract::ResearchReport => {
@@ -243,17 +535,29 @@ impl SessionSupervisor {
             evidence,
             o["workerEvidenceRefs"]
         ]));
-        Some(VerificationV2 {
-            revision,
-            execution_status: ExecutionStatus::Completed,
-            delivery_validity: validity,
-            deterministic_gate: if codes.is_empty() {
-                DeterministicGate::Passed
-            } else {
-                DeterministicGate::Blocked { codes }
+        let attention_flags = compute_attention_flags(
+            read_only,
+            &evidence_facts,
+            succeeded_tool_count,
+            worktree_facts.as_ref(),
+            o["outputExceededLimit"] == true,
+        );
+        Some(Box::new(CandidateInspection {
+            verification: VerificationV2 {
+                revision,
+                execution_status: ExecutionStatus::Completed,
+                delivery_validity: validity,
+                deterministic_gate: if codes.is_empty() {
+                    DeterministicGate::Passed
+                } else {
+                    DeterministicGate::Blocked { codes }
+                },
+                semantic_verification: None,
             },
-            semantic_verification: None,
-        })
+            evidence_facts,
+            worktree_facts,
+            attention_flags,
+        }))
     }
     pub(super) fn admit_review(&self, p: &mut Value) -> bool {
         let Some(g) = self.inspect_candidate(p) else {
@@ -343,18 +647,38 @@ fn small_candidate_l1() {
     plan["delegationOrigin"]["matterId"] = id;
     crate::matter::record_worker_delivery(&sup.data_home, &mut plan, &"x".repeat(65536));
     let path = tree(&plan["deliveryBinding"]).to_owned();
-    assert!(!sup.admit_review(&mut plan));
+    // ADR 164: 0-commit and dirty worktrees pass L3 Settle and expose objective worktreeFacts + attentionFlags.
+    assert!(sup.admit_review(&mut plan));
+    let zero_commit = sup.inspect_candidate_details(&plan).unwrap();
+    assert_eq!(
+        zero_commit.worktree_facts.as_ref().unwrap().ahead_commits,
+        0
+    );
     for i in 0..10 {
         std::fs::write(path.join(format!("file-{i}")), "test").unwrap()
     }
-    assert!(!sup.admit_review(&mut plan));
+    assert!(sup.admit_review(&mut plan));
+    let dirty_details = sup.inspect_candidate_details(&plan).unwrap();
+    assert!(
+        dirty_details
+            .worktree_facts
+            .as_ref()
+            .unwrap()
+            .untracked_count
+            >= 10
+    );
+    assert!(
+        dirty_details
+            .attention_flags
+            .contains(&AttentionFlag::UncommittedWorktreeChanges)
+    );
     std::fs::write(path.join("file-0"), "edit").unwrap();
-    assert!(!sup.admit_review(&mut plan));
+    assert!(sup.admit_review(&mut plan));
     #[cfg(unix)]
     {
         let link = path.join("alias");
         std::os::unix::fs::symlink("file-0", &link).unwrap();
-        assert!(!sup.admit_review(&mut plan));
+        assert!(sup.admit_review(&mut plan));
         std::fs::remove_file(link).unwrap();
     }
     let marker = git2::Repository::open(&path)
@@ -362,7 +686,21 @@ fn small_candidate_l1() {
         .path()
         .join("MERGE_HEAD");
     std::fs::write(&marker, "unfinished").unwrap();
-    assert!(!sup.admit_review(&mut plan));
+    let merge_details = sup.inspect_candidate_details(&plan).unwrap();
+    assert_eq!(
+        merge_details
+            .worktree_facts
+            .as_ref()
+            .unwrap()
+            .unfinished_git_op
+            .as_deref(),
+        Some("MERGE_HEAD")
+    );
+    assert!(
+        merge_details
+            .attention_flags
+            .contains(&AttentionFlag::UncommittedWorktreeChanges)
+    );
     std::fs::remove_file(marker).unwrap();
     git(&path, &["add", "."]);
     commit(&path, "ten files");
@@ -372,7 +710,13 @@ fn small_candidate_l1() {
         "# Changes\nUpdated ten files. Git checks passed.",
     );
     std::fs::write(path.join("untracked"), "dirty").unwrap();
-    assert!(!sup.admit_review(&mut plan));
+    assert!(sup.admit_review(&mut plan));
+    assert!(
+        sup.inspect_candidate_details(&plan)
+            .unwrap()
+            .attention_flags
+            .contains(&AttentionFlag::UncommittedWorktreeChanges)
+    );
     std::fs::remove_file(path.join("untracked")).unwrap();
     let mut timings = vec![];
     let measure = std::env::var_os("PEER_MEASURE_L1").is_some();
@@ -398,11 +742,11 @@ fn small_candidate_l1() {
 
 #[tokio::test]
 async fn blocked_candidates_never_send_verifier_http() {
-    use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
+    use crate::supervisor::isolation_tests::{Fixture, init};
     use crate::test_model::{mock_model, sse_text, start_mock_server};
     let server = start_mock_server(vec![Box::new(|_| sse_text("{}"))]);
     let model = mock_model(&server.endpoint);
-    for case in ["missing", "stub", "no_commit", "dirty"] {
+    for case in ["missing", "stub", "multiline_stub"] {
         let f = Fixture::new();
         init(f.workspace.path());
         let sup = f.host.supervisor();
@@ -425,7 +769,6 @@ async fn blocked_candidates_never_send_verifier_http() {
         let mut plan = sup.find_plan_by_session(&f.scope, session).unwrap();
         plan["status"] = json!("completed");
         plan["delegationOrigin"]["phase"] = json!("completed");
-        let path = tree(&plan["deliveryBinding"]).to_owned();
         match case {
             "stub" => crate::matter::record_worker_delivery(
                 &sup.data_home,
@@ -435,40 +778,22 @@ async fn blocked_candidates_never_send_verifier_http() {
                     " ".repeat(59 - "⚠ NOT_FOUND (code 404)".len())
                 ),
             ),
-            "no_commit" => crate::matter::record_worker_delivery(
+            "multiline_stub" => crate::matter::record_worker_delivery(
                 &sup.data_home,
                 &mut plan,
-                "Fixed HTTP 404. Evidence: test passed.",
+                "HTTP 429 Too Many Requests\nrate_limit_exceeded: quota exhausted",
             ),
-            "dirty" => {
-                crate::matter::record_worker_delivery(
-                    &sup.data_home,
-                    &mut plan,
-                    "Fixed HTTP 404. Evidence: test passed.",
-                );
-                std::fs::write(path.join("change"), "test").unwrap();
-                git(&path, &["add", "."]);
-                commit(&path, "change");
-                std::fs::write(path.join("untracked"), "dirty").unwrap();
-            }
             _ => {}
         }
         let mut copy = plan.clone();
         assert!(!sup.admit_review(&mut copy), "{case}");
-        let code = if matches!(case, "stub" | "missing") {
-            "invalid_report"
-        } else if case == "no_commit" {
-            assert_eq!(
-                crate::worktree::candidate_gate_head(&json!({})),
-                Err("invalid_worktree_binding")
-            );
-            "no_code_changes"
-        } else {
-            "dirty_worktree"
-        };
         assert_eq!(
-            copy["verificationV2"]["deterministic_gate"]["codes"][0], code,
+            copy["verificationV2"]["deterministic_gate"]["codes"][0], "invalid_report",
             "{case}"
+        );
+        assert_eq!(
+            crate::worktree::candidate_gate_head(&json!({})),
+            Err("invalid_worktree_binding")
         );
         let err = sup
             .reverify_session(
@@ -562,7 +887,7 @@ pub(crate) fn delivery_gate(
             Ok(_) => Err("unexpected_changes"),
         },
         DeliveryContract::ConditionalFix => match head {
-            Err(NO_CODE_CHANGES) => Ok(None),
+            Err(NO_CODE_CHANGES | DIRTY_WORKTREE) => Ok(None),
             Err(code) => Err(code),
             Ok(commit) => {
                 if read_only {
@@ -578,11 +903,16 @@ pub(crate) fn delivery_gate(
             if read_only {
                 return Err("upgrade_required");
             }
-            let commit = head?;
-            if m.get("commit").is_some_and(|claimed| *claimed != commit) {
-                return Err("commit_mismatch");
+            match head {
+                Err(NO_CODE_CHANGES | DIRTY_WORKTREE) => Ok(None),
+                Err(code) => Err(code),
+                Ok(commit) => {
+                    if m.get("commit").is_some_and(|claimed| *claimed != commit) {
+                        return Err("commit_mismatch");
+                    }
+                    Ok(Some(commit))
+                }
             }
-            Ok(Some(commit))
         }
     }
 }
@@ -607,10 +937,10 @@ fn conditional_branches_accept_clean_markdown_and_guard_worktree_facts() {
         check(false, &json!({"commit": "fake"}), Ok("abc".into())),
         Err("commit_mismatch")
     );
-    // Dirty managed worktree or invalid binding still blocks honestly.
+    // ADR 164: Dirty managed worktree passes L3 Settle (guarded at L4 Merge), while invalid binding still blocks.
     assert_eq!(
         check(false, &Value::Null, Err(worktree_gate::DIRTY_WORKTREE)),
-        Err(worktree_gate::DIRTY_WORKTREE)
+        Ok(None)
     );
     assert_eq!(
         check(false, &Value::Null, Err(worktree_gate::INVALID_BINDING)),

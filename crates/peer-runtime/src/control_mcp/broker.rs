@@ -100,6 +100,9 @@ pub(crate) fn control_model_call(
             instruction,
             parallel_split,
             subgoal_id,
+            task_kind,
+            access_mode,
+            workspace_binding,
             delivery_contract,
             workspace_mode,
             isolation,
@@ -126,6 +129,15 @@ pub(crate) fn control_model_call(
             }
             if let Some(subgoal) = subgoal_id {
                 arguments["subgoalId"] = json!(subgoal);
+            }
+            if let Some(value) = task_kind {
+                arguments["taskKind"] = json!(value);
+            }
+            if let Some(value) = access_mode {
+                arguments["accessMode"] = json!(value);
+            }
+            if let Some(value) = workspace_binding {
+                arguments["workspaceBinding"] = json!(value);
             }
             if let Some(value) = delivery_contract {
                 arguments["deliveryContract"] = json!(value);

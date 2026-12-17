@@ -545,6 +545,12 @@ impl SessionSupervisor {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(now_iso);
+        if let Some(outcome) = self.worktrees.preflight_worktree_merge_state(&handle)? {
+            plan["deliveryHandoff"] = Self::merge_receipt(&plan, &outcome);
+            plan["updatedAt"] = json!(now_iso());
+            self.persist_worktree_state(&mut plan, None)?;
+            return Ok(outcome);
+        }
         if !self.current_write_verdict(&plan) {
             return Err(ProjectError::code("verification_required"));
         }

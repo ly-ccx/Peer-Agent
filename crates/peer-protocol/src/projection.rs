@@ -29,6 +29,156 @@ pub enum DeliveryContract {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    General,
+    #[serde(alias = "review")]
+    Research,
+    Code,
+    Ops,
+}
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Research => "research",
+            Self::Code => "code",
+            Self::Ops => "ops",
+        }
+    }
+    pub fn parse_compat(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "general" => Some(Self::General),
+            "research" | "review" => Some(Self::Research),
+            "code" => Some(Self::Code),
+            "ops" => Some(Self::Ops),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    WorkspaceWrite,
+}
+impl AccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+        }
+    }
+    pub fn v10_execution_mode(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "write",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceBinding {
+    #[serde(alias = "shared_workspace", alias = "none")]
+    InPlace,
+    #[serde(alias = "worktree")]
+    GitWorktree,
+}
+impl WorkspaceBinding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InPlace => "in_place",
+            Self::GitWorktree => "git_worktree",
+        }
+    }
+    pub fn v10_isolation(self) -> &'static str {
+        match self {
+            Self::InPlace => "none",
+            Self::GitWorktree => "worktree",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionFlag {
+    ZeroToolExecution,
+    PartialExecutionWithDenials,
+    UncommittedWorktreeChanges,
+    ReportTruncated,
+}
+impl AttentionFlag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroToolExecution => "zero_tool_execution",
+            Self::PartialExecutionWithDenials => "partial_execution_with_denials",
+            Self::UncommittedWorktreeChanges => "uncommitted_worktree_changes",
+            Self::ReportTruncated => "report_truncated",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceCommandOutcome {
+    Ok,
+    Failed,
+    Denied,
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceCommandSample {
+    pub tool: String,
+    pub summary: String,
+    pub exit_code: Option<i32>,
+    pub outcome: EvidenceCommandOutcome,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverflowArtifactRef {
+    pub path: String,
+    pub sha256: String,
+    pub total_bytes: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionEvidenceFact {
+    #[serde(default)]
+    pub evidence_captured: bool,
+    #[serde(default)]
+    pub tool_call_count: u64,
+    #[serde(default)]
+    pub failed_tool_count: u64,
+    #[serde(default)]
+    pub denied_tool_count: u64,
+    #[serde(default)]
+    pub touched_path_count: u64,
+    #[serde(default)]
+    pub command_samples: Vec<EvidenceCommandSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_artifact_ref: Option<OverflowArtifactRef>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDiffStat {
+    pub files: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeFacts {
+    pub base_commit: String,
+    pub head_commit: String,
+    pub ahead_commits: u64,
+    pub dirty_count: u64,
+    pub untracked_count: u64,
+    pub unfinished_git_op: Option<String>,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: WorktreeDiffStat,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureStage {
     Profile,
     Frozen,

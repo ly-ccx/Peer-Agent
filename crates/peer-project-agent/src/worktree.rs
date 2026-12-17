@@ -314,7 +314,59 @@ fn candidate(root: &Path, checkout: &Path, key: &str) -> Result<RepoCandidate, &
     })
 }
 
+const SKIP_DISCOVERY_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+    "__pycache__",
+    "Library",
+];
+
+#[cfg(test)]
+static DISCOVER_CALL_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn discover_call_count_for(root: &Path) -> u64 {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    DISCOVER_CALL_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn root_has_git(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(".git")).is_ok_and(|marker| marker.is_dir() || marker.is_file())
+}
+
 fn discover(root: &Path) -> Result<Vec<RepoCandidate>, &'static str> {
+    #[cfg(test)]
+    {
+        let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut counts = DISCOVER_CALL_COUNTS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    match fs::symlink_metadata(root.join(".git")) {
+        Ok(marker) if marker.is_dir() || marker.is_file() => {
+            return candidate(root, root, ".").map(|repo| vec![repo]);
+        }
+        Ok(_) => return Err("git_discovery_failed"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("git_discovery_failed"),
+    }
     let output =
         git_output(root, &["rev-parse", "--show-toplevel"]).map_err(|_| "git_discovery_failed")?;
     if output.status.success() {
@@ -323,19 +375,13 @@ fn discover(root: &Path) -> Result<Vec<RepoCandidate>, &'static str> {
     if !String::from_utf8_lossy(&output.stderr).starts_with("fatal: not a git repository") {
         return Err("git_discovery_failed");
     }
-    match fs::symlink_metadata(root.join(".git")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err("git_discovery_failed"),
-    }
-    // Match the Bot Git controls' direct-child scope. Stop if discovery cannot
-    // prove that the bounded result is complete.
+    // Bounded direct-child discovery (depth <= 2). Regular files and known heavy
+    // non-repo directories are skipped so large non-Git folders never trip the limit.
     let entries = fs::read_dir(root).map_err(|_| "git_discovery_failed")?;
     let mut repos = Vec::new();
     let mut unauthorized = false;
-    for (index, entry) in entries.enumerate() {
-        if index == 4096 || repos.len() > 16 {
-            return Err("git_discovery_limit");
-        }
+    let mut scanned_dirs = 0usize;
+    for entry in entries {
         let entry = entry.map_err(|_| "git_discovery_failed")?;
         if !entry
             .file_type()
@@ -344,11 +390,18 @@ fn discover(root: &Path) -> Result<Vec<RepoCandidate>, &'static str> {
         {
             continue;
         }
-        let directory = entry.path();
         let name = entry.file_name();
         let Some(key) = name.to_str().filter(|key| valid_repo_key(key)) else {
             continue;
         };
+        if SKIP_DISCOVERY_DIRS.contains(&key) {
+            continue;
+        }
+        if scanned_dirs == 4096 || repos.len() > 16 {
+            return Err("git_discovery_limit");
+        }
+        scanned_dirs += 1;
+        let directory = entry.path();
         match fs::symlink_metadata(directory.join(".git")) {
             Ok(marker) if marker.is_dir() || marker.is_file() => {
                 match candidate(root, &directory, key) {
@@ -454,6 +507,45 @@ pub(crate) fn admit_matter_dispatch(
     let root = workspace
         .canonicalize()
         .map_err(|_| discovery_error("workspace_unavailable"))?;
+    if crate::global_bot::non_git_sandbox(home, &root) {
+        if isolation == "worktree" || target.is_some() || base.is_some() {
+            return Err(reject(
+                "WORKTREE_REQUIRES_GIT_REPO",
+                "Worktree isolation requires a Git repository with a committed HEAD. Use in_place or read_only isolation for a non-Git workspace.",
+                "git_not_repository",
+                &[],
+            ));
+        }
+        return Ok(None);
+    }
+    if isolation == "none" && target.is_none() && base.is_none() {
+        return Ok(None);
+    }
+    // For automatic binding without an explicit target_repo/base_ref, only inspect the
+    // workspace root's own `.git` in O(1). Non-Git folders (including large directories
+    // and multi-repo parents) fall back directly to in_place with zero directory scan.
+    if isolation == "auto"
+        && target.is_none()
+        && crate::git_baselines::resolve_dispatch_base(home, workspace_id, None, base).is_none()
+    {
+        if !root_has_git(&root) {
+            return Ok(None);
+        }
+        let repo = candidate(&root, &root, ".").map_err(discovery_error)?;
+        if baseline(&repo.root, None).is_err() {
+            return Ok(None);
+        }
+        workbench::guard_path(
+            home,
+            &repo.root,
+            &repo.common_dir,
+            current_branch(&repo.root)
+                .map_err(discovery_error)?
+                .as_deref()
+                .unwrap_or_default(),
+        )?;
+        return Ok(Some(repo.repo_key));
+    }
     let repos = discover(&root).map_err(discovery_error)?;
     let candidates: Vec<_> = repos
         .iter()
@@ -477,7 +569,7 @@ pub(crate) fn admit_matter_dispatch(
         (None, _) if !candidates.is_empty() => {
             return Err(reject(
                 "TARGET_REPO_REQUIRED",
-                "Specify target_repo as an eligible repository relative to the workspace for worktree isolation, or use read_only isolation.",
+                "Specify target_repo as an eligible repository relative to the workspace for git_worktree isolation, or use in_place or read_only isolation.",
                 "needs-target",
                 &candidates,
             ));
@@ -485,7 +577,7 @@ pub(crate) fn admit_matter_dispatch(
         (None, _) => {
             return Err(reject(
                 "WORKTREE_REQUIRES_GIT_REPO",
-                "Worktree isolation requires a Git repository with a committed HEAD. Use shared_workspace or read_only isolation for a non-Git workspace.",
+                "Worktree isolation requires a Git repository with a committed HEAD. Use in_place (shared_workspace) or read_only isolation for a non-Git workspace.",
                 if repos.is_empty() {
                     "git_not_repository"
                 } else {
@@ -906,13 +998,104 @@ pub(crate) fn matter_commit_diff(binding: &Value, base: &str, commit: &str) -> O
     (diff.len() <= 256 * 1024).then(|| crate::redact_shell_output(&diff))
 }
 
+pub(crate) fn collect_worktree_facts(
+    binding: &Value,
+) -> Option<peer_protocol::projection::WorktreeFacts> {
+    if binding["executionIsolation"] != "worktree" || !verify_binding(binding) {
+        return None;
+    }
+    let worktree_path = Path::new(binding["worktreePath"].as_str()?);
+    let base_commit = binding["baselineCommit"]
+        .as_str()
+        .filter(|s| valid_oid(s))?
+        .to_owned();
+    let head_commit = resolve_commit(worktree_path, "HEAD").unwrap_or_else(|| base_commit.clone());
+    let ahead_commits = if head_commit == base_commit {
+        0
+    } else {
+        local_checkout_git(
+            worktree_path,
+            &[
+                "rev-list",
+                "--count",
+                &format!("{base_commit}..{head_commit}"),
+            ],
+        )
+        .ok()
+        .and_then(|out| out.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+    };
+    let dirty = lifecycle::dirty_details(worktree_path).ok().flatten();
+    let (dirty_count, untracked_count, unfinished_git_op, dirty_files) = match dirty {
+        Some(d) => (
+            d.modified_count,
+            d.untracked_count,
+            d.unfinished_git_op,
+            d.files,
+        ),
+        None => (0, 0, None, Vec::new()),
+    };
+    let mut changed_set = std::collections::BTreeSet::new();
+    let mut diff_stat = peer_protocol::projection::WorktreeDiffStat::default();
+    if ahead_commits > 0
+        && let Ok(numstat) = local_checkout_git(
+            worktree_path,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--numstat",
+                &base_commit,
+                &head_commit,
+                "--",
+            ],
+        )
+    {
+        for line in numstat.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(ins), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            diff_stat.files += 1;
+            if let Ok(n) = ins.parse::<u64>() {
+                diff_stat.insertions += n;
+            }
+            if let Ok(n) = del.parse::<u64>() {
+                diff_stat.deletions += n;
+            }
+            if !path.is_empty() {
+                changed_set.insert(crate::redact_shell_output(path));
+            }
+        }
+    }
+    for file in dirty_files {
+        changed_set.insert(file);
+    }
+    let changed_files = changed_set.into_iter().take(256).collect();
+    Some(peer_protocol::projection::WorktreeFacts {
+        base_commit,
+        head_commit,
+        ahead_commits,
+        dirty_count,
+        untracked_count,
+        unfinished_git_op,
+        changed_files,
+        diff_stat,
+    })
+}
+
 pub(crate) fn verify_target(home: &Path, workspace: &Path, binding: &Value) -> bool {
     let Ok(root) = workspace.canonicalize() else {
         return false;
     };
     if crate::global_bot::non_git_sandbox(home, &root) {
         return binding["effectiveIsolation"] == "none"
-            && binding["executionRoot"].as_str().map(Path::new) == Some(root.as_path())
+            && binding["executionRoot"]
+                .as_str()
+                .and_then(|p| Path::new(p).canonicalize().ok())
+                .as_deref()
+                == Some(root.as_path())
             && binding["repoKey"].is_null();
     }
     if let Some(key) = binding["repoKey"].as_str() {
@@ -930,9 +1113,15 @@ pub(crate) fn verify_target(home: &Path, workspace: &Path, binding: &Value) -> b
                         == Some(repo.common_dir.as_path())
             });
     }
-    binding["requestedIsolation"] != "auto"
-        || (binding["executionRoot"].as_str().map(Path::new) == Some(root.as_path())
-            && discover(&root).is_ok_and(|repos| repos.is_empty()))
+    binding["effectiveIsolation"] == "none"
+        && binding["executionRoot"]
+            .as_str()
+            .and_then(|p| Path::new(p).canonicalize().ok())
+            .as_deref()
+            == Some(root.as_path())
+        && (binding["requestedIsolation"] != "auto"
+            || !root_has_git(&root)
+            || baseline(&root, None).is_err())
 }
 
 pub(crate) fn block_binding(binding: &mut Value, stage: &str, reason: &str) {
@@ -1061,6 +1250,17 @@ impl GoalWorktreeAdapter {
             } else {
                 in_place_binding(isolation, &root)
             };
+        }
+        if !isolate && !requires_git && target.is_none() {
+            return in_place_binding(isolation, &root);
+        }
+        if isolation == "auto"
+            && !frozen_review
+            && !requires_git
+            && target.is_none()
+            && !root_has_git(&root)
+        {
+            return in_place_binding(isolation, &root);
         }
         let repos = match discover(&root) {
             Ok(repos) => repos,

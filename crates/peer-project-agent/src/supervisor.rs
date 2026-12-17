@@ -701,6 +701,7 @@ pub struct SessionSupervisor {
     inbox: ProjectInbox,
     scheduler: ExecutionScheduler,
     worktrees: GoalWorktreeAdapter,
+    path_leases: Arc<crate::matter::path_lease::PathLeaseManager>,
     plan_cache: Mutex<PlanIndexCache>,
     transitions: Arc<Mutex<()>>,
     worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
@@ -1650,6 +1651,7 @@ impl SessionSupervisor {
             inbox: ProjectInbox::new(&home),
             scheduler: ExecutionScheduler::new(&home, concurrency),
             worktrees: GoalWorktreeAdapter::new(&home, None),
+            path_leases: crate::matter::path_lease::PathLeaseManager::for_home(&home),
             data_home: home,
             plan_cache: Mutex::new(PlanIndexCache::default()),
             transitions: Arc::new(Mutex::new(())),
@@ -1660,6 +1662,15 @@ impl SessionSupervisor {
             interactive_bridge: RwLock::new(None),
             interactive_enabled_override: RwLock::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_leases(&self) -> &Arc<crate::matter::path_lease::PathLeaseManager> {
+        &self.path_leases
+    }
+
+    pub(crate) fn release_path_lease(&self, run_id: &str) {
+        self.path_leases.release_run(run_id);
     }
 
     pub fn surface(&self) -> HostSurface {
@@ -2577,6 +2588,9 @@ impl SessionSupervisor {
         plan: &mut Value,
         initiated_by: &str,
     ) -> Result<(), ProjectError> {
+        if let Some(session_id) = plan["delegationOrigin"]["sessionId"].as_str() {
+            self.release_path_lease(session_id);
+        }
         if plan["delegationOrigin"]["matterId"].is_string() {
             return self.persist_matter_terminal(plan, None);
         }
@@ -2866,9 +2880,6 @@ impl SessionSupervisor {
             std::borrow::Cow::Borrowed(req.brief.as_str())
         };
         let brief = brief.as_ref();
-        if external && req.isolation == "none" {
-            return Err(ProjectError::code("runtime_worker_worktree_required"));
-        }
         let at = now_iso();
 
         let plan_id = format!(
@@ -2887,74 +2898,79 @@ impl SessionSupervisor {
             req.target_repo.as_deref(),
             req.base_ref.as_deref(),
         );
-        let delivery_binding =
-            if !self.workspace_binding_current(&req.workspace_id, &req.workspace_path) {
-                let mut binding = json!({"requestedIsolation":req.isolation});
-                worktree::block_binding(&mut binding, "discovery", "target_not_authorized");
-                binding
-            } else if let Some(commit) = matter
-                .as_ref()
-                .and_then(|(binding, _)| binding.handoff_commit.as_deref())
-                .or_else(|| {
-                    runtime_handoff
-                        .as_ref()
-                        .and_then(|handoff| handoff.commit.as_deref())
-                })
-            {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "worktree",
-                    req.target_repo.as_deref(),
-                    Baseline::Handoff(commit),
-                )
-            } else if let Some(commit) = matter
-                .as_ref()
-                .and_then(|(binding, _)| binding.review_commit.as_deref())
-            {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    &req.isolation,
-                    req.target_repo.as_deref(),
-                    Baseline::Frozen(commit),
-                )
-            } else if external
-                || (req.isolation == "worktree" && (req.runtime_spec.is_some() || matter.is_some()))
-            {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "worktree",
-                    req.target_repo.as_deref(),
-                    Baseline::Named(dispatch_base.as_deref()),
-                )
-            } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
-                let mut binding = self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "none",
-                    req.target_repo.as_deref(),
-                    Baseline::Named(dispatch_base.as_deref()),
-                );
-                binding["requestedIsolation"] = json!(req.isolation);
-                binding
-            } else if req.read_only {
-                worktree::in_place_binding(&req.isolation, &req.workspace_path)
-            } else {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    &req.isolation,
-                    req.target_repo.as_deref(),
-                    Baseline::Named(dispatch_base.as_deref()),
-                )
-            };
+        let canonical_ws = req
+            .workspace_path
+            .canonicalize()
+            .unwrap_or_else(|_| req.workspace_path.clone());
+        let delivery_binding = if !self
+            .workspace_binding_current(&req.workspace_id, &req.workspace_path)
+        {
+            let mut binding = json!({"requestedIsolation":req.isolation});
+            worktree::block_binding(&mut binding, "discovery", "target_not_authorized");
+            binding
+        } else if let Some(commit) = matter
+            .as_ref()
+            .and_then(|(binding, _)| binding.handoff_commit.as_deref())
+            .or_else(|| {
+                runtime_handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.commit.as_deref())
+            })
+        {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "worktree",
+                req.target_repo.as_deref(),
+                Baseline::Handoff(commit),
+            )
+        } else if let Some(commit) = matter
+            .as_ref()
+            .and_then(|(binding, _)| binding.review_commit.as_deref())
+        {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                &req.isolation,
+                req.target_repo.as_deref(),
+                Baseline::Frozen(commit),
+            )
+        } else if req.isolation == "worktree" {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "worktree",
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            )
+        } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
+            let mut binding = self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "none",
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            );
+            binding["requestedIsolation"] = json!(req.isolation);
+            binding
+        } else if req.read_only {
+            worktree::in_place_binding(&req.isolation, &req.workspace_path)
+        } else if req.isolation == "none" && req.target_repo.is_none() && req.base_ref.is_none() {
+            worktree::in_place_binding(&req.isolation, &canonical_ws)
+        } else {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                &req.isolation,
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            )
+        };
         if let Some((_, predecessor)) = retry {
             let prior = &predecessor["deliveryBinding"];
             if prior["executionIsolation"] == "worktree"
@@ -2966,6 +2982,26 @@ impl SessionSupervisor {
             }
         }
         let blocked = delivery_binding["isolationDiagnostic"].is_object();
+        let lease_mode = if req.read_only {
+            crate::matter::path_lease::PathLeaseMode::ReadOnly
+        } else {
+            crate::matter::path_lease::PathLeaseMode::Write
+        };
+        let in_place_lease_root = (!blocked && delivery_binding["executionIsolation"] == "none")
+            .then(|| {
+                delivery_binding["executionRoot"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| canonical_ws.clone())
+            });
+        if let Some(root) = in_place_lease_root.as_deref() {
+            self.path_leases.check_conflict(
+                root,
+                Some(&req.workspace_path),
+                lease_mode,
+                req.supersedes.as_deref(),
+            )?;
+        }
 
         let conv = self.conversations.create_project_conversation(
             &NewProjectConversation {
@@ -2985,6 +3021,21 @@ impl SessionSupervisor {
             .as_str()
             .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?
             .to_owned();
+        let provisional_path_lease = if let Some(root) = in_place_lease_root.as_deref() {
+            let matter_id = matter
+                .as_ref()
+                .map(|(binding, _)| binding.matter_id.as_str());
+            Some(self.path_leases.acquire_provisional(
+                root,
+                Some(&req.workspace_path),
+                lease_mode,
+                matter_id,
+                &session_id,
+                req.supersedes.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
         let mut memory_query = format!("{} {brief}", req.title);
         for path in req
@@ -3248,6 +3299,12 @@ impl SessionSupervisor {
             return Ok(self.summarize(&plan));
         }
         self.finish_parent_dispatch(&mut plan)?;
+        if let Some(lease) = provisional_path_lease {
+            lease.commit();
+        }
+        if let Some(ref old_sid) = req.supersedes {
+            self.release_path_lease(old_sid);
+        }
 
         // A predecessor only leaves the current list after its successor is durable.
         // Bound predecessors are immutable. Only the activated kernel
@@ -3567,6 +3624,9 @@ impl SessionSupervisor {
             progress.insert("failed".to_owned(), json!(failed_tasks));
         }
         plan["runner"]["status"] = json!("failed");
+        if let Some(session_id) = plan["delegationOrigin"]["sessionId"].as_str() {
+            self.release_path_lease(session_id);
+        }
         self.persist_terminal_transition(plan, "worker")?;
         Ok(true)
     }
@@ -3766,6 +3826,7 @@ impl SessionSupervisor {
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        let mut path_lease_guard = self.path_leases.attach_execution_guard(session_id);
         let holds_lease = owns_lease();
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -3824,6 +3885,7 @@ impl SessionSupervisor {
                 current["updatedAt"] = json!(now_iso());
                 self.write_plan(&current)?;
             }
+            path_lease_guard.keep_alive();
             return Ok(EpisodeOutcome {
                 status: "queued",
                 content: String::new(),
@@ -3879,17 +3941,20 @@ impl SessionSupervisor {
                 outcome.status,
                 "awaiting_outcome" | "queued" | "waiting_agent"
             ) {
+                if matches!(outcome.status, "queued" | "waiting_agent") {
+                    path_lease_guard.keep_alive();
+                }
                 return Ok(outcome);
             }
             (outcome, Some(session_id.to_owned()))
         } else if is_legacy_coordinated {
-            let outcome = match execute_plan(
+            let outcome = match Box::pin(execute_plan(
                 &self.data_home,
                 &plan_id,
                 permission,
                 max_turns,
                 cancel,
-            )
+            ))
             .await
             {
                 Ok(out) => out,
@@ -3975,9 +4040,13 @@ impl SessionSupervisor {
                 }
             };
             let profile = self.profiles.read_strict(workspace_id)?;
-            let frozen_runtime = self
-                .worker_runtime_identity(&plan, profile.as_ref(), worker_model, &owns_lease)
-                .await?;
+            let frozen_runtime = Box::pin(self.worker_runtime_identity(
+                &plan,
+                profile.as_ref(),
+                worker_model,
+                &owns_lease,
+            ))
+            .await?;
             let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
@@ -4558,6 +4627,7 @@ impl SessionSupervisor {
                     current["updatedAt"] = json!(now_iso());
                     self.write_plan(&current)?;
                 }
+                path_lease_guard.keep_alive();
                 return Ok(EpisodeOutcome {
                     status: "queued",
                     content: String::new(),
@@ -4645,6 +4715,7 @@ impl SessionSupervisor {
             }
             Self::check_episode_generation(&plan, &updated)?;
             if let Some(waiting) = self.coordination_stopped_episode(&updated) {
+                path_lease_guard.keep_alive();
                 return Ok(EpisodeOutcome {
                     status: waiting,
                     stop: json!({"status":waiting}),
@@ -4652,10 +4723,14 @@ impl SessionSupervisor {
                 });
             }
 
+            let derived_status = derive_session_status(&updated);
             if matches!(
-                derive_session_status(&updated).as_str(),
+                derived_status.as_str(),
                 "accepted" | "cancelled" | "paused" | "superseded"
             ) {
+                if derived_status == "paused" {
+                    path_lease_guard.keep_alive();
+                }
                 return Ok(outcome);
             }
             // A steer may arrive after the last provider response, but before
@@ -4703,6 +4778,7 @@ impl SessionSupervisor {
                         json!({"planId": plan_id}),
                     );
                 }
+                path_lease_guard.keep_alive();
                 return Ok(outcome);
             }
             let turns_used = updated["delegationOrigin"]["workerTurnsUsed"]
@@ -4727,6 +4803,7 @@ impl SessionSupervisor {
                             .as_ref()
                             .and_then(external_worker::WorkerRunLease::token),
                     )?;
+                    path_lease_guard.keep_alive();
                     return Ok(outcome);
                 }
                 updated["delegationOrigin"]["agentWaitMessageId"] = question["id"].clone();
@@ -4747,6 +4824,7 @@ impl SessionSupervisor {
                         }),
                     );
                 }
+                path_lease_guard.keep_alive();
                 return Ok(outcome);
             }
             let mut final_status = match outcome.status {
@@ -4923,7 +5001,7 @@ impl SessionSupervisor {
                         updated.clone()
                     };
                     drop(transition.take());
-                    self.verify_plan(
+                    self.verify_plan_boxed(
                         &mut updated,
                         &mut ev_refs,
                         &run_id,
@@ -6101,6 +6179,7 @@ impl SessionSupervisor {
             let canonical_session_id = plan["delegationOrigin"]["sessionId"]
                 .as_str()
                 .unwrap_or(session_id);
+            self.release_path_lease(canonical_session_id);
             self.cancel_live_verification(canonical_session_id);
             if recovery_retain {
                 // Historical maintenance settles locally and creates no new Bot wake obligation.
@@ -6674,6 +6753,13 @@ mod tests {
             "glm-5.4"
         );
         assert!(frozen_worker_selection(&projected["origin"]).is_some());
+        sup.cancel_session_by_agent(
+            &entry.workspace_id,
+            &unspecified.session_id,
+            "release in-place test lease",
+            true,
+        )
+        .unwrap();
 
         let explicit = spawn(
             "explicit",

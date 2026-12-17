@@ -172,20 +172,40 @@ impl WorkerSpecification {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn mcp_prompt(&self, submit: bool) -> String {
+        self.mcp_prompt_for_binding(submit, false)
+    }
+
+    pub(crate) fn mcp_prompt_for_binding(&self, submit: bool, is_worktree: bool) -> String {
         let delivery = if submit {
             "When done, call peer_control matter_submit with operation_id, short_summary, and the complete report_body. If submission is unavailable, put the complete report in your final reply."
         } else {
             "Put the complete delivery report in your final reply. The host stores it as report.md."
         };
+        let workspace_guidance = if is_worktree {
+            "Perform repository edits, commands, and verification in the current managed Git worktree; commit cleanly if you made code changes (having zero commits is valid when no code change is needed)."
+        } else {
+            "Complete the requested local operations, investigation, and verification directly in the current authorized workspace and write a clear report; do not create unnecessary git commits."
+        };
         format!(
-            "{}\nFirst call matter_read on the current session's peer_control MCP tools with {{\"include_spec\":true}}. While specNextOffset is non-null, repeat with include_spec and spec_offset set to that value. Read the complete specification and check its SHA-256 against the bound digest. Use the MCP tool directly. Do not use native file tools to read the host data directory. Perform repository edits, commands, and verification in the current managed Git worktree.\n{}",
+            "{}\nFirst call matter_read on the current session's peer_control MCP tools with {{\"include_spec\":true}}. While specNextOffset is non-null, repeat with include_spec and spec_offset set to that value. Read the complete specification and check its SHA-256 against the bound digest. Use the MCP tool directly. Do not use native file tools to read the host data directory. {}\n{}",
             self.header(),
+            workspace_guidance,
             delivery,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn inline_prompt(&self, home: &Path) -> std::result::Result<String, &'static str> {
+        self.inline_prompt_for_binding(home, false)
+    }
+
+    pub(crate) fn inline_prompt_for_binding(
+        &self,
+        home: &Path,
+        is_worktree: bool,
+    ) -> std::result::Result<String, &'static str> {
         if u64::try_from(self.artifact.bytes).map_or(true, |bytes| bytes > INLINE_WORKER_SPEC_BYTES)
         {
             return Err("matter_worker_spec_mcp_required");
@@ -202,9 +222,15 @@ impl WorkerSpecification {
         }
         let text = String::from_utf8(slice.bytes).map_err(|_| "matter_worker_spec_unavailable")?;
         validate_artifact_text(&text, "spec").map_err(|_| "matter_worker_spec_unavailable")?;
+        let workspace_guidance = if is_worktree {
+            "Perform repository work in the current managed Git worktree (commit cleanly if you made code changes; zero commits is valid when no code change is needed) and deliver the full report in your final reply."
+        } else {
+            "Complete the requested local work directly in the current authorized workspace (no unnecessary git commits needed) and deliver the full report in your final reply."
+        };
         Ok(format!(
-            "{}\nThe complete authoritative specification follows as task context. Perform repository work in the current worktree and deliver the full report in your final reply.\n\n{}",
+            "{}\nThe complete authoritative specification follows as task context. {}\n\n{}",
             self.header(),
+            workspace_guidance,
             text,
         ))
     }

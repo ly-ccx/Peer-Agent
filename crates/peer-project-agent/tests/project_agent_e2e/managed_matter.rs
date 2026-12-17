@@ -40,7 +40,7 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let args = json!({
         "operationId":"managed-worker", "title":"Managed worker", "goal":"Edit the note",
         "instruction":"Read spec.md and edit the note", "doneMeans":["Note updated"],
-        "specBody":"managed authoritative content", "isolation":"none", "deliveryContract":"research_report"
+        "specBody":"managed authoritative content", "isolation":"none", "deliveryContract":"conditional_fix"
     });
     let dispatch = service
         .dispatch_supervised(host.supervisor(), &turn, &args)
