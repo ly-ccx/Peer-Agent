@@ -28,29 +28,46 @@ function verify(nativePath, missingEntry) {
       return Buffer.from(content);
     },
   };
+  const checkedBinaries = [];
   const fs = { statSync: () => ({ isDirectory: () => false }), existsSync: () => true };
   vm.runInNewContext(source, {
     require: name => {
       if (name === 'node:path') return nativePath;
       if (name === 'node:fs') return fs;
+      if (name === 'node:child_process') return { spawnSync: () => ({ status: 0, stdout: '', stderr: '' }) };
+      if (name === '../electron/main/signed-bundle.cjs') {
+        return {
+          regular: file => {
+            checkedBinaries.push(file);
+            return file;
+          },
+          verify: () => {},
+        };
+      }
       if (name === './check-browser-runtime.cjs') return browserRuntime;
       assert.equal(name, '@electron/asar');
       return asar;
     },
     __dirname: nativePath.resolve('apps/desktop/scripts'),
-    process: { argv: ['node', 'verify-packaged-runtime.cjs', nativePath.resolve('app.asar')] },
+    process: {
+      platform: nativePath === path.win32 ? 'win32' : 'linux',
+      argv: ['node', 'verify-packaged-runtime.cjs', nativePath.resolve('app.asar')],
+    },
     Buffer, console: { log: message => messages.push(message) },
   });
-  return { extracted, messages };
+  return { extracted, messages, checkedBinaries };
 }
 
 for (const [platform, nativePath] of [['posix', path.posix], ['win32', path.win32]]) {
   test(`packaged verifier discovers and reads runtime imports and subpath exports on ${platform}`, () => {
-    const { extracted, messages } = verify(nativePath);
+    const { extracted, messages, checkedBinaries } = verify(nativePath);
+    const suffix = platform === 'win32' ? '.exe' : '';
     assert.ok(messages.some(message => message.includes('verified 1 main-process workspace imports')));
     assert.ok(messages.some(message => message.includes('verified 2 interactive-content exports')));
     assert.ok(extracted.includes(nativePath.normalize('node_modules/@peer-agent/runtime-node/dist/index.mjs')));
     assert.ok(extracted.includes(nativePath.normalize('node_modules/@peer-agent/interactive-content/src/state.mjs')));
+    assert.ok(checkedBinaries.some(file => file.endsWith(`peer-credential-helper${suffix}`)));
+    assert.ok(checkedBinaries.some(file => file.endsWith(`peer-native${suffix}`)));
   });
 
   test(`packaged verifier still rejects a missing runtime dependency on ${platform}`, () => {

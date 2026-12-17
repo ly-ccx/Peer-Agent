@@ -48,7 +48,7 @@ export function FailureCard({attempt, author}: {attempt: Attempt; author: ReactN
     {author}
     <article className="projection-card is-failure">
       <header><strong><PeerIcon name="warning" size={15}/>{retrying ? (zh ? '正在重试…' : 'Retrying…') : cause + (zh ? '，消息已保留' : ' Your message was kept.')}</strong>
-        {f && <small>{f.durationMs} ms</small>}</header>
+        {f && f.durationMs > 0 && <small>{f.durationMs} ms</small>}</header>
       <div className="projection-actions">
         {p.actions.filter(a => attempt.actionIds.includes(a.actionId) && (a.kind === 'reconcile' || a.kind === 'retry_attempt' && attempt.retryable)).map(a => button(p,a))}
         {f && <button type="button" aria-expanded={expanded} onClick={() => expand(!expanded)}>
@@ -60,11 +60,13 @@ export function FailureCard({attempt, author}: {attempt: Attempt; author: ReactN
         [zh ? '凭据助手来源' : 'Credential helper', helper],
         [zh ? '助手状态' : 'Helper status', status ??
           (f.helperExists == null ? (zh ? '未检测' : 'Unchecked') : f.helperExists ? (zh ? '存在' : 'Present') : (zh ? '缺失' : 'Missing'))],
-        [zh ? '耗时' : 'Duration', f.durationMs+' ms'],[zh ? '诊断编号' : 'Diagnostic ID', f.diagnosticId],
+        ...(f.durationMs > 0 ? [[zh ? '耗时' : 'Duration', `${f.durationMs} ms`]] : []),
+        [zh ? '诊断编号' : 'Diagnostic ID', f.diagnosticId],
       ].map(([title,value]) => <div key={title}><dt>{title}</dt><dd>{value}</dd></div>)}</dl>}
     </article>
   </div>;
 }
+
 export function Receipt({item, open, author}: {item: Matter; open?: Open; author?: ReactNode}) {
   const p = useProjection()!;
   const zh = p.locale === 'zh';
@@ -113,8 +115,14 @@ export function ProjectionBar({open, locate}: {open: Open; locate: (inputId:stri
       {p.blocked && quarantineMessage(reason, p.locale)}
       {notice}<button type="button" onClick={() => void p.refresh()}>{zh ? '刷新状态' : 'Refresh'}</button>
     </div>}
-    {a && <div className="needs-you-bar" data-result={item?.resultId} data-action={a.actionId}>
-      <b>{zh ? '需要你' : 'Needs you'}</b><span>{item?.display[p.locale]} {a.display[p.locale]}</span>
+    {a && (() => {
+      const itemLabel = item?.display[p.locale] ?? '';
+      const actionLabel = a.display[p.locale] ?? '';
+      const barText = itemLabel && actionLabel && itemLabel.endsWith(actionLabel)
+        ? itemLabel
+        : [itemLabel, actionLabel].filter(Boolean).join(' ');
+      return <div className="needs-you-bar" data-result={item?.resultId} data-action={a.actionId}>
+      <b>{zh ? '需要你' : 'Needs you'}</b><span>{barText}</span>
       <button type="button" onClick={() => {
         if (item) return open({matterId:item.matterId,number:item.number,title:item.display[p.locale],focusDecision:a.kind === 'decision_gate'});
         const target = document.querySelector<HTMLElement>(`.projection-entry [data-action="${CSS.escape(a.actionId)}"]`);
@@ -125,6 +133,7 @@ export function ProjectionBar({open, locate}: {open: Open; locate: (inputId:stri
         }
         target.scrollIntoView({block:'nearest'}); target?.focus();
       }}>{zh ? '打开' : 'Open'}<PeerIcon name="chevronRight" size={12}/></button>
-    </div>}
+    </div>;
+    })()}
   </div>;
 }

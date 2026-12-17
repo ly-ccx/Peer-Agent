@@ -21,6 +21,7 @@ interface HarnessOptions {
   readonly read: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly setRuntime?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly draftRuntimeOverride?: RuntimeBinding | null;
+  readonly onSessionSend?: (input: Record<string, unknown>) => void;
 }
 
 function loadHookHarness(options: HarnessOptions) {
@@ -77,9 +78,10 @@ function loadHookHarness(options: HarnessOptions) {
         flush: async () => {},
         observeReceived: () => {},
         getSnapshot: () => ({ draft: { ...draftState }, rejected: {} }),
-        send: async () => {
+        send: async (payload: Record<string, unknown>) => {
           // Simulates real session.send clearing draft.runtimeOverride synchronously.
           draftState = { ...draftState, runtimeOverride: undefined };
+          options.onSessionSend?.(payload);
           return { ok: true, input: { workspaceId: 'ws-1', inputId: 'in-1' } };
         },
         retry: async () => ({ ok: true }),
@@ -466,4 +468,63 @@ test('conversation pager never requests or subscribes to a split quiet feed, inc
     assert.equal(reads.length, before);
     harness.unmount();
   }
+});
+
+test('explicit user send increments followRequestId and prefers logicalConversationId over stale handoff activeId', async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const reads: Array<Record<string, unknown>> = [];
+  const harness = loadHookHarness({
+    read: async p => {
+      if (p.view === 'cards') return { ok: true, cards: [] };
+      reads.push(p);
+      return {
+        ok: true,
+        conversationId: 'logical-uuid-L',
+        logicalConversationId: 'logical-uuid-L',
+        messages: [],
+      };
+    },
+    onSessionSend: payload => {
+      sent.push(payload);
+    },
+  });
+  // Pass stale handoff-* as activeId while mainConversationId is the authoritative logical L.
+  harness.mount('ws-1', true, false, undefined, 'logical-uuid-L', 'handoff-94c05c5f-stale');
+  await harness.flush();
+  const beforeFollow = harness.current().followRequestId;
+  await harness.current().send('滴滴滴 还活着吗');
+  await harness.flush();
+  assert.ok(harness.current().followRequestId > beforeFollow, 'send() must increment followRequestId to pin viewport to bottom');
+  assert.equal(sent.length, 1);
+  assert.notEqual(reads.at(-1)?.conversationId, 'handoff-94c05c5f-stale');
+  // Live streaming activity on the authoritative logical conversation L must be accepted,
+  // while stale handoff-* activity must not hijack the main conversation.
+  harness.emitActivity({
+    workspaceId: 'ws-1',
+    conversationId: 'logical-uuid-L',
+    turnId: 'turn-live-1',
+    status: 'running',
+    phase: 'streaming',
+    startedAt: '2026-12-17T06:00:00Z',
+    updatedAt: '2026-12-17T06:00:01Z',
+    text: '正在处理…',
+    steps: [],
+  } as unknown as ProjectAgentActivity);
+  await harness.flush();
+  assert.equal(harness.mergedActivities().length, 1);
+  assert.equal(harness.mergedActivities()[0]?.conversationId, 'logical-uuid-L');
+  harness.emitActivity({
+    workspaceId: 'ws-1',
+    conversationId: 'handoff-94c05c5f-stale',
+    turnId: 'turn-stale',
+    status: 'running',
+    phase: 'streaming',
+    startedAt: '2026-12-17T06:00:00Z',
+    updatedAt: '2026-12-17T06:00:02Z',
+    text: 'stale',
+    steps: [],
+  } as unknown as ProjectAgentActivity);
+  await harness.flush();
+  assert.equal(harness.mergedActivities().length, 1);
+  harness.unmount();
 });

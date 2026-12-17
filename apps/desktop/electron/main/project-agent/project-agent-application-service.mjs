@@ -630,7 +630,7 @@ export function createProjectAgentApplicationService({
         : !page?.ok && page?.code?.startsWith('coordination_') ? projectBotRecoveryStatus(page.code) : null;
       if (!page?.ok) return { ...page, recovery };
       try {
-        const targetConversationId = payload.matterId ?? page.threadRuntime?.conversationId ?? payload.conversationId ?? resolveConversationId?.(payload.workspaceId);
+        const targetConversationId = payload.matterId ?? page.logicalConversationId ?? page.threadRuntime?.conversationId ?? page.conversationId ?? payload.conversationId ?? resolveConversationId?.(payload.workspaceId);
         const activity = page.activity !== undefined ? page.activity : readActivity(payload.workspaceId);
         return { ...page, recovery, activity: targetConversationId && activity?.conversationId === targetConversationId ? activity : null };
       } catch {

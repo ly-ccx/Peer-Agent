@@ -83,7 +83,7 @@ export function useBotList(active = true, startupFocus = true) {
     for (const slot of botSwitchViewCache.retained()) {
       const current = sorted.find(row => row.workspaceId === slot.workspaceId);
       const previous = catalogRef.current.find(row => row.workspaceId === slot.workspaceId);
-      const liveConversationId = activeBotConversationId(current?.profile);
+      const liveConversationId = current?.logicalConversationId || activeBotConversationId(current?.profile);
       if (!current || (slot.conversationId !== current.profile.agentConversationId && slot.conversationId !== liveConversationId) || (previous?.preview && !current.preview)) {
         botSwitchViewCache.evict(slot.workspaceId);
         readBotDetails.invalidate(slot.workspaceId);

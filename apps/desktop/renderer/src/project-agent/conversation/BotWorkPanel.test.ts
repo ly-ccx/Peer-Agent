@@ -27,7 +27,12 @@ interface MotionWatcher {
   readonly cancelled: () => boolean;
 }
 
-function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePreference?: boolean } = {}, list: unknown = null) {
+function mountBotWorkPanel(
+  initialWidth: number,
+  initialProps: { readonly widePreference?: boolean } = {},
+  list: unknown = null,
+  projection: unknown = undefined,
+) {
   const calls: string[] = [];
   let width = initialWidth;
   let observerCallback: (() => void) | null = null;
@@ -92,8 +97,8 @@ function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePr
       }
     },
     require(id: string) {
-      if (id === '../state/useBotProjection') return { useProjection: () => undefined };
-      if (id === './ProjectionSurfaces') return {};
+      if (id === '../state/useBotProjection') return { useProjection: () => projection };
+      if (id === './ProjectionSurfaces') return { Receipt: 'projection-receipt' };
       if (id === "./QuietEventRow") return { QuietContext: { Provider: "provider" } };
       if (id === "./QuietInspectorView") return { useQuietInspector: () => ({}) };
       if (id === 'react/jsx-runtime') return jsxRuntime;
@@ -409,4 +414,56 @@ test('waiting matters stay in the overview list without a second read or a pinne
   assert.ok(!nodes.some(node => node.type === 'ledger-controls' || node.props.className === 'matter-thin-ledger'
     || node.props.className === 'matter-thin-status' || node.props.children === '等待外部确认'));
   assert.ok(!panel.calls.includes('get'));
+});
+
+test('BotWorkPanel keeps rich MatterWorkList when v10 projection is active and never floods panel with flat historical receipts', () => {
+  const activeMatter = {
+    matterId: 'm-active',
+    number: 21,
+    title: '恢复 Frost v2 工作现场',
+    revision: 3,
+    status: 'active',
+    lifecycleState: 'working',
+    needsYou: false,
+    lastEffectiveChangeAt: '2026-12-17T06:00:00Z',
+  };
+  const historicalItems = Array.from({ length: 12 }, (_, idx) => ({
+    matterId: `m-hist-${idx + 1}`,
+    number: idx + 1,
+    semanticCode: idx % 2 === 0 ? 'delivered' : 'cancelled',
+    display: { zh: `#${idx + 1} 历史任务 · 已交付`, en: `#${idx + 1} Historical · Delivered` },
+    timeline: { status: 'acked', messageId: `msg-${idx + 1}` },
+    verification: { status: 'passed', deliveryValidity: 'valid', l1: 'passed', l2: 'passed', reasonCodes: [] },
+    finalization: { status: 'completed', summary: '完成' },
+    actionIds: [],
+  }));
+  const actionableItem = {
+    matterId: 'm-retry-fin',
+    number: 22,
+    semanticCode: 'finalization_failed',
+    display: { zh: '#22 收尾重投 · 结果汇报未完成', en: '#22 Retry · Finalization failed' },
+    timeline: { status: 'none' },
+    verification: { status: 'passed', deliveryValidity: 'valid', l1: 'passed', l2: 'passed', reasonCodes: [] },
+    finalization: { status: 'failed' },
+    actionIds: ['act-fin-22'],
+  };
+  const panel = mountBotWorkPanel(
+    1200,
+    { widePreference: true },
+    { active: [activeMatter], activeCount: 1, needsYou: [], delivered: [], cancelled: [] },
+    {
+      active: true,
+      locale: 'zh',
+      snapshot: { items: [...historicalItems, actionableItem], attempts: [], rail: [] },
+      actions: [{ actionId: 'act-fin-22', kind: 'retry_finalization', enabled: true, display: { zh: '重试汇报', en: 'Retry' } }],
+    },
+  );
+  const nodes = elements(panel.nodes.aside);
+  const workList = nodes.find(node => Array.isArray(node.props.matters));
+  assert.ok(workList, 'MatterWorkList must remain mounted when projection is active');
+  assert.equal((workList.props.matters as Array<{ matterNumber?: number; title?: string }>)[0]?.matterNumber, 21);
+  assert.equal((workList.props.matters as Array<{ matterNumber?: number; title?: string }>)[0]?.title, '恢复 Frost v2 工作现场');
+  const receiptCards = nodes.filter(node => node.type === 'projection-receipt');
+  assert.equal(receiptCards.length, 1, 'Only actionable retry_finalization/reconcile items should mount a compact Receipt');
+  assert.equal((receiptCards[0]?.props.item as { matterId?: string } | undefined)?.matterId, 'm-retry-fin');
 });

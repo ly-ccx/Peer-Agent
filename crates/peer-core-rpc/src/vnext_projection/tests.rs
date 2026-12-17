@@ -238,11 +238,15 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
     let history = direct.items.iter().find(|m| m.number == 58).unwrap();
     assert_eq!(history.run_id.as_ref(), Some(&snapshot.results[0].run_id));
     assert_eq!(history.semantic_code, "verification_failed_delivered");
-    assert_eq!(history.display.zh, "#58 核对未通过，已汇报结果");
+    assert_eq!(history.display.zh, "#58 review · 核对未通过，已汇报结果");
     assert_eq!(
         history.display.en,
-        "#58 Verification failed, receipt delivered"
+        "#58 review · Verification failed, receipt delivered"
     );
+    let legacy_delivered = direct.items.iter().find(|m| m.number == 1).unwrap();
+    assert_eq!(legacy_delivered.semantic_code, "delivered");
+    assert_eq!(legacy_delivered.display.zh, "#1 review · 已交付");
+    assert_eq!(legacy_delivered.display.en, "#1 review · Delivered");
     assert_eq!(history.verification.l1, GateState::Passed);
     assert_eq!(history.verification.l2, Some(ReviewState::Rejected));
     assert_eq!(

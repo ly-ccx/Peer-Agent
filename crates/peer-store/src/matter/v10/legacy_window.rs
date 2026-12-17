@@ -336,7 +336,7 @@ impl InteractionSnapshot<'_> {
     pub fn pending_inputs(&self) -> Result<(Vec<Value>, usize, u32)> {
         let mut q=self.tx.prepare("SELECT a.input_id,t.payload_json,t.payload_digest,count(*) OVER()
         FROM turn_attempts a JOIN timeline_outbox t ON t.target_logical_conversation_id=a.logical_conversation_id AND t.deterministic_message_id=a.input_ref
-        WHERE a.logical_conversation_id=? AND a.attempt_kind='foreground' AND a.state='queued' AND a.parent_attempt_id IS NULL
+        WHERE a.logical_conversation_id=? AND a.attempt_kind='foreground' AND a.state IN ('queued','preparing','running','failed','effect_unknown') AND a.parent_attempt_id IS NULL
         AND t.entity_kind='input' AND t.purpose='input' AND t.state NOT IN ('committed','acked')
         ORDER BY t.seq DESC LIMIT 50")?;
         let mut rows = q.query([&self.logical])?;
@@ -348,14 +348,29 @@ impl InteractionSnapshot<'_> {
                 return Err(Error::DigestConflict);
             }
             let p: Value = serde_json::from_str(&raw)?;
-            let m = &p["message"];
-            if m["inputId"] != r.get::<_, String>(0)?
-                || m["role"] != "user"
-                || m["kind"] != "user_input"
-            {
+            let expected_input: String = r.get(0)?;
+            let m = if p["message"].is_object() {
+                let m = &p["message"];
+                if m["inputId"] != expected_input
+                    || m["role"] != "user"
+                    || m["kind"] != "user_input"
+                {
+                    return Err(Error::Corrupt);
+                }
+                m.clone()
+            } else if p["input"] == expected_input && p["text"].is_string() {
+                json!({
+                    "inputId": expected_input,
+                    "role": "user",
+                    "kind": "user_input",
+                    "content": p["text"],
+                    "createdAt": p["createdAt"],
+                    "surface": p["surface"].as_str().unwrap_or("desktop"),
+                })
+            } else {
                 return Err(Error::Corrupt);
-            }
-            inputs.push(m.clone());
+            };
+            inputs.push(m);
             total = r.get(3)?;
         }
         inputs.reverse();

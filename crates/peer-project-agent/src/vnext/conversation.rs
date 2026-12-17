@@ -176,7 +176,7 @@ pub fn window(
     quiet.has_more = page.has_more;
     let version = crate::sha256_json(&json!([main.logical, before, messages, cursor]));
     if opts.source_version.as_deref() == Some(&version) {
-        return json!({"ok":true,"status":"unchanged","sourceVersion":version});
+        return json!({"ok":true,"status":"unchanged","conversationId":main.logical,"logicalConversationId":main.logical,"sourceVersion":version});
     }
     json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,
         "messages":messages,"cards":messages.iter().filter_map(|m|m["cards"].as_array()).flatten().collect::<Vec<_>>(),"nextCursor":cursor,"hasMore":page.has_more,"sourceVersion":version})
@@ -290,7 +290,7 @@ pub(crate) fn interactions(
         ]));
         if opts.source_version.as_deref() == Some(&version) {
             return Ok(
-                json!({"ok":true,"status":"unchanged","sourceVersion":version,"sourceRevision":revision,"deliveryBlocker":page["deliveryBlocker"]}),
+                json!({"ok":true,"status":"unchanged","conversationId":main.logical,"logicalConversationId":main.logical,"sourceVersion":version,"sourceRevision":revision,"deliveryBlocker":page["deliveryBlocker"]}),
             );
         }
         page["sourceVersion"] = json!(version);
