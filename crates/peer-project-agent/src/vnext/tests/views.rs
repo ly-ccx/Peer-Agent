@@ -729,4 +729,111 @@ fn vnext_multi_segment_logical_timeline_reads_sealed_active_and_inflight_inputs(
     assert_eq!(older_msgs.len(), 2);
     assert_eq!(older_msgs[0]["content"], "第一段历史消息");
     assert_eq!(older_msgs[1]["content"], "第一段历史回复");
+
+    // Round 3: an input that fails immediately (e.g. MODEL_LOAD_FAILED) BEFORE its outbox
+    // row is committed to the public segment must remain echoed in `pendingInputs` so the
+    // user bubble and in-place FailureCard never vanish; once flushed, it moves cleanly
+    // into `messages` with zero duplication and `pendingInputs` clears.
+    k.enqueue_input(op("in-3"), &l, "u3", "立即失败的输入")
+        .unwrap();
+    let c3 = k
+        .claim_next_due_input(op("claim-3"), &l, 900_000)
+        .unwrap()
+        .unwrap();
+    let failure = FailureFacts::new(FailureStage::ModelLoad, CauseCode::ModelLoadFailed)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: c3.attempt_id.clone(),
+            },
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    k.transition_attempt(
+        op("fail-3"),
+        &c3.attempt_id,
+        c3.version,
+        db::Transition::Failed(&failure),
+    )
+    .unwrap();
+    let page_failed_unflushed = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert_eq!(
+        page_failed_unflushed["pendingInputs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(page_failed_unflushed["pendingInputs"][0]["inputId"], "u3");
+    assert_eq!(
+        page_failed_unflushed["pendingInputs"][0]["text"],
+        "立即失败的输入"
+    );
+
+    // Flush the input outbox row (and failure card row): `u3` moves into `messages` and
+    // `pendingInputs` empties cleanly.
+    while k.commit_next_timeline_item(F, &l).unwrap().is_some() {}
+    let page_failed_flushed = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert!(
+        page_failed_flushed["pendingInputs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let flushed_msgs = page_failed_flushed["messages"].as_array().unwrap();
+    let u3_count = flushed_msgs
+        .iter()
+        .filter(|m| m["kind"] == "user_input" && m["content"] == "立即失败的输入")
+        .count();
+    assert_eq!(u3_count, 1);
+
+    // Round 4: an `effect_unknown` attempt whose input outbox row is still unflushed also
+    // stays visible in `pendingInputs` until committed.
+    k.enqueue_input(op("in-4"), &l, "u4", "结果待核验的输入")
+        .unwrap();
+    let c4 = k
+        .claim_next_due_input(op("claim-4"), &l, 900_000)
+        .unwrap()
+        .unwrap();
+    k.transition_attempt(
+        op("run-4"),
+        &c4.attempt_id,
+        c4.version,
+        db::Transition::Running("mt-4"),
+    )
+    .unwrap();
+    k.transition_attempt(
+        op("unknown-4"),
+        &c4.attempt_id,
+        c4.version + 1,
+        db::Transition::EffectUnknown,
+    )
+    .unwrap();
+    let page_unknown_unflushed = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert_eq!(
+        page_unknown_unflushed["pendingInputs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(page_unknown_unflushed["pendingInputs"][0]["inputId"], "u4");
+    while k.commit_next_timeline_item(F, &l).unwrap().is_some() {}
+    let page_unknown_flushed = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert!(
+        page_unknown_flushed["pendingInputs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        page_unknown_flushed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "user_input" && m["content"] == "结果待核验的输入")
+            .count(),
+        1
+    );
 }
