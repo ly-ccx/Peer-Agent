@@ -177,10 +177,22 @@ impl AcpApprovalBridge {
                     } if tool_id == &id
                         && matches!(update["status"].as_str(), Some("completed" | "failed")) =>
                     {
-                        let result = if update["status"] == "completed" {
+                        let completed = update["status"] == "completed";
+                        let mut output = json!({
+                            "status": if completed { "completed" } else { "failed" },
+                            "externalToolCallId": id,
+                        });
+                        if let Some(code) = update["rawOutput"]["exitCode"]
+                            .as_i64()
+                            .or_else(|| update["rawOutput"]["exit_code"].as_i64())
+                            .or_else(|| update["exitCode"].as_i64())
+                        {
+                            output["exitCode"] = json!(code);
+                        }
+                        let result = if completed {
                             EffectOutcome {
                                 status: "success",
-                                output: json!({"status":"completed"}),
+                                output,
                                 error: None,
                                 input_diagnostic: None,
                                 artifacts: vec![],
@@ -189,7 +201,16 @@ impl AcpApprovalBridge {
                                 not_dispatched: false,
                             }
                         } else {
-                            EffectOutcome::failed("runtime_acp_tool_failed")
+                            EffectOutcome {
+                                status: "error",
+                                output,
+                                error: Some("runtime_acp_tool_failed"),
+                                input_diagnostic: None,
+                                artifacts: vec![],
+                                ended: true,
+                                materialization: None,
+                                not_dispatched: false,
+                            }
                         };
                         let _ = outcome.send(result);
                         observe(event);

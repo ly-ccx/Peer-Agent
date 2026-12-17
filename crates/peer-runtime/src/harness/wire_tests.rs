@@ -1069,6 +1069,7 @@ for raw in sys.stdin:
 
     let run_cases = |permission: RuntimePermissionTranslator,
                      cases: serde_json::Value,
+                     approve_ids: &'static [&'static str],
                      suffix: &str| {
         let script = script.clone();
         let frozen_inst = frozen_inst.clone();
@@ -1100,23 +1101,34 @@ for raw in sys.stdin:
                 super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
             driver.start(id, tr, &cases.to_string(), &[]).await.unwrap();
             let cancel = crate::CancellationToken::new();
+            let mut prompted = Vec::new();
             let final_result;
             loop {
-                if let super::ClaudeObservation::Completed { success, result } =
-                    driver.next(&cancel).await.unwrap()
-                {
-                    assert!(success, "expected completed turn for {suffix}");
-                    final_result = result;
-                    break;
+                match driver.next(&cancel).await.unwrap() {
+                    super::ClaudeObservation::Approval(request) => {
+                        let allow = approve_ids.contains(&request.id.as_str());
+                        prompted.push((request.id.clone(), request.tool, request.force_approval));
+                        driver.decide(*request, allow).await.unwrap();
+                    }
+                    super::ClaudeObservation::Completed { success, result } => {
+                        assert!(success, "expected completed turn for {suffix}");
+                        final_result = result;
+                        break;
+                    }
+                    _ => {}
                 }
             }
             driver.stop().await.unwrap();
-            serde_json::from_str::<serde_json::Value>(final_result.as_deref().unwrap()).unwrap()
+            (
+                serde_json::from_str::<serde_json::Value>(final_result.as_deref().unwrap())
+                    .unwrap(),
+                prompted,
+            )
         }
     };
 
-    // 1. ReadOnly: in-workspace Glob/Grep/LS allowed; outside/.ssh/traversal/Bash denied
-    let ro_decisions = run_cases(
+    // 1. ReadOnly: in-workspace Glob/Grep/LS allowed; outside/.ssh/traversal/Bash hard-denied
+    let (ro_decisions, ro_prompted) = run_cases(
         RuntimePermissionTranslator::ReadOnly,
         json!([
             {"id": "g1", "name": "Glob", "input": {"pattern": "**/*.rs"}},
@@ -1127,9 +1139,14 @@ for raw in sys.stdin:
             {"id": "g_trav", "name": "Glob", "input": {"pattern": "../outside-dir/*"}},
             {"id": "b_ro", "name": "Bash", "input": {"command": "git status --short"}},
         ]),
+        &[],
         "readonly",
     )
     .await;
+    assert!(
+        ro_prompted.is_empty(),
+        "ReadOnly must not prompt: {ro_prompted:?}"
+    );
     assert_eq!(ro_decisions["g1"], "allow", "{ro_decisions}");
     assert_eq!(ro_decisions["r1"], "allow", "{ro_decisions}");
     assert_eq!(ro_decisions["l1"], "allow", "{ro_decisions}");
@@ -1138,22 +1155,42 @@ for raw in sys.stdin:
     assert_eq!(ro_decisions["g_trav"], "deny", "{ro_decisions}");
     assert_eq!(ro_decisions["b_ro"], "deny", "{ro_decisions}");
 
-    // 2. Ask & AutoWorkspace: Bash remains denied
+    // 2. Ask & AutoWorkspace (ADR 164 Wave C B1): safe Bash routes to forced live approval;
+    //    protected-path Bash (.env/.ssh) and PowerShell stay hard-denied without prompting.
     for (tier, tag) in [
         (RuntimePermissionTranslator::Ask, "ask"),
         (RuntimePermissionTranslator::AutoWorkspace, "auto"),
     ] {
-        let decisions = run_cases(
+        let (decisions, prompted) = run_cases(
             tier,
-            json!([{"id": "b1", "name": "Bash", "input": {"command": "git status --short"}}]),
+            json!([
+                {"id": "b_allow", "name": "Bash", "input": {"command": "git status --short"}},
+                {"id": "b_deny", "name": "Bash", "input": {"command": "ls -la"}},
+                {"id": "b_env", "name": "Bash", "input": {"command": "cat .env"}},
+                {"id": "b_ssh", "name": "Bash", "input": {"command": "cat ~/.ssh/id_rsa"}},
+                {"id": "ps1", "name": "PowerShell", "input": {"command": "Get-Location"}},
+            ]),
+            &["b_allow"],
             tag,
         )
         .await;
-        assert_eq!(decisions["b1"], "deny", "{tag}: {decisions}");
+        assert_eq!(
+            prompted,
+            vec![
+                ("b_allow".to_owned(), "Bash", true),
+                ("b_deny".to_owned(), "Bash", true),
+            ],
+            "{tag}: only safe Bash should route to forced approval: {prompted:?}"
+        );
+        assert_eq!(decisions["b_allow"], "allow", "{tag}: {decisions}");
+        assert_eq!(decisions["b_deny"], "deny", "{tag}: {decisions}");
+        assert_eq!(decisions["b_env"], "deny", "{tag}: {decisions}");
+        assert_eq!(decisions["b_ssh"], "deny", "{tag}: {decisions}");
+        assert_eq!(decisions["ps1"], "deny", "{tag}: {decisions}");
     }
 
     // 3. FullAccess: in-workspace Glob/Grep/LS & safe Bash allowed; .env/.ssh Bash & PowerShell denied
-    let full_decisions = run_cases(
+    let (full_decisions, full_prompted) = run_cases(
         RuntimePermissionTranslator::FullAccess,
         json!([
             {"id": "g2", "name": "Glob", "input": {"pattern": "**/*.rs"}},
@@ -1164,9 +1201,14 @@ for raw in sys.stdin:
             {"id": "b_ssh", "name": "Bash", "input": {"command": "cat ~/.ssh/id_rsa"}},
             {"id": "ps1", "name": "PowerShell", "input": {"command": "Get-Location"}},
         ]),
+        &[],
         "full",
     )
     .await;
+    assert!(
+        full_prompted.is_empty(),
+        "FullAccess must not prompt: {full_prompted:?}"
+    );
     assert_eq!(full_decisions["g2"], "allow", "{full_decisions}");
     assert_eq!(full_decisions["r2"], "allow", "{full_decisions}");
     assert_eq!(full_decisions["l2"], "allow", "{full_decisions}");

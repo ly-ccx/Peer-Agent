@@ -593,15 +593,37 @@ impl ProjectAgentRunner {
                 id,
                 name,
                 succeeded,
+                output_preview,
+                exit_code,
+                ..
             } => {
                 let status = if succeeded { "success" } else { "failed" };
-                let result = json!({"status": status});
+                let mut result = json!({"status": status});
+                if let Some(code) = exit_code {
+                    result["exitCode"] = json!(code);
+                }
+                if let Some(preview) = output_preview {
+                    result["outputPreview"] = json!(preview);
+                }
                 self.record_external_tool_finish(
                     workspace,
                     content,
                     &id,
                     &format!("claude.{name}"),
                     succeeded,
+                    result,
+                );
+            }
+            ClaudeObservation::ToolDenied {
+                id, name, reason, ..
+            } => {
+                let result = json!({"status": "denied", "reason": reason});
+                self.record_external_tool_finish(
+                    workspace,
+                    content,
+                    &id,
+                    &format!("claude.{name}"),
+                    false,
                     result,
                 );
             }
@@ -683,6 +705,9 @@ mod tests {
                 id: "toolu_1".into(),
                 name: "Read",
                 succeeded: true,
+                input: Some(json!({"file_path": "README.md"})),
+                output_preview: Some("README contents".into()),
+                exit_code: None,
             },
             None,
         );

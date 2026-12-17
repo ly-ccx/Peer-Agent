@@ -417,11 +417,20 @@ fn row_summary(
             .as_str()
             .or_else(|| r["blockReason"].as_str())
     });
-    attach_presentation(read, id, doc, &mut summary, awaiting_approval, failure_code);
+    attach_presentation(
+        home,
+        read,
+        id,
+        doc,
+        &mut summary,
+        awaiting_approval,
+        failure_code,
+    );
     Ok(summary)
 }
 
 fn attach_presentation(
+    home: &Path,
     read: Option<&MatterRead<'_>>,
     id: &str,
     doc: &Value,
@@ -431,11 +440,13 @@ fn attach_presentation(
 ) {
     if let Some(read) = read.filter(|_| !id.is_empty())
         && let Ok(Some(records)) = read.presentation_records(id)
-        && let Ok(bundle) = crate::vnext::projection::build_matter_presentation_from_records(
-            &records,
-            awaiting_approval,
-            failure_code,
-        )
+        && let Ok(bundle) =
+            crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                &records,
+                Some(home),
+                awaiting_approval,
+                failure_code,
+            )
     {
         target["presentation"] = json!(bundle.presentation);
         target["workspaceBinding"] = json!(if bundle.is_git_worktree {
@@ -712,6 +723,7 @@ impl MatterService {
             });
             let doc_snapshot = doc.clone();
             attach_presentation(
+                &self.home,
                 Some(read),
                 &id,
                 &doc_snapshot,
@@ -1007,8 +1019,11 @@ impl MatterService {
                 return Ok(None);
             };
             Ok(
-                crate::vnext::projection::build_matter_presentation_from_records(
-                    &records, false, None,
+                crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                    &records,
+                    Some(&self.home),
+                    false,
+                    None,
                 )
                 .ok(),
             )

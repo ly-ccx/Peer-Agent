@@ -121,16 +121,28 @@ pub(crate) fn error_envelope_with_tools(body: &str, tool_call_count: u64) -> boo
     }
     // Multiline provider/CLI error shell detection applies only when zero tools
     // executed and the body does not look like a structured Markdown report.
-    if tool_call_count > 0 || s.len() > 2048 || has_analytical_markdown_structure(s) {
+    // Inspect the leading 2048-byte UTF-8 prefix so oversize pure error dumps
+    // cannot bypass rejection via the overflow truncation path (ADR 164 Wave C).
+    if tool_call_count > 0 || has_analytical_markdown_structure(s) {
         return false;
     }
-    let first_line = s
+    let sample = crate::runner::clip_utf8_bytes(s, 2048);
+    let first_line = sample
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     let first_lower = first_line.to_ascii_lowercase();
-    let lower = s.to_ascii_lowercase();
+    let lower = sample.to_ascii_lowercase();
+    if s.len() > 2048
+        && first_line.starts_with('{')
+        && (lower.contains("\"error\"") || lower.contains("\"statuscode\""))
+        && MULTILINE_ERROR_TOKENS
+            .iter()
+            .any(|token| lower.contains(token))
+    {
+        return true;
+    }
     let starts_like_error = MULTILINE_ERROR_PREFIXES
         .iter()
         .any(|prefix| first_lower.starts_with(prefix))
@@ -147,8 +159,8 @@ pub(crate) fn error_envelope_with_tools(body: &str, tool_call_count: u64) -> boo
         return true;
     }
     // Also detect multi-line error prefix followed by a raw JSON error object.
-    if let Some(brace) = s.find('{')
-        && is_json_error_shell(s[brace..].trim())
+    if let Some(brace) = sample.find('{')
+        && is_json_error_shell(sample[brace..].trim())
     {
         return true;
     }
@@ -196,7 +208,7 @@ pub(crate) fn verdict(report: &Value) -> SemanticVerification {
     }
 }
 
-pub(super) struct CandidateInspection {
+pub(crate) struct CandidateInspection {
     pub verification: VerificationV2,
     pub evidence_facts: ExecutionEvidenceFact,
     pub worktree_facts: Option<WorktreeFacts>,
@@ -231,6 +243,16 @@ pub(crate) fn compute_attention_flags(
 }
 
 fn summarize_provenance_row(row: &Value) -> String {
+    if let Some(summary) = row["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return crate::redact_shell_output(summary)
+            .chars()
+            .take(160)
+            .collect();
+    }
     if let Some(text) = row["bodyPreview"]["text"].as_str()
         && let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty())
     {
@@ -244,6 +266,92 @@ fn summarize_provenance_row(row: &Value) -> String {
     crate::redact_shell_output(cap).chars().take(160).collect()
 }
 
+pub(crate) fn collect_execution_evidence_from_rows(
+    rows: &[Value],
+    worktree_facts: Option<&WorktreeFacts>,
+    overflow_artifact_ref: Option<peer_protocol::projection::OverflowArtifactRef>,
+    evidence_captured: bool,
+) -> (ExecutionEvidenceFact, u64) {
+    let mut seen_calls = std::collections::HashSet::new();
+    let mut touched_paths = std::collections::HashSet::new();
+    let mut tool_call_count = 0u64;
+    let mut failed_tool_count = 0u64;
+    let mut denied_tool_count = 0u64;
+    let mut succeeded_tool_count = 0u64;
+    let mut command_samples = Vec::new();
+    for row in rows {
+        if let Some(artifacts) = row["artifactRefs"].as_array() {
+            for a in artifacts.iter().filter_map(Value::as_str) {
+                touched_paths.insert(a.to_owned());
+            }
+        }
+        if let Some(paths) = row["touchedPaths"].as_array() {
+            for path in paths.iter().filter_map(Value::as_str) {
+                touched_paths.insert(path.to_owned());
+            }
+        }
+        if let Some(artifacts) = row["userArtifacts"].as_array() {
+            for a in artifacts.iter().filter_map(|v| v["path"].as_str()) {
+                touched_paths.insert(a.to_owned());
+            }
+        }
+        let call_id = row["toolCallId"]
+            .as_str()
+            .or_else(|| row["evidenceRef"].as_str())
+            .unwrap_or_default();
+        if !call_id.is_empty() && !seen_calls.insert(call_id.to_owned()) {
+            continue;
+        }
+        tool_call_count += 1;
+        let outcome = match row["status"].as_str() {
+            Some("success") => {
+                succeeded_tool_count += 1;
+                EvidenceCommandOutcome::Ok
+            }
+            Some("failed") => {
+                failed_tool_count += 1;
+                EvidenceCommandOutcome::Failed
+            }
+            Some("denied") => {
+                denied_tool_count += 1;
+                EvidenceCommandOutcome::Denied
+            }
+            _ => EvidenceCommandOutcome::Unknown,
+        };
+        if command_samples.len() < 12 {
+            command_samples.push(EvidenceCommandSample {
+                tool: row["toolName"]
+                    .as_str()
+                    .or_else(|| row["capabilityId"].as_str())
+                    .unwrap_or("tool")
+                    .to_owned(),
+                summary: summarize_provenance_row(row),
+                exit_code: row["exitCode"]
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok()),
+                outcome,
+            });
+        }
+    }
+    if let Some(wf) = worktree_facts {
+        for path in &wf.changed_files {
+            touched_paths.insert(path.clone());
+        }
+    }
+    (
+        ExecutionEvidenceFact {
+            evidence_captured,
+            tool_call_count,
+            failed_tool_count,
+            denied_tool_count,
+            touched_path_count: touched_paths.len() as u64,
+            command_samples,
+            overflow_artifact_ref,
+        },
+        succeeded_tool_count,
+    )
+}
+
 impl SessionSupervisor {
     pub(super) fn collect_execution_evidence(
         &self,
@@ -254,90 +362,38 @@ impl SessionSupervisor {
         let rows = peer_store::ToolProvenance::new(&self.data_home)
             .list_for_plan_record(p, None)
             .unwrap_or_default();
-        let mut seen_calls = std::collections::HashSet::new();
-        let mut touched_paths = std::collections::HashSet::new();
-        let mut tool_call_count = 0u64;
-        let mut failed_tool_count = 0u64;
-        let mut denied_tool_count = 0u64;
-        let mut succeeded_tool_count = 0u64;
-        let mut command_samples = Vec::new();
-        for row in &rows {
-            if let Some(artifacts) = row["artifactRefs"].as_array() {
-                for a in artifacts.iter().filter_map(Value::as_str) {
-                    touched_paths.insert(a.to_owned());
-                }
-            }
-            if let Some(artifacts) = row["userArtifacts"].as_array() {
-                for a in artifacts.iter().filter_map(|v| v["path"].as_str()) {
-                    touched_paths.insert(a.to_owned());
-                }
-            }
-            let call_id = row["toolCallId"]
-                .as_str()
-                .or_else(|| row["evidenceRef"].as_str())
-                .unwrap_or_default();
-            if !call_id.is_empty() && !seen_calls.insert(call_id.to_owned()) {
-                continue;
-            }
-            tool_call_count += 1;
-            let outcome = match row["status"].as_str() {
-                Some("success") => {
-                    succeeded_tool_count += 1;
-                    EvidenceCommandOutcome::Ok
-                }
-                Some("failed") => {
-                    failed_tool_count += 1;
-                    EvidenceCommandOutcome::Failed
-                }
-                Some("denied") => {
-                    denied_tool_count += 1;
-                    EvidenceCommandOutcome::Denied
-                }
-                _ => EvidenceCommandOutcome::Unknown,
-            };
-            if command_samples.len() < 12 {
-                command_samples.push(EvidenceCommandSample {
-                    tool: row["toolName"]
-                        .as_str()
-                        .or_else(|| row["capabilityId"].as_str())
-                        .unwrap_or("tool")
-                        .to_owned(),
-                    summary: summarize_provenance_row(row),
-                    exit_code: None,
-                    outcome,
+        let overflow_artifact_ref =
+            p["delegationOrigin"]
+                .get("overflowArtifactRef")
+                .and_then(|value| {
+                    serde_json::from_value::<peer_protocol::projection::OverflowArtifactRef>(
+                        value.clone(),
+                    )
+                    .ok()
                 });
-            }
-        }
-        if let Some(wf) = worktree_facts {
-            for path in &wf.changed_files {
-                touched_paths.insert(path.clone());
-            }
-        }
+        // ADR 164 Wave C: all 5 engines (Peer Core + Codex / Claude Code / OpenCode / ACP)
+        // stream objective tool facts directly to host ToolProvenance, so evidence_captured
+        // is uniformly true for every newly settled run.
+        let (mut evidence, succeeded_tool_count) = collect_execution_evidence_from_rows(
+            &rows,
+            worktree_facts,
+            overflow_artifact_ref,
+            true,
+        );
         if external {
             let observed = p["deliveryToolCount"].as_u64().unwrap_or(0);
-            if observed > tool_call_count {
-                tool_call_count = observed;
+            if observed > evidence.tool_call_count {
+                evidence.tool_call_count = observed;
             }
             let ext_denials = p["delegationOrigin"]["workerDiagnostic"]["permissionDenials"]
                 .as_array()
                 .map(|arr| arr.len() as u64)
                 .unwrap_or(0);
-            if ext_denials > denied_tool_count {
-                denied_tool_count = ext_denials;
+            if ext_denials > evidence.denied_tool_count {
+                evidence.denied_tool_count = ext_denials;
             }
         }
-        (
-            ExecutionEvidenceFact {
-                evidence_captured: !external,
-                tool_call_count,
-                failed_tool_count,
-                denied_tool_count,
-                touched_path_count: touched_paths.len() as u64,
-                command_samples,
-                overflow_artifact_ref: None,
-            },
-            succeeded_tool_count,
-        )
+        (evidence, succeeded_tool_count)
     }
 
     pub(crate) fn inspect_candidate(&self, p: &Value) -> Option<VerificationV2> {
@@ -345,7 +401,7 @@ impl SessionSupervisor {
     }
 
     #[inline(never)]
-    pub(super) fn inspect_candidate_details(&self, p: &Value) -> Option<Box<CandidateInspection>> {
+    pub(crate) fn inspect_candidate_details(&self, p: &Value) -> Option<Box<CandidateInspection>> {
         let o = &p["delegationOrigin"];
         let id = o["matterId"].as_str()?;
         let run = crate::matter::spec_files::canonical_matter_run_id(p).unwrap_or_default();
@@ -360,11 +416,24 @@ impl SessionSupervisor {
         } else {
             None
         };
-        let (evidence_facts, succeeded_tool_count) =
+        let (mut evidence_facts, succeeded_tool_count) =
             self.collect_execution_evidence(p, worktree_facts.as_ref());
         let rows = peer_store::matter::MatterStore::new(&self.data_home)
             .latest_matter_artifacts(scope, id)
             .unwrap_or_default();
+        if evidence_facts.overflow_artifact_ref.is_none()
+            && let Some(overflow) = rows
+                .iter()
+                .filter(|r| r.kind == "report_overflow" && r.run_id == run)
+                .max_by_key(|r| r.version)
+        {
+            evidence_facts.overflow_artifact_ref =
+                Some(peer_protocol::projection::OverflowArtifactRef {
+                    path: overflow.relative_path.clone(),
+                    sha256: overflow.sha256.clone(),
+                    total_bytes: overflow.bytes.max(0) as u64,
+                });
+        }
         let report = rows
             .iter()
             .filter(|r| r.kind == "report" && r.run_id == run)
@@ -540,7 +609,7 @@ impl SessionSupervisor {
             &evidence_facts,
             succeeded_tool_count,
             worktree_facts.as_ref(),
-            o["outputExceededLimit"] == true,
+            o["outputExceededLimit"] == true || evidence_facts.overflow_artifact_ref.is_some(),
         );
         Some(Box::new(CandidateInspection {
             verification: VerificationV2 {

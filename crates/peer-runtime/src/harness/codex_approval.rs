@@ -118,15 +118,17 @@ impl CodexApprovalBridge {
             .to_owned();
         if !harness.direct_scope_covers(&item) {
             harness.resolve_direct_ticket(ticket, false).await?;
-            return Ok(None);
+            return Ok(Some(declined_codex_item(item)));
         }
         let call_id = if host.logical {
             harness.approval_identity(ticket, &item)?
         } else {
             id.clone()
         };
+        let declined_snapshot = item.clone();
         let (mut admission, outcome) = self.stage(item.clone())?;
         let projection = host.projection_guard().map_err(|err| err.0)?;
+        harness.set_review_in_flight(true);
         let effect = host.execute_with_id(
             call_id,
             ModelToolCall {
@@ -152,12 +154,14 @@ impl CodexApprovalBridge {
                 result = &mut effect => {
                     effect_ended = true;
                     harness.resolve_direct_ticket(ticket, false).await?;
-                    return result.map(|_| None).map_err(|err| err.0);
+                    return result
+                        .map(|_| Some(declined_codex_item(declined_snapshot)))
+                        .map_err(|err| err.0);
                 }
                 allowed = &mut admission => {
                     if allowed.is_err() || projection.check().is_err() {
                         harness.resolve_direct_ticket(ticket, false).await?;
-                        return Ok(None);
+                        return Ok(Some(declined_codex_item(declined_snapshot)));
                     }
                 }
                 error = harness.wait_during_direct_approval() => {
@@ -187,14 +191,33 @@ impl CodexApprovalBridge {
                 }
             };
             let CodexObservation::Item { item, .. } = &settled else { unreachable!() };
+            let output = json!({
+                "status": item["status"],
+                "exitCode": item["exitCode"],
+                "externalToolCallId": id,
+            });
             let result = if item["status"] == "completed" {
                 EffectOutcome {
-                    status: "success", output: json!({"status":item["status"],"exitCode":item["exitCode"]}),
-                    error: None, input_diagnostic: None, artifacts: Vec::new(),
-                    ended: true, materialization: None, not_dispatched: false,
+                    status: "success",
+                    output,
+                    error: None,
+                    input_diagnostic: None,
+                    artifacts: Vec::new(),
+                    ended: true,
+                    materialization: None,
+                    not_dispatched: false,
                 }
             } else {
-                EffectOutcome::failed("codex_tool_failed")
+                EffectOutcome {
+                    status: "error",
+                    output,
+                    error: Some("codex_tool_failed"),
+                    input_diagnostic: None,
+                    artifacts: Vec::new(),
+                    ended: true,
+                    materialization: None,
+                    not_dispatched: false,
+                }
             };
             let _ = outcome.send(result);
             Ok(Some(settled))
@@ -221,7 +244,12 @@ impl CodexApprovalBridge {
             },
         );
         self.clear();
+        harness.set_review_in_flight(false);
+        let flushed = harness.flush_pending_transcript();
         cleanup?;
+        if wire.is_ok() {
+            flushed?;
+        }
         wire
     }
 }
@@ -389,6 +417,16 @@ impl PreparedEffect for CodexEffect {
                 result = settlement => result.unwrap_or_else(|_| EffectOutcome::failed("execution_outcome_unknown")),
             }
         }))
+    }
+}
+
+fn declined_codex_item(mut item: Value) -> CodexObservation {
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert("status".into(), json!("declined"));
+    }
+    CodexObservation::Item {
+        completed: true,
+        item,
     }
 }
 

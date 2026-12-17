@@ -412,23 +412,59 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     assert_eq!(done["replyText"], "shell-denied");
     assert!(!workspace.join("shell-sentinel").exists());
     let history = execution(&data, conversation);
-    let shell_denials: Vec<_> = history
+    let protected_denials: Vec<_> = history
+        .iter()
+        .map(|row| &row["runtimeProtocol"])
+        .filter(|step| step["denialReason"] == "protected_command_denied")
+        .collect();
+    let powershell_denials: Vec<_> = history
         .iter()
         .map(|row| &row["runtimeProtocol"])
         .filter(|step| step["denialReason"] == "runtime_sandbox_unavailable")
         .collect();
-    assert_eq!(shell_denials.len(), 2);
-    assert_eq!(
-        shell_denials
-            .iter()
-            .filter(|step| step["paramHash"].is_string())
-            .count(),
-        1
-    );
+    assert_eq!(protected_denials.len(), 1);
+    assert!(protected_denials[0]["paramHash"].is_string());
+    assert_eq!(powershell_denials.len(), 1);
     let shell_denied = trace(&workspace, "shell-denied");
     assert_eq!(shell_denied["config"], first["config"]);
     assert_eq!(shell_denied["session"], first["session"]);
     assert_cleanup(&shell_denied);
+
+    // ADR 164 Wave C (B1): AskBeforeLocal Bash goes through live PreToolUse approval.
+    submit(&mut client, ws, conversation, "shell-allow").await;
+    let live_bash = activity(&mut client, &data, "shell-allow", "responding").await;
+    let bash_review = approval(&mut client, ws, conversation, &live_bash["turnId"]).await;
+    assert_eq!(
+        bash_review["allowedDecisions"],
+        json!(["allow_once", "deny"]),
+        "{bash_review}"
+    );
+    check_external_fences(
+        &data,
+        ws,
+        conversation,
+        live_bash["turnId"].as_str().unwrap(),
+    );
+    assert!(!workspace.join("shell-allow.txt").exists());
+    decide(&mut client, ws, &bash_review, "allow").await;
+    assert_eq!(
+        activity(&mut client, &data, "shell-allow", "done").await["replyText"],
+        "shell-allowed"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("shell-allow.txt")).unwrap(),
+        "approved bash output"
+    );
+    let executed_bash = execution(&data, conversation);
+    let bash_turn = executed_bash
+        .iter()
+        .find(|row| row["id"] == live_bash["turnId"] && row["kind"] == "agent_turn")
+        .unwrap();
+    let bash_call = &bash_turn["rounds"][0]["toolCalls"][0];
+    assert_eq!(bash_call["name"], "claude.Bash");
+    assert_eq!(bash_call["result"]["status"], "success");
+    assert_eq!(bash_call["result"]["exitCode"], 0);
+    assert_cleanup(&trace(&workspace, "shell-allow"));
 
     // The new default applies to an independent workspace. L stays pinned.
     let new_thread = call(
@@ -466,6 +502,24 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     assert_eq!(second["config"], json!(b));
     assert_ne!(first["session"], second["session"]);
     assert_cleanup(&second);
+
+    // Rejecting a live Bash approval must never execute the command.
+    submit(&mut client, second_ws, second_conversation, "shell-reject").await;
+    let live_reject = activity(&mut client, &data, "shell-reject", "responding").await;
+    let reject_review = approval(
+        &mut client,
+        second_ws,
+        second_conversation,
+        &live_reject["turnId"],
+    )
+    .await;
+    decide(&mut client, second_ws, &reject_review, "reject").await;
+    assert_eq!(
+        activity(&mut client, &data, "shell-reject", "done").await["replyText"],
+        "shell-rejected"
+    );
+    assert!(!second_workspace.join("shell-reject.txt").exists());
+    assert_cleanup(&trace(&second_workspace, "shell-reject"));
 
     for id in ["wrong-token", "altered", "outside"] {
         submit(&mut client, second_ws, second_conversation, id).await;
@@ -609,6 +663,15 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
             expected == "allowed"
         );
         assert_cleanup(&trace(&third_workspace, id));
+        if level == "restricted_local" {
+            submit(&mut client, third_ws, third, "shell-readonly").await;
+            assert_eq!(
+                activity(&mut client, &data, "shell-readonly", "done").await["replyText"],
+                "shell-rejected"
+            );
+            assert!(!third_workspace.join("shell-readonly.txt").exists());
+            assert_cleanup(&trace(&third_workspace, "shell-readonly"));
+        }
     }
 
     check_fences();
@@ -642,24 +705,24 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     .expect("usage outbox did not drain");
     // Production reader scans both legacy and monthly shards by billing identity.
     let rows = peer_store::usage_queries::read_usage_request_tail(&data, 100);
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 12);
     assert_eq!(
         rows.iter()
             .filter(|row| row["conversationId"] == conversation)
-            .count(),
-        2
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row["conversationId"] == third)
             .count(),
         3
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row["conversationId"] == second_conversation)
+            .filter(|row| row["conversationId"] == third)
             .count(),
         4
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["conversationId"] == second_conversation)
+            .count(),
+        5
     );
     for row in rows {
         assert_eq!(row["runtimeKind"], "claude_code");

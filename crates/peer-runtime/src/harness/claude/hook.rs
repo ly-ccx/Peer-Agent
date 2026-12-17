@@ -213,6 +213,7 @@ pub fn run_claude_hook(input: impl Read) -> Value {
                 | "runtime_egress_unverified"
                 | "runtime_gateway_isolation_unverified"
                 | "runtime_shell_entry_unverified"
+                | "protected_command_denied"
         )
     }) {
         let mut deny = decision(false);

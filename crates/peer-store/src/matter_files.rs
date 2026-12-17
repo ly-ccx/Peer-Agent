@@ -8,12 +8,16 @@ use crate::{
     atomic_publish::{PublishedFile, publish_private_file},
     memory_markdown::{credential_kind, legacy_memory_secret_reason},
 };
+use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 pub const MAX_MATTER_ARTIFACT_BYTES: u64 = 256 * 1024;
+/// Hard disk quota for one managed overflow report artifact (16 MiB).
+pub const MAX_OVERFLOW_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum MatterFileError {
@@ -51,6 +55,78 @@ pub struct WrittenArtifact {
     pub relative_path: String,
     pub bytes: u64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenOverflowArtifact {
+    pub relative_path: String,
+    pub sha256: String,
+    pub written_bytes: u64,
+    pub total_bytes: u64,
+    pub disk_truncated: bool,
+}
+
+/// Bounded streaming writer for an oversized worker delivery report preserved
+/// inside the Matter's managed run directory.
+pub struct OverflowArtifactWriter {
+    matter_root: PathBuf,
+    target_path: PathBuf,
+    relative_path: String,
+    temp: tempfile::NamedTempFile,
+    hasher: Sha256,
+    written_bytes: u64,
+    total_bytes: u64,
+    disk_limit: u64,
+    disk_truncated: bool,
+}
+
+impl OverflowArtifactWriter {
+    pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), MatterFileError> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
+        if self.written_bytes >= self.disk_limit {
+            self.disk_truncated = true;
+            return Ok(());
+        }
+        let remaining = (self.disk_limit - self.written_bytes) as usize;
+        let to_write = if bytes.len() <= remaining {
+            bytes
+        } else {
+            self.disk_truncated = true;
+            &bytes[..remaining]
+        };
+        if !to_write.is_empty() {
+            self.temp.as_file_mut().write_all(to_write)?;
+            self.hasher.update(to_write);
+            self.written_bytes = self.written_bytes.saturating_add(to_write.len() as u64);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<WrittenOverflowArtifact, MatterFileError> {
+        self.temp.as_file_mut().flush()?;
+        self.temp.as_file_mut().sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.temp.path(), fs::Permissions::from_mode(0o600))?;
+        }
+        if fs::symlink_metadata(&self.target_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(MatterFileError::Escape);
+        }
+        if let Some(parent) = self.target_path.parent() {
+            ensure_real_child(&self.matter_root, parent)?;
+        }
+        self.temp
+            .persist(&self.target_path)
+            .map_err(|error| MatterFileError::Io(error.error))?;
+        Ok(WrittenOverflowArtifact {
+            relative_path: self.relative_path,
+            sha256: format!("{:x}", self.hasher.finalize()),
+            written_bytes: self.written_bytes,
+            total_bytes: self.total_bytes,
+            disk_truncated: self.disk_truncated,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +219,42 @@ impl MatterFiles {
         markdown: &str,
     ) -> Result<WrittenArtifact, MatterFileError> {
         self.write_markdown(matter_id, &run_relative(run_id, "run-brief.md")?, markdown)
+    }
+
+    /// Open a streaming, symlink-safe atomic writer for an oversized run output
+    /// inside `<data_home>/project-runtime/matters/<matterId>/runs/<runId>/`.
+    pub fn open_run_overflow_writer(
+        &self,
+        matter_id: &str,
+        run_id: &str,
+        epoch: u64,
+    ) -> Result<OverflowArtifactWriter, MatterFileError> {
+        let filename = if epoch == 0 {
+            "report.overflow.md".to_owned()
+        } else {
+            format!("report.overflow.e{epoch}.md")
+        };
+        let relative = run_relative(run_id, &filename)?;
+        let (matter_root, target_path) = self.place(matter_id, &relative, true)?;
+        let parent = target_path.parent().ok_or(MatterFileError::Escape)?;
+        ensure_real_child(&matter_root, parent)?;
+        let temp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(OverflowArtifactWriter {
+            matter_root,
+            target_path,
+            relative_path: relative,
+            temp,
+            hasher: Sha256::new(),
+            written_bytes: 0,
+            total_bytes: 0,
+            disk_limit: MAX_OVERFLOW_ARTIFACT_BYTES,
+            disk_truncated: false,
+        })
     }
 
     pub fn append_thread_mirror(&self, matter_id: &str, line: &str) -> Result<(), MatterFileError> {

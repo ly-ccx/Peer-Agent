@@ -385,6 +385,11 @@ pub struct CodexAppServerHarness {
     model: Option<String>,
     usage: Option<CodexUsage>,
     turn_images_dir: Option<tempfile::TempDir>,
+    review_in_flight: bool,
+    pending_progress: Vec<(
+        crate::progress::StallDetector,
+        crate::progress::ProgressDecision,
+    )>,
 }
 
 struct Production {
@@ -593,7 +598,28 @@ impl CodexAppServerHarness {
             model: None,
             usage: None,
             turn_images_dir: None,
+            review_in_flight: false,
+            pending_progress: Vec::new(),
         }
+    }
+
+    pub(super) fn set_review_in_flight(&mut self, active: bool) {
+        self.review_in_flight = active;
+    }
+
+    pub(super) fn flush_pending_transcript(&mut self) -> Result<(), &'static str> {
+        let progress = std::mem::take(&mut self.pending_progress);
+        if progress.is_empty() {
+            return Ok(());
+        }
+        let (Some(transcript), Some(identity)) = (self.transcript.as_ref(), self.attempt.as_ref())
+        else {
+            return Ok(());
+        };
+        for (detector, decision) in progress {
+            transcript.record_progress(identity, &detector, decision)?;
+        }
+        Ok(())
     }
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
         self.attempt.as_ref()
@@ -954,14 +980,19 @@ impl CodexAppServerHarness {
         let fact =
             ProgressFact::settled(name, &args, &json!({"status":status,"output":output}), id);
         let decision = self.progress.settle_round(fact);
-        self.transcript
-            .as_ref()
-            .ok_or("runtime_receipt_required")?
-            .record_progress(
-                self.attempt.as_ref().ok_or("runtime_invalid_identity")?,
-                &self.progress,
-                decision,
-            )?;
+        if self.review_in_flight {
+            self.pending_progress
+                .push((self.progress.clone(), decision));
+        } else {
+            self.transcript
+                .as_ref()
+                .ok_or("runtime_receipt_required")?
+                .record_progress(
+                    self.attempt.as_ref().ok_or("runtime_invalid_identity")?,
+                    &self.progress,
+                    decision,
+                )?;
+        }
         match decision {
             ProgressDecision::Continue => Ok(()),
             ProgressDecision::Remind => {
@@ -1059,6 +1090,8 @@ impl CodexAppServerHarness {
                 && self.turn.is_some()
             {
                 let status = terminal_status(p)?;
+                self.review_in_flight = false;
+                self.flush_pending_transcript()?;
                 let transcript = self.transcript.as_ref().ok_or("runtime_receipt_required")?;
                 let identity = self.attempt.as_ref().ok_or("runtime_invalid_identity")?;
                 let thread = self.thread.as_deref().ok_or("runtime_invalid_identity")?;

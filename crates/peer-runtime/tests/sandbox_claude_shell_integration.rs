@@ -50,7 +50,7 @@ async fn live_probe_and_claude_permissions_close_native_shell() {
             !permissions
                 .tools
                 .split(',')
-                .any(|allowed| allowed == "PowerShell")
+                .any(|allowed| matches!(allowed, "PowerShell" | "NotebookEdit"))
         );
         assert!(
             permissions
@@ -58,7 +58,28 @@ async fn live_probe_and_claude_permissions_close_native_shell() {
                 .split(',')
                 .any(|denied| denied == "PowerShell")
         );
-        if permission == RuntimePermissionTranslator::FullAccess {
+        assert!(
+            permissions
+                .disallowed_tools
+                .split(',')
+                .any(|denied| denied == "NotebookEdit")
+        );
+        if permission == RuntimePermissionTranslator::ReadOnly {
+            assert!(
+                !permissions
+                    .tools
+                    .split(',')
+                    .any(|allowed| allowed == "Bash")
+            );
+            assert!(
+                permissions
+                    .disallowed_tools
+                    .split(',')
+                    .any(|denied| denied == "Bash")
+            );
+            assert!(!permissions.allows_bash_command("echo ok"));
+            assert!(!permissions.admits_bash_for_approval("echo ok"));
+        } else {
             assert!(
                 permissions
                     .tools
@@ -73,19 +94,15 @@ async fn live_probe_and_claude_permissions_close_native_shell() {
             );
             assert!(!permissions.allows_bash_command("cat .env"));
             assert!(!permissions.allows_bash_command("cat ~/.ssh/id_rsa"));
-        } else {
-            assert!(
-                !permissions
-                    .tools
-                    .split(',')
-                    .any(|allowed| allowed == "Bash")
-            );
-            assert!(
-                permissions
-                    .disallowed_tools
-                    .split(',')
-                    .any(|denied| denied == "Bash")
-            );
+            assert!(!permissions.admits_bash_for_approval("cat .env"));
+            assert!(!permissions.admits_bash_for_approval("cat ~/.ssh/id_rsa"));
+            if permission == RuntimePermissionTranslator::FullAccess {
+                assert!(permissions.allows_bash_command("df -h"));
+                assert!(!permissions.admits_bash_for_approval("df -h"));
+            } else {
+                assert!(!permissions.allows_bash_command("df -h"));
+                assert!(permissions.admits_bash_for_approval("df -h"));
+            }
         }
     }
 }
