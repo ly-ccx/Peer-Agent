@@ -1,5 +1,6 @@
 import { useProjection } from '../state/useBotProjection';
 import { FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
+import { activeFailedAttempts, filterRowsForProjection, partitionAnchoredAttempts, selectBottomReceipts } from '../state/projectionAnchoring';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
@@ -152,33 +153,18 @@ export function BotMessageList({
 }) {
   const projection = useProjection();
   const snapshot = projection?.snapshot;
-  const attempts = snapshot?.attempts.filter(a => !a.supersededByAttemptId && ['failed','effect_unknown'].includes(a.state)) ?? [];
-  const receipts = snapshot?.items.filter(m => m.resultId && m.finalization.status !== 'no_reply'
-    && (m.timeline.status === 'acked' || ['failed','unknown'].includes(m.finalization.status))) ?? [];
-  const rows = useMemo(() => {
-    if (!snapshot) return sourceRows;
-    const replaced = new Set(snapshot.items.flatMap(m => m.timeline.messageId && (m.timeline.status === 'acked'
-      || m.finalization.status === 'no_reply') ? [m.timeline.messageId] : []));
-    const failedInputs = new Set(snapshot.attempts.filter(a => !a.supersededByAttemptId &&
-      (a.state === 'failed' || a.state === 'effect_unknown')).map(a => a.inputId));
-    return sourceRows.filter(row => {
-      if (row.type === 'reply') {
-        if (row.messages.length && row.messages.every(m => replaced.has(m.id))) return false;
-        // Never replace an unrelated turn, running work, or a nonempty response.
-        return !!row.activity || row.paragraphs.some(p => p.text.trim()) ||
-          !row.replyTo.some(id => failedInputs.has(id));
-      }
-      if (row.type !== 'message') return true;
-      return !replaced.has(row.message.id) && !row.message.cards.some(c =>
-        c.matterVerification || c.matterCandidateReview || c.matterRunFailure);
-    });
-  }, [sourceRows,snapshot]);
+  const attempts = useMemo(() => activeFailedAttempts(snapshot), [snapshot]);
+  const receipts = useMemo(() => selectBottomReceipts(snapshot, sourceRows), [snapshot, sourceRows]);
+  const rows = useMemo(() => filterRowsForProjection(sourceRows, snapshot), [sourceRows, snapshot]);
+  const anchoredAttempts = useMemo(() => partitionAnchoredAttempts(rows, attempts), [rows, attempts]);
   const author = <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
     executorKind={executorKind} runtimeManifestId={runtimeManifestId}/><span>{label}</span></div>;
-  const input = (row: BotConversationViewRow) => row.type === 'message' && row.message.kind === 'user_input' ? row.message.inputId : undefined;
-  const inputs = new Set(rows.map(input).filter(Boolean));
-  const failures = (id?: string) => attempts.filter(a => id ? a.inputId === id : !inputs.has(a.inputId))
-    .map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>);
+  const rowFailures = (row: BotConversationViewRow) => {
+    if (row.type !== 'message' || row.message.kind !== 'user_input') return null;
+    const matched = anchoredAttempts.byRowId.get(row.message.id);
+    return matched?.length ? matched.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>) : null;
+  };
+  const emptyThreadFailures = anchoredAttempts.unmatchedEmptyThread.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>);
   const activeReplyActivity = useMemo(
     () => rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null)),
     [rows],
@@ -283,7 +269,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
       {rows.length === 0 ? emptyContent : null}
-      {!attempts.length && !receipts.length && rows.length === 0 ? (
+      {!emptyThreadFailures.length && !receipts.length && rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
             executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
@@ -325,7 +311,7 @@ export function BotMessageList({
             key={conversationRowKey(row)}
             message={row.message}
             workspaceId={workspaceId}
-            attemptFailed={attempts.some(a => a.inputId === row.message.inputId)}
+            attemptFailed={Boolean(anchoredAttempts.byRowId.get(row.message.id)?.length)}
             replied={replied.has(row.message.id) || Boolean(row.message.inputId && (replied.has(row.message.inputId) || replied.has(`input-${row.message.inputId}`)))}
             replyWait={row.replyWait}
             workIndex={workIndex}
@@ -420,14 +406,14 @@ export function BotMessageList({
             />;
           })()
         )}
-        {input(row) && failures(input(row))}
+        {rowFailures(row)}
         </ConversationRowView>
       ))}
       </HandoffReceiptScope>
       {scroll.view.after > 0 ? (
         <div className="bot-thread-spacer" style={{ height: scroll.view.after }} />
       ) : null}
-      {failures()}
+      {emptyThreadFailures}
       {receipts.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
       {projection && <ProjectionRail/>}
       <div className="bot-thread-tail"  ref={scroll.tailRef}>{trailing}</div>

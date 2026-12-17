@@ -211,7 +211,7 @@ function BotConversationContent({
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, logicalConversationId ?? profile.agentConversationId, profile.activeConversationId);
+  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, logicalConversationId ?? profile.agentConversationId, logicalConversationId ?? profile.activeConversationId);
   const projection = useBotProjection(workspaceId, botId, logicalConversationId,
     viewing && !taskWorkspace && !matterPane && !conversation.detached && !activeConversationId, i18n.locale.startsWith('zh') ? 'zh' : 'en');
   const entries = useBotRuntimeEntries();
@@ -591,8 +591,9 @@ function BotConversationContent({
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />
       {projection && <ProjectionBar open={onOpenMatter} locate={inputId => {
-        const message = conversation.messages.find(m => m.inputId === inputId);
+        const message = conversation.messages.find(m => m.inputId === inputId || m.id === inputId || m.id === `input-${inputId}`);
         if (message) { setHighlightedId(message.id); setHighlightRequestId(value => value + 1); }
+        else { setHighlightedId(`input-${inputId}`); setHighlightRequestId(value => value + 1); }
       }}/>}
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}

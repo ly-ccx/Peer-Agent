@@ -148,7 +148,9 @@ export function useBotConversation(
   const [threadRuntime, setThreadRuntime] = useState<DirectConversationRuntime | undefined>(warm.threadRuntime);
   const threadRuntimeRef = useRef<DirectConversationRuntime | undefined>(threadRuntime);
   threadRuntimeRef.current = threadRuntime;
-  const effectiveConversationId = conversationId ?? threadRuntime?.conversationId ?? mainConversationId ?? slot?.conversationId;
+  const authoritativeLogicalId = !conversationId && mainConversationId && mainConversationId === activeDirectId
+    ? mainConversationId : undefined;
+  const effectiveConversationId = conversationId ?? authoritativeLogicalId ?? threadRuntime?.conversationId ?? mainConversationId ?? slot?.conversationId;
   const effectiveConversationIdRef = useRef<string | undefined>(effectiveConversationId);
   effectiveConversationIdRef.current = effectiveConversationId;
   const runtimeCommitSeqRef = useRef(0);
@@ -194,7 +196,7 @@ export function useBotConversation(
   const [activity, setActivity] = useState<ProjectAgentActivity | null>(() => warm.activity ?? null);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState(false);
-  const followRequestId = 0;
+  const [followRequestId, setFollowRequestId] = useState(0);
   const pagerRef = useRef<ReturnType<typeof createConversationPager> | null>(null);
   const generationRef = useRef(0);
   const activityEventRef = useRef(0);
@@ -256,9 +258,12 @@ export function useBotConversation(
           timeline.commit({ latest: conversationDisplaySnapshot(result) });
         }
         if (active() && !params.before) {
+          if (!conversationId && 'logicalConversationId' in result && typeof result.logicalConversationId === 'string' && result.logicalConversationId) {
+            effectiveConversationIdRef.current = result.logicalConversationId;
+          }
           if (result.threadRuntime && !pendingRuntimeSwitchRef.current) {
             const next = result.threadRuntime;
-            if (!conversationId && next.conversationId) {
+            if (!conversationId && next.conversationId && !authoritativeLogicalId) {
               effectiveConversationIdRef.current = next.conversationId;
             }
             slot?.begin('threadRuntime').commit(next);
@@ -559,6 +564,7 @@ export function useBotConversation(
   const send = useCallback(async (_text?: string, quoteRefs: readonly string[] = []) => {
     const ticket = generationRef.current;
     setRestoredNotice(null);
+    setFollowRequestId(value => value + 1);
     const pendingOverride = recovery.session.getSnapshot().draft.runtimeOverride;
     if (pendingOverride) {
       const optimistic = applyOptimisticThreadRuntime(threadRuntimeRef.current, pendingOverride, conversationId ?? effectiveConversationIdRef.current);
@@ -578,10 +584,12 @@ export function useBotConversation(
   }, [recovery.session, decorated, pending, received, conversationId, slot]);
   const answer = useCallback(async (text: string, answerTo?: string) => {
     const ticket = generationRef.current;
+    setFollowRequestId(value => value + 1);
     return received(await recovery.session.send({ text, answerTo, useDraft: false }), ticket);
   }, [recovery.session, received]);
   const sendQuotedReply = useCallback(async (text: string, quoteRefs: readonly string[]) => {
     const ticket = generationRef.current;
+    setFollowRequestId(value => value + 1);
     const answerTo = questionForInput(applyOptimistic(decorated, pending), quoteRefs);
     return received(await recovery.session.send({ text, quoteRefs, answerTo, useDraft: false }), ticket);
   }, [recovery.session, decorated, pending, received]);

@@ -467,3 +467,266 @@ fn finalization_routes_only_once_to_authorized_main_across_engines_and_outcomes(
         }
     }
 }
+
+#[test]
+fn vnext_projection_preserves_matter_titles_real_statuses_and_omits_archived_non_retryable_failures()
+ {
+    let (dir, mut k, l) = fixture("peer");
+    // Close active_run_id on the seeded matter and create a realistic mix of legacy/live matters.
+    let db_path = dir.path().join("candidate.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        // Replace seeded matter #1 with a delivered historical matter having a real title.
+        conn.execute(
+            "UPDATE matters SET status='delivered', active_run_id=NULL, delivery_json=?, brief_json=? WHERE matter_id='m'",
+            rusqlite::params![
+                json!({"summary": "已完成交付", "deliveredAt": "2026-12-17T06:00:00Z"}).to_string(),
+                json!({"title": "修复主聊消息上屏"}).to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO matter_view_meta(matter_id, title, read_cursor, revision) VALUES('m','修复主聊消息上屏',0,1)
+             ON CONFLICT(matter_id) DO UPDATE SET title=excluded.title",
+            [],
+        )
+        .unwrap();
+        // Seed cancelled (#2), waiting (#3), pending (#4), needs_you (#5 with open gate), in_progress (#6).
+        for (id, num, status, title, waiting_json) in [
+            ("m-cancelled", 2_i64, "cancelled", "废弃旧脚本", None),
+            (
+                "m-waiting",
+                3_i64,
+                "waiting",
+                "等待外部仓库合入",
+                Some(r#"{"kind":"external"}"#),
+            ),
+            ("m-pending", 4_i64, "pending", "整理发布说明", None),
+            ("m-gate", 5_i64, "in_progress", "审批生产发布", None),
+            ("m-running", 6_i64, "in_progress", "执行端到端验证", None),
+        ] {
+            conn.execute(
+                "INSERT INTO matters(
+                    matter_id, scope, owner_bot_id, logical_conversation_id, number,
+                    brief_revision, brief_json, status, delivery_contract,
+                    changed_at, created_at, waiting_json
+                 ) VALUES(?, 'w', 'bot', ?, ?, 1, ?, ?, 'code_patch', 100, 100, ?)",
+                rusqlite::params![
+                    id,
+                    &l,
+                    num,
+                    json!({"title": title}).to_string(),
+                    status,
+                    waiting_json,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO matter_view_meta(matter_id, title, read_cursor, revision)
+                 VALUES(?, ?, 0, 1)",
+                rusqlite::params![id, title],
+            )
+            .unwrap();
+        }
+        // Open decision gate on #5 so it projects as needs_you.
+        conn.execute(
+            "INSERT INTO decision_gates(
+                gate_id, scope, matter_id, expected_matter_version, context_md,
+                questions_json, status, created_at, updated_at, version
+             ) VALUES('gate-5', 'w', 'm-gate', 1, '请确认是否发布', '[\"确认发布？\"]', 'open', '2026-12-17T06:00:00Z', '2026-12-17T06:00:00Z', 1)",
+            [],
+        )
+        .unwrap();
+        // Seed 3 historical archived non-retryable failed turn_attempts (created_at == updated_at -> 0 ms).
+        for i in 1..=3 {
+            conn.execute(
+                "INSERT INTO turn_attempts(
+                    attempt_id, logical_conversation_id, input_id, input_ref, attempt_kind,
+                    idempotency_key, fingerprint, state, retryable,
+                    failure_stage, failure_cause_code, user_safe_message,
+                    version, created_at, updated_at
+                 ) VALUES(?, ?, ?, ?, 'foreground', ?, ?, 'failed', 0, 'helper_lookup', 'HELPER_NOT_FOUND', '消息已保留', 1, 50, 50)",
+                rusqlite::params![
+                    format!("arch-fail-{i}"),
+                    &l,
+                    format!("legacy-in-{i}"),
+                    format!("archive:queue:deadbeef:{i}"),
+                    format!("arch-key-{i}"),
+                    format!("arch-fp-{i}"),
+                ],
+            )
+            .unwrap();
+        }
+        // Seed 1 live failed attempt (retryable = 1, non-archive input_ref) that MUST stay visible.
+        conn.execute(
+            "INSERT INTO turn_attempts(
+                attempt_id, logical_conversation_id, input_id, input_ref, attempt_kind,
+                idempotency_key, fingerprint, state, retryable,
+                failure_stage, failure_cause_code, user_safe_message,
+                version, created_at, updated_at
+             ) VALUES('live-fail-1', ?, 'live-in-1', 'input-live-in-1', 'foreground', 'live-key-1', 'live-fp-1', 'failed', 1, 'model_call', 'MODEL_LOAD_FAILED', '模型暂时不可用', 1, 100, 1450)",
+            rusqlite::params![&l],
+        )
+        .unwrap();
+    }
+    // Re-open kernel so it reads all seeded rows cleanly.
+    drop(k);
+    k = Kernel::open_isolated(dir.path()).unwrap();
+
+    // Audit truth in SQLite keeps all 4 attempts (3 archived + 1 live).
+    let raw_snap = snap(&k, &l);
+    assert_eq!(raw_snap.attempts.len(), 4);
+
+    // ProjectionV1 must reflect real Matter titles & statuses and omit archived non-retryable failures.
+    let p = projection(&k, &l);
+    let by_num = |n: u64| p.items.iter().find(|i| i.number == n).unwrap();
+
+    assert_eq!(by_num(1).semantic_code, "delivered");
+    assert_eq!(by_num(1).display.zh, "#1 修复主聊消息上屏 · 已交付");
+    assert!(!by_num(1).display.zh.contains("任务进行中"));
+
+    assert_eq!(by_num(2).semantic_code, "cancelled");
+    assert_eq!(by_num(2).display.zh, "#2 废弃旧脚本 · 已取消");
+
+    assert_eq!(by_num(3).semantic_code, "waiting");
+    assert_eq!(by_num(3).display.zh, "#3 等待外部仓库合入 · 等待中");
+
+    assert_eq!(by_num(4).semantic_code, "pending");
+    assert_eq!(by_num(4).display.zh, "#4 整理发布说明 · 待处理");
+
+    assert_eq!(by_num(5).semantic_code, "needs_you");
+    assert_eq!(by_num(5).display.zh, "#5 审批生产发布 · 需要拍板");
+
+    assert_eq!(by_num(6).semantic_code, "in_progress");
+    assert_eq!(by_num(6).display.zh, "#6 执行端到端验证 · 任务进行中");
+
+    // Only the live failed attempt appears in ProjectionV1.attempts; all 3 archive:queue:* rows are omitted.
+    assert_eq!(p.attempts.len(), 1);
+    assert_eq!(p.attempts[0].attempt_id, "live-fail-1");
+    assert_eq!(p.attempts[0].input_id, "live-in-1");
+    assert!(p.attempts[0].retryable);
+    assert!(p.attempts[0].failure.is_some());
+    assert!(!p.actions.iter().any(|a| a.action_id.contains("arch-fail-")));
+}
+
+#[test]
+fn vnext_multi_segment_logical_timeline_reads_sealed_active_and_inflight_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut k = Kernel::open_isolated(dir.path()).unwrap();
+    let l = k.initialize_workspace(F, 1_000_000, "bot").unwrap();
+    let main = projection::Main {
+        workspace: "w",
+        bot: "bot",
+        logical: &l,
+    };
+
+    // Round 1: enqueue, commit, answer, commit, then seal & rotate into segment 1.
+    k.enqueue_input(op("in-1"), &l, "u1", "第一段历史消息")
+        .unwrap();
+    assert!(k.commit_next_timeline_item(F, &l).unwrap().is_some());
+    let c1 = k
+        .claim_next_due_input(op("claim-1"), &l, 900_000)
+        .unwrap()
+        .unwrap();
+    k.transition_attempt(
+        op("run-1"),
+        &c1.attempt_id,
+        c1.version,
+        db::Transition::Running("mt-1"),
+    )
+    .unwrap();
+    let c1_running = db::ClaimedTurnAttempt {
+        version: c1.version + 1,
+        ..c1
+    };
+    k.commit_turn_answer(op("ans-1"), "bot", &l, &c1_running, "第一段历史回复")
+        .unwrap();
+    assert!(k.commit_next_timeline_item(F, &l).unwrap().is_some());
+    k.seal_and_rotate_segment(F, &l).unwrap();
+
+    // Round 2: enqueue in the new active segment, verify immediate visibility in
+    // `conversation::interactions` pendingInputs while queued, preparing, AND running
+    // even before commit_next_timeline_item flushes the input outbox!
+    k.enqueue_input(op("in-2"), &l, "u2", "滴滴滴 还活着吗")
+        .unwrap();
+    let read_interactions = |k: &Kernel, opts: crate::ReadConversationOptions| {
+        let mut quiet = peer_store::QuietWindow::default();
+        super::super::conversation::interactions(dir.path(), k, main, &opts, &mut quiet)
+    };
+    let page_queued = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert_eq!(page_queued["logicalConversationId"], l);
+    assert_eq!(page_queued["pendingInputs"].as_array().unwrap().len(), 1);
+    assert_eq!(page_queued["pendingInputs"][0]["text"], "滴滴滴 还活着吗");
+
+    let c2 = k
+        .claim_next_due_input(op("claim-2"), &l, 900_000)
+        .unwrap()
+        .unwrap();
+    let page_preparing = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert_eq!(page_preparing["pendingInputs"].as_array().unwrap().len(), 1);
+    assert_eq!(page_preparing["pendingInputs"][0]["inputId"], "u2");
+
+    k.transition_attempt(
+        op("run-2"),
+        &c2.attempt_id,
+        c2.version,
+        db::Transition::Running("mt-2"),
+    )
+    .unwrap();
+    let page_running = read_interactions(&k, crate::ReadConversationOptions::default());
+    assert_eq!(page_running["pendingInputs"].as_array().unwrap().len(), 1);
+    assert_eq!(page_running["pendingInputs"][0]["inputId"], "u2");
+
+    // Verify unchanged response also returns authoritative logicalConversationId.
+    let sv = page_running["sourceVersion"].as_str().unwrap().to_owned();
+    let unchanged = read_interactions(
+        &k,
+        crate::ReadConversationOptions {
+            source_version: Some(sv),
+            ..Default::default()
+        },
+    );
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(unchanged["logicalConversationId"], l);
+    assert_eq!(unchanged["conversationId"], l);
+
+    // Flush input + answer into active segment, then read tail + backward cross-segment page.
+    assert!(k.commit_next_timeline_item(F, &l).unwrap().is_some());
+    let c2_running = db::ClaimedTurnAttempt {
+        version: c2.version + 1,
+        ..c2
+    };
+    k.commit_turn_answer(op("ans-2"), "bot", &l, &c2_running, "在的在的！")
+        .unwrap();
+    assert!(k.commit_next_timeline_item(F, &l).unwrap().is_some());
+
+    // Tail page of limit 2 via conversation::interactions returns active segment messages,
+    // and backward paging via nextCursor crosses cleanly from active segment (1) into sealed segment (0).
+    let tail = read_interactions(
+        &k,
+        crate::ReadConversationOptions {
+            limit: Some(2),
+            ..Default::default()
+        },
+    );
+    assert!(tail["pendingInputs"].as_array().unwrap().is_empty());
+    let tail_msgs = tail["messages"].as_array().unwrap();
+    assert_eq!(tail_msgs.len(), 2);
+    assert_eq!(tail_msgs[0]["content"], "滴滴滴 还活着吗");
+    assert_eq!(tail_msgs[1]["content"], "在的在的！");
+    assert_eq!(tail["hasMore"], true);
+    let next_cursor = tail["nextCursor"].as_str().unwrap().to_owned();
+
+    let older = read_interactions(
+        &k,
+        crate::ReadConversationOptions {
+            before: Some(next_cursor),
+            limit: Some(2),
+            ..Default::default()
+        },
+    );
+    let older_msgs = older["messages"].as_array().unwrap();
+    assert_eq!(older_msgs.len(), 2);
+    assert_eq!(older_msgs[0]["content"], "第一段历史消息");
+    assert_eq!(older_msgs[1]["content"], "第一段历史回复");
+}

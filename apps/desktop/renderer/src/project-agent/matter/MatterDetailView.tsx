@@ -10,6 +10,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { useProjection } from '../state/useBotProjection';
 import { Receipt } from '../conversation/ProjectionSurfaces';
+import { projectionStatusLabel } from '../state/projectionAnchoring';
 import { Finalization } from './Finalization';
 import { clientApi } from '../../clientApi';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
@@ -395,7 +396,10 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
-              {projected && <Receipt item={projected}/>}
+              {projected && (projected.finalization.status === 'failed' || projected.finalization.status === 'unknown'
+                || (projected.timeline.status === 'acked' && Boolean(projected.finalization.summary))
+                || Boolean(projection?.actions.some(a => projected.actionIds.includes(a.actionId) && ['retry_finalization', 'reconcile'].includes(a.kind))))
+                && <Receipt item={projected}/>}
               {!projection && run && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
                 workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} refresh={refresh}
                 onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
@@ -615,7 +619,10 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
       <div className="matter-ledger-meta">
         <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
           data-review-phase={presented.reviewPhase} data-active={statusActive ? 'true' : undefined}
-          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{projection?.snapshot?.items.find(m => m.matterId === matter.matterId)?.display[projection.locale] ?? i18n.t(presented.labelKey)}
+          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{(() => {
+            const item = projection?.snapshot?.items.find(m => m.matterId === matter.matterId);
+            return item ? projectionStatusLabel(item, projection!.locale) : i18n.t(presented.labelKey);
+          })()}
           {!projection && presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
         </span>
         <span className="matter-meta-sep" aria-hidden="true">·</span>

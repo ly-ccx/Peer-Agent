@@ -1131,8 +1131,10 @@ async function runL1Smoke() {
   await openWorkPanel(page);
   const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
   const projected = snapshot.items.find(item => item.matterId === created.matterId);
-  const card = panel.locator('.projection-card').filter({hasText:projected.display.zh});
-  await card.getByRole('button', {name:'查看详情'}).click();
+  assert.match(projected.display.zh, /核查历史任务完成情况/);
+  const row = panel.locator(`[data-matter-row="${created.matterId}"]`);
+  await row.filter({ hasText: '核查历史任务完成情况' }).waitFor();
+  await row.locator('button[data-work-row]').first().click();
   await page.locator(`#matter-input-${created.matterId}`).waitFor();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[data-matter-phase="detail"]').waitFor();

@@ -29,26 +29,75 @@ fn decode<T: DeserializeOwned>(s: &str) -> Result<T> {
 fn state<T: DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_value(json!(s)).map_err(|_| Error::Incompatible)
 }
-pub fn semantic(
-    n: u64,
-    o: Option<ProjectionOutcome>,
-    v: ProjectionStatus,
-    f: FinalizationState,
-    t: TimelineState,
-) -> (String, ProjectionDisplay) {
+fn matter_title(s: &db::BotProjectionDbSnapshot, m: &db::MatterRecord) -> Option<String> {
+    if let Some(title) = s
+        .views
+        .iter()
+        .find(|v| v.matter_id == m.matter_id)
+        .map(|v| v.title.trim())
+        .filter(|t| !t.is_empty())
+    {
+        return Some(title.to_owned());
+    }
+    serde_json::from_str::<serde_json::Value>(&m.brief_json)
+        .ok()
+        .and_then(|v| v["title"].as_str().map(str::trim).map(str::to_owned))
+        .filter(|t| !t.is_empty())
+}
+
+fn format_matter_display(n: u64, title: Option<&str>, zh: &str, en: &str) -> ProjectionDisplay {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => display(
+            &format!("#{n} {title} · {zh}"),
+            &format!("#{n} {title} · {en}"),
+        ),
+        None => display(&format!("#{n} {zh}"), &format!("#{n} {en}")),
+    }
+}
+
+struct MatterSemanticInput<'a> {
+    number: u64,
+    title: Option<&'a str>,
+    matter_status: &'a str,
+    has_open_gate: bool,
+    outcome: Option<ProjectionOutcome>,
+    verification: ProjectionStatus,
+    finalization: FinalizationState,
+    timeline: TimelineState,
+}
+
+fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDisplay) {
     use FinalizationState as F;
     use ProjectionOutcome as O;
     use ProjectionStatus as V;
     use TimelineState as T;
+    let MatterSemanticInput {
+        number: n,
+        title,
+        matter_status,
+        has_open_gate,
+        outcome: o,
+        verification: v,
+        finalization: f,
+        timeline: t,
+    } = input;
     let (code, zh, en) = match (o, v, f, t) {
-        (None, ..) => ("in_progress", "任务进行中", "Task in progress"),
-        (Some(O::Failed), ..) => ("run_failed", "执行失败", "Run failed"),
-        (Some(O::Cancelled), ..) => ("cancelled", "已取消", "Cancelled"),
-        (Some(O::Interrupted), ..) => ("interrupted", "执行中断", "Run interrupted"),
+        (None, ..) => match matter_status {
+            "delivered" => ("delivered", "已交付", "Delivered"),
+            "cancelled" => ("cancelled", "已取消", "Cancelled"),
+            _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
+            "waiting" => ("waiting", "等待中", "Waiting"),
+            "pending" => ("pending", "待处理", "Pending"),
+            _ => ("in_progress", "任务进行中", "Task in progress"),
+        },
         (Some(O::Unknown), ..) | (_, _, F::Unknown, _) | (_, _, _, T::Unknown) => {
             ("reconcile", "执行结果待对账", "Reconciliation required")
         }
         (_, _, _, T::DeadLetter) => ("delivery_failed", "回执入轴失败", "Receipt delivery failed"),
+        _ if matter_status == "cancelled" => ("cancelled", "已取消", "Cancelled"),
+        (Some(O::Failed), ..) => ("run_failed", "执行失败", "Run failed"),
+        (Some(O::Cancelled), ..) => ("cancelled", "已取消", "Cancelled"),
+        (Some(O::Interrupted), ..) => ("interrupted", "执行中断", "Run interrupted"),
         (_, _, F::Superseded, _) => ("superseded", "已由后续任务接替", "Replaced by a successor"),
         (_, _, F::Failed, _) => (
             "finalization_failed",
@@ -95,10 +144,26 @@ pub fn semantic(
             "Verified, finalization pending",
         ),
     };
-    (
-        code.into(),
-        display(&format!("#{n} {zh}"), &format!("#{n} {en}")),
-    )
+    (code.into(), format_matter_display(n, title, zh, en))
+}
+
+pub fn semantic(
+    n: u64,
+    o: Option<ProjectionOutcome>,
+    v: ProjectionStatus,
+    f: FinalizationState,
+    t: TimelineState,
+) -> (String, ProjectionDisplay) {
+    semantic_for_matter(MatterSemanticInput {
+        number: n,
+        title: None,
+        matter_status: "in_progress",
+        has_open_gate: false,
+        outcome: o,
+        verification: v,
+        finalization: f,
+        timeline: t,
+    })
 }
 fn action(
     subject: ActionSubject,
@@ -276,13 +341,21 @@ fn item(
         read_at: None,
     };
     let execution_outcome = r.map(|r| state(&r.execution_outcome)).transpose()?;
-    let (semantic_code, display) = semantic(
-        m.number as u64,
-        execution_outcome,
-        verification.status,
-        finalization.status,
-        timeline.status,
-    );
+    let title = matter_title(s, m);
+    let has_open_gate = s
+        .gates
+        .iter()
+        .any(|g| g.matter_id == m.matter_id && g.status == "open");
+    let (semantic_code, display) = semantic_for_matter(MatterSemanticInput {
+        number: m.number as u64,
+        title: title.as_deref(),
+        matter_status: &m.status,
+        has_open_gate,
+        outcome: execution_outcome,
+        verification: verification.status,
+        finalization: finalization.status,
+        timeline: timeline.status,
+    });
     let start = actions.len();
     for g in s
         .gates
@@ -462,19 +535,25 @@ pub fn read(
             "waiting_children" | "suspended" | "parked" => AttemptState::Running,
             other => state(other)?,
         };
+        // Non-retryable failures migrated from legacy v9 queues stay in SQLite for
+        // audit and historical timeline lookup, never as live bottom-of-chat cards.
+        if a.input_ref.starts_with("archive:") && a.retryable == 0 && st == AttemptState::Failed {
+            continue;
+        }
         let mut ids = vec![];
         let replacement = a
             .superseded_by_attempt_id
             .as_ref()
             .and_then(|id| s.attempts.iter().find(|x| x.attempt_id == *id));
         if replacement.is_none()
-            && (matches!(st, AttemptState::Failed | AttemptState::EffectUnknown)
-                || (st == AttemptState::Cancelled && a.retryable != 0))
+            && (st == AttemptState::EffectUnknown
+                || (matches!(st, AttemptState::Failed | AttemptState::Cancelled)
+                    && a.retryable != 0))
         {
             let subject = ActionSubject::Attempt {
                 attempt_id: id.clone(),
             };
-            let mut act = if st != AttemptState::EffectUnknown {
+            let act = if st != AttemptState::EffectUnknown {
                 action(
                     subject,
                     id,
@@ -495,7 +574,6 @@ pub fn read(
                     "Reconcile effects",
                 )
             };
-            act.enabled = st != AttemptState::Failed || a.retryable != 0;
             ids.push(act.action_id.clone());
             actions.push(act)
         }

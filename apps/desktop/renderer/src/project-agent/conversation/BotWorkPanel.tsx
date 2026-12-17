@@ -123,6 +123,17 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
   const staysOpenWhenNarrowRef = useRef(false);
   const cards = useMemo(() => workPanelCards(messages), [messages]);
   const projection = useProjection();
+  const actionableReceipts = useMemo(() => {
+    const snapshot = projection?.snapshot;
+    if (!snapshot) return [];
+    const actionsById = new Map((projection?.actions ?? []).map(a => [a.actionId, a]));
+    return snapshot.items.filter(m =>
+      m.actionIds.some(id => {
+        const kind = actionsById.get(id)?.kind;
+        return kind === 'retry_finalization' || kind === 'reconcile';
+      }),
+    );
+  }, [projection?.snapshot, projection?.actions]);
   const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
     [matters.value, workIndex, cards, obligationGrants]);
   const current = [...groups.needsYou, ...groups.doing];
@@ -378,8 +389,7 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
         {!workIndex.available && !waiting ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
           retry={() => void onRefreshWork()} i18n={i18n} /> : null}
-        {projection?.snapshot?.items.map(m => <Receipt key={m.matterId} item={m} open={onOpenMatter}/>)}
-        {(!projection || !!otherCurrent.length) && <MatterWorkList matters={projection ? [] : activeMatters} count={projection ? 0 : matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
+        <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
           active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
           onQuickCancel={async row => {
             if (row.target.kind !== 'matter') return false;
@@ -395,7 +405,8 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
               }
               return result.ok;
             } catch { return false; }
-          }} />}
+          }} />
+        {actionableReceipts.map(m => <Receipt key={m.matterId} item={m} open={onOpenMatter}/>)}
         {cancelNotice ? <p className="bot-work-panel-note" role="status">{cancelNotice}</p> : null}
         {waiting && <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>}
         <section className="bot-work-panel-foundation">
