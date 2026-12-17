@@ -7,11 +7,11 @@ import { filterHumanTimelineEvidenceRefs } from './timelineEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
+import { projectInputWasReceived, type AvailableAction, type ExecutionEvidenceFact, type Matter, type MatterActivity, type MatterPresentationV1, type MatterRun, type WorktreeFacts } from '@peer-agent/protocol';
 import { useProjection } from '../state/useBotProjection';
-import { Receipt } from '../conversation/ProjectionSurfaces';
-import { projectionStatusLabel } from '../state/projectionAnchoring';
 import { Finalization } from './Finalization';
+import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
+import { formatDuration } from '../state/taskExecutionDuration';
 import { clientApi } from '../../clientApi';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
@@ -26,7 +26,7 @@ import { activityToolProgress, replyActivityLabel } from '../state/replyActivity
 import { traceDuration } from '../state/replyTraceState';
 import { MatterTime, matterRunStatusLabel } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, resolveReviewStartedAt, type useMatterDetail } from './matterState';
-import { deriveMatterDisplayState, isActiveMatterStatus, isActiveReviewPhase, latestMatterRunFailure, matterPresentation } from '../state/matterDisplayState';
+import { deriveMatterDisplayState, isActiveMatterStatus, isActiveReviewPhase, latestMatterRunFailure, matterPresentation, presentationPhaseToDisplay } from '../state/matterDisplayState';
 import {
   matterCancelConfirmCopy,
   matterCancelReason,
@@ -88,7 +88,7 @@ function useReviewClock(running: boolean): number {
   return now;
 }
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRequest, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef, replyTarget }: {
+export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRequest, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, onOpenPermissions, askCancelRef, replyTarget }: {
   replyTarget?: { id: string };
   workspaceId: string; matterId: string; focusDecision?: boolean; focusRequest?: object;
   dossier?: DossierTab; diffPath?: string;
@@ -96,12 +96,16 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean; botName?: string;
   onOrigin?: (messageId: string, groupId?: string) => void;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence;
+  onOpenPermissions?: () => void;
   askCancelRef?: { current: (() => void) | null };
 }) {
   const detail = read.value;
   const projection = useProjection();
   const projected = projection?.snapshot?.items.find(m => m.matterId === matterId);
   const matter = detail?.matter;
+  const authoritativePresentation = projected?.presentation ?? matter?.presentation;
+  const [dossierOverride, setDossierOverride] = useState<DossierTab | undefined>(dossier);
+  useEffect(() => { setDossierOverride(dossier); }, [dossier, matterId]);
   const scroll = useRef<HTMLDivElement>(null);
   const focusRestore = useRef<{ run: string; top: number } | null>(null);
   const composition = useCompositionGuard();
@@ -245,7 +249,13 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   const [showEarlierDecisions, setShowEarlierDecisions] = useState(false);
   const latestDecision = decisionRows.at(-1)?.[0];
   const actions = matter?.actions;
-  const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
+  const presented = matter
+    ? matterPresentation({
+      ...matter,
+      runs: detail?.runs ?? [],
+      ...(authoritativePresentation ? { presentation: authoritativePresentation } : {}),
+    })
+    : null;
   const parentWait = presented?.hintKey === 'projectAgent.workPanel.lifecycle.wait.parent_bot'
     ? i18n.t('projectAgent.workPanel.lifecycle.workerQuestion') : undefined;
   const botReview = projection ? projection.actions.some(a => a.kind === 'candidate_review' && projected?.actionIds.includes(a.actionId))
@@ -257,7 +267,18 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
     && (isReviewFailed || isReviewActive || !reviewPhase || reviewPhase === 'awaiting_review');
   const showReviewCallout = Boolean(!projection && !hasFinalizationNotice && presented && (botReview || (presented.display === 'running' && isReviewActive)));
   const awaitingConfirmation = projection ? botReview : reviewPhase === 'awaiting_confirmation';
-  const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
+  const presentationOwnsNeedsUser = Boolean(
+    authoritativePresentation?.actions.some(a =>
+      a.kind === 'inspect_dirty_worktree'
+      || a.kind === 'ask_worker_commit'
+      || a.kind === 'discard_worktree'
+      || a.kind === 'reconcile_unknown'
+      || a.kind === 'open_permissions',
+    ),
+  );
+  const ownerWait = !presentationOwnsNeedsUser
+    && presented?.display === 'attention'
+    && (!matter?.openGate || awaitingConfirmation);
   const delivered = presented?.display === 'delivered';
   const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
   const stalled = !projection && (Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
@@ -363,7 +384,64 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
     : reviewPhase === 'submitting'
       ? i18n.t('projectAgent.matterReview.submittingHint')
       : i18n.t('projectAgent.matterReview.reviewingFallback', { host });
-  const failureCopy = matterFailureCopy(i18n, failedRun, presented?.display);
+  const failureCopy = matterFailureCopy(i18n, failedRun, presented?.display, 'detail', authoritativePresentation);
+  const locale: 'zh' | 'en' = isZh ? 'zh' : 'en';
+  function handlePresentationAction(action: AvailableAction) {
+    if (!action.enabled) return;
+    switch (action.kind) {
+      case 'inspect_dirty_worktree':
+      case 'merge_worktree':
+        setDossierOverride('diff');
+        return;
+      case 'ask_worker_commit':
+        setMode('message');
+        setDraft(isZh
+          ? '请检查托管工作树里的未提交改动，确认无误后补做一次干净的 Git commit，再回报最新提交。'
+          : 'Please review the uncommitted changes in the managed worktree, create a clean Git commit, and report back.');
+        textarea.current?.focus({ preventScroll: true });
+        return;
+      case 'discard_worktree':
+        setMode('message');
+        setDraft(isZh
+          ? '请丢弃托管工作树里的未提交改动并恢复干净状态。'
+          : 'Please discard the uncommitted changes in the managed worktree and restore a clean state.');
+        textarea.current?.focus({ preventScroll: true });
+        return;
+      case 'retry_finalization':
+      case 'reconcile_unknown': {
+        const mappedKind = action.kind === 'retry_finalization' ? 'retry_finalization' : 'reconcile';
+        const projAction = projection?.actions.find(
+          a => projected?.actionIds.includes(a.actionId) && a.kind === mappedKind,
+        );
+        if (projAction && projection) {
+          void projection.act(projAction);
+        } else {
+          void read.reload();
+        }
+        return;
+      }
+      case 'answer_gate':
+        decisionCard.current?.scrollIntoView({ block: 'center' });
+        decisionCard.current?.focus({ preventScroll: true });
+        return;
+      case 'rerun_matter':
+        void rerun();
+        return;
+      case 'close_matter':
+        setChange('cancel');
+        return;
+      case 'open_permissions':
+        if (onOpenPermissions) {
+          onOpenPermissions();
+        } else if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('peer:open-bot-permissions', { detail: { workspaceId } }));
+        }
+        return;
+      case 'open_detail':
+        setDossierOverride('report');
+        return;
+    }
+  }
 
   return <main className="matter-detail" hidden={hidden} aria-label={target ?? i18n.t('projectAgent.matterDetail.label')}>
     {matter && change ? <MatterStatusConfirm kind={change} number={matter.number} live={matterHasLiveRun(detail?.runs ?? [])} isZh={isZh} busy={busy} onConfirm={() => void changeStatus()} onDismiss={() => setChange(null)} /> : null}
@@ -396,12 +474,29 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
-              {projected && (projected.finalization.status === 'failed' || projected.finalization.status === 'unknown'
-                || (projected.timeline.status === 'acked' && Boolean(projected.finalization.summary))
-                || Boolean(projection?.actions.some(a => projected.actionIds.includes(a.actionId) && ['retry_finalization', 'reconcile'].includes(a.kind))))
-                && <Receipt item={projected}/>}
-              {!projection && run && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
-                workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} refresh={refresh}
+              {authoritativePresentation && (
+                <MatterPresentationSummary
+                  presentation={authoritativePresentation}
+                  locale={locale}
+                  summary={projected?.finalization.summary ?? matter.delivery?.summary}
+                  evidenceFacts={matter.evidenceFacts}
+                  worktreeFacts={matter.worktreeFacts}
+                  evidenceRefs={delivered ? matter.delivery?.evidenceRefs : undefined}
+                  workspaceId={workspaceId}
+                  matterId={matter.matterId}
+                  deliveryTask={deliveryTask}
+                  latestRun={latestRun}
+                  totalRuns={detail.runs.length}
+                  delivered={delivered}
+                  busy={busy || Boolean(projection?.busy)}
+                  i18n={i18n}
+                  onAction={handlePresentationAction}
+                  onEvidence={onEvidence}
+                  onRun={onRun}
+                />
+              )}
+              {run?.finalizationState && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
+                workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} presentation={authoritativePresentation} refresh={refresh}
                 onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
               {showReviewCallout && presented ? <div
@@ -474,11 +569,13 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                   <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
                 </button> : null}
               </div> : null}
-              {delivered ? <div className="matter-callout-card is-delivered">
+              {delivered && !authoritativePresentation ? <div className="matter-callout-card is-delivered">
                 <div className="matter-callout-top">
                   <div className="matter-callout-copy">
                     <strong className="matter-callout-title"><PeerIcon name="check" size={14} /><span>{isZh ? '已验收并完成交付' : 'Verified and delivered'}</span></strong>
-                    <span className="matter-callout-desc">{matter.delivery?.summary || (isZh ? '交付报告与代码改动已就绪。' : 'Delivery report and code changes are ready.')}</span>
+                    <div className="projection-summary">
+                      <MarkdownMessage content={matter.delivery?.summary || (isZh ? '交付报告已就绪。' : 'Delivery report is ready.')} />
+                    </div>
                   </div>
                 </div>
                 {matter.delivery?.evidenceRefs?.length ? <MatterEvidence i18n={i18n} owner={isZh ? '交付快照' : 'Delivery snapshot'} refs={matter.delivery.evidenceRefs}
@@ -517,7 +614,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 i18n={i18n}
                 botName={host}
                 hideRevision={botReview || ownerWait}
-                dossier={dossier}
+                dossier={dossierOverride}
                 diffPath={diffPath}
                 onRefresh={refresh}
                 activities={detail.activities}
@@ -595,6 +692,174 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   </main>;
 }
 
+function MatterPresentationSummary({
+  presentation,
+  locale,
+  summary,
+  evidenceFacts,
+  worktreeFacts,
+  evidenceRefs,
+  workspaceId,
+  matterId,
+  deliveryTask,
+  latestRun,
+  totalRuns,
+  delivered,
+  busy,
+  i18n,
+  onAction,
+  onEvidence,
+  onRun,
+}: {
+  presentation: MatterPresentationV1;
+  locale: 'zh' | 'en';
+  summary?: string;
+  evidenceFacts?: ExecutionEvidenceFact;
+  worktreeFacts?: WorktreeFacts;
+  evidenceRefs?: readonly string[];
+  workspaceId: string;
+  matterId: string;
+  deliveryTask?: ReturnType<typeof matterEvidenceTask>;
+  latestRun?: MatterRun;
+  totalRuns: number;
+  delivered: boolean;
+  busy: boolean;
+  i18n: I18nRuntime;
+  onAction: (action: AvailableAction) => void;
+  onEvidence: OpenMatterEvidence;
+  onRun: (run: MatterRun) => void;
+}) {
+  const isZh = locale === 'zh';
+  const trimmedSummary = summary?.trim() || '';
+  const detailLine = presentation.detailLine?.[locale] || '';
+  const duration = formatDuration(presentation.durationMs, i18n.locale);
+  const surfaceActions = presentation.actions.filter(a => a.kind !== 'open_detail' && a.kind !== 'close_matter');
+  const hasEvidenceSummary = Boolean(
+    evidenceFacts
+    && (evidenceFacts.evidenceCaptured || evidenceFacts.toolCallCount > 0 || evidenceFacts.deniedToolCount > 0 || evidenceFacts.failedToolCount > 0),
+  );
+  const hasContent = Boolean(
+    trimmedSummary
+    || detailLine
+    || presentation.attentionFlags.length > 0
+    || surfaceActions.length > 0
+    || hasEvidenceSummary
+    || (evidenceRefs && evidenceRefs.length > 0),
+  );
+  if (!hasContent) return null;
+
+  const flagCopy = (flag: MatterPresentationV1['attentionFlags'][number]) => {
+    switch (flag) {
+      case 'zero_tool_execution':
+        return isZh ? '未观测到实际本地工具执行，谨防口头自证' : 'No actual local tool execution observed';
+      case 'partial_execution_with_denials':
+        return isZh ? '部分操作受审批拒绝或局部失败影响' : 'Some operations were denied or failed';
+      case 'uncommitted_worktree_changes':
+        return isZh ? '托管工作树存在未提交改动' : 'Managed worktree has uncommitted changes';
+      case 'report_truncated':
+        return isZh ? '报告超出内联上限，已保留完整溢出归档' : 'Report exceeded inline cap; full overflow artifact preserved';
+    }
+  };
+
+  const evidencePills: string[] = [];
+  if (evidenceFacts && evidenceFacts.evidenceCaptured) {
+    if (evidenceFacts.toolCallCount > 0) {
+      evidencePills.push(isZh ? `已执行 ${evidenceFacts.toolCallCount} 项工具调用` : `${evidenceFacts.toolCallCount} tool calls`);
+    }
+    if (evidenceFacts.deniedToolCount > 0) {
+      evidencePills.push(isZh ? `${evidenceFacts.deniedToolCount} 项审批被拒` : `${evidenceFacts.deniedToolCount} denied`);
+    }
+    if (evidenceFacts.failedToolCount > 0) {
+      evidencePills.push(isZh ? `${evidenceFacts.failedToolCount} 项失败` : `${evidenceFacts.failedToolCount} failed`);
+    }
+  }
+  if (worktreeFacts && (worktreeFacts.aheadCommits > 0 || worktreeFacts.dirtyCount > 0 || worktreeFacts.untrackedCount > 0)) {
+    if (worktreeFacts.aheadCommits > 0) {
+      evidencePills.push(isZh ? `${worktreeFacts.aheadCommits} 个新增提交` : `${worktreeFacts.aheadCommits} commits ahead`);
+    }
+    const dirtyTotal = worktreeFacts.dirtyCount + worktreeFacts.untrackedCount;
+    if (dirtyTotal > 0) {
+      evidencePills.push(isZh ? `${dirtyTotal} 处未提交改动` : `${dirtyTotal} uncommitted changes`);
+    }
+  }
+
+  return (
+    <section
+      className="matter-presentation-card"
+      data-phase={presentation.phase}
+      data-tone={presentation.tone}
+      aria-label={presentation.badgeLabel[locale]}
+    >
+      <header className="matter-presentation-head">
+        <strong className="matter-presentation-title">
+          <PeerIcon
+            name={presentation.tone === 'good' ? 'check' : presentation.tone === 'danger' || presentation.tone === 'warn' ? 'warning' : 'info'}
+            size={14}
+          />
+          <span>{presentation.badgeLabel[locale]}</span>
+        </strong>
+        {duration ? <span className="matter-presentation-duration">{duration}</span> : null}
+      </header>
+      {detailLine ? <p className="matter-presentation-detail">{detailLine}</p> : null}
+      {presentation.attentionFlags.length > 0 ? (
+        <ul className="matter-presentation-flags">
+          {presentation.attentionFlags.map(flag => (
+            <li key={flag} data-attention-flag={flag}>
+              <PeerIcon name="warning" size={12} />
+              <span>{flagCopy(flag)}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {evidencePills.length > 0 ? (
+        <div className="matter-presentation-evidence">
+          {evidencePills.map(text => <span key={text} className="matter-presentation-fact">{text}</span>)}
+        </div>
+      ) : null}
+      {trimmedSummary ? (
+        <div className="projection-summary matter-presentation-summary">
+          <MarkdownMessage content={trimmedSummary} />
+        </div>
+      ) : null}
+      {surfaceActions.length > 0 ? (() => {
+        const primaryActionId = surfaceActions.find(a => a.enabled)?.actionId;
+        return (
+          <div className="matter-presentation-actions">
+            {surfaceActions.map(action => (
+              <button
+                key={action.actionId}
+                type="button"
+                className={action.actionId === primaryActionId ? 'matter-role-go' : 'matter-ledger-cancel'}
+                data-presentation-action={action.kind}
+                disabled={busy || !action.enabled}
+                title={!action.enabled && action.blockedReason ? action.blockedReason[locale] : undefined}
+                onClick={() => onAction(action)}
+              >
+                {action.label[locale]}
+              </button>
+            ))}
+          </div>
+        );
+      })() : null}
+      {evidenceRefs?.length ? (
+        <MatterEvidence
+          i18n={i18n}
+          owner={isZh ? '交付快照' : 'Delivery snapshot'}
+          refs={evidenceRefs}
+          onOpen={ref => onEvidence(ref, undefined, deliveryTask)}
+          context={{ workspaceId, matterId, task: deliveryTask }}
+        />
+      ) : null}
+      {delivered && latestRun ? (
+        <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
+          <span>{calloutRunLabel(latestRun, totalRuns, true, i18n)}</span>
+          <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
 function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, action, criteriaDefaultOpen, notice, afterCriteria }: {
   matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
   criteriaDefaultOpen: boolean; notice?: ReactNode; afterCriteria?: ReactNode;
@@ -602,10 +867,21 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
 }) {
   const [criteriaExpanded, setCriteriaExpanded] = useState(criteriaDefaultOpen);
   useEffect(() => { setCriteriaExpanded(criteriaDefaultOpen); }, [matter.matterId, criteriaDefaultOpen]);
-  const presented = matterPresentation({ ...matter, runs });
-  const status = presented.display;
-  const statusActive = isActiveMatterStatus(status, presented.reviewPhase);
   const projection = useProjection();
+  const projectedItem = projection?.snapshot?.items.find(m => m.matterId === matter.matterId);
+  const authoritative = projectedItem?.presentation ?? matter.presentation;
+  const presented = matterPresentation({
+    ...matter,
+    runs,
+    ...(authoritative ? { presentation: authoritative } : {}),
+  });
+  const status = authoritative ? presentationPhaseToDisplay(authoritative.phase) : presented.display;
+  const statusActive = authoritative
+    ? (authoritative.phase === 'running' || authoritative.phase === 'settling')
+    : isActiveMatterStatus(status, presented.reviewPhase);
+  const locale: 'zh' | 'en' = isZh ? 'zh' : 'en';
+  const badgeText = authoritative ? authoritative.badgeLabel[locale] : i18n.t(presented.labelKey);
+  const durationText = formatDuration(authoritative?.durationMs, i18n.locale);
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -617,14 +893,23 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
     <header className="matter-ledger-cover">
       <div><CraftedObjectIcon kind="matter" size={20} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
-        <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
-          data-review-phase={presented.reviewPhase} data-active={statusActive ? 'true' : undefined}
-          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{(() => {
-            const item = projection?.snapshot?.items.find(m => m.matterId === matter.matterId);
-            return item ? projectionStatusLabel(item, projection!.locale) : i18n.t(presented.labelKey);
-          })()}
-          {!projection && presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
+        <span
+          className="matter-ledger-status"
+          data-status={status}
+          data-tone={authoritative?.tone}
+          data-phase={authoritative?.phase}
+          data-lifecycle={presented.lifecycle}
+          data-review-phase={presented.reviewPhase}
+          data-active={statusActive ? 'true' : undefined}
+          title={authoritative?.detailLine?.[locale] ?? (!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined)}
+        >
+          {badgeText}
+          {!authoritative && !projection && presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
         </span>
+        {durationText ? <>
+          <span className="matter-meta-sep" aria-hidden="true">·</span>
+          <span className="matter-ledger-duration">{durationText}</span>
+        </> : null}
         <span className="matter-meta-sep" aria-hidden="true">·</span>
         <span>{isZh ? '主持' : 'Host'} {botName}</span>
         {message && onOrigin ? <>

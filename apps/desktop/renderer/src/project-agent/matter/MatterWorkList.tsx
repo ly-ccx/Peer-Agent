@@ -3,6 +3,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { BotWorkSessionRow, workPanelStatusKey } from '../conversation/BotWorkSessionRow';
 import { PeerIcon } from '../../ui/icons';
 import { workArchiveCount, workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
+import { useProjection } from '../state/useBotProjection';
 
 export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen, onQuickCancel }: {
   matters: readonly WorkPanelRow[];
@@ -18,15 +19,29 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
   onOpen: (row: WorkPanelRow) => void;
   onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
+  const projection = useProjection();
+  const hasRunning = matters.some(item => {
+    const pres = item.matterId
+      ? projection?.snapshot?.items.find(m => m.matterId === item.matterId)?.presentation
+      : undefined;
+    if (pres) return pres.phase === 'running' || pres.phase === 'settling';
+    return item.status === 'running' || item.status === 'review';
+  }) || current.some(item => item.status === 'running' || item.status === 'review');
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!active) return;
     setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    const timer = window.setInterval(() => setNow(Date.now()), hasRunning ? 1_000 : 30_000);
     return () => window.clearInterval(timer);
-  }, [active]);
-  const row = (item: WorkPanelRow, quick = false) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
-    selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} onQuickCancel={quick ? onQuickCancel : undefined} />;
+  }, [active, hasRunning]);
+  const row = (item: WorkPanelRow, quick = false) => {
+    const projected = item.matterId
+      ? projection?.snapshot?.items.find(m => m.matterId === item.matterId)?.presentation
+      : undefined;
+    return <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
+      presentation={projected}
+      selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} onQuickCancel={quick ? onQuickCancel : undefined} />;
+  };
   const emptyLead = i18n.t('projectAgent.workPanel.noActiveMatters');
   const emptyJoiner = i18n.locale.startsWith('zh') && !/[。！？；]$/.test(emptyLead) ? '；' : ' ';
   return <>
@@ -65,16 +80,22 @@ export function WorkHistory({ i18n, rows, knownTotal = 0, loading, open, heading
   renderActions: (row: WorkPanelRow) => ReactNode;
   renderClassic: (query: string) => ReactNode;
 }) {
+  const projection = useProjection();
   const [query, setQuery] = useState('');
   const normalized = query.trim().toLocaleLowerCase();
   const chains = workHistoryChains(rows);
   const matches = chains.filter(({ attempts }) => attempts.some(row =>
     row.title.toLocaleLowerCase().includes(normalized) || (row.matterNumber !== undefined && `#${row.matterNumber}` === normalized)));
   const search = i18n.t('projectAgent.workPanel.historySearch');
-  const renderAttempt = (row: WorkPanelRow) => <div className="bot-work-history-attempt" key={row.id}>
-    <BotWorkSessionRow row={row} now={Date.now()} i18n={i18n} onOpen={onChoose} absoluteTime />
-    {renderActions(row)}
-  </div>;
+  const renderAttempt = (row: WorkPanelRow) => {
+    const projected = row.matterId
+      ? projection?.snapshot?.items.find(m => m.matterId === row.matterId)?.presentation
+      : undefined;
+    return <div className="bot-work-history-attempt" key={row.id}>
+      <BotWorkSessionRow row={row} now={Date.now()} i18n={i18n} presentation={projected} onOpen={onChoose} absoluteTime />
+      {renderActions(row)}
+    </div>;
+  };
   return <details className="bot-work-panel-archive" open={open}
     onToggle={event => { if (event.target === event.currentTarget) onToggle(event.currentTarget.open); }}>
     <summary ref={headingRef} className="bot-work-panel-group-heading">

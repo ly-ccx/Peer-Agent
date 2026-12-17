@@ -6,6 +6,7 @@ export interface TaskExecutionTiming {
   readonly spawnedAt?: string;
   readonly startedAt?: string;
   readonly endedAt?: string;
+  readonly durationMs?: number | null;
 }
 
 export function isExecutionTicking(timing: TaskExecutionTiming): boolean {
@@ -14,16 +15,25 @@ export function isExecutionTicking(timing: TaskExecutionTiming): boolean {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
-export function formatCompactElapsed(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '';
+/**
+ * Single product-wide execution duration formatter (ADR 164 §5.3).
+ * Returns `null` when duration is absent, non-finite, or `<= 0` (never fabricates `0 ms` / `0s`).
+ */
+export function formatDuration(ms: number | null | undefined, _locale?: string): string | null {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return null;
+  if (ms < 1000) return '<1s';
   const totalSeconds = Math.floor(ms / 1000);
   if (totalSeconds < 60) return `${totalSeconds}s`;
   if (totalSeconds < 3600) {
-    return `${Math.floor(totalSeconds / 60)}m${pad(totalSeconds % 60)}s`;
+    return `${Math.floor(totalSeconds / 60)}m ${pad(totalSeconds % 60)}s`;
   }
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
-  return `${hours}h${pad(minutes)}m`;
+  return `${hours}h ${pad(minutes)}m`;
+}
+
+export function formatCompactElapsed(ms: number): string {
+  return formatDuration(ms) ?? '';
 }
 
 export type InlineWorkerElapsedSpec =
@@ -38,29 +48,35 @@ function parseTimestampMs(value?: string): number | null {
 }
 
 export function resolveInlineWorkerElapsed(
-  timing: Pick<TaskExecutionTiming, 'status' | 'spawnedAt' | 'startedAt' | 'endedAt'> | undefined,
+  timing: Pick<TaskExecutionTiming, 'status' | 'spawnedAt' | 'startedAt' | 'endedAt' | 'durationMs'> | undefined,
   tone: string,
+  presentationDurationMs?: number | null,
 ): InlineWorkerElapsedSpec {
-  if (!timing || timing.status === 'queued' || tone === 'queued') return null;
-  const startedMs = parseTimestampMs(timing.startedAt);
-  const endedMs = parseTimestampMs(timing.endedAt);
-  if (startedMs !== null && endedMs !== null && endedMs >= startedMs) {
-    return { kind: 'settled', elapsedMs: endedMs - startedMs };
-  }
+  if (timing?.status === 'queued' || tone === 'queued') return null;
+  const startedMs = parseTimestampMs(timing?.startedAt);
+  const endedMs = parseTimestampMs(timing?.endedAt);
   if (tone === 'active' && endedMs === null) {
-    const liveStart = startedMs ?? parseTimestampMs(timing.spawnedAt);
+    const liveStart = startedMs ?? parseTimestampMs(timing?.spawnedAt);
     if (liveStart !== null) return { kind: 'live', startedMs: liveStart };
+  }
+  const authoritativeMs = presentationDurationMs ?? timing?.durationMs;
+  if (typeof authoritativeMs === 'number' && Number.isFinite(authoritativeMs) && authoritativeMs > 0) {
+    return { kind: 'settled', elapsedMs: authoritativeMs };
+  }
+  if (startedMs !== null && endedMs !== null && endedMs > startedMs) {
+    return { kind: 'settled', elapsedMs: endedMs - startedMs };
   }
   return null;
 }
 
-export function formatInlineWorkerElapsed(spec: InlineWorkerElapsedSpec, now: number): string {
+export function formatInlineWorkerElapsed(spec: InlineWorkerElapsedSpec, now: number, locale?: string): string {
   if (!spec) return '';
   if (spec.kind === 'settled') {
-    if (!Number.isFinite(spec.elapsedMs) || spec.elapsedMs < 0) return '';
-    return spec.elapsedMs < 1000 ? '<1s' : formatCompactElapsed(spec.elapsedMs);
+    return formatDuration(spec.elapsedMs, locale) ?? '';
   }
-  return formatCompactElapsed(Math.max(0, now - spec.startedMs));
+  const elapsed = now - spec.startedMs;
+  if (!Number.isFinite(elapsed) || elapsed < 0) return '';
+  return formatDuration(Math.max(1, elapsed), locale) ?? '';
 }
 
 export function inlineElapsedNextDelay(elapsedMs: number): number {
@@ -69,25 +85,24 @@ export function inlineElapsedNextDelay(elapsedMs: number): number {
   return interval - (safe % interval);
 }
 
-export function stopwatchDuration(seconds: number): string {
-  const whole = Math.floor(seconds);
-  const hours = Math.floor(whole / 3600);
-  return `${hours ? `${hours}:` : ''}${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`;
-}
-
-export function coarseDuration(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  if (!minutes) return '<1m';
-  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m`;
-}
-
-export function taskExecutionLabel(timing: TaskExecutionTiming, surface: 'header' | 'sidebar', now: number, i18n: I18nRuntime): string | null {
+export function taskExecutionLabel(
+  timing: TaskExecutionTiming,
+  _surface: 'header' | 'sidebar',
+  now: number,
+  i18n: I18nRuntime,
+): string | null {
   if (timing.status === 'queued' || timing.status === 'starting') return null;
   const ticking = isExecutionTicking(timing);
+  if (!ticking && typeof timing.durationMs === 'number' && Number.isFinite(timing.durationMs) && timing.durationMs > 0) {
+    return formatDuration(timing.durationMs, i18n.locale);
+  }
   const seconds = processSeconds(timing.startedAt, timing.endedAt, now, !ticking);
   if (seconds === null) return null;
-  if (surface === 'sidebar') return coarseDuration(seconds);
-  return ticking ? stopwatchDuration(seconds) : processDuration(seconds, i18n);
+  const ms = Math.round(seconds * 1000);
+  if (ticking) {
+    return formatDuration(Math.max(1, ms), i18n.locale);
+  }
+  return formatDuration(ms, i18n.locale);
 }
 
 export function taskExecutionTitle(timing: TaskExecutionTiming, i18n: I18nRuntime): string | undefined {

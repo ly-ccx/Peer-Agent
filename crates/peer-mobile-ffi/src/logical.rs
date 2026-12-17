@@ -16,6 +16,8 @@ pub struct MatterProjectionV2 {
     pub display_zh: String,
     pub display_en: String,
     pub action_ids: Vec<String>,
+    #[uniffi(default = None)]
+    pub presentation: Option<crate::view::MatterPresentationV1>,
 }
 #[derive(uniffi::Record)]
 pub struct TurnAttemptProjectionV2 {
@@ -77,6 +79,7 @@ impl LogicalSnapshotV2 {
                     display_zh: m.display.zh,
                     display_en: m.display.en,
                     action_ids: m.action_ids,
+                    presentation: Some(m.presentation.into()),
                 })
                 .collect(),
             attempts: p

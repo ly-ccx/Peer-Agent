@@ -211,6 +211,88 @@ pub struct BotProjectionDbSnapshot {
     pub activities: Vec<ActivityRecord>,
     pub timeline: Vec<TimelineRecord>,
 }
+
+#[derive(Debug)]
+pub struct MatterPresentationRecords {
+    pub matter: MatterRecord,
+    pub run: Option<RunRecord>,
+    pub result: Option<ResultRecord>,
+    pub open_gates: Vec<GateRecord>,
+    pub mailbox_unknown: bool,
+    pub waiting_question: bool,
+}
+
+pub(crate) fn read_matter_presentation_records(
+    db: &Connection,
+    scope: &str,
+    matter_id: &str,
+) -> Result<Option<MatterPresentationRecords>> {
+    let Some(matter) = db
+        .query_row(
+            "SELECT * FROM matters WHERE scope=?1 AND matter_id=?2",
+            params![scope, matter_id],
+            MatterRecord::read,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let run = if let Some(active_id) = matter.active_run_id.as_deref() {
+        db.query_row(
+            "SELECT * FROM matter_runs WHERE matter_id=?1 AND run_id=?2",
+            params![matter_id, active_id],
+            RunRecord::read,
+        )
+        .optional()?
+    } else {
+        db.query_row(
+            "SELECT * FROM matter_runs WHERE matter_id=?1 ORDER BY started_at DESC, run_id LIMIT 1",
+            params![matter_id],
+            RunRecord::read,
+        )
+        .optional()?
+    };
+    let result = if let Some(active_id) = matter.active_run_id.as_deref() {
+        db.query_row(
+            "SELECT * FROM matter_results WHERE matter_id=?1 AND run_id=?2 ORDER BY ended_at DESC, result_id LIMIT 1",
+            params![matter_id, active_id],
+            ResultRecord::read,
+        )
+        .optional()?
+    } else {
+        db.query_row(
+            "SELECT * FROM matter_results WHERE matter_id=?1 ORDER BY ended_at DESC, result_id LIMIT 1",
+            params![matter_id],
+            ResultRecord::read,
+        )
+        .optional()?
+    };
+    let open_gates = rows(
+        db,
+        "SELECT * FROM decision_gates WHERE matter_id=?1 AND status='open' ORDER BY updated_at DESC, gate_id",
+        params![matter_id],
+    )?;
+    let mailbox_unknown = match result.as_ref() {
+        Some(res) => db
+            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND state='unknown' LIMIT 1")?
+            .exists(params![&res.run_id])?,
+        None => false,
+    };
+    let waiting_question = match run.as_ref() {
+        Some(r) => db
+            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND kind='question' AND state IN ('pending','leased') LIMIT 1")?
+            .exists(params![&r.run_id])?,
+        None => false,
+    };
+    Ok(Some(MatterPresentationRecords {
+        matter,
+        run,
+        result,
+        open_gates,
+        mailbox_unknown,
+        waiting_question,
+    }))
+}
 fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
     let matter = db.query_row(
         "SELECT m.* FROM matters m JOIN logical_conversations l ON

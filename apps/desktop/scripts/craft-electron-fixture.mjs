@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { cp, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,24 +9,43 @@ import { electronTestWindowPath, launchElectronTest } from './electron-test-laun
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
-async function buildFixture(output, fixture, installFixtureApi) {
-  const id = '\0peer-craft-fixture.tsx';
-  await build({
-    root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
-    plugins: [{ name: 'peer-craft-fixture', enforce: 'pre',
-      resolveId(specifier, importer) {
-        if (specifier === id) return id;
-        if (importer === id && specifier.startsWith('./')) return path.resolve(desktop, specifier);
-      },
-      load(specifier) { if (specifier === id) return transformWithEsbuild(fixture, id, { loader: 'tsx', jsx: 'automatic' }); },
-    }],
-    build: { outDir: output, emptyOutDir: true, cssCodeSplit: false, rollupOptions: { input: id,
-      output: { entryFileNames: 'fixture.js' } } },
+const builtFixtureCache = new Map();
+
+async function ensureBuiltFixture(fixture, installFixtureApi) {
+  const key = `${fixture}\0${installFixtureApi.toString()}`;
+  const cached = builtFixtureCache.get(key);
+  if (cached) return cached;
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'peer-craft-build-'));
+  process.once('exit', () => {
+    try { rmSync(cacheDir, { recursive: true, force: true }); } catch {}
   });
-  const css = (await readdir(path.join(output, 'assets'))).filter(name => name.endsWith('.css'))
-    .map(name => `<link rel="stylesheet" href="./assets/${name}">`).join('');
-  await writeFile(path.join(output, 'index.html'), `<!doctype html><html><meta charset="utf-8">${css}
-    <body><div id="root"></div><script>(${installFixtureApi.toString()})();</script><script type="module" src="./fixture.js"></script></body></html>`);
+  const pending = (async () => {
+    const id = '\0peer-craft-fixture.tsx';
+    await build({
+      root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
+      plugins: [{ name: 'peer-craft-fixture', enforce: 'pre',
+        resolveId(specifier, importer) {
+          if (specifier === id) return id;
+          if (importer === id && specifier.startsWith('./')) return path.resolve(desktop, specifier);
+        },
+        load(specifier) { if (specifier === id) return transformWithEsbuild(fixture, id, { loader: 'tsx', jsx: 'automatic' }); },
+      }],
+      build: { outDir: cacheDir, emptyOutDir: true, cssCodeSplit: false, rollupOptions: { input: id,
+        output: { entryFileNames: 'fixture.js' } } },
+    });
+    const css = (await readdir(path.join(cacheDir, 'assets'))).filter(name => name.endsWith('.css'))
+      .map(name => `<link rel="stylesheet" href="./assets/${name}">`).join('');
+    await writeFile(path.join(cacheDir, 'index.html'), `<!doctype html><html><meta charset="utf-8">${css}
+      <body><div id="root"></div><script>(${installFixtureApi.toString()})();</script><script type="module" src="./fixture.js"></script></body></html>`);
+    return cacheDir;
+  })();
+  builtFixtureCache.set(key, pending);
+  return pending;
+}
+
+async function buildFixture(output, fixture, installFixtureApi) {
+  const cacheDir = await ensureBuiltFixture(fixture, installFixtureApi);
+  await cp(cacheDir, output, { recursive: true });
 }
 
 export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760, focusable = true, env = {}, useContentSize = false } = {}) {

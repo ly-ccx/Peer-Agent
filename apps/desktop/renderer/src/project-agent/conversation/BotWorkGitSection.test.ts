@@ -150,6 +150,7 @@ test('zero matters show an honest empty state above a closed 178-record archive'
     '../conversation/BotWorkSessionRow': { BotWorkSessionRow: ({ row }: { row: { sessionId: string } }) =>
       jsxRuntime.jsx('button', { 'data-session-id': row.sessionId }) },
     '../state/botWorkPanelState': workPanelState,
+    '../state/useBotProjection': { useProjection: () => undefined },
   });
   const history = workPanelState.workPanelGroups(null, indexBotWork(
     Array.from({ length: 178 }, (_, index) => readDrawerSession({ sessionId: `old-${index}`, title: 'Old task', status: 'failed' })!), true));

@@ -2083,10 +2083,24 @@ fn project_session_value(
         .unwrap_or("");
 
     let mut session = Map::new();
-    if let Some(owner) = matter_owner
-        && let Value::Object(owner) = json!(owner)
-    {
-        session.extend(owner);
+    if let Some(owner) = matter_owner {
+        let matter_id = owner.matter_id.clone();
+        if let Value::Object(owner) = json!(owner) {
+            session.extend(owner);
+        }
+        if let Ok(Some(bundle)) = crate::matter::MatterService::new(supervisor.data_home())
+            .presentation_bundle(workspace_id, &matter_id)
+        {
+            session.insert("presentation".into(), json!(bundle.presentation));
+            session.insert(
+                "workspaceBinding".into(),
+                json!(if bundle.is_git_worktree {
+                    "git_worktree"
+                } else {
+                    "in_place"
+                }),
+            );
+        }
     }
     session.insert("sessionId".into(), json!(session_id));
     session.insert("workspaceId".into(), json!(workspace_id));

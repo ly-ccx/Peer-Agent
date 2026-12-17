@@ -1636,6 +1636,10 @@ impl SessionSupervisor {
         Self::new_for_surface(data_home, HostSurface::Tui, concurrency)
     }
 
+    pub(crate) fn data_home(&self) -> &Path {
+        &self.data_home
+    }
+
     pub fn new_for_surface(
         data_home: impl AsRef<Path>,
         surface: HostSurface,

@@ -187,7 +187,7 @@ test('entity links reclaim the work panel after reply details and navigation', a
   assert.deepEqual(errors, []);
 });
 
-test('post-decision handoff shows progress, failed chip and one linked conclusion', async t => {
+test('post-decision handoff keeps acked conclusion in natural chronological order with zero pinned Receipt or bottom rail', async t => {
   process.env.PEER_ELECTRON_SHOW_WINDOW = '0';
   process.env.PEER_ELECTRON_TEST_WINDOW = 'hidden';
   const { app, page, open, capture } = await openCraftFixture(t, "import './renderer/src/main.tsx';", installBotLayout,
@@ -198,20 +198,22 @@ test('post-decision handoff shows progress, failed chip and one linked conclusio
     await open('post-decision', theme);
     await page.locator('.brand-startup-loader').waitFor({ state: 'detached' });
     await page.getByText('peer-dev', { exact: true }).first().evaluate(b => b.click());
-    await page.locator('.bot-thread .projection-entry[data-result]').waitFor();
+    await page.locator('#bot-msg-reply-final').waitFor();
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(w => w.isVisible() || w.isFocused())), false);
     await page.waitForFunction(() => {
-      const el = document.querySelector('.bot-thread .projection-entry[data-result]');
+      const el = document.querySelector('#bot-msg-reply-final');
       const rect = el.getBoundingClientRect();
       return el.contains(document.elementFromPoint(rect.left + 10, rect.top + 10)) && !document.getAnimations().some(a => a.effect?.getTiming().iterations !== Infinity && a.playState === 'running');
     });
     await capture('item-523-post-decision-' + theme + '.png');
     assert.ok(await page.evaluate(() => window.reads.length && !window.reads.some(p => p.includeQuietFeed)));
+    assert.equal(await page.locator('.bot-thread .projection-entry[data-result]').count(), 0);
+    assert.equal(await page.locator('.bot-thread .projection-rail').count(), 0);
     const thread = await page.locator('.bot-thread').first().innerText();
-    assert.match(thread, /已拍板[\s\S]*核对未通过[\s\S]*404[\s\S]*已检查七项交付报告/);
-    assert.equal(await page.locator('.bot-thread .projection-entry[data-result]').count(), 1);
+    assert.match(thread, /已拍板[\s\S]*404/);
+    assert.doesNotMatch(thread, /已汇报的事件/);
     assert.equal(await page.locator('.bot-inline-worker-status').first().innerText(), '核对未通过');
-    const metrics = await page.locator('.bot-thread .projection-entry[data-result]').evaluate(el => {
+    const metrics = await page.locator('#bot-msg-reply-final').evaluate(el => {
       const rgb = color => color.match(/[\d.]+/g).map(Number);
       const lum = color => rgb(color).slice(0, 3).map(v => v / 255).map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4)
         .reduce((s, n, i) => s + n * [.2126, .7152, .0722][i], 0);
@@ -219,13 +221,12 @@ test('post-decision handoff shows progress, failed chip and one linked conclusio
       while (bg.parentElement && getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement;
       const a = lum(getComputedStyle(el).color), b = lum(getComputedStyle(bg).backgroundColor);
       return { contrast: (Math.max(a,b)+.05)/(Math.min(a,b)+.05), background: getComputedStyle(bg).backgroundColor,
-        overflow: Math.max(...[el, ...el.querySelectorAll('*'), document.querySelector('.projection-rail')].map(node => node.scrollWidth - node.clientWidth)) };
+        overflow: Math.max(0, ...[el, el.querySelector('.bot-reply-body'), document.documentElement].filter(Boolean).map(node => node.scrollWidth - node.clientWidth)) };
     });
     console.log(theme, metrics);
     assert.equal(metrics.overflow, 0);
     assert.ok(metrics.contrast >= 4.5);
-    await page.locator('.bot-thread .projection-entry[data-result] button').evaluate(b => b.click());
-    await page.locator('[data-matter-reply="reply-final"]').waitFor({ timeout: 5000 });
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset.matterReply), 'reply-final');
+    await page.locator('#bot-msg-reply-final .markdown-entity-link[data-entity-id="58"]').evaluate(b => b.click());
+    await page.locator('.matter-ledger-bar nav').filter({ hasText: '#58' }).waitFor({ timeout: 5000 });
   }
 });

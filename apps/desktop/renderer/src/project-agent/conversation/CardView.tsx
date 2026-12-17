@@ -207,6 +207,8 @@ function CardItem({
       taskBranch={handoffSession?.deliveryBinding?.taskBranch}
       taskStatus={handoffSession?.status}
       anchorMessageId={handoffSession?.anchorMessageId || undefined}
+      presentation={handoffSession?.presentation}
+      workspaceBinding={handoffSession?.workspaceBinding}
       refresh={refreshFacts} />;
   }
   if (!projectCreation && directApproval && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {

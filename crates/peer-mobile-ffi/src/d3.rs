@@ -374,6 +374,8 @@ pub struct MatterProjection {
     pub waiting_on: Option<String>,
     pub latest_report_path: Option<String>,
     pub diff_summary: Option<String>,
+    #[uniffi(default = None)]
+    pub presentation: Option<crate::view::MatterPresentationV1>,
 }
 
 impl From<core::MatterProjection> for MatterProjection {
@@ -393,6 +395,7 @@ impl From<core::MatterProjection> for MatterProjection {
             waiting_on: row.waiting_on,
             latest_report_path: row.latest_report_path,
             diff_summary: row.diff_summary,
+            presentation: row.presentation.map(Into::into),
         }
     }
 }

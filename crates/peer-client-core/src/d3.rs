@@ -93,6 +93,8 @@ pub struct MatterProjection {
     pub latest_report_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<peer_protocol::projection::MatterPresentationV1>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,7 +390,9 @@ impl From<Error> for Rejection {
 // Versioned separately from D3Entity so persisted journals and legacy peers
 // never have to deserialize a new record on the old snapshot route.
 pub use peer_protocol::projection::{
-    MatterProjectionV2, NeedsYouActionProjection as NeedsYouActionProjectionV2,
+    AttentionFlag, AvailableAction, LocalizedText, MatterPresentationPhase, MatterPresentationTone,
+    MatterPresentationV1, MatterProjectionV2,
+    NeedsYouActionProjection as NeedsYouActionProjectionV2, PresentationActionKind,
     ReadProjectionV1Response as LogicalConversationProjectionV2,
     TurnAttemptProjection as TurnAttemptProjectionV2,
 };

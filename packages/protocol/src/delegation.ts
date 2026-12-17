@@ -225,6 +225,8 @@ export interface WorkSession extends SessionQueueFacts {
   readonly conversationId?: string;
   readonly origin: DelegationOrigin;
   readonly supersededBy?: string;
+  readonly presentation?: import('./projection.ts').MatterPresentationV1;
+  readonly workspaceBinding?: 'in_place' | 'git_worktree';
 }
 
 export interface SessionReport {

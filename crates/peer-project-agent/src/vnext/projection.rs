@@ -23,6 +23,972 @@ fn display(zh: &str, en: &str) -> ProjectionDisplay {
         en: en.into(),
     }
 }
+fn loc(zh: impl Into<String>, en: impl Into<String>) -> LocalizedText {
+    LocalizedText {
+        zh: zh.into(),
+        en: en.into(),
+    }
+}
+fn available_action(
+    action_id: impl Into<String>,
+    kind: PresentationActionKind,
+    zh: &str,
+    en: &str,
+    enabled: bool,
+    blocked_reason: Option<LocalizedText>,
+    priority: u32,
+) -> AvailableAction {
+    AvailableAction {
+        action_id: action_id.into(),
+        kind,
+        label: loc(zh, en),
+        enabled,
+        blocked_reason,
+        priority,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedVerificationEvidence {
+    pub evidence_facts: Option<ExecutionEvidenceFact>,
+    pub worktree_facts: Option<WorktreeFacts>,
+    pub attention_flags: Vec<AttentionFlag>,
+    pub failure_detail: Option<String>,
+}
+
+pub fn extract_verification_evidence(
+    r: Option<&db::ResultRecord>,
+) -> ExtractedVerificationEvidence {
+    let Some(x) = r else {
+        return ExtractedVerificationEvidence::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&x.verification_json) else {
+        return ExtractedVerificationEvidence::default();
+    };
+    let evidence_facts = value
+        .get("evidenceFacts")
+        .and_then(|v| serde_json::from_value::<ExecutionEvidenceFact>(v.clone()).ok());
+    let worktree_facts = value
+        .get("worktreeFacts")
+        .and_then(|v| serde_json::from_value::<WorktreeFacts>(v.clone()).ok());
+    let attention_flags = value
+        .get("attentionFlags")
+        .and_then(|v| serde_json::from_value::<Vec<AttentionFlag>>(v.clone()).ok())
+        .unwrap_or_default();
+    let failure_detail = value
+        .pointer("/semantic_verification/sanitized_detail")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .pointer("/semantic_verification/summary")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .map(|s| s.chars().take(160).collect());
+    ExtractedVerificationEvidence {
+        evidence_facts,
+        worktree_facts,
+        attention_flags,
+        failure_detail,
+    }
+}
+
+fn parse_contract_binding(run: Option<&db::RunRecord>) -> (bool, bool) {
+    let Some(run) = run else {
+        return (false, false);
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&run.contract_json).ok();
+    let obj = parsed.as_ref().and_then(serde_json::Value::as_object);
+    let legacy_compat = obj.is_none_or(|o| o.is_empty() || o.get("schemaVersion").is_none());
+    let is_git_worktree = match obj
+        .and_then(|o| o.get("workspaceBinding"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("git_worktree" | "worktree") => true,
+        Some("in_place" | "shared_workspace" | "none") => false,
+        _ => run.isolation == "worktree",
+    };
+    (is_git_worktree, legacy_compat)
+}
+
+fn is_restricted_local_code(code: &str) -> bool {
+    let lower = code.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "write_not_authorized"
+            | "restricted_local"
+            | "restricted_local_read_only"
+            | "read_only_policy_denied"
+            | "admission_denied"
+            | "local_access_restricted"
+            | "workspace_write_denied"
+            | "policy_denied"
+            | "permission_denied"
+    )
+}
+
+fn sanitized_failure_detail(input: &MatterPresentationInput) -> Option<LocalizedText> {
+    if let Some(code) = input.failure_code.as_deref().map(str::trim) {
+        let lower = code.to_ascii_lowercase();
+        if lower.contains("429") || lower.contains("rate_limit") {
+            return Some(loc(
+                "模型服务触发限流（HTTP 429），未产生有效交付",
+                "Model service rate limited (HTTP 429); no valid delivery",
+            ));
+        }
+        if lower.contains("quota") || lower.contains("billing") {
+            return Some(loc(
+                "模型服务配额不足，未产生有效交付",
+                "Model service quota exhausted; no valid delivery",
+            ));
+        }
+        if lower.contains("auth") || lower.contains("api_key") || lower.contains("401") {
+            return Some(loc(
+                "模型服务鉴权失败，未产生有效交付",
+                "Model service authentication failed; no valid delivery",
+            ));
+        }
+        if lower.contains("timeout") {
+            return Some(loc(
+                "任务执行超时，未产生有效交付",
+                "Task execution timed out; no valid delivery",
+            ));
+        }
+        if lower == "error_stub_rejected" || lower == "delivery_error_suspected" {
+            return Some(loc(
+                "模型返回错误响应，未产生有效交付",
+                "Model returned an error response; no valid delivery",
+            ));
+        }
+        if lower == "invalid_report" {
+            return Some(loc(
+                "任务报告为空或未完整保存，未产生有效交付",
+                "Task report missing or empty; no valid delivery",
+            ));
+        }
+    }
+    if let Some(summary) =
+        input.failure_summary.as_deref().map(str::trim).filter(|s| {
+            !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".json")
+        })
+    {
+        return Some(loc(summary, summary));
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct MatterPresentationInput {
+    pub matter_id: String,
+    pub number: u64,
+    pub matter_status: String,
+    pub run_state: Option<String>,
+    pub run_host_status: Option<String>,
+    pub run_id: Option<String>,
+    pub result_id: Option<String>,
+    pub is_git_worktree: bool,
+    pub legacy_compat: bool,
+    pub has_open_gate: bool,
+    pub open_gate_id: Option<String>,
+    pub awaiting_approval: bool,
+    pub waiting_question: bool,
+    pub restricted_local_denied: bool,
+    pub execution_outcome: Option<ProjectionOutcome>,
+    pub verification_status: ProjectionStatus,
+    pub delivery_validity: ProjectionValidity,
+    pub l1_gate: GateState,
+    pub l2_review: Option<ReviewState>,
+    pub reason_codes: Vec<String>,
+    pub finalization_status: FinalizationState,
+    pub timeline_status: TimelineState,
+    pub mailbox_unknown: bool,
+    pub needs_user_action_kind: Option<String>,
+    pub evidence_facts: Option<ExecutionEvidenceFact>,
+    pub worktree_facts: Option<WorktreeFacts>,
+    pub attention_flags: Vec<AttentionFlag>,
+    pub failure_code: Option<String>,
+    pub failure_summary: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    pub explicit_duration_ms: Option<u64>,
+}
+
+impl Default for MatterPresentationInput {
+    fn default() -> Self {
+        Self {
+            matter_id: String::new(),
+            number: 0,
+            matter_status: "in_progress".into(),
+            run_state: None,
+            run_host_status: None,
+            run_id: None,
+            result_id: None,
+            is_git_worktree: false,
+            legacy_compat: false,
+            has_open_gate: false,
+            open_gate_id: None,
+            awaiting_approval: false,
+            waiting_question: false,
+            restricted_local_denied: false,
+            execution_outcome: None,
+            verification_status: ProjectionStatus::Pending,
+            delivery_validity: ProjectionValidity::Missing,
+            l1_gate: GateState::Pending,
+            l2_review: None,
+            reason_codes: vec![],
+            finalization_status: FinalizationState::Pending,
+            timeline_status: TimelineState::None,
+            mailbox_unknown: false,
+            needs_user_action_kind: None,
+            evidence_facts: None,
+            worktree_facts: None,
+            attention_flags: vec![],
+            failure_code: None,
+            failure_summary: None,
+            started_at_ms: None,
+            ended_at_ms: None,
+            explicit_duration_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatterPresentationBundle {
+    pub presentation: MatterPresentationV1,
+    pub is_git_worktree: bool,
+    pub legacy_compat: bool,
+    pub evidence_facts: Option<ExecutionEvidenceFact>,
+    pub worktree_facts: Option<WorktreeFacts>,
+}
+
+fn push_unique_flag(flags: &mut Vec<AttentionFlag>, flag: AttentionFlag) {
+    if !flags.contains(&flag) {
+        flags.push(flag);
+    }
+}
+
+/// Single authoritative presentation derivation across all 12 product surfaces (ADR 164 §5.2).
+pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPresentationV1 {
+    use AttentionFlag as AF;
+    use FinalizationState as F;
+    use MatterPresentationPhase as Phase;
+    use MatterPresentationTone as Tone;
+    use PresentationActionKind as Kind;
+    use ProjectionOutcome as O;
+    use ProjectionStatus as V;
+    use TimelineState as T;
+
+    let mut flags = Vec::new();
+    for flag in &input.attention_flags {
+        push_unique_flag(&mut flags, *flag);
+    }
+    if input.worktree_facts.as_ref().is_some_and(|wf| {
+        wf.dirty_count > 0 || wf.untracked_count > 0 || wf.unfinished_git_op.is_some()
+    }) || (input.verification_status == V::Blocked
+        && input.reason_codes.iter().any(|c| c == "dirty_worktree"))
+    {
+        push_unique_flag(&mut flags, AF::UncommittedWorktreeChanges);
+    }
+    if input
+        .evidence_facts
+        .as_ref()
+        .is_some_and(|ev| ev.denied_tool_count > 0)
+    {
+        push_unique_flag(&mut flags, AF::PartialExecutionWithDenials);
+    }
+    if input
+        .evidence_facts
+        .as_ref()
+        .is_some_and(|ev| ev.overflow_artifact_ref.is_some())
+    {
+        push_unique_flag(&mut flags, AF::ReportTruncated);
+    }
+
+    let duration_ms = input.explicit_duration_ms.filter(|&ms| ms > 0).or_else(|| {
+        match (input.started_at_ms, input.ended_at_ms) {
+            (Some(s), Some(e)) if s > 0 && e > s => Some((e - s) as u64),
+            _ => None,
+        }
+    });
+
+    let id = &input.matter_id;
+    let res_or_id = input.result_id.as_deref().unwrap_or(id.as_str());
+    let open_detail = || {
+        available_action(
+            format!("open_detail-{id}"),
+            Kind::OpenDetail,
+            "查看详情",
+            "Details",
+            true,
+            None,
+            50,
+        )
+    };
+    let rerun_matter = || {
+        available_action(
+            format!("rerun_matter-{id}"),
+            Kind::RerunMatter,
+            "重新执行",
+            "Rerun",
+            true,
+            None,
+            30,
+        )
+    };
+    let close_matter = || {
+        available_action(
+            format!("close_matter-{id}"),
+            Kind::CloseMatter,
+            "关闭",
+            "Close",
+            true,
+            None,
+            60,
+        )
+    };
+    let open_permissions = || {
+        available_action(
+            format!("open_permissions-{id}"),
+            Kind::OpenPermissions,
+            "调整权限设置",
+            "Open permissions",
+            true,
+            None,
+            10,
+        )
+    };
+    let answer_gate = || {
+        let aid = input
+            .open_gate_id
+            .as_deref()
+            .map(|g| format!("decision_gate-{g}"))
+            .unwrap_or_else(|| format!("answer_gate-{id}"));
+        available_action(aid, Kind::AnswerGate, "立即处理", "Respond", true, None, 1)
+    };
+    let reconcile_unknown = || {
+        available_action(
+            format!("reconcile-{res_or_id}"),
+            Kind::ReconcileUnknown,
+            "核对执行效果",
+            "Reconcile effects",
+            true,
+            None,
+            5,
+        )
+    };
+    let retry_finalization = || {
+        available_action(
+            format!("retry_finalization-{res_or_id}"),
+            Kind::RetryFinalization,
+            "重试收尾",
+            "Retry finalization",
+            true,
+            None,
+            5,
+        )
+    };
+    let merge_worktree = |enabled: bool, blocked: Option<LocalizedText>| {
+        available_action(
+            format!("merge_worktree-{id}"),
+            Kind::MergeWorktree,
+            "合回分支",
+            "Merge branch",
+            enabled,
+            blocked,
+            15,
+        )
+    };
+
+    let restricted_denied = input.restricted_local_denied
+        || input
+            .failure_code
+            .as_deref()
+            .is_some_and(is_restricted_local_code)
+        || input
+            .reason_codes
+            .iter()
+            .any(|c| is_restricted_local_code(c));
+
+    // 1. EffectUnknown (crash / stop unconfirmed / mailbox unknown)
+    if matches!(
+        input.run_state.as_deref(),
+        Some("effect_unknown" | "unknown")
+    ) || input.execution_outcome == Some(O::Unknown)
+        || input.finalization_status == F::Unknown
+        || input.timeline_status == T::Unknown
+        || input.mailbox_unknown
+    {
+        let tool_calls = input
+            .evidence_facts
+            .as_ref()
+            .map_or(0, |ev| ev.tool_call_count);
+        let detail = if tool_calls > 0 {
+            loc(
+                format!("执行中途失联，已保留崩溃前 {tool_calls} 条命令记录"),
+                format!("Execution lost contact; {tool_calls} pre-crash tool records preserved"),
+            )
+        } else {
+            loc(
+                "执行状态未确认，需人工核对后决定后续",
+                "Execution state unconfirmed; reconcile before continuing",
+            )
+        };
+        return MatterPresentationV1 {
+            phase: Phase::EffectUnknown,
+            tone: Tone::Warn,
+            badge_label: loc("待对账", "Needs reconciliation"),
+            detail_line: Some(detail),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![reconcile_unknown(), open_detail(), close_matter()],
+        };
+    }
+
+    // 2. Cancelled
+    if input.matter_status == "cancelled" || input.execution_outcome == Some(O::Cancelled) {
+        return MatterPresentationV1 {
+            phase: Phase::Cancelled,
+            tone: Tone::Neutral,
+            badge_label: loc("已取消", "Cancelled"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail(), rerun_matter()],
+        };
+    }
+
+    // 3. RestrictedLocal / permission denied
+    if restricted_denied {
+        return MatterPresentationV1 {
+            phase: Phase::NeedsUser,
+            tone: Tone::Warn,
+            badge_label: loc("需要调整权限", "Permissions required"),
+            detail_line: Some(loc(
+                "当前为受限只读模式，无法执行清理或修改操作",
+                "Restricted read-only mode prevents cleanup or write operations",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_permissions(), open_detail(), close_matter()],
+        };
+    }
+
+    // 4. Active / not yet settled (execution_outcome is None)
+    if input.execution_outcome.is_none() {
+        if input.matter_status == "delivered" {
+            return MatterPresentationV1 {
+                phase: Phase::Done,
+                tone: Tone::Good,
+                badge_label: loc("已完成", "Done"),
+                detail_line: None,
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![open_detail(), rerun_matter()],
+            };
+        }
+        if input.awaiting_approval || input.run_host_status.as_deref() == Some("awaiting_approval")
+        {
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("需要你审批", "Approval needed"),
+                detail_line: Some(loc(
+                    "等待你确认工具或计划审批",
+                    "Waiting for your tool or plan approval",
+                )),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![answer_gate(), open_detail()],
+            };
+        }
+        if input.has_open_gate {
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("需要你", "Needs you"),
+                detail_line: Some(loc("等待你拍板确认", "Waiting for your decision")),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![answer_gate(), open_detail()],
+            };
+        }
+        if input.waiting_question {
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("需要你回答", "Answer needed"),
+                detail_line: Some(loc("等待你回复任务提问", "Waiting for your answer")),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![answer_gate(), open_detail()],
+            };
+        }
+        if input.run_state.as_deref() == Some("blocked")
+            || input.run_host_status.as_deref() == Some("blocked")
+        {
+            return MatterPresentationV1 {
+                phase: Phase::Failed,
+                tone: Tone::Danger,
+                badge_label: loc("执行失败", "Failed"),
+                detail_line: sanitized_failure_detail(input),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![rerun_matter(), open_detail(), close_matter()],
+            };
+        }
+        if input.matter_status == "pending"
+            || matches!(input.run_state.as_deref(), Some("reserved" | "queued"))
+        {
+            return MatterPresentationV1 {
+                phase: Phase::Queued,
+                tone: Tone::Neutral,
+                badge_label: loc("排队中", "Queued"),
+                detail_line: None,
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![open_detail()],
+            };
+        }
+        return MatterPresentationV1 {
+            phase: Phase::Running,
+            tone: Tone::Active,
+            badge_label: loc("执行中", "Running"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
+        };
+    }
+
+    // 5. Execution failed / interrupted
+    if matches!(input.execution_outcome, Some(O::Failed | O::Interrupted)) {
+        let interrupted = input.execution_outcome == Some(O::Interrupted);
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Danger,
+            badge_label: if interrupted {
+                loc("执行中断", "Interrupted")
+            } else {
+                loc("执行失败", "Failed")
+            },
+            detail_line: sanitized_failure_detail(input),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![rerun_matter(), open_detail(), close_matter()],
+        };
+    }
+
+    // 6. Superseded
+    if input.finalization_status == F::Superseded {
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Neutral,
+            badge_label: loc("已由后续任务接替", "Superseded"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
+        };
+    }
+
+    // 7. Timeline DeadLetter or Finalization Failed
+    if input.timeline_status == T::DeadLetter {
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Danger,
+            badge_label: loc("汇报入轴失败", "Delivery failed"),
+            detail_line: Some(loc(
+                "任务已完成，但汇报尚未写入主聊时间轴",
+                "Run finished, but timeline delivery failed",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![reconcile_unknown(), open_detail()],
+        };
+    }
+    if input.finalization_status == F::Failed {
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Danger,
+            badge_label: loc("执行失败", "Failed"),
+            detail_line: Some(loc(
+                "任务已执行完成，主机器人整理汇报暂不可用",
+                "Run finished, but main bot finalization failed",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![retry_finalization(), open_detail()],
+        };
+    }
+
+    // 8. L3 Error stub / invalid report rejected
+    let l3_error_stub = input.delivery_validity == ProjectionValidity::ErrorStubRejected
+        || input.reason_codes.iter().any(|c| {
+            matches!(
+                c.as_str(),
+                "error_stub_rejected" | "delivery_error_suspected" | "invalid_report"
+            )
+        });
+    if l3_error_stub {
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Danger,
+            badge_label: loc("执行失败", "Failed"),
+            detail_line: sanitized_failure_detail(input).or_else(|| {
+                Some(loc(
+                    "模型返回异常错误响应或报告无效，未产生有效交付",
+                    "Model returned an error response or invalid report; no valid delivery",
+                ))
+            }),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![rerun_matter(), open_detail(), close_matter()],
+        };
+    }
+
+    // 9. Genuine L2 SemanticVerification::Rejected
+    if input.verification_status == V::Rejected || input.l2_review == Some(ReviewState::Rejected) {
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Danger,
+            badge_label: loc("核对未通过", "Verification rejected"),
+            detail_line: sanitized_failure_detail(input).or_else(|| {
+                Some(loc(
+                    "独立核验未通过",
+                    "Independent verification rejected the candidate",
+                ))
+            }),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![rerun_matter(), open_detail(), close_matter()],
+        };
+    }
+
+    // 10. Hosted worktree dirty uncommitted changes (Wave A worktreeFacts OR legacy dirty_worktree)
+    if flags.contains(&AF::UncommittedWorktreeChanges) {
+        let wf = input.worktree_facts.as_ref();
+        let dirty_total = wf
+            .map(|w| w.dirty_count.saturating_add(w.untracked_count))
+            .unwrap_or(0);
+        let detail = if wf.and_then(|w| w.unfinished_git_op.as_deref()).is_some() {
+            loc(
+                "工作树存在未完成的 Git 操作，暂不能合回",
+                "Worktree has an unfinished Git operation; cannot merge yet",
+            )
+        } else if dirty_total > 0 {
+            loc(
+                format!("工作树有 {dirty_total} 处未提交改动，暂不能合回"),
+                format!("Worktree has {dirty_total} uncommitted changes; cannot merge yet"),
+            )
+        } else {
+            loc(
+                "工作树有未提交改动，暂不能合回",
+                "Worktree has uncommitted changes; cannot merge yet",
+            )
+        };
+        let actions = vec![
+            available_action(
+                format!("inspect_dirty_worktree-{id}"),
+                Kind::InspectDirtyWorktree,
+                "查看未提交差异",
+                "Inspect dirty diff",
+                true,
+                None,
+                10,
+            ),
+            available_action(
+                format!("ask_worker_commit-{id}"),
+                Kind::AskWorkerCommit,
+                "让 Worker 补提交",
+                "Ask worker to commit",
+                true,
+                None,
+                11,
+            ),
+            available_action(
+                format!("discard_worktree-{id}"),
+                Kind::DiscardWorktree,
+                "丢弃工作树",
+                "Discard worktree",
+                true,
+                None,
+                12,
+            ),
+            merge_worktree(false, Some(detail.clone())),
+            open_detail(),
+            close_matter(),
+        ];
+        return MatterPresentationV1 {
+            phase: Phase::NeedsUser,
+            tone: Tone::Warn,
+            badge_label: loc("有未提交改动", "Uncommitted changes"),
+            detail_line: Some(detail),
+            attention_flags: flags,
+            duration_ms,
+            actions,
+        };
+    }
+
+    // 11. Legacy v9/rc.54 verification_status == Blocked (gentle compatibility)
+    if input.verification_status == V::Blocked {
+        if input.reason_codes.iter().any(|c| c == "no_code_changes") {
+            return MatterPresentationV1 {
+                phase: Phase::Done,
+                tone: Tone::Neutral,
+                badge_label: loc("已完成 · 无新增提交", "Done · No new commits"),
+                detail_line: Some(loc("工作树无新增提交", "No new commits in worktree")),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![open_detail(), rerun_matter(), close_matter()],
+            };
+        }
+        return MatterPresentationV1 {
+            phase: Phase::Failed,
+            tone: Tone::Warn,
+            badge_label: loc("历史核验未通过", "Legacy verification failed"),
+            detail_line: blocked_fact_copy(&input.reason_codes, false).map(|(zh, en)| loc(zh, en)),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![close_matter(), rerun_matter(), open_detail()],
+        };
+    }
+
+    // 12. Active settling (awaiting finalization or timeline ack)
+    if input.finalization_status == F::Running
+        || (input.finalization_status == F::Completed && input.timeline_status == T::Pending)
+        || (input.finalization_status == F::Pending
+            && matches!(
+                input.verification_status,
+                V::Pending | V::Passed | V::Skipped
+            ))
+    {
+        return MatterPresentationV1 {
+            phase: Phase::Settling,
+            tone: Tone::Active,
+            badge_label: loc("整理汇报中", "Finalizing"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
+        };
+    }
+
+    // 13. Partial execution with denials or local failures (NO auto full rerun)
+    if flags.contains(&AF::PartialExecutionWithDenials) {
+        let detail = if let Some(ev) = input.evidence_facts.as_ref() {
+            let executed = ev
+                .tool_call_count
+                .saturating_sub(ev.failed_tool_count)
+                .saturating_sub(ev.denied_tool_count);
+            if ev.denied_tool_count > 0 && ev.failed_tool_count > 0 {
+                loc(
+                    format!(
+                        "已执行 {executed} 项，{} 项审批被拒，{} 项执行失败",
+                        ev.denied_tool_count, ev.failed_tool_count
+                    ),
+                    format!(
+                        "Executed {executed}, {} denied, {} failed",
+                        ev.denied_tool_count, ev.failed_tool_count
+                    ),
+                )
+            } else if ev.denied_tool_count > 0 {
+                loc(
+                    format!("已执行 {executed} 项，{} 项审批被拒", ev.denied_tool_count),
+                    format!(
+                        "Executed {executed}, {} approval denied",
+                        ev.denied_tool_count
+                    ),
+                )
+            } else {
+                loc(
+                    format!("已执行 {executed} 项，{} 项执行失败", ev.failed_tool_count),
+                    format!("Executed {executed}, {} failed", ev.failed_tool_count),
+                )
+            }
+        } else {
+            loc(
+                "部分操作已执行，另有操作被拒或失败",
+                "Some operations succeeded while others were denied or failed",
+            )
+        };
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Warn,
+            badge_label: loc("部分已执行", "Partially executed"),
+            detail_line: Some(detail),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail(), close_matter()],
+        };
+    }
+
+    // 14. Writable task with zero observed local tool execution
+    if flags.contains(&AF::ZeroToolExecution) {
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Warn,
+            badge_label: loc(
+                "已完成 · 未观测到工具执行",
+                "Done · No tool execution observed",
+            ),
+            detail_line: Some(loc(
+                "未观测到实际本地工具执行，谨防口头自证",
+                "No actual local tool execution was observed",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail(), rerun_matter(), close_matter()],
+        };
+    }
+
+    // 15. Verification infra unavailable (non-fatal)
+    if input.verification_status == V::InfraUnavailable {
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Warn,
+            badge_label: loc("已完成 · 核验暂不可用", "Done · Verifier unavailable"),
+            detail_line: Some(loc(
+                "核验服务暂未完成，任务结果已保留",
+                "Verification service unavailable; result preserved",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail(), rerun_matter(), close_matter()],
+        };
+    }
+
+    // 16. Clean hosted git_worktree with facts
+    if input.is_git_worktree
+        && let Some(wf) = input.worktree_facts.as_ref()
+    {
+        if wf.ahead_commits > 0 {
+            let detail = if wf.diff_stat.files > 0 {
+                loc(
+                    format!(
+                        "新增 {} 个提交，改动 {} 个文件",
+                        wf.ahead_commits, wf.diff_stat.files
+                    ),
+                    format!(
+                        "{} new commits, {} files changed",
+                        wf.ahead_commits, wf.diff_stat.files
+                    ),
+                )
+            } else {
+                loc(
+                    format!("新增 {} 个提交", wf.ahead_commits),
+                    format!("{} new commits", wf.ahead_commits),
+                )
+            };
+            return MatterPresentationV1 {
+                phase: Phase::Done,
+                tone: Tone::Good,
+                badge_label: loc("已完成", "Done"),
+                detail_line: Some(detail),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![merge_worktree(true, None), open_detail(), close_matter()],
+            };
+        }
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Neutral,
+            badge_label: loc("已汇报 · 无新增提交", "Reported · No new commits"),
+            detail_line: Some(loc("工作树无新增提交", "No new commits in worktree")),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail(), rerun_matter(), close_matter()],
+        };
+    }
+
+    // 17. General in_place done (or legacy worktree done without worktreeFacts)
+    let mut actions = Vec::new();
+    if input.is_git_worktree && input.needs_user_action_kind.as_deref() == Some("candidate_review")
+    {
+        actions.push(merge_worktree(true, None));
+    }
+    actions.push(open_detail());
+    actions.push(rerun_matter());
+    actions.push(close_matter());
+    let detail_line = flags.contains(&AF::ReportTruncated).then(|| {
+        loc(
+            "报告超限已截断并保留完整溢出附件",
+            "Report truncated; full output preserved in overflow artifact",
+        )
+    });
+    MatterPresentationV1 {
+        phase: Phase::Done,
+        tone: Tone::Good,
+        badge_label: loc("已完成", "Done"),
+        detail_line,
+        attention_flags: flags,
+        duration_ms,
+        actions,
+    }
+}
+
+pub fn build_matter_presentation_from_records(
+    records: &db::MatterPresentationRecords,
+    awaiting_approval: bool,
+    failure_code: Option<&str>,
+) -> Result<MatterPresentationBundle> {
+    let m = &records.matter;
+    let run = records.run.as_ref();
+    let r = records.result.as_ref();
+    let verification = verification(r)?;
+    let extracted = extract_verification_evidence(r);
+    let (is_git_worktree, legacy_compat) = parse_contract_binding(run);
+    let execution_outcome = r.map(|res| state(&res.execution_outcome)).transpose()?;
+    let finalization_status = state(r.map_or("pending", |res| &res.finalization_status))?;
+    let timeline_status = state(r.map_or("none", |res| &res.timeline_delivery_status))?;
+    let ended_at_ms = run
+        .and_then(|x| x.ended_at)
+        .or_else(|| r.map(|res| res.ended_at));
+    let input = MatterPresentationInput {
+        matter_id: m.matter_id.clone(),
+        number: m.number as u64,
+        matter_status: m.status.clone(),
+        run_state: run.map(|x| x.state.clone()),
+        run_host_status: None,
+        run_id: run
+            .map(|x| x.run_id.clone())
+            .or_else(|| m.active_run_id.clone()),
+        result_id: r.map(|x| x.result_id.clone()),
+        is_git_worktree,
+        legacy_compat,
+        has_open_gate: !records.open_gates.is_empty(),
+        open_gate_id: records.open_gates.first().map(|g| g.gate_id.clone()),
+        awaiting_approval,
+        waiting_question: records.waiting_question,
+        restricted_local_denied: failure_code.is_some_and(is_restricted_local_code),
+        execution_outcome,
+        verification_status: verification.status,
+        delivery_validity: verification.delivery_validity,
+        l1_gate: verification.l1,
+        l2_review: verification.l2,
+        reason_codes: verification.reason_codes,
+        finalization_status,
+        timeline_status,
+        mailbox_unknown: records.mailbox_unknown,
+        needs_user_action_kind: r.and_then(|res| res.needs_user_action_kind.clone()),
+        evidence_facts: extracted.evidence_facts.clone(),
+        worktree_facts: extracted.worktree_facts.clone(),
+        attention_flags: extracted.attention_flags,
+        failure_code: failure_code.map(str::to_owned),
+        failure_summary: extracted.failure_detail,
+        started_at_ms: run.and_then(|x| x.started_at),
+        ended_at_ms,
+        explicit_duration_ms: None,
+    };
+    let presentation = build_matter_presentation(&input);
+    Ok(MatterPresentationBundle {
+        presentation,
+        is_git_worktree,
+        legacy_compat,
+        evidence_facts: extracted.evidence_facts,
+        worktree_facts: extracted.worktree_facts,
+    })
+}
 fn decode<T: DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|_| Error::Incompatible)
 }
@@ -411,20 +1377,26 @@ fn historical_failure(
     cause: CauseCode,
     retryable: bool,
     safe: Option<&str>,
+    duration_ms: Option<u64>,
 ) -> Result<FailureV1> {
     // Projection reads must not mint a new diagnostic ID on every refresh.
     let id = digest(json!([subject, stage, cause]).to_string());
     let zh = safe != Some(user_safe_message(stage, cause, false));
-    serde_json::from_value(json!({
+    let mut payload = json!({
         "subject":subject,"failureStage":stage,"causeCode":cause,
         "helperLookupSource":HelperLookupSource::None,"helperExists":null,"helperExitKind":null,
-        "durationMs":0,"retryable":retryable,"diagnosticId":id,
+        "retryable":retryable,"diagnosticId":id,
         "userSafeMessage":user_safe_message(stage,cause,zh)
-    }))
-    .map_err(|_| Error::Incompatible)
+    });
+    if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
+        payload["durationMs"] = json!(ms);
+    }
+    serde_json::from_value(payload).map_err(|_| Error::Incompatible)
 }
 
 fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
+    let real_duration = (!a.input_ref.starts_with("archive:") && a.updated_at > a.created_at)
+        .then_some((a.updated_at - a.created_at) as u64);
     failure(a.diagnostic_json.as_deref(), || {
         let stage = a
             .failure_stage
@@ -444,6 +1416,7 @@ fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
             cause,
             a.retryable != 0,
             a.user_safe_message.as_deref(),
+            real_duration,
         )
     })
 }
@@ -483,6 +1456,7 @@ fn item(
                         CauseCode::Unknown,
                         false,
                         None,
+                        None,
                     )
                 })
             })
@@ -495,10 +1469,65 @@ fn item(
     };
     let execution_outcome = r.map(|r| state(&r.execution_outcome)).transpose()?;
     let title = matter_title(s, m);
-    let has_open_gate = s
+    let open_gates: Vec<&db::GateRecord> = s
         .gates
         .iter()
-        .any(|g| g.matter_id == m.matter_id && g.status == "open");
+        .filter(|g| g.matter_id == m.matter_id && g.status == "open")
+        .collect();
+    let has_open_gate = !open_gates.is_empty();
+    let mailbox_unknown = r.is_some_and(|x| {
+        s.mailbox
+            .iter()
+            .any(|b| b.run_id == x.run_id && b.state == "unknown")
+    });
+    let waiting_question = run.is_some_and(|x| {
+        s.mailbox.iter().any(|b| {
+            b.run_id == x.run_id
+                && b.kind == "question"
+                && matches!(b.state.as_str(), "pending" | "leased")
+        })
+    });
+    let extracted = extract_verification_evidence(r);
+    let (is_git_worktree, legacy_compat) = parse_contract_binding(run);
+    let ended_at_ms = run
+        .and_then(|x| x.ended_at)
+        .or_else(|| r.map(|res| res.ended_at));
+    let presentation = build_matter_presentation(&MatterPresentationInput {
+        matter_id: m.matter_id.clone(),
+        number: m.number as u64,
+        matter_status: m.status.clone(),
+        run_state: run.map(|x| x.state.clone()),
+        run_host_status: None,
+        run_id: run
+            .map(|x| x.run_id.clone())
+            .or_else(|| m.active_run_id.clone()),
+        result_id: r.map(|x| x.result_id.clone()),
+        is_git_worktree,
+        legacy_compat,
+        has_open_gate,
+        open_gate_id: open_gates.first().map(|g| g.gate_id.clone()),
+        awaiting_approval: false,
+        waiting_question,
+        restricted_local_denied: false,
+        execution_outcome,
+        verification_status: verification.status,
+        delivery_validity: verification.delivery_validity,
+        l1_gate: verification.l1,
+        l2_review: verification.l2,
+        reason_codes: verification.reason_codes.clone(),
+        finalization_status: finalization.status,
+        timeline_status: timeline.status,
+        mailbox_unknown,
+        needs_user_action_kind: r.and_then(|x| x.needs_user_action_kind.clone()),
+        evidence_facts: extracted.evidence_facts,
+        worktree_facts: extracted.worktree_facts,
+        attention_flags: extracted.attention_flags,
+        failure_code: None,
+        failure_summary: extracted.failure_detail,
+        started_at_ms: run.and_then(|x| x.started_at),
+        ended_at_ms,
+        explicit_duration_ms: None,
+    });
     let (semantic_code, display) = semantic_for_matter(MatterSemanticInput {
         number: m.number as u64,
         title: title.as_deref(),
@@ -511,11 +1540,7 @@ fn item(
         timeline: timeline.status,
     });
     let start = actions.len();
-    for g in s
-        .gates
-        .iter()
-        .filter(|g| g.matter_id == m.matter_id && g.status == "open")
-    {
+    for g in open_gates {
         actions.push(action(
             ActionSubject::Gate {
                 gate_id: g.gate_id.clone(),
@@ -545,9 +1570,7 @@ fn item(
         };
         if finalization.status == FinalizationState::Unknown
             || timeline.status == TimelineState::DeadLetter
-            || s.mailbox
-                .iter()
-                .any(|b| b.run_id == x.run_id && b.state == "unknown")
+            || mailbox_unknown
         {
             add("reconcile", 1, "核对执行效果", "Reconcile effects")
         }
@@ -583,6 +1606,7 @@ fn item(
             .collect(),
         semantic_code,
         display,
+        presentation,
     })
 }
 pub fn read(
@@ -656,7 +1680,12 @@ pub fn read(
     let mut items = vec![];
     for m in &s.matters {
         let x = item(&s, m, &mut actions)?;
-        if let Some(id) = &x.result_id {
+        // ADR 164 §3.6 / §5.4: Once a Matter is acked into the natural main-chat timeline,
+        // never push it into snapshot.rail (eliminates permanent bottom `> 已汇报的事件 (N)`).
+        if x.timeline.status != TimelineState::Acked
+            && x.execution_outcome != Some(ProjectionOutcome::Cancelled)
+            && let Some(id) = &x.result_id
+        {
             rail.push(QuietRailProjection {
                 event_id: format!("result-{id}"),
                 source: "matter".into(),
@@ -670,17 +1699,19 @@ pub fn read(
                 semantic_code: x.semantic_code.clone(),
                 display: x.display.clone(),
                 actor_label: m.owner_bot_id.clone(),
-                folded_into_message_id: if x.timeline.status == TimelineState::Acked {
-                    x.timeline.message_id.clone()
-                } else {
-                    None
-                },
+                folded_into_message_id: None,
                 deep_link: m.matter_id.clone(),
                 pinned: !x.action_ids.is_empty(),
             })
         }
         items.push(x)
     }
+    let latest_live_attempt_at = s
+        .attempts
+        .iter()
+        .filter(|a| !a.input_ref.starts_with("archive:"))
+        .map(|a| a.created_at)
+        .max();
     let mut attempts = vec![];
     for a in &s.attempts {
         let id = &a.attempt_id;
@@ -689,9 +1720,14 @@ pub fn read(
             "waiting_children" | "suspended" | "parked" => AttemptState::Running,
             other => state(other)?,
         };
-        // Non-retryable failures migrated from legacy v9 queues stay in SQLite for
-        // audit and historical timeline lookup, never as live bottom-of-chat cards.
-        if a.input_ref.starts_with("archive:") && a.retryable == 0 && st == AttemptState::Failed {
+        // Non-retryable historical failures (migrated archive records, superseded attempts, or
+        // failures overtaken by newer user messages) stay in SQLite for audit, never as live cards.
+        if st == AttemptState::Failed
+            && a.retryable == 0
+            && (a.input_ref.starts_with("archive:")
+                || a.superseded_by_attempt_id.is_some()
+                || latest_live_attempt_at.is_some_and(|latest| a.created_at < latest))
+        {
             continue;
         }
         let mut ids = vec![];
@@ -731,6 +1767,16 @@ pub fn read(
             ids.push(act.action_id.clone());
             actions.push(act)
         }
+        let failure_opt = (st == AttemptState::Failed)
+            .then(|| attempt_failure(a))
+            .transpose()?;
+        let duration_ms = failure_opt
+            .as_ref()
+            .and_then(FailureV1::duration_ms)
+            .or_else(|| {
+                (!a.input_ref.starts_with("archive:") && a.updated_at > a.created_at)
+                    .then_some((a.updated_at - a.created_at) as u64)
+            });
         attempts.push(TurnAttemptProjection {
             input_id: a.input_id.clone(),
             attempt_id: id.clone(),
@@ -742,9 +1788,8 @@ pub fn read(
             }),
             state: st,
             version: a.version as u64,
-            failure: (st == AttemptState::Failed)
-                .then(|| attempt_failure(a))
-                .transpose()?,
+            failure: failure_opt,
+            duration_ms,
             retryable: a.retryable != 0,
             message_id: a.timeline_message_id.clone(),
             action_ids: ids,

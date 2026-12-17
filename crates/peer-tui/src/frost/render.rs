@@ -715,21 +715,19 @@ pub(crate) fn render_detail(
         let link = if view.ascii { "->" } else { "↳" };
         lines.push(plain(format!("  {link} {item}"), p));
     }
-    lines.push(plain(
-        fit(
-            &format!(
-                "{}  {}",
-                if zh { "Git 血统" } else { "Git lineage" },
-                if detail.git.is_empty() {
-                    "—"
-                } else {
-                    &detail.git
-                }
+    if !detail.git.is_empty() {
+        lines.push(plain(
+            fit(
+                &format!(
+                    "{}  {}",
+                    if zh { "Git 血统" } else { "Git lineage" },
+                    detail.git
+                ),
+                area.width,
             ),
-            area.width,
-        ),
-        p,
-    ));
+            p,
+        ));
+    }
     lines.push(Line::raw(""));
     lines.push(section(
         if zh {
@@ -936,26 +934,25 @@ pub(crate) fn render_run(
     .split(area) else {
         return;
     };
-    frame.render_widget(
-        Paragraph::new(vec![
-            plain(
-                format!(
-                    "{}  {}",
-                    if zh { "Git 血统" } else { "Git lineage" },
-                    run.git
-                ),
-                p,
+    let mut heading_lines = Vec::new();
+    if !run.git.is_empty() {
+        heading_lines.push(plain(
+            format!(
+                "{}  {}",
+                if zh { "Git 血统" } else { "Git lineage" },
+                run.git
             ),
-            Line::from(vec![
-                Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
-                Span::styled(
-                    format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
-                    fg(p.muted),
-                ),
-            ]),
-        ]),
-        heading,
-    );
+            p,
+        ));
+    }
+    heading_lines.push(Line::from(vec![
+        Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
+        Span::styled(
+            format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
+            fg(p.muted),
+        ),
+    ]));
+    frame.render_widget(Paragraph::new(heading_lines), heading);
     let isolation = if zh {
         &run.isolation_zh
     } else {

@@ -1,5 +1,16 @@
-import type { TranslationKey } from '@peer-agent/i18n';
-import type { MatterCandidateReview, MatterLifecycleState, MatterReviewPhase, MatterRun, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
+import type {
+  MatterCandidateReview,
+  MatterLifecycleState,
+  MatterPresentationPhase,
+  MatterPresentationTone,
+  MatterPresentationV1,
+  MatterReviewPhase,
+  MatterRun,
+  MatterStatus,
+  MatterWaitingOn,
+  ProjectionDisplay,
+} from '@peer-agent/protocol';
 
 /** One display vocabulary for every Matter surface. Domain status stays on the document. */
 export type MatterDisplayState =
@@ -36,6 +47,7 @@ export type MatterDisplayInput = {
   readonly lifecycleState?: MatterLifecycleState;
   readonly waitingOn?: unknown;
   readonly candidateReview?: MatterCandidateReview | null;
+  readonly presentation?: MatterPresentationV1 | null;
 };
 
 const KEYS: Record<MatterDisplayState, TranslationKey> = {
@@ -100,10 +112,39 @@ export function lifecycleDisplayState(state: MatterLifecycleState, waitingOn?: M
 export type MatterPresentation = {
   readonly display: MatterDisplayState;
   readonly labelKey: TranslationKey;
+  readonly badgeLabel?: ProjectionDisplay;
+  readonly detailLine?: ProjectionDisplay;
+  readonly tone?: MatterPresentationTone;
+  readonly phase?: MatterPresentationPhase;
+  readonly durationMs?: number;
+  readonly presentationV1?: MatterPresentationV1;
   readonly hintKey?: TranslationKey;
   readonly lifecycle?: MatterLifecycleState;
   readonly reviewPhase?: MatterReviewPhase;
 };
+
+export function presentationPhaseToDisplay(phase: MatterPresentationPhase): MatterDisplayState {
+  switch (phase) {
+    case 'queued': return 'idle';
+    case 'running': return 'running';
+    case 'settling': return 'review';
+    case 'needs_user':
+    case 'effect_unknown': return 'attention';
+    case 'done': return 'delivered';
+    case 'failed': return 'blocked';
+    case 'cancelled': return 'cancelled';
+  }
+}
+
+export function resolvePresentationText(
+  presented: MatterPresentation,
+  i18n: Pick<I18nRuntime, 't' | 'locale'>,
+): string {
+  if (presented.badgeLabel) {
+    return presented.badgeLabel[i18n.locale.startsWith('zh') ? 'zh' : 'en'];
+  }
+  return i18n.t(presented.labelKey);
+}
 
 const ACTIVE_REVIEW_PHASES = new Set<MatterReviewPhase>(['reviewing', 'verifying', 'submitting']);
 
@@ -132,6 +173,22 @@ const REVIEW_KEYS: Partial<Record<MatterReviewPhase, TranslationKey>> = {
 };
 
 export function matterPresentation(matter: MatterDisplayInput): MatterPresentation {
+  // ADR 164 §5.2: Backend MatterPresentationV1 is the single source of truth.
+  if (matter.presentation) {
+    const pres = matter.presentation;
+    const display = presentationPhaseToDisplay(pres.phase);
+    return {
+      display,
+      labelKey: matterDisplayKey(display),
+      badgeLabel: pres.badgeLabel,
+      ...(pres.detailLine ? { detailLine: pres.detailLine } : {}),
+      tone: pres.tone,
+      phase: pres.phase,
+      ...(pres.durationMs !== undefined ? { durationMs: pres.durationMs } : {}),
+      presentationV1: pres,
+      lifecycle: matter.lifecycleState,
+    };
+  }
   const display = deriveMatterDisplayState(matter);
   const phase = matter.candidateReview?.phase;
   const reviewPhase = phase && display !== 'delivered' && display !== 'cancelled' && display !== 'verification_failed'
@@ -239,6 +296,9 @@ function isUnstartedMatterDraft(matter: MatterDisplayInput): boolean {
  * The latest run is `runs[0]` because the host lists runs newest first.
  */
 export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisplayState {
+  if (matter.presentation) {
+    return presentationPhaseToDisplay(matter.presentation.phase);
+  }
   if (isMatterLifecycleState(matter.lifecycleState)) {
     const waiting = collaborationWaitingOn(matter.waitingOn);
     if (matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled') {

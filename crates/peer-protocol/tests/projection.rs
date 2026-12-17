@@ -72,9 +72,26 @@ fn shared_projection_fixture() {
         roundtrip::<AttemptState>(v)
     }
     assert!(serde_json::from_value::<AttemptState>(json!("invalid")).is_err());
+    for v in f["enums"]["MatterPresentationPhase"].as_array().unwrap() {
+        roundtrip::<MatterPresentationPhase>(v)
+    }
+    assert!(serde_json::from_value::<MatterPresentationPhase>(json!("invalid")).is_err());
+    for v in f["enums"]["MatterPresentationTone"].as_array().unwrap() {
+        roundtrip::<MatterPresentationTone>(v)
+    }
+    assert!(serde_json::from_value::<MatterPresentationTone>(json!("invalid")).is_err());
+    for v in f["enums"]["AttentionFlag"].as_array().unwrap() {
+        roundtrip::<AttentionFlag>(v)
+    }
+    assert!(serde_json::from_value::<AttentionFlag>(json!("invalid")).is_err());
+    for v in f["enums"]["PresentationActionKind"].as_array().unwrap() {
+        roundtrip::<PresentationActionKind>(v)
+    }
+    assert!(serde_json::from_value::<PresentationActionKind>(json!("invalid")).is_err());
 
     let v = &f["response"];
     roundtrip::<MatterProjectionV2>(&v["items"][0]);
+    roundtrip::<MatterPresentationV1>(&v["items"][0]["presentation"]);
     roundtrip::<TurnAttemptProjection>(&v["attempts"][0]);
     roundtrip::<QuietRailProjection>(&v["rail"][0]);
     roundtrip::<NeedsYouActionProjection>(&v["actions"][0]);

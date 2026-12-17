@@ -71,6 +71,7 @@ const { ReplyTaskReferences } = loadComponent<{ ReplyTaskReferences: typeof Inli
   '../state/botWorkState': { replyTaskReferences },
   '../state/taskExecutionDuration': taskExecutionDuration,
   '../state/workerStatus': status,
+  '../state/useBotProjection': { useProjection: () => undefined },
 });
 const { DelegatedWork } = loadComponent<typeof import('./conversation/DelegatedWork')>('./conversation/DelegatedWork.tsx', {
   '../../app/components/MotionDetails': { MotionDetails: 'details' },
@@ -90,6 +91,7 @@ const { BotWorkSessionRow } = loadComponent<{ BotWorkSessionRow: typeof WorkPane
   '../state/drawerState': drawerState,
   '../state/botWorkPanelState': workPanelState,
   '../state/matterDisplayState': matterDisplayState,
+  '../state/taskExecutionDuration': taskExecutionDuration,
   '../matter/collaboration': { canQuickCancelMatter },
 });
 const composerImports = {
@@ -126,6 +128,8 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
     '@peer-agent/protocol': protocol,
     '../../app/state/visibleClock': await import('../app/state/visibleClock.ts'),
     '../../clientApi': { clientApi: {} },
+    '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: ({ content }: { content: string }) => createElement('div', { className: 'markdown-content' }, content) },
+    '../state/taskExecutionDuration': taskExecutionDuration,
     './collaboration': {},
     '../styles/finalization.css': {},
   }),
@@ -814,19 +818,19 @@ test('formatCompactElapsed formats compact duration boundaries honestly and reje
   assert.equal(formatCompactElapsed(-1), '');
   assert.equal(formatCompactElapsed(Number.NaN), '');
   assert.equal(formatCompactElapsed(Number.POSITIVE_INFINITY), '');
-  assert.equal(formatCompactElapsed(0), '0s');
-  assert.equal(formatCompactElapsed(999), '0s');
+  assert.equal(formatCompactElapsed(0), '');
+  assert.equal(formatCompactElapsed(999), '<1s');
   assert.equal(formatCompactElapsed(5_000), '5s');
   assert.equal(formatCompactElapsed(59_999), '59s');
-  assert.equal(formatCompactElapsed(60_000), '1m00s');
-  assert.equal(formatCompactElapsed(65_000), '1m05s');
-  assert.equal(formatCompactElapsed(338_000), '5m38s');
-  assert.equal(formatCompactElapsed(3_599_999), '59m59s');
-  assert.equal(formatCompactElapsed(3_780_000), '1h03m');
-  assert.equal(formatCompactElapsed(8_100_000), '2h15m');
+  assert.equal(formatCompactElapsed(60_000), '1m 00s');
+  assert.equal(formatCompactElapsed(65_000), '1m 05s');
+  assert.equal(formatCompactElapsed(338_000), '5m 38s');
+  assert.equal(formatCompactElapsed(3_599_999), '59m 59s');
+  assert.equal(formatCompactElapsed(3_780_000), '1h 03m');
+  assert.equal(formatCompactElapsed(8_100_000), '2h 15m');
 
   assert.equal(formatInlineWorkerElapsed({ kind: 'settled', elapsedMs: 420 }, 0), '<1s');
-  assert.equal(formatInlineWorkerElapsed({ kind: 'settled', elapsedMs: 134_000 }, 0), '2m14s');
+  assert.equal(formatInlineWorkerElapsed({ kind: 'settled', elapsedMs: 134_000 }, 0), '2m 14s');
   assert.equal(inlineElapsedNextDelay(338_250), 750);
   assert.equal(inlineElapsedNextDelay(3_780_500), 59_500);
 });
@@ -889,12 +893,12 @@ test('inline worker rows render live elapsed for active tasks, static duration f
   const buttons = [...html.matchAll(/<button\b[^>]*data-session-id="([^"]+)"[^>]*>.*?<\/button>/g)];
   assert.equal(buttons.length, 6);
 
-  assert.match(buttons[0]![0], /data-session-id="inline-running"[^>]*title="架构改版后旧任务迁移兼容性与收尾实测 · 执行中 · 5m38s"/);
-  assert.match(buttons[0]![0], /<span class="bot-inline-worker-elapsed">5m38s<\/span>/);
+  assert.match(buttons[0]![0], /data-session-id="inline-running"[^>]*title="架构改版后旧任务迁移兼容性与收尾实测 · 执行中 · 5m 38s"/);
+  assert.match(buttons[0]![0], /<span class="bot-inline-worker-elapsed">5m 38s<\/span>/);
   assert.match(buttons[1]![0], /<span class="bot-inline-worker-elapsed">5s<\/span>/);
-  assert.match(buttons[2]![0], /data-session-id="inline-done"[^>]*title="整理发布收尾检查项 · 已完成 · 2m14s"/);
-  assert.match(buttons[2]![0], /<span class="bot-inline-worker-elapsed">2m14s<\/span>/);
-  assert.match(buttons[3]![0], /<span class="bot-inline-worker-elapsed">1h03m<\/span>/);
+  assert.match(buttons[2]![0], /data-session-id="inline-done"[^>]*title="整理发布收尾检查项 · 已完成 · 2m 14s"/);
+  assert.match(buttons[2]![0], /<span class="bot-inline-worker-elapsed">2m 14s<\/span>/);
+  assert.match(buttons[3]![0], /<span class="bot-inline-worker-elapsed">1h 03m<\/span>/);
   assert.doesNotMatch(buttons[4]![0], /bot-inline-worker-elapsed/);
   assert.doesNotMatch(buttons[5]![0], /bot-inline-worker-elapsed/);
 });
@@ -931,10 +935,10 @@ test('inline worker elapsed subscribes to visibleClock only for live rows and ad
     rendered.push(taskExecutionDuration.formatCompactElapsed(elapsed));
     return taskExecutionDuration.inlineElapsedNextDelay(elapsed);
   });
-  assert.deepEqual(rendered, ['5m38s']);
+  assert.deepEqual(rendered, ['5m 38s']);
   clockNow += 750;
   t.mock.timers.tick(750);
-  assert.deepEqual(rendered, ['5m38s', '5m39s']);
+  assert.deepEqual(rendered, ['5m 38s', '5m 39s']);
   stop();
 });
 

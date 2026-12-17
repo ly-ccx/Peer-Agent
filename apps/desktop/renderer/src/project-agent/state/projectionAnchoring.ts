@@ -4,7 +4,7 @@ import type {
   TurnAttemptProjection as Attempt,
 } from '@peer-agent/protocol';
 import type { BotChatCard } from './botConversationState';
-import type { BotConversationViewRow } from './botReplyContinuity';
+import { replyRowRunning, type BotConversationViewRow } from './botReplyContinuity.ts';
 
 const SELF_RENDERING_CARD_KINDS = new Set([
   'familiarize',
@@ -15,6 +15,12 @@ const SELF_RENDERING_CARD_KINDS = new Set([
 ]);
 
 export function isRenderableBotCard(card: BotChatCard): boolean {
+  if (card.handoff?.status === 'closed_external') {
+    return false;
+  }
+  if (card.kind === 'question' && card.resolvedState === 'resolved' && card.handoff?.status !== 'published_branch') {
+    return false;
+  }
   if (
     card.matterVerification
     || card.matterRunFailure
@@ -80,7 +86,9 @@ export function attemptAnchorKeys(attempt: Pick<Attempt, 'inputId' | 'messageId'
 
 export function activeFailedAttempts(snapshot: Snapshot | undefined): readonly Attempt[] {
   return snapshot?.attempts.filter(
-    a => !a.supersededByAttemptId && (a.state === 'failed' || a.state === 'effect_unknown'),
+    a => !a.supersededByAttemptId
+      && !a.attemptId.startsWith('archive:')
+      && (a.state === 'failed' || a.state === 'effect_unknown'),
   ) ?? [];
 }
 
@@ -100,12 +108,16 @@ export function partitionAnchoredAttempts(
 } {
   const keyToRowId = new Map<string, string>();
   const rowKeys = new Map<string, readonly string[]>();
+  const userRowOrder = new Map<string, number>();
+  let userRowIndex = 0;
   for (const row of rows) {
     if (row.type !== 'message' || row.message.kind !== 'user_input') continue;
+    userRowOrder.set(row.message.id, userRowIndex++);
     const keys = userRowAttemptKeys(row);
     rowKeys.set(row.message.id, keys);
     for (const key of keys) keyToRowId.set(key, row.message.id);
   }
+  const latestUserIndex = userRowIndex - 1;
   const byRowId = new Map<string, Attempt[]>();
   const unmatchedEmptyThread: Attempt[] = [];
   const anchoredAttemptIds = new Set<string>();
@@ -122,6 +134,10 @@ export function partitionAnchoredAttempts(
       }
     }
     if (matchedRowId) {
+      const order = userRowOrder.get(matchedRowId) ?? latestUserIndex;
+      if (order < latestUserIndex && !attempt.retryable && attempt.state !== 'effect_unknown') {
+        continue;
+      }
       const list = byRowId.get(matchedRowId) ?? [];
       list.push(attempt);
       byRowId.set(matchedRowId, list);
@@ -142,23 +158,22 @@ function messageAttemptId(meta: Record<string, unknown> | undefined): string | u
   return typeof value === 'string' && value ? value : undefined;
 }
 
+/**
+ * Natural chronological timeline filter (ADR 164 §5.4):
+ * - NEVER strip `timeline.status === 'acked'` natural reply bubbles! Every acknowledged report
+ *   remains permanently at its natural `timeline_outbox.seq` position as a standard `ContinuousReply`.
+ * - Pre-filter empty / resolved `system_card` shells so zero empty rounded frames or orphan avatars render.
+ * - Deduplicate legacy `matterVerification` / `matterCandidateReview` / `matterRunFailure` and superseded
+ *   `agent_unavailable` rows that are already represented by a live anchored `<FailureCard>`.
+ */
 export function filterRowsForProjection(
   sourceRows: readonly BotConversationViewRow[],
   snapshot: Snapshot | undefined,
 ): readonly BotConversationViewRow[] {
   const nonEmptyRows = sourceRows.filter(row => !isEmptySystemCardRow(row));
   if (!snapshot) return nonEmptyRows;
-  const replaced = new Set(
-    snapshot.items.flatMap(m =>
-      m.timeline.messageId && (m.timeline.status === 'acked' || m.finalization.status === 'no_reply')
-        ? [m.timeline.messageId]
-        : [],
-    ),
-  );
   const attempts = activeFailedAttempts(snapshot);
   const { anchoredAttemptIds, anchoredInputKeys } = partitionAnchoredAttempts(nonEmptyRows, attempts);
-  // Also collect all active failed input keys so in-window legacy agent_unavailable rows
-  // never duplicate a live FailureCard.
   const allFailedKeys = new Set<string>(anchoredInputKeys);
   for (const attempt of attempts) {
     for (const key of attemptAnchorKeys(attempt)) allFailedKeys.add(key);
@@ -168,8 +183,6 @@ export function filterRowsForProjection(
 
   return nonEmptyRows.filter(row => {
     if (row.type === 'reply') {
-      if (row.messages.length && row.messages.every(m => replaced.has(m.id))) return false;
-      // Never replace an unrelated turn, running work, or a nonempty response.
       if (row.activity || row.paragraphs.some(p => p.text.trim())) return true;
       const matchesAttempt = row.messages.some(m => {
         const attemptId = messageAttemptId(m.meta as Record<string, unknown>);
@@ -179,7 +192,6 @@ export function filterRowsForProjection(
       return !row.replyTo.some(id => allFailedKeys.has(id) || allFailedKeys.has(stripInputPrefix(id)));
     }
     if (row.type !== 'message') return true;
-    if (replaced.has(row.message.id)) return false;
     if (row.message.cards.some(c => c.matterVerification || c.matterCandidateReview || c.matterRunFailure)) {
       return false;
     }
@@ -195,62 +207,142 @@ export function filterRowsForProjection(
 }
 
 /**
- * Only show Receipt cards at the bottom of main chat for live actionable matters
- * (finalization failed / reconcile / pending action) or acked receipts whose anchor
- * is in the currently loaded page. Never pile up closed historical receipts.
+ * ADR 164 §5.4 #2: `<Receipt>` renders ONLY as an unacked exception recovery card when no
+ * natural reply bubble has entered the main chat timeline yet. Once `timeline.status === 'acked'`,
+ * the natural `ContinuousReply` owns display and `<Receipt>` exits immediately.
  */
-export function selectBottomReceipts(
-  snapshot: Snapshot | undefined,
-  sourceRows: readonly BotConversationViewRow[],
-): readonly Matter[] {
-  if (!snapshot) return [];
-  const loadedMessageIds = new Set<string>();
-  for (const row of sourceRows) {
-    if (row.type === 'message') loadedMessageIds.add(row.message.id);
-    else if (row.type === 'reply') {
-      for (const m of row.messages) loadedMessageIds.add(m.id);
-    }
-  }
-  return snapshot.items.filter(m => {
-    if (!m.resultId || m.finalization.status === 'no_reply') return false;
-    if (m.finalization.status === 'failed' || m.finalization.status === 'unknown') return true;
-    if (m.timeline.status === 'acked') {
-      if (m.actionIds.length > 0) return true;
-      if (m.timeline.messageId && loadedMessageIds.has(m.timeline.messageId)) return true;
-    }
-    return false;
-  });
+export function isUnackedExceptionMatter(m: Matter): boolean {
+  if (!m.resultId || m.finalization.status === 'no_reply') return false;
+  if (m.timeline.status === 'acked') return false;
+  return (
+    m.finalization.status === 'failed'
+    || m.finalization.status === 'unknown'
+    || m.timeline.status === 'dead_letter'
+    || m.timeline.status === 'unknown'
+    || m.executionOutcome === 'unknown'
+  );
 }
 
-export function projectionStatusLabel(
-  item: Pick<Matter, 'semanticCode' | 'display'>,
-  locale: 'zh' | 'en',
-): string {
-  const labels: Record<string, readonly [string, string]> = {
-    delivered: ['已交付', 'Delivered'],
-    cancelled: ['已取消', 'Cancelled'],
-    needs_you: ['需要拍板', 'Decision required'],
-    waiting: ['等待中', 'Waiting'],
-    pending: ['待处理', 'Pending'],
-    in_progress: ['进行中', 'In progress'],
-    run_failed: ['执行失败', 'Run failed'],
-    interrupted: ['执行中断', 'Run interrupted'],
-    reconcile: ['待对账', 'Reconciliation required'],
-    delivery_failed: ['回执入轴失败', 'Receipt delivery failed'],
-    superseded: ['已接替', 'Superseded'],
-    finalization_failed: ['收尾暂不可用', 'Finalization unavailable'],
-    verification_failed_delivered: ['核对未通过，已汇报', 'Verification failed, delivered'],
-    verification_blocked: ['核对未通过', 'Verification blocked'],
-    verification_rejected: ['核对未通过', 'Verification rejected'],
-    verification_unavailable: ['核验暂不可用', 'Verification unavailable'],
-    no_reply: ['已完成，无需回复', 'Finished without reply'],
-    delivery_pending: ['回执待送达', 'Receipt pending'],
-    verification_pending: ['待核对', 'Awaiting verification'],
-    verification_unknown: ['核对结果待确认', 'Verification unconfirmed'],
-    verification_skipped: ['已跳过核对', 'Verification skipped'],
-    verified: ['核对通过，待收尾', 'Verified, finalization pending'],
+function rowPrimaryId(row: BotConversationViewRow): string {
+  if (row.type === 'separator') return row.id;
+  if (row.type === 'reply') return row.id;
+  return row.message.id;
+}
+
+function rowMessageIds(row: BotConversationViewRow): readonly string[] {
+  if (row.type === 'separator') return [];
+  if (row.type === 'reply') return row.messages.map(m => m.id);
+  return [row.message.id];
+}
+
+function rowReferencedMatterIds(row: BotConversationViewRow): readonly string[] {
+  const ids = new Set<string>();
+  const inspect = (meta: Record<string, unknown> | undefined) => {
+    const mid = meta?.matterId;
+    if (typeof mid === 'string' && mid) ids.add(mid);
   };
-  const pair = labels[item.semanticCode];
-  if (pair) return pair[locale === 'zh' ? 0 : 1];
-  return item.display[locale];
+  if (row.type === 'reply') {
+    for (const m of row.messages) inspect(m.meta as Record<string, unknown>);
+  } else if (row.type === 'message') {
+    inspect(row.message.meta as Record<string, unknown>);
+    for (const c of row.message.cards) {
+      if (c.matterDelivery?.matterId) ids.add(c.matterDelivery.matterId);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * Find the starting row index of an active live foreground turn at the tail of `rows`
+ * (e.g. a currently streaming/thinking reply and its initiating `user_input`), so an
+ * unanchored exception `<Receipt>` is never pinned underneath a live streaming reply
+ * or newer user question (ADR 164 §5.4 #2 & #3).
+ */
+function findLiveForegroundTailStart(rows: readonly BotConversationViewRow[]): number | null {
+  if (rows.length === 0) return null;
+  let tailStart: number | null = null;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i];
+    if (row.type === 'reply' && replyRowRunning(row)) {
+      tailStart = i;
+      continue;
+    }
+    if (row.type === 'message' && row.message.kind === 'user_input') {
+      if (tailStart !== null || i === rows.length - 1) {
+        tailStart = i;
+      }
+      break;
+    }
+    if (tailStart !== null) break;
+  }
+  return tailStart;
+}
+
+/**
+ * Partition unacked exception `<Receipt>` items into chronological slots:
+ * - `afterRowId`: anchored immediately after a matching message/reply row (or before the live foreground tail);
+ * - `beforeFirstRow`: when a live foreground turn starts at row 0;
+ * - `trailing`: only when no live foreground turn is active at the tail (e.g. empty or idle thread).
+ * Never emits any `acked` Matter.
+ */
+export function partitionAnchoredExceptionReceipts(
+  rows: readonly BotConversationViewRow[],
+  snapshot: Snapshot | undefined,
+  matterOriginAnchors?: ReadonlyMap<string, string>,
+): {
+  readonly afterRowId: ReadonlyMap<string, readonly Matter[]>;
+  readonly beforeFirstRow: readonly Matter[];
+  readonly trailing: readonly Matter[];
+} {
+  const afterRowId = new Map<string, Matter[]>();
+  const beforeFirstRow: Matter[] = [];
+  const trailing: Matter[] = [];
+  if (!snapshot) return { afterRowId, beforeFirstRow, trailing };
+
+  const exceptions = snapshot.items.filter(isUnackedExceptionMatter);
+  if (exceptions.length === 0) return { afterRowId, beforeFirstRow, trailing };
+
+  const messageIdToRowId = new Map<string, string>();
+  const matterIdToRowId = new Map<string, string>();
+  for (const row of rows) {
+    const primary = rowPrimaryId(row);
+    for (const id of rowMessageIds(row)) {
+      messageIdToRowId.set(id, primary);
+    }
+    for (const mid of rowReferencedMatterIds(row)) {
+      matterIdToRowId.set(mid, primary);
+    }
+  }
+
+  const liveTailStart = findLiveForegroundTailStart(rows);
+  const preLiveRowId = liveTailStart !== null && liveTailStart > 0
+    ? rowPrimaryId(rows[liveTailStart - 1])
+    : null;
+
+  for (const item of exceptions) {
+    const explicitMsgAnchor = item.timeline.messageId
+      ? messageIdToRowId.get(item.timeline.messageId)
+      : undefined;
+    const originMsgId = matterOriginAnchors?.get(item.matterId);
+    const originRowAnchor = originMsgId ? messageIdToRowId.get(originMsgId) : undefined;
+    const matchedRowId = explicitMsgAnchor ?? matterIdToRowId.get(item.matterId) ?? originRowAnchor;
+
+    if (matchedRowId) {
+      const list = afterRowId.get(matchedRowId) ?? [];
+      list.push(item);
+      afterRowId.set(matchedRowId, list);
+    } else if (liveTailStart !== null) {
+      if (preLiveRowId) {
+        const list = afterRowId.get(preLiveRowId) ?? [];
+        list.push(item);
+        afterRowId.set(preLiveRowId, list);
+      } else {
+        beforeFirstRow.push(item);
+      }
+    } else {
+      trailing.push(item);
+    }
+  }
+
+  return { afterRowId, beforeFirstRow, trailing };
 }

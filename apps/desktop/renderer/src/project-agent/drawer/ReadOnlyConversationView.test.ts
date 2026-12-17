@@ -59,6 +59,8 @@ function harness() {
       groupMessagesIntoTurnsIncremental: () => ({ turns: [] }), shouldVirtualizeChatTurns: () => false,
     },
     VirtualChatTurnList: { VirtualChatTurnList: 'transcript' },
+    taskExecutionDuration: { formatDuration: (ms: number | null | undefined) => (ms && ms > 0 ? `${Math.floor(ms / 1000)}s` : null) },
+    MarkdownMessage: { MarkdownMessage: ({ content }: { content: string }) => ({ type: 'div', props: { children: content } }) },
   };
   function load(file: string) {
     const exports: any = {};

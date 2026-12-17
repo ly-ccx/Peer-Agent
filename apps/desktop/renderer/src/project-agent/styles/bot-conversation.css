@@ -672,7 +672,7 @@
   background: currentColor;
 }
 
-.bot-inline-worker-row[data-tone="warn"] .bot-inline-worker-status { color: var(--state-confirm); }
+.bot-inline-worker-row[data-tone="warn"] .bot-inline-worker-status { color: var(--state-warning); }
 .bot-inline-worker-row[data-tone="danger"] .bot-inline-worker-status { color: var(--state-danger); }
 .bot-inline-worker-row[data-tone="active"] .bot-inline-worker-status { color: var(--azure-seal); }
 .bot-inline-worker-row[data-tone="active"] .bot-inline-worker-dot {

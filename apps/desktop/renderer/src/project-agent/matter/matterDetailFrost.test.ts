@@ -50,6 +50,11 @@ function stub(id: string): unknown | undefined {
       MarkdownDocument: ({ content }: { content: string }) => React.createElement('div', { 'data-md': 'true' }, content),
     };
   }
+  if (id.endsWith('/MarkdownMessage')) {
+    return {
+      MarkdownMessage: ({ content }: { content: string }) => React.createElement('div', { 'data-md-msg': 'true', className: 'markdown-content' }, content),
+    };
+  }
   if (id.endsWith('/DirectToolApprovalCards')) return { DirectToolApprovalCards: () => null };
   if (id.endsWith('/BotRecoveryControl')) return { BotInputDeliveryControl: () => null };
   if (id.endsWith('/useRuntimeDirectory')) return { useRuntimeDirectory: () => ({ entries: [] }) };

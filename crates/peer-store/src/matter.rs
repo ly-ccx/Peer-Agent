@@ -625,6 +625,17 @@ impl MatterRead<'_> {
         )?)
     }
 
+    pub fn presentation_records(
+        &self,
+        id: &str,
+    ) -> MatterStoreResult<Option<v10::MatterPresentationRecords>> {
+        if self.version < 10 {
+            return Ok(None);
+        }
+        v10::read_matter_presentation_records(self.db, self.scope, id)
+            .map_err(|_| MatterStoreError::Unavailable)
+    }
+
     pub fn get_by_number(&self, number: u64) -> MatterStoreResult<Value> {
         let doc: String = self
             .db

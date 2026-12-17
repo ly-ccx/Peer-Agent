@@ -112,6 +112,42 @@
       "failed",
       "cancelled",
       "effect_unknown"
+    ],
+    "MatterPresentationPhase": [
+      "queued",
+      "running",
+      "needs_user",
+      "settling",
+      "done",
+      "failed",
+      "cancelled",
+      "effect_unknown"
+    ],
+    "MatterPresentationTone": [
+      "neutral",
+      "active",
+      "good",
+      "warn",
+      "danger"
+    ],
+    "AttentionFlag": [
+      "zero_tool_execution",
+      "partial_execution_with_denials",
+      "uncommitted_worktree_changes",
+      "report_truncated"
+    ],
+    "PresentationActionKind": [
+      "merge_worktree",
+      "inspect_dirty_worktree",
+      "ask_worker_commit",
+      "discard_worktree",
+      "retry_finalization",
+      "reconcile_unknown",
+      "answer_gate",
+      "rerun_matter",
+      "close_matter",
+      "open_detail",
+      "open_permissions"
     ]
   },
   "request": {
@@ -179,6 +215,32 @@
         "display": {
           "zh": "任务",
           "en": "Task"
+        },
+        "presentation": {
+          "phase": "failed",
+          "tone": "danger",
+          "badgeLabel": {
+            "zh": "执行失败",
+            "en": "Failed"
+          },
+          "detailLine": {
+            "zh": "任务收尾失败",
+            "en": "Finalization failed"
+          },
+          "attentionFlags": [],
+          "durationMs": 4200,
+          "actions": [
+            {
+              "actionId": "retry_finalization-r",
+              "kind": "retry_finalization",
+              "label": {
+                "zh": "重试收尾",
+                "en": "Retry finalization"
+              },
+              "enabled": true,
+              "priority": 5
+            }
+          ]
         }
       }
     ],

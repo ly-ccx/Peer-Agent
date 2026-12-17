@@ -1,4 +1,5 @@
-import type { ReadProjectionV1Response } from '@peer-agent/protocol';
+import type { QuietRailProjection, ReadProjectionV1Response } from '@peer-agent/protocol';
+import { formatDuration } from './taskExecutionDuration.ts';
 
 export function groupQuietTimeline({items,rail}: Pick<ReadProjectionV1Response,'items'|'rail'>) {
   const acknowledged = new Map(items.flatMap(m => m.resultId && m.timeline.status === 'acked' && m.timeline.messageId
@@ -9,9 +10,25 @@ export function groupQuietTimeline({items,rail}: Pick<ReadProjectionV1Response,'
   return {ordered, folded};
 }
 
-export function quietDuration(ms: number, i18n: import('@peer-agent/i18n').I18nRuntime) {
-  if (!ms) return i18n.t('projectAgent.quiet.handled');
-  const s = Math.floor(ms / 1000);
-  const time = !s ? '<1s' : s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+/**
+ * Only active, unfolded, non-Matter quiet events may surface in the transient bottom rail
+ * (ADR 164 §5.4 #4). Acked / folded Matter events never linger at the bottom of main chat.
+ */
+export function selectActiveRailEvents(
+  snapshot: Pick<ReadProjectionV1Response, 'items' | 'rail'> | undefined,
+): readonly QuietRailProjection[] {
+  if (!snapshot) return [];
+  const { ordered, folded } = groupQuietTimeline(snapshot);
+  return ordered.filter(e => {
+    if (folded.has(e)) return false;
+    if (e.foldedIntoMessageId) return false;
+    if (e.resultId || e.source === 'matter') return false;
+    return true;
+  });
+}
+
+export function quietDuration(ms: number | null | undefined, i18n: import('@peer-agent/i18n').I18nRuntime) {
+  const time = formatDuration(ms, i18n.locale);
+  if (!time) return i18n.t('projectAgent.quiet.handled');
   return i18n.t('projectAgent.quiet.worked', { time });
 }

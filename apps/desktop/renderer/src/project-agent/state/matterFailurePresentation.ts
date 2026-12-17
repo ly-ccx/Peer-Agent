@@ -1,5 +1,5 @@
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
-import type { MatterRunFailure, MatterRunFailureReceipt } from '@peer-agent/protocol';
+import type { MatterPresentationV1, MatterRunFailure, MatterRunFailureReceipt } from '@peer-agent/protocol';
 
 export const matterFailureReasonKeys = {
   tool_not_projected: 'projectAgent.matterFailure.tool_not_projected',
@@ -64,7 +64,14 @@ export function matterFailureCopy(
   fact?: MatterRunFailure & { hostStatus?: string; state?: string },
   status?: string,
   surface: 'detail' | 'receipt' = 'detail',
+  presentation?: MatterPresentationV1 | null,
 ): { title: string; reason: string; plainReason: string; displayedCode?: string } {
+  if (presentation && (presentation.phase === 'failed' || presentation.phase === 'effect_unknown' || presentation.phase === 'needs_user')) {
+    const locale = i18n.locale.startsWith('zh') ? 'zh' : 'en';
+    const title = presentation.badgeLabel[locale];
+    const detail = presentation.detailLine?.[locale] ?? title;
+    return { title, reason: detail, plainReason: detail };
+  }
   const signal = fact?.hostStatus ?? status;
   const stage = fact?.failureStage;
   const code = safeCode(fact?.failureCode);

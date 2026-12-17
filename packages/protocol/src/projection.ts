@@ -4,6 +4,7 @@ const str = (v: unknown): v is string => typeof v === 'string';
 const ref = (v: unknown): v is string => str(v) && /^[A-Za-z0-9_-]{1,96}$/.test(v) && !/sk-|ghp_|github_pat_|bearer|xoxb-|akia/i.test(v);
 const bool = (v: unknown): v is boolean => typeof v === 'boolean';
 const uint = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const positiveUint = (v: unknown): v is number => uint(v) && v > 0;
 const nullable = <T>(g: Guard<T>) => (v: unknown): v is T | null => v === null || g(v);
 const list = <T>(g: Guard<T>) => (v: unknown): v is T[] => Array.isArray(v) && v.every(g);
 const oneOf = <const T extends readonly string[]>(values: T) =>
@@ -56,6 +57,30 @@ export type TimelineState = Infer<typeof isTimelineState>;
 export const ATTEMPT_STATES = ["queued", "preparing", "running", "answered", "failed", "cancelled", "effect_unknown"] as const;
 export const isAttemptState = oneOf(ATTEMPT_STATES);
 export type AttemptState = Infer<typeof isAttemptState>;
+export const MATTER_PRESENTATION_PHASES = ["queued", "running", "needs_user", "settling", "done", "failed", "cancelled", "effect_unknown"] as const;
+export const isMatterPresentationPhase = oneOf(MATTER_PRESENTATION_PHASES);
+export type MatterPresentationPhase = Infer<typeof isMatterPresentationPhase>;
+export const MATTER_PRESENTATION_TONES = ["neutral", "active", "good", "warn", "danger"] as const;
+export const isMatterPresentationTone = oneOf(MATTER_PRESENTATION_TONES);
+export type MatterPresentationTone = Infer<typeof isMatterPresentationTone>;
+export const ATTENTION_FLAGS = ["zero_tool_execution", "partial_execution_with_denials", "uncommitted_worktree_changes", "report_truncated"] as const;
+export const isAttentionFlag = oneOf(ATTENTION_FLAGS);
+export type AttentionFlag = Infer<typeof isAttentionFlag>;
+export const PRESENTATION_ACTION_KINDS = [
+  "merge_worktree",
+  "inspect_dirty_worktree",
+  "ask_worker_commit",
+  "discard_worktree",
+  "retry_finalization",
+  "reconcile_unknown",
+  "answer_gate",
+  "rerun_matter",
+  "close_matter",
+  "open_detail",
+  "open_permissions",
+] as const;
+export const isPresentationActionKind = oneOf(PRESENTATION_ACTION_KINDS);
+export type PresentationActionKind = Infer<typeof isPresentationActionKind>;
 const isVersionOne = (v: unknown): v is 1 => v === 1;
 const attempt = shape({kind: oneOf(['attempt']), attemptId: ref});
 const mail = shape({kind: oneOf(['result_mail']), resultId: ref, mailSeq: uint});
@@ -72,12 +97,12 @@ const isFailureFields = shape({
   helperLookupSource: isHelperLookupSource,
   helperExists: nullable(bool),
   helperExitKind: nullable(isHelperExitKind),
-  durationMs: uint,
   retryable: bool,
   diagnosticId: ref,
   userSafeMessage: str,
 }, {
   providerRef: ref,
+  durationMs: positiveUint,
 });
 type FailureFields = Infer<typeof isFailureFields>;
 const messages: Record<CauseCode, [string,string]> = {
@@ -108,11 +133,75 @@ export function createFailureV1(fields: Omit<FailureFields,'userSafeMessage'>, l
   if (!isFailureV1(value)) throw new Error('Invalid diagnostic');
   return Object.freeze({...value, subject: Object.freeze({...value.subject})});
 }
-export const isProjectionDisplay = shape({
+export const isLocalizedText = shape({
   zh: str,
   en: str,
 });
-export type ProjectionDisplay = Infer<typeof isProjectionDisplay>;
+export type LocalizedText = Infer<typeof isLocalizedText>;
+export const isProjectionDisplay = isLocalizedText;
+export type ProjectionDisplay = LocalizedText;
+export const isAvailableAction = shape({
+  actionId: str,
+  kind: isPresentationActionKind,
+  label: isLocalizedText,
+  enabled: bool,
+  priority: uint,
+}, {
+  blockedReason: isLocalizedText,
+});
+export type AvailableAction = Infer<typeof isAvailableAction>;
+export const isMatterPresentationV1 = shape({
+  phase: isMatterPresentationPhase,
+  tone: isMatterPresentationTone,
+  badgeLabel: isLocalizedText,
+  attentionFlags: list(isAttentionFlag),
+  actions: list(isAvailableAction),
+}, {
+  detailLine: isLocalizedText,
+  durationMs: positiveUint,
+});
+export type MatterPresentationV1 = Infer<typeof isMatterPresentationV1>;
+export const isEvidenceCommandSample = shape({
+  tool: str,
+  summary: str,
+  exitCode: nullable((v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v)),
+  outcome: oneOf(["ok", "failed", "denied", "unknown"] as const),
+});
+export type EvidenceCommandSample = Infer<typeof isEvidenceCommandSample>;
+export const isOverflowArtifactRef = shape({
+  path: str,
+  sha256: str,
+  totalBytes: uint,
+});
+export type OverflowArtifactRef = Infer<typeof isOverflowArtifactRef>;
+export const isExecutionEvidenceFact = shape({
+  evidenceCaptured: bool,
+  toolCallCount: uint,
+  failedToolCount: uint,
+  deniedToolCount: uint,
+  touchedPathCount: uint,
+  commandSamples: list(isEvidenceCommandSample),
+}, {
+  overflowArtifactRef: isOverflowArtifactRef,
+});
+export type ExecutionEvidenceFact = Infer<typeof isExecutionEvidenceFact>;
+export const isWorktreeDiffStat = shape({
+  files: uint,
+  insertions: uint,
+  deletions: uint,
+});
+export type WorktreeDiffStat = Infer<typeof isWorktreeDiffStat>;
+export const isWorktreeFacts = shape({
+  baseCommit: str,
+  headCommit: str,
+  aheadCommits: uint,
+  dirtyCount: uint,
+  untrackedCount: uint,
+  unfinishedGitOp: nullable(str),
+  changedFiles: list(str),
+  diffStat: isWorktreeDiffStat,
+});
+export type WorktreeFacts = Infer<typeof isWorktreeFacts>;
 export const isProjectionVerification = shape({
   status: isProjectionStatus,
   deliveryValidity: isProjectionValidity,
@@ -149,6 +238,7 @@ export const isMatterProjectionV2 = shape({
   actionIds: list(str),
   semanticCode: str,
   display: isProjectionDisplay,
+  presentation: isMatterPresentationV1,
 }, {
   runId: str,
   epoch: uint,
@@ -167,6 +257,7 @@ export const isTurnAttemptProjection = shape({
   supersededByAttemptId: str,
   replacementState: str,
   failure: isFailureV1,
+  durationMs: positiveUint,
   messageId: str,
 });
 export type TurnAttemptProjection = Infer<typeof isTurnAttemptProjection>;

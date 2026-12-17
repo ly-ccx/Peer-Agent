@@ -277,6 +277,25 @@ function BotConversationContent({
       thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus();
     });
   }, [onCiteToBot, session]);
+  useEffect(() => {
+    const onPrefill = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceId?: string; text?: string }>).detail;
+      if (detail?.workspaceId !== workspaceId || !detail.text) return;
+      const current = session.getSnapshot().draft;
+      const trimmed = current.text.trim();
+      const nextText = !trimmed
+        ? detail.text
+        : current.text.includes(detail.text)
+          ? current.text
+          : `${current.text.trimEnd()}\n\n${detail.text}`;
+      session.edit({ text: nextText });
+      requestAnimationFrame(() => {
+        thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus();
+      });
+    };
+    window.addEventListener('peer:prefill-bot-composer', onPrefill);
+    return () => window.removeEventListener('peer:prefill-bot-composer', onPrefill);
+  }, [workspaceId, session]);
   const context = useMemo(() => taskConversationContext(workspaceId, contextSessionId, conversation.messages, workIndex),
     [workspaceId, contextSessionId, conversation.messages, workIndex]);
   const publishedContext = useRef<string | undefined>(undefined);

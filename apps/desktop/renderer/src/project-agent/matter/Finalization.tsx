@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { conversationStore } from '../../chat/state/conversationStore';
-import { worktreeGateReason, type MatterRun, type WorkSession } from '@peer-agent/protocol';
+import { worktreeGateReason, type MatterPresentationV1, type MatterRun, type WorkSession } from '@peer-agent/protocol';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { clientApi } from '../../clientApi';
+import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
+import { formatDuration } from '../state/taskExecutionDuration';
 import { readMatterArtifact } from './collaboration';
 import '../styles/finalization.css';
 
@@ -19,13 +21,19 @@ export function WorkerProgress({ value, zh, conversationId }: { conversationId?:
   const progress = value.phase === 'streaming' && (value.chars > 0
     ? `${zh ? '已接收 ' : ''}${value.chars.toLocaleString('en-US')}${zh ? ' 字' : ' characters'} · `
     : zh ? '已耗时 ' : 'Elapsed ');
+  const streamElapsed = value.phase === 'streaming'
+    ? formatDuration(Math.max(1, value.elapsedMs), zh ? 'zh-CN' : 'en-US')
+    : null;
   return <div className="worker-progress" role="status">
     {label}
-    {value.phase === 'streaming' && <span>{progress}{Math.floor(value.elapsedMs / 1000)}s</span>}
+    {value.phase === 'streaming' && streamElapsed && <span>{progress}{streamElapsed}</span>}
   </div>;
 }
 
-function verificationReason(run: MatterRun, zh: boolean) {
+function verificationReason(run: MatterRun, zh: boolean, presentation?: MatterPresentationV1) {
+  if (presentation) {
+    return presentation.detailLine?.[zh ? 'zh' : 'en'] ?? '';
+  }
   const gate = run.verificationV2?.deterministic_gate;
   if (gate?.state !== 'blocked') return '';
   const reasons: Record<string, string> = zh ? {
@@ -65,9 +73,9 @@ function FollowUpProgress({ state, zh }: {
     });
   }, [at, running]);
   if (running) {
-    const elapsed = at && now >= at ? Math.floor((now - at) / 1000) : null;
+    const elapsed = at && now >= at ? formatDuration(Math.max(1, now - at), zh ? 'zh-CN' : 'en-US') : null;
     return <strong><span className="matter-review-pulse" aria-hidden="true" /> {zh ? '主机器人正在收尾中…' : 'Bot follow-up in progress…'}
-      {elapsed !== null && (zh ? ` · 已用 ${elapsed}s` : ` · ${elapsed}s elapsed`)}</strong>;
+      {elapsed !== null && (zh ? ` · 已用 ${elapsed}` : ` · ${elapsed} elapsed`)}</strong>;
   }
   if (!state.attempts) return <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}</strong>;
   const seconds = at && at > now ? Math.ceil((at - now) / 1000) : 0;
@@ -79,9 +87,9 @@ function FollowUpProgress({ state, zh }: {
     : `Queued for retry (attempt ${state.attempts}/3 failed${countdown})`} · {reason}</strong>;
 }
 
-export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply, onBusy, rerunQueued, disabled }: {
+export function Finalization({ run, workspaceId, matterId, zh, presentation, refresh, onReply, onBusy, rerunQueued, disabled }: {
   onReply?: (id: string) => void; onBusy?: (busy: boolean) => void; rerunQueued?: boolean; disabled?: boolean;
-  run: MatterRun; workspaceId: string; matterId: string; zh: boolean; refresh?: () => void;
+  run: MatterRun; workspaceId: string; matterId: string; zh: boolean; presentation?: MatterPresentationV1; refresh?: () => void;
 }) {
   const state = run.finalizationState;
   const wake = state?.kind === 'exhausted' ? state : state ? undefined : run.exhaustedWake;
@@ -95,7 +103,7 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply,
   const [reading, setReading] = useState(false);
   const [report, setReport] = useState('');
   const [error, setError] = useState('');
-  const reason = verificationReason(run, zh);
+  const reason = verificationReason(run, zh, presentation);
   const valid = run.verificationV2?.delivery_validity === 'valid' || run.deliveryValidity === 'valid';
   const path = run.reportPath || (valid && run.sessionId ? `runs/${run.sessionId}/report.md` : undefined);
   if (!state && !wake && !reason) return null;
@@ -143,7 +151,7 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply,
     <div role="status" aria-live="polite">
       {state?.kind === 'queued' || state?.kind === 'running' ? <FollowUpProgress state={state} zh={zh} />
         : notifying && !submitting && <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}</strong>}
-      {state?.kind === 'completed' && <><strong>{zh ? '主机器人已完成收尾' : 'Bot follow-up complete'}</strong><div>{state.summary}</div></>}
+      {state?.kind === 'completed' && <><strong>{zh ? '主机器人已完成收尾' : 'Bot follow-up complete'}</strong><div className="projection-summary"><MarkdownMessage content={state.summary} /></div></>}
       {state?.kind === 'superseded' && <strong>{zh ? '已有新执行接替' : 'Replaced by a new run'}
         {state.latestFailureCode === 'coordination_binding_invalid' ? (zh ? ' · 最新执行异常：任务协调会话绑定异常' : ' · Invalid coordination conversation')
           : state.latestHostStatus === 'failed' ? (zh ? ' · 最新执行失败' : ' · Latest run failed') : null}</strong>}
