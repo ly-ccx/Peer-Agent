@@ -304,6 +304,7 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.status.ok'
   | 'projectAgent.usageQuota.status.unsupported'
   | 'projectAgent.usageQuota.status.auth_expired'
+  | 'projectAgent.usageQuota.status.oauth_refresh_pending'
   | 'projectAgent.usageQuota.status.timeout'
   | 'projectAgent.usageQuota.status.lock_busy'
   | 'projectAgent.usageQuota.status.network_error'
@@ -2806,6 +2807,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.status.ok': '已读取',
     'projectAgent.usageQuota.status.unsupported': '无官方额度接口',
     'projectAgent.usageQuota.status.auth_expired': '凭据已失效，请检查渠道连接',
+    'projectAgent.usageQuota.status.oauth_refresh_pending': '授权刷新未完成，请重新登录',
     'projectAgent.usageQuota.status.timeout': '服务商响应超时',
     'projectAgent.usageQuota.status.lock_busy': '渠道资料正在更新',
     'projectAgent.usageQuota.status.network_error': '暂时无法读取官方额度',
@@ -5019,6 +5021,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.status.ok': 'Read',
     'projectAgent.usageQuota.status.unsupported': 'No official quota endpoint',
     'projectAgent.usageQuota.status.auth_expired': 'Credentials expired. Check the channel connection.',
+    'projectAgent.usageQuota.status.oauth_refresh_pending': 'Sign-in refresh did not finish; please reconnect',
     'projectAgent.usageQuota.status.timeout': 'The provider took too long to respond.',
     'projectAgent.usageQuota.status.lock_busy': 'Channel configuration is being updated.',
     'projectAgent.usageQuota.status.network_error': 'Could not read the official quota.',

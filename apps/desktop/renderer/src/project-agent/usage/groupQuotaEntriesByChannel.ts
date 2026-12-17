@@ -157,6 +157,9 @@ export function refreshFailureText(code: string | undefined, locale: string): st
   const zh = locale.toLowerCase().startsWith('zh');
   const value = code ?? '';
   if (/not_logged_in|signed_out|auth_required/.test(value)) return zh ? '未登录' : 'Not signed in';
+  if (/oauth_refresh_pending/.test(value)) {
+    return zh ? '授权刷新未完成，请重新登录' : 'Sign-in refresh did not finish; please reconnect';
+  }
   if (/auth_expired|credential|expired|\b(401|403)\b/.test(value)) return zh ? '凭证已过期，请重新登录' : 'Credential expired. Sign in again';
   if (/timeout|timed out|deadline/i.test(value)) return zh ? '查询超时' : 'Query timed out';
   if (/network|unavailable|econn/i.test(value)) return zh ? '网络异常' : 'Network error';

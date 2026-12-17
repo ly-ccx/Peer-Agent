@@ -1765,8 +1765,8 @@ export function createLlmConfigStore({
       return { updated: 0, examined: 0, skipped: true };
     }
 
+    const snapshotItems = readAll();
     if (effectiveFetchImpl) {
-      const snapshotItems = readAll();
       const hasMiss = snapshotItems.some((item) => (
         canBackfillFromRegistry(item)
         && lookupModelsDevMetadata(registry, item.model ?? item.id, item.baseUrl) === undefined
@@ -1781,6 +1781,12 @@ export function createLlmConfigStore({
           registry = refreshedRegistry;
         }
       }
+    }
+
+    // Avoid acquiring the exclusive model-config write lock when no model needs backfill.
+    const needsBackfill = snapshotItems.some((item) => fillMissingPricingFromRegistry(item, registry).changed);
+    if (!needsBackfill) {
+      return { updated: 0, examined: snapshotItems.length, skipped: false };
     }
 
     return withModelConfigLock(configFile, () => {

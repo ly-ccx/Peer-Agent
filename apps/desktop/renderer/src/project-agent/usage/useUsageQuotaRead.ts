@@ -28,14 +28,15 @@ function canRead(provider: LlmProviderConfigView) {
     || provider.authMethod === 'oauth_chatgpt' || provider.authMethod === 'oauth_grok';
 }
 
-export type ChannelStatus = 'ok' | 'unsupported' | 'auth_expired' | 'timeout' | 'lock_busy' | 'network_error' | 'identity_changed' | 'rate_limited';
+export type ChannelStatus = 'ok' | 'unsupported' | 'auth_expired' | 'oauth_refresh_pending' | 'timeout' | 'lock_busy' | 'network_error' | 'identity_changed' | 'rate_limited';
 type Target = readonly [groupId: string, provider: LlmProviderConfigView];
 type Outcome = { readonly groupId: string; readonly name: string; readonly status: ChannelStatus; readonly at: number; readonly reading?: boolean };
 const quiet = new Set<ChannelStatus>(['ok', 'unsupported']);
 export function channelFailed(outcome: Outcome) { return !quiet.has(outcome.status); }
 
-function reason(code: string): ChannelStatus | undefined {
+export function classifyUsageReason(code: string): ChannelStatus | undefined {
   if (/account_changed|identity_changed/.test(code)) return 'identity_changed';
+  if (/oauth_refresh_pending/.test(code)) return 'oauth_refresh_pending';
   if (/lock_busy|STORE_LOCK_BUSY/.test(code)) return 'lock_busy';
   if (/timeout|timed out|deadline/i.test(code)) return 'timeout';
   if (/auth_expired|\b(401|403)\b/.test(code)) return 'auth_expired';
@@ -44,7 +45,9 @@ function reason(code: string): ChannelStatus | undefined {
   return undefined;
 }
 
-function snapshotStatus(snapshot: UnifiedUsageSnapshot, provider: LlmProviderConfigView): ChannelStatus {
+const reason = classifyUsageReason;
+
+export function channelSnapshotStatus(snapshot: UnifiedUsageSnapshot, provider: LlmProviderConfigView): ChannelStatus {
   const l3 = snapshot.l3;
   const vendor = snapshot.l4.vendor;
   if (provider.authMethod === 'oauth_chatgpt' || provider.authMethod === 'oauth_grok') {
@@ -59,6 +62,8 @@ function snapshotStatus(snapshot: UnifiedUsageSnapshot, provider: LlmProviderCon
       || (!vendor && !vendors.has(provider.channelId ?? ''))) return 'unsupported';
   return reason(vendor?.missingReason ?? '') ?? 'network_error';
 }
+
+const snapshotStatus = channelSnapshotStatus;
 
 type ReadResult = { outcome: Outcome; channel?: ChannelUsage };
 let directoryRequest: Promise<Map<string, LlmProviderConfigView>> | undefined;

@@ -113,8 +113,18 @@ pub(crate) async fn read_usage_access(
     binding: &ModelBinding,
     cancel: &CancellationToken,
 ) -> Result<Access, &'static str> {
-    binding.validate().map_err(|_| "account_changed")?;
     let helper = HelperClient::for_home(home).map_err(|_| "account_state_unavailable")?;
+    read_usage_access_with_helper(&helper, key, auth, binding, cancel).await
+}
+
+pub(crate) async fn read_usage_access_with_helper(
+    helper: &HelperClient,
+    key: &str,
+    auth: &str,
+    binding: &ModelBinding,
+    cancel: &CancellationToken,
+) -> Result<Access, &'static str> {
+    binding.validate().map_err(|_| "account_changed")?;
     let secret = helper
         .get(key, cancel)
         .await
@@ -123,7 +133,7 @@ pub(crate) async fn read_usage_access(
     binding.validate().map_err(|_| "account_changed")?;
     let token = Token::parse(secret.expose()).map_err(|_| "auth_expired")?;
     token.validate_provider(auth).map_err(|_| "auth_expired")?;
-    token.ensure_ready().map_err(|_| "lock_busy")?;
+    token.ensure_ready().map_err(|_| "oauth_refresh_pending")?;
     if !token
         .expires()
         .is_some_and(|at| now_ms().is_ok_and(|now| now < at))

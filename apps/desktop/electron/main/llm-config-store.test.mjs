@@ -2128,6 +2128,22 @@ test('backfillMissingPricingFromModelsDev degrades gracefully on miss-refresh fa
     assert.equal(remoteCalls, 2);
     assert.equal(offline.updated, 0);
     assert.equal(offline.examined, 3);
+
+    // When no models need backfill, backfillMissingPricingFromModelsDev must not acquire the write lock.
+    const lockDir = `${configFile}.lock`;
+    mkdirSync(lockDir, { mode: 0o700 });
+    try {
+      const noLockNeeded = await store.backfillMissingPricingFromModelsDev({
+        cachePath,
+        cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+        now,
+      });
+      assert.equal(noLockNeeded.updated, 0);
+      assert.equal(noLockNeeded.examined, 3);
+      assert.equal(noLockNeeded.skipped, false);
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
   } finally {
     resetModelsDevRegistryCacheForTests();
   }

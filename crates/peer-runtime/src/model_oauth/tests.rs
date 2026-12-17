@@ -142,3 +142,53 @@ async fn separate_native_owners_reserve_once_before_sending_the_same_refresh_tok
     assert_eq!(value["opaque"], json!({"preserved":true}));
     assert!(value.get("peerModelRefresh").is_none());
 }
+
+#[tokio::test]
+async fn read_usage_access_surfaces_oauth_refresh_pending_and_preserves_vault_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    std::fs::write(home.join(".native-cli-fixture"), "isolated").unwrap();
+    std::fs::write(home.join(".synthetic-vault-key"), [19u8; 32]).unwrap();
+    let config = json!({
+        "version": 2,
+        "channels": [{"id": "grok", "authMethod": "oauth_grok", "oauthConfigured": true}],
+        "models": [{"id": "grok::default", "groupId": "grok", "model": "grok-4"}]
+    });
+    std::fs::write(home.join("llm-providers.json"), config.to_string()).unwrap();
+    let selected = json!({"modelProviderId": "grok::default"});
+    let binding = ModelBinding::new(home, &config, &selected).unwrap();
+    let helper = HelperClient::new(&vault_fixture(), home, Duration::from_secs(10)).unwrap();
+    let cancel = CancellationToken::new();
+    let key = "model/grok/oauth-tokens";
+    let pending = json!({
+        "provider": "grok",
+        "access": "stale-access",
+        "refresh": "stale-refresh",
+        "scope": "api:access",
+        "expires": 9_999_999_999_000u64,
+        "peerModelRefresh": {
+            "schemaVersion": 1,
+            "attemptId": "11111111-1111-4111-8111-111111111111",
+            "authMethod": "oauth_grok",
+            "phase": "in_flight",
+            "createdAt": 1_700_000_000_000u64
+        }
+    });
+    helper
+        .set(key, &pending.to_string(), &cancel)
+        .await
+        .unwrap();
+    let vault_before = std::fs::read(home.join("credentials.vault.json")).unwrap();
+
+    let result = read_usage_access_with_helper(&helper, key, "oauth_grok", &binding, &cancel).await;
+    assert_eq!(result.err(), Some("oauth_refresh_pending"));
+
+    // Strictly preserve the unresolved peerModelRefresh CAS marker untouched.
+    assert_eq!(
+        std::fs::read(home.join("credentials.vault.json")).unwrap(),
+        vault_before
+    );
+    let stored = helper.get_snapshot(key, &cancel).await.unwrap();
+    let raw: Value = serde_json::from_str(stored.secret.unwrap().expose()).unwrap();
+    assert_eq!(raw["peerModelRefresh"]["phase"], "in_flight");
+}

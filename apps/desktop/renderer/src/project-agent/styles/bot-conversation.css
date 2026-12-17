@@ -681,6 +681,16 @@
 .bot-inline-worker-row[data-tone="good"] .bot-inline-worker-status { color: var(--state-success); }
 .bot-inline-worker-row[data-tone="queued"] .bot-inline-worker-status { color: var(--graphite-soft); }
 
+.bot-inline-worker-elapsed {
+  flex: none;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  color: var(--graphite-fade);
+  margin-inline-start: -2px;
+}
+
 .bot-inline-worker-arrow {
   flex: none;
   color: var(--graphite-fade);

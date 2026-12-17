@@ -68,7 +68,8 @@ pub(crate) fn credential_failure(error: crate::credentials::CredentialError) -> 
     use crate::credentials::CredentialError;
     match error {
         CredentialError::Timeout => "timeout",
-        CredentialError::Busy | CredentialError::OAuthRefreshPending => "lock_busy",
+        CredentialError::Busy => "lock_busy",
+        CredentialError::OAuthRefreshPending => "oauth_refresh_pending",
         CredentialError::Cancelled => "CANCELLED",
         _ => "account_state_unavailable",
     }
@@ -915,5 +916,17 @@ mod tests {
                 Some("invalid_usage_query")
             );
         }
+    }
+
+    #[test]
+    fn credential_failure_separates_oauth_refresh_pending_from_lock_busy() {
+        use crate::credentials::CredentialError;
+        assert_eq!(
+            credential_failure(CredentialError::OAuthRefreshPending),
+            "oauth_refresh_pending"
+        );
+        assert_eq!(credential_failure(CredentialError::Busy), "lock_busy");
+        assert_eq!(credential_failure(CredentialError::Timeout), "timeout");
+        assert_eq!(credential_failure(CredentialError::Cancelled), "CANCELLED");
     }
 }
