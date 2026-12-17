@@ -14,6 +14,7 @@ import type { BotListItem, BotProfile } from '@peer-agent/protocol';
 import { conversationRuntimeKind } from './state/frozenRuntime.ts';
 import { normalizeBotMessage } from './state/botConversationState.ts';
 import { readDrawerSession } from './state/drawerState.ts';
+import * as taskExecutionDuration from './state/taskExecutionDuration.ts';
 import * as status from './state/workerStatus.ts';
 import { formatBotListTime } from './state/botListState.ts';
 import { sidebarSubtaskOwner } from './state/sidebarSubtasks.ts';
@@ -35,6 +36,7 @@ function loadComponent<T>(file: string, imports: Record<string, unknown> = {}): 
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText;
   runInNewContext(compiled, {
+    Date,
     exports,
     require(id: string) {
       if (id === 'react/jsx-runtime') return jsxRuntime;
@@ -62,9 +64,11 @@ const { BotSidebarTasks } = loadComponent<{ BotSidebarTasks: typeof SidebarTree 
   './TaskExecutionDuration': { TaskExecutionDuration: () => null },
 });
 const { ReplyTaskReferences } = loadComponent<{ ReplyTaskReferences: typeof InlineFeed }>('./conversation/ReplyTaskReferences.tsx', {
+  '../../app/state/visibleClock': await import('../app/state/visibleClock.ts'),
   '../../ui/icons': { PeerIcon: () => null },
   '../ExecutorIcon': executors,
   '../state/botWorkState': { replyTaskReferences },
+  '../state/taskExecutionDuration': taskExecutionDuration,
   '../state/workerStatus': status,
 });
 const { DelegatedWork } = loadComponent<typeof import('./conversation/DelegatedWork')>('./conversation/DelegatedWork.tsx', {
@@ -737,4 +741,133 @@ test('verification receipt overrides legacy waiting only for the same result', a
     const html = renderToStaticMarkup(createElement(ReplyTaskReferences, { rows: refs.get(row)!, i18n: createI18n('zh-CN'), onOpen() {} }));
     assert.ok(html.includes(expected), html);
   }
+});
+
+test('formatCompactElapsed formats compact duration boundaries honestly and rejects invalid values', () => {
+  const { formatCompactElapsed, formatInlineWorkerElapsed, inlineElapsedNextDelay } = taskExecutionDuration;
+  assert.equal(formatCompactElapsed(-1), '');
+  assert.equal(formatCompactElapsed(Number.NaN), '');
+  assert.equal(formatCompactElapsed(Number.POSITIVE_INFINITY), '');
+  assert.equal(formatCompactElapsed(0), '0s');
+  assert.equal(formatCompactElapsed(999), '0s');
+  assert.equal(formatCompactElapsed(5_000), '5s');
+  assert.equal(formatCompactElapsed(59_999), '59s');
+  assert.equal(formatCompactElapsed(60_000), '1m00s');
+  assert.equal(formatCompactElapsed(65_000), '1m05s');
+  assert.equal(formatCompactElapsed(338_000), '5m38s');
+  assert.equal(formatCompactElapsed(3_599_999), '59m59s');
+  assert.equal(formatCompactElapsed(3_780_000), '1h03m');
+  assert.equal(formatCompactElapsed(8_100_000), '2h15m');
+
+  assert.equal(formatInlineWorkerElapsed({ kind: 'settled', elapsedMs: 420 }, 0), '<1s');
+  assert.equal(formatInlineWorkerElapsed({ kind: 'settled', elapsedMs: 134_000 }, 0), '2m14s');
+  assert.equal(inlineElapsedNextDelay(338_250), 750);
+  assert.equal(inlineElapsedNextDelay(3_780_500), 59_500);
+});
+
+test('inline worker rows render live elapsed for active tasks, static duration for settled tasks, and omit queued or legacy rows', (t) => {
+  const baseNow = Date.parse('2026-12-17T16:35:00.000Z');
+  t.mock.method(Date, 'now', () => baseNow);
+
+  const running = readDrawerSession({
+    sessionId: 'inline-running',
+    status: 'running',
+    title: '架构改版后旧任务迁移兼容性与收尾实测',
+    spawnedAt: '2026-12-17T16:28:00.000Z',
+    startedAt: '2026-12-17T16:29:22.000Z',
+  })!;
+  const runningSpawnFallback = readDrawerSession({
+    sessionId: 'inline-starting',
+    status: 'starting',
+    title: '初始化工作环境',
+    spawnedAt: '2026-12-17T16:34:55.000Z',
+  })!;
+  const completed = readDrawerSession({
+    sessionId: 'inline-done',
+    status: 'accepted',
+    title: '整理发布收尾检查项',
+    spawnedAt: '2026-12-17T16:20:00.000Z',
+    startedAt: '2026-12-17T16:21:00.000Z',
+    endedAt: '2026-12-17T16:23:14.000Z',
+  })!;
+  const failed = readDrawerSession({
+    sessionId: 'inline-failed',
+    status: 'failed',
+    title: '核验回归测试',
+    startedAt: '2026-12-17T16:10:00.000Z',
+    endedAt: '2026-12-17T17:13:00.000Z',
+  })!;
+  const queued = readDrawerSession({
+    sessionId: 'inline-queued',
+    status: 'queued',
+    title: '等待排队执行',
+    spawnedAt: '2026-12-17T16:30:00.000Z',
+    startedAt: '2026-12-17T16:30:10.000Z',
+  })!;
+  const legacy = readDrawerSession({
+    sessionId: 'inline-legacy',
+    status: 'accepted',
+    title: '无时间戳历史任务',
+  })!;
+
+  const rows = [
+    { id: running.sessionId, session: running, status: 'running' as const },
+    { id: runningSpawnFallback.sessionId, session: runningSpawnFallback, status: 'starting' as const },
+    { id: completed.sessionId, session: completed, status: 'accepted' as const },
+    { id: failed.sessionId, session: failed, status: 'failed' as const },
+    { id: queued.sessionId, session: queued, status: 'queued' as const },
+    { id: legacy.sessionId, session: legacy, status: 'accepted' as const },
+  ];
+
+  const html = renderToStaticMarkup(createElement(ReplyTaskReferences, { rows, i18n, onOpen() {} }));
+  const buttons = [...html.matchAll(/<button\b[^>]*data-session-id="([^"]+)"[^>]*>.*?<\/button>/g)];
+  assert.equal(buttons.length, 6);
+
+  assert.match(buttons[0]![0], /data-session-id="inline-running"[^>]*title="架构改版后旧任务迁移兼容性与收尾实测 · 执行中 · 5m38s"/);
+  assert.match(buttons[0]![0], /<span class="bot-inline-worker-elapsed">5m38s<\/span>/);
+  assert.match(buttons[1]![0], /<span class="bot-inline-worker-elapsed">5s<\/span>/);
+  assert.match(buttons[2]![0], /data-session-id="inline-done"[^>]*title="整理发布收尾检查项 · 已完成 · 2m14s"/);
+  assert.match(buttons[2]![0], /<span class="bot-inline-worker-elapsed">2m14s<\/span>/);
+  assert.match(buttons[3]![0], /<span class="bot-inline-worker-elapsed">1h03m<\/span>/);
+  assert.doesNotMatch(buttons[4]![0], /bot-inline-worker-elapsed/);
+  assert.doesNotMatch(buttons[5]![0], /bot-inline-worker-elapsed/);
+});
+
+test('inline worker elapsed subscribes to visibleClock only for live rows and advances on boundary ticks', async (t) => {
+  const source = readFileSync(new URL('./conversation/ReplyTaskReferences.tsx', import.meta.url), 'utf8');
+  assert.match(source, /function LiveInlineWorkerRow[\s\S]*?return subscribeVisibleClock\(/);
+  assert.match(source, /elapsedSpec\?\.kind === 'live'\)/);
+  assert.doesNotMatch(source.match(/function StaticInlineWorkerRow[\s\S]*?\n\}/)?.[0] ?? '', /subscribeVisibleClock|useEffect/);
+
+  const css = readFileSync(new URL('./styles/bot-conversation.css', import.meta.url), 'utf8');
+  const elapsedRule = css.match(/\.bot-inline-worker-elapsed \{([^}]+)\}/)?.[1] ?? '';
+  assert.match(elapsedRule, /font-variant-numeric:\s*tabular-nums/);
+  assert.match(elapsedRule, /flex:\s*none/);
+  assert.match(elapsedRule, /white-space:\s*nowrap/);
+  assert.match(elapsedRule, /color:\s*var\(--graphite-fade\)/);
+
+  const view = Object.assign(new EventTarget(), { hidden: false });
+  const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: view });
+  t.after(() => {
+    if (originalDoc) Object.defineProperty(globalThis, 'document', originalDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let clockNow = Date.parse('2026-12-17T16:35:00.250Z');
+  t.mock.method(Date, 'now', () => clockNow);
+
+  const startedMs = Date.parse('2026-12-17T16:29:22.000Z');
+  const rendered: string[] = [];
+  const { subscribeVisibleClock } = await import('../app/state/visibleClock.ts');
+  const stop = subscribeVisibleClock((now) => {
+    const elapsed = Math.max(0, now - startedMs);
+    rendered.push(taskExecutionDuration.formatCompactElapsed(elapsed));
+    return taskExecutionDuration.inlineElapsedNextDelay(elapsed);
+  });
+  assert.deepEqual(rendered, ['5m38s']);
+  clockNow += 750;
+  t.mock.timers.tick(750);
+  assert.deepEqual(rendered, ['5m38s', '5m39s']);
+  stop();
 });

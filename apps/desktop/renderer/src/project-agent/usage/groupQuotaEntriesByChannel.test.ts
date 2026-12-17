@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageQuotaChannel, UsageQuotaWindow } from '@peer-agent/protocol';
 import {
-  formatResetCountdown, groupQuotaEntriesByChannel, presentQuotaChannel, stripChannelPrefix,
+  formatResetCountdown, groupQuotaEntriesByChannel, presentQuotaChannel, refreshFailureText, stripChannelPrefix,
 } from './groupQuotaEntriesByChannel.ts';
 import type { ChannelUsage } from './usageQuotaModel.ts';
 
@@ -416,6 +419,46 @@ test('two provider accounts with the same channel id both stay visible', () => {
   }).cards;
   assert.deepEqual(cards.map(card => card.id), ['deepseek-work', 'deepseek-personal']);
   assert.equal(cards.filter(card => card.channelId === 'deepseek').length, 2);
+});
+
+test('oauth_refresh_pending maps to its own actionable status and localized copy rather than lock_busy', () => {
+  const zhI18n = createI18n('zh-CN');
+  const enI18n = createI18n('en-US');
+  assert.equal(zhI18n.t('projectAgent.usageQuota.status.oauth_refresh_pending'), '授权刷新未完成，请重新登录');
+  assert.equal(enI18n.t('projectAgent.usageQuota.status.oauth_refresh_pending'), 'Sign-in refresh did not finish; please reconnect');
+  assert.equal(refreshFailureText('oauth_refresh_pending', 'zh-CN'), '授权刷新未完成，请重新登录');
+  assert.equal(refreshFailureText('oauth_refresh_pending', 'en-US'), 'Sign-in refresh did not finish; please reconnect');
+
+  const compiled = ts.transpileModule(readFileSync(new URL('./useUsageQuotaRead.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const exports: Record<string, unknown> = {};
+  runInNewContext(compiled, {
+    exports,
+    require(id: string) {
+      if (id === 'react') return {};
+      if (id === '../../clientApi') return { clientApi: {} };
+      if (id === '../../app/components/accountUsageIdentity') return { accountUsageViewIdentity: () => '' };
+      if (id === './usageQuotaModel') return { timestamp: () => null };
+      throw new Error(`Unexpected import ${id}`);
+    },
+  });
+  const classifyUsageReason = exports.classifyUsageReason as (code: string) => string | undefined;
+  const channelSnapshotStatus = exports.channelSnapshotStatus as (s: UnifiedUsageSnapshot, p: LlmProviderConfigView) => string;
+  const channelFailed = exports.channelFailed as (o: { status: string }) => boolean;
+
+  assert.equal(classifyUsageReason('oauth_refresh_pending'), 'oauth_refresh_pending');
+  assert.equal(classifyUsageReason('credential_oauth_refresh_pending'), 'oauth_refresh_pending');
+  assert.equal(classifyUsageReason('lock_busy'), 'lock_busy');
+  assert.equal(classifyUsageReason('auth_expired'), 'auth_expired');
+  assert.equal(channelFailed({ status: 'oauth_refresh_pending' }), true);
+
+  const grokProvider = { id: 'grok', groupId: 'grok', name: 'Grok 官方', authMethod: 'oauth_grok', channelId: 'grok' } as LlmProviderConfigView;
+  const grokPendingSnapshot: UnifiedUsageSnapshot = {
+    ...snapshot([]),
+    l3: { status: 'unavailable', freshness: 'unavailable', missingReason: 'oauth_refresh_pending' },
+  };
+  assert.equal(channelSnapshotStatus(grokPendingSnapshot, grokProvider), 'oauth_refresh_pending');
 });
 
 test('english presentation uses the same credits and countdown words', () => {

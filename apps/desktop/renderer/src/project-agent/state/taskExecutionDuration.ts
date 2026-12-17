@@ -14,6 +14,61 @@ export function isExecutionTicking(timing: TaskExecutionTiming): boolean {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
+export function formatCompactElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  if (totalSeconds < 3600) {
+    return `${Math.floor(totalSeconds / 60)}m${pad(totalSeconds % 60)}s`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  return `${hours}h${pad(minutes)}m`;
+}
+
+export type InlineWorkerElapsedSpec =
+  | { readonly kind: 'live'; readonly startedMs: number }
+  | { readonly kind: 'settled'; readonly elapsedMs: number }
+  | null;
+
+function parseTimestampMs(value?: string): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function resolveInlineWorkerElapsed(
+  timing: Pick<TaskExecutionTiming, 'status' | 'spawnedAt' | 'startedAt' | 'endedAt'> | undefined,
+  tone: string,
+): InlineWorkerElapsedSpec {
+  if (!timing || timing.status === 'queued' || tone === 'queued') return null;
+  const startedMs = parseTimestampMs(timing.startedAt);
+  const endedMs = parseTimestampMs(timing.endedAt);
+  if (startedMs !== null && endedMs !== null && endedMs >= startedMs) {
+    return { kind: 'settled', elapsedMs: endedMs - startedMs };
+  }
+  if (tone === 'active' && endedMs === null) {
+    const liveStart = startedMs ?? parseTimestampMs(timing.spawnedAt);
+    if (liveStart !== null) return { kind: 'live', startedMs: liveStart };
+  }
+  return null;
+}
+
+export function formatInlineWorkerElapsed(spec: InlineWorkerElapsedSpec, now: number): string {
+  if (!spec) return '';
+  if (spec.kind === 'settled') {
+    if (!Number.isFinite(spec.elapsedMs) || spec.elapsedMs < 0) return '';
+    return spec.elapsedMs < 1000 ? '<1s' : formatCompactElapsed(spec.elapsedMs);
+  }
+  return formatCompactElapsed(Math.max(0, now - spec.startedMs));
+}
+
+export function inlineElapsedNextDelay(elapsedMs: number): number {
+  const safe = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+  const interval = safe < 3_600_000 ? 1_000 : 60_000;
+  return interval - (safe % interval);
+}
+
 export function stopwatchDuration(seconds: number): string {
   const whole = Math.floor(seconds);
   const hours = Math.floor(whole / 3600);

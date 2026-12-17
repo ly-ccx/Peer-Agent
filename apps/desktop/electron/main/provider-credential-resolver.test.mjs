@@ -252,4 +252,98 @@ describe('refreshExpiredOAuthProviders (settings list silent refresh)', () => {
     assert.notEqual(getProviderCredentialErrorMessage(bare), 'unsupported_auth_method');
     assert.match(getProviderCredentialErrorMessage(bare), /retired|available model/i);
   });
+
+  it('backs off per channel on credential_oauth_refresh_pending and resets immediately when provider state changes', async () => {
+    let clock = 1_700_000_000_000;
+    let status = 'expired';
+    let oauthExpires = 1000;
+    const calls = [];
+    const llmConfigStore = {
+      listProviders: () => ([
+        { id: 'grok-1', groupId: 'grok', authMethod: 'oauth_grok', oauthExpires, oauthStatus: { status } },
+      ]),
+    };
+    const resolveCredential = async ({ provider }) => {
+      calls.push(provider.id);
+      throw createProviderCredentialError(
+        'oauth_token_refresh_failed',
+        Object.assign(new Error('credential_oauth_refresh_pending'), { code: 'credential_oauth_refresh_pending' }),
+      );
+    };
+
+    const first = await refreshExpiredOAuthProviders({
+      llmConfigStore,
+      resolveCredential,
+      now: () => clock,
+      failureCooldownMs: 60_000,
+      pendingCooldownMs: 300_000,
+    });
+    assert.deepEqual(first, { attempted: 1, refreshed: 0 });
+    assert.equal(calls.length, 1);
+
+    // Repeated llm:list calls within pending cooldown must skip without re-acquiring credential lock.
+    clock += 120_000;
+    const skipped = await refreshExpiredOAuthProviders({
+      llmConfigStore,
+      resolveCredential,
+      now: () => clock,
+      failureCooldownMs: 60_000,
+      pendingCooldownMs: 300_000,
+    });
+    assert.deepEqual(skipped, { attempted: 0, refreshed: 0 });
+    assert.equal(calls.length, 1);
+
+    // Reconnecting (updating oauthExpires) invalidates the cooldown immediately.
+    oauthExpires = 2000;
+    const retried = await refreshExpiredOAuthProviders({
+      llmConfigStore,
+      resolveCredential: async ({ provider }) => {
+        calls.push(`${provider.id}:reconnected`);
+        status = 'connected';
+        return { authMethod: 'oauth_grok', apiKey: 'fresh', accountId: null };
+      },
+      now: () => clock,
+      failureCooldownMs: 60_000,
+      pendingCooldownMs: 300_000,
+    });
+    assert.deepEqual(retried, { attempted: 1, refreshed: 1 });
+    assert.deepEqual(calls, ['grok-1', 'grok-1:reconnected']);
+  });
+
+  it('applies failure cooldown to transient refresh failures and retries after cooldown expires', async () => {
+    let clock = 1_700_000_000_000;
+    let attempts = 0;
+    const llmConfigStore = {
+      listProviders: () => ([
+        { id: 'grok-1', groupId: 'grok', authMethod: 'oauth_grok', oauthExpires: 1000, oauthStatus: { status: 'expired' } },
+      ]),
+    };
+    const resolveCredential = async () => {
+      attempts += 1;
+      throw createProviderCredentialError('oauth_token_refresh_failed', new Error('network_error'));
+    };
+
+    await refreshExpiredOAuthProviders({ llmConfigStore, resolveCredential, now: () => clock, failureCooldownMs: 60_000 });
+    assert.equal(attempts, 1);
+
+    clock += 30_000;
+    const duringCooldown = await refreshExpiredOAuthProviders({
+      llmConfigStore,
+      resolveCredential,
+      now: () => clock,
+      failureCooldownMs: 60_000,
+    });
+    assert.deepEqual(duringCooldown, { attempted: 0, refreshed: 0 });
+    assert.equal(attempts, 1);
+
+    clock += 30_000;
+    const afterCooldown = await refreshExpiredOAuthProviders({
+      llmConfigStore,
+      resolveCredential,
+      now: () => clock,
+      failureCooldownMs: 60_000,
+    });
+    assert.deepEqual(afterCooldown, { attempted: 1, refreshed: 0 });
+    assert.equal(attempts, 2);
+  });
 });

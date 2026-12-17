@@ -1015,20 +1015,25 @@ async fn check_binding(home: &Path, stamp: &str) -> Result<(), &'static str> {
     let home = home.to_owned();
     let stamp = stamp.to_owned();
     tokio::task::spawn_blocking(move || {
-        let guard = ModelConfigStore::new(&home)
-            .begin(std::time::Duration::from_millis(250), None)
-            .map_err(|error| {
-                if matches!(error, StoreError::LockBusy) {
-                    "lock_busy"
-                } else {
-                    "account_state_unavailable"
-                }
-            })?;
+        // Align with UsageAccounts::snapshot_channel and model_oauth::read_usage_access:
+        // read-only quota probes never wait for or contend on the exclusive writer lock,
+        // and fail closed as account_changed if either llm-providers.json or credentials.vault.json moves.
         if UsageAccounts::source_revision(&home).map_err(|_| "account_state_unavailable")? != stamp
         {
             return Err("account_changed");
         }
-        guard.finish().map_err(|_| "account_changed")
+        ModelConfigStore::new(&home).read().map_err(|error| {
+            if matches!(error, StoreError::VersionChanged) {
+                "account_changed"
+            } else {
+                "account_state_unavailable"
+            }
+        })?;
+        if UsageAccounts::source_revision(&home).map_err(|_| "account_state_unavailable")? != stamp
+        {
+            return Err("account_changed");
+        }
+        Ok(())
     })
     .await
     .map_err(|_| "account_state_unavailable")?
@@ -1330,5 +1335,69 @@ mod tests {
         assert_eq!(moonshot.balances[0]["total"], "3.5");
         assert_eq!(moonshot.balances[0]["currencyMissing"], true);
         assert!(moonshot.balances[0].get("currency").is_none());
+    }
+
+    #[tokio::test]
+    async fn check_binding_survives_concurrent_fan_out_under_writer_lock_and_fails_closed_on_mutation()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let initial = json!({
+            "version": 2,
+            "models": [],
+            "channels": [
+                {"id":"deepseek","channelId":"deepseek","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"https://api.deepseek.com"},
+                {"id":"glm","channelId":"glm-coding-plan-cn","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4"},
+                {"id":"go","channelId":"opencode-go","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"https://opencode.ai/zen/go/v1"}
+            ]
+        });
+        std::fs::write(home.join("llm-providers.json"), initial.to_string()).unwrap();
+        std::fs::write(
+            home.join("credentials.vault.json"),
+            r#"{"version":1,"records":{}}"#,
+        )
+        .unwrap();
+
+        let stamp = UsageAccounts::source_revision(home).unwrap();
+        // Hold the exclusive writer directory lock to prove read-only vendor probes do not fail with lock_busy.
+        let tx = ModelConfigStore::new(home)
+            .begin(std::time::Duration::from_secs(1), None)
+            .unwrap();
+
+        let (a, b, c, d) = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            tokio::join!(
+                check_binding(home, &stamp),
+                check_binding(home, &stamp),
+                check_binding(home, &stamp),
+                check_binding(home, &stamp),
+            )
+        })
+        .await
+        .expect("lock-free check_binding must not wait for writer lock");
+        for outcome in [a, b, c, d] {
+            assert_eq!(outcome, Ok(()));
+        }
+
+        // Mutating llm-providers.json via the writer must immediately fail closed as account_changed.
+        let mut updated = initial.clone();
+        updated["channels"][0]["apiKeyConfigured"] = json!(false);
+        let expected_rev = tx.snapshot().source_revision.clone();
+        tx.commit(&expected_rev, &updated, None).unwrap();
+        assert_eq!(check_binding(home, &stamp).await, Err("account_changed"));
+
+        // Re-basing stamp succeeds, then mutating credentials.vault.json must also fail closed as account_changed.
+        let next_stamp = UsageAccounts::source_revision(home).unwrap();
+        assert_eq!(check_binding(home, &next_stamp).await, Ok(()));
+        let tmp_vault = home.join("credentials.vault.json.tmp");
+        std::fs::write(
+            &tmp_vault,
+            r#"{"version":1,"records":{"model/deepseek/api-key":{"nonce":"a","ciphertext":"b"}}}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_vault, home.join("credentials.vault.json")).unwrap();
+        assert_eq!(
+            check_binding(home, &next_stamp).await,
+            Err("account_changed")
+        );
     }
 }
