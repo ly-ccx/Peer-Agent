@@ -22,6 +22,30 @@ interface HistoryLine {
   readonly text: string;
 }
 
+export const LEGACY_ARCHIVE_BADGE_ZH = '迁移自旧版 · 只读归档';
+export const LEGACY_ARCHIVE_BADGE_EN = 'Migrated from legacy version · Read-only archive';
+const PENDING_COMPOSER_PREFILL_KEY = 'peer:pending-bot-composer-prefill';
+
+export function buildArchiveQuotePrompt(input: {
+  readonly title: string;
+  readonly lines: readonly { readonly role: string; readonly text: string }[];
+  readonly isZh: boolean;
+}): string {
+  const cleanTitle = input.title.trim();
+  const excerpt = input.lines
+    .slice(-2)
+    .map(line => line.text.trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .join(' / ')
+    .slice(0, 260);
+  if (input.isZh) {
+    const header = cleanTitle ? `引用旧版只读归档「${cleanTitle}」继续：` : '引用旧版只读归档继续：';
+    return excerpt ? `${header}\n> ${excerpt}\n\n` : header;
+  }
+  const header = cleanTitle ? `Continue from read-only legacy archive "${cleanTitle}": ` : 'Continue from read-only legacy archive: ';
+  return excerpt ? `${header}\n> ${excerpt}\n\n` : header;
+}
+
 export function historyContinueErrorKey(code?: string): TranslationKey {
   switch (code) {
     case 'NOT_FOUND':
@@ -132,11 +156,47 @@ export function HistorySheet({
   const rows = items ?? loaded;
   const selected = rows.find((item) => item.id === selectedId) ?? null;
   const targetBot = unscoped ? botId : workspaceId;
+  const isZh = i18n.locale.startsWith('zh');
+
+  const quoteInMainChat = (requestClose?: () => void) => {
+    if (!selected || !targetBot) return;
+    const title = historyTitle(selected, i18n.t('projectAgent.history.untitled'));
+    const text = buildArchiveQuotePrompt({ title, lines, isZh });
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage?.setItem(
+          PENDING_COMPOSER_PREFILL_KEY,
+          JSON.stringify({ workspaceId: targetBot, text }),
+        );
+      } catch {
+        // Storage may be unavailable in restricted contexts; live event still delivers.
+      }
+      window.dispatchEvent(new CustomEvent('peer:prefill-bot-composer', {
+        detail: { workspaceId: targetBot, text },
+      }));
+    }
+    if (embedded) onContinued?.(targetBot);
+    else {
+      setContinuedTo(targetBot);
+      requestClose?.();
+    }
+  };
 
   const content = (requestClose?: () => void) => <>
       {(!embedded || selected) && <div className="bot-sheet-head">
         <div><h2 id={titleId}>{selected ? historyTitle(selected, i18n.t('projectAgent.history.untitled')) : i18n.t('projectAgent.list.history')}</h2>
-          <p>{selected ? `${i18n.locale.startsWith('zh') ? '迁移自旧版 · 只读归档' : 'Migrated from legacy · Read-only archive'} · ${formatDrawerStamp(selected.updatedAt)}` : i18n.t('projectAgent.history.hint')}</p></div>
+          {selected ? (
+            <div className="bot-history-archive-meta">
+              <span className="bot-history-archive-badge" data-archive-badge="legacy-readonly">
+                <PeerIcon name="historyLog" size={12.5} />
+                <span>{isZh ? LEGACY_ARCHIVE_BADGE_ZH : LEGACY_ARCHIVE_BADGE_EN}</span>
+              </span>
+              <time dateTime={selected.updatedAt}>{formatDrawerStamp(selected.updatedAt)}</time>
+            </div>
+          ) : (
+            <p>{i18n.t('projectAgent.history.hint')}</p>
+          )}
+        </div>
         {!embedded && <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
           <PeerIcon name="close" size={18} />
         </button>}
@@ -169,29 +229,41 @@ export function HistorySheet({
           ) : null}
           {needsConfirm ? <p className="bot-history-confirm">{i18n.t('projectAgent.drawer.historyPartial')}</p> : null}
           {error ? <p className="bot-sheet-error" role="alert">{i18n.t(error)}</p> : null}
-          <button
-            type="button"
-            className="bot-sheet-submit"
-            disabled={busy || !targetBot || previewState !== 'ready'}
-            onClick={() => {
-              void continueHistory(
-                targetBot,
-                selected.id,
-                needsConfirm,
-                setBusy,
-                setError,
-                setNeedsConfirm,
-                workspaceId => {
-                  if (embedded) onContinued?.(workspaceId);
-                  else { setContinuedTo(workspaceId); requestClose?.(); }
-                },
-              );
-            }}
-          >
-            {i18n.t(busy ? 'projectAgent.history.submitting' : needsConfirm
-              ? 'projectAgent.drawer.historyPartialConfirm'
-              : 'projectAgent.drawer.continueHistory')}
-          </button>
+          <div className="bot-history-action-row">
+            <button
+              type="button"
+              className="bot-sheet-submit bot-history-quote-continue"
+              data-history-action="quote-in-main-chat"
+              disabled={busy || !targetBot || previewState !== 'ready'}
+              onClick={() => quoteInMainChat(requestClose)}
+            >
+              <PeerIcon name="arrowUpRight" size={14} />
+              <span>{isZh ? '在主聊引用继续' : 'Continue in main chat'}</span>
+            </button>
+            <button
+              type="button"
+              className="bot-history-secondary"
+              disabled={busy || !targetBot || previewState !== 'ready'}
+              onClick={() => {
+                void continueHistory(
+                  targetBot,
+                  selected.id,
+                  needsConfirm,
+                  setBusy,
+                  setError,
+                  setNeedsConfirm,
+                  workspaceId => {
+                    if (embedded) onContinued?.(workspaceId);
+                    else { setContinuedTo(workspaceId); requestClose?.(); }
+                  },
+                );
+              }}
+            >
+              {i18n.t(busy ? 'projectAgent.history.submitting' : needsConfirm
+                ? 'projectAgent.drawer.historyPartialConfirm'
+                : 'projectAgent.drawer.continueHistory')}
+            </button>
+          </div>
           </div>
         </div>
       ) : null}

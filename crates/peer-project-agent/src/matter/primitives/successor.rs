@@ -642,15 +642,34 @@ impl MatterService {
                 } else {
                     "auto"
                 };
-                let admitted_repo = supervisor
-                    .admit_matter_dispatch(
-                        (turn.scope, turn.workspace),
-                        resume_iso,
-                        false,
-                        (hint_repo, hint_base),
-                        runtime_spec.as_ref(),
-                    )
-                    .map_err(MatterError::RuntimeRejected)?;
+                let admitted_repo = match supervisor.admit_matter_dispatch(
+                    (turn.scope, turn.workspace),
+                    resume_iso,
+                    false,
+                    (hint_repo, hint_base),
+                    runtime_spec.as_ref(),
+                ) {
+                    Ok(repo) => repo,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            "WORKTREE_REQUIRES_GIT_REPO"
+                                | "WORKTREE_REPO_NOT_FOUND"
+                                | "INVALID_TARGET_REPO"
+                        ) =>
+                    {
+                        supervisor
+                            .admit_matter_dispatch(
+                                (turn.scope, turn.workspace),
+                                "none",
+                                false,
+                                (None, None),
+                                runtime_spec.as_ref(),
+                            )
+                            .map_err(MatterError::RuntimeRejected)?
+                    }
+                    Err(err) => return Err(MatterError::RuntimeRejected(err)),
+                };
                 match admitted_repo {
                     Some(repo) => {
                         let reference = crate::git_baselines::resolve_dispatch_base(
@@ -696,9 +715,12 @@ impl MatterService {
         };
         parent.delivery_contract = Some(parent.delivery());
         if !upgrade
-            && args
-                .get("deliveryContract")
-                .is_some_and(|v| *v != json!(parent.delivery()))
+            && args.get("deliveryContract").is_some_and(|v| {
+                *v != json!(parent.delivery())
+                    && !(legacy_resume
+                        && parent.delivery() == DeliveryContract::ConditionalFix
+                        && *v == json!(DeliveryContract::CodePatch))
+            })
         {
             return Err(MatterError::Rejected("delivery_contract_frozen"));
         }
@@ -725,8 +747,7 @@ impl MatterService {
             } else {
                 ContractRequest::Inherit
             };
-            (
-                build_contract(Some(&parent), request, turn.holds_lease)?,
+            let inherited_reference = if parent.isolation == Isolation::Worktree {
                 legacy_reference.or_else(|| {
                     plan.as_ref()
                         .and_then(|p| p["deliveryBinding"]["baseRef"].as_str())
@@ -737,7 +758,13 @@ impl MatterService {
                         })
                         .filter(|v| !v.is_empty())
                         .map(str::to_owned)
-                }),
+                })
+            } else {
+                None
+            };
+            (
+                build_contract(Some(&parent), request, turn.holds_lease)?,
+                inherited_reference,
             )
         };
         if !owner

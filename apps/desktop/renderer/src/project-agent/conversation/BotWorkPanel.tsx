@@ -396,14 +396,34 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
           onQuickCancel={async row => {
             if (row.target.kind !== 'matter') return false;
             const matter = row.target.matter;
+            const pres = projection?.snapshot?.items.find(m => m.matterId === matter.matterId)?.presentation
+              ?? matter.presentation;
+            const useReconcileClose = pres?.phase === 'effect_unknown'
+              || Boolean(matter.legacyCompat)
+              || matter.status === 'waiting'
+              || matter.status === 'pending'
+              || (matter.status === 'delivered' && pres?.phase !== 'done');
             try {
-              const result = await clientApi.projectMatter(matterQuickCancelRequest({
-                workspaceId, matterId: matter.matterId, revision: matter.revision, briefRevision: matter.briefRevision,
-                reason: '', isZh: zh, operationId: crypto.randomUUID(),
-              }));
+              const result = useReconcileClose
+                ? await clientApi.projectMatter({
+                  method: 'force_close',
+                  workspaceId,
+                  matterId: matter.matterId,
+                  revision: matter.revision,
+                  ...(typeof matter.briefRevision === 'number' ? { briefRevision: matter.briefRevision } : {}),
+                  forceReason: zh ? '人工核对并关闭' : 'Reconciled and closed by user',
+                  reconcileUnknown: true,
+                  operationId: crypto.randomUUID(),
+                })
+                : await clientApi.projectMatter(matterQuickCancelRequest({
+                  workspaceId, matterId: matter.matterId, revision: matter.revision, briefRevision: matter.briefRevision,
+                  reason: '', isZh: zh, operationId: crypto.randomUUID(),
+                }));
               if (result.ok) {
-                setCancelNotice(zh ? `已取消 #${matter.number} 并移入历史` : `Cancelled #${matter.number} and moved it to history`);
-                await matters.reload();
+                setCancelNotice(useReconcileClose
+                  ? (zh ? `已核对并关闭 #${matter.number}` : `Reconciled and closed #${matter.number}`)
+                  : (zh ? `已取消 #${matter.number} 并移入历史` : `Cancelled #${matter.number} and moved it to history`));
+                await Promise.all([matters.reload(), projection?.refresh()]);
               }
               return result.ok;
             } catch { return false; }

@@ -87,9 +87,9 @@ function FollowUpProgress({ state, zh }: {
     : `Queued for retry (attempt ${state.attempts}/3 failed${countdown})`} · {reason}</strong>;
 }
 
-export function Finalization({ run, workspaceId, matterId, zh, presentation, refresh, onReply, onBusy, rerunQueued, disabled }: {
+export function Finalization({ run, workspaceId, matterId, zh, presentation, omitPresentationDetail = false, refresh, onReply, onBusy, rerunQueued, disabled }: {
   onReply?: (id: string) => void; onBusy?: (busy: boolean) => void; rerunQueued?: boolean; disabled?: boolean;
-  run: MatterRun; workspaceId: string; matterId: string; zh: boolean; presentation?: MatterPresentationV1; refresh?: () => void;
+  run: MatterRun; workspaceId: string; matterId: string; zh: boolean; presentation?: MatterPresentationV1; omitPresentationDetail?: boolean; refresh?: () => void;
 }) {
   const state = run.finalizationState;
   const wake = state?.kind === 'exhausted' ? state : state ? undefined : run.exhaustedWake;
@@ -103,10 +103,19 @@ export function Finalization({ run, workspaceId, matterId, zh, presentation, ref
   const [reading, setReading] = useState(false);
   const [report, setReport] = useState('');
   const [error, setError] = useState('');
-  const reason = verificationReason(run, zh, presentation);
+  const reason = omitPresentationDetail ? '' : verificationReason(run, zh, presentation);
   const valid = run.verificationV2?.delivery_validity === 'valid' || run.deliveryValidity === 'valid';
   const path = run.reportPath || (valid && run.sessionId ? `runs/${run.sessionId}/report.md` : undefined);
-  if (!state && !wake && !reason) return null;
+  const showSuperseded = state?.kind === 'superseded'
+    && !(presentation?.phase === 'cancelled' && !state.latestHostStatus && !state.latestFailureCode);
+  const hasStatusBlock = Boolean(
+    state?.kind === 'queued'
+    || state?.kind === 'running'
+    || state?.kind === 'completed'
+    || showSuperseded
+    || (notifying && !submitting),
+  );
+  if (!hasStatusBlock && !wake && !reason && !path) return null;
 
   async function retry() {
     if (!wake?.canRetry || notifying || rerunQueued || disabled) return;
@@ -152,7 +161,7 @@ export function Finalization({ run, workspaceId, matterId, zh, presentation, ref
       {state?.kind === 'queued' || state?.kind === 'running' ? <FollowUpProgress state={state} zh={zh} />
         : notifying && !submitting && <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}</strong>}
       {state?.kind === 'completed' && <><strong>{zh ? '主机器人已完成收尾' : 'Bot follow-up complete'}</strong><div className="projection-summary"><MarkdownMessage content={state.summary} /></div></>}
-      {state?.kind === 'superseded' && <strong>{zh ? '已有新执行接替' : 'Replaced by a new run'}
+      {showSuperseded && state?.kind === 'superseded' && <strong>{zh ? '已有新执行接替' : 'Replaced by a new run'}
         {state.latestFailureCode === 'coordination_binding_invalid' ? (zh ? ' · 最新执行异常：任务协调会话绑定异常' : ' · Invalid coordination conversation')
           : state.latestHostStatus === 'failed' ? (zh ? ' · 最新执行失败' : ' · Latest run failed') : null}</strong>}
     </div>

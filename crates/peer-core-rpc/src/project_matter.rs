@@ -436,6 +436,12 @@ fn dispatch(
                 if method == "force_close" && !force {
                     return Err(MatterError::Rejected("INVALID_INPUT"));
                 }
+                let reconcile_unknown = match params.get("reconcileUnknown") {
+                    Some(flag) => flag
+                        .as_bool()
+                        .ok_or(MatterError::Rejected("INVALID_INPUT"))?,
+                    None => false,
+                };
                 service.close_user(
                     host.supervisor(),
                     workspace,
@@ -446,6 +452,7 @@ fn dispatch(
                         summary: parse(&params["summary"])?,
                         force,
                         force_reason: parse(&params["forceReason"])?,
+                        reconcile_unknown,
                     },
                 )
             }

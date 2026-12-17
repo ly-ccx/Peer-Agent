@@ -78,7 +78,13 @@ pub fn execute(
         return Err(Error::Conflict);
     }
     let w = main.workspace;
-    let snap = k.read_bot_projection_snapshot(w, main.bot, main.logical, None, 512)?;
+    let snap = k.read_bot_projection_snapshot_with_options(
+        w,
+        main.bot,
+        main.logical,
+        None,
+        db::ProjectionSnapshotOptions::for_read_projection_v1(),
+    )?;
     if snap.generation as u64 != view.generation || snap.snapshot_seq as u64 != view.snapshot_seq {
         return Err(Error::Conflict);
     }

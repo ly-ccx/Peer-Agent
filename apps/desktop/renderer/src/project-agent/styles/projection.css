@@ -124,5 +124,23 @@ aside.projection-history {
   overflow: auto;
   overflow-wrap: anywhere;
 }
-.projection-history h3 { font-size: 15px; margin-block: 18px 10px; }
+.projection-archive-head {
+  display: flex;
+  align-items: center;
+  margin-block: 14px 4px;
+}
+.projection-archive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--ui-radius-pill);
+  background: var(--control-fill);
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.projection-history h3 { font-size: 15px; margin-block: 10px; }
 .projection-history p { line-height: 1.6; margin-block: 16px; white-space: pre-wrap; }

@@ -243,10 +243,25 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         history.display.en,
         "#58 review · Verification failed, receipt delivered"
     );
-    let legacy_delivered = direct.items.iter().find(|m| m.number == 1).unwrap();
+    // ADR 164 Wave D1: closed matters are bounded to DEFAULT_CLOSED_MATTER_WINDOW (30);
+    // #58..=#29 are in the initial window and #28..=#1 are reachable via archived cursor pagination.
+    assert_eq!(direct.items.len(), 30);
+    assert_eq!(direct.archived_total, Some(58));
+    assert_eq!(direct.has_more_archived, Some(true));
+    let legacy_delivered = direct.items.iter().find(|m| m.number == 57).unwrap();
     assert_eq!(legacy_delivered.semantic_code, "delivered");
-    assert_eq!(legacy_delivered.display.zh, "#1 review · 已交付");
-    assert_eq!(legacy_delivered.display.en, "#1 review · Delivered");
+    assert_eq!(legacy_delivered.display.zh, "#57 review · 已交付");
+    assert_eq!(legacy_delivered.display.en, "#57 review · Delivered");
+    let archived_cursor = peer_store::matter::v10::ArchivedMatterCursor::decode(
+        direct.next_archived_cursor.as_deref().unwrap(),
+    )
+    .unwrap();
+    let older = kernel
+        .read_archived_matters_page("w", "reviewer", &logical, Some(&archived_cursor), 50)
+        .unwrap();
+    assert_eq!(older.matters.len(), 28);
+    assert!(!older.has_more);
+    assert!(older.matters.iter().any(|m| m.number == 1));
     assert_eq!(history.verification.l1, GateState::Passed);
     assert_eq!(history.verification.l2, Some(ReviewState::Rejected));
     assert_eq!(

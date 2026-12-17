@@ -92,8 +92,10 @@ export function MatterDossier({
   const hasDossier = matterDossierVisible(matter);
   const diffCount = matter.diffSummary?.filesChanged ?? 0;
   const hasSpec = Boolean(matter.specArtifact?.relativePath);
+  const hasReport = Boolean(matter.latestReportArtifact?.relativePath);
   const isInPlace = matter.workspaceBinding === 'in_place';
   const isLegacyNoSpec = Boolean(matter.legacyCompat && !hasSpec);
+  const showReportTab = !(isLegacyNoSpec && !hasReport);
   const showSpecTab = !isLegacyNoSpec;
   const showDiffTab = !isInPlace && !(isLegacyNoSpec && diffCount === 0 && !matter.latestDiffArtifact);
   const defaultTab: DossierTab = dossier
@@ -127,6 +129,8 @@ export function MatterDossier({
       seen.current = 0;
       setEvents([]);
       setEventsError('');
+      setReportPath(undefined);
+      if (!dossier) setTab(defaultTab);
     }
     if (!hasDossier) return;
     let live = true;
@@ -160,9 +164,10 @@ export function MatterDossier({
   const terminal = lifecycle === 'done' || lifecycle === 'cancelled' || matter.status === 'delivered' || matter.status === 'cancelled';
 
   useEffect(() => {
-    if (tab === 'diff' && !showDiffTab) setTab(isLegacyNoSpec ? 'timeline' : 'report');
+    if (tab === 'diff' && !showDiffTab) setTab(isLegacyNoSpec || !showReportTab ? 'timeline' : 'report');
     else if (tab === 'spec' && !showSpecTab) setTab('timeline');
-  }, [tab, showDiffTab, showSpecTab, isLegacyNoSpec]);
+    else if (tab === 'report' && !showReportTab) setTab('timeline');
+  }, [tab, showDiffTab, showSpecTab, showReportTab, isLegacyNoSpec]);
 
   const dossierRoot = useRef<HTMLElement>(null);
   const focusedReply = useRef<typeof replyTarget>(undefined);
@@ -216,10 +221,10 @@ export function MatterDossier({
 
   return <section ref={dossierRoot} className="matter-frost-card matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
     <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '任务材料' : 'Matter materials'}>
-      <button type="button" role="tab" aria-selected={tab === 'report'} data-dossier-tab="report"
+      {showReportTab ? <button type="button" role="tab" aria-selected={tab === 'report'} data-dossier-tab="report"
         onClick={() => { setTab('report'); setReportPath(undefined); }}>
         <span>{isZh ? '报告' : 'Report'}</span>
-      </button>
+      </button> : null}
       {showSpecTab ? <button type="button" role="tab" aria-selected={tab === 'spec'} data-dossier-tab="spec"
         onClick={() => { setTab('spec'); setReportPath(undefined); }}>
         <span>{isZh ? '规格' : 'Spec'}</span>

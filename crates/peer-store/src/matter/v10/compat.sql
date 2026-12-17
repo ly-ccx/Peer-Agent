@@ -4,7 +4,7 @@ CREATE TEMP TABLE IF NOT EXISTS caller(bot TEXT);
 CREATE TEMP VIEW IF NOT EXISTS matter_documents AS
 SELECT m.*,coalesce(m.cancel_json->>'settling',0) AS cancel_settling,coalesce(m.brief_json->>'needsYou',0) AS needs_you,
        strftime('%Y-%m-%dT%H:%M:%fZ',m.changed_at/1000.0,'unixepoch') AS last_effective_change_at,
-       m.delivery_json->>'deliveredAt' AS delivered_at,
+       coalesce(m.delivery_json->>'deliveredAt', strftime('%Y-%m-%dT%H:%M:%fZ',m.changed_at/1000.0,'unixepoch')) AS delivered_at,
        m.waiting_json->>'$.source.kind' AS wake_source_kind,m.waiting_json->>'$.source.ref' AS wake_source_ref,
        json_set(m.brief_json,'$.matterId',m.matter_id,'$.workspaceId',m.scope,'$.number',m.number,
          '$.title',coalesce(v.title,m.brief_json->>'title'),'$.status',m.status,'$.revision',m.revision,

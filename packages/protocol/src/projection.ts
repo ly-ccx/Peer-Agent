@@ -315,6 +315,9 @@ export const isReadProjectionV1Response = shape({
   resetRequired: bool,
 }, {
   nextCursor: str,
+  archivedTotal: uint,
+  hasMoreArchived: bool,
+  nextArchivedCursor: str,
 });
 export type ReadProjectionV1Response = Infer<typeof isReadProjectionV1Response>;
 

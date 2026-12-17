@@ -1292,6 +1292,7 @@ fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
                 summary: None,
                 force: true,
                 force_reason: Some("  ".into()),
+                reconcile_unknown: false,
             },
         )
         .unwrap();

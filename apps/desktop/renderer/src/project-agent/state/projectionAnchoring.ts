@@ -214,13 +214,17 @@ export function filterRowsForProjection(
 export function isUnackedExceptionMatter(m: Matter): boolean {
   if (!m.resultId || m.finalization.status === 'no_reply') return false;
   if (m.timeline.status === 'acked') return false;
-  return (
+  if (m.finalization.status === 'superseded') return false;
+  if (m.presentation?.phase === 'cancelled') return false;
+  if (
     m.finalization.status === 'failed'
     || m.finalization.status === 'unknown'
     || m.timeline.status === 'dead_letter'
     || m.timeline.status === 'unknown'
-    || m.executionOutcome === 'unknown'
-  );
+  ) {
+    return true;
+  }
+  return m.executionOutcome === 'unknown' && m.presentation?.phase !== 'done';
 }
 
 function rowPrimaryId(row: BotConversationViewRow): string {

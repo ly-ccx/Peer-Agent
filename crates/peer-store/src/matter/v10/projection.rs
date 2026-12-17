@@ -1,8 +1,88 @@
 use super::*;
 use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
+
+pub const DEFAULT_CLOSED_MATTER_WINDOW: usize = 30;
+pub const DEFAULT_ATTEMPT_WINDOW: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedMatterCursor {
+    pub changed_at: i64,
+    pub number: i64,
+    pub matter_id: String,
+}
+
+impl ArchivedMatterCursor {
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", self.changed_at, self.number, self.matter_id)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self> {
+        let mut parts = raw.splitn(3, ':');
+        let changed_at = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(Error::Invalid)?;
+        let number = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or(Error::Invalid)?;
+        let matter_id = parts
+            .next()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        Ok(Self {
+            changed_at,
+            number,
+            matter_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectionSnapshotOptions {
+    pub closed_matter_limit: usize,
+    pub attempt_limit: usize,
+    pub mailbox_limit: usize,
+    pub activity_limit: usize,
+    pub acked_timeline_limit: usize,
+    /// When true, avoid shipping oversized `brief_json`/`resource_json`/`delivery_json`
+    /// blobs across SQLite -> Rust for projection summaries that only need `title` and
+    /// structured status columns.
+    pub compact_payloads: bool,
+}
+
+impl ProjectionSnapshotOptions {
+    pub fn for_limit(limit: usize) -> Self {
+        let n = limit.clamp(1, 512);
+        Self {
+            closed_matter_limit: DEFAULT_CLOSED_MATTER_WINDOW,
+            attempt_limit: DEFAULT_ATTEMPT_WINDOW,
+            mailbox_limit: n,
+            activity_limit: n,
+            acked_timeline_limit: n,
+            compact_payloads: false,
+        }
+    }
+
+    pub fn for_read_projection_v1() -> Self {
+        Self {
+            closed_matter_limit: DEFAULT_CLOSED_MATTER_WINDOW,
+            attempt_limit: DEFAULT_ATTEMPT_WINDOW,
+            mailbox_limit: 512,
+            activity_limit: 0,
+            acked_timeline_limit: 0,
+            compact_payloads: true,
+        }
+    }
+}
 
 trait Record: Sized {
     fn read(r: &rusqlite::Row) -> rusqlite::Result<Self>;
@@ -210,6 +290,24 @@ pub struct BotProjectionDbSnapshot {
     pub mailbox: Vec<MailRecord>,
     pub activities: Vec<ActivityRecord>,
     pub timeline: Vec<TimelineRecord>,
+    pub active_matter_count: usize,
+    pub archived_total: usize,
+    pub has_more_archived: bool,
+    pub next_archived_cursor: Option<ArchivedMatterCursor>,
+}
+
+pub struct ArchivedMattersPage {
+    pub generation: i64,
+    pub snapshot_seq: i64,
+    pub matters: Vec<MatterRecord>,
+    pub runs: Vec<RunRecord>,
+    pub results: Vec<ResultRecord>,
+    pub resources: Vec<ResourceRecord>,
+    pub views: Vec<ViewRecord>,
+    pub gates: Vec<GateRecord>,
+    pub mailbox: Vec<MailRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<ArchivedMatterCursor>,
 }
 
 #[derive(Debug)]
@@ -416,13 +514,34 @@ impl MatterKernelV10 {
         after: Option<i64>,
         limit: usize,
     ) -> Result<BotProjectionDbSnapshot> {
+        self.read_bot_projection_snapshot_with_options(
+            w,
+            b,
+            l,
+            after,
+            ProjectionSnapshotOptions::for_limit(limit),
+        )
+    }
+
+    pub fn read_bot_projection_snapshot_with_options(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        after: Option<i64>,
+        opts: ProjectionSnapshotOptions,
+    ) -> Result<BotProjectionDbSnapshot> {
         let tx = self.db.unchecked_transaction()?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
-        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w, b, l])? {
+        if !tx
+            .prepare(
+                "SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?",
+            )?
+            .exists(params![w, b, l])?
+        {
             return Err(Error::Fenced);
         }
         let s = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?;
-        let n = limit.clamp(1, 512);
         let quarantine_reasons = tx
             .prepare(
                 "SELECT 'legacy_unknown' WHERE EXISTS (
@@ -433,35 +552,655 @@ impl MatterKernelV10 {
             )?
             .query_map([w], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let segment_no = tx
+            .query_row(
+                "SELECT segment_no FROM conversation_segments WHERE logical_conversation_id=? AND state='active'",
+                [l],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        // Partition 1: 100% of active / unclosed / actionable Matters (NEVER truncated).
+        let active_ids = collect_active_matter_ids(&tx, w, b, l)?;
+        let active_matter_count = active_ids.len();
+
+        // Partition 2: Bounded window of fully closed terminal Matters ordered by
+        // (changed_at DESC, number DESC, matter_id DESC) using index `matter_lane`.
+        let closed_limit = opts.closed_matter_limit.min(512);
+        let (closed_ids, has_more_archived, next_archived_cursor) =
+            select_closed_matter_ids(&tx, w, b, &active_ids, None, closed_limit)?;
+
+        let terminal_total: usize = tx.query_row(
+            "SELECT count(*) FROM matters WHERE scope=?1 AND owner_bot_id=?2 AND status IN ('delivered','cancelled')",
+            params![w, b],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        let mut selected_ids: Vec<String> = Vec::with_capacity(active_ids.len() + closed_ids.len());
+        selected_ids.extend(active_ids.iter().cloned());
+        selected_ids.extend(closed_ids);
+
+        let hydrated = hydrate_selected_matters(
+            &tx,
+            w,
+            &selected_ids,
+            opts.mailbox_limit.min(512),
+            opts.activity_limit.min(512),
+            opts.compact_payloads,
+        )?;
+        let active_terminal_count = hydrated
+            .matters
+            .iter()
+            .filter(|m| {
+                active_ids.contains(&m.matter_id)
+                    && matches!(m.status.as_str(), "delivered" | "cancelled")
+            })
+            .count();
+        let archived_total = terminal_total.saturating_sub(active_terminal_count);
+
+        let attempts = load_bounded_attempts(&tx, l, opts.attempt_limit.clamp(1, 512))?;
+        let timeline = load_bounded_timeline(&tx, l, opts.acked_timeline_limit.min(512))?;
+
         Ok(BotProjectionDbSnapshot {
             generation: s.generation,
             snapshot_seq: s.projection_seq,
             writer_mode: s.mode,
             quarantine_reasons,
             reset_required: after.is_some_and(|a| a != s.projection_seq),
-            segment_no: tx.query_row("SELECT segment_no FROM conversation_segments WHERE logical_conversation_id=? AND state='active'", [l], |r| r.get(0)).optional()?,
-            matters: rows(&tx, "SELECT * FROM matters WHERE logical_conversation_id=? ORDER BY number", [l])?,
-            runs: rows(&tx, "SELECT r.* FROM matter_runs r JOIN matters USING(matter_id) WHERE logical_conversation_id=? ORDER
-            BY matter_id,started_at DESC,run_id", [l])?,
-            results: rows(&tx, "SELECT r.* FROM matter_results r JOIN matters USING(matter_id) WHERE logical_conversation_id=?
-            ORDER BY ended_at DESC,result_id", [l])?,
-            resources: rows(&tx, "SELECT x.* FROM run_resources x JOIN matter_runs USING(run_id) JOIN matters USING(matter_id) WHERE
-            logical_conversation_id=? ORDER BY run_id", [l])?,
-            views: rows(&tx, "SELECT x.* FROM matter_view_meta x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
-            ORDER BY matter_id", [l])?,
-            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE attempt_kind='foreground' AND logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
-            gates: rows(&tx, "SELECT g.* FROM decision_gates g JOIN matters USING(matter_id) WHERE logical_conversation_id=? AND
-            g.status IN ('open','answered') ORDER BY g.status DESC,g.updated_at DESC,gate_id", [l])?,
-            mailbox: rows(&tx, "SELECT x.* FROM worker_mailbox x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
-            ORDER BY x.created_at DESC,run_id,seq DESC LIMIT ?", params![l, n])?,
-            activities: rows(&tx, "SELECT x.* FROM matter_activities x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
-            AND NOT EXISTS(SELECT 1 FROM legacy_map a WHERE a.workspace_id=matters.scope AND a.kind='activity'
-            AND a.old_key=x.activity_id AND a.disposition='alias') ORDER BY x.created_at DESC,x.seq DESC,x.activity_id DESC LIMIT ?", params![l, n])?,
-            timeline: rows(&tx, "SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state!='acked' UNION ALL
-            SELECT * FROM (SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND
-            state='acked' ORDER BY seq DESC LIMIT ?2) ORDER BY seq", params![l, n])?,
+            segment_no,
+            matters: hydrated.matters,
+            runs: hydrated.runs,
+            results: hydrated.results,
+            resources: hydrated.resources,
+            views: hydrated.views,
+            attempts,
+            gates: hydrated.gates,
+            mailbox: hydrated.mailbox,
+            activities: hydrated.activities,
+            timeline,
+            active_matter_count,
+            archived_total,
+            has_more_archived,
+            next_archived_cursor,
         })
     }
+
+    /// Read-only deterministic cursor pagination over fully closed terminal Matters
+    /// (Partition 2), strictly excluding active/unclosed Partition 1 Matters.
+    pub fn read_archived_matters_page(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        after: Option<&ArchivedMatterCursor>,
+        limit: usize,
+    ) -> Result<ArchivedMattersPage> {
+        let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        if !tx
+            .prepare(
+                "SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?",
+            )?
+            .exists(params![w, b, l])?
+        {
+            return Err(Error::Fenced);
+        }
+        let s = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?;
+        let page_limit = limit.clamp(1, 100);
+        let active_ids = collect_active_matter_ids(&tx, w, b, l)?;
+        let (closed_ids, has_more, next_cursor) =
+            select_closed_matter_ids(&tx, w, b, &active_ids, after, page_limit)?;
+        let mut hydrated = hydrate_selected_matters(&tx, w, &closed_ids, 256, 0, true)?;
+        // Preserve deterministic descending archive order matching cursor progression.
+        let order: BTreeMap<&str, usize> = closed_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
+        hydrated.matters.sort_by_key(|m| {
+            order
+                .get(m.matter_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        Ok(ArchivedMattersPage {
+            generation: s.generation,
+            snapshot_seq: s.projection_seq,
+            matters: hydrated.matters,
+            runs: hydrated.runs,
+            results: hydrated.results,
+            resources: hydrated.resources,
+            views: hydrated.views,
+            gates: hydrated.gates,
+            mailbox: hydrated.mailbox,
+            has_more,
+            next_cursor,
+        })
+    }
+}
+
+struct HydratedMatters {
+    matters: Vec<MatterRecord>,
+    runs: Vec<RunRecord>,
+    results: Vec<ResultRecord>,
+    resources: Vec<ResourceRecord>,
+    views: Vec<ViewRecord>,
+    gates: Vec<GateRecord>,
+    mailbox: Vec<MailRecord>,
+    activities: Vec<ActivityRecord>,
+}
+
+fn verification_requires_active_partition(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if v.get("attentionFlags")
+        .and_then(Value::as_array)
+        .is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|f| f.as_str() == Some("uncommitted_worktree_changes"))
+        })
+    {
+        return true;
+    }
+    if let Some(wf) = v.get("worktreeFacts").and_then(Value::as_object) {
+        let dirty = wf.get("dirtyCount").and_then(Value::as_u64).unwrap_or(0);
+        let untracked = wf
+            .get("untrackedCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let unfinished = wf
+            .get("unfinishedGitOp")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let ahead = wf.get("aheadCommits").and_then(Value::as_u64).unwrap_or(0);
+        if dirty > 0 || untracked > 0 || unfinished || ahead > 0 {
+            return true;
+        }
+    }
+    if v.pointer("/deterministic_gate/state")
+        .and_then(Value::as_str)
+        == Some("blocked")
+        && v.pointer("/deterministic_gate/codes")
+            .and_then(Value::as_array)
+            .is_some_and(|codes| codes.iter().any(|c| c.as_str() == Some("dirty_worktree")))
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_active_matter_ids(
+    tx: &Connection,
+    w: &str,
+    b: &str,
+    l: &str,
+) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    let mut push_query = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
+        let mut stmt = tx.prepare(sql)?;
+        let iter = stmt.query_map(args, |r| r.get::<_, String>(0))?;
+        for row in iter {
+            ids.insert(row?);
+        }
+        Ok(())
+    };
+
+    // 1. Non-terminal Matter status via `matter_lane(scope, owner_bot_id, status, ...)`.
+    push_query(
+        "SELECT matter_id FROM matters
+          WHERE scope=?1 AND owner_bot_id=?2 AND status IN ('pending','in_progress','waiting')",
+        params![w, b],
+    )?;
+
+    // 2. Non-terminal Matter runs via `active_run(matter_id, state, ...)`.
+    push_query(
+        "SELECT DISTINCT r.matter_id
+           FROM matter_runs r
+           JOIN matters m ON m.matter_id=r.matter_id
+          WHERE r.state IN ('reserved','running','waiting','stopping','effect_unknown')
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b],
+    )?;
+
+    // 3. Open decision gates via partial index `decision_one_open`.
+    push_query(
+        "SELECT g.matter_id
+           FROM decision_gates g
+           JOIN matters m ON m.matter_id=g.matter_id
+          WHERE g.scope=?1 AND g.status='open'
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b],
+    )?;
+
+    // 4. Unresolved worker mailbox entries via `mail_due`.
+    push_query(
+        "SELECT DISTINCT x.matter_id
+           FROM worker_mailbox x
+           JOIN matters m ON m.matter_id=x.matter_id
+          WHERE x.state IN ('pending','leased','unknown')
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b],
+    )?;
+
+    // 5. Results explicitly needing user action via partial index `action_lane`.
+    push_query(
+        "SELECT DISTINCT r.matter_id
+           FROM matter_results r
+           JOIN matters m ON m.matter_id=r.matter_id
+          WHERE r.workspace_id=?1 AND r.needs_user_action_kind IS NOT NULL
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b],
+    )?;
+
+    // 6. Unresolved finalization failures.
+    push_query(
+        "SELECT DISTINCT r.matter_id
+           FROM finalization_failures f
+           JOIN matter_results r ON r.result_id=f.result_id
+           JOIN matters m ON m.matter_id=r.matter_id
+          WHERE r.workspace_id=?1 AND m.scope=?1 AND m.owner_bot_id=?2
+            AND r.finalization_status IN ('failed','unknown')",
+        params![w, b],
+    )?;
+
+    // 7. Unacked timeline outbox entries for results via partial index `timeline_unacked`.
+    push_query(
+        "SELECT DISTINCT r.matter_id
+           FROM timeline_outbox t
+           JOIN matter_results r ON r.result_id=t.entity_id
+           JOIN matters m ON m.matter_id=r.matter_id
+          WHERE t.target_logical_conversation_id=?3 AND t.state!='acked'
+            AND t.entity_kind='result'
+            AND r.timeline_delivery_status NOT IN ('none','acked')
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b, l],
+    )?;
+
+    // 8. Unresolved dispatch preparations.
+    push_query(
+        "SELECT DISTINCT d.matter_id
+           FROM dispatch_preparations d
+           JOIN matters m ON m.matter_id=d.matter_id
+          WHERE d.scope=?1 AND d.state IN ('unknown','blocked')
+            AND m.scope=?1 AND m.owner_bot_id=?2",
+        params![w, b],
+    )?;
+
+    // 9. Unresolved unknown control_operations linked to a Matter or its runs.
+    let unknown_subjects: Vec<String> = tx
+        .prepare(
+            "SELECT DISTINCT subject_id FROM control_operations
+              WHERE scope=?1 AND state='unknown' AND subject_id IS NOT NULL",
+        )?
+        .query_map([w], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !unknown_subjects.is_empty() {
+        let subjects_json = json!(unknown_subjects).to_string();
+        push_query(
+            "SELECT m.matter_id FROM matters m
+              WHERE m.scope=?1 AND m.owner_bot_id=?2
+                AND m.matter_id IN (SELECT value FROM json_each(?3))
+             UNION
+             SELECT DISTINCT r.matter_id FROM matter_runs r
+               JOIN matters m ON m.matter_id=r.matter_id
+              WHERE r.scope=?1 AND m.scope=?1 AND m.owner_bot_id=?2
+                AND (r.run_id IN (SELECT value FROM json_each(?3))
+                     OR r.session_id IN (SELECT value FROM json_each(?3)))",
+            params![w, b, subjects_json],
+        )?;
+    }
+
+    // 10. Results with non-terminal finalization, non-acked timeline delivery, or unclosed unknown outcome.
+    push_query(
+        "SELECT DISTINCT t.matter_id
+           FROM matter_results t
+           JOIN matters m ON m.matter_id=t.matter_id
+          WHERE t.workspace_id=?1 AND m.scope=?1 AND m.owner_bot_id=?2
+            AND (
+                (t.execution_outcome='unknown' AND m.status!='cancelled' AND t.finalization_status!='superseded')
+                OR t.finalization_status IN ('pending','running','failed','unknown')
+                OR t.timeline_delivery_status IN ('pending','dead_letter','unknown')
+                OR (t.finalization_status='completed' AND t.timeline_delivery_status!='acked')
+            )",
+        params![w, b],
+    )?;
+
+    // 11. Active managed worktree runs with uncommitted changes or pending ahead commits.
+    let mut wt_stmt = tx.prepare(
+        "SELECT r.matter_id, t.verification_json
+           FROM matter_runs r
+           JOIN matters m ON m.matter_id=r.matter_id
+           LEFT JOIN run_resources x ON x.run_id=r.run_id
+           JOIN matter_results t ON t.run_id=r.run_id
+          WHERE r.scope=?1
+            AND r.isolation='worktree'
+            AND m.scope=?1 AND m.owner_bot_id=?2
+            AND m.status!='cancelled'
+            AND (x.worktree_cleanup_state IS NULL
+                 OR x.worktree_cleanup_state IN ('live','claimed','blocked','unknown'))
+            AND t.finalization_status!='superseded'",
+    )?;
+    let wt_rows = wt_stmt.query_map(params![w, b], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in wt_rows {
+        let (matter_id, verification_json) = row?;
+        if !ids.contains(&matter_id) && verification_requires_active_partition(&verification_json) {
+            ids.insert(matter_id);
+        }
+    }
+
+    Ok(ids)
+}
+
+fn select_closed_matter_ids(
+    tx: &Connection,
+    w: &str,
+    b: &str,
+    active_ids: &BTreeSet<String>,
+    after: Option<&ArchivedMatterCursor>,
+    limit: usize,
+) -> Result<(Vec<String>, bool, Option<ArchivedMatterCursor>)> {
+    if limit == 0 {
+        let probe = select_closed_matter_ids(tx, w, b, active_ids, after, 1)?;
+        return Ok((Vec::new(), !probe.0.is_empty(), None));
+    }
+    let want = limit.saturating_add(1);
+    let mut candidates: Vec<(i64, i64, String)> = Vec::with_capacity(want * 2);
+    for status in ["delivered", "cancelled"] {
+        let mut collected_for_status = 0usize;
+        if let Some(cur) = after {
+            let mut stmt = tx.prepare(
+                "SELECT matter_id, changed_at, number
+                   FROM matters
+                  WHERE scope=?1 AND owner_bot_id=?2 AND status=?3 AND changed_at<=?4
+                  ORDER BY changed_at DESC, number DESC",
+            )?;
+            let mut rows = stmt.query(params![w, b, status, cur.changed_at])?;
+            while let Some(row) = rows.next()? {
+                let matter_id: String = row.get(0)?;
+                let changed_at: i64 = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                let strictly_before = (changed_at, number, matter_id.as_str())
+                    < (cur.changed_at, cur.number, cur.matter_id.as_str());
+                if !strictly_before || active_ids.contains(&matter_id) {
+                    continue;
+                }
+                candidates.push((changed_at, number, matter_id));
+                collected_for_status += 1;
+                if collected_for_status >= want {
+                    break;
+                }
+            }
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT matter_id, changed_at, number
+                   FROM matters
+                  WHERE scope=?1 AND owner_bot_id=?2 AND status=?3
+                  ORDER BY changed_at DESC, number DESC",
+            )?;
+            let mut rows = stmt.query(params![w, b, status])?;
+            while let Some(row) = rows.next()? {
+                let matter_id: String = row.get(0)?;
+                let changed_at: i64 = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                if active_ids.contains(&matter_id) {
+                    continue;
+                }
+                candidates.push((changed_at, number, matter_id));
+                collected_for_status += 1;
+                if collected_for_status >= want {
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        (Reverse(a.0), Reverse(a.1), Reverse(&a.2)).cmp(&(
+            Reverse(b.0),
+            Reverse(b.1),
+            Reverse(&b.2),
+        ))
+    });
+    let has_more = candidates.len() > limit;
+    candidates.truncate(limit);
+    let next_cursor = if has_more {
+        candidates
+            .last()
+            .map(|(changed_at, number, matter_id)| ArchivedMatterCursor {
+                changed_at: *changed_at,
+                number: *number,
+                matter_id: matter_id.clone(),
+            })
+    } else {
+        None
+    };
+    let ids = candidates.into_iter().map(|(_, _, id)| id).collect();
+    Ok((ids, has_more, next_cursor))
+}
+
+fn hydrate_selected_matters(
+    tx: &Connection,
+    w: &str,
+    selected_ids: &[String],
+    mailbox_limit: usize,
+    activity_limit: usize,
+    compact_payloads: bool,
+) -> Result<HydratedMatters> {
+    if selected_ids.is_empty() {
+        return Ok(HydratedMatters {
+            matters: Vec::new(),
+            runs: Vec::new(),
+            results: Vec::new(),
+            resources: Vec::new(),
+            views: Vec::new(),
+            gates: Vec::new(),
+            mailbox: Vec::new(),
+            activities: Vec::new(),
+        });
+    }
+    let ids_json = json!(selected_ids).to_string();
+    let matters = if compact_payloads {
+        rows(
+            tx,
+            "SELECT m.matter_id, m.scope, m.owner_bot_id, m.logical_conversation_id, m.number,
+                    m.brief_revision,
+                    CASE WHEN length(trim(coalesce(v.title, ''))) > 0 THEN '{}'
+                         ELSE json_object('title', m.brief_json->>'title') END AS brief_json,
+                    m.status, m.delivery_contract, m.retry_total, m.retry_idle, m.revision,
+                    m.changed_at, m.created_at, m.activity_seq,
+                    NULL AS waiting_json, NULL AS delivery_json, NULL AS cancel_json, m.active_run_id
+               FROM matters m
+               LEFT JOIN matter_view_meta v ON v.matter_id=m.matter_id
+              WHERE m.matter_id IN (SELECT value FROM json_each(?1))
+              ORDER BY m.number",
+            [&ids_json],
+        )?
+    } else {
+        rows(
+            tx,
+            "SELECT * FROM matters WHERE matter_id IN (SELECT value FROM json_each(?1)) ORDER BY number",
+            [&ids_json],
+        )?
+    };
+    let runs = rows(
+        tx,
+        "SELECT * FROM matter_runs WHERE matter_id IN (SELECT value FROM json_each(?1)) ORDER BY matter_id, started_at DESC, run_id",
+        [&ids_json],
+    )?;
+    let results = rows(
+        tx,
+        "SELECT * FROM matter_results WHERE workspace_id=?1 AND matter_id IN (SELECT value FROM json_each(?2)) ORDER BY ended_at DESC, result_id",
+        params![w, &ids_json],
+    )?;
+    let resources = if compact_payloads {
+        rows(
+            tx,
+            "SELECT x.run_id, x.resource_revision, x.worktree_cleanup_state, x.receipt_ref,
+                    '{}' AS resource_json
+               FROM run_resources x
+               JOIN matter_runs r ON r.run_id=x.run_id
+              WHERE r.matter_id IN (SELECT value FROM json_each(?1))
+              ORDER BY x.run_id",
+            [&ids_json],
+        )?
+    } else {
+        rows(
+            tx,
+            "SELECT x.* FROM run_resources x JOIN matter_runs r ON r.run_id=x.run_id WHERE r.matter_id IN (SELECT value FROM json_each(?1)) ORDER BY x.run_id",
+            [&ids_json],
+        )?
+    };
+    let views = rows(
+        tx,
+        "SELECT * FROM matter_view_meta WHERE matter_id IN (SELECT value FROM json_each(?1)) ORDER BY matter_id",
+        [&ids_json],
+    )?;
+    let gates = rows(
+        tx,
+        "SELECT * FROM decision_gates WHERE scope=?1 AND matter_id IN (SELECT value FROM json_each(?2)) AND status IN ('open','answered') ORDER BY status DESC, updated_at DESC, gate_id",
+        params![w, &ids_json],
+    )?;
+    let mailbox = if mailbox_limit > 0 {
+        rows(
+            tx,
+            "SELECT x.* FROM matter_runs r JOIN worker_mailbox x ON x.run_id=r.run_id WHERE r.matter_id IN (SELECT value FROM json_each(?1)) ORDER BY x.created_at DESC, x.run_id, x.seq DESC LIMIT ?2",
+            params![&ids_json, mailbox_limit],
+        )?
+    } else {
+        Vec::new()
+    };
+    let activities = if activity_limit > 0 {
+        rows(
+            tx,
+            "SELECT x.* FROM matter_activities x JOIN matters m ON m.matter_id=x.matter_id
+              WHERE x.matter_id IN (SELECT value FROM json_each(?1))
+                AND NOT EXISTS(SELECT 1 FROM legacy_map a WHERE a.workspace_id=m.scope AND a.kind='activity'
+                AND a.old_key=x.activity_id AND a.disposition='alias')
+              ORDER BY x.created_at DESC, x.seq DESC, x.activity_id DESC LIMIT ?2",
+            params![&ids_json, activity_limit],
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok(HydratedMatters {
+        matters,
+        runs,
+        results,
+        resources,
+        views,
+        gates,
+        mailbox,
+        activities,
+    })
+}
+
+fn load_bounded_attempts(
+    tx: &Connection,
+    l: &str,
+    terminal_window: usize,
+) -> Result<Vec<AttemptRecord>> {
+    let mut by_id: BTreeMap<String, AttemptRecord> = BTreeMap::new();
+
+    // 1. All active / unsettled / effect_unknown foreground attempts via `input_due`.
+    for row in rows::<AttemptRecord>(
+        tx,
+        "SELECT * FROM turn_attempts
+          WHERE state IN ('queued','preparing','running','parked','suspended','waiting_children','effect_unknown')
+            AND logical_conversation_id=?1 AND attempt_kind='foreground'",
+        [l],
+    )? {
+        by_id.insert(row.attempt_id.clone(), row);
+    }
+
+    // 2. All un-superseded retryable failures so retry cards are never dropped.
+    for row in rows::<AttemptRecord>(
+        tx,
+        "SELECT * FROM turn_attempts
+          WHERE state='failed' AND logical_conversation_id=?1 AND attempt_kind='foreground'
+            AND retryable=1 AND superseded_by_attempt_id IS NULL",
+        [l],
+    )? {
+        by_id.insert(row.attempt_id.clone(), row);
+    }
+
+    // 3. Recent terminal foreground attempts bounded by `terminal_window` using `input_due`.
+    let mut recent_terminal: Vec<AttemptRecord> = Vec::new();
+    for state in ["answered", "failed", "cancelled"] {
+        let batch = rows::<AttemptRecord>(
+            tx,
+            "SELECT * FROM turn_attempts
+              WHERE state=?1 AND logical_conversation_id=?2 AND attempt_kind='foreground'
+              ORDER BY created_at DESC, attempt_id DESC LIMIT ?3",
+            params![state, l, terminal_window],
+        )?;
+        recent_terminal.extend(batch);
+    }
+    recent_terminal.sort_by(|a, b| {
+        (Reverse(a.created_at), a.attempt_id.as_str())
+            .cmp(&(Reverse(b.created_at), b.attempt_id.as_str()))
+    });
+    let mut kept_terminal = 0usize;
+    for row in recent_terminal {
+        if by_id.contains_key(&row.attempt_id) {
+            continue;
+        }
+        if kept_terminal >= terminal_window {
+            break;
+        }
+        kept_terminal += 1;
+        by_id.insert(row.attempt_id.clone(), row);
+    }
+
+    // 4. Hydrate any `superseded_by_attempt_id` targets referenced by kept attempts so
+    // replacement_state resolution never misses its successor.
+    let missing_replacements: Vec<String> = by_id
+        .values()
+        .filter_map(|a| a.superseded_by_attempt_id.as_ref())
+        .filter(|id| !by_id.contains_key(id.as_str()))
+        .cloned()
+        .collect();
+    if !missing_replacements.is_empty() {
+        let repl_json = json!(missing_replacements).to_string();
+        for row in rows::<AttemptRecord>(
+            tx,
+            "SELECT * FROM turn_attempts WHERE attempt_id IN (SELECT value FROM json_each(?1))",
+            [&repl_json],
+        )? {
+            by_id.insert(row.attempt_id.clone(), row);
+        }
+    }
+
+    let mut out: Vec<AttemptRecord> = by_id.into_values().collect();
+    out.sort_by(|a, b| {
+        (Reverse(a.created_at), a.attempt_id.as_str())
+            .cmp(&(Reverse(b.created_at), b.attempt_id.as_str()))
+    });
+    Ok(out)
+}
+
+fn load_bounded_timeline(
+    tx: &Connection,
+    l: &str,
+    acked_limit: usize,
+) -> Result<Vec<TimelineRecord>> {
+    if acked_limit == 0 {
+        return rows(
+            tx,
+            "SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state!='acked' ORDER BY seq",
+            [l],
+        );
+    }
+    rows(
+        tx,
+        "SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state!='acked'
+         UNION ALL
+         SELECT * FROM (SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state='acked' ORDER BY seq DESC LIMIT ?2)
+         ORDER BY seq",
+        params![l, acked_limit],
+    )
 }
 #[derive(Debug, Default)]
 pub struct LogicalTimelinePage {

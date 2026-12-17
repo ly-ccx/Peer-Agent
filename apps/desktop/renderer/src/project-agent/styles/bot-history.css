@@ -20,6 +20,21 @@
 .bot-history-sheet .bot-sheet-head > div { min-width: 0; }
 .bot-history-sheet .bot-sheet-head h2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 1.125rem; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .bot-history-sheet .bot-sheet-head p { margin: 6px 0 0; font-size: .75rem; color: var(--graphite-soft); line-height: 1.5; }
+.bot-history-archive-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.bot-history-archive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: var(--ui-radius-pill);
+  background: var(--control-fill);
+  color: var(--graphite-soft);
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.bot-history-archive-meta time { font-size: .75rem; color: var(--graphite-soft); font-variant-numeric: tabular-nums; }
 .bot-history-sheet .bot-sheet-close { display: grid; place-items: center; flex-shrink: 0; width: 30px; height: 30px; padding: 0; border-radius: var(--ui-radius-circle); }
 .bot-history-sheet .bot-sheet-close:hover { background: var(--control-fill-hover); }
 .bot-history-browser { display: flex; flex: 1; min-height: 0; flex-direction: column; }
@@ -61,8 +76,12 @@
 .bot-history-sheet .bot-history-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 240px); align-items: center; gap: 12px; margin: 0 0 12px; font-size: .75rem; color: var(--graphite-soft); }
 .bot-history-sheet .bot-history-pick .pa-dropdown-trigger { width: 100%; }
 .bot-history-sheet .bot-history-confirm { margin-bottom: 10px; font-size: .75rem; line-height: 1.6; }
-.bot-history-sheet .bot-sheet-submit { display: inline-flex; align-items: center; min-height: 34px; margin: 0; padding: 7px 12px; border-radius: var(--ui-radius-control); font-size: .8125rem; background: var(--graphite-base); color: var(--paper-sheet); }
+.bot-history-action-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bot-history-sheet .bot-sheet-submit { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; margin: 0; padding: 7px 12px; border: 0; border-radius: var(--ui-radius-control); font-size: .8125rem; background: var(--graphite-base); color: var(--paper-sheet); cursor: pointer; }
 .bot-history-sheet .bot-sheet-submit:hover:not(:disabled) { background: var(--graphite-base-hover); }
+.bot-history-sheet .bot-history-secondary { display: inline-flex; align-items: center; min-height: 34px; margin: 0; padding: 7px 12px; border: 0; border-radius: var(--ui-radius-control); font: inherit; font-size: .8125rem; background: var(--control-fill); color: var(--graphite-base); cursor: pointer; }
+.bot-history-sheet .bot-history-secondary:hover:not(:disabled) { background: var(--control-fill-hover); }
+.bot-history-sheet .bot-history-secondary:disabled { opacity: .45; cursor: default; }
 .bot-history-sheet .bot-sheet-error { margin-bottom: 10px; font-size: .75rem; }
 @supports (corner-shape: superellipse(1.4)) {
   .bot-history-sheet.bot-sheet { corner-shape: var(--surface-corner); }
