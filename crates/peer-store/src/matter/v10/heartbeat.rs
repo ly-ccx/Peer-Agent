@@ -31,6 +31,20 @@ impl WorkspaceHeartbeat {
         })
     }
 
+    /// Idle lease renewal alone does not prove that terminal worktrees are clean.
+    pub fn needs_matter_maintenance(&mut self, workspace: &str, bot: &str) -> Result<bool> {
+        self.identity.check_current().map_err(|_| Error::Fenced)?;
+        // Pin the same snapshot for data_version and the resource query. A
+        // changed database or another logical owner still gets the full check.
+        let tx = self.kernel.db.transaction()?;
+        let proven = self.idle.contains(&(workspace.to_owned(), bot.to_owned()))
+            && tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? == self.version;
+        let needed = needs_maintenance(&tx, workspace, proven.then_some(bot))?;
+        self.identity.check_current().map_err(|_| Error::Fenced)?;
+        tx.commit()?;
+        Ok(needed)
+    }
+
     pub fn renew_idle(
         &mut self,
         home: &Path,
@@ -101,10 +115,20 @@ impl WorkspaceHeartbeat {
 impl MatterKernelV10 {
     /// Include terminal Matters with outstanding recovery or worktree cleanup.
     pub fn needs_matter_maintenance(&self, workspace: &str) -> Result<bool> {
-        Ok(self.db.prepare_cached(concat!("SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
+        needs_maintenance(&self.db, workspace, None)
+    }
+}
+
+fn needs_maintenance(
+    db: &rusqlite::Connection,
+    workspace: &str,
+    idle_bot: Option<&str>,
+) -> Result<bool> {
+    Ok(db.prepare_cached(concat!(
+        "SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
             EXISTS (SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id) WHERE scope=?1 AND
                 (x.worktree_cleanup_state IN ('live','claimed','blocked') OR
                  (x.worktree_cleanup_state='unknown' AND r.isolation='worktree')))
-            OR NOT (",include_str!("idle.sql"),"))"))?.exists([workspace])?)
-    }
+            OR CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",include_str!("idle.sql"),") END)"
+    ))?.exists(params![workspace,idle_bot])?)
 }

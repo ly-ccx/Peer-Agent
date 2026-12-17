@@ -281,6 +281,15 @@ fn scrub_log(
 }
 
 /// Retry durable local-user requests even when passive learning is disabled.
+pub(crate) fn has_due_work(home: &Path, ws: &str) -> Result<bool, ProjectError> {
+    use peer_store::memory_governance::MemoryGovernance;
+    let scope = bot_memory_scope(home, ws)?;
+    Ok(!MemoryGovernance::pending_purges(home, &scope)
+        .map_err(err)?
+        .is_empty()
+        || MemoryGovernance::requires_purge_compaction(home, &scope).map_err(err)?)
+}
+
 pub(crate) fn resume(
     home: &Path,
     project: &Path,
