@@ -1,11 +1,13 @@
 import { useState } from 'react';
+import type { MatterPresentationV1 } from '@peer-agent/protocol';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { deterministicGateBlockedCode, formatDeterministicGateFact, formatDrawerSessionStatus } from '../state/drawerState';
-import { isActiveMatterStatus, matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
+import { isActiveMatterStatus, matterDisplayKey, matterPresentation, presentationPhaseToDisplay, type MatterDisplayState } from '../state/matterDisplayState';
 import { canQuickCancelMatter } from '../matter/collaboration';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
+import { formatDuration } from '../state/taskExecutionDuration';
 
 const paths: Record<WorkPanelStatus, React.ReactNode> = {
   attention: <><path d="M8 5.2v3.2" /><circle cx="8" cy="10.8" r=".7" fill="currentColor" stroke="none" /></>,
@@ -41,12 +43,39 @@ export function workPanelStatusKey(row: Pick<WorkPanelRow, 'status' | 'matterNum
   return row.matterNumber !== undefined ? matterDisplayKey(matterState(row.status)) : sessionStatusKey[row.status];
 }
 
-export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen, onQuickCancel }: {
+function resolveRowDuration(
+  row: WorkPanelRow,
+  presentation: MatterPresentationV1 | undefined,
+  active: boolean,
+  now: number,
+  locale: string,
+): string | null {
+  const session = row.session ?? (row.target.kind === 'matter' ? row.target.workSessions?.[0] : undefined);
+  if (active) {
+    const startIso = session?.startedAt ?? session?.spawnedAt;
+    const startMs = startIso ? Date.parse(startIso) : Number.NaN;
+    if (Number.isFinite(startMs) && now >= startMs) {
+      return formatDuration(Math.max(1, now - startMs), locale);
+    }
+  }
+  if (presentation?.durationMs && presentation.durationMs > 0) {
+    return formatDuration(presentation.durationMs, locale);
+  }
+  const startMs = session?.startedAt ? Date.parse(session.startedAt) : Number.NaN;
+  const endMs = session?.endedAt ? Date.parse(session.endedAt) : Number.NaN;
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+    return formatDuration(endMs - startMs, locale);
+  }
+  return null;
+}
+
+export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, presentation, i18n, onOpen, onQuickCancel }: {
   row: WorkPanelRow;
   now: number;
   selected?: boolean;
   unread?: boolean;
   absoluteTime?: boolean;
+  presentation?: MatterPresentationV1;
   i18n: I18nRuntime;
   onOpen: (row: WorkPanelRow) => void;
   onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
@@ -58,32 +87,53 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   const signal = row.status === 'attention' || !unread ? null
     : i18n.t(row.status === 'failed' ? 'projectAgent.workPanel.unreadFailure' : 'projectAgent.workPanel.unreadProgress');
   const isMatter = row.matterNumber !== undefined;
+  const authoritative = presentation
+    ?? (row.target.kind === 'matter'
+      ? (row.target.matter.presentation ?? row.target.workSessions?.[0]?.presentation)
+      : row.session?.presentation)
+    ?? undefined;
   const presented = isMatter && row.target.kind === 'matter'
-    ? matterPresentation(row.target.workSessions?.length
-      ? { ...row.target.matter, workSessions: row.target.workSessions }
-      : row.target.matter)
+    ? matterPresentation({
+      ...(row.target.workSessions?.length
+        ? { ...row.target.matter, workSessions: row.target.workSessions }
+        : row.target.matter),
+      ...(authoritative ? { presentation: authoritative } : {}),
+    })
     : null;
-  const matterBlockedSession = isMatter && row.target.kind === 'matter'
+  const matterBlockedSession = !authoritative && isMatter && row.target.kind === 'matter'
     ? row.target.workSessions?.find(session => Boolean(deterministicGateBlockedCode(session.verificationV2)))
     : undefined;
-  const blockedCode = isMatter
-    ? (presented?.display === 'verification_failed' || row.status === 'verification_failed'
-        ? deterministicGateBlockedCode((matterBlockedSession ?? row.session)?.verificationV2)
-        : undefined)
-    : (row.session && row.status !== 'delivered' && row.status !== 'cancelled'
-        ? deterministicGateBlockedCode(row.session.verificationV2)
-        : undefined);
-  const blockedTone = blockedCode ? (blockedCode === 'invalid_report' ? 'danger' : 'warn') : undefined;
-  const matterStatus = blockedCode
-    ? formatDeterministicGateFact(blockedCode, isZh)
-    : presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
-  const matterHint = blockedCode ? '' : presented?.hintKey ? i18n.t(presented.hintKey) : '';
-  const dotStatus = presented?.display ?? row.status;
-  const dotActive = isActiveMatterStatus(dotStatus, presented?.reviewPhase);
+  const blockedCode = authoritative
+    ? undefined
+    : isMatter
+      ? (presented?.display === 'verification_failed' || row.status === 'verification_failed'
+          ? deterministicGateBlockedCode((matterBlockedSession ?? row.session)?.verificationV2)
+          : undefined)
+      : (row.session && row.status !== 'delivered' && row.status !== 'cancelled'
+          ? deterministicGateBlockedCode(row.session.verificationV2)
+          : undefined);
+  const tone = authoritative
+    ? authoritative.tone
+    : blockedCode ? (blockedCode === 'invalid_report' ? 'danger' : 'warn') : undefined;
+  const matterStatus = authoritative
+    ? authoritative.badgeLabel[isZh ? 'zh' : 'en']
+    : blockedCode
+      ? formatDeterministicGateFact(blockedCode, isZh)
+      : presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
+  const matterHint = authoritative || blockedCode ? '' : presented?.hintKey ? i18n.t(presented.hintKey) : '';
+  const dotStatus = authoritative
+    ? presentationPhaseToDisplay(authoritative.phase)
+    : presented?.display ?? row.status;
+  const dotActive = authoritative
+    ? (authoritative.phase === 'running' || authoritative.phase === 'settling')
+    : isActiveMatterStatus(dotStatus, presented?.reviewPhase);
+  const durationText = isMatter
+    ? resolveRowDuration(row, authoritative, dotActive, now, i18n.locale)
+    : null;
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;
-  const context = [title, isMatter ? matterStatus : detail, matterHint].filter(Boolean);
+  const context = [title, isMatter ? matterStatus : detail, matterHint, durationText].filter(Boolean);
   const rowLabel = [...context, signal, stamp].filter(Boolean).join(' · ');
   const tooltip = (row.session && !context.includes(detail) ? [...context, detail] : context).join('\n');
   const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter' && canQuickCancelMatter(row.target.matter);
@@ -93,15 +143,17 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} /><span className="bot-work-panel-row-title-text">{title}</span></span>
-    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-tone={blockedTone} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
-      {matterHint || matterStatus}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
+    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-tone={tone} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
+      <span>{matterHint || matterStatus}</span>
+      {durationText ? <span className="bot-work-matter-duration">{durationText}</span> : null}
+      <PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
   </>;
   if (quickCancel && row.matterNumber !== undefined) {
     return <div className="bot-work-panel-row bot-work-matter-row"
-      data-matter-row={row.matterId} data-status={row.status} data-tone={blockedTone} aria-current={selected ? 'true' : undefined}>
+      data-matter-row={row.matterId} data-status={dotStatus} data-tone={tone} aria-current={selected ? 'true' : undefined}>
       <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
         aria-label={rowLabel} title={tooltip}
         onClick={() => onOpen(row)}>{body}</button>
@@ -110,7 +162,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   }
   return <button type="button" className="bot-work-panel-row"
     data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
-    data-status={row.status} data-tone={blockedTone} aria-current={selected ? 'true' : undefined}
+    data-status={dotStatus} data-tone={tone} aria-current={selected ? 'true' : undefined}
     aria-label={rowLabel} title={tooltip}
     onClick={() => onOpen(row)}>{body}</button>;
 }

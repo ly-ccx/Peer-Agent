@@ -1,6 +1,10 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
-import { WORK_SESSION_STATUSES, type MatterGit } from '@peer-agent/protocol';
+import {
+  WORK_SESSION_STATUSES,
+  type MatterGit,
+  type MatterPresentationV1,
+} from '@peer-agent/protocol';
 import {
   deterministicGateBlockedCode,
   formatDeterministicGateFact,
@@ -10,7 +14,20 @@ import {
   type TaskStatusFacts,
 } from './drawerState.ts';
 
-type WorkerTone = 'warn' | 'danger' | 'active' | 'good' | 'queued' | 'muted' | 'waiting';
+export type WorkerTone = 'warn' | 'danger' | 'active' | 'good' | 'queued' | 'muted' | 'waiting';
+
+export function workerStatusFromPresentation(
+  presentation: MatterPresentationV1,
+  isZh: boolean,
+): { readonly text: string; readonly tone: WorkerTone } {
+  const tone: WorkerTone = presentation.tone === 'neutral'
+    ? (presentation.phase === 'queued' ? 'queued' : 'muted')
+    : presentation.tone;
+  return {
+    text: presentation.badgeLabel[isZh ? 'zh' : 'en'],
+    tone,
+  };
+}
 
 export function workerStatus(
   task: TaskStatusFacts,
@@ -18,6 +35,10 @@ export function workerStatus(
   matterGit?: MatterGit | null,
 ): { readonly text: string; readonly tone: WorkerTone } {
   const isZh = Boolean(i18n.locale?.startsWith('zh'));
+  // ADR 164 §5.2: Authoritative backend MatterPresentationV1 wins over all local status guessing.
+  if (task.presentation) {
+    return workerStatusFromPresentation(task.presentation, isZh);
+  }
   const { status, followUp } = task;
   const blockedCode = status !== 'accepted' && status !== 'cancelled' && status !== 'superseded'
     ? deterministicGateBlockedCode(task.verificationV2, matterGit)

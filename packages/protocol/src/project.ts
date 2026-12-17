@@ -563,6 +563,7 @@ export interface BotListSession {
   readonly runAvailable?: boolean;
   readonly startedAt?: string;
   readonly endedAt?: string;
+  readonly presentation?: import('./projection.ts').MatterPresentationV1;
   readonly sessionId?: string;
   readonly title?: string;
   readonly status: WorkSessionStatus;

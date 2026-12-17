@@ -426,20 +426,26 @@ function TaskWorkspace({
   }
 
   const verificationV2 = matterRun?.verificationV2 ?? session.verificationV2;
-  const blockedCode = deterministicGateBlockedCode(verificationV2, matterRun?.git);
-  const reportCompleted = isAwaitingBotReport(session) && hasCompletedReport(session, matterRun) && !blockedCode;
-  const statusLabel = reportCompleted
-    ? i18n.t('projectAgent.chat.work.reported')
-    : formatDrawerSessionStatus(session, i18n, undefined, parentActive, verificationV2, matterRun?.git);
+  const blockedCode = session.presentation ? undefined : deterministicGateBlockedCode(verificationV2, matterRun?.git);
+  const reportCompleted = !session.presentation && isAwaitingBotReport(session) && hasCompletedReport(session, matterRun) && !blockedCode;
+  const statusLabel = session.presentation
+    ? session.presentation.badgeLabel[isZh ? 'zh' : 'en']
+    : reportCompleted
+      ? i18n.t('projectAgent.chat.work.reported')
+      : formatDrawerSessionStatus(session, i18n, undefined, parentActive, verificationV2, matterRun?.git);
   const followUp = session.followUp;
-  const ended = reportCompleted || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status));
-  const tone = pendingApproval || followUp?.owner === 'user' || (Boolean(blockedCode) && blockedCode !== 'invalid_report')
-    ? 'warn'
-    : isVerificationFailed(session) || session.status === 'failed'
-      ? 'danger'
-      : ended
-        ? (reportCompleted || session.status === 'accepted' ? 'good' : 'muted')
-        : 'azure';
+  const ended = session.presentation
+    ? ['done', 'failed', 'cancelled'].includes(session.presentation.phase)
+    : reportCompleted || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status));
+  const tone = session.presentation
+    ? (session.presentation.tone === 'active' ? 'azure' : session.presentation.tone === 'neutral' ? 'muted' : session.presentation.tone)
+    : pendingApproval || followUp?.owner === 'user' || (Boolean(blockedCode) && blockedCode !== 'invalid_report')
+      ? 'warn'
+      : isVerificationFailed(session) || session.status === 'failed'
+        ? 'danger'
+        : ended
+          ? (reportCompleted || session.status === 'accepted' ? 'good' : 'muted')
+          : 'azure';
   const verifying = isActivelyVerifying(session);
   const spinning = !ended && tone === 'azure' && isTaskStatusSpinning(session);
   const cancelState = cancellation?.states[`${workspaceId}:${sessionId}`];
@@ -492,6 +498,7 @@ function TaskWorkspace({
         <TaskBranchLineage
           binding={session.deliveryBinding ?? matterRun?.deliveryBinding}
           matterGit={matterRun?.git}
+          workspaceBinding={session.workspaceBinding}
           workspacePath={workspacePath}
           i18n={i18n}
           onOpen={() => onOpenInspectorTab('coordination')}
@@ -627,7 +634,7 @@ function TaskWorkspace({
         {running && session.workerPhase ? <WorkerProgress conversationId={session.conversationId} value={session.workerPhase} zh={isZh} /> : null}
         {matterId && matterRun ? <Finalization
           key={JSON.stringify([matterId, matterRun.sessionId, matterRun.followUpEpoch, matterRun.resultRevision])}
-          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} refresh={onRefreshMatter} onReply={onReply}
+          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} presentation={session.presentation} refresh={onRefreshMatter} onReply={onReply}
         /> : null}
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">

@@ -366,7 +366,12 @@ struct FailureFields {
     helper_exists: Option<bool>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     helper_exit_kind: Option<HelperExitKind>,
-    duration_ms: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    duration_ms: Option<u64>,
     retryable: bool,
     diagnostic_id: String,
     user_safe_message: String,
@@ -374,9 +379,14 @@ struct FailureFields {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "FailureFields")]
 pub struct FailureV1(FailureFields);
+impl FailureV1 {
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.0.duration_ms
+    }
+}
 impl TryFrom<FailureFields> for FailureV1 {
     type Error = &'static str;
-    fn try_from(f: FailureFields) -> Result<Self, Self::Error> {
+    fn try_from(mut f: FailureFields) -> Result<Self, Self::Error> {
         if !is_opaque_reference(&f.diagnostic_id)
             || f.provider_ref
                 .as_deref()
@@ -387,6 +397,7 @@ impl TryFrom<FailureFields> for FailureV1 {
         {
             return Err("invalid diagnostic");
         }
+        f.duration_ms = f.duration_ms.filter(|ms| *ms > 0);
         Ok(Self(f))
     }
 }
@@ -443,7 +454,7 @@ impl FailureFacts {
             helper_lookup_source: self.source,
             helper_exists: self.exists,
             helper_exit_kind: self.exit,
-            duration_ms: self.duration_ms,
+            duration_ms: (self.duration_ms > 0).then_some(self.duration_ms),
             retryable,
             diagnostic_id: ulid::Ulid::new().to_string(),
             user_safe_message: user_safe_message(self.stage, self.cause, zh).into(),
@@ -474,9 +485,129 @@ pub fn user_safe_message(_stage: FailureStage, cause: CauseCode, zh: bool) -> &'
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProjectionDisplay {
+pub struct LocalizedText {
     pub zh: String,
     pub en: String,
+}
+pub type ProjectionDisplay = LocalizedText;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterPresentationPhase {
+    Queued,
+    Running,
+    NeedsUser,
+    Settling,
+    Done,
+    Failed,
+    Cancelled,
+    EffectUnknown,
+}
+impl MatterPresentationPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::NeedsUser => "needs_user",
+            Self::Settling => "settling",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::EffectUnknown => "effect_unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterPresentationTone {
+    Neutral,
+    Active,
+    Good,
+    Warn,
+    Danger,
+}
+impl MatterPresentationTone {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Active => "active",
+            Self::Good => "good",
+            Self::Warn => "warn",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentationActionKind {
+    MergeWorktree,
+    InspectDirtyWorktree,
+    AskWorkerCommit,
+    DiscardWorktree,
+    RetryFinalization,
+    ReconcileUnknown,
+    AnswerGate,
+    RerunMatter,
+    CloseMatter,
+    OpenDetail,
+    OpenPermissions,
+}
+impl PresentationActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeWorktree => "merge_worktree",
+            Self::InspectDirtyWorktree => "inspect_dirty_worktree",
+            Self::AskWorkerCommit => "ask_worker_commit",
+            Self::DiscardWorktree => "discard_worktree",
+            Self::RetryFinalization => "retry_finalization",
+            Self::ReconcileUnknown => "reconcile_unknown",
+            Self::AnswerGate => "answer_gate",
+            Self::RerunMatter => "rerun_matter",
+            Self::CloseMatter => "close_matter",
+            Self::OpenDetail => "open_detail",
+            Self::OpenPermissions => "open_permissions",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AvailableAction {
+    pub action_id: String,
+    pub kind: PresentationActionKind,
+    pub label: LocalizedText,
+    pub enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub blocked_reason: Option<LocalizedText>,
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatterPresentationV1 {
+    pub phase: MatterPresentationPhase,
+    pub tone: MatterPresentationTone,
+    pub badge_label: LocalizedText,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub detail_line: Option<LocalizedText>,
+    pub attention_flags: Vec<AttentionFlag>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub duration_ms: Option<u64>,
+    pub actions: Vec<AvailableAction>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -562,6 +693,7 @@ pub struct MatterProjectionV2 {
     pub action_ids: Vec<String>,
     pub semantic_code: String,
     pub display: ProjectionDisplay,
+    pub presentation: MatterPresentationV1,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -594,6 +726,12 @@ pub struct TurnAttemptProjection {
         deserialize_with = "present"
     )]
     pub failure: Option<FailureV1>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub duration_ms: Option<u64>,
     pub retryable: bool,
     #[serde(
         default,

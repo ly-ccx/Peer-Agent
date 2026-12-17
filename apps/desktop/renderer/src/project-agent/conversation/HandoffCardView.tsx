@@ -2,7 +2,7 @@ import { OverflowMenu, type OverflowMenuItem } from '../../app/components/Overfl
 import { useContext, useRef, useState } from 'react';
 import { HandoffReceiptContext } from './HandoffReceiptScope';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { handoffReason, type HandoffAction, type HandoffCard, type InputDraftTaskRef } from '@peer-agent/protocol';
+import { handoffReason, type HandoffAction, type HandoffCard, type InputDraftTaskRef, type MatterPresentationV1 } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import type { BotChatCard } from '../state/botConversationState';
 
@@ -72,7 +72,7 @@ function reasonText(data: HandoffCard, i18n: I18nRuntime) {
   return i18n.t('projectAgent.handoff.counts', { modified, untracked });
 }
 
-export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork, onCiteToBot, taskBranch, taskStatus, anchorMessageId, refresh }: {
+export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork, onCiteToBot, taskBranch, taskStatus, anchorMessageId, presentation, workspaceBinding, refresh }: {
   card: BotChatCard;
   workspaceId: string;
   i18n: I18nRuntime;
@@ -82,6 +82,8 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   taskBranch?: string;
   taskStatus?: InputDraftTaskRef['status'];
   anchorMessageId?: string;
+  presentation?: MatterPresentationV1;
+  workspaceBinding?: 'git_worktree' | 'in_place';
   refresh: () => Promise<void>;
 }) {
   const showReceipt = useContext(HandoffReceiptContext);
@@ -94,7 +96,21 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   const { sessionId, questionId } = card.refs ?? {};
   const data = card.handoff;
   if (!data || !sessionId || !questionId) return <p role="status">{i18n.t('projectAgent.handoff.unavailable')}</p>;
-  const ready = data.actions.includes('merge_now');
+  // ADR 164 L4 bypass: non-git_worktree (in_place) tasks never render a Git merge handoff card.
+  if (workspaceBinding === 'in_place') return null;
+  if (presentation && !presentation.actions.some(a =>
+    a.kind === 'merge_worktree'
+    || a.kind === 'inspect_dirty_worktree'
+    || a.kind === 'ask_worker_commit'
+    || a.kind === 'discard_worktree',
+  ) && data.status !== 'already_landed' && data.status !== 'published_branch') {
+    return null;
+  }
+  const mergeAction = presentation?.actions.find(a => a.kind === 'merge_worktree');
+  const dirtyWorktree = presentation?.attentionFlags.includes('uncommitted_worktree_changes')
+    || handoffReason(data.stoppedReason) === 'dirty';
+  const mergeBlockedByPresentation = Boolean(mergeAction && !mergeAction.enabled) || dirtyWorktree;
+  const ready = data.actions.includes('merge_now') && !mergeBlockedByPresentation;
   const conflict = handoffReason(data.stoppedReason) === 'conflict';
   const landed = data.status === 'already_landed';
   const published = data.status === 'published_branch';
@@ -212,6 +228,26 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
     : mismatch ? <>{data.canMergeToBaseBranch && button('merge_to_base_branch', i18n.t('projectAgent.handoff.merge_to_base_branch', { branch: data.expectedBaseBranch ?? '' }))}
       {publish}{button('recheck_target')}</>
     : ready ? <>{button('merge_now')}{button('defer')}</>
+    : dirtyWorktree ? <>
+      {mergeAction && !mergeAction.enabled ? (
+        <button type="button" data-action="merge_now" disabled title={mergeAction.blockedReason?.[i18n.locale.startsWith('zh') ? 'zh' : 'en']}>
+          {mergeAction.label[i18n.locale.startsWith('zh') ? 'zh' : 'en']}
+        </button>
+      ) : null}
+      {onOpenWork && <button type="button" data-action="inspect_dirty_worktree" disabled={busy} onClick={() => onOpenWork(sessionId)}>
+        {i18n.locale.startsWith('zh') ? '查看未提交差异' : 'Inspect uncommitted diff'}
+      </button>}
+      {onCiteToBot && <button type="button" data-action="ask_worker_commit" disabled={busy} onClick={() => {
+        onCiteToBot(
+          { sessionId, title, status: taskStatus ?? 'completed', ...(anchorMessageId ? { anchorMessageId } : {}) },
+          i18n.locale.startsWith('zh')
+            ? `请检查任务「${title}」工作树里的未提交改动并补做干净的 Git commit。`
+            : `Please inspect uncommitted worktree changes for "${title}" and create a clean Git commit.`,
+        );
+      }}>{i18n.locale.startsWith('zh') ? '让 Worker 补提交' : 'Ask worker to commit'}</button>}
+      {button('discard_changes')}
+      {button('recheck_target')}
+    </>
     : <>{button('recheck_target')}{publish}{button('defer', i18n.t('projectAgent.handoff.later'))}</>;
   return <section className="bot-handoff" data-status={status} data-card-id={card.cardId} data-reason-code={data.stoppedReason} aria-busy={pending} aria-label={title}>
     <header><span aria-hidden="true" /><strong title={title}>{title}</strong>

@@ -31,6 +31,8 @@ pub struct Projection {
     pub id: String,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<peer_protocol::projection::MatterPresentationV1>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,7 +299,7 @@ impl OfflineMirror {
         projections(&db, host, "d3")
     }
 
-    pub(crate) fn apply_d3_snapshot(
+    pub fn apply_d3_snapshot(
         &self,
         host: &str,
         snapshot: D3Snapshot,
@@ -616,7 +618,15 @@ fn legacy_projection(entity: &D3Entity) -> (&str, &str, &str, &str) {
             &row.title,
             &row.runtime_state,
         ),
-        D3Entity::Matter(row) => ("matter", &row.matter_id, &row.title, &row.status),
+        D3Entity::Matter(row) => (
+            "matter",
+            &row.matter_id,
+            &row.title,
+            row.presentation
+                .as_ref()
+                .map(|p| p.badge_label.zh.as_str())
+                .unwrap_or(&row.status),
+        ),
         D3Entity::Message(row) => ("message", &row.message.message_id, "", ""),
         D3Entity::Runtime(row) => (
             "runtime",
@@ -650,6 +660,10 @@ fn store_entity(tx: &Transaction<'_>, host: &str, entity: &D3Entity) -> Result<(
                 id: id.to_owned(),
                 title: title.to_owned(),
                 detail: detail.to_owned(),
+                presentation: match entity {
+                    D3Entity::Matter(row) => row.presentation.clone(),
+                    _ => None,
+                },
             },
         )?,
     }

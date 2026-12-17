@@ -5,6 +5,7 @@ use peer_core_rpc::request_local_project_matter;
 use peer_project_agent::{
     NativeProjectHost, WorkSessionSummary, matter::MatterService, now_iso, parse_iso_ms,
 };
+use peer_protocol::projection::{MatterPresentationPhase, MatterPresentationV1};
 use peer_tui::{
     Action, BotCardRow, BotRowView, Composer, action_for_event,
     frost::{
@@ -151,6 +152,53 @@ fn activity_detail(
     )
 }
 
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return "<1s".to_owned();
+    }
+    let total_secs = ms / 1_000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        return format!("{mins}m {secs:02}s");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    format!("{hours}h {rem_mins:02}m")
+}
+
+fn parse_presentation(value: &Value) -> Option<MatterPresentationV1> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn presentation_group(phase: MatterPresentationPhase, needs_you: bool) -> MatterGroup {
+    if needs_you {
+        return MatterGroup::NeedsYou;
+    }
+    match phase {
+        MatterPresentationPhase::NeedsUser | MatterPresentationPhase::EffectUnknown => {
+            MatterGroup::NeedsYou
+        }
+        MatterPresentationPhase::Queued
+        | MatterPresentationPhase::Running
+        | MatterPresentationPhase::Settling => MatterGroup::Active,
+        MatterPresentationPhase::Done
+        | MatterPresentationPhase::Failed
+        | MatterPresentationPhase::Cancelled => MatterGroup::Closed,
+    }
+}
+
+fn presentation_status_label(presentation: &MatterPresentationV1, zh: bool) -> String {
+    if zh {
+        presentation.badge_label.zh.clone()
+    } else {
+        presentation.badge_label.en.clone()
+    }
+}
+
 fn relative(at: &str, now: i64, zh: bool) -> String {
     let Some(then) = parse_iso_ms(at) else {
         return String::new();
@@ -236,15 +284,47 @@ fn project_work(
         }
         let status = text(&row["status"]);
         let when = text(&row["lastEffectiveChangeAt"]);
+        let presentation = parse_presentation(&row["presentation"]);
+        let needs_user_flag = own_decision || decisions.contains_key(id);
+        let group = presentation
+            .as_ref()
+            .map(|p| presentation_group(p.phase, needs_user_flag))
+            .unwrap_or_else(|| work_kind(status, needs_user_flag));
+        let badge = presentation
+            .as_ref()
+            .map(|p| presentation_status_label(p, zh))
+            .unwrap_or_else(|| {
+                let raw = row["lifecycleState"].as_str().unwrap_or(status);
+                if raw == "verification_failed" {
+                    if zh {
+                        "历史核验未通过".to_owned()
+                    } else {
+                        "Legacy verification failed".to_owned()
+                    }
+                } else {
+                    raw.to_owned()
+                }
+            });
+        let rel = relative(when, now, zh);
+        let when_label = match presentation
+            .as_ref()
+            .and_then(|p| p.duration_ms)
+            .filter(|ms| *ms > 0)
+            .map(format_duration_ms)
+        {
+            Some(dur) if !rel.is_empty() => format!("{dur} · {rel}"),
+            Some(dur) => dur,
+            None => rel,
+        };
         rows.push((
-            work_kind(status, own_decision || decisions.contains_key(id)),
+            group,
             when,
             WorkRow {
                 target: WorkTarget::Matter(id.to_owned()),
                 number: row["number"].as_u64(),
                 title: text(&row["title"]).to_owned(),
-                status: row["lifecycleState"].as_str().unwrap_or(status).to_owned(),
-                when: relative(when, now, zh),
+                status: badge,
+                when: when_label,
             },
         ));
     }
@@ -309,13 +389,16 @@ fn work_kind(status: &str, needs_you: bool) -> MatterGroup {
 }
 
 fn lineage(git: &Value) -> String {
+    let isolation = text(&git["isolation"]);
+    if matches!(isolation, "none" | "in_place") {
+        return String::new();
+    }
     let repo = text(&git["repo"]);
     let base = text(&git["baseBranch"]);
     let sha: String = text(&git["baseSha"]).chars().take(8).collect();
     let branch = text(&git["taskBranch"]);
-    let isolation = text(&git["isolation"]);
     if repo.is_empty() && base.is_empty() && branch.is_empty() {
-        return "—".to_owned();
+        return String::new();
     }
     format!("{repo} · {base}@{sha} → {branch} ({isolation})")
 }
@@ -358,8 +441,11 @@ fn run_projection(
         status: text(&raw["state"]).to_owned(),
         model: text(&raw["model"]).to_owned(),
         effort: text(&raw["effort"]).to_owned(),
-        git: if raw["liveIsolationLost"] == true {
-            "—".to_owned()
+        git: if raw["liveIsolationLost"] == true
+            || matches!(raw["isolation"].as_str(), Some("none" | "in_place"))
+            || raw["workspaceBinding"] == "in_place"
+        {
+            String::new()
         } else {
             lineage(&raw["git"])
         },
@@ -800,7 +886,11 @@ impl MatterPanel {
             })
             .collect();
         activities.sort_by_key(|activity| activity.seq);
-        let git = if matter["delivery"]["git"].is_object() {
+        let is_in_place =
+            matter["workspaceBinding"] == "in_place" && matter["worktreeFacts"].is_null();
+        let git = if is_in_place {
+            String::new()
+        } else if matter["delivery"]["git"].is_object() {
             lineage(&matter["delivery"]["git"])
         } else {
             runs.first().map_or_else(String::new, |run| run.git.clone())
@@ -850,11 +940,20 @@ impl MatterPanel {
             number: matter["number"].as_u64().unwrap_or_default(),
             title: text(&matter["title"]).to_owned(),
             status: {
-                let lifecycle = text(&matter["lifecycleState"]);
-                if lifecycle.is_empty() {
-                    text(&matter["status"]).to_owned()
+                if let Some(pres) = parse_presentation(&matter["presentation"]) {
+                    match pres.detail_line.as_ref() {
+                        Some(detail) if !detail.zh.is_empty() => {
+                            format!("{} · {}", pres.badge_label.zh, detail.zh)
+                        }
+                        _ => pres.badge_label.zh,
+                    }
                 } else {
-                    lifecycle.to_owned()
+                    let lifecycle = text(&matter["lifecycleState"]);
+                    if lifecycle.is_empty() {
+                        text(&matter["status"]).to_owned()
+                    } else {
+                        lifecycle.to_owned()
+                    }
                 }
             },
             goal: text(&matter["goal"]).to_owned(),
@@ -1506,5 +1605,67 @@ mod tests {
                 .any(|target| target == WorkTarget::More(MatterGroup::Closed))
         );
         assert!(project_work(&json!({}), &[], &[], &[], false).0.is_empty());
+    }
+
+    #[test]
+    fn adr164_wave_b_s11_cli_uses_presentation_and_hides_non_git_lineage() {
+        let dirty_matter = json!({
+            "matterId": "m-dirty",
+            "number": 58,
+            "title": "Fix parser",
+            "status": "delivered",
+            "lifecycleState": "verification_failed",
+            "revision": 2,
+            "needsYou": false,
+            "lastEffectiveChangeAt": "2026-12-17T10:00:00Z",
+            "presentation": {
+                "phase": "needs_user",
+                "tone": "warn",
+                "badgeLabel": { "zh": "有未提交改动", "en": "Uncommitted changes" },
+                "detailLine": { "zh": "工作树有 2 处未提交改动，暂不能合回", "en": "Worktree has 2 uncommitted changes; cannot merge yet" },
+                "attentionFlags": ["uncommitted_worktree_changes"],
+                "durationMs": 65000,
+                "actions": []
+            }
+        });
+        let unknown_matter = json!({
+            "matterId": "m-unk",
+            "number": 59,
+            "title": "Cleanup disk",
+            "status": "in_progress",
+            "revision": 2,
+            "needsYou": false,
+            "lastEffectiveChangeAt": "2026-12-17T10:01:00Z",
+            "presentation": {
+                "phase": "effect_unknown",
+                "tone": "warn",
+                "badgeLabel": { "zh": "待对账", "en": "Needs reconciliation" },
+                "attentionFlags": [],
+                "actions": []
+            }
+        });
+        let list = json!({ "delivered": [dirty_matter], "active": [unknown_matter] });
+        let (groups, _) = project_work(&list, &[], &[], &[], true);
+        // Both dirty worktree (needs_user) and effect_unknown must group into NeedsYou, NEVER Closed.
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, MatterGroup::NeedsYou);
+        assert_eq!(groups[0].count, 2);
+        let dirty_row = groups[0]
+            .rows
+            .iter()
+            .find(|r| r.target == WorkTarget::Matter("m-dirty".into()))
+            .unwrap();
+        assert_eq!(dirty_row.status, "有未提交改动");
+        assert!(!dirty_row.status.contains("verification_failed"));
+        assert!(dirty_row.when.starts_with("1m 05s"));
+
+        // Non-git / in_place lineage returns empty string instead of meaningless "—".
+        assert_eq!(lineage(&json!({})), "");
+        assert_eq!(lineage(&json!({ "isolation": "none", "repo": "r" })), "");
+        assert_eq!(
+            lineage(&json!({ "isolation": "in_place", "repo": "r" })),
+            ""
+        );
+        assert!(!lineage(&json!({ "repo": "r", "baseBranch": "main", "baseSha": "12345678", "taskBranch": "t", "isolation": "worktree" })).is_empty());
     }
 }

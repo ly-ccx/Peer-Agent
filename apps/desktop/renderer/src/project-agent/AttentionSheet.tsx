@@ -5,6 +5,7 @@ import { clientApi } from '../clientApi';
 import { Overlay } from '../app/components/Overlay';
 import { PeerIcon } from '../ui/icons';
 import { CardView } from './conversation/CardView';
+import { mergeAttentionWithProjection, subscribeProjectionAttention } from './state/projectionAttentionStore';
 import './styles/bot-attention.css';
 
 /** Live host facts; never a second store of approvals or task state. */
@@ -20,6 +21,7 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
   const [items, setItems] = useState<readonly BotAttentionItem[]>([]);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [revision, setRevision] = useState(0);
+  const [, setProjectionTick] = useState(0);
   const epoch = useRef(0);
   const refreshedDeadline = useRef<string | null>(null);
   const locateAfterClose = useRef<BotAttentionItem | null>(null);
@@ -46,7 +48,8 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
     };
     const stop = clientApi.onProjectAgentChanged(changed);
     const stopConversation = clientApi.onProjectAgentConversationChanged(changed);
-    return () => { stop(); stopConversation(); if (timer) clearTimeout(timer); };
+    const stopProjection = subscribeProjectionAttention(() => setProjectionTick(n => n + 1));
+    return () => { stop(); stopConversation(); stopProjection(); if (timer) clearTimeout(timer); };
   }, [workspaceId]);
   useEffect(() => {
     if (state !== 'ready') return;
@@ -64,8 +67,11 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
     }, Math.min(2147483647, Math.max(0, Date.parse(due.expiresAt!) - Date.now()) + 25));
     return () => clearTimeout(timer);
   }, [items, state, workspaceId]);
+  const locale: 'zh' | 'en' = i18n.locale?.startsWith('zh') ? 'zh' : 'en';
+  const merged = mergeAttentionWithProjection(workspaceId, items, locale);
   const grouped = new Map<string, BotAttentionItem[]>();
-  for (const item of items) grouped.set(item.workspaceId, [...(grouped.get(item.workspaceId) || []), item]);
+  for (const item of merged.legacy) grouped.set(item.workspaceId, [...(grouped.get(item.workspaceId) || []), item]);
+  const totalCount = merged.projected.length + merged.legacy.length;
   return <Overlay ariaLabel={i18n.t('projectAgent.attention.title')} panelClassName="bot-sheet bot-attention-sheet" onClose={() => { const target = locateAfterClose.current; onClose(); if (target) onLocate(target); const plan = planAfterClose.current; if (plan) onOpenPlan?.(plan.workspaceId, plan.sessionId); const cite = citeAfterClose.current; if (cite) onCiteToBot?.(cite.workspaceId, cite.ref, cite.prefillText); }}>
     {({ requestClose }) => <>
       <header className="bot-sheet-head">
@@ -73,9 +79,27 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
         <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.attention.close')} onClick={requestClose}><PeerIcon name="close" size={18} /></button>
       </header>
       <div className="bot-attention-body" aria-busy={state === 'loading'}>
-        {state === 'loading' ? <p role="status">{i18n.t('projectAgent.list.loading')}</p> : null}
-        {state === 'error' ? <div role="alert"><p>{i18n.t('projectAgent.attention.failed')}</p><button type="button" onClick={reload}>{i18n.t('projectAgent.attention.retry')}</button></div> : null}
-        {state === 'ready' && !items.length ? <div className="bot-attention-empty" role="status"><PeerIcon name="check" size={24} /><h3>{i18n.t('projectAgent.attention.empty')}</h3><p>{i18n.t('projectAgent.attention.emptyHint')}</p></div> : null}
+        {state === 'loading' && !merged.projected.length ? <p role="status">{i18n.t('projectAgent.list.loading')}</p> : null}
+        {state === 'error' && !merged.projected.length ? <div role="alert"><p>{i18n.t('projectAgent.attention.failed')}</p><button type="button" onClick={reload}>{i18n.t('projectAgent.attention.retry')}</button></div> : null}
+        {state === 'ready' && totalCount === 0 ? <div className="bot-attention-empty" role="status"><PeerIcon name="check" size={24} /><h3>{i18n.t('projectAgent.attention.empty')}</h3><p>{i18n.t('projectAgent.attention.emptyHint')}</p></div> : null}
+        {merged.projected.length > 0 ? <section className="bot-attention-group" data-source="projection">
+          <h3>{locale === 'zh' ? '需要你' : 'Needs you'}<span>{merged.projected.length}</span></h3>
+          {merged.projected.map(row => <article className="bot-attention-item" key={row.id} data-attention-id={row.action.actionId} data-tone={row.tone}>
+            <p className="bot-attention-kind">{row.badgeLabel || (locale === 'zh' ? '待处理' : 'Needs action')}</p>
+            <p className="bot-attention-title">{row.title}</p>
+            <button type="button" className="bot-attention-source" onClick={() => {
+              locateAfterClose.current = {
+                id: row.action.actionId,
+                workspaceId: row.workspaceId,
+                botName: '',
+                kind: row.action.kind === 'decision_gate' ? 'question' : 'confirmation',
+                title: row.title,
+                ...(row.matter?.timeline.messageId ? { messageId: row.matter.timeline.messageId } : {}),
+              };
+              requestClose();
+            }}>{i18n.t('projectAgent.attention.openSource')}<PeerIcon name="arrowUpRight" size={14} /></button>
+          </article>)}
+        </section> : null}
         {[...grouped].map(([id, rows]) => <section className="bot-attention-group" key={id}>
           <h3>{rows[0].botName}<span>{rows.length}</span></h3>
           {rows.map(item => <article className="bot-attention-item" key={item.id} data-attention-id={item.id}>

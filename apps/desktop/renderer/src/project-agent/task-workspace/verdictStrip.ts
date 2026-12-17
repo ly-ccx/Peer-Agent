@@ -1,13 +1,25 @@
-import type { SessionVerificationDetail } from '@peer-agent/protocol';
+import type { MatterPresentationV1, SessionVerificationDetail } from '@peer-agent/protocol';
 
-export type VerdictStrip = { label: string; tone: 'good' | 'danger' | undefined };
+export type VerdictStrip = { label: string; tone: 'good' | 'warn' | 'danger' | undefined };
 
 /**
- * The strip button titles what the host concluded. A session whose evidence the
- * independent verifier cannot read was delivered on the evidence gate; it is
- * titled as not requiring a review and never as verified.
+ * The strip button titles what the host concluded. When authoritative `MatterPresentationV1`
+ * is present, it is the single source of truth (ADR 164 §5.2).
  */
-export function verdictStrip(verification: SessionVerificationDetail, isZh: boolean): VerdictStrip {
+export function verdictStrip(
+  verification: SessionVerificationDetail,
+  isZh: boolean,
+  presentation?: MatterPresentationV1 | null,
+): VerdictStrip {
+  if (presentation) {
+    const tone = presentation.tone === 'good' || presentation.tone === 'warn' || presentation.tone === 'danger'
+      ? presentation.tone
+      : undefined;
+    return {
+      label: presentation.badgeLabel[isZh ? 'zh' : 'en'],
+      tone,
+    };
+  }
   if (verification.checks.some((check) => check.name === 'independent_verifier' && check.reason === 'not_required')) {
     return { label: isZh ? '无需核验' : 'Not required', tone: undefined };
   }

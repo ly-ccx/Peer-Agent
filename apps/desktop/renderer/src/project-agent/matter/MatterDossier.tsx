@@ -90,7 +90,18 @@ export function MatterDossier({
   hasPendingMessage?: boolean;
 }) {
   const hasDossier = matterDossierVisible(matter);
-  const [tab, setTab] = useState<DossierTab>(() => resolveDossierTab(dossier));
+  const diffCount = matter.diffSummary?.filesChanged ?? 0;
+  const hasSpec = Boolean(matter.specArtifact?.relativePath);
+  const isInPlace = matter.workspaceBinding === 'in_place';
+  const isLegacyNoSpec = Boolean(matter.legacyCompat && !hasSpec);
+  const showSpecTab = !isLegacyNoSpec;
+  const showDiffTab = !isInPlace && !(isLegacyNoSpec && diffCount === 0 && !matter.latestDiffArtifact);
+  const defaultTab: DossierTab = dossier
+    ? resolveDossierTab(dossier)
+    : isLegacyNoSpec
+      ? 'timeline'
+      : resolveDossierTab(undefined);
+  const [tab, setTab] = useState<DossierTab>(defaultTab);
   const [filePath, setFilePath] = useState(diffPath && !diffPath.endsWith('diff.json') ? diffPath : '');
   const [diffDocument, setDiffDocument] = useState(diffPath?.endsWith('diff.json') ? diffPath : '');
   const [reportPath, setReportPath] = useState<string | undefined>();
@@ -147,8 +158,11 @@ export function MatterDossier({
 
   const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
   const terminal = lifecycle === 'done' || lifecycle === 'cancelled' || matter.status === 'delivered' || matter.status === 'cancelled';
-  const diffCount = matter.diffSummary?.filesChanged ?? 0;
-  const hasSpec = Boolean(matter.specArtifact?.relativePath);
+
+  useEffect(() => {
+    if (tab === 'diff' && !showDiffTab) setTab(isLegacyNoSpec ? 'timeline' : 'report');
+    else if (tab === 'spec' && !showSpecTab) setTab('timeline');
+  }, [tab, showDiffTab, showSpecTab, isLegacyNoSpec]);
 
   const dossierRoot = useRef<HTMLElement>(null);
   const focusedReply = useRef<typeof replyTarget>(undefined);
@@ -206,15 +220,15 @@ export function MatterDossier({
         onClick={() => { setTab('report'); setReportPath(undefined); }}>
         <span>{isZh ? '报告' : 'Report'}</span>
       </button>
-      <button type="button" role="tab" aria-selected={tab === 'spec'} data-dossier-tab="spec"
+      {showSpecTab ? <button type="button" role="tab" aria-selected={tab === 'spec'} data-dossier-tab="spec"
         onClick={() => { setTab('spec'); setReportPath(undefined); }}>
         <span>{isZh ? '规格' : 'Spec'}</span>
-      </button>
-      <button type="button" role="tab" aria-selected={tab === 'diff'} data-dossier-tab="diff"
+      </button> : null}
+      {showDiffTab ? <button type="button" role="tab" aria-selected={tab === 'diff'} data-dossier-tab="diff"
         onClick={() => setTab('diff')}>
         <span>{isZh ? '改动' : 'Changes'}</span>
         <span className="matter-seg-count">{diffCount}</span>
-      </button>
+      </button> : null}
       <button type="button" role="tab" aria-selected={tab === 'timeline'} data-dossier-tab="timeline"
         onClick={() => setTab('timeline')}>
         <span>{isZh ? '动态' : 'Activity'}</span>

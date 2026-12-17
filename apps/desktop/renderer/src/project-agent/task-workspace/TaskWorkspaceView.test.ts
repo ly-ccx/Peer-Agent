@@ -73,6 +73,8 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
     react, 'react/jsx-runtime': jsx, '../../clientApi': { clientApi: {} },
     '@peer-agent/protocol': await import('@peer-agent/protocol'),
     '../../app/state/visibleClock': await import('../../app/state/visibleClock.ts'),
+    '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: ({ content }: { content: string }) => createElement('div', { className: 'markdown-content' }, content) },
+    '../state/taskExecutionDuration': await import('../state/taskExecutionDuration.ts'),
     './collaboration': {}, '../styles/finalization.css': {},
   }),
   './frozenTaskModel': { frozenTaskModel },

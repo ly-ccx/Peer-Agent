@@ -136,7 +136,7 @@ export function HistorySheet({
   const content = (requestClose?: () => void) => <>
       {(!embedded || selected) && <div className="bot-sheet-head">
         <div><h2 id={titleId}>{selected ? historyTitle(selected, i18n.t('projectAgent.history.untitled')) : i18n.t('projectAgent.list.history')}</h2>
-          <p>{selected ? formatDrawerStamp(selected.updatedAt) : i18n.t('projectAgent.history.hint')}</p></div>
+          <p>{selected ? `${i18n.locale.startsWith('zh') ? '迁移自旧版 · 只读归档' : 'Migrated from legacy · Read-only archive'} · ${formatDrawerStamp(selected.updatedAt)}` : i18n.t('projectAgent.history.hint')}</p></div>
         {!embedded && <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
           <PeerIcon name="close" size={18} />
         </button>}

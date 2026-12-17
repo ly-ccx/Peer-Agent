@@ -1,5 +1,6 @@
 import type { MatterWaitLink } from './event-wait.ts';
 import type { DecisionGate, GateAnswer, GateQuestion, MatterAttention } from './decision-gate.ts';
+import type { AttentionFlag, ExecutionEvidenceFact, MatterPresentationV1, WorktreeFacts } from './projection.ts';
 /** Rust Core project.matter.* v1, used by the trusted Desktop bridge. */
 export type MatterStatus = 'pending' | 'in_progress' | 'waiting' | 'delivered' | 'cancelled';
 export type MatterLifecycleState =
@@ -147,6 +148,13 @@ export type MatterSummary = {
   latestDiffArtifact?: MatterArtifactPointer;
   diffSummary?: MatterDiffSummary;
   latestSeq?: number;
+  /** Single source of truth for display across all 12 product surfaces (ADR 164). */
+  presentation?: MatterPresentationV1;
+  workspaceBinding?: 'in_place' | 'git_worktree';
+  legacyCompat?: boolean;
+  evidenceFacts?: ExecutionEvidenceFact;
+  worktreeFacts?: WorktreeFacts;
+  attentionFlags?: readonly AttentionFlag[];
 };
 export type MatterReadArtifactParams = {
   workspaceId: string;

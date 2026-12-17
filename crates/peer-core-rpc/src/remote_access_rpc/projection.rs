@@ -527,6 +527,9 @@ fn matters(home: &Path, workspace: &str) -> Result<Vec<MatterProjection>> {
                     latest_report_path: owned_text(&row["latestReportArtifact"]["relativePath"]),
                     diff_summary: (!row["diffSummary"].is_null())
                         .then(|| row["diffSummary"].to_string()),
+                    presentation: serde_json::from_value(doc["presentation"].clone())
+                        .ok()
+                        .or_else(|| serde_json::from_value(row["presentation"].clone()).ok()),
                 },
             );
         }

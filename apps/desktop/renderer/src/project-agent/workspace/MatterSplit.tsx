@@ -144,9 +144,36 @@ export function MatterSplit({
   };
   const matterLabel = `${zh ? '任务书' : 'Matter'}${matter ? ` #${matter.number}` : ''}`;
   const source = matter?.source;
+  const projectedPres = projection?.snapshot?.items.find(m => m.matterId === target.matterId)?.presentation
+    ?? matter?.presentation;
+  const continueInMainChat = () => {
+    const prompt = matter
+      ? (zh ? `继续推进任务书 #${matter.number}（${matter.title}）：` : `Continue Matter #${matter.number} (${matter.title}): `)
+      : (zh ? '引用此归档任务继续推进：' : 'Continue from archived task: ');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('peer:prefill-bot-composer', {
+        detail: { workspaceId: target.workspaceId, text: prompt },
+      }));
+    }
+    setArchived(undefined);
+    onClose();
+  };
   if (projection && archived === target.matterId) return <aside className="projection-history" onKeyDown={onKeyDown}>
     <button type="button" onClick={() => setArchived(undefined)}><PeerIcon name="chevronLeft" size={14}/>{matterLabel}</button>
-    <h3>{zh ? '历史归档 · 只读' : 'Archive · Read only'}</h3>
+    <h3>{zh ? '迁移自旧版 · 只读归档' : 'Migrated from legacy · Read-only archive'}</h3>
+    {projectedPres ? (
+      <div className="projection-actions">
+        <span className="projection-badge" data-tone={projectedPres.tone} data-phase={projectedPres.phase}>
+          {projectedPres.badgeLabel[zh ? 'zh' : 'en']}
+        </span>
+        {projectedPres.detailLine ? <small>{projectedPres.detailLine[zh ? 'zh' : 'en']}</small> : null}
+      </div>
+    ) : null}
+    <div className="projection-actions">
+      <button type="button" className="projection-primary" onClick={continueInMainChat}>
+        <PeerIcon name="arrowUpRight" size={13}/>{zh ? '在主聊引用继续' : 'Continue in main chat'}
+      </button>
+    </div>
     {source?.originKind !== 'group_chat' && source?.chatId && source.messageId &&
       <LegacyOrigin sourceConversationId={source.chatId}
               originalOrdinal={'originalOrdinal' in source && typeof source.originalOrdinal === 'number' ? source.originalOrdinal : undefined} messageId={source.messageId} jump={onOrigin}/>}

@@ -11,6 +11,7 @@ import {
   type InlineWorkerElapsedSpec,
 } from '../state/taskExecutionDuration';
 import { workerStatus } from '../state/workerStatus';
+import { useProjection } from '../state/useBotProjection';
 
 function LiveInlineWorkerRow({
   row,
@@ -112,6 +113,7 @@ export function ReplyTaskReferences({ rows, i18n, onOpen }: {
   readonly i18n: I18nRuntime;
   readonly onOpen: (sessionId: string) => void;
 }) {
+  const projection = useProjection();
   if (!rows.length) return null;
   const zh = Boolean(i18n.locale?.startsWith('zh'));
 
@@ -122,12 +124,19 @@ export function ReplyTaskReferences({ rows, i18n, onOpen }: {
         const title = row.session?.title && row.session.title !== row.id
           ? row.session.title
           : i18n.t('projectAgent.chat.work.related');
-        const statusInput = row.verificationReceipt
-          ? { ...(row.session ?? {}), status: 'verification_failed' as const }
-          : row.session ?? { status: row.status };
+        const matterId = row.session?.matterId;
+        const projected = matterId
+          ? projection?.snapshot?.items.find(m => m.matterId === matterId)
+          : undefined;
+        const presentation = projected?.presentation ?? row.session?.presentation;
+        const statusInput = presentation
+          ? { ...(row.session ?? { status: row.status }), presentation }
+          : row.verificationReceipt
+            ? { ...(row.session ?? {}), status: 'verification_failed' as const }
+            : row.session ?? { status: row.status };
         const status = workerStatus(statusInput, i18n);
         const showDot = status.tone !== 'muted';
-        const elapsedSpec = resolveInlineWorkerElapsed(row.session, status.tone);
+        const elapsedSpec = resolveInlineWorkerElapsed(row.session, status.tone, presentation?.durationMs);
         if (elapsedSpec?.kind === 'live') {
           return (
             <LiveInlineWorkerRow

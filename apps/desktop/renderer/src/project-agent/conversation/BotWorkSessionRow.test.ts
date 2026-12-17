@@ -14,6 +14,7 @@ import { canQuickCancelMatter } from '../matter/collaboration.ts';
 import * as botWorkPanelState from '../state/botWorkPanelState.ts';
 import * as drawerState from '../state/drawerState.ts';
 import * as matterDisplayState from '../state/matterDisplayState.ts';
+import * as taskExecutionDuration from '../state/taskExecutionDuration.ts';
 import * as runtimeBrandCatalog from '../runtimeBrandCatalog.ts';
 import type { WorkPanelRow } from '../state/botWorkPanelState';
 
@@ -107,6 +108,7 @@ function mountRow(props: {
     '../../ui/icons': icons,
     '../state/drawerState': drawerState,
     '../state/matterDisplayState': matterDisplayState,
+    '../state/taskExecutionDuration': taskExecutionDuration,
     '../matter/collaboration': { canQuickCancelMatter },
     '../state/botWorkPanelState': botWorkPanelState,
   };

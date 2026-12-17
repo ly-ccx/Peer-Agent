@@ -340,7 +340,9 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
   const archiveLoading = matters.loading || Boolean(workIndex.more?.loading);
   const activeMore = more(['needsYou', 'active']);
   const expanded = open || (suppressed && !!onCloseMatterPane);
-  const activeCount = matters.value?.activeCount ?? activeMatters.length;
+  const activeCount = activeMore
+    ? Math.max(activeMatters.length, matters.value?.activeCount ?? 0)
+    : activeMatters.length;
   const pendingCount = groups.needsYou.length;
   const badgeCount = open ? 0 : workPanelBadgeCount(activeCount, pendingCount);
   const panelLabel = open || (suppressed && onCloseMatterPane)
@@ -389,7 +391,7 @@ export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppress
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
         {!workIndex.available && !waiting ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
           retry={() => void onRefreshWork()} i18n={i18n} /> : null}
-        <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
+        <MatterWorkList matters={activeMatters} count={activeCount} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
           active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
           onQuickCancel={async row => {
             if (row.target.kind !== 'matter') return false;

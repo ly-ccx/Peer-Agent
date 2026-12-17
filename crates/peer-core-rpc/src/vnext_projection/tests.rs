@@ -253,14 +253,17 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         history.verification.delivery_validity,
         ProjectionValidity::Valid
     );
-    let rail = &direct.rail[0];
-    assert_eq!(rail.actor_label, "reviewer");
-    assert_eq!(rail.result_id, history.result_id);
-    assert!(rail.folded_into_message_id.is_some());
-    assert_eq!(
-        rail.folded_into_message_id,
-        snapshot.results[0].timeline_message_id
+    // ADR 164 §3.6: Acked Matter #58 must not be pushed into snapshot.rail (no permanent bottom rail).
+    assert!(
+        direct.rail.iter().all(|r| r.result_id != history.result_id),
+        "acked Matter must not remain in snapshot.rail: {:?}",
+        direct.rail
     );
+    assert_eq!(
+        history.presentation.phase,
+        peer_protocol::projection::MatterPresentationPhase::Failed
+    );
+    assert_eq!(history.presentation.badge_label.zh, "核对未通过");
     assert_eq!(direct.attempts.len(), 4);
     assert!(direct.attempts.iter().any(|a| a.input_id == "unexecuted"));
     for a in &direct.attempts {

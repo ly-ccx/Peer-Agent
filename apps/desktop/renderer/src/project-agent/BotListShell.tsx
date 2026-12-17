@@ -12,7 +12,7 @@ import { MatterSplit } from './workspace/MatterSplit';
 import { useMatterSplit } from './state/useMatterSplit';
 import type { GroupChatView, LlmProviderConfigView } from '@peer-agent/protocol';
 import './styles/persistent-workspace.css';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isGlobalBotProfile, type BotListItem, type InputDraftTaskRef, type MatterRun } from '@peer-agent/protocol';
 import { readBotDetails } from './state/botDetails';
@@ -31,6 +31,10 @@ import { BotChannelProvider } from './botChannelCatalog';
 import { ExecutorIcon, executorKindFromRuntime } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
 import { BotList } from './BotList';
+import {
+  resolveAttentionBadgeCount,
+  subscribeProjectionAttention,
+} from './state/projectionAttentionStore';
 import { NewBotSheet } from './NewBotSheet';
 import { useBotWorkSessions } from './state/useBotWorkSessions';
 import { TaskCancellationProvider } from './state/TaskCancellation';
@@ -85,7 +89,6 @@ import {
   enterBotSelection,
   formatBotListTime,
   moveBotSelection,
-  sumNeedsYou,
   resolveBotMessageFocus,
   validateManagedBotName,
 } from './state/botListState';
@@ -506,7 +509,15 @@ export function BotListShell({
     botCount: list.catalog.length,
     ready: list.status === 'ready',
   });
-  const needsYouCount = sumNeedsYou(list.catalog);
+  const computeNeedsYouCount = () => list.catalog.reduce(
+    (total, entry) => total + resolveAttentionBadgeCount(entry.workspaceId, entry.state.needsYou),
+    0,
+  );
+  const needsYouCount = useSyncExternalStore(
+    subscribeProjectionAttention,
+    computeNeedsYouCount,
+    computeNeedsYouCount,
+  );
 
   const openedActive = useMemo(
     () => (opened ? sidebarActiveSessionsOf(opened, work.available ? work.sessions : null) : { items: [], total: 0 }),
@@ -544,7 +555,9 @@ export function BotListShell({
     ? activeTaskSession.title : openedActive.items.find(t => t.sessionId === activeTaskSessionId)?.title;
   const activeTaskTitle = taskTitle && taskTitle !== activeTaskSessionId ? taskTitle : i18n.t('projectAgent.chat.work.related');
   const verification = activeTaskSession?.verification;
-  const verdict = activeTaskSession && verification && !isActivelyVerifying(activeTaskSession) ? verdictStrip(verification, isZh) : null;
+  const verdict = activeTaskSession && verification && !isActivelyVerifying(activeTaskSession)
+    ? verdictStrip(verification, isZh, activeTaskSession.presentation)
+    : null;
 
   useLayoutEffect(() => {
     const title = taskTitleRef.current;
@@ -836,6 +849,16 @@ export function BotListShell({
   }, [opened, openBotView, revealPrimary, switchKey]);
 
   const openedWorkspaceId = opened?.workspaceId;
+  useEffect(() => {
+    const onOpenPermissions = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceId?: string }>).detail;
+      if (!detail?.workspaceId || detail.workspaceId === openedWorkspaceId) {
+        setDrawerMemory(current => openDrawer(current, 'permissions'));
+      }
+    };
+    window.addEventListener('peer:open-bot-permissions', onOpenPermissions);
+    return () => window.removeEventListener('peer:open-bot-permissions', onOpenPermissions);
+  }, [openedWorkspaceId]);
   const handleBotDeleted = useCallback((workspaceId?: string) => {
     const id = workspaceId ?? openedWorkspaceId;
     if (!id) return;
@@ -1381,9 +1404,11 @@ export function BotListShell({
                               mood={cardMood}
                             />
                             <span className="bot-main-pick-meta">
-                              {item.state.needsYou > 0 ? (
+                              {resolveAttentionBadgeCount(item.workspaceId, item.state.needsYou) > 0 ? (
                                 <span className="bot-main-pick-pill is-warn">
-                                  {isZh ? `待处理 ${item.state.needsYou}` : `${item.state.needsYou} pending`}
+                                  {isZh
+                                    ? `待处理 ${resolveAttentionBadgeCount(item.workspaceId, item.state.needsYou)}`
+                                    : `${resolveAttentionBadgeCount(item.workspaceId, item.state.needsYou)} pending`}
                                 </span>
                               ) : item.state.running > 0 ? (
                                 <span className="bot-main-pick-pill is-active">

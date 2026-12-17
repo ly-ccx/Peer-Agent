@@ -82,6 +82,8 @@ export function installBotLayout() {
         cards: [{ cardId: 'notice', kind: 'matter_verification', matterId: '58', number: 58, title: task.title, noCodeChanges: true,
           sessionId: 'session', followUpEpoch: 1, resultRevision: at(8), briefRevision: 1, replyMessageId: 'reply-final',
           summary: '按原候选复核后发现，#49 和 #51 的交付报告都是相同的 404 错误。建议优先追查报告写入环节，再补验 #49 的死锁修复。' }] },
+      { id: 'reply-final', role: 'assistant', kind: 'agent_reply', createdAt: at(9),
+        content: '按原候选复核后发现，#49 和 #51 的交付报告都是相同的 404 错误。建议优先追查报告写入环节，再补验 #49 的死锁修复。详见 [修复后重跑 #57](matter:58)。' },
     ];
     const items = ['已按原候选继续复验', '已检查七项交付报告'].map((statusText, n) => ({
       id: 'step' + n, sortKey: { occurredAtMs: Date.parse(at(5 + n)), sourceRank: 30, sourceSeq: n, stableId: 'step' + n },
@@ -157,17 +159,21 @@ export function installBotLayout() {
         actions:[{subject:{attemptId:'a'},actionId:'retry_attempt-a',target:'a',kind:'retry_attempt',priority:2,version,enabled:true,display:display('重试','Retry')}]};
       if(view==='v10-silent')return {...base,items:[{matterId:'58',number:58,briefRevision:1,resultId:'r',version,executionOutcome:'completed',
         verification:{status:'passed',deliveryValidity:'valid',l1:'passed',l2:null,reasonCodes:[]},finalization:{status:'no_reply'},
-        timeline:{status:'none'},resourceAvailability:'unknown',actionIds:[],semanticCode:'no_reply',display:display('已完成，无需回复','Finished without a reply')}],
+        timeline:{status:'none'},resourceAvailability:'unknown',actionIds:[],semanticCode:'no_reply',display:display('已完成，无需回复','Finished without a reply'),
+        presentation:{phase:'done',tone:'good',badgeLabel:display('已完成','Done'),attentionFlags:[],actions:[]}}],
         rail:[{eventId:'silent',sortKey:1,source:'matter',resultId:'r',actorLabel:'主机器人',semanticCode:'no_reply',
           display:display('已完成，无需回复','Finished without a reply'),deepLink:'58',pinned:false}]};
       const title=ack?display('#58 核对未通过，已汇报结果','#58 Verification failed, receipt delivered'):
         display('#58 已执行完成，主机器人收尾暂不可用','#58 Run finished, finalization unavailable');
       const kind=ack?'candidate_review':'retry_finalization';
       const semanticCode=ack?'verification_failed_delivered':'finalization_failed';
+      const presentation=ack
+        ? {phase:'failed',tone:'danger',badgeLabel:display('核对未通过','Verification rejected'),detailLine:display('独立核验未通过，请审阅候选','Independent verification rejected'),attentionFlags:[],durationMs:42000,actions:[]}
+        : {phase:'failed',tone:'warn',badgeLabel:display('收尾暂不可用','Finalization unavailable'),attentionFlags:[],actions:[{actionId:'retry_finalization-r',kind:'retry_finalization',label:display('重试收尾','Retry finalization'),enabled:true,priority:10}]};
       return {...base,items:[{matterId:'58',number:58,briefRevision:1,resultId:'r',version,executionOutcome:'completed',
         verification:{status:'blocked',deliveryValidity:'valid',l1:'blocked',l2:null,reasonCodes:[]},
         finalization:ack?{status:'completed',summary:'按原候选复核后发现，#49 和 #51 的交付报告都是相同的 404 错误。建议优先追查报告写入环节，再补验 #49 的死锁修复。'}:{status:'failed'},
-        timeline:ack?{status:'acked',messageId:'reply-final'}:{status:'none'},resourceAvailability:'unknown',actionIds:[kind+'-r'],semanticCode,display:title}],
+        timeline:ack?{status:'acked',messageId:'reply-final'}:{status:'none'},resourceAvailability:'unknown',actionIds:[kind+'-r'],semanticCode,display:title,presentation}],
         rail:[...(view==='post-decision'?[{eventId:'progress',sortKey:9,source:'matter',actorLabel:'主机器人',semanticCode:'progress',display:display('已检查七项交付报告','Checked seven reports'),deepLink:'58',pinned:false}]:[]),{eventId:'event',sortKey:10,source:'matter',resultId:'r',actorLabel:'主机器人',semanticCode,display:title,deepLink:'58',pinned:false,
           ...(ack && {foldedIntoMessageId:'reply-final'})}],
         actions:[{subject:{resultId:'r'},actionId:kind+'-r',kind,version,enabled:true,priority:ack?3:2,target:'r',display:ack?display('审阅候选','Review candidate'):display('重试收尾','Retry finalization')}]};

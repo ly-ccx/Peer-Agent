@@ -60,7 +60,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   const isZh = i18n.locale.startsWith('zh');
   const hasVerification = Boolean(
     session.verification && (
-      verdictStrip(session.verification, isZh).tone || session.verification.reviewAttempts.length > 0
+      verdictStrip(session.verification, isZh, session.presentation).tone || session.verification.reviewAttempts.length > 0
       || session.verification.checks.some(
         (check) => check.name === 'independent_verifier' && check.reason !== 'not_required',
       )
@@ -217,7 +217,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
               onSelect={onSelectSession}
             />
             <dl className="bot-inspector-meta">
-              <TaskBranchLineageDetails binding={session.deliveryBinding ?? matterRun?.deliveryBinding} matterGit={matterRun?.git} i18n={i18n} />
+              <TaskBranchLineageDetails binding={session.deliveryBinding ?? matterRun?.deliveryBinding} matterGit={matterRun?.git} workspaceBinding={session.workspaceBinding} i18n={i18n} />
               <div>
                 <dt>{i18n.t('projectAgent.drawer.task.id')}</dt>
                 <dd><code>{session.sessionId}</code></dd>

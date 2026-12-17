@@ -1,35 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
-import { processDuration } from './processDuration.ts';
 import { readDrawerSession } from './drawerState.ts';
-import { isExecutionTicking, taskExecutionLabel, taskExecutionTitle } from './taskExecutionDuration.ts';
+import { formatDuration, isExecutionTicking, taskExecutionLabel, taskExecutionTitle } from './taskExecutionDuration.ts';
 
 const zh = createI18n('zh-CN');
 const en = createI18n('en-US');
 const running = { status: 'running', spawnedAt: '2026-11-26T00:00:00Z', startedAt: '2026-11-26T00:02:00Z' };
 const sinceStart = (seconds: number) => Date.parse(running.startedAt) + seconds * 1000;
 
-test('the running stopwatch and coarse sidebar count from worker start, not spawn', () => {
-  for (const [seconds, header, sidebar] of [[0, '00:00', '<1m'], [42, '00:42', '<1m'],
-    [60, '01:00', '1m'], [204, '03:24', '3m'], [3912, '1:05:12', '1h 05m']] as const) {
-    assert.equal(taskExecutionLabel(running, 'header', sinceStart(seconds), zh), header);
-    assert.equal(taskExecutionLabel(running, 'sidebar', sinceStart(seconds), zh), sidebar);
+test('formatDuration is the single unified duration formatter and never fabricates 0 ms', () => {
+  assert.equal(formatDuration(undefined), null);
+  assert.equal(formatDuration(null), null);
+  assert.equal(formatDuration(0), null);
+  assert.equal(formatDuration(-500), null);
+  assert.equal(formatDuration(250), '<1s');
+  assert.equal(formatDuration(42_000), '42s');
+  assert.equal(formatDuration(60_000), '1m 00s');
+  assert.equal(formatDuration(204_000), '3m 24s');
+  assert.equal(formatDuration(3_912_000), '1h 05m');
+});
+
+test('header and sidebar use the same canonical formatDuration from worker start, not spawn', () => {
+  for (const [seconds, expected] of [
+    [0, '<1s'],
+    [42, '42s'],
+    [60, '1m 00s'],
+    [204, '3m 24s'],
+    [3912, '1h 05m'],
+  ] as const) {
+    assert.equal(taskExecutionLabel(running, 'header', sinceStart(seconds), zh), expected);
+    assert.equal(taskExecutionLabel(running, 'sidebar', sinceStart(seconds), zh), expected);
   }
 });
 
-test('both surfaces show elapsed time fixed at the first recorded end', () => {
-  for (const [seconds, zhText, enText, sidebar] of [[0.25, '少于 1 秒', 'Less than 1s', '<1m'], [42, '42 秒', '42s', '<1m'],
-    [204, '3 分 24 秒', '3m 24s', '3m'], [3912, '1 小时 05 分', '1h 5m', '1h 05m']] as const) {
-    assert.equal(processDuration(seconds, zh), zhText);
-    assert.equal(processDuration(seconds, en), enText);
+test('both surfaces show identical unified elapsed time fixed at the first recorded end or presentation durationMs', () => {
+  for (const [seconds, expected] of [
+    [0.25, '<1s'],
+    [42, '42s'],
+    [204, '3m 24s'],
+    [3912, '1h 05m'],
+  ] as const) {
     for (const status of ['result_ready', 'accepted', 'completed', 'failed', 'cancelled', 'verification_failed']) {
       const finished = { ...running, status, endedAt: new Date(sinceStart(seconds)).toISOString() };
-      assert.equal(taskExecutionLabel(finished, 'header', sinceStart(5000), zh), zhText);
-      assert.equal(taskExecutionLabel(finished, 'sidebar', sinceStart(5000), zh), sidebar);
+      assert.equal(taskExecutionLabel(finished, 'header', sinceStart(5000), zh), expected);
+      assert.equal(taskExecutionLabel(finished, 'sidebar', sinceStart(5000), zh), expected);
+      assert.equal(taskExecutionLabel(finished, 'header', sinceStart(5000), en), expected);
       assert.equal(isExecutionTicking(finished), false);
     }
   }
+  assert.equal(taskExecutionLabel({ status: 'accepted', durationMs: 125_000 }, 'sidebar', 0, zh), '2m 05s');
+  assert.equal(taskExecutionLabel({ status: 'accepted', durationMs: 0 }, 'sidebar', 0, zh), null);
 });
 
 test('queue, missing and invalid timestamps do not create fake or negative durations', () => {

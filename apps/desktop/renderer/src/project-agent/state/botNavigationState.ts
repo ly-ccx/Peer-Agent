@@ -3,7 +3,7 @@
  * 严守 ADR 110 / 124：活跃/历史边界唯一消费宿主 followUp.inCurrentList，
  * 隐藏 obligation_indexed，不在前端另建第二套状态过滤白名单。
  */
-import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary, VerificationV2 } from '@peer-agent/protocol';
+import type { BotListItem, BotListSession, FollowUpProjection, MatterPresentationV1, MatterRun, MatterSummary, VerificationV2 } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
@@ -36,6 +36,8 @@ export interface SidebarTaskEntry {
   readonly updatedAt: string;
   readonly startedAt?: string;
   readonly endedAt?: string;
+  readonly durationMs?: number | null;
+  readonly presentation?: MatterPresentationV1;
   readonly followUp?: FollowUpProjection;
   readonly verificationActive?: boolean;
   readonly verificationV2?: VerificationV2;
@@ -230,6 +232,8 @@ function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
     updatedAt: session.updatedAt || '',
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
+    ...(session.presentation ? { presentation: session.presentation } : {}),
+    ...(session.presentation?.durationMs ? { durationMs: session.presentation.durationMs } : {}),
     followUp: session.followUp,
     phaseLabel: isStalledRunningStatusLabel(session.status, session.phaseLabel) ? undefined : session.phaseLabel,
     anchorMessageId: session.anchorMessageId,
@@ -246,6 +250,8 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     updatedAt: session.spawnedAt || '',
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
+    ...(session.presentation ? { presentation: session.presentation } : {}),
+    ...(session.presentation?.durationMs ? { durationMs: session.presentation.durationMs } : {}),
     followUp: session.followUp,
     verificationActive: session.verificationActive,
     ...(session.verificationV2 ? { verificationV2: session.verificationV2 } : {}),

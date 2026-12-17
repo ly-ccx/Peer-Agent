@@ -6,8 +6,8 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { MatterGit, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
-import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding, worktreeGateReason } from '@peer-agent/protocol';
+import type { MatterGit, MatterPresentationV1, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import { isMatterPresentationV1, isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding, worktreeGateReason } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
 import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
@@ -56,6 +56,8 @@ function readPhase(value: unknown): WorkerPhase {
 
 export interface DrawerSession {
   readonly workerPhase?: WorkerPhase;
+  readonly presentation?: MatterPresentationV1;
+  readonly workspaceBinding?: 'git_worktree' | 'in_place';
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
@@ -260,7 +262,7 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
   return groups;
 }
 
-export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason' | 'verificationV2'> & { readonly status: string | null };
+export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason' | 'verificationV2' | 'presentation'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
   return session.status === 'verification_failed'
@@ -366,6 +368,11 @@ export function isStalledRunningStatusLabel(status: string, statusLabel?: string
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
   fallback?: string, parentActive = false, verificationV2?: VerificationV2, matterGit?: MatterGit | null): string {
+  const isZh = i18n.locale.startsWith('zh');
+  // ADR 164 §5.2: Backend MatterPresentationV1 is the single source of truth when present.
+  if (session.presentation) {
+    return session.presentation.badgeLabel[isZh ? 'zh' : 'en'];
+  }
   const known = WORK_SESSION_STATUSES.find(status => status === session.status);
   const blockedCode = deterministicGateBlockedCode(verificationV2 ?? session.verificationV2, matterGit);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
@@ -378,7 +385,7 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   }
   if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason, parentActive);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
-  if (blockedCode) return formatDeterministicGateFact(blockedCode, i18n.locale.startsWith('zh'));
+  if (blockedCode) return formatDeterministicGateFact(blockedCode, isZh);
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
   if (session.status === 'blocked') return i18n.t('projectAgent.lineage.blocked');
@@ -476,8 +483,14 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
   const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
+  const presentation = isMatterPresentationV1(record.presentation) ? record.presentation : undefined;
+  const workspaceBinding = record.workspaceBinding === 'git_worktree' || record.workspaceBinding === 'in_place'
+    ? record.workspaceBinding
+    : undefined;
   return {
     sessionId,
+    ...(presentation ? { presentation } : {}),
+    ...(workspaceBinding ? { workspaceBinding } : {}),
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),

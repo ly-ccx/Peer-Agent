@@ -70,14 +70,19 @@ function hasMatterGitFields(git?: MatterGit | null): git is MatterGit {
   );
 }
 
-export function TaskBranchLineage({ binding, matterGit, workspacePath, i18n, onOpen, accessory }: {
+export function TaskBranchLineage({ binding, matterGit, workspaceBinding, workspacePath, i18n, onOpen, accessory }: {
   readonly binding?: WorkSessionDeliveryBinding;
   readonly matterGit?: MatterGit | null;
+  readonly workspaceBinding?: 'git_worktree' | 'in_place';
   readonly workspacePath?: string;
   readonly i18n: I18nRuntime;
   readonly onOpen: () => void;
   readonly accessory?: ReactNode;
 }) {
+  // Non-git_worktree (in_place) tasks never display a fake Git branch lineage bar (ADR 164 §5.3).
+  if (workspaceBinding === 'in_place') {
+    return accessory ? <div className="task-origin-bar">{accessory}</div> : null;
+  }
   if (hasMatterGitFields(matterGit)) {
     const repo = shortRepositoryName(matterGit.repo, workspacePath);
     const fullRepo = matterGit.repo?.trim() || undefined;
@@ -126,11 +131,13 @@ export function TaskBranchLineage({ binding, matterGit, workspacePath, i18n, onO
   </div>;
 }
 
-export function TaskBranchLineageDetails({ binding, matterGit, i18n }: {
+export function TaskBranchLineageDetails({ binding, matterGit, workspaceBinding, i18n }: {
   readonly binding?: WorkSessionDeliveryBinding;
   readonly matterGit?: MatterGit | null;
+  readonly workspaceBinding?: 'git_worktree' | 'in_place';
   readonly i18n: I18nRuntime;
 }) {
+  if (workspaceBinding === 'in_place') return null;
   if (!binding) {
     if (!hasMatterGitFields(matterGit)) return null;
     const repo = matterGit.repo?.trim() || undefined;

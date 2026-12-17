@@ -21,6 +21,10 @@ test('shared projection wire fixture',()=>{
     FinalizationState: p.isProjectionFinalizationState,
     TimelineState: p.isTimelineState,
     AttemptState: p.isAttemptState,
+    MatterPresentationPhase: p.isMatterPresentationPhase,
+    MatterPresentationTone: p.isMatterPresentationTone,
+    AttentionFlag: p.isAttentionFlag,
+    PresentationActionKind: p.isPresentationActionKind,
   })){
     assert.ok(f.enums[name].every((v: unknown)=>g(v)));
     assert.ok(!g('invalid'));
@@ -28,7 +32,7 @@ test('shared projection wire fixture',()=>{
 });
 test('strict shapes, required nullable fields and diagnostic redaction',()=>{
   const v=f.response;
-  for(const [g,value] of [[p.isReadProjectionV1Request,f.request],[p.isReadProjectionV1Response,v],[p.isMatterProjectionV2,v.items[0]],[p.isTurnAttemptProjection,v.attempts[0]],[p.isQuietRailProjection,v.rail[0]],[p.isNeedsYouActionProjection,v.actions[0]],[p.isFailureV1,v.attempts[0].failure]] as const){
+  for(const [g,value] of [[p.isReadProjectionV1Request,f.request],[p.isReadProjectionV1Response,v],[p.isMatterProjectionV2,v.items[0]],[p.isMatterPresentationV1,v.items[0].presentation],[p.isTurnAttemptProjection,v.attempts[0]],[p.isQuietRailProjection,v.rail[0]],[p.isNeedsYouActionProjection,v.actions[0]],[p.isFailureV1,v.attempts[0].failure]] as const){
     assert.ok(!g({...value,extra:1}));
   }
   assert.ok(!p.isReadProjectionV1Response({...v,nextCursor:null}));

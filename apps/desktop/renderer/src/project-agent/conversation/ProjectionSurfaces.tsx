@@ -1,9 +1,12 @@
 import { quarantineMessage } from '../state/projectionSnapshot';
-import { QuietEventRow } from './QuietEventRow';
-import { groupQuietTimeline } from '../state/quietFeedGrouping';
+import { QuietEventRow, ReplyEntities } from './QuietEventRow';
+import { selectActiveRailEvents } from '../state/quietFeedGrouping';
+import { isUnackedExceptionMatter } from '../state/projectionAnchoring';
+import { formatDuration } from '../state/taskExecutionDuration';
 import { useState, type ReactNode } from 'react';
 import { createFailureV1, isFailureV1, type MatterProjectionV2 as Matter, type NeedsYouActionProjection as Action,
   type TurnAttemptProjection as Attempt } from '@peer-agent/protocol';
+import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
 import { useProjection, type Projection } from '../state/useBotProjection';
 import type { MatterTarget } from '../state/botNavigationState';
@@ -25,6 +28,7 @@ export function FailureCard({attempt, author}: {attempt: Attempt; author: ReactN
   const [expanded, expand] = useState(false);
   const zh = p.locale === 'zh';
   const f = isFailureV1(attempt.failure) ? attempt.failure : undefined;
+  const duration = formatDuration(attempt.durationMs ?? f?.durationMs, p.locale);
   const retrying = !!p.busy && attempt.actionIds.includes(p.busy) && p.actions.some(a => a.actionId === p.busy && a.kind === 'retry_attempt');
   const cause = f && f.causeCode !== 'UNKNOWN' ? createFailureV1(f,p.locale).userSafeMessage : zh ? '操作未完成' : 'Operation did not complete.';
   const language = zh ? 0 : 1;
@@ -44,23 +48,24 @@ export function FailureCard({attempt, author}: {attempt: Attempt; author: ReactN
     nonzero:['失败','Failed'], invalid_reply:['响应无效','Invalid response'], empty:['无响应','Empty response'],
     cancelled:['已取消','Cancelled'], ok:['正常','Available'],
   }[f.helperExitKind][language];
+  const actionButtons = p.actions.filter(a => attempt.actionIds.includes(a.actionId) && (a.kind === 'reconcile' || a.kind === 'retry_attempt' && attempt.retryable));
   return <div className="projection-entry" {...stamp(p)} data-attempt={attempt.attemptId}>
     {author}
     <article className="projection-card is-failure">
       <header><strong><PeerIcon name="warning" size={15}/>{retrying ? (zh ? '正在重试…' : 'Retrying…') : cause + (zh ? '，消息已保留' : ' Your message was kept.')}</strong>
-        {f && f.durationMs > 0 && <small>{f.durationMs} ms</small>}</header>
-      <div className="projection-actions">
-        {p.actions.filter(a => attempt.actionIds.includes(a.actionId) && (a.kind === 'reconcile' || a.kind === 'retry_attempt' && attempt.retryable)).map(a => button(p,a))}
+        {duration && <small>{duration}</small>}</header>
+      {(actionButtons.length > 0 || Boolean(f)) && <div className="projection-actions">
+        {actionButtons.map(a => button(p,a))}
         {f && <button type="button" aria-expanded={expanded} onClick={() => expand(!expanded)}>
           {zh ? '查看原因' : 'View reason'}<PeerIcon name={expanded ? 'chevronDown' : 'chevronRight'} size={12}/></button>}
-      </div>
+      </div>}
       {expanded && f && <dl>{[
         [zh ? '阶段' : 'Stage', stage],
         [zh ? '原因码' : 'Reason code', f.causeCode],
         [zh ? '凭据助手来源' : 'Credential helper', helper],
         [zh ? '助手状态' : 'Helper status', status ??
           (f.helperExists == null ? (zh ? '未检测' : 'Unchecked') : f.helperExists ? (zh ? '存在' : 'Present') : (zh ? '缺失' : 'Missing'))],
-        ...(f.durationMs > 0 ? [[zh ? '耗时' : 'Duration', `${f.durationMs} ms`]] : []),
+        ...(duration ? [[zh ? '耗时' : 'Duration', duration]] : []),
         [zh ? '诊断编号' : 'Diagnostic ID', f.diagnosticId],
       ].map(([title,value]) => <div key={title}><dt>{title}</dt><dd>{value}</dd></div>)}</dl>}
     </article>
@@ -71,31 +76,44 @@ export function Receipt({item, open, author}: {item: Matter; open?: Open; author
   const p = useProjection()!;
   const zh = p.locale === 'zh';
   const ack = item.timeline.status === 'acked';
-  return <div className="projection-entry" {...stamp(p)} data-result={item.resultId}>
+  const pres = item.presentation;
+  const badge = pres?.badgeLabel[p.locale];
+  const detailLine = pres?.detailLine?.[p.locale];
+  const duration = formatDuration(pres?.durationMs, p.locale);
+  const summaryEligible = ack || isUnackedExceptionMatter(item);
+  const summary = summaryEligible && item.finalization.summary?.trim()
+    ? item.finalization.summary
+    : undefined;
+  const actions = p.actions.filter(a => item.actionIds.includes(a.actionId)
+    && ['retry_finalization','reconcile'].includes(a.kind));
+  return <div className="projection-entry" {...stamp(p)} data-result={item.resultId} data-tone={pres?.tone}>
     {author}
-    <article className="projection-card">
-      <header><strong>{item.display[p.locale]}</strong>{open && <button type="button" onClick={() => open({matterId:item.matterId, number:item.number, title:item.display[p.locale],
-          ...(ack && item.timeline.messageId ? {dossier:'timeline',replyTarget:{id:item.timeline.messageId}} : {})})}>
-        {zh ? '查看详情' : 'Details'}<PeerIcon name="chevronRight" size={12}/></button>}</header>
-      {ack && item.finalization.summary && <p>{item.finalization.summary}</p>}
-      <div className="projection-actions">{p.actions.filter(a => item.actionIds.includes(a.actionId)
-        && ['retry_finalization','reconcile'].includes(a.kind)).map(a => button(p,a))}</div>
+    <article className="projection-card" data-tone={pres?.tone}>
+      <header>
+        <strong>
+          <span>{item.display[p.locale]}</span>
+          {badge && <span className="projection-badge" data-tone={pres.tone}>{badge}</span>}
+          {duration && <small>{duration}</small>}
+        </strong>
+        {open && <button type="button" onClick={() => open({matterId:item.matterId, number:item.number, title:item.display[p.locale],
+            ...(ack && item.timeline.messageId ? {dossier:'timeline',replyTarget:{id:item.timeline.messageId}} : {})})}>
+          {zh ? '查看详情' : 'Details'}<PeerIcon name="chevronRight" size={12}/></button>}
+      </header>
+      {detailLine && <div className="projection-detail-line">{detailLine}</div>}
+      {summary && <div className="projection-summary"><ReplyEntities><MarkdownMessage content={summary}/></ReplyEntities></div>}
+      {actions.length > 0 && <div className="projection-actions">{actions.map(a => button(p,a))}</div>}
     </article>
   </div>;
 }
 
 export function ProjectionRail() {
   const p = useProjection()!;
-  const [expanded,setExpanded] = useState(false);
   const snapshot = p.snapshot;
   if (!p.active || !snapshot) return null;
-  const {ordered,folded} = groupQuietTimeline(snapshot);
-  if (ordered.length === 0 && folded.size === 0) return null;
+  const visible = selectActiveRailEvents(snapshot);
+  if (visible.length === 0) return null;
   return <section className="projection-rail" {...stamp(p)}>
-    {folded.size > 0 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <PeerIcon name={expanded ? 'chevronDown' : 'chevronRight'} size={12}/>{p.locale === 'zh' ? '已汇报的事件' : 'Reported events'} ({folded.size})</button>}
-    {ordered.filter(e => expanded || !folded.has(e)).map(e =>
-      <QuietEventRow key={e.eventId} item={e} locale={p.locale}/>)}
+    {visible.map(e => <QuietEventRow key={e.eventId} item={e} locale={p.locale}/>)}
   </section>;
 }
 
@@ -118,11 +136,13 @@ export function ProjectionBar({open, locate}: {open: Open; locate: (inputId:stri
     </div>}
     {a && (() => {
       const itemLabel = item?.display[p.locale] ?? '';
+      const badgeLabel = item?.presentation?.badgeLabel[p.locale] ?? '';
       const actionLabel = a.display[p.locale] ?? '';
-      const barText = itemLabel && actionLabel && itemLabel.endsWith(actionLabel)
+      const suffix = actionLabel || badgeLabel;
+      const barText = itemLabel && suffix && itemLabel.endsWith(suffix)
         ? itemLabel
-        : [itemLabel, actionLabel].filter(Boolean).join(' ');
-      return <div className="needs-you-bar" data-result={item?.resultId} data-action={a.actionId}>
+        : [itemLabel, suffix].filter(Boolean).join(' · ');
+      return <div className="needs-you-bar" data-result={item?.resultId} data-action={a.actionId} data-tone={item?.presentation?.tone}>
       <b>{zh ? '需要你' : 'Needs you'}</b><span>{barText}</span>
       <button type="button" onClick={() => {
         if (item) return open({matterId:item.matterId,number:item.number,title:item.display[p.locale],focusDecision:a.kind === 'decision_gate'});

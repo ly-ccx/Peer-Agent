@@ -1,6 +1,6 @@
 import { useProjection } from '../state/useBotProjection';
 import { FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
-import { activeFailedAttempts, filterRowsForProjection, isRenderableBotCard, partitionAnchoredAttempts, selectBottomReceipts } from '../state/projectionAnchoring';
+import { activeFailedAttempts, filterRowsForProjection, isRenderableBotCard, partitionAnchoredAttempts, partitionAnchoredExceptionReceipts } from '../state/projectionAnchoring';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
@@ -154,8 +154,23 @@ export function BotMessageList({
   const projection = useProjection();
   const snapshot = projection?.snapshot;
   const attempts = useMemo(() => activeFailedAttempts(snapshot), [snapshot]);
-  const receipts = useMemo(() => selectBottomReceipts(snapshot, sourceRows), [snapshot, sourceRows]);
   const rows = useMemo(() => filterRowsForProjection(sourceRows, snapshot), [sourceRows, snapshot]);
+  const matterOriginAnchors = useMemo(() => {
+    const anchorsMap = new Map<string, string>();
+    for (const session of workIndex.byId.values()) {
+      if (session.matterId && session.anchorMessageId && !anchorsMap.has(session.matterId)) {
+        anchorsMap.set(session.matterId, session.anchorMessageId);
+      }
+    }
+    return anchorsMap;
+  }, [workIndex]);
+  const anchoredReceipts = useMemo(
+    () => partitionAnchoredExceptionReceipts(rows, snapshot, matterOriginAnchors),
+    [rows, snapshot, matterOriginAnchors],
+  );
+  const hasAnyExceptionReceipts = anchoredReceipts.beforeFirstRow.length > 0
+    || anchoredReceipts.afterRowId.size > 0
+    || anchoredReceipts.trailing.length > 0;
   const anchoredAttempts = useMemo(() => partitionAnchoredAttempts(rows, attempts), [rows, attempts]);
   const author = <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
     executorKind={executorKind} runtimeManifestId={runtimeManifestId}/><span>{label}</span></div>;
@@ -163,6 +178,11 @@ export function BotMessageList({
     if (row.type !== 'message' || row.message.kind !== 'user_input') return null;
     const matched = anchoredAttempts.byRowId.get(row.message.id);
     return matched?.length ? matched.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>) : null;
+  };
+  const rowReceipts = (row: BotConversationViewRow) => {
+    const id = row.type === 'separator' ? row.id : row.type === 'reply' ? row.id : row.message.id;
+    const matched = anchoredReceipts.afterRowId.get(id);
+    return matched?.length ? matched.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>) : null;
   };
   const emptyThreadFailures = anchoredAttempts.unmatchedEmptyThread.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>);
   const activeReplyActivity = useMemo(
@@ -269,7 +289,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
       {rows.length === 0 ? emptyContent : null}
-      {!emptyThreadFailures.length && !receipts.length && rows.length === 0 ? (
+      {!emptyThreadFailures.length && !hasAnyExceptionReceipts && rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
             executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
@@ -278,6 +298,7 @@ export function BotMessageList({
       ) : null}
       {scroll.view.before > 0 ? <div className="bot-thread-spacer" style={{ height: scroll.view.before }} /> : null}
       <HandoffReceiptScope scope={receiptScope} i18n={i18n} onOpenWork={onLocateSession}>
+      {anchoredReceipts.beforeFirstRow.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
       {scroll.visibleRows.map((row) => (
         <ConversationRowView key={conversationRowKey(row)} rowKey={conversationRowKey(row)}
           settled={!(row.type === 'reply' && replyRowRunning(row))}
@@ -407,6 +428,7 @@ export function BotMessageList({
           })()
         )}
         {rowFailures(row)}
+        {rowReceipts(row)}
         </ConversationRowView>
       ))}
       </HandoffReceiptScope>
@@ -414,7 +436,7 @@ export function BotMessageList({
         <div className="bot-thread-spacer" style={{ height: scroll.view.after }} />
       ) : null}
       {emptyThreadFailures}
-      {receipts.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
+      {anchoredReceipts.trailing.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
       {projection && <ProjectionRail/>}
       <div className="bot-thread-tail"  ref={scroll.tailRef}>{trailing}</div>
     </div>

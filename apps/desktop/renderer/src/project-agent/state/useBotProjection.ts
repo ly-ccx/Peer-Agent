@@ -3,6 +3,7 @@ import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } f
 import type { NeedsYouActionProjection as Action, ProjectionScope, ReadProjectionV1Response as Snapshot } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { acceptSnapshot, readSnapshot } from './projectionSnapshot';
+import { publishProjectionAttention } from './projectionAttentionStore';
 
 type State = { snapshot?: Snapshot; busy?: string; notice?: 'pending' | 'conflict' | 'error' | 'offline' };
 function controller(scope: ProjectionScope, locale: 'zh' | 'en') {
@@ -26,10 +27,17 @@ function controller(scope: ProjectionScope, locale: 'zh' | 'en') {
       try {
         const page = await readSnapshot(scope, locale, clientApi.projectAgentReadProjectionV1, () => id === generation);
         if (id !== generation) return;
-        if (page) update({snapshot: acceptSnapshot(state.snapshot, page), ...((state.notice === 'error' || state.notice === 'offline') && {notice: undefined})});
+        if (page) {
+          const accepted = acceptSnapshot(state.snapshot, page);
+          update({snapshot: accepted, ...((state.notice === 'error' || state.notice === 'offline') && {notice: undefined})});
+          publishProjectionAttention(scope.workspaceId, accepted);
+        }
       } catch (error) {
         if (id !== generation) return;
-        if (error instanceof Error && error.message === 'PermissionDenied') update({snapshot: undefined});
+        if (error instanceof Error && error.message === 'PermissionDenied') {
+          update({snapshot: undefined});
+          publishProjectionAttention(scope.workspaceId, undefined);
+        }
         update({notice: error instanceof Error && error.message === 'offline_cutover_required' ? 'offline' : 'error'});
       }
     } while (dirty);

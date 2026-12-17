@@ -409,7 +409,63 @@ fn row_summary(
     if let Some(read) = read {
         decision_gate::project(read, id, &mut summary, false)?;
     }
+    let awaiting_approval = runs
+        .first()
+        .is_some_and(|r| r["hostStatus"] == "awaiting_approval");
+    let failure_code = runs.first().and_then(|r| {
+        r["failureCode"]
+            .as_str()
+            .or_else(|| r["blockReason"].as_str())
+    });
+    attach_presentation(read, id, doc, &mut summary, awaiting_approval, failure_code);
     Ok(summary)
+}
+
+fn attach_presentation(
+    read: Option<&MatterRead<'_>>,
+    id: &str,
+    doc: &Value,
+    target: &mut Value,
+    awaiting_approval: bool,
+    failure_code: Option<&str>,
+) {
+    if let Some(read) = read.filter(|_| !id.is_empty())
+        && let Ok(Some(records)) = read.presentation_records(id)
+        && let Ok(bundle) = crate::vnext::projection::build_matter_presentation_from_records(
+            &records,
+            awaiting_approval,
+            failure_code,
+        )
+    {
+        target["presentation"] = json!(bundle.presentation);
+        target["workspaceBinding"] = json!(if bundle.is_git_worktree {
+            "git_worktree"
+        } else {
+            "in_place"
+        });
+        target["legacyCompat"] = json!(bundle.legacy_compat);
+        if let Some(ev) = bundle.evidence_facts {
+            target["evidenceFacts"] = json!(ev);
+        }
+        if let Some(wf) = bundle.worktree_facts {
+            target["worktreeFacts"] = json!(wf);
+        }
+        target["attentionFlags"] = json!(bundle.presentation.attention_flags);
+        return;
+    }
+    // Fallback for pre-v10 read paths / fixtures: still go through the single builder.
+    let presentation = crate::vnext::projection::build_matter_presentation(
+        &crate::vnext::projection::MatterPresentationInput {
+            matter_id: id.to_owned(),
+            number: doc["number"].as_u64().unwrap_or_default(),
+            matter_status: doc["status"].as_str().unwrap_or("in_progress").to_owned(),
+            has_open_gate: doc["needsYou"] == true || unresolved_decision(doc),
+            awaiting_approval,
+            failure_code: failure_code.map(str::to_owned),
+            ..Default::default()
+        },
+    );
+    target["presentation"] = json!(presentation);
 }
 
 fn attach_collaboration(
@@ -646,6 +702,23 @@ impl MatterService {
                 None
             };
             crate::orchestration::project_detail(read, &id, &mut doc)?;
+            let awaiting_approval = runs
+                .first()
+                .is_some_and(|r| r["hostStatus"] == "awaiting_approval");
+            let failure_code = runs.first().and_then(|r| {
+                r["failureCode"]
+                    .as_str()
+                    .or_else(|| r["blockReason"].as_str())
+            });
+            let doc_snapshot = doc.clone();
+            attach_presentation(
+                Some(read),
+                &id,
+                &doc_snapshot,
+                &mut doc,
+                awaiting_approval,
+                failure_code,
+            );
             if next_run.is_none() {
                 runs.extend(read.historical_session_page(
                     &id,
@@ -920,6 +993,25 @@ impl MatterService {
             read.ok_or(MatterStoreError::NotFound)?
                 .run(id, session, epoch)?;
             Ok(())
+        })
+    }
+
+    pub(crate) fn presentation_bundle(
+        &self,
+        scope: &str,
+        id: &str,
+    ) -> Result<Option<crate::vnext::projection::MatterPresentationBundle>> {
+        self.read(scope, |read| {
+            let Some(read) = read else { return Ok(None) };
+            let Some(records) = read.presentation_records(id)? else {
+                return Ok(None);
+            };
+            Ok(
+                crate::vnext::projection::build_matter_presentation_from_records(
+                    &records, false, None,
+                )
+                .ok(),
+            )
         })
     }
 

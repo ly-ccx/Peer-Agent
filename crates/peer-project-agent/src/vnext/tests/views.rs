@@ -40,10 +40,21 @@ fn vnext_projection_semantics_and_recovery() {
             assert!(h.flush(F, &l).unwrap().is_none());
             continue;
         }
-        let msg = h.flush(F, &l).unwrap().unwrap();
+        let _msg = h.flush(F, &l).unwrap().unwrap();
         let p = super::projection(&h.kernel, &l);
         assert_eq!(foreground(&p, &[]), ["receipt"]);
-        assert_eq!(p.rail[0].folded_into_message_id.as_ref(), Some(&msg));
+        // ADR 164 §3.6 / §5.4: Once acked into natural main-chat timeline, Matter never stays in snapshot.rail.
+        assert!(
+            p.rail.iter().all(|r| r.result_id != p.items[0].result_id),
+            "acked Matter must not remain in snapshot.rail: {:?}",
+            p.rail
+        );
+        assert_eq!(
+            p.items[0].presentation.phase,
+            MatterPresentationPhase::Failed
+        );
+        assert_eq!(p.items[0].presentation.tone, MatterPresentationTone::Danger);
+        assert_eq!(p.items[0].presentation.badge_label.zh, "核对未通过");
         assert_eq!(p.items[0].display.zh, "#1 核对未通过，已汇报结果");
         assert_eq!(
             p.items[0].display.en,
@@ -1079,4 +1090,529 @@ fn vnext_projection_surfaces_worktree_fact_reasons_from_verification_v2() {
         assert_eq!(projected.items[0].display.zh, expected_zh);
         assert_eq!(projected.items[0].display.en, expected_en);
     }
+}
+
+#[test]
+fn adr164_wave_b_presentation_all_key_states_and_duration_invariants() {
+    use peer_protocol::projection::{
+        AttentionFlag, ExecutionEvidenceFact, FinalizationState, GateState,
+        MatterPresentationPhase as Phase, MatterPresentationTone as Tone,
+        PresentationActionKind as Kind, ProjectionOutcome as O, ProjectionStatus as V,
+        ProjectionValidity, TimelineState as T, WorktreeDiffStat, WorktreeFacts,
+    };
+    use projection::{MatterPresentationInput, build_matter_presentation};
+
+    let base_done = || MatterPresentationInput {
+        matter_id: "m-58".into(),
+        number: 58,
+        matter_status: "delivered".into(),
+        execution_outcome: Some(O::Completed),
+        verification_status: V::Passed,
+        delivery_validity: ProjectionValidity::Valid,
+        l1_gate: GateState::Passed,
+        finalization_status: FinalizationState::Completed,
+        timeline_status: T::Acked,
+        started_at_ms: Some(1_000),
+        ended_at_ms: Some(6_500),
+        ..Default::default()
+    };
+
+    // 1a. General in_place 0-commit done -> Good, "已完成", no merge_worktree, real positive duration.
+    let in_place = build_matter_presentation(&base_done());
+    assert_eq!(in_place.phase, Phase::Done);
+    assert_eq!(in_place.tone, Tone::Good);
+    assert_eq!(in_place.badge_label.zh, "已完成");
+    assert_eq!(in_place.duration_ms, Some(5_500));
+    assert!(
+        !in_place
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::MergeWorktree)
+    );
+
+    // 1b. Hosted git_worktree 0-commit clean -> Neutral, "已汇报 · 无新增提交", no merge_worktree.
+    let zero_commit = build_matter_presentation(&MatterPresentationInput {
+        is_git_worktree: true,
+        worktree_facts: Some(WorktreeFacts {
+            base_commit: "aaa".into(),
+            head_commit: "aaa".into(),
+            ahead_commits: 0,
+            dirty_count: 0,
+            untracked_count: 0,
+            unfinished_git_op: None,
+            changed_files: vec![],
+            diff_stat: WorktreeDiffStat::default(),
+        }),
+        ..base_done()
+    });
+    assert_eq!(zero_commit.phase, Phase::Done);
+    assert_eq!(zero_commit.tone, Tone::Neutral);
+    assert_eq!(zero_commit.badge_label.zh, "已汇报 · 无新增提交");
+    assert_eq!(
+        zero_commit.detail_line.as_ref().map(|d| d.zh.as_str()),
+        Some("工作树无新增提交")
+    );
+    assert!(
+        !zero_commit
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::MergeWorktree)
+    );
+
+    // 2. Hosted worktree dirty uncommitted changes -> NeedsUser, Warn, disabled merge + 3 recovery actions.
+    let dirty = build_matter_presentation(&MatterPresentationInput {
+        is_git_worktree: true,
+        worktree_facts: Some(WorktreeFacts {
+            base_commit: "aaa".into(),
+            head_commit: "aaa".into(),
+            ahead_commits: 0,
+            dirty_count: 1,
+            untracked_count: 1,
+            unfinished_git_op: None,
+            changed_files: vec!["src/main.rs".into(), "notes.md".into()],
+            diff_stat: WorktreeDiffStat::default(),
+        }),
+        ..base_done()
+    });
+    assert_eq!(dirty.phase, Phase::NeedsUser);
+    assert_eq!(dirty.tone, Tone::Warn);
+    assert_eq!(dirty.badge_label.zh, "有未提交改动");
+    assert!(
+        dirty
+            .detail_line
+            .as_ref()
+            .unwrap()
+            .zh
+            .contains("2 处未提交改动")
+    );
+    assert!(
+        dirty
+            .attention_flags
+            .contains(&AttentionFlag::UncommittedWorktreeChanges)
+    );
+    assert!(
+        dirty
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::InspectDirtyWorktree && a.enabled)
+    );
+    assert!(
+        dirty
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::AskWorkerCommit && a.enabled)
+    );
+    assert!(
+        dirty
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::DiscardWorktree && a.enabled)
+    );
+    let merge = dirty
+        .actions
+        .iter()
+        .find(|a| a.kind == Kind::MergeWorktree)
+        .unwrap();
+    assert!(!merge.enabled);
+    assert!(merge.blocked_reason.is_some());
+
+    // 3. Partial execution with denials -> Done, Warn, "部分已执行", NO auto full rerun.
+    let partial = build_matter_presentation(&MatterPresentationInput {
+        evidence_facts: Some(ExecutionEvidenceFact {
+            evidence_captured: true,
+            tool_call_count: 4,
+            failed_tool_count: 0,
+            denied_tool_count: 1,
+            touched_path_count: 3,
+            ..Default::default()
+        }),
+        ..base_done()
+    });
+    assert_eq!(partial.phase, Phase::Done);
+    assert_eq!(partial.tone, Tone::Warn);
+    assert_eq!(partial.badge_label.zh, "部分已执行");
+    assert_eq!(
+        partial.detail_line.as_ref().unwrap().zh,
+        "已执行 3 项，1 项审批被拒"
+    );
+    assert!(
+        partial
+            .attention_flags
+            .contains(&AttentionFlag::PartialExecutionWithDenials)
+    );
+    assert!(!partial.actions.iter().any(|a| a.kind == Kind::RerunMatter));
+
+    // 4. Writable task with zero tool execution -> Done, Warn, zero_tool_execution.
+    let zero_tools = build_matter_presentation(&MatterPresentationInput {
+        attention_flags: vec![AttentionFlag::ZeroToolExecution],
+        ..base_done()
+    });
+    assert_eq!(zero_tools.phase, Phase::Done);
+    assert_eq!(zero_tools.tone, Tone::Warn);
+    assert_eq!(zero_tools.badge_label.zh, "已完成 · 未观测到工具执行");
+    assert!(
+        zero_tools
+            .attention_flags
+            .contains(&AttentionFlag::ZeroToolExecution)
+    );
+
+    // 5. Effect unknown with pre-crash tool records -> EffectUnknown, Warn, "待对账", reconcile action.
+    let unknown = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-59".into(),
+        number: 59,
+        run_state: Some("effect_unknown".into()),
+        execution_outcome: Some(O::Unknown),
+        evidence_facts: Some(ExecutionEvidenceFact {
+            evidence_captured: true,
+            tool_call_count: 4,
+            ..Default::default()
+        }),
+        started_at_ms: Some(1_000),
+        ended_at_ms: Some(1_000), // 0ms delta must yield None, NEVER Some(0)
+        ..Default::default()
+    });
+    assert_eq!(unknown.phase, Phase::EffectUnknown);
+    assert_eq!(unknown.tone, Tone::Warn);
+    assert_eq!(unknown.badge_label.zh, "待对账");
+    assert!(
+        unknown
+            .detail_line
+            .as_ref()
+            .unwrap()
+            .zh
+            .contains("4 条命令记录")
+    );
+    assert_eq!(unknown.duration_ms, None);
+    assert!(
+        unknown
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::ReconcileUnknown)
+    );
+
+    // 6. L3 error stub / execution failed -> Failed, Danger, "执行失败".
+    let failed = build_matter_presentation(&MatterPresentationInput {
+        delivery_validity: ProjectionValidity::ErrorStubRejected,
+        failure_code: Some("http_429_rate_limit".into()),
+        ..base_done()
+    });
+    assert_eq!(failed.phase, Phase::Failed);
+    assert_eq!(failed.tone, Tone::Danger);
+    assert_eq!(failed.badge_label.zh, "执行失败");
+    assert!(failed.detail_line.as_ref().unwrap().zh.contains("429"));
+
+    // 7. RestrictedLocal permission denial -> NeedsUser, Warn, open_permissions action.
+    let restricted = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-60".into(),
+        number: 60,
+        failure_code: Some("write_not_authorized".into()),
+        ..Default::default()
+    });
+    assert_eq!(restricted.phase, Phase::NeedsUser);
+    assert_eq!(restricted.tone, Tone::Warn);
+    assert!(
+        restricted
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::OpenPermissions)
+    );
+
+    // 8. Legacy v9 verification_failed compatibility (no_code_changes / other).
+    let legacy_zero = build_matter_presentation(&MatterPresentationInput {
+        verification_status: V::Blocked,
+        reason_codes: vec!["no_code_changes".into()],
+        ..base_done()
+    });
+    assert_eq!(legacy_zero.phase, Phase::Done);
+    assert_eq!(legacy_zero.tone, Tone::Neutral);
+    assert_eq!(legacy_zero.badge_label.zh, "已完成 · 无新增提交");
+
+    let legacy_other = build_matter_presentation(&MatterPresentationInput {
+        verification_status: V::Blocked,
+        reason_codes: vec!["commit_mismatch".into()],
+        ..base_done()
+    });
+    assert_eq!(legacy_other.phase, Phase::Failed);
+    assert_eq!(legacy_other.tone, Tone::Warn);
+    assert_eq!(legacy_other.badge_label.zh, "历史核验未通过");
+    assert!(
+        legacy_other
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::CloseMatter)
+    );
+    assert!(
+        legacy_other
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::RerunMatter)
+    );
+}
+
+#[test]
+fn adr164_wave_b_cross_read_endpoint_parity_and_stale_attempt_filter() {
+    use crate::matter::{Brief, DetailPage, ListPage, MatterService};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = MatterService::fixture(dir.path(), "w");
+    let bot_id = crate::BotProfileStore::new(dir.path())
+        .read("w")
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let brief: Brief = serde_json::from_value(json!({
+        "title": "Check worktree zero commit parity",
+        "goal": "Ensure single presentation across all read APIs",
+        "doneMeans": "Verified"
+    }))
+    .unwrap();
+    let created = svc.create_user("w", "op-create", brief).unwrap();
+    let matter_id = created.receipt["matterId"].as_str().unwrap().to_owned();
+    let now = chrono::Utc::now().timestamp_millis();
+    let store = peer_store::matter::MatterStore::new(dir.path()).with_registration(|home, w| {
+        crate::BotProfileStore::new(home)
+            .read(w)
+            .filter(|p| p.is_active() && p.workspace_id == w)
+            .and_then(|p| p.registration_id)
+    });
+    store
+        .write("w", |tx| {
+            tx.link_run(
+                &matter_id,
+                "session-r-parity",
+                1,
+                &json!({
+                    "sessionId": "session-r-parity",
+                    "followUpEpoch": 1,
+                    "role": "worker",
+                    "executionMode": "write",
+                    "isolation": "worktree",
+                    "state": "queued",
+                    "briefRevision": 1,
+                    "deliveryContract": "code_patch",
+                    "runtimeIdentity": "peer",
+                    "permissionVersion": 1,
+                    "artifacts": {"spec.md": digest(format!("sentinel-{matter_id}"))}
+                }),
+            )
+        })
+        .unwrap();
+    let lease = store
+        .acquire_worker_run_lease("w", &matter_id, "session-r-parity", 1, now)
+        .unwrap();
+    let mut k = Kernel::open_live(dir.path()).unwrap();
+    let w_state = k.workspace_writer_state("w").unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: "w",
+        owner: &w_state.owner,
+        generation: w_state.generation,
+        now,
+    };
+    let logical_id = k.register_bot("w", &bot_id).unwrap();
+    let run = db::Run {
+        matter: &matter_id,
+        run: &lease.run_id,
+        epoch: 1,
+        version: 2,
+    };
+    let settled = db::Run { version: 3, ..run };
+    let id = k
+        .settle_run(
+            db::Operation {
+                fence,
+                key: "settle-r-parity",
+            },
+            run,
+            db::Evidence {
+                report_digest: "report",
+                commit: None,
+                evidence_refs: vec!["proof".into()],
+                outcome: "completed",
+                lease_token: lease.fencing_token,
+            },
+        )
+        .unwrap();
+    let snap_now = k
+        .read_bot_projection_snapshot("w", &bot_id, &logical_id, None, 512)
+        .unwrap();
+    let ver = snap_now.results[0].version;
+    k.record_verification(
+        db::Operation {
+            fence,
+            key: "verify-r-parity",
+        },
+        settled,
+        &id,
+        ver,
+        "passed",
+        &json!({
+            "revision": "rev-1",
+            "execution_status": "completed",
+            "delivery_validity": "valid",
+            "deterministic_gate": {"state": "passed", "codes": []},
+            "semantic_verification": {"state": "skipped", "reason": "not_required"},
+            "evidenceFacts": {
+                "evidenceCaptured": true,
+                "toolCallCount": 3,
+                "failedToolCount": 0,
+                "deniedToolCount": 0,
+                "touchedPathCount": 0,
+                "commandSamples": []
+            },
+            "worktreeFacts": {
+                "baseCommit": "abc1234",
+                "headCommit": "abc1234",
+                "aheadCommits": 0,
+                "dirtyCount": 0,
+                "untrackedCount": 0,
+                "unfinishedGitOp": null,
+                "changedFiles": [],
+                "diffStat": {"files": 0, "insertions": 0, "deletions": 0}
+            },
+            "attentionFlags": []
+        }),
+    )
+    .unwrap();
+    let r_row = &k
+        .read_bot_projection_snapshot("w", &bot_id, &logical_id, None, 512)
+        .unwrap()
+        .results[0];
+    let claim_fence = db::Fence {
+        now: now + 100,
+        ..fence
+    };
+    let claim = k
+        .claim_finalization(
+            db::Operation {
+                key: "claim-200",
+                fence: claim_fence,
+            },
+            settled,
+            &r_row.result_id,
+            r_row.version,
+            now + 600,
+        )
+        .unwrap();
+    let [seq, generation, version]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+    let r_ver = k
+        .read_bot_projection_snapshot("w", &bot_id, &logical_id, None, 512)
+        .unwrap()
+        .results[0]
+        .version;
+    k.commit_finalization(
+        db::Operation {
+            fence: claim_fence,
+            key: "finish-r-parity",
+        },
+        settled,
+        &r_row.result_id,
+        r_ver,
+        db::Lease {
+            owner: claim_fence.owner,
+            seq,
+            generation,
+            version,
+        },
+        &db::Conclusion {
+            status: "completed",
+            summary: Some("报告已完成"),
+            error: None,
+            action: None,
+        },
+    )
+    .unwrap();
+    let _msg = k
+        .commit_next_timeline_item(claim_fence, &logical_id)
+        .unwrap()
+        .unwrap();
+    drop(k);
+
+    // Seed an older non-retryable failed attempt overtaken by a newer user attempt.
+    let db_path = dir.path().join(peer_store::matter::MATTER_DATABASE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO turn_attempts(
+                attempt_id, logical_conversation_id, input_id, input_ref, attempt_kind,
+                idempotency_key, fingerprint, state, retryable,
+                failure_stage, failure_cause_code, user_safe_message,
+                version, created_at, updated_at
+             ) VALUES('stale-fail', ?, 'in-old', 'input-in-old', 'foreground', 'k-old', 'fp-old', 'failed', 0, 'model_load', 'MODEL_LOAD_FAILED', '模型加载失败', 1, 100, 100)",
+            rusqlite::params![&logical_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_attempts(
+                attempt_id, logical_conversation_id, input_id, input_ref, attempt_kind,
+                idempotency_key, fingerprint, state, retryable,
+                version, created_at, updated_at
+             ) VALUES('newer-ok', ?, 'in-new', 'input-in-new', 'foreground', 'k-new', 'fp-new', 'answered', 0, 1, 500, 900)",
+            rusqlite::params![&logical_id],
+        )
+        .unwrap();
+    }
+
+    let k = Kernel::open_live(dir.path()).unwrap();
+    let proj = projection::read(
+        &k,
+        projection::Main {
+            workspace: "w",
+            bot: &bot_id,
+            logical: &logical_id,
+        },
+        &ReadProjectionV1Request {
+            workspace_id: "w".into(),
+            bot_id: bot_id.clone(),
+            logical_conversation_id: logical_id.clone(),
+            limit: 512,
+            after_seq: None,
+            cursor: None,
+            locale: "zh".into(),
+        },
+        vec![],
+    )
+    .unwrap();
+    // 1. Acked Matter must NOT appear in rail.
+    assert!(
+        proj.rail.is_empty(),
+        "acked Matter leaked into rail: {:?}",
+        proj.rail
+    );
+    // 2. Stale non-retryable failed attempt overtaken by newer input must be filtered out.
+    assert!(
+        proj.attempts.iter().all(|a| a.attempt_id != "stale-fail"),
+        "stale non-retryable attempt leaked: {:?}",
+        proj.attempts
+    );
+    // 3. No fake 0 ms duration in attempts.
+    for a in &proj.attempts {
+        assert_ne!(a.duration_ms, Some(0));
+        if let Some(f) = &a.failure {
+            assert_ne!(f.duration_ms(), Some(0));
+        }
+    }
+    // 4. Same MatterPresentationV1 from read_projection_v1, MatterService::list, and MatterService::get!
+    drop(k);
+    let list = svc.list("w", &ListPage::default()).unwrap();
+    let detail = svc.get("w", &matter_id, &DetailPage::default()).unwrap();
+    let from_projection = serde_json::to_value(
+        &proj
+            .items
+            .iter()
+            .find(|item| item.matter_id == matter_id)
+            .unwrap()
+            .presentation,
+    )
+    .unwrap();
+    let from_detail = detail["matter"]["presentation"].clone();
+    let from_list = ["needsYou", "active", "delivered", "cancelled"]
+        .into_iter()
+        .flat_map(|g| list[g].as_array().into_iter().flatten())
+        .find(|row| row["matterId"] == matter_id)
+        .unwrap()["presentation"]
+        .clone();
+    assert_eq!(from_projection, from_detail);
+    assert_eq!(from_projection, from_list);
+    assert_eq!(from_projection["phase"], "done");
+    assert_eq!(from_projection["tone"], "neutral");
+    assert_eq!(from_projection["badgeLabel"]["zh"], "已汇报 · 无新增提交");
 }
