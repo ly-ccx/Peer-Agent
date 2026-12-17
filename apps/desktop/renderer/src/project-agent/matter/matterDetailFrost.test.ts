@@ -935,3 +935,41 @@ test('Matter question names the same responder in the cover and wait banner', ()
     assert.match(render('zh-CN', waiting), /等待关联的协作助手恢复执行/);
   }
 });
+
+test('ProjectionRail returns null and renders no empty container when snapshot has zero rail events', () => {
+  const { ProjectionRail } = load(join(rendererSrc, 'project-agent/conversation/ProjectionSurfaces.tsx')) as {
+    ProjectionRail: React.ComponentType;
+  };
+  const { ProjectionContext } = load(join(rendererSrc, 'project-agent/state/useBotProjection.ts')) as {
+    ProjectionContext: React.Context<unknown>;
+  };
+  const value = {
+    active: true,
+    locale: 'zh',
+    snapshot: {
+      schemaVersion: 1,
+      generation: 1,
+      snapshotSeq: 5,
+      logicalConversationId: 'logical-1',
+      segmentNo: 1,
+      items: [],
+      attempts: [],
+      rail: [],
+      actions: [],
+      tombstones: [],
+      resetRequired: false,
+    },
+    actions: [],
+    busy: undefined,
+    blocked: undefined,
+    notice: undefined,
+    act: async () => 'ok',
+    refresh: async () => {},
+  };
+  assert.equal(
+    renderToStaticMarkup(
+      React.createElement(ProjectionContext.Provider, { value }, React.createElement(ProjectionRail)),
+    ),
+    '',
+  );
+});

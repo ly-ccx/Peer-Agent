@@ -4,10 +4,23 @@ use crate::ReadConversationOptions;
 use peer_store::QuietWindow;
 use serde_json::{Value, json};
 
-pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
+pub(crate) enum Decoded {
+    Message(Value),
+    /// Known internal kernel/outbox record that stays audited in SQLite but
+    /// does not project to a visible chat bubble.
+    Skip,
+    /// Unknown or future entity/purpose pair requiring a client upgrade.
+    Unsupported,
+}
+
+pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
     let p = &row["payload"];
-    let entity = row["entityKind"].as_str()?;
-    let purpose = row["purpose"].as_str()?;
+    let Some(entity) = row["entityKind"].as_str() else {
+        return Decoded::Unsupported;
+    };
+    let Some(purpose) = row["purpose"].as_str() else {
+        return Decoded::Unsupported;
+    };
     let mut out = match (entity, purpose) {
         ("legacy", "history")
         | ("digest", "summary")
@@ -24,8 +37,11 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
             json!({"kind":"system_card","role":"assistant","card":"agent_unavailable","createdAt":p["createdAt"],"replyTo":p["replyTo"],"meta":{"attemptId":row["entityId"],"errorCode":"config_lock_busy","inputAdmissionHeld":true},"content":"本机模型配置暂被占用，消息已保存。"})
         }
         ("attempt", "failure") => {
+            let Some(anchor) = row["inputAnchor"].as_str() else {
+                return Decoded::Unsupported;
+            };
             json!({"kind":"system_card","role":"assistant","card":"agent_unavailable",
-            "turnId":row["turnId"],"createdAt":row["failedAt"],"replyTo":[row["inputAnchor"].as_str()?],"meta":{"attemptId":row["entityId"],"errorCode":p["causeCode"],"diagnostic":p},"content":p["userSafeMessage"]})
+            "turnId":row["turnId"],"createdAt":row["failedAt"],"replyTo":[anchor],"meta":{"attemptId":row["entityId"],"errorCode":p["causeCode"],"diagnostic":p},"content":p["userSafeMessage"]})
         }
         ("boundary", "admission" | "reset" | "handoff") => {
             json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","content":"","nativeSessionGeneration":p["generation"]})
@@ -37,49 +53,68 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
             }
             reply
         }
-        ("decision_gate", "card") | ("gate", "escalation") => {
-            let gate = if entity == "gate" {
-                &p["gate"]
+        ("decision_gate", "card")
+        | ("gate", "escalation" | "question")
+        | ("legacy_receipt", "emit_decision_gate") => {
+            let gate = if entity == "decision_gate" {
+                p["card"]["gateId"].as_str()
             } else {
-                &p["card"]["gateId"]
+                p["gate"].as_str().or_else(|| p["gateId"].as_str())
             };
-            let reference = json!({"workspaceId":workspace,"matterId":p["matterId"].as_str()?,"gateId":gate.as_str()?});
+            let (Some(matter_id), Some(gate_id)) = (
+                p["matterId"].as_str().filter(|s| !s.is_empty()),
+                gate.filter(|s| !s.is_empty()),
+            ) else {
+                return Decoded::Skip;
+            };
+            let reference = json!({"workspaceId":workspace,"matterId":matter_id,"gateId":gate_id});
             json!({"kind":"system_card","role":"assistant","card":"decision_gate","content":"",
  "cards":[{"cardId":row["id"],"kind":"decision_gate","actions":[{"id":"open_matter","payload":reference}]}]})
         }
         ("delivery", "card") => {
             let mut card = p["card"].clone();
             if !card.is_object() {
-                return None;
+                return Decoded::Skip;
+            }
+            if card["cardId"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                card["cardId"] = row["id"].clone();
             }
             card["kind"] = json!("matter_delivery");
             card["matterId"] = p["matterId"].clone();
             card["activityId"] = p["activityId"].clone();
             json!({"kind":"system_card","role":"assistant","cards":[card],"content":""})
         }
-        ("gate", name) if name.starts_with("answered/v") => {
-            json!({"kind":"system_card","role":"assistant","cards":[{"kind":"decision_gate","gateId":p["gateId"],"matterId":p["matterId"],"status":"answered"}],"content":""})
+        ("legacy_receipt", "emit_delivery_light_card") => {
+            let (Some(matter_id), Some(activity_id)) = (
+                p["matterId"].as_str().filter(|s| !s.is_empty()),
+                p["activityId"].as_str().filter(|s| !s.is_empty()),
+            ) else {
+                return Decoded::Skip;
+            };
+            json!({"kind":"system_card","role":"assistant","cards":[{"cardId":row["id"],"kind":"matter_delivery","matterId":matter_id,"activityId":activity_id}],"content":""})
         }
+        ("gate", name) if name.starts_with("answered/v") => return Decoded::Skip,
         ("gate", name) if name.starts_with("reply/v") => {
             json!({"kind":"agent_reply","role":"assistant","content":p["text"],"gateId":p["gateId"],"matterId":p["matterId"]})
         }
         ("activity" | "reservation" | "wait" | "execution_unknown", "notice")
-        | ("preparation", "cancelled") => {
-            json!({"kind":"system_card","role":"assistant","matterId":p["matterId"],"meta":p,"content":p["notice"].as_str().unwrap_or_default()})
-        }
-        _ => return None,
+        | ("preparation", "cancelled") => return Decoded::Skip,
+        _ => return Decoded::Unsupported,
     };
     if !out.is_object() {
-        return None;
+        return Decoded::Unsupported;
     }
     if entity == "legacy"
         && let Some(old) = out["id"].as_str()
     {
+        let Some(row_id) = row["id"].as_str() else {
+            return Decoded::Unsupported;
+        };
         let old_card = format!("card:question:reply:{old}");
         if let Some(cards) = out["cards"].as_array_mut() {
             for card in cards {
                 if card["cardId"] == old_card {
-                    card["cardId"] = json!(format!("card:question:reply:{}", row["id"].as_str()?));
+                    card["cardId"] = json!(format!("card:question:reply:{row_id}"));
                 }
             }
         }
@@ -89,7 +124,14 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     if out["createdAt"].is_null() {
         out["createdAt"] = p["createdAt"].clone()
     }
-    Some(out)
+    Decoded::Message(out)
+}
+
+pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
+    match decode(workspace, row) {
+        Decoded::Message(out) => Some(out),
+        Decoded::Skip | Decoded::Unsupported => None,
+    }
 }
 
 pub fn window(
@@ -137,12 +179,14 @@ pub fn window(
     let mut messages = Vec::new();
     let mut cursor = None;
     for row in page.messages {
-        let Some(mut m) = message(main.workspace, row) else {
-            return json!({"ok":false,"code":"UPGRADE_REQUIRED"});
-        };
         if page.has_more && cursor.is_none() {
-            cursor = m["id"].as_str().map(str::to_owned);
+            cursor = row["id"].as_str().map(str::to_owned);
         }
+        let mut m = match decode(main.workspace, row) {
+            Decoded::Message(m) => m,
+            Decoded::Skip => continue,
+            Decoded::Unsupported => return json!({"ok":false,"code":"UPGRADE_REQUIRED"}),
+        };
         if m["kind"] == "agent_turn" {
             quiet.turns.push(m.clone())
         }
@@ -195,15 +239,22 @@ pub(crate) fn interactions(
         let mut snapshot =
             k.interaction_snapshot(main.workspace, main.bot, main.logical, before)?;
         if let Some(id) = before {
-            let boundary =
-                message(main.workspace, snapshot.message(id)?).ok_or(db::Error::Corrupt)?;
-            quiet.before = boundary["createdAt"].as_str().map(str::to_owned);
+            let row = snapshot.message(id)?;
+            quiet.before = match decode(main.workspace, row.clone()) {
+                Decoded::Message(boundary) => boundary["createdAt"].as_str().map(str::to_owned),
+                Decoded::Skip => row["payload"]["createdAt"].as_str().map(str::to_owned),
+                Decoded::Unsupported => return Err(db::Error::Corrupt),
+            };
         }
         let mut selected = Vec::new();
         let mut turns = std::collections::HashMap::new();
         let mut more = false;
         while let Some(row) = snapshot.previous()? {
-            let mut m = message(main.workspace, row.clone()).ok_or(db::Error::Invalid)?;
+            let mut m = match decode(main.workspace, row.clone()) {
+                Decoded::Message(m) => m,
+                Decoded::Skip => continue,
+                Decoded::Unsupported => return Err(db::Error::Invalid),
+            };
             if !crate::is_visible_bot_message(&m) {
                 continue;
             }

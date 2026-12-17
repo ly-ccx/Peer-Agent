@@ -24,8 +24,23 @@
   container: task-stage / inline-size;
 }
 
+.bot-task-stage > .worker-progress,
+.bot-task-stage > .matter-finalization {
+  width: var(--bot-column-width, min(800px, calc(100% - 48px)));
+  margin-inline: auto;
+}
+
+.bot-task-stage > .worker-progress {
+  padding: 2px 14px 8px;
+  font-size: 12px;
+  color: var(--graphite-soft);
+  line-height: 1.45;
+}
+
 @container task-stage (max-width: 440px) {
-  .bot-task-stage > .bot-composer-shell {
+  .bot-task-stage > .bot-composer-shell,
+  .bot-task-stage > .worker-progress,
+  .bot-task-stage > .matter-finalization {
     width: calc(100% - 2 * var(--space-2));
   }
 }

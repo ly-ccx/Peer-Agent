@@ -90,6 +90,7 @@ export function ProjectionRail() {
   const snapshot = p.snapshot;
   if (!p.active || !snapshot) return null;
   const {ordered,folded} = groupQuietTimeline(snapshot);
+  if (ordered.length === 0 && folded.size === 0) return null;
   return <section className="projection-rail" {...stamp(p)}>
     {folded.size > 0 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       <PeerIcon name={expanded ? 'chevronDown' : 'chevronRight'} size={12}/>{p.locale === 'zh' ? '已汇报的事件' : 'Reported events'} ({folded.size})</button>}

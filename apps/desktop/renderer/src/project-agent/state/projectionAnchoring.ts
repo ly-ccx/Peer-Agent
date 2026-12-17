@@ -3,7 +3,46 @@ import type {
   ReadProjectionV1Response as Snapshot,
   TurnAttemptProjection as Attempt,
 } from '@peer-agent/protocol';
+import type { BotChatCard } from './botConversationState';
 import type { BotConversationViewRow } from './botReplyContinuity';
+
+const SELF_RENDERING_CARD_KINDS = new Set([
+  'familiarize',
+  'agent_stopped',
+  'agent_unavailable',
+  'plan_approval',
+  'approval',
+]);
+
+export function isRenderableBotCard(card: BotChatCard): boolean {
+  if (
+    card.matterVerification
+    || card.matterRunFailure
+    || card.matterCandidateReview
+    || card.matterDelivery
+    || card.handoff
+    || card.completionReview
+  ) {
+    return true;
+  }
+  if (card.kind === 'decision_gate') {
+    const payload = card.actions?.find(a => a.id === 'open_matter')?.payload;
+    return typeof payload?.matterId === 'string'
+      && payload.matterId.length > 0
+      && typeof payload?.gateId === 'string'
+      && payload.gateId.length > 0;
+  }
+  if (SELF_RENDERING_CARD_KINDS.has(card.kind)) return true;
+  if (card.content.trim().length > 0) return true;
+  return Boolean(card.actions?.length);
+}
+
+export function isEmptySystemCardRow(row: BotConversationViewRow): boolean {
+  if (row.type !== 'message' || row.message.kind !== 'system_card') return false;
+  if (row.activity || row.processRounds?.length || row.narration?.length) return false;
+  if (row.message.content.trim().length > 0) return false;
+  return !row.message.cards.some(isRenderableBotCard);
+}
 
 function stripInputPrefix(id: string): string {
   return id.startsWith('input-') ? id.slice('input-'.length) : id;
@@ -107,7 +146,8 @@ export function filterRowsForProjection(
   sourceRows: readonly BotConversationViewRow[],
   snapshot: Snapshot | undefined,
 ): readonly BotConversationViewRow[] {
-  if (!snapshot) return sourceRows;
+  const nonEmptyRows = sourceRows.filter(row => !isEmptySystemCardRow(row));
+  if (!snapshot) return nonEmptyRows;
   const replaced = new Set(
     snapshot.items.flatMap(m =>
       m.timeline.messageId && (m.timeline.status === 'acked' || m.finalization.status === 'no_reply')
@@ -116,7 +156,7 @@ export function filterRowsForProjection(
     ),
   );
   const attempts = activeFailedAttempts(snapshot);
-  const { anchoredAttemptIds, anchoredInputKeys } = partitionAnchoredAttempts(sourceRows, attempts);
+  const { anchoredAttemptIds, anchoredInputKeys } = partitionAnchoredAttempts(nonEmptyRows, attempts);
   // Also collect all active failed input keys so in-window legacy agent_unavailable rows
   // never duplicate a live FailureCard.
   const allFailedKeys = new Set<string>(anchoredInputKeys);
@@ -126,7 +166,7 @@ export function filterRowsForProjection(
   const allFailedAttemptIds = new Set<string>(anchoredAttemptIds);
   for (const attempt of attempts) allFailedAttemptIds.add(attempt.attemptId);
 
-  return sourceRows.filter(row => {
+  return nonEmptyRows.filter(row => {
     if (row.type === 'reply') {
       if (row.messages.length && row.messages.every(m => replaced.has(m.id))) return false;
       // Never replace an unrelated turn, running work, or a nonempty response.

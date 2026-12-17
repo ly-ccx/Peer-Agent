@@ -96,3 +96,21 @@ test('task failure notices render as inset Frost diagnostic cards with muted mon
   assert.match(code, /font-size:\s*11px;/);
   assert.match(code, /color:\s*var\(--graphite-soft\);/);
 });
+
+test('task stage worker progress and finalization align to the centered composer column width', () => {
+  assert.match(
+    workspaceCss,
+    /\.bot-task-stage > \.worker-progress,\s*\.bot-task-stage > \.matter-finalization\s*\{[^}]*width:\s*var\(--bot-column-width,\s*min\(800px,\s*calc\(100% - 48px\)\)\);[^}]*margin-inline:\s*auto;/,
+  );
+  const progressMatch = workspaceCss.match(/^\.bot-task-stage > \.worker-progress\s*\{([^}]*)\}/m);
+  assert.ok(progressMatch, 'Missing dedicated .bot-task-stage > .worker-progress rule');
+  const progress = progressMatch[1];
+  assert.match(progress, /padding:\s*2px 14px 8px;/);
+  assert.match(progress, /font-size:\s*12px;/);
+  assert.match(progress, /color:\s*var\(--graphite-soft\);/);
+  assert.match(progress, /line-height:\s*1\.45;/);
+  assert.match(
+    workspaceCss,
+    /@container task-stage \(max-width: 440px\)\s*\{\s*\.bot-task-stage > \.bot-composer-shell,\s*\.bot-task-stage > \.worker-progress,\s*\.bot-task-stage > \.matter-finalization\s*\{[^}]*width:\s*calc\(100% - 2 \* var\(--space-2\)\);/,
+  );
+});

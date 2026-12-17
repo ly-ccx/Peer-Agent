@@ -399,9 +399,11 @@ impl LogicalTurn {
                 continue;
             }
             let seq = item["seq"].as_i64();
-            let message =
-                crate::vnext::conversation::message(&self.workspace, item).ok_or_else(denied)?;
-            history.push(message);
+            match crate::vnext::conversation::decode(&self.workspace, item) {
+                crate::vnext::conversation::Decoded::Message(message) => history.push(message),
+                crate::vnext::conversation::Decoded::Skip => {}
+                crate::vnext::conversation::Decoded::Unsupported => return Err(denied()),
+            }
             if let Some((at, marker)) = &marker
                 && seq == Some(*at)
             {

@@ -837,3 +837,197 @@ fn vnext_multi_segment_logical_timeline_reads_sealed_active_and_inflight_inputs(
         1
     );
 }
+
+#[test]
+fn conversation_projection_skips_internal_notices_and_empty_answered_gate_shells() {
+    use rusqlite::params;
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut k = Kernel::open_isolated(dir.path()).unwrap();
+    let l = k.initialize_workspace(F, 1_000_000, "bot").unwrap();
+    let main = projection::Main {
+        workspace: "w",
+        bot: "bot",
+        logical: &l,
+    };
+
+    // 1) Enqueue a real user input followed by a real assistant answer.
+    k.enqueue_input(op("in-1"), &l, "u1", "看看 #58 的情况")
+        .unwrap();
+    let c1 = k
+        .claim_next_due_input(op("claim-1"), &l, 900_000)
+        .unwrap()
+        .unwrap();
+    k.transition_attempt(
+        op("run-1"),
+        &c1.attempt_id,
+        c1.version,
+        db::Transition::Running("mt-1"),
+    )
+    .unwrap();
+    let answer_body = json!({"text":"好的，我现在去查一下。","replyTo":[c1.input_ref],"attemptId":c1.attempt_id,"createdAt":"2026-12-17T08:00:01Z"});
+    while k.commit_next_timeline_item(F, &l).unwrap().is_some() {}
+
+    // 2) Inject persisted timeline_outbox rows covering all 6 internal notice/cancelled/answered-gate
+    // shapes (including Round 57 seq 17482 `activity/notice` for `matter_orphaned_in_progress`),
+    // plus a valid `delivery/card` without `cardId` and a `gate/question` row.
+    let db_path = dir.path().join("candidate.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut next_seq: i64 = conn
+        .query_row(
+            "SELECT next_seq FROM logical_conversations WHERE logical_conversation_id=?",
+            [&l],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut insert_outbox = |entity_kind: &str, entity_id: &str, purpose: &str, payload: Value| {
+        let raw = payload.to_string();
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        let msg_id = format!("msg-{entity_kind}-{entity_id}-{next_seq}");
+        conn.execute(
+            "INSERT INTO timeline_outbox(deterministic_message_id,entity_kind,entity_id,purpose,target_logical_conversation_id,seq,payload_json,payload_digest,state,next_due_at)
+             VALUES(?,?,?,?,?,?,?,?,'pending',0)",
+            params![msg_id, entity_kind, entity_id, purpose, l, next_seq, raw, digest],
+        )
+        .unwrap();
+        next_seq += 1;
+    };
+
+    insert_outbox(
+        "activity",
+        "act-17482",
+        "notice",
+        json!({
+            "matterId": "m-58",
+            "activityId": "act-17482",
+            "notice": {"reason": "matter_orphaned_in_progress", "epoch": 1, "firedRevision": 18}
+        }),
+    );
+    insert_outbox(
+        "activity",
+        "act-timeout",
+        "notice",
+        json!({
+            "text": "verifier_timeout",
+            "matterId": "m-58",
+            "createdAt": "2026-12-17T08:00:00.500Z",
+            "payload": {"error": "verifier_timeout"}
+        }),
+    );
+    insert_outbox(
+        "reservation",
+        "run-res",
+        "notice",
+        json!({"kind": "reservation_ended", "matterId": "m-58", "runId": "run-res", "outcome": "cancelled", "receipt": "r-1"}),
+    );
+    insert_outbox(
+        "wait",
+        "wait-1",
+        "notice",
+        json!({"waitId": "w-1", "version": 1, "status": "fired", "matterId": "m-58", "kind": "timer"}),
+    );
+    insert_outbox(
+        "execution_unknown",
+        "run-unk",
+        "notice",
+        json!({"kind": "outcome_unknown", "matterId": "m-58", "runId": "run-unk", "transition": "outcome_unknown"}),
+    );
+    insert_outbox(
+        "preparation",
+        "prep-1",
+        "cancelled",
+        json!({"matterId": "m-58", "sessionId": "s-1", "reason": "cancelled"}),
+    );
+    insert_outbox(
+        "gate",
+        "gate-answered",
+        "answered/v2",
+        json!({"gateId": "gate-answered", "matterId": "m-58", "version": 2, "createdAt": "2026-12-17T08:00:00.700Z", "kind": "decision_answered"}),
+    );
+    insert_outbox(
+        "delivery",
+        "deliv-1",
+        "card",
+        json!({"matterId": "m-58", "activityId": "deliv-1", "kind": "delivery", "card": {"trust": "verified"}, "createdAt": "2026-12-17T08:00:00.800Z"}),
+    );
+    insert_outbox(
+        "gate",
+        "gate-open",
+        "question",
+        json!({"gateId": "gate-open", "matterId": "m-58", "questions": [], "createdAt": "2026-12-17T08:00:00.900Z", "kind": "decision_asked"}),
+    );
+    insert_outbox("attempt", &c1.attempt_id, "answer", answer_body);
+    conn.execute(
+        "UPDATE logical_conversations SET next_seq=? WHERE logical_conversation_id=?",
+        params![next_seq, l],
+    )
+    .unwrap();
+    drop(conn);
+
+    while k.commit_next_timeline_item(F, &l).unwrap().is_some() {}
+
+    // 3) Both `conversation::window` and `conversation::interactions` must succeed
+    // and never emit empty `content: ""` cardless `system_card` shells.
+    let opts = crate::ReadConversationOptions {
+        limit: Some(50),
+        ..Default::default()
+    };
+    let mut quiet_w = peer_store::QuietWindow::default();
+    let win = super::super::conversation::window(&k, main, &opts, &mut quiet_w);
+    assert_eq!(win["ok"], true, "{win}");
+
+    let mut quiet_i = peer_store::QuietWindow::default();
+    let inter = super::super::conversation::interactions(dir.path(), &k, main, &opts, &mut quiet_i);
+    assert_eq!(inter["ok"], true, "{inter}");
+
+    for (label, page) in [("window", &win), ("interactions", &inter)] {
+        let msgs = page["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            4,
+            "{label} should contain only user_input, delivery card, open gate card, and agent_reply: {msgs:?}"
+        );
+        for msg in msgs {
+            if msg["kind"] == "system_card" {
+                let has_text = msg["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_valid_card = msg["cards"].as_array().is_some_and(|cards| {
+                    !cards.is_empty()
+                        && cards
+                            .iter()
+                            .all(|c| c["cardId"].as_str().is_some_and(|id| !id.is_empty()))
+                });
+                assert!(
+                    has_text || has_valid_card,
+                    "{label} emitted empty system_card shell: {msg}"
+                );
+            }
+        }
+        assert!(
+            msgs.iter().any(|m| m["kind"] == "system_card"
+                && m["cards"][0]["kind"] == "matter_delivery"
+                && m["cards"][0]["cardId"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())),
+            "{label} missing delivery card with cardId: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["kind"] == "system_card"
+                && m["cards"][0]["kind"] == "decision_gate"
+                && m["cards"][0]["actions"][0]["payload"]["gateId"] == "gate-open"),
+            "{label} missing open gate/question card: {msgs:?}"
+        );
+    }
+
+    // 4) Unknown future entity/purpose still returns Decoded::Unsupported (UPGRADE_REQUIRED).
+    assert!(matches!(
+        super::super::conversation::decode(
+            "w",
+            json!({"id":"future-1","conversation":l,"entityKind":"future_kind","entityId":"x","purpose":"v99","payload":{}})
+        ),
+        super::super::conversation::Decoded::Unsupported
+    ));
+}
