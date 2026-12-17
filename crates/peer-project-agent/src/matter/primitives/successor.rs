@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 fn upgraded_delivery(
     parent: DeliveryContract,
     requested: Option<&Value>,
+    managed_worktree: bool,
 ) -> Result<DeliveryContract> {
     use DeliveryContract::*;
     let explicit = requested
@@ -13,7 +14,12 @@ fn upgraded_delivery(
         .transpose()
         .map_err(|_| invalid())?;
     match (parent, explicit) {
-        (ResearchReport, None) | (_, Some(CodePatch)) => Ok(CodePatch),
+        (ResearchReport, None) => Ok(if managed_worktree {
+            CodePatch
+        } else {
+            ConditionalFix
+        }),
+        (_, Some(CodePatch)) => Ok(CodePatch),
         (ResearchReport | ConditionalFix, Some(ConditionalFix)) => Ok(ConditionalFix),
         (contract, None) => Ok(contract),
         _ => Err(MatterError::Rejected("delivery_contract_frozen")),
@@ -37,7 +43,10 @@ pub(super) fn checkpoint(phase: &str) -> Result<()> {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Upgrade {
     execution_mode: ExecutionMode,
-    isolation: Isolation,
+    #[serde(default)]
+    isolation: Option<String>,
+    #[serde(default)]
+    workspace_binding: Option<contract::WorkspaceBinding>,
     target_repo: Option<String>,
     base_ref: Option<String>,
 }
@@ -120,21 +129,33 @@ impl MatterService {
         parent: &ExecutionContract,
     ) -> Result<(ValidatedContract, String, Option<String>)> {
         let delegated = args.get("upgradeToWrite").is_some();
-        let delivery = upgraded_delivery(parent.delivery(), args.get("deliveryContract"))?;
         let request: Upgrade = if delegated {
             let input = &args["upgradeToWrite"];
             Upgrade {
                 execution_mode: ExecutionMode::Write,
-                isolation: Isolation::Worktree,
+                isolation: input["isolation"].as_str().map(str::to_owned),
+                workspace_binding: input
+                    .get("workspaceBinding")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .map(parse)
+                    .transpose()?,
                 target_repo: input["targetRepo"].as_str().map(str::to_owned),
                 base_ref: input["baseRef"].as_str().map(str::to_owned),
             }
         } else {
             parse(args["upgrade_request"].clone())?
         };
+        let parsed_iso = match (request.workspace_binding, request.isolation.as_deref()) {
+            (Some(contract::WorkspaceBinding::InPlace), _) => Isolation::None,
+            (Some(contract::WorkspaceBinding::GitWorktree), _) => Isolation::Worktree,
+            (None, Some(raw)) => {
+                Isolation::parse_compat(raw).ok_or(MatterError::Rejected("invalid_upgrade"))?
+            }
+            (None, None) => Isolation::Auto,
+        };
         if !parent.read_only
             || request.execution_mode != ExecutionMode::Write
-            || request.isolation != Isolation::Worktree
             || args.get("narrow").is_some()
         {
             return Err(MatterError::Rejected("invalid_upgrade"));
@@ -152,33 +173,46 @@ impl MatterService {
         {
             return Err(MatterError::Rejected("independent_approval_required"));
         }
+        if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
+            return Err(MatterError::Rejected("write_not_authorized"));
+        }
         let runtime = args
             .get("targetRuntime")
             .filter(|v| !v.is_null())
             .cloned()
             .map(parse)
             .transpose()?;
-        let repo = supervisor
+        let admitted_repo = supervisor
             .admit_matter_dispatch(
                 (turn.scope, turn.workspace),
-                "worktree",
+                parsed_iso.name(),
                 false,
                 (request.target_repo.as_deref(), request.base_ref.as_deref()),
                 runtime.as_ref(),
             )
-            .map_err(MatterError::RuntimeRejected)?
-            .ok_or(MatterError::Rejected("needs-target"))?;
-        let reference = crate::git_baselines::resolve_dispatch_base(
-            &self.home,
-            turn.scope,
-            Some(&repo),
-            request.base_ref.as_deref(),
-        );
-        let base = crate::worktree::baseline(&turn.workspace.join(&repo), reference.as_deref())
-            .map_err(MatterError::Rejected)?;
-        if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
-            return Err(MatterError::Rejected("write_not_authorized"));
-        }
+            .map_err(MatterError::RuntimeRejected)?;
+        let (repo, reference, base) = match admitted_repo {
+            Some(repo) => {
+                let reference = crate::git_baselines::resolve_dispatch_base(
+                    &self.home,
+                    turn.scope,
+                    Some(&repo),
+                    request.base_ref.as_deref(),
+                );
+                let base =
+                    crate::worktree::baseline(&turn.workspace.join(&repo), reference.as_deref())
+                        .map_err(MatterError::Rejected)?;
+                (Some(repo), reference, Some(base))
+            }
+            None => {
+                if parsed_iso == Isolation::Worktree {
+                    return Err(MatterError::Rejected("needs-target"));
+                }
+                (None, None, None)
+            }
+        };
+        let managed = repo.is_some();
+        let delivery = upgraded_delivery(parent.delivery(), args.get("deliveryContract"), managed)?;
         let id = required_text(args, "matterId")?;
         let brief_revision = self
             .store
@@ -209,12 +243,25 @@ impl MatterService {
             selection.manifest_id,
             selection.binding
         ]));
-        let mut root = ExecutionContract::root(false, "worktree", &digest)?;
-        root.delivery_contract = Some(delivery);
-        root.validate_delivery(true)?;
+        let mut root = ExecutionContract::root_orthogonal(
+            if managed {
+                contract::TaskKind::Code
+            } else {
+                contract::TaskKind::General
+            },
+            contract::AccessMode::WorkspaceWrite,
+            if managed {
+                contract::WorkspaceBinding::GitWorktree
+            } else {
+                contract::WorkspaceBinding::InPlace
+            },
+            delivery,
+            &digest,
+        )?;
+        root.validate_delivery(managed)?;
         root.grant_origin = format!("upgrade:{digest}");
-        root.target_repo = Some(repo);
-        root.base_ref = Some(base);
+        root.target_repo = repo;
+        root.base_ref = base;
         Ok((
             build_contract(None, ContractRequest::Dispatch(root), turn.holds_lease)?,
             digest,
@@ -559,12 +606,14 @@ impl MatterService {
             if legacy_read_only {
                 let mut parent =
                     ExecutionContract::root(true, "none", &format!("legacy-resume:{operation}"))?;
-                parent.delivery_contract = Some(legacy_delivery);
+                parent.legacy_compat = true;
+                parent.delivery_contract = Some(DeliveryContract::ResearchReport);
                 (parent, true, None)
             } else if force_read_only {
                 let mut parent =
                     ExecutionContract::root(false, "none", &format!("legacy-resume:{operation}"))?;
-                parent.delivery_contract = Some(DeliveryContract::ResearchReport);
+                parent.legacy_compat = true;
+                parent.delivery_contract = Some(DeliveryContract::ConditionalFix);
                 (parent, true, None)
             } else {
                 let policy = crate::verifier::delegated_access(&self.home, turn.scope)
@@ -588,34 +637,61 @@ impl MatterService {
                             .and_then(|p| p["deliveryBinding"]["baseRef"].as_str())
                     })
                     .filter(|v| !v.is_empty());
-                let repo = supervisor
+                let resume_iso = if hint_repo.is_some() {
+                    "worktree"
+                } else {
+                    "auto"
+                };
+                let admitted_repo = supervisor
                     .admit_matter_dispatch(
                         (turn.scope, turn.workspace),
-                        "worktree",
+                        resume_iso,
                         false,
                         (hint_repo, hint_base),
                         runtime_spec.as_ref(),
                     )
-                    .map_err(MatterError::RuntimeRejected)?
-                    .ok_or(MatterError::Rejected("needs-target"))?;
-                let reference = crate::git_baselines::resolve_dispatch_base(
-                    &self.home,
-                    turn.scope,
-                    Some(&repo),
-                    hint_base,
-                );
-                let base =
-                    crate::worktree::baseline(&turn.workspace.join(&repo), reference.as_deref())
+                    .map_err(MatterError::RuntimeRejected)?;
+                match admitted_repo {
+                    Some(repo) => {
+                        let reference = crate::git_baselines::resolve_dispatch_base(
+                            &self.home,
+                            turn.scope,
+                            Some(&repo),
+                            hint_base,
+                        );
+                        let base = crate::worktree::baseline(
+                            &turn.workspace.join(&repo),
+                            reference.as_deref(),
+                        )
                         .map_err(MatterError::Rejected)?;
-                let mut parent = ExecutionContract::root(
-                    false,
-                    "worktree",
-                    &format!("legacy-resume:{operation}"),
-                )?;
-                parent.delivery_contract = Some(legacy_delivery);
-                parent.target_repo = Some(repo);
-                parent.base_ref = Some(base);
-                (parent, true, reference)
+                        let mut parent = ExecutionContract::root(
+                            false,
+                            "worktree",
+                            &format!("legacy-resume:{operation}"),
+                        )?;
+                        parent.legacy_compat = true;
+                        parent.delivery_contract =
+                            Some(if legacy_delivery == DeliveryContract::ResearchReport {
+                                DeliveryContract::ConditionalFix
+                            } else {
+                                legacy_delivery
+                            });
+                        parent.target_repo = Some(repo);
+                        parent.base_ref = Some(base);
+                        (parent, true, reference)
+                    }
+                    None => {
+                        let mut parent = ExecutionContract::root_orthogonal(
+                            contract::TaskKind::General,
+                            contract::AccessMode::WorkspaceWrite,
+                            contract::WorkspaceBinding::InPlace,
+                            DeliveryContract::ConditionalFix,
+                            &format!("legacy-resume:{operation}"),
+                        )?;
+                        parent.legacy_compat = true;
+                        (parent, true, None)
+                    }
+                }
             }
         };
         parent.delivery_contract = Some(parent.delivery());

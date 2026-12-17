@@ -332,6 +332,13 @@ fn verification(r: Option<&db::ResultRecord>) -> Result<ProjectionVerification> 
                 });
             let l2 = if l1 == GateState::Blocked {
                 None
+            } else if let Some(semantic_state) = fields
+                .get("semantic_verification")
+                .and_then(|v| v.get("state"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| state::<ReviewState>(s).ok())
+            {
+                Some(semantic_state)
             } else {
                 match status {
                     Status::Passed => Some(ReviewState::Passed),

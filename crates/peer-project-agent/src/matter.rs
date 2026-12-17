@@ -16,6 +16,8 @@ use std::{collections::HashSet, path::Path};
 
 mod activity;
 #[cfg(test)]
+mod adr164_wave_a_tests;
+#[cfg(test)]
 pub(crate) mod cancel_cleanup_tests;
 mod candidate_review;
 pub(crate) mod decision_gate;
@@ -45,6 +47,7 @@ mod pull_requests;
 mod review;
 pub(crate) use review::result_evidence;
 pub(crate) mod contract;
+pub(crate) mod path_lease;
 mod primitives;
 mod thread;
 pub use primitives::LiveDispatch;

@@ -313,20 +313,22 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
     let head = commit(&selected, "new main tip");
     assert_ne!(sha, head);
     init(&f.workspace.path().join("Peer-Knowledge"));
-    let mut blocked = None;
-    for isolation in ["auto", "worktree", "none"] {
-        let baseline = (isolation == "worktree").then_some("release");
-        let (summary, plan) = f.spawn(isolation, None, baseline);
-        f.blocked(&summary, &plan, "discovery", "needs-target");
-        let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
-        assert_eq!(
-            diagnostic["candidates"],
-            json!([{"repoKey":"Peer-Agent"},{"repoKey":"Peer-Knowledge"}])
-        );
-        if isolation == "worktree" {
-            blocked = Some(summary);
-        }
+    for isolation in ["auto", "none"] {
+        let (summary, plan) = f.spawn(isolation, None, None);
+        assert_eq!(plan["deliveryBinding"]["effectiveIsolation"], "none");
+        f.host
+            .supervisor()
+            .cancel_session_by_agent(&f.scope, &summary.session_id, "release test lease", true)
+            .unwrap();
     }
+    let (summary, plan) = f.spawn("worktree", None, Some("release"));
+    f.blocked(&summary, &plan, "discovery", "needs-target");
+    let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
+    assert_eq!(
+        diagnostic["candidates"],
+        json!([{"repoKey":"Peer-Agent"},{"repoKey":"Peer-Knowledge"}])
+    );
+    let original = summary;
     let fakes = [
         "../outside",
         "/etc",
@@ -346,7 +348,6 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
             .start
             .is_empty()
     );
-    let original = blocked.unwrap();
     let supervisor = f.host.supervisor();
     let revision = supervisor.read_plan(&original.plan_id).unwrap()["version"]
         .as_u64()
@@ -429,7 +430,7 @@ fn adr144_linked_candidates_keep_checkout_identity_in_the_same_common_dir() {
         ],
     );
     let linked_head = commit(&linked, "linked checkout");
-    let (summary, plan) = f.spawn("auto", None, None);
+    let (summary, plan) = f.spawn("worktree", None, None);
     f.blocked(&summary, &plan, "discovery", "needs-target");
     let (_, bound) = f.spawn("auto", Some("linked"), None);
     let binding = &bound["deliveryBinding"];
@@ -458,8 +459,17 @@ fn adr144_linked_candidates_keep_checkout_identity_in_the_same_common_dir() {
 fn adr144_non_git_unborn_detached_and_named_bases() {
     let f = Fixture::new();
     let repo = f.workspace.path();
-    let (_, auto) = f.spawn("auto", None, None);
+    let (auto_summary, auto) = f.spawn("auto", None, None);
     assert_eq!(auto["deliveryBinding"]["effectiveIsolation"], "none");
+    f.host
+        .supervisor()
+        .cancel_session_by_agent(
+            &f.scope,
+            &auto_summary.session_id,
+            "release in-place lease",
+            true,
+        )
+        .unwrap();
     let (summary, strict) = f.spawn("worktree", None, None);
     f.blocked(&summary, &strict, "discovery", "git_not_repository");
     git(repo, &["init", "-b", "main"]);

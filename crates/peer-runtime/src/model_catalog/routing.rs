@@ -414,9 +414,9 @@ pub fn resolve_worker_role_target(
     role: &str,
     policy: Option<&Value>,
     read_only: bool,
-    worktree: bool,
+    _worktree: bool,
 ) -> Result<Option<RoutedRoleTarget>, ExecSelectionError> {
-    resolve(home, role, policy, worktree, None, !read_only)
+    resolve(home, role, policy, true, None, !read_only)
 }
 
 pub(super) fn resolve_native_role_target(

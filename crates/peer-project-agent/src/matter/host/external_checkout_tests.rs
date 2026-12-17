@@ -140,25 +140,37 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         "modelRouting":{"roles":{"verifier":{"mode":"fixed","target":{"runtimeId":"offline-acp","modelId":"default"}}}},
     }).to_string()).unwrap();
 
-    let outside_worktree = service.dispatch_supervised(
-        host.supervisor(),
-        &crate::matter::LiveDispatch {
-            scope,
-            workspace: &workspace,
-            conversation_id: handoff,
-            anchors: &["input-1".into()],
-            holds_lease: true,
-        },
-        &json!({
-            "title":"External without a worktree", "goal":"No prompt",
-            "doneMeans":["No effects"], "specBody":"Control", "workspaceMode":"worktree",
-            "isolation":"none", "operationId":"no-worktree", "runtimeSpec":{"instanceId":"offline-acp"},
-        }),
-    ).unwrap_err();
-    assert!(
-        matches!(outside_worktree, MatterError::RuntimeRejected(error)
-        if error.code == "runtime_worker_worktree_required")
+    // ADR 164: external runtimes are admitted for in-place execution without forcing a worktree.
+    let in_place = service
+        .dispatch_supervised(
+            host.supervisor(),
+            &crate::matter::LiveDispatch {
+                scope,
+                workspace: &workspace,
+                conversation_id: handoff,
+                anchors: &["input-1".into()],
+                holds_lease: true,
+            },
+            &json!({
+                "title":"External in-place", "goal":"Allow in-place external run",
+                "doneMeans":["In-place run admitted"], "specBody":"Control", "workspaceMode":"in_place",
+                "isolation":"none", "operationId":"in-place-external", "runtimeSpec":{"instanceId":"offline-acp"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(in_place["ok"], true);
+    let in_place_run = in_place["runId"].as_str().unwrap();
+    let in_place_plan = host
+        .supervisor()
+        .find_plan_by_session(scope, in_place_run)
+        .unwrap();
+    assert_eq!(
+        in_place_plan["deliveryBinding"]["effectiveIsolation"],
+        "none"
     );
+    host.supervisor()
+        .cancel_session_by_agent(scope, in_place_run, "cleanup test fixture", true)
+        .unwrap();
 
     let successor = "handoff-successor";
     let select_from = |operation| {

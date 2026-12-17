@@ -15,32 +15,46 @@ impl NativeConversationRuntime {
         workspace_id: &str,
         matter_id: Option<&str>,
     ) -> Result<(), Failure> {
-        let managed = self
+        let canonical_home = self
             .home
             .canonicalize()
-            .map_err(|_| Failure::WorktreeRootUnmanaged)?
-            .join("goal-plans/worktrees");
-        if workspace == managed || !workspace.starts_with(&managed) {
-            return Err(Failure::WorktreeRootUnmanaged);
-        }
-        if !workspace
-            .join(".git")
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file())
-        {
-            return Err(Failure::WorktreeGitMissing);
-        }
-        let (dev, ino) =
-            peer_store::path_dev_ino(workspace).map_err(|_| Failure::WorktreeIdentityMismatch)?;
-        if identity.worktree_id.as_deref() != Some(&format!("{dev:x}-{ino:x}")) {
-            return Err(Failure::WorktreeIdentityMismatch);
+            .map_err(|_| Failure::WorktreeRootUnmanaged)?;
+        let registered = canonical_workspace(bot).ok_or(Failure::ScopeMismatch)?;
+        if let Some(expected_worktree_id) = identity.worktree_id.as_deref() {
+            let managed = canonical_home.join("goal-plans/worktrees");
+            if workspace == managed || !workspace.starts_with(&managed) {
+                return Err(Failure::WorktreeRootUnmanaged);
+            }
+            if !workspace
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            {
+                return Err(Failure::WorktreeGitMissing);
+            }
+            let (dev, ino) = peer_store::path_dev_ino(workspace)
+                .map_err(|_| Failure::WorktreeIdentityMismatch)?;
+            if expected_worktree_id != format!("{dev:x}-{ino:x}") {
+                return Err(Failure::WorktreeIdentityMismatch);
+            }
+        } else {
+            let canonical_ws = workspace
+                .canonicalize()
+                .map_err(|_| Failure::ScopeMismatch)?;
+            if !canonical_ws.is_dir() || canonical_ws != registered {
+                return Err(Failure::ScopeMismatch);
+            }
+            if canonical_ws.starts_with(&canonical_home)
+                && canonical_ws != canonical_home.join("global-workspace")
+            {
+                return Err(Failure::WorktreeRootUnmanaged);
+            }
         }
 
         let contract = self
             .delegated_contract
             .as_ref()
             .ok_or(Failure::ScopeMismatch)?;
-        let registered = canonical_workspace(bot).ok_or(Failure::ScopeMismatch)?;
         if identity.attempt_id != options.turn_id
             || workspace_id != options.workspace_id
             || session["role"] != "work_session"

@@ -100,8 +100,15 @@ pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
     Ok(unfinished_operation(path)?.is_none())
 }
 
-pub(super) fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
-    let operation = unfinished_operation(path)?;
+pub(super) struct DirtyWorktreeDetails {
+    pub modified_count: u64,
+    pub untracked_count: u64,
+    pub unfinished_git_op: Option<String>,
+    pub files: Vec<String>,
+}
+
+pub(super) fn dirty_details(path: &Path) -> Result<Option<DirtyWorktreeDetails>, ProjectError> {
+    let operation = unfinished_operation(path)?.map(str::to_owned);
     let raw = safe_git(
         path,
         &[
@@ -116,14 +123,19 @@ pub(super) fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> 
     if raw.is_empty() && operation.is_none() {
         return Ok(None);
     }
-    let mut modified = 0;
-    let mut untracked = 0;
+    let mut modified_count = 0u64;
+    let mut untracked_count = 0u64;
+    let mut files = Vec::new();
     let mut rows = raw.split_terminator('\0');
     while let Some(row) = rows.next() {
+        let entry_path = row.get(3..).unwrap_or_default();
+        if !entry_path.is_empty() && files.len() < 256 {
+            files.push(crate::redact_shell_output(entry_path));
+        }
         if row.starts_with("?? ") {
-            untracked += 1;
+            untracked_count += 1;
         } else {
-            modified += 1;
+            modified_count += 1;
             // A rename/copy has an extra NUL-delimited source path.
             if row
                 .as_bytes()
@@ -135,9 +147,23 @@ pub(super) fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> 
             }
         }
     }
-    Ok(Some(
-        json!({"modifiedCount":modified,"untrackedCount":untracked,"unfinishedGitOp":operation}),
-    ))
+    Ok(Some(DirtyWorktreeDetails {
+        modified_count,
+        untracked_count,
+        unfinished_git_op: operation,
+        files,
+    }))
+}
+
+pub(super) fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
+    let Some(details) = dirty_details(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "modifiedCount": details.modified_count,
+        "untrackedCount": details.untracked_count,
+        "unfinishedGitOp": details.unfinished_git_op,
+    })))
 }
 
 fn conflict_paths(path: &Path) -> Value {
@@ -392,6 +418,37 @@ impl GoalWorktreeAdapter {
         )
     }
 
+    pub(crate) fn preflight_worktree_merge_state(
+        &self,
+        handle: &WorktreeHandle,
+    ) -> Result<Option<HandoffOutcome>, ProjectError> {
+        if !clean(&handle.worktree_path, false)? {
+            let diagnostics = match dirty_details(&handle.worktree_path)? {
+                Some(details) => json!({
+                    "dirtyCount": details.modified_count,
+                    "untrackedCount": details.untracked_count,
+                    "unfinishedGitOp": details.unfinished_git_op,
+                    "uncommittedFiles": details.files.iter().take(50).collect::<Vec<_>>(),
+                    "uncommittedFilesTotal": details.files.len(),
+                    "uncommittedFilesTruncated": details.files.len() > 50,
+                }),
+                None => Value::Null,
+            };
+            return Ok(Some(HandoffOutcome::Stopped {
+                reason: "worktree_dirty",
+                detail: "The task worktree has local changes or an unfinished Git operation."
+                    .to_owned(),
+                diagnostics,
+            }));
+        }
+        let incoming = resolve_commit(&handle.worktree_path, "HEAD")
+            .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+        if incoming == handle.baseline_commit {
+            return Ok(Some(HandoffOutcome::NothingToMerge));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn plan_merge(
         &self,
         handle: &WorktreeHandle,
@@ -402,10 +459,23 @@ impl GoalWorktreeAdapter {
             return Ok(Err(stopped));
         }
         if !clean(&handle.worktree_path, false)? {
-            return Ok(Err(stopped(
-                "worktree_dirty",
-                "The task worktree has local changes or an unfinished Git operation.",
-            )));
+            let diagnostics = match dirty_details(&handle.worktree_path)? {
+                Some(details) => json!({
+                    "dirtyCount": details.modified_count,
+                    "untrackedCount": details.untracked_count,
+                    "unfinishedGitOp": details.unfinished_git_op,
+                    "uncommittedFiles": details.files.iter().take(50).collect::<Vec<_>>(),
+                    "uncommittedFilesTotal": details.files.len(),
+                    "uncommittedFilesTruncated": details.files.len() > 50,
+                }),
+                None => Value::Null,
+            };
+            return Ok(Err(HandoffOutcome::Stopped {
+                reason: "worktree_dirty",
+                detail: "The task worktree has local changes or an unfinished Git operation."
+                    .to_owned(),
+                diagnostics,
+            }));
         }
         let incoming = resolve_commit(&handle.worktree_path, "HEAD")
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;

@@ -4527,10 +4527,10 @@ mod isolation_tool_tests {
             .unwrap_or_else(|failure| panic!("{}", failure.err.code))
         };
         let blocked = call(json!({
-            "title":"Test auto", "brief":"Work on Repo-B from origin/not-authorized",
-            "kind":"code", "readOnly":false, "successCriteria":[{"kind":"model_review","description":"Check the outcome"}],
+            "title":"Test worktree", "brief":"Work on Repo-B from origin/not-authorized",
+            "kind":"code", "readOnly":false, "isolation":"worktree", "successCriteria":[{"kind":"model_review","description":"Check the outcome"}],
         }));
-        assert_eq!(blocked["requestedIsolation"], "auto");
+        assert_eq!(blocked["requestedIsolation"], "worktree");
         assert_eq!(blocked["status"], "blocked");
         assert!(
             blocked

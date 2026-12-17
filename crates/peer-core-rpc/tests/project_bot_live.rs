@@ -596,6 +596,33 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
     assert_eq!(reused["ok"], true, "{reused}");
     assert_eq!(reused["reused"], true);
 
+    // startFamiliarize while acceptReadme's dormant in-place write session holds the directory lease
+    // must be rejected by ADR 164 canonical path RW lease protection, then succeed once released.
+    let readme_sid = accepted["sessionId"]
+        .as_str()
+        .or_else(|| accepted["profile"]["readmeOffer"]["sessionId"].as_str())
+        .unwrap()
+        .to_owned();
+    let fam_locked = client
+        .call(
+            "project.bot.startFamiliarize",
+            json!({ "workspaceId": ws_id }),
+        )
+        .await;
+    assert_eq!(fam_locked["ok"], false, "{fam_locked}");
+    assert_eq!(fam_locked["code"], "WORKSPACE_WRITE_LOCKED", "{fam_locked}");
+    let readme_cancelled = client
+        .call(
+            "project.bot.cancelSession",
+            json!({
+                "workspaceId": ws_id,
+                "sessionId": readme_sid,
+                "reason": "release write lease before familiarize",
+            }),
+        )
+        .await;
+    assert_eq!(readme_cancelled["ok"], true, "{readme_cancelled}");
+
     // startFamiliarize on non-empty workspace spawns research session
     let fam = client
         .call(
@@ -603,7 +630,7 @@ async fn create_familiarize_accept_readme_and_two_phase_delete() {
             json!({ "workspaceId": ws_id }),
         )
         .await;
-    assert_eq!(fam["ok"], true);
+    assert_eq!(fam["ok"], true, "{fam}");
     assert_eq!(fam["kind"], "research");
     assert!(fam["sessionId"].as_str().is_some_and(|s| !s.is_empty()));
 
@@ -1330,6 +1357,31 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     let ws_dir = temp.path().join("ws-sessions");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
+    // Initialize a Git repo so s2 can run in an isolated managed worktree concurrently
+    // with s1's in-place write session without violating ADR 164's single-writer path lease.
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Peer Fixture"][..],
+        &["config", "user.email", "fixture@peer.local"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+    fs::write(ws_dir.join("README.md"), "# SessionBot\n").unwrap();
+    for args in [&["add", "README.md"][..], &["commit", "-qm", "init"][..]] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
 
     // Seed workspace, question, sessions & review token before enabling host
     let seed_host =
@@ -1476,7 +1528,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 depends_on: vec![],
                 supersedes: None,
                 objective_id: None,
-                isolation: "none".into(),
+                isolation: "worktree".into(),
                 target_repo: None,
                 base_ref: None,
                 runtime_spec: None,

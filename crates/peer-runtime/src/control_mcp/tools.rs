@@ -321,7 +321,7 @@ impl ControlTool {
                 "Read Matter lifecycle, waiting owner, events and latest Run state. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
-                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports selecting Peer, Codex, Claude Code, or ACP engine via runtime_spec). Choose delivery_contract once. Use conditional_fix only for reproduce-and-fix-if-needed work."
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits."
             }
             Self::MatterPost => {
                 "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
@@ -487,10 +487,13 @@ impl ControlTool {
                     "instruction":{"type":"string","maxLength":8192},
                     "parallel_split":{"type":"boolean"},
                     "subgoal_id":{"type":"string","maxLength":160},
+                    "task_kind":{"type":"string","enum":["general","research","code","ops"]},
+                    "access_mode":{"type":"string","enum":["read_only","workspace_write"]},
+                    "workspace_binding":{"type":"string","enum":["in_place","git_worktree"]},
                     "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
-                "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
-                    "isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."},
-                    "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},
+                    "workspace_mode":{"type":"string","enum":["worktree","git_worktree","in_place","shared_workspace","read_only"]},
+                    "isolation":{"type":"string","enum":["auto","none","in_place","worktree","git_worktree","shared_workspace","read_only"],"description":"Use in_place (alias of none/shared_workspace) for direct authorized workspace execution, git_worktree (alias of worktree) for an isolated managed Git checkout, or read_only for research."},
+                    "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},
                     "base_ref":{"type":"string","maxLength":256},
                     "base_sha":{"type":"string","maxLength":64},
                     "runtime_spec":runtime_spec_schema()
@@ -581,7 +584,7 @@ impl ControlTool {
                     "operation_id":{"type":"string","maxLength":160},
                     "brief":{"type":"string","maxLength":16384},
                     "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
-                    "upgrade_to_write":{"type":"object","additionalProperties":false,"properties":{"target_repo":{"type":"string","maxLength":512},"base_ref":{"type":"string","maxLength":256}}},
+                    "upgrade_to_write":{"type":"object","additionalProperties":false,"properties":{"workspace_binding":{"type":"string","enum":["in_place","git_worktree"]},"isolation":{"type":"string","enum":["auto","none","in_place","shared_workspace","worktree","git_worktree"]},"target_repo":{"type":"string","maxLength":512},"base_ref":{"type":"string","maxLength":256}}},
                     "target_runtime":runtime_spec_schema()
                 }),
                 json!(["matter_id", "operation_id", "brief"]),
@@ -679,6 +682,9 @@ pub enum ControlCall {
         instruction: Option<String>,
         parallel_split: Option<bool>,
         subgoal_id: Option<String>,
+        task_kind: Option<peer_protocol::projection::TaskKind>,
+        access_mode: Option<peer_protocol::projection::AccessMode>,
+        workspace_binding: Option<peer_protocol::projection::WorkspaceBinding>,
         delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
         workspace_mode: Option<String>,
         isolation: Option<String>,
@@ -1337,6 +1343,9 @@ pub(super) fn call(
                     "instruction",
                     "parallel_split",
                     "subgoal_id",
+                    "task_kind",
+                    "access_mode",
+                    "workspace_binding",
                     "delivery_contract",
                     "workspace_mode",
                     "isolation",
@@ -1369,7 +1378,10 @@ pub(super) fn call(
             let instruction = optional_text(&input, "instruction", 8192)?;
             let workspace_mode = optional_text(&input, "workspace_mode", 32)?;
             if let Some(mode) = workspace_mode.as_deref()
-                && !matches!(mode, "worktree" | "read_only")
+                && !matches!(
+                    mode,
+                    "worktree" | "git_worktree" | "in_place" | "shared_workspace" | "read_only"
+                )
             {
                 return Err(ControlError::InvalidArguments);
             }
@@ -1377,11 +1389,35 @@ pub(super) fn call(
             if let Some(mode) = isolation.as_deref()
                 && !matches!(
                     mode,
-                    "auto" | "none" | "worktree" | "shared_workspace" | "read_only"
+                    "auto"
+                        | "none"
+                        | "in_place"
+                        | "worktree"
+                        | "git_worktree"
+                        | "shared_workspace"
+                        | "read_only"
                 )
             {
                 return Err(ControlError::InvalidArguments);
             }
+            let task_kind = input
+                .get("task_kind")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| ControlError::InvalidArguments)?;
+            let access_mode = input
+                .get("access_mode")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| ControlError::InvalidArguments)?;
+            let workspace_binding = input
+                .get("workspace_binding")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| ControlError::InvalidArguments)?;
             let target_repo = optional_text(&input, "target_repo", 512)?;
             let base_ref = optional_text(&input, "base_ref", 256)?;
             let base_sha = optional_text(&input, "base_sha", 64)?;
@@ -1399,6 +1435,9 @@ pub(super) fn call(
                     .map(|v| v.as_bool().ok_or(ControlError::InvalidArguments))
                     .transpose()?,
                 subgoal_id: optional_text(&input, "subgoal_id", 160)?,
+                task_kind,
+                access_mode,
+                workspace_binding,
                 delivery_contract: input
                     .get("delivery_contract")
                     .cloned()
@@ -1708,9 +1747,14 @@ pub(super) fn call(
                     if !v.is_object() {
                         return Err(ControlError::InvalidArguments);
                     }
-                    check_allowed_keys(v, &["target_repo", "base_ref"])?;
+                    check_allowed_keys(
+                        v,
+                        &["workspace_binding", "isolation", "target_repo", "base_ref"],
+                    )?;
                     let mut request = json!({});
                     for (name, key, limit) in [
+                        ("workspace_binding", "workspaceBinding", 32),
+                        ("isolation", "isolation", 32),
                         ("target_repo", "targetRepo", 512),
                         ("base_ref", "baseRef", 256),
                     ] {

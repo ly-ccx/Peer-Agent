@@ -1782,7 +1782,7 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
 fn live_delivery_replay_conflict_and_illegal_patch_precede_effects() {
     let f = Fixture::new();
     let turn = f.retry_turn();
-    let mut request = json!({"operationId":"delivery-op","title":"Check","goal":"Inspect","specBody":"Read source","doneMeans":"Report","isolation":"none"});
+    let mut request = json!({"operationId":"delivery-op","title":"Check","goal":"Inspect","specBody":"Read source","doneMeans":"Report","isolation":"none","deliveryContract":"code_patch"});
     assert!(matches!(
         f.service
             .dispatch_supervised(f.supervisor(), &turn, &request),
@@ -1832,7 +1832,7 @@ fn fresh_dispatch(fixture: &Fixture) -> Value {
     let result = fixture.service.dispatch_run(
         fixture.supervisor(), &mut turn, &op, &fixture.matter,
         current_versions(&fixture.document()),
-        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
+        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"conditional_fix", "isolation":"none"})).unwrap(),
     ).unwrap();
     result.receipt
 }

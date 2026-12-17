@@ -55,7 +55,14 @@ impl Fixture {
         let mut args = json!({
             "operationId":"dispatch", "title":"Cleanup Matter", "goal":"Exercise managed cleanup.",
             "doneMeans":["Check real Git state."], "specBody":"Specification.\n",
-            "deliveryContract":if isolation=="shared_workspace" || mode=="read_only"{"research_report"}else{"code_patch"},"workspaceMode":mode, "isolation":isolation,
+            "deliveryContract": if mode == "read_only" {
+                "research_report"
+            } else if isolation == "shared_workspace" {
+                "conditional_fix"
+            } else {
+                "code_patch"
+            },
+            "workspaceMode": mode, "isolation": isolation,
         });
         if let Some(base_ref) = base_ref {
             args["baseRef"] = json!(base_ref);

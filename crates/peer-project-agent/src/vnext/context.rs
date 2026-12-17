@@ -151,6 +151,24 @@ pub fn select(
         ])
         .to_string(),
     ];
+    if let Some(res) = snap.result.as_ref()
+        && let Ok(parsed) = serde_json::from_str::<Value>(&res.verification_json)
+        && (parsed.get("evidenceFacts").is_some()
+            || parsed.get("attentionFlags").is_some()
+            || parsed.get("worktreeFacts").is_some())
+    {
+        let mut objective = serde_json::Map::new();
+        if let Some(evidence) = parsed.get("evidenceFacts") {
+            objective.insert("evidenceFacts".into(), evidence.clone());
+        }
+        if let Some(flags) = parsed.get("attentionFlags") {
+            objective.insert("attentionFlags".into(), flags.clone());
+        }
+        if let Some(wf) = parsed.get("worktreeFacts") {
+            objective.insert("worktreeFacts".into(), wf.clone());
+        }
+        facts.push(json!({"hostExecutionEvidence": objective}).to_string());
+    }
     let mut omitted = BTreeMap::new();
     let mut attachments = vec![];
     let mut registered = snap.artifact_digests;

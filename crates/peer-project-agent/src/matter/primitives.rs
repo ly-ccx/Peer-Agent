@@ -109,6 +109,10 @@ struct DispatchRequest<'a> {
     spec_body: &'a str,
     instruction: Option<&'a str>,
     workspace_mode: &'a str,
+    workspace_mode_explicit: Option<&'a str>,
+    task_kind: Option<contract::TaskKind>,
+    access_mode: Option<contract::AccessMode>,
+    workspace_binding: Option<contract::WorkspaceBinding>,
     target_repo: Option<&'a str>,
     base_ref: Option<&'a str>,
     base_sha: Option<&'a str>,
@@ -161,11 +165,37 @@ impl MatterService {
         if let Some(receipt) = self.replay(scope, request.operation_id, &fingerprint)? {
             return Ok(receipt);
         }
-        let read_only = request.workspace_mode == "read_only" || args["isolation"] == "read_only";
-        let mut frozen = ExecutionContract::root(read_only, "none", request.operation_id)?;
-        if delivery.is_some() {
-            frozen.delivery_contract = delivery;
-        }
+        let access_mode = if let Some(mode) = request.access_mode {
+            mode
+        } else if request.workspace_mode_explicit == Some("read_only")
+            || args["isolation"] == "read_only"
+        {
+            contract::AccessMode::ReadOnly
+        } else if request.workspace_mode_explicit.is_some() {
+            contract::AccessMode::WorkspaceWrite
+        } else if delivery == Some(DeliveryContract::ResearchReport) {
+            contract::AccessMode::ReadOnly
+        } else {
+            contract::AccessMode::WorkspaceWrite
+        };
+        let read_only = access_mode == contract::AccessMode::ReadOnly;
+        let effective_task_kind = request.task_kind.unwrap_or(if read_only {
+            contract::TaskKind::Research
+        } else {
+            contract::TaskKind::General
+        });
+        let effective_delivery = delivery.unwrap_or(if read_only {
+            DeliveryContract::ResearchReport
+        } else {
+            DeliveryContract::ConditionalFix
+        });
+        let frozen = ExecutionContract::root_orthogonal(
+            effective_task_kind,
+            access_mode,
+            contract::WorkspaceBinding::InPlace,
+            effective_delivery,
+            request.operation_id,
+        )?;
         frozen.validate_delivery(false)?;
         let brief = Brief {
             title: request.title.to_owned(),
@@ -1451,10 +1481,41 @@ impl MatterService {
         validate_text(&done_means, 1000)?;
         let spec_body = required_text(args, "specBody")?;
         validate_artifact_text(spec_body, "specBody")?;
-        let workspace_mode = args["workspaceMode"].as_str().unwrap_or("worktree");
-        if !matches!(workspace_mode, "worktree" | "read_only") {
-            return Err(invalid());
-        }
+        let workspace_mode_explicit = match args.get("workspaceMode") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let mode = value.as_str().ok_or_else(invalid)?;
+                if !matches!(
+                    mode,
+                    "worktree" | "git_worktree" | "in_place" | "shared_workspace" | "read_only"
+                ) {
+                    return Err(invalid());
+                }
+                Some(mode)
+            }
+        };
+        let workspace_mode = workspace_mode_explicit.unwrap_or("worktree");
+        let task_kind = match args.get("taskKind") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let raw = value.as_str().ok_or_else(invalid)?;
+                Some(contract::TaskKind::parse_compat(raw).ok_or_else(invalid)?)
+            }
+        };
+        let access_mode = match args.get("accessMode") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<contract::AccessMode>(value.clone())
+                    .map_err(|_| invalid())?,
+            ),
+        };
+        let workspace_binding = match args.get("workspaceBinding") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<contract::WorkspaceBinding>(value.clone())
+                    .map_err(|_| invalid())?,
+            ),
+        };
         if let Some(instruction) = args["instruction"].as_str() {
             validate_artifact_text(instruction, "instruction")?;
         }
@@ -1471,6 +1532,10 @@ impl MatterService {
             spec_body,
             instruction: args["instruction"].as_str(),
             workspace_mode,
+            workspace_mode_explicit,
+            task_kind,
+            access_mode,
+            workspace_binding,
             target_repo,
             base_ref: args["baseRef"].as_str(),
             base_sha: args["baseSha"].as_str(),
@@ -1979,17 +2044,79 @@ impl MatterService {
             return Err(invalid());
         }
         let request = self.dispatch_request(args)?;
-        let (isolation, read_only) = match args.get("isolation") {
-            None | Some(Value::Null) => ("auto", request.workspace_mode == "read_only"),
+        let raw_isolation = match args.get("isolation") {
+            None | Some(Value::Null) => None,
             Some(value) => match value.as_str() {
-                Some("auto") => ("auto", request.workspace_mode == "read_only"),
-                Some("none" | "shared_workspace") => {
-                    ("none", request.workspace_mode == "read_only")
-                }
-                Some("read_only") => ("none", true),
-                Some("worktree") => ("worktree", request.workspace_mode == "read_only"),
+                Some(
+                    s @ ("auto" | "none" | "in_place" | "shared_workspace" | "read_only"
+                    | "worktree" | "git_worktree"),
+                ) => Some(s),
                 _ => return Err(invalid()),
             },
+        };
+        let delivery: Option<DeliveryContract> = args
+            .get("deliveryContract")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| invalid())?;
+        if request.access_mode == Some(contract::AccessMode::WorkspaceWrite)
+            && (request.workspace_mode_explicit == Some("read_only")
+                || raw_isolation == Some("read_only"))
+        {
+            return Err(invalid());
+        }
+        let access_mode = if let Some(mode) = request.access_mode {
+            mode
+        } else if request.workspace_mode_explicit == Some("read_only")
+            || raw_isolation == Some("read_only")
+        {
+            contract::AccessMode::ReadOnly
+        } else if request.workspace_mode_explicit.is_some() {
+            contract::AccessMode::WorkspaceWrite
+        } else if delivery == Some(DeliveryContract::ResearchReport) {
+            contract::AccessMode::ReadOnly
+        } else {
+            contract::AccessMode::WorkspaceWrite
+        };
+        let read_only = access_mode == contract::AccessMode::ReadOnly;
+        let explicit_binding = match (
+            request.workspace_binding,
+            raw_isolation,
+            request.workspace_mode_explicit,
+        ) {
+            (Some(contract::WorkspaceBinding::InPlace), _, _) => Some("none"),
+            (Some(contract::WorkspaceBinding::GitWorktree), _, _) => Some("worktree"),
+            (None, Some("none" | "in_place" | "shared_workspace" | "read_only"), _) => Some("none"),
+            (None, Some("worktree" | "git_worktree"), _) => Some("worktree"),
+            (None, None | Some("auto"), Some("in_place" | "shared_workspace" | "read_only")) => {
+                Some("none")
+            }
+            (None, None | Some("auto"), Some("git_worktree")) => Some("worktree"),
+            _ => None,
+        };
+        let is_global_sandbox = turn
+            .workspace
+            .canonicalize()
+            .ok()
+            .is_some_and(|root| crate::global_bot::non_git_sandbox(&self.home, &root));
+        let isolation = match explicit_binding {
+            Some("none") => "none",
+            Some("worktree") => "worktree",
+            _ => {
+                if read_only
+                    || is_global_sandbox
+                    || (matches!(
+                        request.task_kind,
+                        Some(contract::TaskKind::General | contract::TaskKind::Ops)
+                    ) && request.target_repo.is_none()
+                        && request.base_ref.is_none())
+                {
+                    "none"
+                } else {
+                    "auto"
+                }
+            }
         };
         let runtime_spec = match args.get("runtimeSpec").filter(|value| !value.is_null()) {
             Some(value) => Some(
@@ -2007,12 +2134,6 @@ impl MatterService {
         if required.len() > 24 {
             return Err(invalid());
         }
-        let delivery = args
-            .get("deliveryContract")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| invalid())?;
         let mut fingerprint = json!({
             "parallel_split":args["parallel_split"],"subgoalId":args["subgoalId"],"title": request.title,
             "goal": request.goal,
@@ -2030,6 +2151,15 @@ impl MatterService {
         if let Some(value) = delivery {
             fingerprint["deliveryContract"] = json!(value);
         }
+        if let Some(value) = request.task_kind {
+            fingerprint["taskKind"] = json!(value);
+        }
+        if let Some(value) = request.access_mode {
+            fingerprint["accessMode"] = json!(value);
+        }
+        if let Some(value) = request.workspace_binding {
+            fingerprint["workspaceBinding"] = json!(value);
+        }
         if !required.is_empty() {
             fingerprint["requiredCapabilities"] = json!(required);
         }
@@ -2046,6 +2176,14 @@ impl MatterService {
             }
             return Ok(receipt);
         }
+        if isolation == "none" && delivery == Some(DeliveryContract::CodePatch) {
+            return Err(MatterError::Rejected(
+                "delivery_requires_authorized_worktree",
+            ));
+        }
+        if !read_only && delivery == Some(DeliveryContract::ResearchReport) {
+            return Err(MatterError::Rejected("research_report_requires_read_only"));
+        }
         supervisor
             .check_delegation_capabilities(read_only, &required)
             .map_err(MatterError::RuntimeRejected)?;
@@ -2059,16 +2197,38 @@ impl MatterService {
             )
             .map_err(MatterError::RuntimeRejected)?;
         let expects_worktree = worktree_target.is_some();
-        let mut root = ExecutionContract::root(read_only, isolation, request.operation_id)?;
-        if delivery.is_some() {
-            root.delivery_contract = delivery;
-        }
-        root.validate_delivery(expects_worktree)?;
-        root.isolation = if expects_worktree {
-            Isolation::Worktree
+        let workspace_binding = if expects_worktree {
+            contract::WorkspaceBinding::GitWorktree
         } else {
-            Isolation::None
+            contract::WorkspaceBinding::InPlace
         };
+        let effective_task_kind = request.task_kind.unwrap_or(if read_only {
+            contract::TaskKind::Research
+        } else if expects_worktree {
+            contract::TaskKind::Code
+        } else {
+            contract::TaskKind::General
+        });
+        let effective_delivery = delivery.unwrap_or(if read_only {
+            DeliveryContract::ResearchReport
+        } else if !expects_worktree
+            || matches!(
+                effective_task_kind,
+                contract::TaskKind::General | contract::TaskKind::Ops
+            )
+        {
+            DeliveryContract::ConditionalFix
+        } else {
+            DeliveryContract::CodePatch
+        });
+        let mut root = ExecutionContract::root_orthogonal(
+            effective_task_kind,
+            access_mode,
+            workspace_binding,
+            effective_delivery,
+            request.operation_id,
+        )?;
+        root.validate_delivery(expects_worktree)?;
         root.capability_ceiling.extend(required.iter().cloned());
         let contract = build_contract(None, ContractRequest::Dispatch(root), turn.holds_lease)?;
         let key = crate::sha256_json(&json!([
@@ -2163,12 +2323,7 @@ impl MatterService {
                     surface: supervisor.surface_str().to_owned(),
                     title: request.title.chars().take(60).collect(),
                     brief,
-                    kind: if execution_mode == "read_only_research" {
-                        "research"
-                    } else {
-                        "code"
-                    }
-                    .to_owned(),
+                    kind: contract.get().kind.clone(),
                     read_only: execution_mode != "write",
                     resource_tags: Vec::new(),
                     required_capabilities: required,
@@ -2177,7 +2332,16 @@ impl MatterService {
                     depends_on: Vec::new(),
                     supersedes: None,
                     objective_id: None,
-                    isolation: isolation.to_owned(),
+                    isolation: if expects_worktree {
+                        if isolation == "auto" {
+                            "auto"
+                        } else {
+                            "worktree"
+                        }
+                    } else {
+                        "none"
+                    }
+                    .to_owned(),
                     target_repo: worktree_target.or_else(|| request.target_repo.map(str::to_owned)),
                     base_ref: request.base_ref.map(str::to_owned),
                     runtime_spec,
@@ -2405,7 +2569,10 @@ impl MatterService {
                 || args.get("approvalDigest").is_some()
                 || !input.as_object().is_some_and(|fields| {
                     fields.iter().all(|(key, value)| {
-                        matches!(key.as_str(), "targetRepo" | "baseRef") && value.is_string()
+                        matches!(
+                            key.as_str(),
+                            "targetRepo" | "baseRef" | "workspaceBinding" | "isolation"
+                        ) && value.is_string()
                     })
                 }))
         {
@@ -3191,6 +3358,7 @@ pub(crate) fn release_external_lease(
     run_id: &str,
     token: i64,
 ) -> Result<()> {
+    crate::matter::path_lease::PathLeaseManager::for_home(home).release_run(run_id);
     MatterService::new(home)
         .store
         .release_run_lease(scope, run_id, token, now_ms())?;
@@ -3587,7 +3755,7 @@ mod tests {
             "constraints": ["Keep the old tools."],
             "doneMeans": ["The report and diff are on disk."],
             "specBody": spec,"deliveryContract":"research_report",
-            "workspaceMode": "worktree",
+            "workspaceMode": "read_only",
         })
     }
 
@@ -4011,6 +4179,8 @@ mod tests {
         for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {
             host.ensure_lease(scope).unwrap();
             let mut request = args(scenario, "Specification.\n");
+            request["deliveryContract"] = json!("code_patch");
+            request["workspaceMode"] = json!("worktree");
             request["isolation"] = json!("worktree");
             let opened = service
                 .dispatch_supervised(

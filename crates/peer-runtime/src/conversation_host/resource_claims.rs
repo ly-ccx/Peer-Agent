@@ -101,13 +101,23 @@ impl Host<'_> {
         }))
     }
 
+    fn is_managed_worktree_checkout(&self) -> bool {
+        let Ok(worktrees_root) = self.home.join("goal-plans/worktrees").canonicalize() else {
+            return false;
+        };
+        let Ok(ws) = self.workspace.canonicalize() else {
+            return false;
+        };
+        ws.starts_with(&worktrees_root) && ws != worktrees_root
+    }
+
     pub(super) fn reserve_worker_checkout(&mut self) -> Result<(), HostError> {
         if !self.managed_worker()
-            || (self.surface == ExecutionSurface::DelegatedWork
-                && self
-                    .delegated_contract
-                    .as_ref()
-                    .is_some_and(|contract| contract.read_only))
+            || (self
+                .delegated_contract
+                .as_ref()
+                .is_some_and(|contract| contract.read_only)
+                && !self.is_managed_worktree_checkout())
         {
             return Ok(());
         }

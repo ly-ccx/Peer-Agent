@@ -451,12 +451,20 @@ impl ClaudeStreamJsonDriver {
                 .canonicalize()
                 .map_err(|_| "runtime_scope_unverified")?,
         ];
-        // The supervisor independently verifies isolated worktrees before using
-        // them as the Worker cwd. Every tool target remains inside that root.
+        // The supervisor independently verifies isolated worktrees and authorized
+        // in-place roots before using them as the Worker cwd. Any path inside
+        // Peer home other than a managed worktree or the Global Bot sandbox is
+        // rejected; external folders also protect Peer home from tool access.
         if !worker {
             protected.push(home.clone());
-        } else if !scope.starts_with(home.join("goal-plans/worktrees")) {
-            return Err("runtime_checkout_unverified");
+        } else if scope.starts_with(&home) {
+            let worktrees = home.join("goal-plans/worktrees");
+            let global_sandbox = home.join("global-workspace");
+            if !scope.starts_with(&worktrees) && scope != global_sandbox {
+                return Err("runtime_checkout_unverified");
+            }
+        } else {
+            protected.push(home.clone());
         }
         let instances = crate::manifest::RuntimeInstanceStore::new(&home)
             .list()

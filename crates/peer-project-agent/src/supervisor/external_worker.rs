@@ -63,16 +63,50 @@ impl SessionSupervisor {
             .filter(|_| owns())
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         let binding = &plan["deliveryBinding"];
-        if binding["effectiveIsolation"] != "worktree" {
-            return Err(ProjectError::code("runtime_worker_worktree_required"));
-        }
-        let cwd = Path::new(
-            binding["worktreePath"]
+        let is_worktree = match binding["effectiveIsolation"].as_str() {
+            Some("worktree") => true,
+            Some("none") => false,
+            _ => return Err(ProjectError::code("runtime_checkout_unverified")),
+        };
+        let cwd_buf = if is_worktree {
+            PathBuf::from(
+                binding["worktreePath"]
+                    .as_str()
+                    .ok_or(WorkerCheckoutFailure::WorktreeRootUnmanaged)?,
+            )
+        } else {
+            let raw = binding["executionRoot"]
                 .as_str()
-                .ok_or(WorkerCheckoutFailure::WorktreeRootUnmanaged)?,
-        );
-        let (dev, ino) = peer_store::path_dev_ino(cwd)
-            .map_err(|_| WorkerCheckoutFailure::WorktreeIdentityMismatch)?;
+                .or_else(|| binding["targetWorkspacePath"].as_str())
+                .ok_or(WorkerCheckoutFailure::ScopeMismatch)?;
+            let canonical = Path::new(raw)
+                .canonicalize()
+                .map_err(|_| WorkerCheckoutFailure::ScopeMismatch)?;
+            if !canonical.is_dir()
+                || !self.workspace_binding_current(workspace, &canonical)
+                || !crate::worktree::verify_target(&self.data_home, &canonical, binding)
+            {
+                return Err(WorkerCheckoutFailure::ScopeMismatch.into());
+            }
+            canonical
+        };
+        let cwd = cwd_buf.as_path();
+        let worktree_id = if is_worktree {
+            let (dev, ino) = peer_store::path_dev_ino(cwd)
+                .map_err(|_| WorkerCheckoutFailure::WorktreeIdentityMismatch)?;
+            Some(format!("{dev:x}-{ino:x}"))
+        } else {
+            None
+        };
+        let verify_checkout = || -> bool {
+            if is_worktree {
+                crate::worktree::verify_binding(binding)
+            } else {
+                cwd.is_dir()
+                    && self.workspace_binding_current(workspace, cwd)
+                    && crate::worktree::verify_target(&self.data_home, cwd, binding)
+            }
+        };
         let attempt = origin["initialAttemptId"]
             .as_str()
             .map(str::to_owned)
@@ -123,7 +157,7 @@ impl SessionSupervisor {
             profile_revision: None,
             account_scope: None,
             account_usage_revision: None,
-            worktree_id: Some(format!("{dev:x}-{ino:x}")),
+            worktree_id,
             run_id: plan_id.into(),
             turn_id: attempt.clone(),
             attempt_id: attempt,
@@ -218,7 +252,7 @@ impl SessionSupervisor {
             )
             .await;
         let mut tools = tool_host?;
-        if !crate::worktree::verify_binding(binding) {
+        if !verify_checkout() {
             Box::pin(tools.finish()).await?;
             return Err(WorkerCheckoutFailure::WorktreeIdentityMismatch.into());
         }
@@ -295,7 +329,11 @@ impl SessionSupervisor {
         let resume = match resume_choice {
             Some(crate::matter::ResumeChoice::Continue(session_ref)) => Some(session_ref),
             Some(crate::matter::ResumeChoice::Degrade { events, .. }) => {
-                prompt.push_str("\n\nThe previous external session is unavailable. Continue in this worktree using the current specification.");
+                prompt.push_str(if is_worktree {
+                    "\n\nThe previous external session is unavailable. Continue in this worktree using the current specification."
+                } else {
+                    "\n\nThe previous external session is unavailable. Continue in this workspace using the current specification."
+                });
                 if !events.is_empty() {
                     prompt.push_str("\n\nLatest Matter events:\n");
                     prompt.push_str(&crate::redact_shell_output(&events));
@@ -309,13 +347,13 @@ impl SessionSupervisor {
             return Err(cancelled_start(false));
         }
         let without_control = spec.as_ref().map(|spec| {
-            spec.inline_prompt(&self.data_home)
+            spec.inline_prompt_for_binding(&self.data_home, is_worktree)
                 .map(|spec| format!("{spec}\n\n{prompt}"))
         });
         let prompt = match (&spec, &control) {
             (Some(spec), Some(control)) => format!(
                 "{}\n\n{prompt}",
-                spec.mcp_prompt(control.has_matter_submit()),
+                spec.mcp_prompt_for_binding(control.has_matter_submit(), is_worktree),
             ),
             (Some(_), None) => match without_control.as_ref().expect("bound specification") {
                 Ok(inline) => inline.clone(),
@@ -329,7 +367,7 @@ impl SessionSupervisor {
         let observer = self
             .process_group(plan)
             .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
-        if !authority() || !crate::worktree::verify_binding(binding) {
+        if !authority() || !verify_checkout() {
             Box::pin(tools.finish()).await?;
             return Err(ProjectError::code("runtime_authority_changed"));
         }

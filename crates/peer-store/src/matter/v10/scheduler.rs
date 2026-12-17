@@ -41,8 +41,11 @@ pub struct DueScheduleFilter {
     pub busy_foreground_bots: HashSet<(String, String)>,
     pub busy_background_bots: HashSet<(String, String)>,
     pub open_breaker_bots: HashSet<(String, String)>,
+    /// `(workspace_id, due_kind)` pairs temporarily isolated after a single-workspace
+    /// scheduler error so other healthy workspaces are never starved behind them.
+    pub backed_off_workspaces: HashSet<(String, DueKind)>,
 }
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DueKind {
     Input,
     InputExpiry,
@@ -495,15 +498,24 @@ impl MatterKernelV10 {
             }else{""};
             let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
             s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} {effect_guard} AND
-            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) ORDER BY {due} LIMIT 1");
+            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) AND {w} NOT IN (SELECT value FROM json_each(?4)) ORDER BY {due} LIMIT 1");
             let skip = match kind {
                 Input => foreground.as_str(),
                 Mail | Gate => background.as_str(),
                 _ => "[]",
             };
+            let backed_off_ws = json!(
+                filter
+                    .backed_off_workspaces
+                    .iter()
+                    .filter(|(_, k)| *k == kind)
+                    .map(|(ws, _)| ws.as_str())
+                    .collect::<Vec<_>>()
+            )
+            .to_string();
             if let Some(item) = tx
                 .prepare_cached(&sql)?
-                .query_row(params![skip, filter.writer_owner, now], |r| {
+                .query_row(params![skip, filter.writer_owner, now, backed_off_ws], |r| {
                     Ok(DueItem {
                         due_at_ms: r.get::<_, Option<i64>>(0)?.unwrap_or(now),
                         workspace_id: r.get(1)?,
