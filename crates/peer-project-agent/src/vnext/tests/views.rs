@@ -1031,3 +1031,52 @@ fn conversation_projection_skips_internal_notices_and_empty_answered_gate_shells
         super::super::conversation::Decoded::Unsupported
     ));
 }
+
+#[test]
+fn vnext_projection_surfaces_worktree_fact_reasons_from_verification_v2() {
+    let (_dir, mut k, l) = fixture("peer");
+    let id = k.settle_run(op("settle"), R, evidence()).unwrap();
+    for (idx, (code, expected_zh, expected_en)) in [
+        (
+            "dirty_worktree",
+            "#1 工作树有未提交改动",
+            "#1 Worktree has uncommitted changes",
+        ),
+        (
+            "no_code_changes",
+            "#1 本次未产生代码提交",
+            "#1 No code commit created",
+        ),
+        (
+            "invalid_or_dirty_commit",
+            "#1 提交记录异常或工作树未清理",
+            "#1 Invalid commit or dirty worktree",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = snap(&k, &l).results[0].version;
+        k.record_verification(
+            op(&format!("gate-fact-{idx}")),
+            SETTLED,
+            &id,
+            version,
+            "blocked",
+            &json!({
+                "revision": format!("rev-{idx}"),
+                "execution_status": "completed",
+                "delivery_validity": "valid",
+                "deterministic_gate": {"state": "blocked", "codes": [code]},
+                "semantic_verification": null
+            }),
+        )
+        .unwrap();
+        let projected = projection(&k, &l);
+        assert_eq!(projected.items[0].verification.l1, GateState::Blocked);
+        assert_eq!(projected.items[0].verification.l2, None);
+        assert_eq!(projected.items[0].verification.reason_codes, vec![code]);
+        assert_eq!(projected.items[0].display.zh, expected_zh);
+        assert_eq!(projected.items[0].display.en, expected_en);
+    }
+}

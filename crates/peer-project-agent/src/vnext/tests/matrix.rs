@@ -63,10 +63,9 @@ fn r07_orthogonal_contracts_5_engines() {
         report: String::new(),
         bad: 0,
     });
-    let research = json!({"scope":"s","method":"m","evidence":"e","counterexamples":"none","uncovered":"none"});
-    let conditional = |c: &str| {
-        json!({"reproduction":"r","environment":"env","expected":"a","actual":"b","evidence":"e","conclusion":c,"blocker":"blocked","nextAction":"ask"}).to_string()
-    };
+    let research =
+        "# Research Report\n\nChecked core module boundaries; no code changes required.\n";
+    let conditional_markdown = "# Investigation\n\nChecked behavior; no defect found.\n";
     let clean = Err(NO_CODE_CHANGES);
     let dirty = Err(DIRTY_WORKTREE);
     let patch = Ok("a".repeat(40));
@@ -94,24 +93,37 @@ fn r07_orthogonal_contracts_5_engines() {
                     let cases = match contract {
                         ResearchReport => vec![
                             (research.to_string(), clean.clone(), true),
+                            // Dirty main repo never blocks non-worktree research_report; dirty managed worktree does.
+                            (research.to_string(), dirty.clone(), !worktree),
                             (String::new(), clean.clone(), false),
                             (json!({"error":"stub"}).to_string(), clean.clone(), false),
-                            (
-                                json!({"scope":"s","method":"m","evidence":"e"}).to_string(),
-                                clean.clone(),
-                                false,
-                            ),
                         ],
                         ConditionalFix => vec![
+                            // Clean markdown with no code changes passes when admitted (read_only or worktree).
                             (
-                                conditional("no_defect"),
+                                conditional_markdown.to_string(),
                                 clean.clone(),
                                 read_only || worktree,
                             ),
-                            (conditional("defect_fixed"), patch.clone(), write),
-                            (conditional("defect_blocked"), clean.clone(), false),
-                            (conditional("incomplete"), clean.clone(), false),
-                            (conditional("no_defect"), patch.clone(), false),
+                            // Clean commit in managed worktree passes for write runs; non-worktree read-only ignores git head.
+                            (
+                                conditional_markdown.to_string(),
+                                patch.clone(),
+                                write || (read_only && !worktree),
+                            ),
+                            // Dirty managed worktree blocks; non-worktree read-only ignores main repo dirty state.
+                            (
+                                conditional_markdown.to_string(),
+                                dirty.clone(),
+                                read_only && !worktree,
+                            ),
+                            // Forged explicit peer-delivery commit blocks when a managed worktree commit exists;
+                            // non-worktree read-only never inspects git commits.
+                            (
+                                "# Fix\n```peer-delivery\n{\"commit\":\"forged\"}\n```".to_string(),
+                                patch.clone(),
+                                read_only && !worktree,
+                            ),
                         ],
                         CodePatch => vec![
                             ("patch".into(), clean.clone(), false),

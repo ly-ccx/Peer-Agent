@@ -142,11 +142,30 @@ impl SessionSupervisor {
             codes.push("invalid_report".into());
             None
         } else {
-            let managed = binding["worktreePath"].is_string() || frozen["isolation"] == "worktree";
-            let head = if managed {
-                crate::worktree::candidate_gate_head(binding)
-            } else {
-                crate::worktree::report_checkout(binding, &frozen)
+            let has_worktree = binding["worktreePath"].is_string();
+            let managed = has_worktree || frozen["isolation"] == "worktree";
+            let head = match delivery {
+                DeliveryContract::ResearchReport => {
+                    if has_worktree {
+                        crate::worktree::candidate_gate_head(binding)
+                    } else {
+                        Err(worktree_gate::NO_CODE_CHANGES)
+                    }
+                }
+                DeliveryContract::ConditionalFix => {
+                    if managed {
+                        crate::worktree::candidate_gate_head(binding)
+                    } else {
+                        Err(worktree_gate::NO_CODE_CHANGES)
+                    }
+                }
+                DeliveryContract::CodePatch => {
+                    if managed {
+                        crate::worktree::candidate_gate_head(binding)
+                    } else {
+                        Err(worktree_gate::INVALID_BINDING)
+                    }
+                }
             };
             match manifest.and_then(|m| delivery_gate(delivery, read_only, &m, head)) {
                 Ok(head) => head,
@@ -157,11 +176,6 @@ impl SessionSupervisor {
             }
         };
         if let Some(commit) = &snapshot {
-            if frozen["deliveryContract"].is_string()
-                && self.indexed_evidence_refs_for_plan(p).is_empty()
-            {
-                codes.push("patch_evidence_required".into());
-            }
             let diff = rows
                 .iter()
                 .filter(|r| r.kind == "diff" && r.run_id == run)
@@ -493,62 +507,46 @@ async fn blocked_candidates_never_send_verifier_http() {
 
 use peer_protocol::projection::DeliveryContract;
 pub(crate) fn report_manifest(body: &str) -> Result<Value, &'static str> {
-    if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
-        return Ok(v);
+    let trimmed = body.trim();
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(if v.get("commit").is_some() {
+            v
+        } else {
+            Value::Null
+        });
     }
-    let mut fenced = None;
-    let mut inline = None;
+    let mut declared: Option<Value> = None;
     let mut lines = body.lines();
     while let Some(line) = lines.next() {
-        let line = line.trim();
-        let (candidate, slot) = if let Some(tag) = line.strip_prefix("```") {
-            let mut block = String::new();
-            let recognized = matches!(tag.trim(), "peer-delivery" | "json");
-            for inner in lines.by_ref() {
-                if inner.trim() == "```" {
-                    break;
-                }
-                if recognized {
-                    block.push_str(inner);
-                    block.push('\n');
-                }
-            }
-            if !recognized {
-                continue;
-            }
-            (serde_json::from_str::<Value>(&block), &mut fenced)
-        } else if line.starts_with('{') {
-            (serde_json::from_str::<Value>(line), &mut inline)
-        } else {
+        let Some(tag) = line.trim().strip_prefix("```") else {
             continue;
         };
-        let Ok(object @ Value::Object(_)) = candidate else {
+        let is_delivery = tag.trim() == "peer-delivery";
+        let mut block = String::new();
+        for inner in lines.by_ref() {
+            if inner.trim() == "```" {
+                break;
+            }
+            if is_delivery {
+                block.push_str(inner);
+                block.push('\n');
+            }
+        }
+        if !is_delivery {
+            continue;
+        }
+        let Ok(object @ Value::Object(_)) = serde_json::from_str::<Value>(&block) else {
             continue;
         };
-        if ![
-            "scope",
-            "method",
-            "evidence",
-            "counterexamples",
-            "uncovered",
-            "reproduction",
-            "conclusion",
-            "commit",
-        ]
-        .iter()
-        .any(|key| object.get(*key).is_some())
-        {
+        if object.get("commit").is_none() {
             continue;
         }
-        if slot.as_ref().is_some_and(|old| old != &object) {
-            return Err("incomplete_manifest");
+        if declared.as_ref().is_some_and(|old| old != &object) {
+            return Err("commit_mismatch");
         }
-        *slot = Some(object);
+        declared = Some(object);
     }
-    if fenced.is_some() && inline.is_some() && fenced != inline {
-        return Err("incomplete_manifest");
-    }
-    Ok(fenced.or(inline).unwrap_or_default())
+    Ok(declared.unwrap_or(Value::Null))
 }
 pub(crate) fn delivery_gate(
     delivery: DeliveryContract,
@@ -557,111 +555,111 @@ pub(crate) fn delivery_gate(
     head: Result<String, &'static str>,
 ) -> Result<Option<String>, &'static str> {
     use worktree_gate::*;
-    let require = |fields: &[&str]| {
-        if fields
-            .iter()
-            .all(|k| m[*k].as_str().is_some_and(|v| !v.trim().is_empty()))
-        {
-            Ok(())
-        } else {
-            Err("incomplete_manifest")
-        }
-    };
-    let unchanged = || match &head {
-        Err(code) if *code == NO_CODE_CHANGES => Ok(None),
-        Err(code) => Err(*code),
-        Ok(_) => Err("unexpected_changes"),
-    };
     match delivery {
-        DeliveryContract::ResearchReport => {
-            require(&[
-                "scope",
-                "method",
-                "evidence",
-                "counterexamples",
-                "uncovered",
-            ])?;
-            return unchanged();
-        }
-        DeliveryContract::ConditionalFix => {
-            require(&[
-                "reproduction",
-                "environment",
-                "expected",
-                "actual",
-                "evidence",
-                "conclusion",
-            ])?;
-            match m["conclusion"].as_str() {
-                Some("no_defect") => return unchanged(),
-                Some("defect_fixed") => {}
-                Some("defect_blocked") => {
-                    require(&["blocker", "nextAction"])?;
-                    return Err("defect_blocked");
+        DeliveryContract::ResearchReport => match head {
+            Err(NO_CODE_CHANGES) => Ok(None),
+            Err(code) => Err(code),
+            Ok(_) => Err("unexpected_changes"),
+        },
+        DeliveryContract::ConditionalFix => match head {
+            Err(NO_CODE_CHANGES) => Ok(None),
+            Err(code) => Err(code),
+            Ok(commit) => {
+                if read_only {
+                    return Err("upgrade_required");
                 }
-                _ => return Err("incomplete"),
+                if m.get("commit").is_some_and(|claimed| *claimed != commit) {
+                    return Err("commit_mismatch");
+                }
+                Ok(Some(commit))
             }
+        },
+        DeliveryContract::CodePatch => {
+            if read_only {
+                return Err("upgrade_required");
+            }
+            let commit = head?;
+            if m.get("commit").is_some_and(|claimed| *claimed != commit) {
+                return Err("commit_mismatch");
+            }
+            Ok(Some(commit))
         }
-        DeliveryContract::CodePatch => {}
     }
-    if read_only {
-        return Err("upgrade_required");
-    }
-    let commit = head?;
-    if m.get("commit").is_some_and(|claimed| *claimed != commit) {
-        return Err("commit_mismatch");
-    }
-    Ok(Some(commit))
 }
 #[test]
-fn conditional_branches_and_hidden_changes() {
-    let mut m = json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect","blocker":"permission","nextAction":"request"});
-    let check = |m: &Value, h| delivery_gate(DeliveryContract::ConditionalFix, false, m, h);
+fn conditional_branches_accept_clean_markdown_and_guard_worktree_facts() {
+    let check =
+        |read_only, m: &Value, h| delivery_gate(DeliveryContract::ConditionalFix, read_only, m, h);
     let clean = Err(worktree_gate::NO_CODE_CHANGES);
-    assert_eq!(check(&m, clean.clone()), Ok(None));
-    assert!(check(&m, Ok("abc".into())).is_err());
-    assert!(check(&m, Err(worktree_gate::DIRTY_WORKTREE)).is_err());
-    for reason in ["defect_blocked", "incomplete"] {
-        m["conclusion"] = json!(reason);
-        assert_eq!(check(&m, clean.clone()), Err(reason));
-    }
-    m["conclusion"] = json!("defect_fixed");
-    assert!(check(&m, clean).is_err());
-    assert!(check(&m, Ok("abc".into())).is_ok());
-}
-
-#[test]
-fn research_manifest_requires_counterevidence_and_unchanged_checkout() {
-    let mut report = json!({"scope":"src","method":"read_file","evidence":"src/lib.rs:1","counterexamples":"none","uncovered":"none"});
-    for read_only in [true, false] {
-        let check = |m: &Value, h| delivery_gate(DeliveryContract::ResearchReport, read_only, m, h);
-        assert_eq!(
-            check(&report, Err(worktree_gate::NO_CODE_CHANGES)),
-            Ok(None)
-        );
-        assert!(check(&report, Err(worktree_gate::DIRTY_WORKTREE)).is_err());
-        assert!(check(&report, Ok("unexpected".into())).is_err());
-    }
-    report["counterexamples"] = Value::Null;
+    // Natural Markdown with no JSON manifest passes when no code changes were needed.
+    assert_eq!(check(false, &Value::Null, clean.clone()), Ok(None));
+    assert_eq!(check(true, &Value::Null, clean.clone()), Ok(None));
+    // Managed worktree with clean new commit passes for write runs and rejects read-only / forgery.
     assert_eq!(
-        delivery_gate(
-            DeliveryContract::ResearchReport,
-            true,
-            &report,
-            Err(worktree_gate::NO_CODE_CHANGES)
-        ),
-        Err("incomplete_manifest")
+        check(false, &Value::Null, Ok("abc".into())),
+        Ok(Some("abc".into()))
+    );
+    assert_eq!(
+        check(true, &Value::Null, Ok("abc".into())),
+        Err("upgrade_required")
+    );
+    assert_eq!(
+        check(false, &json!({"commit": "fake"}), Ok("abc".into())),
+        Err("commit_mismatch")
+    );
+    // Dirty managed worktree or invalid binding still blocks honestly.
+    assert_eq!(
+        check(false, &Value::Null, Err(worktree_gate::DIRTY_WORKTREE)),
+        Err(worktree_gate::DIRTY_WORKTREE)
+    );
+    assert_eq!(
+        check(false, &Value::Null, Err(worktree_gate::INVALID_BINDING)),
+        Err(worktree_gate::INVALID_BINDING)
     );
 }
 
 #[test]
-fn markdown_patch_uses_host_commit_and_rejects_forgery() {
+fn research_report_accepts_plain_markdown_and_guards_managed_worktree() {
+    for read_only in [true, false] {
+        let check = |m: &Value, h| delivery_gate(DeliveryContract::ResearchReport, read_only, m, h);
+        assert_eq!(
+            check(&Value::Null, Err(worktree_gate::NO_CODE_CHANGES)),
+            Ok(None)
+        );
+        // Legacy JSON manifests still pass without error.
+        let legacy = json!({"scope":"src","method":"read_file","evidence":"src/lib.rs:1","counterexamples":"none","uncovered":"none"});
+        assert_eq!(
+            check(&legacy, Err(worktree_gate::NO_CODE_CHANGES)),
+            Ok(None)
+        );
+        // Managed worktree dirty or unexpected commit still blocks.
+        assert_eq!(
+            check(&Value::Null, Err(worktree_gate::DIRTY_WORKTREE)),
+            Err(worktree_gate::DIRTY_WORKTREE)
+        );
+        assert_eq!(
+            check(&Value::Null, Ok("unexpected".into())),
+            Err("unexpected_changes")
+        );
+    }
+}
+
+#[test]
+fn markdown_patch_uses_host_commit_and_rejects_forgery_without_false_positives() {
     let check = |body| {
         report_manifest(body)
             .and_then(|m| delivery_gate(DeliveryContract::CodePatch, false, &m, Ok("abc".into())))
     };
     assert_eq!(check("# Changes\nTests passed."), Ok(Some("abc".into())));
     assert_eq!(check(r#"{"commit":"abc"}"#), Ok(Some("abc".into())));
+    // Ordinary JSON example blocks (even containing "commit" or malformed JSON) must never false-trigger.
+    assert_eq!(
+        check(
+            "# Report\nExample API payload:\n```json\n{\"commit\":\"example-sha\",\"ok\":true}\n```\nInline {\"commit\":\"other\"}\n```json\n{not-valid-json\n```"
+        ),
+        Ok(Some("abc".into()))
+    );
+    // Explicit peer-delivery commit declaration still catches forgery and conflicts.
     assert_eq!(
         check(
             r#"Changes
@@ -672,49 +670,214 @@ fn markdown_patch_uses_host_commit_and_rejects_forgery() {
         Err("commit_mismatch")
     );
     assert_eq!(
-        check("Changes\n{\"commit\":\"abc\"}\n{\"commit\":\"fake\"}"),
-        Err("incomplete_manifest")
+        check(
+            "Changes\n```peer-delivery\n{\"commit\":\"abc\"}\n```\n```peer-delivery\n{\"commit\":\"fake\"}\n```"
+        ),
+        Err("commit_mismatch")
+    );
+    // Read-only code_patch is still rejected.
+    assert_eq!(
+        delivery_gate(
+            DeliveryContract::CodePatch,
+            true,
+            &Value::Null,
+            Ok("abc".into())
+        ),
+        Err("upgrade_required")
     );
 }
 
 #[test]
-fn fenced_delivery_ignores_unrelated_examples_and_rejects_conflicts() {
-    for (delivery, fields) in [
-        (
-            DeliveryContract::ResearchReport,
-            json!({"scope":"src","method":"read","evidence":"lib:1","counterexamples":"none","uncovered":"none"}),
-        ),
-        (
-            DeliveryContract::ConditionalFix,
-            json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect"}),
-        ),
-    ] {
-        for tag in ["peer-delivery", "json"] {
-            let report = format!(
-                "# Report\n{{\"ok\":true}}\n```{tag}\n{fields:#}\n```\n```json\n{{\"ok\":false}}\n```"
-            );
-            let manifest = report_manifest(&report).unwrap();
-            assert_eq!(
-                delivery_gate(
-                    delivery,
-                    true,
-                    &manifest,
-                    Err(worktree_gate::NO_CODE_CHANGES)
-                ),
-                Ok(None)
-            );
-            assert_eq!(
-                report_manifest(&format!("{report}\n{fields}")),
-                Ok(fields.clone())
-            );
-            assert_eq!(
-                report_manifest(&format!("{report}\n```json\n{{\"commit\":\"other\"}}\n```")),
-                Err("incomplete_manifest")
-            );
-        }
-        assert_eq!(
-            report_manifest(&format!("{{\"ok\":true}}\n{fields}")),
-            Ok(fields)
-        );
-    }
+fn research_report_passes_on_dirty_main_repo_with_plain_markdown_and_blocks_error_stub() {
+    use crate::supervisor::isolation_tests::{Fixture, commit, git, init};
+    let f = Fixture::new();
+    init(f.workspace.path());
+    // Create a second branch commit AND uncommitted dirty files in the user's main workspace.
+    git(f.workspace.path(), &["checkout", "-b", "feature/wip"]);
+    std::fs::write(f.workspace.path().join("wip.txt"), "user commit\n").unwrap();
+    git(f.workspace.path(), &["add", "wip.txt"]);
+    commit(f.workspace.path(), "user local work");
+    std::fs::write(
+        f.workspace.path().join("uncommitted.txt"),
+        "dirty main repo",
+    )
+    .unwrap();
+
+    let sup = f.host.supervisor();
+    let service = crate::matter::MatterService::new(&sup.data_home);
+    let parent = f
+        .host
+        .logical_main(&f.host.profiles().read(&f.scope).unwrap())
+        .unwrap();
+    let opened = service
+        .dispatch_supervised(
+            sup,
+            &crate::matter::LiveDispatch {
+                scope: &f.scope,
+                workspace: f.workspace.path(),
+                conversation_id: &parent,
+                anchors: &["input".to_string()],
+                holds_lease: true,
+            },
+            &json!({
+                "operationId": "research-dirty-main",
+                "title": "Research on dirty main repo",
+                "goal": "Summarize codebase architecture",
+                "doneMeans": "Plain Markdown report",
+                "specBody": "Investigate module boundaries.",
+                "deliveryContract": "research_report",
+                "workspaceMode": "read_only",
+                "isolation": "none"
+            }),
+        )
+        .unwrap();
+    let session = opened["runId"].as_str().unwrap();
+    let mut plan = sup.find_plan_by_session(&f.scope, session).unwrap();
+    plan["status"] = json!("completed");
+    plan["delegationOrigin"]["phase"] = json!("completed");
+
+    // 1. Plain natural Markdown (plus an example ```json block) passes L1 on a dirty main repo!
+    let report = "# 调研结论\n\n已核对核心模块边界，无需改动代码。\n\n```json\n{\"commit\": \"example-only\", \"ok\": true}\n```\n";
+    crate::matter::record_worker_delivery(&sup.data_home, &mut plan, report);
+    assert!(sup.admit_review(&mut plan), "{}", plan["verificationV2"]);
+    assert_eq!(
+        plan["verificationV2"]["deterministic_gate"],
+        json!({"state": "passed"})
+    );
+    assert_eq!(plan["verificationV2"]["delivery_validity"], json!("valid"));
+
+    // 2. Error envelope stub is still strictly blocked.
+    let mut stub_plan = plan.clone();
+    crate::matter::record_worker_delivery(&sup.data_home, &mut stub_plan, "⚠ NOT_FOUND (code 404)");
+    assert!(!sup.admit_review(&mut stub_plan));
+    assert_eq!(
+        stub_plan["verificationV2"]["delivery_validity"],
+        json!("error_stub_rejected")
+    );
+    assert_eq!(
+        stub_plan["verificationV2"]["deterministic_gate"]["codes"][0],
+        json!("invalid_report")
+    );
+}
+
+#[test]
+fn default_research_and_code_patch_settle_without_independent_verifier() {
+    use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
+    let f = Fixture::new();
+    init(f.workspace.path());
+    // Dirty the main repository checkout to prove research_report ignores main repo state.
+    std::fs::write(f.workspace.path().join("local-dirty.txt"), "uncommitted").unwrap();
+
+    let sup = f.host.supervisor();
+    let service = crate::matter::MatterService::new(&sup.data_home);
+    let parent = f
+        .host
+        .logical_main(&f.host.profiles().read(&f.scope).unwrap())
+        .unwrap();
+
+    // 1. Plain Markdown research_report on dirty main repo -> skipped verification, never verification_failed.
+    let opened_research = service
+        .dispatch_supervised(
+            sup,
+            &crate::matter::LiveDispatch {
+                scope: &f.scope,
+                workspace: f.workspace.path(),
+                conversation_id: &parent,
+                anchors: &["input-r".to_string()],
+                holds_lease: true,
+            },
+            &json!({
+                "operationId": "e2e-research-clean",
+                "title": "Research dirty main",
+                "goal": "Inspect repo structure",
+                "doneMeans": "Natural Markdown report",
+                "specBody": "Summarize project layout.",
+                "deliveryContract": "research_report",
+                "workspaceMode": "read_only",
+                "isolation": "none"
+            }),
+        )
+        .unwrap();
+    let r_session = opened_research["runId"].as_str().unwrap();
+    let r_lease = peer_store::matter::MatterStore::new(&sup.data_home)
+        .acquire_worker_run_lease(
+            &f.scope,
+            opened_research["matterId"].as_str().unwrap(),
+            r_session,
+            0,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+    let mut r_plan = sup.find_plan_by_session(&f.scope, r_session).unwrap();
+    assert!(crate::acceptance::independent_verifier_not_required(
+        &r_plan
+    ));
+    r_plan["status"] = json!("completed");
+    r_plan["delegationOrigin"]["phase"] = json!("completed");
+    crate::matter::record_worker_delivery(
+        &sup.data_home,
+        &mut r_plan,
+        "# 架构调研结论\n\n已核对核心模块边界，主仓本地改动未受影响。",
+    );
+    assert!(
+        sup.admit_review(&mut r_plan),
+        "{}",
+        r_plan["verificationV2"]
+    );
+    r_plan["delegationOrigin"]["independentVerifier"] = json!("not_required");
+    r_plan["verificationV2"]["semantic_verification"] =
+        json!({"state": "skipped", "reason": "read_only_web_evidence"});
+    sup.persist_matter_terminal(&mut r_plan, Some(r_lease.fencing_token))
+        .unwrap();
+    assert!(!crate::session_projection::plan_verification_failed(
+        &r_plan
+    ));
+
+    // 2. Clean code_patch commit in managed worktree without Peer ToolProvenance (like external engine) passes L1!
+    let opened_code = service
+        .dispatch_supervised(
+            sup,
+            &crate::matter::LiveDispatch {
+                scope: &f.scope,
+                workspace: f.workspace.path(),
+                conversation_id: &parent,
+                anchors: &["input-c".to_string()],
+                holds_lease: true,
+            },
+            &json!({
+                "operationId": "e2e-code-clean",
+                "title": "Code patch managed worktree",
+                "goal": "Add feature file",
+                "doneMeans": "Clean commit in managed worktree",
+                "specBody": "Write feature.txt and commit.",
+                "deliveryContract": "code_patch",
+                "isolation": "worktree"
+            }),
+        )
+        .unwrap();
+    let c_session = opened_code["runId"].as_str().unwrap();
+    let mut c_plan = sup.find_plan_by_session(&f.scope, c_session).unwrap();
+    assert!(crate::acceptance::independent_verifier_not_required(
+        &c_plan
+    ));
+    let wt = tree(&c_plan["deliveryBinding"]).to_owned();
+    std::fs::write(wt.join("feature.txt"), "implemented\n").unwrap();
+    git(&wt, &["add", "feature.txt"]);
+    commit(&wt, "add feature");
+    c_plan["status"] = json!("completed");
+    c_plan["delegationOrigin"]["phase"] = json!("completed");
+    crate::matter::record_worker_delivery(
+        &sup.data_home,
+        &mut c_plan,
+        "# 改动说明\n\n已新增 `feature.txt` 并完成提交。",
+    );
+    assert!(
+        sup.admit_review(&mut c_plan),
+        "{}",
+        c_plan["verificationV2"]
+    );
+    assert_eq!(
+        c_plan["verificationV2"]["deterministic_gate"],
+        json!({"state": "passed"})
+    );
 }

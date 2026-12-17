@@ -14,7 +14,7 @@ export function WorkerProgress({ value, zh, conversationId }: { conversationId?:
   const label = value.phase === 'waiting_headers' ? (zh ? '等待模型响应…' : 'Waiting for model…')
     : value.phase === 'retrying_backoff' ? (zh ? `${value.timeout ? '模型响应超时' : '模型请求中断'}，正在第 ${value.attempt - 1} 次重试…` : `Retrying model request (${value.attempt - 1})…`)
       : value.phase === 'executing_tool' ? (zh ? '正在执行工具…' : 'Running tool…')
-        : value.phase === 'settling' ? (zh ? '正在写入报告并核验…' : 'Saving and verifying report…')
+        : value.phase === 'settling' ? (zh ? '正在保存交付报告…' : 'Saving delivery report…')
           : zh ? '正在生成回复与报告…' : 'Generating reply and report…';
   const progress = value.phase === 'streaming' && (value.chars > 0
     ? `${zh ? '已接收 ' : ''}${value.chars.toLocaleString('en-US')}${zh ? ' 字' : ' characters'} · `
@@ -29,18 +29,24 @@ function verificationReason(run: MatterRun, zh: boolean) {
   const gate = run.verificationV2?.deterministic_gate;
   if (gate?.state !== 'blocked') return '';
   const reasons: Record<string, string> = zh ? {
-    no_code_changes: '本次未产生代码提交（工作树干净，与基线一致）。请确认是否需要继续修改代码。',
-    dirty_worktree: '工作树仍有未提交的改动。请检查改动后再核验。',
-    invalid_worktree_binding: '工作树缺失或绑定不匹配。请检查仓库、分支和基线。',
-    invalid_or_dirty_commit: '无法确认有效提交。请检查提交记录和工作树。',
-    invalid_report: '报告缺失或无效。请检查交付内容。',
+    no_code_changes: '本次未产生代码提交（托管工作树干净，与基线一致）。请确认是否需要继续修改代码。',
+    dirty_worktree: '托管工作树有未提交的改动，请确认继续提交、关闭或重跑处理。',
+    invalid_worktree_binding: '托管工作树缺失或绑定不匹配，请检查仓库、分支和基线。',
+    invalid_or_dirty_commit: '无法确认有效提交，请检查提交记录和托管工作树。',
+    invalid_report: '报告未完整保存或无效，请检查交付内容。',
+    commit_mismatch: '声明的提交与托管工作树当前 HEAD 不一致。',
+    host_diff_mismatch: '宿主记录的代码差异与托管工作树提交不一致。',
   } : {
-    no_code_changes: 'No commit was created. The clean worktree matches the baseline.',
-    dirty_worktree: 'Review uncommitted changes before verification.',
-    invalid_worktree_binding: 'Check the worktree, repository, branch and baseline.',
+    no_code_changes: 'No code commit was created (managed worktree is clean and matches baseline).',
+    dirty_worktree: 'Managed worktree has uncommitted changes. Commit, dismiss, or rerun.',
+    invalid_worktree_binding: 'Check the managed worktree, repository, branch, and baseline.',
+    invalid_or_dirty_commit: 'Could not confirm a valid commit. Check commit history and managed worktree.',
+    invalid_report: 'Report is missing or incomplete. Check the delivered content.',
+    commit_mismatch: 'Declared commit does not match the managed worktree HEAD.',
+    host_diff_mismatch: 'Host diff does not match the managed worktree commit.',
   };
   const code = worktreeGateReason(gate.codes[0], run.git) ?? gate.codes[0];
-  return (zh ? '核验未通过：' : 'Verification blocked. ') + (reasons[code] ?? (zh ? '请检查验收条件和证据。' : 'Check criteria and evidence.'));
+  return reasons[code] ?? (zh ? '交付事实待确认，请检查托管工作树与报告状态。' : 'Delivery facts need attention. Check the managed worktree and report.');
 }
 
 function FollowUpProgress({ state, zh }: {

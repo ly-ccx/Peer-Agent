@@ -136,11 +136,16 @@ impl Candidate {
             if stub || self.report.trim().is_empty() {
                 return Err("invalid_report");
             }
+            let effective_head = if d.worktree {
+                head
+            } else {
+                Err(peer_protocol::verification::worktree_gate::NO_CODE_CHANGES)
+            };
             gate::delivery_gate(
                 d.contract,
                 d.read_only,
                 &gate::report_manifest(&self.report)?,
-                head,
+                effective_head,
             )
         };
         if let Err(code) = admission() {

@@ -8,7 +8,7 @@ import { PeerIcon } from '../../ui/icons';
 import type { ChatTranscriptContext } from '../../chat/state/types';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
-import { hasCompletedReport, readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
+import { deterministicGateBlockedCode, hasCompletedReport, readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
 import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
@@ -425,16 +425,20 @@ function TaskWorkspace({
     );
   }
 
-  const reportCompleted = isAwaitingBotReport(session) && hasCompletedReport(session, matterRun);
-  const statusLabel = reportCompleted ? i18n.t('projectAgent.chat.work.reported') : formatDrawerSessionStatus(session, i18n, undefined, parentActive);
+  const verificationV2 = matterRun?.verificationV2 ?? session.verificationV2;
+  const blockedCode = deterministicGateBlockedCode(verificationV2, matterRun?.git);
+  const reportCompleted = isAwaitingBotReport(session) && hasCompletedReport(session, matterRun) && !blockedCode;
+  const statusLabel = reportCompleted
+    ? i18n.t('projectAgent.chat.work.reported')
+    : formatDrawerSessionStatus(session, i18n, undefined, parentActive, verificationV2, matterRun?.git);
   const followUp = session.followUp;
-  const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status);
-  const tone = pendingApproval || followUp?.owner === 'user'
+  const ended = reportCompleted || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status));
+  const tone = pendingApproval || followUp?.owner === 'user' || (Boolean(blockedCode) && blockedCode !== 'invalid_report')
     ? 'warn'
     : isVerificationFailed(session) || session.status === 'failed'
       ? 'danger'
       : ended
-        ? (session.status === 'accepted' ? 'good' : 'muted')
+        ? (reportCompleted || session.status === 'accepted' ? 'good' : 'muted')
         : 'azure';
   const verifying = isActivelyVerifying(session);
   const spinning = !ended && tone === 'azure' && isTaskStatusSpinning(session);
@@ -448,7 +452,9 @@ function TaskWorkspace({
   };
 
   const failure = taskFailure(i18n, session, matterRun);
-  const verificationNotice = !verifying && session.verification?.outcome === 'failed'
+  const hadIndependentRejection = (session.verification?.reviewAttempts.length ?? 0) > 0
+    || verificationV2?.semantic_verification?.state === 'rejected';
+  const verificationNotice = !verifying && !blockedCode && session.verification?.outcome === 'failed' && hadIndependentRejection
     ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或起草重跑请求。' : 'Independent verification failed.'))
     : '';
   const workingPlan = session.followUpEpoch === undefined || session.workingPlan?.epoch === session.followUpEpoch
@@ -638,6 +644,8 @@ function TaskWorkspace({
                 reportCompleted={reportCompleted}
                 parentActive={parentActive}
                 session={session}
+                verificationV2={verificationV2}
+                matterGit={matterRun?.git}
                 hasPendingApproval={Boolean(pendingApproval)}
                 verifyBusy={verifyBusy || verifyUnknown}
                 cancelBusy={cancelBusy}

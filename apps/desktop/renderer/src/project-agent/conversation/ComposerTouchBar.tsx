@@ -1,8 +1,9 @@
 import { memo, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
+import type { MatterGit, VerificationV2 } from '@peer-agent/protocol';
 import { PeerIcon } from '../../ui/icons';
 import type { DrawerSession } from '../state/drawerState';
-import { formatDrawerSessionStatus, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed } from '../state/drawerState';
+import { canReverifySession, deterministicGateBlockedCode, formatDeterministicGateFact, formatDrawerSessionStatus, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed } from '../state/drawerState';
 import { canCancelTask } from '../state/botWorkState';
 
 export interface TaskWorkspaceTouchBarProps {
@@ -10,6 +11,8 @@ export interface TaskWorkspaceTouchBarProps {
   readonly reportCompleted?: boolean;
   readonly parentActive?: boolean;
   readonly session: DrawerSession;
+  readonly verificationV2?: VerificationV2;
+  readonly matterGit?: MatterGit | null;
   readonly hasPendingApproval: boolean;
   readonly verifyBusy?: boolean;
   readonly cancelBusy?: boolean;
@@ -26,22 +29,29 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
   const isZh = props.i18n.locale.startsWith('zh');
   const { session, hasPendingApproval, i18n } = props;
   const followUp = session.followUp;
-  const reported = props.reportCompleted && isAwaitingBotReport(session);
+  const v2 = props.verificationV2 ?? session.verificationV2;
+  const blockedCode = deterministicGateBlockedCode(v2, props.matterGit);
+  const gateBlocked = Boolean(blockedCode);
+  const reported = props.reportCompleted && isAwaitingBotReport(session) && !gateBlocked;
   const ended = reported || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status));
-  const verifyFailed = isVerificationFailed(session);
-  const awaitingReport = isAwaitingBotReport(session);
+  const verifyFailed = isVerificationFailed(session) || gateBlocked;
+  const awaitingReport = isAwaitingBotReport(session) && !gateBlocked;
   const cancelable = !ended && (canCancelTask(session.status, session.cancelable) || session.status === 'stopping');
-  const statusText = reported ? i18n.t('projectAgent.chat.work.reported') : formatDrawerSessionStatus(session, i18n, undefined, props.parentActive);
+  const statusText = reported
+    ? i18n.t('projectAgent.chat.work.reported')
+    : blockedCode
+      ? formatDeterministicGateFact(blockedCode, isZh)
+      : formatDrawerSessionStatus(session, i18n, undefined, props.parentActive, v2, props.matterGit);
   const verifyAttempts = session.verification?.reviewAttempts.length ?? 0;
-  const canReverify = verifyFailed && verifyAttempts < 3;
-  const reverifyExhausted = verifyFailed && verifyAttempts >= 3;
+  const canReverify = canReverifySession(session, v2);
+  const showFactActions = verifyFailed && !canReverify;
 
-  const tone = hasPendingApproval || followUp?.owner === 'user'
+  const tone = hasPendingApproval || followUp?.owner === 'user' || (gateBlocked && blockedCode !== 'invalid_report')
     ? 'warn'
     : verifyFailed || session.status === 'failed'
       ? 'danger'
       : ended
-        ? (session.status === 'accepted' ? 'good' : 'muted')
+        ? (reported || session.status === 'accepted' ? 'good' : 'muted')
         : 'azure';
   const spinning = !ended && tone === 'azure' && isTaskStatusSpinning(session);
   const cancelLabel = awaitingReport
@@ -81,7 +91,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
               </span>
             </button>
           </>
-        ) : reverifyExhausted ? (
+        ) : showFactActions ? (
           <>
             {cancelable && props.onCancel ? (
               <button key="cancel-task" type="button" className="bot-tb-chip" disabled={props.cancelBusy} onClick={props.onCancel}>

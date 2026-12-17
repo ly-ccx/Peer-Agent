@@ -62,8 +62,101 @@ struct MatterSemanticInput<'a> {
     has_open_gate: bool,
     outcome: Option<ProjectionOutcome>,
     verification: ProjectionStatus,
+    reason_codes: &'a [String],
     finalization: FinalizationState,
     timeline: TimelineState,
+}
+
+fn blocked_fact_copy(codes: &[String], delivered: bool) -> Option<(&'static str, &'static str)> {
+    let code = codes.first().map(String::as_str)?;
+    let (zh, en) = match code {
+        "dirty_worktree" => (
+            if delivered {
+                "工作树有未提交改动，已汇报结果"
+            } else {
+                "工作树有未提交改动"
+            },
+            if delivered {
+                "Uncommitted worktree changes, receipt delivered"
+            } else {
+                "Worktree has uncommitted changes"
+            },
+        ),
+        "no_code_changes" => (
+            if delivered {
+                "本次未产生代码提交，已汇报结果"
+            } else {
+                "本次未产生代码提交"
+            },
+            if delivered {
+                "No code commit created, receipt delivered"
+            } else {
+                "No code commit created"
+            },
+        ),
+        "invalid_or_dirty_commit" => (
+            if delivered {
+                "提交记录异常，已汇报结果"
+            } else {
+                "提交记录异常或工作树未清理"
+            },
+            if delivered {
+                "Invalid commit or dirty worktree, receipt delivered"
+            } else {
+                "Invalid commit or dirty worktree"
+            },
+        ),
+        "invalid_worktree_binding" => (
+            if delivered {
+                "托管工作树绑定异常，已汇报结果"
+            } else {
+                "托管工作树绑定异常"
+            },
+            if delivered {
+                "Managed worktree binding invalid, receipt delivered"
+            } else {
+                "Managed worktree binding invalid"
+            },
+        ),
+        "invalid_report" => (
+            if delivered {
+                "报告未完整保存，已汇报结果"
+            } else {
+                "报告未完整保存"
+            },
+            if delivered {
+                "Report missing or incomplete, receipt delivered"
+            } else {
+                "Report missing or incomplete"
+            },
+        ),
+        "commit_mismatch" => (
+            if delivered {
+                "声明提交与工作树不一致，已汇报结果"
+            } else {
+                "声明提交与工作树不一致"
+            },
+            if delivered {
+                "Declared commit mismatch, receipt delivered"
+            } else {
+                "Declared commit mismatch"
+            },
+        ),
+        "host_diff_mismatch" => (
+            if delivered {
+                "代码差异与提交不一致，已汇报结果"
+            } else {
+                "代码差异与提交不一致"
+            },
+            if delivered {
+                "Host diff mismatch, receipt delivered"
+            } else {
+                "Host diff mismatch"
+            },
+        ),
+        _ => return None,
+    };
+    Some((zh, en))
 }
 
 fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDisplay) {
@@ -78,6 +171,7 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
         has_open_gate,
         outcome: o,
         verification: v,
+        reason_codes,
         finalization: f,
         timeline: t,
     } = input;
@@ -104,16 +198,23 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
             "已执行完成，主机器人收尾暂不可用",
             "Run finished, finalization unavailable",
         ),
-        (_, V::Rejected | V::Blocked, F::Completed, T::Acked) => (
+        (_, V::Blocked, F::Completed, T::Acked) => {
+            let (zh, en) = blocked_fact_copy(reason_codes, true).unwrap_or((
+                "核对未通过，已汇报结果",
+                "Verification failed, receipt delivered",
+            ));
+            ("verification_failed_delivered", zh, en)
+        }
+        (_, V::Rejected, F::Completed, T::Acked) => (
             "verification_failed_delivered",
             "核对未通过，已汇报结果",
             "Verification failed, receipt delivered",
         ),
-        (_, V::Blocked, _, _) => (
-            "verification_blocked",
-            "执行结束，核对未通过",
-            "Run finished, verification blocked",
-        ),
+        (_, V::Blocked, _, _) => {
+            let (zh, en) = blocked_fact_copy(reason_codes, false)
+                .unwrap_or(("执行结束，核对未通过", "Run finished, verification blocked"));
+            ("verification_blocked", zh, en)
+        }
         (_, V::Rejected, _, _) => ("verification_rejected", "核对未通过", "Verification failed"),
         (_, V::InfraUnavailable, _, _) => (
             "verification_unavailable",
@@ -161,6 +262,7 @@ pub fn semantic(
         has_open_gate: false,
         outcome: o,
         verification: v,
+        reason_codes: &[],
         finalization: f,
         timeline: t,
     })
@@ -202,6 +304,50 @@ fn verification(r: Option<&db::ResultRecord>) -> Result<ProjectionVerification> 
                 return Err(Error::Incompatible);
             }
             return Ok(v);
+        }
+        if let Some(gate) = fields.get("deterministic_gate").and_then(|v| v.as_object()) {
+            let gate_state = gate.get("state").and_then(|v| v.as_str());
+            let l1 = match gate_state {
+                Some("passed") => GateState::Passed,
+                Some("blocked") => GateState::Blocked,
+                _ => GateState::Pending,
+            };
+            let reason_codes = gate
+                .get("codes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let delivery_validity = fields
+                .get("delivery_validity")
+                .and_then(|v| v.as_str())
+                .and_then(|s| state::<ProjectionValidity>(s).ok())
+                .unwrap_or(match status {
+                    Status::Blocked => ProjectionValidity::Incomplete,
+                    Status::Pending | Status::Unknown => ProjectionValidity::Missing,
+                    _ => ProjectionValidity::Valid,
+                });
+            let l2 = if l1 == GateState::Blocked {
+                None
+            } else {
+                match status {
+                    Status::Passed => Some(ReviewState::Passed),
+                    Status::Rejected => Some(ReviewState::Rejected),
+                    Status::InfraUnavailable => Some(ReviewState::InfraUnavailable),
+                    Status::Skipped => Some(ReviewState::Skipped),
+                    Status::Blocked | Status::Pending | Status::Unknown => None,
+                }
+            };
+            return Ok(ProjectionVerification {
+                status,
+                delivery_validity,
+                l1,
+                l2,
+                reason_codes,
+            });
         }
     }
     // Wave 3A preserved the entire execution evidence here. Only the status
@@ -353,6 +499,7 @@ fn item(
         has_open_gate,
         outcome: execution_outcome,
         verification: verification.status,
+        reason_codes: &verification.reason_codes,
         finalization: finalization.status,
         timeline: timeline.status,
     });

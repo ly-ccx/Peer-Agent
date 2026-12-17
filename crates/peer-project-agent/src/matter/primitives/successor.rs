@@ -932,7 +932,9 @@ impl MatterService {
                         context_handoff: None,
                         handoff_commit: None,
                     },
-                    false,
+                    plan.as_ref().is_some_and(|p| {
+                        p["delegationOrigin"]["requireIndependentVerifier"] == true
+                    }) || args["requireIndependentVerifier"] == true,
                     None,
                 )
                 .map_err(MatterError::RuntimeRejected)?

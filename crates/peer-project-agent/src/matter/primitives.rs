@@ -2193,7 +2193,7 @@ impl MatterService {
                     context_handoff: None,
                     handoff_commit: None,
                 },
-                false,
+                args["requireIndependentVerifier"] == true,
                 None,
             )
             .map_err(MatterError::RuntimeRejected)?;

@@ -2239,6 +2239,9 @@ fn project_session_value(
     }
     session.insert("sourceRevision".into(), json!(source_rev));
     session.insert("observationRevision".into(), json!(obs_rev));
+    if plan["verificationV2"].is_object() {
+        session.insert("verificationV2".into(), plan["verificationV2"].clone());
+    }
 
     let interventions: Vec<Value> = child_messages
         .iter()

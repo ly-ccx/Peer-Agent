@@ -27,6 +27,7 @@ struct PreparedHandoff {
     source_session: String,
     execution_mode: &'static str,
     read_only: bool,
+    require_independent_verifier: bool,
     target_repo: Option<String>,
     handoff_commit: Option<String>,
     criteria: Vec<crate::SpawnCriterion>,
@@ -192,6 +193,8 @@ impl MatterService {
             source_session: source_session.to_owned(),
             execution_mode,
             read_only,
+            require_independent_verifier: source_plan["delegationOrigin"]["requireIndependentVerifier"]
+                == true,
             target_repo,
             handoff_commit,
             criteria,
@@ -339,6 +342,7 @@ impl MatterService {
                     source_session,
                     execution_mode,
                     read_only,
+                    require_independent_verifier,
                     target_repo,
                     handoff_commit,
                     criteria,
@@ -440,7 +444,13 @@ impl MatterService {
                     context_handoff: Some(pack),
                     handoff_commit,
                 };
-                prepared = Some((request, binding, intent.id, activity.activity_id.clone()));
+                prepared = Some((
+                    request,
+                    binding,
+                    require_independent_verifier,
+                    intent.id,
+                    activity.activity_id.clone(),
+                ));
                 bump(&mut doc, true);
                 tx.replace(id, expected, &doc)?;
                 Ok(receipt(&doc, &activity))
@@ -453,7 +463,8 @@ impl MatterService {
                 Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"))
             };
         }
-        let (request, binding, intent, activity) = prepared.ok_or_else(invalid)?;
+        let (request, binding, require_verifier, intent, activity) =
+            prepared.ok_or_else(invalid)?;
         let (brief_revision, mode) = (binding.brief_revision, binding.execution_mode);
         if !host.holds_lease(scope) {
             self.store.write(scope, |tx| -> Result<()> {
@@ -462,16 +473,17 @@ impl MatterService {
             })?;
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
-        let summary = match supervisor.spawn_matter_session(request, binding, true, None) {
-            Ok(summary) => summary,
-            Err(error) => {
-                self.store.write(scope, |tx| -> Result<()> {
-                    tx.set_intent_state(intent, "dispatched", "unknown")?;
-                    Ok(())
-                })?;
-                return Err(MatterError::Rejected(error.code));
-            }
-        };
+        let summary =
+            match supervisor.spawn_matter_session(request, binding, require_verifier, None) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    self.store.write(scope, |tx| -> Result<()> {
+                        tx.set_intent_state(intent, "dispatched", "unknown")?;
+                        Ok(())
+                    })?;
+                    return Err(MatterError::Rejected(error.code));
+                }
+            };
         let plan = supervisor
             .find_plan_by_session(scope, &summary.session_id)
             .ok_or(MatterStoreError::NotFound)?;

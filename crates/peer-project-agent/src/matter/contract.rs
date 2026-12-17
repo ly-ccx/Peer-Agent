@@ -199,7 +199,7 @@ fn readonly_inheritance() {
     assert!(serde_json::from_value::<ExecutionContract>(wire).is_err());
 }
 
-pub(crate) const REPORT_FORMAT: &str = "For research_report and conditional_fix include a JSON object in a ```peer-delivery or ```json fenced block in report.md. Multiline JSON is supported. Use nonempty string fields. research_report requires scope, method, evidence, counterexamples and uncovered (explicit none or explain why). conditional_fix requires reproduction, environment, expected, actual, evidence and conclusion (no_defect, defect_fixed, defect_blocked with blocker and nextAction, or incomplete). For code_patch write clear Markdown describing changes and test results. The host checks Git and Evidence. If provided, commit must match HEAD.";
+pub(crate) const REPORT_FORMAT: &str = "Write report.md in clear, concise Markdown. For research_report: summarize the scope, key evidence/findings, and any uncovered gaps directly in natural Markdown (do not append a JSON manifest block). For conditional_fix: state the investigation findings, whether code changes were needed, and verification results; if you modified code, commit cleanly in the managed worktree with no uncommitted files. For code_patch: summarize the changes and test/verification results, and commit cleanly in the managed worktree with no uncommitted files (the host verifies the managed worktree Git state and diff).";
 
 #[test]
 fn delivery_admission_matrix() {
