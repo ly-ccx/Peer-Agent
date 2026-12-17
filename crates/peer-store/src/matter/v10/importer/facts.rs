@@ -354,6 +354,19 @@ pub(super) fn import_facts(
     for (_, kind, key, line, v) in facts {
         db.execute_batch("SAVEPOINT fact")?;
         let result = match kind {
+            Journal if v["historical"] == true => {
+                let verified = db.prepare(
+                    "SELECT 1 FROM matter_runs r JOIN matters m USING(scope,matter_id)
+                     WHERE r.scope=? AND m.owner_bot_id=? AND r.matter_id=? AND r.session_id=? AND r.epoch=?
+                     AND r.ended_at IS NOT NULL AND r.state='settled'
+                     AND coalesce(m.cancel_json->>'settling',0)=0"
+                )?.exists(params![s.workspace_id,s.bot_id,v["matter"].as_str(),v["session"].as_str(),v["epoch"].as_i64()])?;
+                if verified && v["sourceDigest"].is_string() && v["recordDigest"].is_string() {
+                    Ok(None)
+                } else {
+                    Err(Error::Unknown)
+                }
+            }
             Journal
                 if v["eventId"].is_string()
                     && v["workId"].is_string()
@@ -365,18 +378,19 @@ pub(super) fn import_facts(
                         v["sourceSeq"].as_i64(),
                     )] == 1 =>
             {
-                journal(db, s, &v, &key)
+                journal(db, s, &v, &key).map(Some)
             }
-            Queue if let Some(q) = &queue => {
-                q.normalized(&v).and_then(|row| attempt(db, s, &row, &key))
-            }
-            Queue if v["conversationKind"] == "direct" => attempt(db, s, &v, &key),
-            ExecutionEvidence => execution(db, s, &v),
-            AliasEvidence => alias(db, s, &v, archive),
+            Queue if let Some(q) = &queue => q
+                .normalized(&v)
+                .and_then(|row| row.map(|row| attempt(db, s, &row, &key)).transpose()),
+            Queue if v["conversationKind"] == "direct" => attempt(db, s, &v, &key).map(Some),
+            ExecutionEvidence => execution(db, s, &v).map(Some),
+            AliasEvidence => alias(db, s, &v, archive).map(Some),
             _ => Err(Error::Unknown),
         };
         let (mapped, state) = match result {
-            Ok(id) => (Some(id), "mapped"),
+            Ok(None) => (None, "archive"),
+            Ok(Some(id)) => (Some(id), "mapped"),
             Err(Error::Unknown | Error::Invalid | Error::Conflict) => {
                 db.execute_batch("ROLLBACK TO fact")?;
                 (None, "unknown")
@@ -407,8 +421,24 @@ pub(super) fn import_facts(
             ],
         )?;
     }
-    db.execute("UPDATE legacy_map SET disposition='unknown' WHERE kind='run' AND workspace_id=? AND new_id IN
-            (SELECT run_id FROM matter_runs WHERE state='effect_unknown' OR (ended_at IS NOT NULL AND run_id NOT
-            IN (SELECT run_id FROM matter_results)))", [&s.workspace_id])?;
+    // Archiving a closed run grants no cleanup authority. Unproven worktree
+    // writes still need the independent stop and ownership proof in import_resources.
+    db.execute(
+        "UPDATE legacy_map AS l SET disposition=CASE
+            WHEN r.state!='settled' OR coalesce(l.proof_json->>'$.unknownOutcome',0)=1
+                 OR coalesce(l.proof_json->>'$.effectUnknown',0)=1 THEN 'unknown'
+            WHEN EXISTS (SELECT 1 FROM matter_results t WHERE t.run_id=r.run_id) THEN 'mapped'
+            WHEN NOT (r.execution_mode='write' AND r.isolation='worktree' AND r.contract_json!='{}')
+                 OR l.proof_json->>'$.deliveryBinding.worktreeCleanup.status'='cleaned'
+                 OR (json_type(l.proof_json,'$.verificationV2')='object'
+                     AND l.proof_json->>'$.hostStatus' IN ('result_ready','verification_failed')
+                     AND EXISTS (SELECT 1 FROM matter_artifacts a WHERE a.matter_id=r.matter_id
+                         AND a.kind='report' AND a.run_id IN (r.session_id,r.run_id))) THEN 'archive'
+            ELSE 'unknown' END
+         FROM matter_runs r WHERE l.kind='run' AND l.disposition='mapped' AND l.workspace_id=?
+            AND r.scope=l.workspace_id AND r.run_id=l.new_id
+            AND (r.state='effect_unknown' OR r.ended_at IS NOT NULL)",
+        [&s.workspace_id],
+    )?;
     Ok(())
 }

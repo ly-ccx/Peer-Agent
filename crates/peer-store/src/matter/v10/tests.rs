@@ -641,7 +641,7 @@ fn v10_workspace_erasure_unknown_guard() -> Result<()> {
     ] {
         assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {table}")), 0);
     }
-    upgrade::validate(&k.db)
+    upgrade::validate_full(&k.db)
 }
 
 fn finalization_sequence(failures: i64, status: &str) -> Result<()> {
@@ -4036,6 +4036,51 @@ fn worker_question_gate_is_single_use_and_bound_to_the_waiting_attempt() -> Resu
 }
 
 #[test]
+fn idle_batch_only_renews_owned_quiet_workspaces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut writer = MatterKernelV10::open_live(home)?;
+    let l = writer.initialize_workspace(F, 10000, "bot")?;
+    writer.initialize_workspace(
+        Fence {
+            workspace: "quiet",
+            ..F
+        },
+        10000,
+        "b",
+    )?;
+    writer.initialize_workspace(
+        Fence {
+            workspace: "foreign",
+            owner: "other",
+            ..F
+        },
+        10000,
+        "c",
+    )?;
+    writer.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
+    let mut heartbeat = WorkspaceHeartbeat::open(home)?;
+    let candidates = [("w", "bot"), ("quiet", "b"), ("foreign", "c")];
+    for now in [200, 400] {
+        assert_eq!(
+            heartbeat.renew_idle_batch(home, &candidates, "host", now)?,
+            std::collections::BTreeSet::from(["quiet".to_owned()])
+        );
+        assert_eq!(
+            writer.workspace_writer_state("quiet")?.unwrap().lease_until,
+            now + 15000
+        );
+        for w in ["w", "foreign"] {
+            assert_eq!(
+                writer.workspace_writer_state(w)?.unwrap().lease_until,
+                10000
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -4055,5 +4100,154 @@ fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
     ));
     assert!(!WorkspaceHeartbeat::open(home)?.renew_idle(home, "w", "bot", "host", 700)?);
     assert_eq!(writer.foreground_depth("w", "bot", &l)?.queued, 1);
+    Ok(())
+}
+
+#[test]
+fn idle_terminal_history_excludes_each_pending_domain() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    let mut k = MatterKernelV10::open_live(home)?;
+    let l = k.initialize_workspace(F, 10000, "bot")?;
+    k.db.execute("INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at,delivery_json,cancel_json)
+        VALUES('m','w','bot',?,1,1,'{}','delivered','research_report',1,1,'{}','{}')",[&l])?;
+    let idle = || WorkspaceHeartbeat::open(home)?.renew_idle(home, "w", "bot", "host", 200);
+    assert!(idle()?);
+    k.db.execute_batch("UPDATE matters SET status='cancelled';
+        INSERT INTO matter_session_owners VALUES('w','s','m');
+        INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state)
+        VALUES('r','w','m',1,'s',0,1,'read_only','none','research_report','{}','d','settled')")?;
+    assert!(idle()?);
+    assert!(!k.needs_matter_maintenance("w")?);
+    for (pending, settle) in [
+        (
+            "UPDATE matters SET status='pending'",
+            "UPDATE matters SET status='cancelled'",
+        ),
+        (
+            "UPDATE matters SET cancel_json=json_object('settling',1)",
+            "UPDATE matters SET cancel_json='{}'",
+        ),
+        (
+            "UPDATE matter_runs SET state='running'",
+            "UPDATE matter_runs SET state='settled'",
+        ),
+        (
+            "INSERT INTO worker_mailbox(matter_id,run_id,epoch,seq,kind,idempotency_key,fingerprint,state,next_due_at,payload_json,created_at) VALUES('m','r',0,1,'notice','k','f','pending',1,'{}',1)",
+            "UPDATE worker_mailbox SET state='acked',ack_at=1",
+        ),
+        (
+            "INSERT INTO decision_gates VALUES('g','w','m',1,'','[{}]','open',NULL,NULL,'at','at',1)",
+            "UPDATE decision_gates SET status='cancelled'",
+        ),
+        (
+            "INSERT INTO gate_continuation(gate_id,gate_version,matter_id,run_id,state,next_due_at) VALUES('g',1,'m','r','pending',0)",
+            "UPDATE gate_continuation SET state='committed'",
+        ),
+        (
+            "INSERT INTO timeline_outbox(deterministic_message_id,entity_kind,entity_id,purpose,target_logical_conversation_id,seq,payload_json,payload_digest,state,next_due_at) SELECT 'id','legacy','e','history',logical_conversation_id,1,'{}','d','pending',1 FROM logical_conversations",
+            "UPDATE timeline_outbox SET state='acked'",
+        ),
+    ] {
+        k.db.execute_batch(pending)?;
+        assert!(!idle()?, "{pending}");
+        assert!(k.needs_matter_maintenance("w")?);
+        k.db.execute_batch(settle)?;
+        assert!(idle()?, "{settle}");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_cache_rechecks_schema_and_receipt() -> Result<()> {
+    for sql in [
+        "CREATE TABLE unexpected(a TEXT)",
+        "UPDATE schema_migrations SET checksum='tampered' WHERE version=10",
+    ] {
+        let home = tempfile::tempdir()?;
+        let k = MatterKernelV10::open_live(home.path())?;
+        drop(MatterKernelV10::open_live(home.path())?);
+        k.db.execute_batch(sql)?;
+        assert!(matches!(
+            MatterKernelV10::open_live(home.path()),
+            Err(Error::Corrupt)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn segment_time_inheritance_requires_known_rows_and_local_anchor() -> Result<()> {
+    use importer::*;
+    use legacy_archive::*;
+    for (line, ok) in [
+        (
+            "{\"id\":\"lifecycle-a\"}\n{\"id\":\"normal\",\"timestamp\":123}\n{\"id\":\"tool\",\"kind\":\"direct_tool_step\"}\n",
+            true,
+        ),
+        ("{\"id\":\"lifecycle-a\"}\n", false),
+        (
+            "{\"id\":\"user\"}\n{\"id\":\"other\",\"timestamp\":1}\n",
+            false,
+        ),
+        ("{\"id\":\"a\",\"timestamp\":123}\n{", false),
+        ("{\"id\":\"a\",\"timestamp\":123}\n{invalid}\n", false),
+        (
+            "{\"id\":\"a\",\"timestamp\":123,\"conversationId\":\"other\"}\n",
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("root.jsonl");
+        fs::write(&path, line)?;
+        let scope = ArchiveScope {
+            workspace_id: "w".into(),
+            bot_id: "bot".into(),
+        };
+        let src = SnapshotSource {
+            database: None,
+            registrations: vec![Registration {
+                scope: scope.clone(),
+                legacy_scope: None,
+                logical_conversation_id: id(),
+                chain: vec!["root".into()],
+                siblings: Default::default(),
+                threads: Default::default(),
+            }],
+            files: vec![SourceFile {
+                scope: scope.clone(),
+                bound_to: Some(scope),
+                path,
+                kind: ArchiveRecordKind::Root,
+                conversation: "root".into(),
+                ordinal_base: 0,
+                physical_id: "p".into(),
+                generation: 1,
+                legacy_key: "root".into(),
+                summary: String::new(),
+                parent: None,
+                expected_digest: None,
+            }],
+        };
+        let root = home.path().join("candidate");
+        import_snapshot(
+            &src,
+            &root,
+            &ImportOptions {
+                max_segment_messages: 100,
+                batch_budget: None,
+                now_ms: 1,
+            },
+        )?;
+        let k = MatterKernelV10::open_isolated(&root)?;
+        assert_ne!(k.verify_shadow(&src)?[0].quarantined(), ok, "{line}");
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM legacy_map WHERE kind='message' AND proof_json->>'message_created_at_utc_ms'=123"
+            ),
+            if ok { 3 } else { 0 }
+        );
+    }
     Ok(())
 }

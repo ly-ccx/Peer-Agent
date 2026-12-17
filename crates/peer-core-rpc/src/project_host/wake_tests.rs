@@ -2012,6 +2012,9 @@ fn probe_unknown_inbox(home: &std::path::Path, w: &str, l: &str) {
             .execute("VACUUM INTO ?", [path.to_str().unwrap()])
             .unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
+        // VACUUM INTO creates a rollback-journal image. Finish provisioning
+        // this fixture before presenting it to the WAL-only live reader.
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
         let (owner, writer, until): (String, i64, i64) = db
             .query_row(
                 "SELECT owner,generation,lease_until FROM workspace_writer WHERE workspace_id=?",

@@ -515,15 +515,31 @@ impl CoordinationHub {
     }
 
     pub fn heartbeat(&self, workspace_id: &str, now_ms: i64) -> Result<bool, ProjectError> {
+        Ok(self
+            .heartbeat_record(workspace_id, now_ms, false)?
+            .is_some())
+    }
+
+    pub(crate) fn heartbeat_record(
+        &self,
+        workspace_id: &str,
+        now_ms: i64,
+        idle_probe: bool,
+    ) -> Result<Option<peer_protocol::HostLeaseRecord>, ProjectError> {
         let mut guard = self
             .stores
             .lock()
             .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
         let Some(store) = guard.get_mut(workspace_id) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if store.heartbeat(now_ms).is_ok() {
-            Ok(true)
+        let result = if idle_probe {
+            store.heartbeat_idle(now_ms)
+        } else {
+            store.heartbeat(now_ms)
+        };
+        if result.is_ok() {
+            Ok(Some(store.lease().record().clone()))
         } else {
             guard.remove(workspace_id);
             if let Ok(mut owned) = self.owned.lock() {
@@ -532,7 +548,7 @@ impl CoordinationHub {
             if let Ok(mut epochs) = self.lease_epochs.lock() {
                 epochs.remove(workspace_id);
             }
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -578,8 +594,17 @@ impl CoordinationHub {
             .lock()
             .ok()
             .and_then(|g| {
-                g.get(workspace_id)
-                    .map(|s| s.lease().takeover_requested().unwrap_or(false))
+                g.get(workspace_id).map(|s| {
+                    // A missing request cannot match any holder. The lease heartbeat
+                    // still revalidates the on-disk generation before renewal.
+                    if s.lease()
+                        .workspace_dir()
+                        .is_some_and(|dir| matches!(dir.join("host.yield").try_exists(), Ok(false)))
+                    {
+                        return false;
+                    }
+                    s.lease().takeover_requested().unwrap_or(false)
+                })
             })
             .unwrap_or(false)
     }

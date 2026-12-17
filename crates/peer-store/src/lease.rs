@@ -340,6 +340,19 @@ impl LeaseToken {
             Err(e) => Err(e),
         }
     }
+    /// Only for the idle probe. A failed SQLite idle proof falls back to the
+    /// ordinary heartbeat in the same pass. Never defer generation validation.
+    pub(crate) fn heartbeat_idle(&mut self, now: i64) -> Result<(), StoreError> {
+        let last = millis(&self.record.heartbeat_at)?;
+        if now < last || now.saturating_sub(last) >= HOST_LEASE_STALE_MS / 2 {
+            return self.heartbeat(now);
+        }
+        if self.current()?.record != self.record {
+            return Err(StoreError::LeaseOwnershipLost);
+        }
+        Ok(())
+    }
+
     pub fn heartbeat(&mut self, now: i64) -> Result<(), StoreError> {
         let current = self.current()?;
         let directory = self.path.parent().ok_or(StoreError::InvalidInput)?;
@@ -410,6 +423,51 @@ impl LeaseToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_lease_checks_disk_every_tick_and_rewrites_at_half_stale_or_clock_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HostLeaseStore::new(root.path());
+        let owner = HostIdentity::new("host", HostSurface::Tui, 1, "fixture").unwrap();
+        let AcquireLease::Acquired { mut token, .. } = store.acquire("w", &owner, 1000).unwrap()
+        else {
+            panic!()
+        };
+        let path = store.path("w").unwrap();
+        let original = fs::read(&path).unwrap();
+        for now in [6000, 10999] {
+            token.heartbeat_idle(now).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        for now in [11000, 10000] {
+            token.heartbeat_idle(now).unwrap();
+            let record = store.inspect("w").unwrap().unwrap();
+            assert_eq!(record.heartbeat_at, stamp(now).unwrap());
+            assert!(fresh(&record, now + HOST_LEASE_STALE_MS - 1).unwrap());
+            assert!(!fresh(&record, now + HOST_LEASE_STALE_MS).unwrap());
+        }
+        token.heartbeat(15000).unwrap();
+        assert_eq!(
+            store.inspect("w").unwrap().unwrap().heartbeat_at,
+            stamp(15000).unwrap()
+        );
+        let mut changed = read(&path).unwrap().unwrap().raw;
+        changed["hostId"] = json!("takeover");
+        temporary(path.parent().unwrap(), &changed)
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        assert!(matches!(
+            token.heartbeat_idle(16000),
+            Err(StoreError::LeaseOwnershipLost)
+        ));
+        assert_eq!(store.inspect("w").unwrap().unwrap().host_id, "takeover");
+        fs::write(&path, b"{").unwrap();
+        assert!(token.heartbeat_idle(16000).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(token.heartbeat_idle(16000).is_err());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn acquisition_reobserves_a_changed_lease_and_returns_the_current_owner() {
         let root = tempfile::tempdir().unwrap();

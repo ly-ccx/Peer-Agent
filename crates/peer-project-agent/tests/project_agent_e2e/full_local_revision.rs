@@ -456,6 +456,9 @@ fn check_hook_fences(home: &std::path::Path) {
             .execute("VACUUM INTO ?", [path.to_str().unwrap()])
             .unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
+        // VACUUM INTO creates a rollback-journal image. Finish provisioning
+        // this fixture before presenting it to the WAL-only live reader.
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
         let (w, owner, generation, until): (String, String, i64, i64) = db
             .query_row(
                 "SELECT workspace_id,owner,generation,lease_until FROM workspace_writer",

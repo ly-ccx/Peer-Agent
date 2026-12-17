@@ -642,6 +642,14 @@ impl ProjectHostRuntime {
         let Ok(current) = self.host.active_lease(workspace_id) else {
             return;
         };
+        self.observe_lease_record(workspace_id, current);
+    }
+
+    fn observe_lease_record(
+        &self,
+        workspace_id: &str,
+        current: Option<peer_protocol::HostLeaseRecord>,
+    ) {
         let mut observed = self
             .observed_leases
             .lock()
@@ -1169,25 +1177,45 @@ impl ProjectHostRuntime {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.peer.shutdown_child_token());
+        let mut candidates = Vec::new();
+        for profile in &profiles {
+            if !self.is_enabled() || cancel.is_cancelled() {
+                return;
+            }
+            let ws = &profile.workspace_id;
+            if self.host.holds_lease(ws)
+                && !self.host.takeover_requested(ws)
+                && !self
+                    .wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending
+                    .contains(ws)
+            {
+                candidates.push(profile);
+            }
+        }
+        let renewed = self.host.heartbeat_idle_batch(&candidates, heartbeat);
+        // Use the on-disk record just verified by the lease owner.
+        // Re-read the file only for scopes falling back to normal recovery.
+        for profile in &profiles {
+            let ws = &profile.workspace_id;
+            if let Some(record) = renewed.get(ws) {
+                self.observe_lease_record(ws, Some(record.clone()));
+                self.clear_delivery_blocker(ws, &[InputDeliveryStage::Queue]);
+            } else {
+                self.observe_delivery_lease(ws);
+            }
+        }
         for profile in profiles {
             if !self.is_enabled() || cancel.is_cancelled() {
                 break;
             }
             let ws_id = profile.workspace_id;
-            self.observe_delivery_lease(&ws_id);
+            if renewed.contains_key(&ws_id) {
+                continue;
+            }
             if self.host.holds_lease(&ws_id) {
-                if !self.host.takeover_requested(&ws_id)
-                    && !self
-                        .wakes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending
-                        .contains(&ws_id)
-                    && self.host.heartbeat_idle(&ws_id, heartbeat)
-                {
-                    self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
-                    continue;
-                }
                 // Never pin an idle connection across active recovery or replay.
                 // Last-close checkpointing must remain available to live writers.
                 *heartbeat = None;

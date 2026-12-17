@@ -867,7 +867,10 @@ async fn exercise_action(case: &str) {
         .await
         .unwrap_or_else(|_| panic!("no scheduled completion for {case}"));
     }
-    drop(client);
+    // Leave the read half alive for notifications queued by the final commit.
+    tokio::io::AsyncWriteExt::shutdown(client.get_mut())
+        .await
+        .unwrap();
     conn.await.unwrap().unwrap();
     engine.shutdown_and_drain().await;
 }

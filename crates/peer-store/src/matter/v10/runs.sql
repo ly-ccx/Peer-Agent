@@ -14,7 +14,7 @@ INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,a
    WHEN m.brief_json->>'deliveryContract' IN ('research_report','conditional_fix','code_patch')
      THEN m.delivery_contract
    ELSE 'code_patch' END,coalesce(c.contract,'{}'),coalesce(c.digest,sha256('{}')),
- CASE WHEN c.contract IS NULL THEN 'effect_unknown' WHEN r.ended_at IS NOT NULL THEN 'settled'
+ CASE WHEN r.ended_at IS NOT NULL THEN 'settled' WHEN c.contract IS NULL THEN 'effect_unknown'
  WHEN r.state IN ('reserved','running','waiting','stopping') THEN r.state ELSE 'effect_unknown' END,
  round(unixepoch(r.started_at,'subsec')*1000),round(unixepoch(r.ended_at,'subsec')*1000)
  FROM legacy.matter_runs r JOIN matters m USING(matter_id)

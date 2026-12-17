@@ -5,14 +5,11 @@ use crate::{
     BotProfile, BotProfileStore, ProjectError,
     runtime_binding::{direct_conversation_owned, matter_conversation_owned},
 };
-use peer_store::matter::{
-    MATTER_DATABASE,
-    v10::{
-        self,
-        cutover::{OfflineIsolation, Phase},
-        importer::{self, Registration, SnapshotSource, SourceFile},
-        legacy_archive::{ArchiveRecordKind as Kind, ArchiveScope},
-    },
+use peer_store::matter::v10::{
+    self,
+    cutover::{OfflineIsolation, Phase},
+    importer::{self, Registration, SnapshotSource, SourceFile},
+    legacy_archive::{ArchiveRecordKind as Kind, ArchiveScope},
 };
 use serde_json::Value;
 use std::{
@@ -202,7 +199,7 @@ pub(crate) fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
     let profiles = BotProfileStore::new(home);
     let index = importer::conversation_index(home).map_err(invalid)?;
     let mut src = SnapshotSource {
-        database: Some(home.join(MATTER_DATABASE)),
+        database: Some(offline.migration_database()),
         registrations: vec![],
         files: vec![],
     };
@@ -237,6 +234,22 @@ pub(crate) fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
 }
 
 pub fn migrate(offline: &OfflineIsolation) -> Result<()> {
+    let src = build(offline)?;
+    let kernel = offline.installed_kernel().map_err(invalid)?;
+    let profiles = BotProfileStore::new(offline.home());
+    for r in &src.registrations {
+        profiles.bind_installed_registration(&r.scope.workspace_id, &kernel)?;
+    }
+    Ok(())
+}
+
+pub fn reimport(offline: &OfflineIsolation) -> Result<()> {
+    offline
+        .reimport_from_backup(|stage| build(stage).map(|_| ()).map_err(|_| v10::Error::Conflict))
+        .map_err(|_| ProjectError::code("reimport_unverified_or_v10_changed"))
+}
+
+fn build(offline: &OfflineIsolation) -> Result<SnapshotSource> {
     let mut src = snapshot(offline)?;
     let _journal = journal::collect(offline, &mut src)?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -248,12 +261,7 @@ pub fn migrate(offline: &OfflineIsolation) -> Result<()> {
         }
         _ => return Err(ProjectError::code("offline_cutover_failed")),
     }
-    let kernel = offline.installed_kernel().map_err(invalid)?;
-    let profiles = BotProfileStore::new(offline.home());
-    for r in &src.registrations {
-        profiles.bind_installed_registration(&r.scope.workspace_id, &kernel)?;
-    }
-    Ok(())
+    Ok(src)
 }
 
 #[cfg(test)]

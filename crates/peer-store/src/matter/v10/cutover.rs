@@ -1,4 +1,5 @@
 //! Participating connections hold the shared version guard until SQLite closes.
+mod reimport;
 use super::{
     importer::{file_digest, publish},
     *,
@@ -37,6 +38,9 @@ fn lock(root: &Path) -> Result<File> {
 pub fn writer_guard(root: &Path) -> Result<File> {
     let f = lock(root)?;
     fs2::FileExt::try_lock_shared(&f)?;
+    if root.join(reimport::INTENT).try_exists()? {
+        return Err(Error::Fenced);
+    }
     Ok(f)
 }
 pub(super) fn clean(path: &Path) -> Result<()> {
@@ -61,7 +65,7 @@ fn checkpoint(path: &Path, v10: bool) -> Result<()> {
         return Err(Error::Conflict);
     }
     if v10 {
-        upgrade::validate(&db)?;
+        upgrade::validate_full(&db)?;
         if db
             .prepare("SELECT 1 FROM data_migration_markers WHERE state='copying'")?
             .exists([])?
@@ -183,6 +187,7 @@ impl Cutover {
         if file_digest(&self.backup())? != m.source {
             return Err(Error::DigestConflict);
         }
+        checkpoint(&self.live(), digest == m.target)?;
         match (digest == m.source, digest == m.target, m.phase) {
             (true, _, Phase::Prepared | Phase::Restored) => (),
             (true, _, Phase::Installed) => m.phase = Phase::Restored,
@@ -278,7 +283,7 @@ pub fn lock_daemon_lifetime(data_home: &Path) -> std::io::Result<File> {
 // descriptor here can release another connection's process-wide POSIX locks.
 // Shared WAL readers must see committed frames during a partial checkpoint.
 // Only a detached image without a shared WAL index uses a sidecar-free
-// checkpointed header. The guarded connection rechecks version and integrity.
+// checkpointed header. The guarded connection rechecks version and schema.
 pub(super) fn require_live_header(path: &Path) -> Result<()> {
     let path = path
         .parent()
@@ -359,6 +364,9 @@ impl OfflineIsolation {
         })
     }
 
+    pub fn migration_database(&self) -> PathBuf {
+        self.cutover.live()
+    }
     pub fn legacy_journal_source(&self) -> Result<Connection> {
         let path = self.cutover.live();
         checkpoint(&path, false)?;
@@ -382,7 +390,7 @@ impl OfflineIsolation {
             .as_ref()
             .ok_or(Error::Invalid)?
             .canonicalize()?
-            != self.home.join(super::super::MATTER_DATABASE)
+            != c.live()
         {
             return Err(Error::Invalid);
         }
@@ -473,6 +481,9 @@ impl OfflineIsolation {
     /// decision and migration, including recovery after atomic replacement.
     pub fn inspect(&self) -> Result<Option<OfflineSummary>> {
         let c = &self.cutover;
+        if c.root.join(reimport::INTENT).try_exists()? {
+            return Err(Error::Fenced);
+        }
         let installed = if c.root.join(MANIFEST).try_exists()? {
             let phase = match c.manifest()?.phase {
                 Phase::Prepared => c.recover()?,
@@ -499,6 +510,7 @@ impl OfflineIsolation {
             MatterKernelV10::open_guarded(&c.root, &c.live(), c._guard.try_clone()?)?
         };
 
+        upgrade::validate_full(&k.db)?;
         let mut summary = OfflineSummary {
             activated: vec![],
             paused: vec![],

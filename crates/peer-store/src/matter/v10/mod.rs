@@ -235,12 +235,17 @@ impl MatterKernelV10 {
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
         cutover::require_live_header(&path)?;
-        Self::open_guarded(root, &path, guard)
+        let db = upgrade::connect(&path)?;
+        upgrade::validate_live(&db, &path)?;
+        Self::protected(root, db, guard)
     }
 
     fn open_guarded(root: &Path, path: &Path, guard: std::fs::File) -> Result<Self> {
         let db = upgrade::connect(path)?;
-        upgrade::validate(&db)?;
+        upgrade::validate_full(&db)?;
+        Self::protected(root, db, guard)
+    }
+    fn protected(root: &Path, db: Connection, guard: std::fs::File) -> Result<Self> {
         // REPLACE implicitly deletes its conflicting row. Recursive triggers cover that
         // path too. Only the separately opened erasure transaction may remove history.
         db.execute_batch(

@@ -159,9 +159,10 @@ pub(crate) fn require_current(home: &std::path::Path) -> crate::workspace_rpc::R
 pub fn migrate(args: &[String], out: &mut impl Write) -> io::Result<CliExit> {
     use serde_json::json;
     let json = args.iter().any(|a| a == "--json");
+    let reimport = args.iter().any(|a| a == "--reimport-from-v9-backup");
     let confirmed = args.iter().any(|a| a == "--confirm-offline-isolation");
     let (exit, result) = if !confirmed
-        || args.len() != 1 + usize::from(json)
+        || args.len() != 1 + usize::from(json) + usize::from(reimport)
         || crate::control::session::managed()
     {
         (
@@ -169,7 +170,7 @@ pub fn migrate(args: &[String], out: &mut impl Write) -> io::Result<CliExit> {
             json!({"ok":false,"code":"offline_isolation_required","message":OFFLINE}),
         )
     } else {
-        match crate::cancellation::run(|_| install(confirmed))? {
+        match crate::cancellation::run(|_| install(confirmed, reimport))? {
             Ok(report) => (CliExit::Ok, report),
             Err(code) => (
                 CliExit::Runtime,
@@ -185,7 +186,7 @@ pub fn migrate(args: &[String], out: &mut impl Write) -> io::Result<CliExit> {
     Ok(exit)
 }
 
-async fn install(confirmed: bool) -> Result<serde_json::Value, &'static str> {
+async fn install(confirmed: bool, reimport: bool) -> Result<serde_json::Value, &'static str> {
     use peer_core_rpc::{DaemonClient, read_daemon_descriptor};
     use peer_store::matter::v10::cutover::OfflineIsolation;
     let home = peer_protocol::data_home().ok_or("DATA_HOME_UNAVAILABLE")?;
@@ -197,11 +198,16 @@ async fn install(confirmed: bool) -> Result<serde_json::Value, &'static str> {
     let guard = OfflineIsolation::acquire(&home, confirmed, confirmed, confirmed)
         .map_err(|_| "offline_isolation_blocked")?;
     let inspect = || guard.inspect().map_err(|_| "cutover_validation_failed");
-    let (status, report) = match inspect()? {
-        Some(report) => ("already_v10", report),
-        None => {
-            peer_project_agent::vnext::offline::migrate(&guard).map_err(|e| e.code)?;
-            ("installed", inspect()?.ok_or("cutover_validation_failed")?)
+    let (status, report) = if reimport {
+        peer_project_agent::vnext::offline::reimport(&guard).map_err(|e| e.code)?;
+        ("reimported", inspect()?.ok_or("cutover_validation_failed")?)
+    } else {
+        match inspect()? {
+            Some(report) => ("already_v10", report),
+            None => {
+                peer_project_agent::vnext::offline::migrate(&guard).map_err(|e| e.code)?;
+                ("installed", inspect()?.ok_or("cutover_validation_failed")?)
+            }
         }
     };
     Ok(

@@ -239,6 +239,9 @@ impl CoordinationStore {
     pub fn heartbeat(&mut self, now_ms: i64) -> Result<(), CoordinationError> {
         Ok(self.lease.heartbeat(now_ms)?)
     }
+    pub fn heartbeat_idle(&mut self, now_ms: i64) -> Result<(), CoordinationError> {
+        Ok(self.lease.heartbeat_idle(now_ms)?)
+    }
     pub fn into_lease(self) -> LeaseToken {
         self.lease
     }
