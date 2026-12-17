@@ -115,7 +115,7 @@ export function Finalization({ run, workspaceId, matterId, zh, presentation, omi
     || showSuperseded
     || (notifying && !submitting),
   );
-  if (!hasStatusBlock && !wake && !reason && !path) return null;
+  if (!hasStatusBlock && !wake && !reason) return null;
 
   async function retry() {
     if (!wake?.canRetry || notifying || rerunQueued || disabled) return;
