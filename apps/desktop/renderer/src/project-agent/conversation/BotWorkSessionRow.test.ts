@@ -683,3 +683,88 @@ test('waiting rows show only the specific hint and keep the full context accessi
     }
   }
 });
+
+test('Work Panel matter row shows L1 dirty_worktree warn fact with warning dot CSS and keeps L2 rejected as verificationFailed', () => {
+  const dirtySession = drawerState.readDrawerSession({
+    sessionId: 'sess-dirty',
+    matterId: 'matter-2',
+    status: 'result_ready',
+    title: '托管工作树改动检查',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-1',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  })!;
+  const dirtyRow: WorkPanelRow = {
+    ...makeMatterRow({
+      matterId: 'matter-2',
+      number: 2,
+      title: '托管工作树改动检查',
+      status: 'in_progress',
+      lifecycleState: 'in_review',
+      latestRunHostStatus: 'verification_failed',
+      needsYou: false,
+      waitingOn: undefined,
+    }),
+    status: 'verification_failed',
+    lane: 'doing',
+    target: {
+      kind: 'matter',
+      matter: {
+        matterId: 'matter-2',
+        number: 2,
+        title: '托管工作树改动检查',
+        status: 'in_progress',
+        lifecycleState: 'in_review',
+        latestRunHostStatus: 'verification_failed',
+        needsYou: false,
+        revision: 2,
+        briefRevision: 1,
+        waitReason: null,
+        cancelReason: null,
+        cancelSettling: false,
+        lastEffectiveChangeAt: '2026-12-12T00:31:00.000Z',
+      },
+      workSessions: [dirtySession],
+    },
+  };
+
+  const zhHtml = renderToStaticMarkup(mountRow({ row: dirtyRow, locale: 'zh-CN' }).render().tree);
+  assert.match(zhHtml, /class="bot-work-status-dot"[^>]*data-tone="warn"/);
+  assert.ok(zhHtml.includes('工作树有未提交改动'), zhHtml);
+  assert.ok(!zhHtml.includes('核对未通过'), zhHtml);
+
+  const enHtml = renderToStaticMarkup(mountRow({ row: dirtyRow, locale: 'en-US' }).render().tree);
+  assert.match(enHtml, /class="bot-work-status-dot"[^>]*data-tone="warn"/);
+  assert.ok(enHtml.includes('Worktree has uncommitted changes'), enHtml);
+  assert.ok(!enHtml.includes('Verification failed'), enHtml);
+
+  const l2Session = drawerState.readDrawerSession({
+    sessionId: 'sess-l2',
+    matterId: 'matter-2',
+    status: 'result_ready',
+    title: '独立核验失败',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'rev-2',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'passed', codes: [] },
+      semantic_verification: { state: 'rejected', verdict: 'rejected', summary: 'Mismatch' },
+    },
+  })!;
+  const l2Row: WorkPanelRow = {
+    ...dirtyRow,
+    target: { kind: 'matter', matter: (dirtyRow.target as { kind: 'matter'; matter: MatterSummary }).matter, workSessions: [l2Session] },
+  };
+  const l2Html = renderToStaticMarkup(mountRow({ row: l2Row, locale: 'zh-CN' }).render().tree);
+  assert.ok(l2Html.includes('核对未通过'), l2Html);
+  assert.doesNotMatch(l2Html, /data-tone="warn"/);
+
+  const css = readFileSync(new URL('../styles/bot-work-panel.css', import.meta.url), 'utf8');
+  assert.match(css, /\.bot-work-status-dot\[data-tone="warn"\]\s*\{\s*--work-status-dot:\s*var\(--state-warning\);/);
+});

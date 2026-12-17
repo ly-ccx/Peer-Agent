@@ -260,7 +260,7 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
   return groups;
 }
 
-export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason'> & { readonly status: string | null };
+export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason' | 'verificationV2'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
   return session.status === 'verification_failed'

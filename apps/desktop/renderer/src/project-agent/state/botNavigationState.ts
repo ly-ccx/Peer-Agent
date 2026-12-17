@@ -3,7 +3,7 @@
  * 严守 ADR 110 / 124：活跃/历史边界唯一消费宿主 followUp.inCurrentList，
  * 隐藏 obligation_indexed，不在前端另建第二套状态过滤白名单。
  */
-import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary } from '@peer-agent/protocol';
+import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary, VerificationV2 } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
@@ -38,6 +38,7 @@ export interface SidebarTaskEntry {
   readonly endedAt?: string;
   readonly followUp?: FollowUpProjection;
   readonly verificationActive?: boolean;
+  readonly verificationV2?: VerificationV2;
   readonly blockedReason?: DrawerSession['blockedReason'];
   readonly phaseLabel?: string;
   readonly anchorMessageId?: string;
@@ -247,6 +248,7 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
     followUp: session.followUp,
     verificationActive: session.verificationActive,
+    ...(session.verificationV2 ? { verificationV2: session.verificationV2 } : {}),
     blockedReason: session.blockedReason,
     phaseLabel: isStalledRunningStatusLabel(session.status, session.statusLabel) ? undefined : session.statusLabel,
     anchorMessageId: session.anchorMessageId || undefined,
