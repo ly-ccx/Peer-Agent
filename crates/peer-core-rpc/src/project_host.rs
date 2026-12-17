@@ -1169,25 +1169,38 @@ impl ProjectHostRuntime {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.peer.shutdown_child_token());
+        let mut candidates = Vec::new();
+        for profile in &profiles {
+            if !self.is_enabled() || cancel.is_cancelled() {
+                return;
+            }
+            let ws = &profile.workspace_id;
+            self.observe_delivery_lease(ws);
+            if self.host.holds_lease(ws)
+                && !self.host.takeover_requested(ws)
+                && !self
+                    .wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending
+                    .contains(ws)
+            {
+                candidates.push(profile);
+            }
+        }
+        let renewed = self.host.heartbeat_idle_batch(&candidates, heartbeat);
+        for ws in &renewed {
+            self.clear_delivery_blocker(ws, &[InputDeliveryStage::Queue]);
+        }
         for profile in profiles {
             if !self.is_enabled() || cancel.is_cancelled() {
                 break;
             }
             let ws_id = profile.workspace_id;
-            self.observe_delivery_lease(&ws_id);
+            if renewed.contains(&ws_id) {
+                continue;
+            }
             if self.host.holds_lease(&ws_id) {
-                if !self.host.takeover_requested(&ws_id)
-                    && !self
-                        .wakes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending
-                        .contains(&ws_id)
-                    && self.host.heartbeat_idle(&ws_id, heartbeat)
-                {
-                    self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
-                    continue;
-                }
                 // Never pin an idle connection across active recovery or replay.
                 // Last-close checkpointing must remain available to live writers.
                 *heartbeat = None;

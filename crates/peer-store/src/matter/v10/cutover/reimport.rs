@@ -69,8 +69,23 @@ impl OfflineIsolation {
             }
         }
         let m = c.manifest()?;
-        clean(&c.live())?;
         clean(&c.backup())?;
+        let mut detached = false;
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut path = c.live().into_os_string();
+            path.push(suffix);
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(meta)
+                    if meta.is_file()
+                        && (suffix == "-shm" || (suffix == "-wal" && meta.len() == 0)) =>
+                {
+                    detached = true
+                }
+                _ => return Err(Error::Conflict),
+            }
+        }
         // Exact image identity covers every table, including retained domains
         // and edits to existing rows that a count-based check would miss.
         if m.phase != Phase::Installed
@@ -79,6 +94,21 @@ impl OfflineIsolation {
             || file_digest(&c.live())? != m.target
         {
             return Err(Error::Conflict);
+        }
+        if detached {
+            use rusqlite::OpenFlags;
+            let db = Connection::open_with_flags(
+                c.live(),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            // SQLite opens WAL lazily. Read the header so last-close cleanup
+            // runs even when the abandoned WAL has never contained a frame.
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+            db.close().map_err(|(_, e)| e)?;
+            clean(&c.live())?;
+            if file_digest(&c.live())? != m.target {
+                return Err(Error::Conflict);
+            }
         }
         Ok(m)
     }

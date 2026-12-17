@@ -358,7 +358,7 @@ pub(super) fn import_facts(
                 let verified = db.prepare(
                     "SELECT 1 FROM matter_runs r JOIN matters m USING(scope,matter_id)
                      WHERE r.scope=? AND m.owner_bot_id=? AND r.matter_id=? AND r.session_id=? AND r.epoch=?
-                     AND r.ended_at IS NOT NULL AND r.state='settled' AND m.status IN ('delivered','cancelled')
+                     AND r.ended_at IS NOT NULL AND r.state='settled'
                      AND coalesce(m.cancel_json->>'settling',0)=0"
                 )?.exists(params![s.workspace_id,s.bot_id,v["matter"].as_str(),v["session"].as_str(),v["epoch"].as_i64()])?;
                 if verified && v["sourceDigest"].is_string() && v["recordDigest"].is_string() {

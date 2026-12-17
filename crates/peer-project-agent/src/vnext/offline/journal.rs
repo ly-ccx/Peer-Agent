@@ -23,10 +23,20 @@ fn historical(
     {
         return None;
     }
-    let closed =db.prepare("SELECT 1 FROM matter_runs r JOIN matters m USING(scope,matter_id)
+    let closed = db
+        .prepare(
+            "SELECT 1 FROM matter_runs r JOIN matters m USING(scope,matter_id)
           WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.follow_up_epoch=?
-          AND r.ended_at IS NOT NULL AND m.status IN ('delivered','cancelled') AND m.cancel_settling=0")
-            .ok()?.exists(rusqlite::params![scope.workspace_id,matter,session,epoch]).ok()?;
+          AND r.ended_at IS NOT NULL AND m.cancel_settling=0",
+        )
+        .ok()?
+        .exists(rusqlite::params![
+            scope.workspace_id,
+            matter,
+            session,
+            epoch
+        ])
+        .ok()?;
     if !closed {
         return None;
     }
@@ -227,8 +237,18 @@ mod tests {
             wrong[key] = value;
             assert!(historical(&scope, &wrong, "source", &db).is_none());
         }
-        db.execute_batch("UPDATE matter_runs SET ended_at=NULL")
-            .unwrap();
+        for status in ["pending", "waiting"] {
+            db.execute("UPDATE matters SET status=?, cancel_settling=0", [status])
+                .unwrap();
+            assert!(historical(&scope, &item, "source", &db).is_some());
+            db.execute_batch("UPDATE matters SET cancel_settling=1")
+                .unwrap();
+            assert!(historical(&scope, &item, "source", &db).is_none());
+        }
+        db.execute_batch(
+            "UPDATE matters SET cancel_settling=0; UPDATE matter_runs SET ended_at=NULL",
+        )
+        .unwrap();
         assert!(historical(&scope, &item, "source", &db).is_none());
     }
 

@@ -827,51 +827,52 @@ impl NativeProjectHost {
     }
 
     /// Fast path for already-owned, quiescent workspaces. Never admits new work.
-    pub fn heartbeat_idle(
+    pub fn heartbeat_idle_batch(
         &self,
-        workspace: &str,
+        profiles: &[&BotProfile],
         slot: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
-    ) -> bool {
-        let Ok(Some(profile)) = self.profiles.read_strict(workspace) else {
-            return false;
-        };
-        if !profile.is_active() {
-            return false;
-        }
-        let Some(bot) = profile.registration_id else {
-            return false;
-        };
+    ) -> std::collections::BTreeSet<String> {
         let now = chrono::Utc::now().timestamp_millis();
-        // renew_idle rejects unsettled work in the workspace under the writer
-        // transaction. Worker inventory joins those same Matters, so only
-        // classic sessions can add work that this transaction cannot see.
-        if self
-            .supervisor
-            .has_classic_session(workspace, |s| s.status == "queued")
-            || self.has_delivery_work(workspace, now)
-            || !matches!(self.coordination.heartbeat(workspace, now), Ok(true))
-        {
-            return false;
+        let mut candidates = Vec::new();
+        for profile in profiles {
+            let workspace = profile.workspace_id.as_str();
+            let Some(bot) = profile.registration_id.as_deref() else {
+                continue;
+            };
+            // Worker work is checked in the SQLite transaction. Classic sessions
+            // and the coordination lease live outside that snapshot.
+            if profile.is_active()
+                && !self
+                    .supervisor
+                    .has_classic_session(workspace, |s| s.status == "queued")
+                && !self.has_delivery_work(workspace, now)
+                && matches!(self.coordination.heartbeat(workspace, now), Ok(true))
+            {
+                candidates.push((workspace, bot));
+            }
+        }
+        if candidates.is_empty() {
+            return Default::default();
         }
         if slot.is_none() {
             *slot = peer_store::matter::v10::WorkspaceHeartbeat::open(&self.data_home).ok();
         }
-        let Some(heartbeat) = slot else { return false };
-        match heartbeat.renew_idle(&self.data_home, workspace, &bot, self.host_id(), now) {
-            Ok(true) => {}
-            Ok(false) => return false,
-            Err(_) => {
-                *slot = None;
-                return false;
-            }
+        let Some(heartbeat) = slot else {
+            return Default::default();
+        };
+        let Ok(mut renewed) =
+            heartbeat.renew_idle_batch(&self.data_home, &candidates, self.host_id(), now)
+        else {
+            *slot = None;
+            return Default::default();
+        };
+        if let Some(bus) = self.supervisor.scheduler().existing_bus() {
+            renewed.retain(|workspace| {
+                self.lease_epoch(workspace)
+                    .is_some_and(|epoch| bus.heartbeat_holder(workspace, &epoch).is_ok())
+            });
         }
-        if let Some(bus) = self.supervisor.scheduler().existing_bus()
-            && let Some(epoch) = self.lease_epoch(workspace)
-            && bus.heartbeat_holder(workspace, &epoch).is_err()
-        {
-            return false;
-        }
-        true
+        renewed
     }
 
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).

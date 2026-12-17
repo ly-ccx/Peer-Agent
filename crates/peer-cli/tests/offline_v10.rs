@@ -396,7 +396,11 @@ fn history_fixture(home: &std::path::Path, scale: bool) {
         for n in 1..=count {
             let m = format!("{w}-m{n}");
             let session = format!("s-{m}");
-            let doc = json!({"title":m,"goal":"goal","doneMeans":"done","status":if n%2==0{"cancelled"}else{"delivered"},"delivery":{"deliveredAt":AT,"summary":"ok"},"revision":1,"briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,"cancelSettling":false,"deliveryHistory":[],"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT});
+            let mut doc = json!({"title":m,"goal":"goal","doneMeans":"done","status":if n%2==0{"cancelled"}else{"delivered"},"delivery":{"deliveredAt":AT,"summary":"ok"},"revision":1,"briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,"cancelSettling":false,"deliveryHistory":[],"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT});
+            if !scale && i == 1 && n == 1 {
+                doc["status"] = json!("pending");
+                doc["delivery"] = Value::Null;
+            }
             db.execute("INSERT INTO matters(matter_id,scope,number,document,activity_seq) VALUES(?,?,?,?,1)",params![m,w,n,doc.to_string()]).unwrap();
             if !scale {
                 db.execute(
@@ -405,6 +409,9 @@ fn history_fixture(home: &std::path::Path, scale: bool) {
                 )
                 .unwrap();
                 let mut run = json!({"role":"worker","executionMode":"read_only_review","state":(["settled","cancelled","blocked"][n as usize%3]),"startedAt":AT,"endedAt":AT});
+                if i == 1 && n == 1 {
+                    run["state"] = json!("settled");
+                }
                 if i == 6 && n == 1 {
                     run["endedAt"] = Value::Null;
                     run["state"] = json!("running");
@@ -435,6 +442,25 @@ fn historical_inputs_and_runs_reimport_without_replay() {
     history_fixture(&home, false);
     let backup = fs::read(home.join(MATTER_DATABASE)).unwrap();
     for reimport in [false, true] {
+        if reimport {
+            let live = home.join(MATTER_DATABASE);
+            let before = fs::read(&live).unwrap();
+            let shm = live.with_extension("sqlite-shm");
+            let wal = live.with_extension("sqlite-wal");
+            fs::write(&shm, vec![0u8; 32768]).unwrap();
+            for sidecar in [&wal, &live.with_extension("sqlite-journal")] {
+                fs::write(sidecar, b"unverified").unwrap();
+                assert_eq!(
+                    doctor(&home, true)["code"],
+                    "reimport_unverified_or_v10_changed"
+                );
+                assert_eq!(fs::read(&live).unwrap(), before);
+                assert_eq!(fs::read(sidecar).unwrap(), b"unverified");
+                assert_eq!(fs::read(&shm).unwrap(), vec![0u8; 32768]);
+                fs::remove_file(sidecar).unwrap();
+            }
+            fs::write(wal, []).unwrap();
+        }
         let report = doctor(&home, reimport);
         eprintln!("{report}");
         assert_eq!(

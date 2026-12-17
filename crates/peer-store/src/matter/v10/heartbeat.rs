@@ -3,12 +3,13 @@
 //! full path, as do any external commits, pending inputs or Matter work.
 use super::*;
 use crate::sqlite_file::SqliteFile;
+use std::collections::BTreeSet;
 
 pub struct WorkspaceHeartbeat {
     kernel: MatterKernelV10,
     identity: SqliteFile,
     version: i64,
-    idle: std::collections::BTreeSet<(String, String)>,
+    idle: BTreeSet<(String, String)>,
 }
 
 impl WorkspaceHeartbeat {
@@ -38,6 +39,19 @@ impl WorkspaceHeartbeat {
         owner: &str,
         now: i64,
     ) -> Result<bool> {
+        Ok(self
+            .renew_idle_batch(home, &[(workspace, bot)], owner, now)?
+            .contains(workspace))
+    }
+
+    /// Renew only the idle subset. Snapshot or identity failure aborts the whole transaction.
+    pub fn renew_idle_batch(
+        &mut self,
+        home: &Path,
+        candidates: &[(&str, &str)],
+        owner: &str,
+        now: i64,
+    ) -> Result<BTreeSet<String>> {
         let path = super::super::MatterStore::new(home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
@@ -56,36 +70,31 @@ impl WorkspaceHeartbeat {
         }
         // Only lease renewals use this connection. An external commit fences
         // this entire snapshot before any previously proven scope is reused.
-        let key = (workspace.to_owned(), bot.to_owned());
-        let idle = self.idle.contains(&key)
-            || tx
-                .prepare_cached(concat!(
-                    "SELECT 1 FROM logical_conversations c
-            WHERE c.workspace_id=?1 AND c.bot_id=?2
-            AND ",
-                    include_str!("idle.sql")
-                ))?
-                .exists(params![workspace, bot])?;
-        if !idle {
-            return Ok(false);
-        }
-        let updated = tx
-            .prepare_cached(
+        let until = now.checked_add(15000).ok_or(Error::Invalid)?;
+        let mut renewed = BTreeSet::new();
+        {
+            let mut idle = tx.prepare_cached(concat!(
+                "SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND c.bot_id=?2 AND ",
+                include_str!("idle.sql")
+            ))?;
+            let mut renew = tx.prepare_cached(
                 "UPDATE workspace_writer SET lease_until=?1
-             WHERE workspace_id=?2 AND owner=?3 AND mode='active' AND lease_until>?4",
-            )?
-            .execute(params![
-                now.checked_add(15000).ok_or(Error::Invalid)?,
-                workspace,
-                owner,
-                now
-            ])?;
+                 WHERE workspace_id=?2 AND owner=?3 AND mode='active' AND lease_until>?4",
+            )?;
+            for &(workspace, bot) in candidates {
+                let key = (workspace.to_owned(), bot.to_owned());
+                if !self.idle.contains(&key) && !idle.exists(params![workspace, bot])? {
+                    continue;
+                }
+                if renew.execute(params![until, workspace, owner, now])? == 1 {
+                    self.idle.insert(key);
+                    renewed.insert(workspace.to_owned());
+                }
+            }
+        }
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         tx.commit()?;
-        if updated == 1 {
-            self.idle.insert(key);
-        }
-        Ok(updated == 1)
+        Ok(renewed)
     }
 }
 

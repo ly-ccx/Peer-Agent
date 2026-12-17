@@ -4036,6 +4036,51 @@ fn worker_question_gate_is_single_use_and_bound_to_the_waiting_attempt() -> Resu
 }
 
 #[test]
+fn idle_batch_only_renews_owned_quiet_workspaces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut writer = MatterKernelV10::open_live(home)?;
+    let l = writer.initialize_workspace(F, 10000, "bot")?;
+    writer.initialize_workspace(
+        Fence {
+            workspace: "quiet",
+            ..F
+        },
+        10000,
+        "b",
+    )?;
+    writer.initialize_workspace(
+        Fence {
+            workspace: "foreign",
+            owner: "other",
+            ..F
+        },
+        10000,
+        "c",
+    )?;
+    writer.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
+    let mut heartbeat = WorkspaceHeartbeat::open(home)?;
+    let candidates = [("w", "bot"), ("quiet", "b"), ("foreign", "c")];
+    for now in [200, 400] {
+        assert_eq!(
+            heartbeat.renew_idle_batch(home, &candidates, "host", now)?,
+            std::collections::BTreeSet::from(["quiet".to_owned()])
+        );
+        assert_eq!(
+            writer.workspace_writer_state("quiet")?.unwrap().lease_until,
+            now + 15000
+        );
+        for w in ["w", "foreign"] {
+            assert_eq!(
+                writer.workspace_writer_state(w)?.unwrap().lease_until,
+                10000
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
