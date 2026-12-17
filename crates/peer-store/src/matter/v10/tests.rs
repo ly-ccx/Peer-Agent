@@ -4091,9 +4091,11 @@ fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
     assert!(!heartbeat.renew_idle(home, "w", "bot", "host", 10000)?);
     assert!(heartbeat.renew_idle(home, "w", "bot", "host", 200)?);
     assert!(heartbeat.renew_idle(home, "w", "bot", "host", 400)?);
+    assert!(!heartbeat.needs_matter_maintenance("w", "bot")?);
     let state = writer.workspace_writer_state("w")?.unwrap();
     assert_eq!((state.generation, state.lease_until), (1, 15400));
     writer.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
+    assert!(heartbeat.needs_matter_maintenance("w", "bot")?);
     assert!(matches!(
         heartbeat.renew_idle(home, "w", "bot", "host", 600),
         Err(Error::Fenced)
@@ -4119,6 +4121,12 @@ fn idle_terminal_history_excludes_each_pending_domain() -> Result<()> {
         VALUES('r','w','m',1,'s',0,1,'read_only','none','research_report','{}','d','settled')")?;
     assert!(idle()?);
     assert!(!k.needs_matter_maintenance("w")?);
+    k.db.execute_batch("INSERT INTO run_resources VALUES('r',1,'live',NULL,'{}')")?;
+    let mut proof = WorkspaceHeartbeat::open(home)?;
+    assert!(proof.renew_idle(home, "w", "bot", "host", 200)?);
+    assert!(proof.needs_matter_maintenance("w", "bot")?);
+    k.db.execute_batch("UPDATE run_resources SET worktree_cleanup_state='cleaned'")?;
+    assert!(!proof.needs_matter_maintenance("w", "bot")?);
     for (pending, settle) in [
         (
             "UPDATE matters SET status='pending'",

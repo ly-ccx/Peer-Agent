@@ -273,6 +273,33 @@ impl<'a> MemoryMarkdown<'a> {
         })
     }
 
+    /// Count existing sources without creating a topic directory or opening a writer.
+    pub fn existing_topic_count(root: &Path, scope: &MemoryScopeKey) -> WriteResult<usize> {
+        let mut dir = MemoryDirectory::root(root)?;
+        let project = ["projects", scope.workspace_id().unwrap_or_default()];
+        let components = if scope.workspace_id().is_some() {
+            &project[..]
+        } else {
+            &[]
+        };
+        for name in components.iter().chain(["memory", "topics"].iter()) {
+            if !dir
+                .path()
+                .join(name)
+                .try_exists()
+                .map_err(|_| Code::PathEscape)?
+            {
+                return Ok(0);
+            }
+            dir = dir.child(name, false)?;
+        }
+        Ok(dir
+            .names()?
+            .iter()
+            .filter(|n| valid_topic_filename(n))
+            .count())
+    }
+
     pub fn topic_filenames(&self) -> WriteResult<Vec<String>> {
         Ok(self
             .topics

@@ -2056,3 +2056,68 @@ fn probe_unknown_inbox(home: &std::path::Path, w: &str, l: &str) {
         assert!(k.erase_workspace(fence, false).is_err());
     }
 }
+
+#[tokio::test]
+async fn maintenance_pass_only_loads_a_model_for_due_material() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loader = mock_loopback_loader(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let engine = start_engine(
+        home.path(),
+        Some(Arc::new(move |a, b, c, d, e| {
+            count.fetch_add(1, Ordering::SeqCst);
+            loader(a, b, c, d, e)
+        })),
+    );
+    let rt = &engine.project_host;
+    let (entry, profile) = rt
+        .host
+        .bind_workspace(project.path(), Some("Maintenance"))
+        .unwrap();
+    let ws = &entry.workspace_id;
+    catalog(home.path(), "mock-concurrent");
+    register_scoped(rt, ws);
+    rt.host.ensure_lease(ws).unwrap();
+    rt.host.logical_main(&profile).unwrap();
+    rt.set_recovery_ready(ws);
+    let cancel = CancellationToken::new();
+    let at = now_iso();
+    let mut heartbeat = peer_store::matter::v10::WorkspaceHeartbeat::open(home.path()).unwrap();
+    let pass = || rt.run_maintenance_pass(&cancel, &at, None);
+    rt.run_maintenance_pass(&cancel, &at, Some(&mut heartbeat));
+    assert!(rt.active_maintenance.lock().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let episodes = rt.host.memory_curator().episodes();
+    episodes.append_episode(&serde_json::from_value(json!({
+        "id":"episode-1","workspaceId":ws,"anchorMessageId":"msg-1","memorySourceOrigin":"matter_delivery",
+        "summary":"Project uses Cargo","openedAt":at,"closedAt":at,"trigger":"task_events","fingerprint":"fp-1"
+    })).unwrap()).unwrap();
+    let need = rt.host.maintenance_preflight(ws, &at, Some(&mut heartbeat));
+    assert!(need.needs_model && need.needs_run, "{need:?}");
+    pass();
+    timeout(Duration::from_secs(10), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(
+            read_http_request_body(&mut stream)
+                .await
+                .contains("Project uses Cargo")
+        );
+        write_sse_reply(&mut stream, r#"{"candidates":[]}"#).await;
+        while !rt.active_maintenance.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        episodes.read_clock(ws).last_run_at.as_deref(),
+        Some(at.as_str())
+    );
+    assert!(episodes.next_unextracted(ws).is_none());
+    pass();
+    assert!(rt.active_maintenance.lock().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

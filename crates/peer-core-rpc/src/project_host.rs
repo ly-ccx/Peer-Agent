@@ -1059,7 +1059,7 @@ impl ProjectHostRuntime {
                             tick_count += 1;
                             rt_hb.heartbeat_pass(&mut heartbeat).await;
                             if tick_count.is_multiple_of(MAINTENANCE_TICKS) {
-                                rt_hb.run_maintenance_pass(&cancel_hb);
+                                rt_hb.run_maintenance_pass(&cancel_hb, &now_iso(), heartbeat.as_mut());
                             }
                         }
                     }
@@ -1280,7 +1280,12 @@ impl ProjectHostRuntime {
         }
     }
 
-    fn run_maintenance_pass(self: &Arc<Self>, cancel: &CancellationToken) {
+    fn run_maintenance_pass(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        at: &str,
+        mut heartbeat: Option<&mut peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) {
         let owned = self.host.owned_workspaces();
         for ws_id in owned {
             if !self.is_enabled() || cancel.is_cancelled() {
@@ -1296,6 +1301,21 @@ impl ProjectHostRuntime {
             let Ok(guard) = lock.try_lock() else {
                 continue;
             };
+            drop(guard);
+            let need = self
+                .host
+                .maintenance_preflight(&ws_id, at, heartbeat.as_deref_mut());
+            if !need.needs_run
+                || !self.is_enabled()
+                || !self.is_workspace_ready(&ws_id)
+                || cancel.is_cancelled()
+                || !self.host.holds_lease(&ws_id)
+                || self.host.takeover_requested(&ws_id)
+            {
+                continue;
+            }
+            let Ok(guard) = lock.try_lock() else { continue };
+            let at = at.to_owned();
             let maint_cancel = cancel.child_token();
             {
                 let mut active = self
@@ -1314,7 +1334,7 @@ impl ProjectHostRuntime {
             if !self.spawner.spawn_isolated_local(
                 &format!("peer-maint-{ws_id}"),
                 move || async move {
-                    let model_opt = if rt.host().memory_policy(&ws).allows_curation() {
+                    let model_opt = if need.needs_model {
                         rt.load_model_for_role(&ws, "memory_curator", &maint_cancel)
                             .await
                             .ok()
@@ -1322,7 +1342,6 @@ impl ProjectHostRuntime {
                     } else {
                         None
                     };
-                    let at = now_iso();
                     if !maint_cancel.is_cancelled()
                         && rt.host.holds_lease(&ws)
                         && let Ok(report) = rt

@@ -7,8 +7,10 @@
 pub(crate) mod conversation_runtime;
 mod delivery;
 mod foreground;
+mod maintenance;
 mod matter_pump;
 pub use conversation_runtime::ConversationHandoffRequest;
+pub use maintenance::MaintenanceNeed;
 
 use crate::matter::{ConversationThreadTarget, MatterService};
 use crate::{
@@ -3473,12 +3475,16 @@ impl NativeProjectHost {
         }
 
         // 4. Optional model-backed episodic memory curation
-        if let Some(model) = model_opt {
-            let cur = Box::pin(self.memory_curator.extract_due_with_model(
+        if model_opt.is_some()
+            || self
+                .memory_curator
+                .has_due_work(workspace_id, &ws_path, at_iso)
+        {
+            let cur = Box::pin(self.memory_curator.extract_due(
                 workspace_id,
                 &ws_path,
                 at_iso,
-                model,
+                model_opt,
                 cancel,
             ))
             .await?;
@@ -5238,3 +5244,6 @@ mod wake_retry_tests;
 
 #[cfg(test)]
 mod legacy_inputs;
+
+#[cfg(test)]
+mod maintenance_tests;

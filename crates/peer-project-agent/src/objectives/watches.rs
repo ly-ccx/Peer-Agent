@@ -455,6 +455,51 @@ impl WatchHost {
         })
     }
 
+    fn due(cursor: &WatchCursorState, now: i64, interval: i64) -> bool {
+        cursor
+            .last_scheduled_at
+            .as_deref()
+            .and_then(parse_iso_ms)
+            .is_none_or(|prev| now.saturating_sub(prev) >= interval)
+    }
+
+    pub fn has_due_work(&self, ws: &str, at: &str, poll: i64) -> (bool, bool) {
+        let Ok(items) = self.objectives.list(ws) else {
+            return (true, false);
+        };
+        if items.is_empty() {
+            return (false, false);
+        }
+        let Ok(doc) = self.read_state_doc(ws) else {
+            return (true, false);
+        };
+        let now = parse_iso_ms(at).unwrap_or(0);
+        let mut any = false;
+        for obj in items
+            .iter()
+            .filter(|o| o.status == "active" && o.pending_confirmation != Some(true))
+        {
+            for watch in &obj.watches {
+                let Some(id) = watch["watchId"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(cursor) = doc.cursors.get(&format!("{}:{id}", obj.objective_id))
+                    && cursor.definition_hash.as_deref() == Some(&watch_definition_hash(watch))
+                    && !Self::due(cursor, now, schedule_interval_ms(watch, poll))
+                {
+                    continue;
+                }
+                any = true;
+                if watch["probe"]["type"] == "agent"
+                    && self.check_active_and_budget(ws, obj).is_ok()
+                {
+                    return (true, true);
+                }
+            }
+        }
+        (any, false)
+    }
+
     /// Reconcile all active objectives' watches for `workspace_id`, persisting updated cursors
     /// into `watch-state.json` and emitting `objective_signal` events to `ProjectInbox`.
     pub async fn reconcile_workspace(
@@ -497,9 +542,7 @@ impl WatchHost {
                 }
 
                 let interval_ms = schedule_interval_ms(watch, default_poll_ms);
-                let last_ms = cursor.last_scheduled_at.as_deref().and_then(parse_iso_ms);
-                let due = last_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= interval_ms);
-                if !due {
+                if !Self::due(cursor, now_ms, interval_ms) {
                     continue;
                 }
 
@@ -537,6 +580,9 @@ impl WatchHost {
                                 cancel,
                             ))
                             .await
+                        } else if let Err(error) = self.check_active_and_budget(workspace_id, &obj)
+                        {
+                            Err(error)
                         } else {
                             continue;
                         }
@@ -620,6 +666,14 @@ mod tests {
         assert_eq!(r1.observations_recorded, 1);
         assert_eq!(r1.signals_emitted, 1);
 
+        assert_eq!(
+            host.has_due_work("ws-w", "2026-11-20T10:00:30.000Z", 60_000),
+            (false, false)
+        );
+        assert_eq!(
+            host.has_due_work("ws-w", "2026-11-20T10:01:00.000Z", 60_000),
+            (true, false)
+        );
         // Within 60s interval -> gated
         let r2 = host
             .reconcile_workspace(
