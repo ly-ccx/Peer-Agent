@@ -1321,7 +1321,7 @@ impl MatterWrite<'_> {
              OR EXISTS(SELECT 1 FROM matter_run_leases WHERE matter_id=?2 AND state='active')
              OR EXISTS(SELECT 1 FROM worker_fences f
                 JOIN matter_runs r ON r.scope=f.scope AND r.session_id=f.session_id
-                WHERE r.scope=?1 AND r.matter_id=?2 AND (f.fenced=1 OR f.disposition!='stopped'))
+                WHERE r.scope=?1 AND r.matter_id=?2 AND (f.fenced=1 OR f.disposition IN ('active','stopping')))
              OR EXISTS(SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND state='leased')",
             params![self.scope, id],
             |r| r.get(0),

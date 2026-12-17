@@ -1246,7 +1246,10 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
             "pending" => ("pending", "待处理", "Pending"),
             _ => ("in_progress", "任务进行中", "Task in progress"),
         },
-        (Some(O::Unknown), ..) | (_, _, F::Unknown, _) | (_, _, _, T::Unknown) => {
+        (Some(O::Unknown), ..) if matter_status != "cancelled" => {
+            ("reconcile", "执行结果待对账", "Reconciliation required")
+        }
+        (_, _, F::Unknown, _) | (_, _, _, T::Unknown) => {
             ("reconcile", "执行结果待对账", "Reconciliation required")
         }
         (_, _, _, T::DeadLetter) => ("delivery_failed", "回执入轴失败", "Receipt delivery failed"),

@@ -356,6 +356,12 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       assert.equal(await page.locator('[data-dossier-tab="spec"]').count(), 0, `${theme}: empty Spec tab must be hidden`);
       assert.equal(await page.locator('[data-dossier-tab="report"]').count(), 0, `${theme}: empty Report tab must be hidden`);
       assert.equal(await page.locator('[data-dossier-tab="diff"]').count(), 0, `${theme}: empty Diff tab must be hidden`);
+      // If obligation grants raced page.reload() before core reconnected, retry once so surface is settled
+      const retryOblScene1 = page.locator('button').filter({ hasText: '重试' });
+      if (await retryOblScene1.count() > 0 && (await page.locator('body').innerText()).includes('授权状态暂时读不到')) {
+        await retryOblScene1.first().click();
+        await page.waitForFunction(() => !document.body.innerText.includes('授权状态暂时读不到'));
+      }
       const m11Dom = await page.evaluate(inspectDomQuality);
       assertDomClean(m11Dom, `${theme}-scene1-nospec`);
       assert.doesNotMatch(m11Dom.visibleText, /制品不可用|未找到 spec\.md/, `${theme}: no missing artifact error`);
@@ -401,6 +407,14 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       const closeBtn = beforeCard.locator('[data-presentation-action="close_matter"]');
       await closeBtn.waitFor();
       assert.match(await closeBtn.textContent(), /核对并关闭/);
+      // Must-Fix #2 guard: detailLine appears strictly ONCE in right MatterDetailView pane (never duplicated under amber card)
+      const rightPanelText = await page.locator('main.matter-detail').innerText();
+      const detailLineMatches = rightPanelText.match(/执行状态未确认，需人工核对后决定后续/g) ?? [];
+      assert.equal(
+        detailLineMatches.length,
+        1,
+        `${theme}: right panel must render detailLine exactly once (got ${detailLineMatches.length})`,
+      );
       const beforeDom = await page.evaluate(inspectDomQuality);
       assertDomClean(beforeDom, `${theme}-scene2a-before-close`);
       shots.effectUnknownBefore = await captureRetina(page, `wave-d-2a-effect-unknown-before-close-${theme}`);
@@ -414,6 +428,13 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       assert.equal(await page.locator('.matter-attention-strip').count(), 0, `${theme}: stale unknown_stop banner must disappear after close`);
       assert.equal(await page.locator('.matter-ledger-cancel').count(), 0, `${theme}: Cancel button must disappear after close`);
       assert.equal(await page.locator('.needs-you-bar').count(), 0, `${theme}: ProjectionBar Needs You must clear after close`);
+      // Must-Fix #1 guard: reconciled-cancelled #12 Receipt card must exit center thread immediately
+      await page.locator('.bot-thread .projection-card').filter({ hasText: '#12' }).waitFor({ state: 'detached' });
+      assert.equal(
+        await page.locator('.bot-thread .projection-card').filter({ hasText: '#12' }).count(),
+        0,
+        `${theme}: center thread must not retain #12 Receipt after reconcile & close`,
+      );
       {
         const verifyDb = new DatabaseSync(dbPath);
         const m12 = verifyDb.prepare('SELECT status FROM matters WHERE matter_id = ?').get('m-wave-d-12');
@@ -426,6 +447,16 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       }
       const afterDom = await page.evaluate(inspectDomQuality);
       assertDomClean(afterDom, `${theme}-scene2b-after-close`);
+      assert.doesNotMatch(
+        afterDom.visibleText,
+        /执行结果待对账/,
+        `${theme}: contradictory 执行结果待对账 copy must not remain anywhere on screen after close`,
+      );
+      assert.doesNotMatch(
+        afterDom.visibleText,
+        /已有新执行接替/,
+        `${theme}: false 已有新执行接替 notice must not appear on reconciled-cancelled matter`,
+      );
       shots.effectUnknownAfter = await captureRetina(page, `wave-d-2b-effect-unknown-after-close-${theme}`);
 
       await assertHidden(app);

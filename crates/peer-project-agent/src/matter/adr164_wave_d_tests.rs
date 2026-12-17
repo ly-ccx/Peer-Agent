@@ -1302,7 +1302,35 @@ fn r08_v2_4_six_legacy_incomplete_classes_zero_remigration_and_quarantine_guard(
                 !after.actions.iter().any(|a| a.action_id.contains(mid)),
                 "{mid} must be cleared from ProjectionBar actions"
             );
+            assert_eq!(
+                item.semantic_code, "cancelled",
+                "{mid} semantic_code must be cancelled (never reconcile) after reconcile & close"
+            );
+            assert!(
+                item.display.zh.contains("已取消") && !item.display.zh.contains("执行结果待对账"),
+                "{mid} zh display must say 已取消 without contradictory 执行结果待对账: {}",
+                item.display.zh
+            );
+            assert!(
+                item.display.en.contains("Cancelled")
+                    && !item.display.en.contains("Reconciliation required"),
+                "{mid} en display must say Cancelled without contradictory Reconciliation required: {}",
+                item.display.en
+            );
         }
+        let unk_after = after
+            .items
+            .iter()
+            .find(|m| m.matter_id == "m-stuck-unk")
+            .unwrap();
+        assert_eq!(
+            unk_after.finalization.status,
+            peer_protocol::projection::FinalizationState::Superseded
+        );
+        assert_eq!(
+            unk_after.timeline.status,
+            peer_protocol::projection::TimelineState::None
+        );
         let snap = kernel
             .read_bot_projection_snapshot_with_options(
                 scope,
@@ -1319,6 +1347,85 @@ fn r08_v2_4_six_legacy_incomplete_classes_zero_remigration_and_quarantine_guard(
                 .all(|r| r.state == "settled")
         );
     }
+
+    // 3b. ADR 160 worker_fences contract:
+    // - Unreconciled live fence (fenced = 1) MUST block reconcile_unknown closure.
+    // - Already-reconciled abandoned fence (disposition = 'abandoned', fenced = 0) MUST allow closure.
+    {
+        let conn = Connection::open(home.join(MATTER_DATABASE)).unwrap();
+        conn.execute(
+            "INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at)
+             VALUES('m-fenced-unk',?1,?2,?3,56,1,?4,'in_progress','code_patch',1700000045000,1700000045000)",
+            params![scope, bot_id, logical, empty_brief_json("m-fenced-unk", 56, "in_progress", ts, "")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO matter_session_owners VALUES(?1,'s-fenced-unk','m-fenced-unk')",
+            [scope],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,started_at)
+             VALUES('r-fenced-unk',?1,'m-fenced-unk',1,'s-fenced-unk',0,1,'write','none','code_patch','{}','d','effect_unknown',1700000045000)",
+            [scope],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worker_fences(scope,session_id,follow_up_epoch,attempt_id,run_id,worktree_id,generation,fencing_token,disposition,fenced,reason,proof_ref,version)
+             VALUES(?1,'s-fenced-unk',0,'att-1','r-fenced-unk',NULL,'gen-1',2,'abandoned',1,'unconfirmed stop',NULL,2)",
+            [scope],
+        )
+        .unwrap();
+    }
+    let fenced_blocked = service.close_user(
+        host.supervisor(),
+        scope,
+        "wd-fenced-close-blocked",
+        "m-fenced-unk",
+        MatterVersions {
+            revision: 1,
+            brief_revision: Some(1),
+        },
+        CloseInput {
+            summary: None,
+            force: true,
+            force_reason: Some("try close with fenced=1".into()),
+            reconcile_unknown: true,
+        },
+    );
+    assert!(
+        fenced_blocked.is_err(),
+        "unreconciled worker_fences(fenced=1) MUST block reconcile_unknown close, got {fenced_blocked:?}"
+    );
+    // Transition fence to reconciled (disposition='abandoned', fenced=0, proof_ref='worker-stop:ok').
+    {
+        let conn = Connection::open(home.join(MATTER_DATABASE)).unwrap();
+        conn.execute(
+            "UPDATE worker_fences SET fenced=0, proof_ref='worker-stop:verified', version=3
+             WHERE scope=?1 AND session_id='s-fenced-unk'",
+            [scope],
+        )
+        .unwrap();
+    }
+    let reconciled_fence_closed = service
+        .close_user(
+            host.supervisor(),
+            scope,
+            "wd-fenced-close-after-reconcile",
+            "m-fenced-unk",
+            MatterVersions {
+                revision: 1,
+                brief_revision: Some(1),
+            },
+            CloseInput {
+                summary: None,
+                force: true,
+                force_reason: Some("close after fence reconciled".into()),
+                reconcile_unknown: true,
+            },
+        )
+        .expect("reconciled abandoned fence (fenced=0) must allow reconcile_unknown close");
+    assert_eq!(reconciled_fence_closed.receipt["status"], "cancelled");
 
     // 4. Quarantine safety floor: quarantined workspace MUST reject reconcile_unknown!
     {

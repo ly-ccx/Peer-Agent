@@ -16,6 +16,7 @@ import * as drawerState from './state/drawerState.ts';
 import * as botWorkPanelState from './state/botWorkPanelState.ts';
 import * as taskExecutionDuration from './state/taskExecutionDuration.ts';
 import * as collaboration from './matter/collaboration.ts';
+import * as projectionAnchoring from './state/projectionAnchoring.ts';
 
 const require = createRequire(import.meta.url);
 const rootDir = resolve(dirname(new URL(import.meta.url).pathname));
@@ -245,4 +246,150 @@ test('ADR 164 Wave D3.4: HistorySheet & MatterSplit expose Frost v2 read-only ar
   assert.match(splitSrc, /Migrated from legacy version · Read-only archive/);
   assert.match(splitSrc, /data-archive-action="continue-in-main-chat"/);
   assert.match(splitSrc, /PeerIcon name="historyLog"/);
+});
+
+test('ADR 164 Wave D review fix #1: isUnackedExceptionMatter exits Receipt immediately for reconciled-cancelled or superseded matters', () => {
+  const anchoring = projectionAnchoring;
+
+  const activeUnknown: protocol.MatterProjectionV2 = {
+    matterId: 'm-12',
+    number: 12,
+    briefRevision: 1,
+    version: 1,
+    runId: 'r-12',
+    resultId: 'res-12',
+    executionOutcome: 'unknown',
+    verification: { status: 'unknown', l1: 'pending', l2: null, deliveryValidity: 'incomplete', reasonCodes: [] },
+    finalization: { status: 'unknown' },
+    timeline: { status: 'unknown' },
+    resourceAvailability: 'none',
+    semanticCode: 'reconcile',
+    display: { zh: '#12 迁移遗留待对账任务 · 执行结果待对账', en: '#12 Legacy · Reconciliation required' },
+    actionIds: ['reconcile-m-12'],
+    presentation: {
+      phase: 'effect_unknown',
+      tone: 'warn',
+      badgeLabel: { zh: '待对账', en: 'Needs reconciliation' },
+      detailLine: { zh: '执行状态未确认，需人工核对后决定后续', en: 'Execution state unconfirmed; reconcile before continuing' },
+      attentionFlags: [],
+      actions: [],
+    },
+  };
+  assert.equal(anchoring.isUnackedExceptionMatter(activeUnknown), true);
+
+  const reconciledCancelled: protocol.MatterProjectionV2 = {
+    ...activeUnknown,
+    finalization: { status: 'superseded' },
+    timeline: { status: 'none' },
+    semanticCode: 'cancelled',
+    display: { zh: '#12 迁移遗留待对账任务 · 已取消', en: '#12 Legacy · Cancelled' },
+    actionIds: [],
+    presentation: {
+      phase: 'cancelled',
+      tone: 'neutral',
+      badgeLabel: { zh: '已取消', en: 'Cancelled' },
+      attentionFlags: [],
+      actions: [],
+    },
+  };
+  assert.equal(anchoring.isUnackedExceptionMatter(reconciledCancelled), false);
+
+  const cancelledPhaseOnly: protocol.MatterProjectionV2 = {
+    ...activeUnknown,
+    finalization: { status: 'pending' },
+    timeline: { status: 'none' },
+    presentation: {
+      phase: 'cancelled',
+      tone: 'neutral',
+      badgeLabel: { zh: '已取消', en: 'Cancelled' },
+      attentionFlags: [],
+      actions: [],
+    },
+  };
+  assert.equal(anchoring.isUnackedExceptionMatter(cancelledPhaseOnly), false);
+});
+
+test('ADR 164 Wave D review fix #2: Finalization omits duplicate detailLine and false superseded copy when MatterPresentationSummary owns presentation', () => {
+  const { Finalization } = transpileLoad('matter/Finalization.tsx', {
+    '../../chat/state/conversationStore': { conversationStore: { subscribe: () => () => {}, displaysWorkerPhase: () => false } },
+    '../../app/state/visibleClock': { subscribeVisibleClock: () => () => {} },
+    '../../clientApi': { clientApi: {} },
+    '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: ({ content }: { content: string }) => createElement('div', null, content) },
+    '../state/taskExecutionDuration': taskExecutionDuration,
+    './collaboration': collaboration,
+  }) as typeof import('./matter/Finalization');
+
+  const presentation: MatterPresentationV1 = {
+    phase: 'effect_unknown',
+    tone: 'warn',
+    badgeLabel: { zh: '待对账', en: 'Needs reconciliation' },
+    detailLine: { zh: '执行状态未确认，需人工核对后决定后续', en: 'Execution state unconfirmed; reconcile before continuing' },
+    attentionFlags: [],
+    actions: [],
+  };
+  const unknownRun = {
+    sessionId: 's-12',
+    followUpEpoch: 0,
+    role: 'worker',
+    state: 'effect_unknown',
+    finalizationState: { kind: 'unknown' },
+  } as unknown as protocol.MatterRun;
+
+  // When MatterDetailView already renders MatterPresentationSummary, omitPresentationDetail=true prevents duplicate bare detailLine.
+  const omittedHtml = renderToStaticMarkup(createElement(Finalization, {
+    workspaceId: 'w-1',
+    matterId: 'm-12',
+    run: unknownRun,
+    zh: true,
+    presentation,
+    omitPresentationDetail: true,
+  }));
+  assert.equal(omittedHtml, '', 'must not render duplicate detailLine or empty Finalization wrapper');
+
+  // Reconciled-and-cancelled superseded finalization without a real successor must not claim "已有新执行接替".
+  const cancelledSupersededRun = {
+    sessionId: 's-12',
+    followUpEpoch: 0,
+    role: 'worker',
+    state: 'settled',
+    finalizationState: { kind: 'superseded' },
+  } as unknown as protocol.MatterRun;
+  const cancelledPres: MatterPresentationV1 = {
+    phase: 'cancelled',
+    tone: 'neutral',
+    badgeLabel: { zh: '已取消', en: 'Cancelled' },
+    attentionFlags: [],
+    actions: [],
+  };
+  const cancelledHtml = renderToStaticMarkup(createElement(Finalization, {
+    workspaceId: 'w-1',
+    matterId: 'm-12',
+    run: cancelledSupersededRun,
+    zh: true,
+    presentation: cancelledPres,
+    omitPresentationDetail: true,
+  }));
+  assert.equal(cancelledHtml, '', 'reconciled cancelled matter must not show false 已有新执行接替 banner');
+
+  // Active running follow-up progress stays visible even when omitPresentationDetail=true.
+  const runningFollowUp = {
+    sessionId: 's-12',
+    followUpEpoch: 0,
+    role: 'worker',
+    state: 'settled',
+    finalizationState: { kind: 'running', startedAt: new Date().toISOString() },
+  } as unknown as protocol.MatterRun;
+  const runningHtml = renderToStaticMarkup(createElement(Finalization, {
+    workspaceId: 'w-1',
+    matterId: 'm-12',
+    run: runningFollowUp,
+    zh: true,
+    presentation,
+    omitPresentationDetail: true,
+  }));
+  assert.match(runningHtml, /主机器人正在收尾中/);
+  assert.doesNotMatch(runningHtml, /执行状态未确认，需人工核对后决定后续/);
+
+  const detailSrc = readFileSync(join(rootDir, 'matter/MatterDetailView.tsx'), 'utf8');
+  assert.match(detailSrc, /omitPresentationDetail=\{Boolean\(authoritativePresentation\)\}/);
 });

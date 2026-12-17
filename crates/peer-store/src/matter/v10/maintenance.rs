@@ -117,7 +117,7 @@ impl MaintenanceWriter {
                AND NOT EXISTS (
                  SELECT 1 FROM worker_fences f
                  WHERE f.scope = r.scope AND f.session_id = r.session_id
-                   AND (f.fenced = 1 OR f.disposition != 'stopped')
+                   AND (f.fenced = 1 OR f.disposition IN ('active', 'stopping'))
                )
                AND NOT EXISTS (
                  SELECT 1 FROM control_operations c

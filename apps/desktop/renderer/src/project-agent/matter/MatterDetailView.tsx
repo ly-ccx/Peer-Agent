@@ -539,7 +539,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 />
               )}
               {run?.finalizationState && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
-                workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} presentation={authoritativePresentation} refresh={refresh}
+                workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} presentation={authoritativePresentation}
+                omitPresentationDetail={Boolean(authoritativePresentation)} refresh={refresh}
                 onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
               {showReviewCallout && presented ? <div
