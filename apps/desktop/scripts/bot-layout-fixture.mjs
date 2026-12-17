@@ -82,6 +82,8 @@ export function installBotLayout() {
         cards: [{ cardId: 'notice', kind: 'matter_verification', matterId: '58', number: 58, title: task.title, noCodeChanges: true,
           sessionId: 'session', followUpEpoch: 1, resultRevision: at(8), briefRevision: 1, replyMessageId: 'reply-final',
           summary: '按原候选复核后发现，#49 和 #51 的交付报告都是相同的 404 错误。建议优先追查报告写入环节，再补验 #49 的死锁修复。' }] },
+      { id: 'reply-final', role: 'assistant', kind: 'agent_reply', createdAt: at(9.5),
+        content: '按原候选复核后发现，#49 和 #51 的交付报告都是相同的 404 错误。建议优先追查报告写入环节，再补验 #49 的死锁修复。[查看 #58 详情](matter:58)' },
     ];
     const items = ['已按原候选继续复验', '已检查七项交付报告'].map((statusText, n) => ({
       id: 'step' + n, sortKey: { occurredAtMs: Date.parse(at(5 + n)), sourceRank: 30, sourceSeq: n, stableId: 'step' + n },

@@ -573,6 +573,12 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-status:is([data-status="verification_failed"], [data-status="blocked"], [data-review-phase="review_failed"]) {
   --matter-status-dot: var(--state-danger);
 }
+.matter-ledger-status[data-tone="warn"] {
+  --matter-status-dot: var(--state-warning);
+}
+.matter-ledger-status[data-tone="danger"] {
+  --matter-status-dot: var(--state-danger);
+}
 .matter-ledger-status[data-status="idle"]::before {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px var(--graphite-soft);

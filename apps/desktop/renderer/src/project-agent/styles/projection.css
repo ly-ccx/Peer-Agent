@@ -17,7 +17,7 @@
   background: var(--paper-raised);
 }
 .projection-card.is-failure { background: color-mix(in srgb, var(--state-danger) 6%, var(--paper-raised)); }
-.projection-card.is-failure strong { color: var(--state-danger); }
+.projection-card.is-failure > header > strong { color: var(--state-danger); }
 .projection-card header, .projection-actions, .projection-note, .needs-you-bar {
   display: flex;
   align-items: center;
@@ -26,18 +26,47 @@
 }
 .projection-card header { justify-content: space-between; }
 .projection-actions:empty { display: none; }
-.projection-card strong { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.projection-card small, .projection-card p, .projection-card dl, .projection-rail, .projection-note {
+.projection-card > header > strong { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.projection-card small, .projection-card > p, .projection-card dl, .projection-rail, .projection-note {
   margin: 0;
   color: var(--graphite-soft);
   line-height: 1.5;
   font-size: 12.5px;
 }
+.projection-summary {
+  min-width: 0;
+  color: var(--graphite-soft);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.projection-summary .markdown-content {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.projection-summary .markdown-content > :first-child { margin-top: 0; }
+.projection-summary .markdown-content > :last-child { margin-bottom: 0; }
+.projection-summary .markdown-content :is(h3, h4, h5, h6) {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--graphite-base);
+}
+.projection-summary .markdown-content strong {
+  color: var(--graphite-base);
+  font-weight: 600;
+}
+.projection-summary .markdown-content p {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
 .projection-card dl > div { display: grid; grid-template-columns: 30% 1fr; gap: 10px; padding: 3px 0; }
 .projection-card dd { margin: 0; color: var(--graphite-base); }
+.projection-rail.is-anchored { margin-top: 6px; }
 .projection-rail > div { padding: 6px 2px; font-size: 12px; }
 .projection-rail span { margin-right: 8px; }
-:is(.projection-entry,.projection-footer,.projection-rail,.projection-history) button {
+:is(.projection-card > header, .projection-actions, .projection-note, .needs-you-bar, .projection-rail, .projection-history) button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -50,14 +79,14 @@
   font-size: 12px;
   cursor: pointer;
 }
-:is(.projection-entry,.projection-footer,.projection-rail,.projection-history) button:hover { background: var(--paper-hover); }
+:is(.projection-card > header, .projection-actions, .projection-note, .needs-you-bar, .projection-rail, .projection-history) button:hover { background: var(--paper-hover); }
 .projection-entry button.projection-primary { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); padding: 0 12px; }
 .projection-entry button:disabled { opacity: .55; cursor: default; }
 .projection-footer:not(:empty) { padding: 10px 14px 2px; box-sizing: border-box; }
 .needs-you-bar { flex-wrap: nowrap; gap: 10px; white-space: nowrap; }
 .needs-you-bar b { font-size: 11.5px; padding: 2px 9px; background: var(--paper-active); border-radius: var(--ui-radius-pill); }
 .needs-you-bar span { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; }
-:is(.projection-entry,.projection-footer,.projection-rail,.projection-history) button:focus-visible { outline: 2px solid var(--ui-focus-color); outline-offset: 2px; }
+:is(.projection-card > header, .projection-actions, .projection-note, .needs-you-bar, .projection-rail, .projection-history) button:focus-visible { outline: 2px solid var(--ui-focus-color); outline-offset: 2px; }
 .bot-thread > :is(.projection-entry,.projection-rail), .bot-convo > .projection-footer {
   width: var(--bot-column-width);
   margin-inline: auto;

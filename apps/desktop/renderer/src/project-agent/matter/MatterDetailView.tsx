@@ -10,7 +10,8 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { useProjection } from '../state/useBotProjection';
 import { Receipt } from '../conversation/ProjectionSurfaces';
-import { projectionStatusLabel } from '../state/projectionAnchoring';
+import { projectionStatusLabel, projectionStatusTone } from '../state/projectionAnchoring';
+import { deterministicGateBlockedCode, formatDeterministicGateFact } from '../state/drawerState';
 import { Finalization } from './Finalization';
 import { clientApi } from '../../clientApi';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
@@ -606,6 +607,21 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
   const status = presented.display;
   const statusActive = isActiveMatterStatus(status, presented.reviewPhase);
   const projection = useProjection();
+  const projectedItem = projection?.snapshot?.items.find(m => m.matterId === matter.matterId);
+  const latestRun = runs[0];
+  const fallbackBlockedCode = !projectedItem && status === 'verification_failed'
+    ? deterministicGateBlockedCode(latestRun?.verificationV2, latestRun?.git)
+    : undefined;
+  const statusTone = projectedItem
+    ? projectionStatusTone(projectedItem)
+    : fallbackBlockedCode
+      ? (fallbackBlockedCode === 'invalid_report' ? 'danger' : 'warn')
+      : undefined;
+  const statusLabel = projectedItem
+    ? projectionStatusLabel(projectedItem, projection!.locale)
+    : fallbackBlockedCode
+      ? formatDeterministicGateFact(fallbackBlockedCode, isZh)
+      : i18n.t(presented.labelKey);
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -617,12 +633,10 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
     <header className="matter-ledger-cover">
       <div><CraftedObjectIcon kind="matter" size={20} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
-        <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
+        <span className="matter-ledger-status" data-status={status} data-tone={statusTone} data-lifecycle={presented.lifecycle}
           data-review-phase={presented.reviewPhase} data-active={statusActive ? 'true' : undefined}
-          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{(() => {
-            const item = projection?.snapshot?.items.find(m => m.matterId === matter.matterId);
-            return item ? projectionStatusLabel(item, projection!.locale) : i18n.t(presented.labelKey);
-          })()}
+          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>
+          {statusLabel}
           {!projection && presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
         </span>
         <span className="matter-meta-sep" aria-hidden="true">·</span>

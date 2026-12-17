@@ -12,7 +12,10 @@ import {
   attemptAnchorKeys,
   filterRowsForProjection,
   partitionAnchoredAttempts,
+  partitionAnchoredReceipts,
+  partitionQuietRail,
   projectionStatusLabel,
+  projectionStatusTone,
   selectBottomReceipts,
   userRowAttemptKeys,
 } from './projectionAnchoring.ts';
@@ -183,12 +186,80 @@ test('filterRowsForProjection deduplicates legacy agent_unavailable system_card 
   );
 });
 
-test('selectBottomReceipts suppresses delivered/cancelled historical receipts while keeping actionable pre-ack or in-window acked receipts', () => {
+test('filterRowsForProjection preserves acked main-chat replies in chronological order and never drops non-empty prose', () => {
+  const rows: BotConversationViewRow[] = [
+    userRow({ id: 'u-59', inputId: '59', content: '执行 #59 调研', createdAt: '2026-12-17T06:00:00Z' }),
+    {
+      type: 'reply',
+      id: 'reply-59',
+      replyTo: ['input-59'],
+      aliases: ['msg-59'],
+      messages: [makeMessage({ id: 'msg-59', kind: 'agent_reply', role: 'assistant', content: '## #59 汇报\n\n| 项 | 状态 |\n|---|---|\n| 迁移 | 通过 |' })],
+      paragraphs: [{ id: 'msg-59', text: '## #59 汇报\n\n| 项 | 状态 |\n|---|---|\n| 迁移 | 通过 |' }],
+      message: makeMessage({ id: 'msg-59', kind: 'agent_reply', role: 'assistant', content: '## #59 汇报\n\n| 项 | 状态 |\n|---|---|\n| 迁移 | 通过 |' }),
+    },
+    {
+      // Empty placeholder for a no_reply matter should still be dropped
+      type: 'message',
+      message: makeMessage({ id: 'msg-silent-placeholder', kind: 'agent_reply', role: 'assistant', content: '' }),
+    },
+    {
+      // Legacy empty matterVerification system_card is suppressed under projection
+      type: 'message',
+      message: makeMessage({
+        id: 'legacy-verif-card',
+        kind: 'system_card',
+        role: 'assistant',
+        content: '',
+        cards: [{ cardId: 'c-v', kind: 'matter_verification', content: '', matterVerification: { matterId: 'm-59', number: 59, title: '#59', sessionId: 's-59', followUpEpoch: 1, resultRevision: '1', briefRevision: 1, noCodeChanges: false } }],
+      }),
+    },
+    {
+      // Non-empty agent_reply carrying a card must never be hidden
+      type: 'message',
+      message: makeMessage({
+        id: 'reply-with-card',
+        kind: 'agent_reply',
+        role: 'assistant',
+        content: '这是正式主聊回复正文',
+        cards: [{ cardId: 'c-v2', kind: 'matter_verification', content: '', matterVerification: { matterId: 'm-59', number: 59, title: '#59', sessionId: 's-59', followUpEpoch: 1, resultRevision: '1', briefRevision: 1, noCodeChanges: false } }],
+      }),
+    },
+  ];
+  const snapshot = makeSnapshot({
+    items: [
+      matterItem({
+        matterId: 'm-59',
+        number: 59,
+        resultId: 'res-59',
+        semanticCode: 'verification_failed_delivered',
+        timeline: { status: 'acked', messageId: 'msg-59' },
+        finalization: { status: 'completed', summary: '## #59 汇报' },
+      }),
+      matterItem({
+        matterId: 'm-silent',
+        number: 60,
+        resultId: 'res-60',
+        semanticCode: 'no_reply',
+        timeline: { status: 'none', messageId: 'msg-silent-placeholder' },
+        finalization: { status: 'no_reply' },
+      }),
+    ],
+  });
+  const filtered = filterRowsForProjection(rows, snapshot);
+  assert.deepEqual(
+    filtered.map(r => (r.type === 'reply' ? r.id : r.type === 'message' ? r.message.id : r.id)),
+    ['u-59', 'reply-59', 'reply-with-card'],
+  );
+});
+
+test('selectBottomReceipts and partitionAnchoredReceipts keep acked reports out of bottom and anchor recovery/abnormal receipts chronologically', () => {
   const deliveredOffPage = matterItem({
     matterId: 'm-1',
     resultId: 'res-1',
     semanticCode: 'delivered',
     timeline: { status: 'acked', messageId: 'tl-offpage' },
+    actionIds: ['act-reconcile-offpage'],
   });
   const cancelledNoResult = matterItem({
     matterId: 'm-2',
@@ -200,35 +271,264 @@ test('selectBottomReceipts suppresses delivered/cancelled historical receipts wh
     resultId: 'res-3',
     semanticCode: 'finalization_failed',
     timeline: { status: 'none' },
-    finalization: { status: 'failed' },
+    finalization: { status: 'failed', summary: '## 失败摘要' },
     actionIds: ['act-retry-fin'],
   });
   const deliveredInWindow = matterItem({
     matterId: 'm-4',
     resultId: 'res-4',
-    semanticCode: 'delivered',
+    semanticCode: 'verification_failed_delivered',
     timeline: { status: 'acked', messageId: 'tl-in-window' },
+    actionIds: ['act-cand-4'],
+  });
+  const ackedInWindowNeedsReconcile = matterItem({
+    matterId: 'm-5',
+    resultId: 'res-5',
+    semanticCode: 'reconcile',
+    timeline: { status: 'acked', messageId: 'tl-reconcile' },
+    actionIds: ['act-reconcile-5'],
   });
   const rows: BotConversationViewRow[] = [
     {
       type: 'message',
       message: makeMessage({ id: 'tl-in-window', kind: 'agent_reply', role: 'assistant', content: '已交付' }),
     },
+    {
+      type: 'message',
+      message: makeMessage({ id: 'tl-reconcile', kind: 'agent_reply', role: 'assistant', content: '已汇报待对账' }),
+    },
   ];
   const snapshot = makeSnapshot({
-    items: [deliveredOffPage, cancelledNoResult, finalizationFailed, deliveredInWindow],
+    items: [deliveredOffPage, cancelledNoResult, finalizationFailed, deliveredInWindow, ackedInWindowNeedsReconcile],
+    actions: [
+      { actionId: 'act-reconcile-offpage', kind: 'reconcile', target: 'res-1', version: 1, enabled: true, priority: 1, subject: { resultId: 'res-1' }, display: { zh: '核对', en: 'Reconcile' } },
+      { actionId: 'act-retry-fin', kind: 'retry_finalization', target: 'res-3', version: 1, enabled: true, priority: 2, subject: { resultId: 'res-3' }, display: { zh: '重试收尾', en: 'Retry' } },
+      { actionId: 'act-cand-4', kind: 'candidate_review', target: 'res-4', version: 1, enabled: true, priority: 3, subject: { resultId: 'res-4' }, display: { zh: '审阅候选', en: 'Review' } },
+      { actionId: 'act-reconcile-5', kind: 'reconcile', target: 'res-5', version: 1, enabled: true, priority: 1, subject: { resultId: 'res-5' }, display: { zh: '核对', en: 'Reconcile' } },
+    ],
   });
-  const selected = selectBottomReceipts(snapshot, rows);
-  assert.deepEqual(selected.map(m => m.matterId), ['m-3', 'm-4']);
+  // Only the un-acked finalization_failed item belongs in bottom receipts; acked items NEVER pile up at bottom.
+  assert.deepEqual(selectBottomReceipts(snapshot, rows).map(m => m.matterId), ['m-3']);
+  // Acked in-window item with explicit reconcile action anchors in-place under its reply row without duplicating summary.
+  const partitioned = partitionAnchoredReceipts(rows, snapshot);
+  assert.deepEqual(partitioned.byRowKey.get('tl-reconcile')?.map(e => [e.item.matterId, e.suppressSummary]), [['m-5', true]]);
+  assert.equal(partitioned.byRowKey.get('tl-in-window'), undefined);
 });
 
-test('projectionStatusLabel maps semantic codes cleanly without duplicating #N title prefix', () => {
+test('partitionAnchoredReceipts never places an old finalization_failed receipt below a newer user turn or active streaming reply', () => {
+  const rows: BotConversationViewRow[] = [
+    userRow({ id: 'u-59', inputId: '59', content: '跑 #59', createdAt: '2026-12-17T10:00:00Z' }),
+    {
+      type: 'message',
+      message: makeMessage({ id: 'msg-59', kind: 'agent_reply', role: 'assistant', content: '旧汇报', createdAt: '2026-12-17T10:01:00Z' }),
+    },
+    userRow({ id: 'u-60', inputId: '60', content: '我修复了智障的交回问题', createdAt: '2026-12-17T10:05:00Z' }),
+    {
+      type: 'reply',
+      id: 'reply-live-60',
+      replyTo: ['input-60'],
+      aliases: [],
+      messages: [],
+      paragraphs: [],
+      activity: {
+        workspaceId: 'w',
+        conversationId: 'logical-L',
+        turnId: 'turn-live-60',
+        revision: 1,
+        replyTo: ['input-60'],
+        phase: 'thinking',
+        startedAt: '2026-12-17T10:05:01Z',
+        replyText: '',
+        segments: [],
+      },
+    },
+  ];
+  const oldFailed = matterItem({
+    matterId: 'm-58',
+    number: 58,
+    resultId: 'res-58',
+    semanticCode: 'finalization_failed',
+    timeline: { status: 'none' },
+    finalization: { status: 'failed', summary: '旧收尾失败' },
+    actionIds: ['act-retry-58'],
+  });
+  const offPageFailed = matterItem({
+    matterId: 'm-10',
+    number: 10,
+    resultId: 'res-10',
+    semanticCode: 'finalization_failed',
+    timeline: { status: 'none' },
+    finalization: { status: 'failed' },
+    actionIds: ['act-retry-10'],
+  });
+  const snapshot = makeSnapshot({
+    items: [oldFailed, offPageFailed],
+    rail: [
+      {
+        eventId: 'result-res-10',
+        source: 'matter',
+        sortKey: Date.parse('2026-12-17T08:00:00Z'),
+        resultId: 'res-10',
+        semanticCode: 'finalization_failed',
+        display: { zh: '#10 收尾失败', en: '#10 Failed' },
+        actorLabel: '大皮',
+        deepLink: 'm-10',
+        pinned: true,
+      },
+    ],
+  });
+  const partitioned = partitionAnchoredReceipts(rows, snapshot);
+  // Nothing may render below the active streaming thinking reply!
+  assert.deepEqual(partitioned.bottom, []);
+  // m-58 anchors above the newer user turn (under msg-59); off-page m-10 is suppressed from chat body.
+  assert.deepEqual(partitioned.byRowKey.get('msg-59')?.map(e => e.item.matterId), ['m-58']);
+  assert.equal(partitioned.byRowKey.get('input-60'), undefined);
+  assert.equal(partitioned.byRowKey.get('reply-live-60'), undefined);
+});
+
+test('partitionQuietRail anchors folded events under their timeline row, hides off-page folded events, and keeps only unfolded events at bottom', () => {
+  const rows: BotConversationViewRow[] = [
+    {
+      type: 'reply',
+      id: 'reply-59',
+      replyTo: ['input-59'],
+      aliases: ['msg-59'],
+      messages: [makeMessage({ id: 'msg-59', kind: 'agent_reply', role: 'assistant', content: '#59 汇报' })],
+      paragraphs: [{ id: 'msg-59', text: '#59 汇报' }],
+      message: makeMessage({ id: 'msg-59', kind: 'agent_reply', role: 'assistant', content: '#59 汇报' }),
+    },
+    userRow({ id: 'u-60', inputId: '60', content: '新问题' }),
+  ];
+  const snapshot = makeSnapshot({
+    items: [
+      matterItem({
+        matterId: 'm-59',
+        number: 59,
+        resultId: 'res-59',
+        timeline: { status: 'acked', messageId: 'msg-59' },
+      }),
+      matterItem({
+        matterId: 'm-12',
+        number: 12,
+        resultId: 'res-12',
+        timeline: { status: 'acked', messageId: 'msg-12-offpage' },
+      }),
+      matterItem({
+        matterId: 'm-61',
+        number: 61,
+        resultId: 'res-61',
+        semanticCode: 'no_reply',
+        timeline: { status: 'none' },
+        finalization: { status: 'no_reply' },
+      }),
+    ],
+    rail: [
+      {
+        eventId: 'ev-59',
+        source: 'matter',
+        sortKey: 100,
+        resultId: 'res-59',
+        foldedIntoMessageId: 'msg-59',
+        semanticCode: 'verification_failed_delivered',
+        display: { zh: '#59 · 工作树有未提交改动，已汇报结果', en: '#59 · Uncommitted worktree changes, receipt delivered' },
+        actorLabel: '大皮',
+        deepLink: 'm-59',
+        pinned: false,
+      },
+      {
+        eventId: 'ev-12-offpage',
+        source: 'matter',
+        sortKey: 50,
+        resultId: 'res-12',
+        foldedIntoMessageId: 'msg-12-offpage',
+        semanticCode: 'delivered',
+        display: { zh: '#12 已汇报结果', en: '#12 Receipt delivered' },
+        actorLabel: '大皮',
+        deepLink: 'm-12',
+        pinned: false,
+      },
+      {
+        eventId: 'ev-61-unfolded',
+        source: 'matter',
+        sortKey: 120,
+        resultId: 'res-61',
+        semanticCode: 'no_reply',
+        display: { zh: '#61 已完成，无需回复', en: '#61 Finished without a reply' },
+        actorLabel: '大皮',
+        deepLink: 'm-61',
+        pinned: false,
+      },
+    ],
+  });
+  const rail = partitionQuietRail(rows, snapshot);
+  assert.deepEqual(rail.foldedByRowKey.get('reply-59')?.map(e => e.eventId), ['ev-59']);
+  assert.equal(rail.foldedByRowKey.size, 1);
+  // Only the truly unfolded event stays in bottom ProjectionRail; off-page ev-12 does NOT leak!
+  assert.deepEqual(rail.unfolded.map(e => e.eventId), ['ev-61-unfolded']);
+
+  // When there are zero unfolded events, bottom rail is completely empty.
+  const onlyFolded = partitionQuietRail(rows, makeSnapshot({
+    items: snapshot.items.slice(0, 2),
+    rail: snapshot.rail.slice(0, 2),
+  }));
+  assert.deepEqual(onlyFolded.unfolded, []);
+  assert.deepEqual(onlyFolded.foldedByRowKey.get('reply-59')?.map(e => e.eventId), ['ev-59']);
+});
+
+test('projectionStatusLabel and projectionStatusTone expose honest L1 worktree facts and keep L2 rejections distinct without #N duplication', () => {
+  // L1 blocked (no_code_changes / dirty_worktree) -> honest fact + warn tone, NEVER "核对未通过"
+  const dirtyDelivered = {
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#59 架构改版后旧任务迁移 · 工作树有未提交改动，已汇报结果', en: '#59 Migration · Uncommitted worktree changes, receipt delivered' },
+    verification: { status: 'blocked', deliveryValidity: 'valid', l1: 'blocked', l2: null, reasonCodes: ['dirty_worktree'] },
+  } as const;
+  assert.equal(projectionStatusLabel(dirtyDelivered, 'zh'), '工作树有未提交改动，已汇报');
+  assert.equal(projectionStatusLabel(dirtyDelivered, 'en'), 'Worktree has uncommitted changes, delivered');
+  assert.equal(projectionStatusTone(dirtyDelivered), 'warn');
+
+  const noCodeDelivered = {
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 调研 · 本次未产生代码提交，已汇报结果', en: '#58 Audit · No code commit created, receipt delivered' },
+    verification: { status: 'blocked', deliveryValidity: 'valid', l1: 'blocked', l2: null, reasonCodes: ['no_code_changes'] },
+  } as const;
+  assert.equal(projectionStatusLabel(noCodeDelivered, 'zh'), '本次未产生代码提交，已汇报');
+  assert.equal(projectionStatusLabel(noCodeDelivered, 'en'), 'No code commit created, delivered');
+  assert.equal(projectionStatusTone(noCodeDelivered), 'warn');
+
+  const dirtyBlocked = {
+    semanticCode: 'verification_blocked',
+    display: { zh: '#59 托管检查 · 工作树有未提交改动', en: '#59 Managed check · Worktree has uncommitted changes' },
+    verification: { status: 'blocked', deliveryValidity: 'incomplete', l1: 'blocked', l2: null, reasonCodes: ['dirty_worktree'] },
+  } as const;
+  assert.equal(projectionStatusLabel(dirtyBlocked, 'zh'), '工作树有未提交改动');
+  assert.equal(projectionStatusLabel(dirtyBlocked, 'en'), 'Worktree has uncommitted changes');
+  assert.equal(projectionStatusTone(dirtyBlocked), 'warn');
+
+  // L1 blocked with invalid_report keeps danger tone
+  const invalidReport = {
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 报告 · 报告未完整保存，已汇报结果', en: '#58 Report · Report missing or incomplete, receipt delivered' },
+    verification: { status: 'blocked', deliveryValidity: 'incomplete', l1: 'blocked', l2: null, reasonCodes: ['invalid_report'] },
+  } as const;
+  assert.equal(projectionStatusLabel(invalidReport, 'zh'), '报告未完整保存，已汇报');
+  assert.equal(projectionStatusTone(invalidReport), 'danger');
+
+  // Genuine L2 rejection keeps "核对未通过"
+  const l2RejectedDelivered = {
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 review · 核对未通过，已汇报结果', en: '#58 review · Verification failed, receipt delivered' },
+    verification: { status: 'rejected', deliveryValidity: 'valid', l1: 'passed', l2: 'rejected', reasonCodes: [] },
+  } as const;
+  assert.equal(projectionStatusLabel(l2RejectedDelivered, 'zh'), '核对未通过，已汇报');
+  assert.equal(projectionStatusTone(l2RejectedDelivered), undefined);
+
+  // Partial item without verification strips #N title prefix from backend display cleanly
   assert.equal(
     projectionStatusLabel(
-      { semanticCode: 'verification_failed_delivered', display: { zh: '#58 review · 核对未通过，已汇报结果', en: '#58 review · Verification failed' } },
+      { semanticCode: 'verification_failed_delivered', display: { zh: '#59 架构改版 · 工作树有未提交改动，已汇报结果', en: '#59 Migration · Uncommitted worktree changes, receipt delivered' } },
       'zh',
     ),
-    '核对未通过，已汇报',
+    '工作树有未提交改动，已汇报结果',
   );
   assert.equal(
     projectionStatusLabel(

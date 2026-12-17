@@ -45,6 +45,7 @@ function stub(id: string): unknown | undefined {
       },
     };
   }
+  if (id.includes('codeHighlightWorkerEntry')) return { createHighlightWorker: () => null };
   if (id.endsWith('/MarkdownDocument')) {
     return {
       MarkdownDocument: ({ content }: { content: string }) => React.createElement('div', { 'data-md': 'true' }, content),
@@ -936,14 +937,28 @@ test('Matter question names the same responder in the cover and wait banner', ()
   }
 });
 
-test('ProjectionRail returns null and renders no empty container when snapshot has zero rail events', () => {
-  const { ProjectionRail } = load(join(rendererSrc, 'project-agent/conversation/ProjectionSurfaces.tsx')) as {
-    ProjectionRail: React.ComponentType;
+test('ProjectionRail returns null when snapshot has zero or only folded events, and AnchoredQuietEvents renders collapsed disclosure', () => {
+  const { ProjectionRail, AnchoredQuietEvents, Receipt } = load(join(rendererSrc, 'project-agent/conversation/ProjectionSurfaces.tsx')) as {
+    ProjectionRail: React.ComponentType<{ events?: readonly unknown[] }>;
+    AnchoredQuietEvents: React.ComponentType<{ events: readonly unknown[] }>;
+    Receipt: React.ComponentType<{ item: unknown; showSummary?: boolean }>;
   };
   const { ProjectionContext } = load(join(rendererSrc, 'project-agent/state/useBotProjection.ts')) as {
     ProjectionContext: React.Context<unknown>;
   };
-  const value = {
+  const foldedEvent = {
+    eventId: 'ev-59',
+    source: 'matter',
+    sortKey: 10,
+    resultId: 'res-59',
+    foldedIntoMessageId: 'msg-59',
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#59 架构改版 · 工作树有未提交改动，已汇报结果', en: '#59 Migration · Uncommitted worktree changes, receipt delivered' },
+    actorLabel: '大皮',
+    deepLink: 'matter-59',
+    pinned: false,
+  };
+  const emptyValue = {
     active: true,
     locale: 'zh',
     snapshot: {
@@ -968,8 +983,234 @@ test('ProjectionRail returns null and renders no empty container when snapshot h
   };
   assert.equal(
     renderToStaticMarkup(
-      React.createElement(ProjectionContext.Provider, { value }, React.createElement(ProjectionRail)),
+      React.createElement(ProjectionContext.Provider, { value: emptyValue }, React.createElement(ProjectionRail)),
     ),
     '',
   );
+
+  // When all rail events are folded into acked timeline messages, bottom ProjectionRail returns null (zero sticky chrome).
+  const onlyFoldedValue = {
+    ...emptyValue,
+    snapshot: {
+      ...emptyValue.snapshot,
+      items: [{
+        matterId: 'matter-59',
+        number: 59,
+        briefRevision: 1,
+        resultId: 'res-59',
+        version: 1,
+        executionOutcome: 'completed',
+        verification: { status: 'blocked', deliveryValidity: 'valid', l1: 'blocked', l2: null, reasonCodes: ['dirty_worktree'] },
+        finalization: {
+          status: 'failed',
+          summary: '## #59 实测结论\n\n**关键发现**：迁移通过。\n\n| 项 | 结果 |\n|---|---|\n| 兼容 | 通过 |',
+        },
+        timeline: { status: 'acked', messageId: 'msg-59' },
+        resourceAvailability: 'unknown',
+        actionIds: [],
+        semanticCode: 'verification_failed_delivered',
+        display: { zh: '#59 架构改版 · 工作树有未提交改动，已汇报结果', en: '#59 Migration · Uncommitted worktree changes, receipt delivered' },
+      }],
+      rail: [foldedEvent],
+    },
+  };
+  assert.equal(
+    renderToStaticMarkup(
+      React.createElement(ProjectionContext.Provider, { value: onlyFoldedValue }, React.createElement(ProjectionRail)),
+    ),
+    '',
+  );
+
+  // In-place AnchoredQuietEvents renders the collapsed disclosure button without dumping raw enums.
+  const anchoredHtml = renderToStaticMarkup(
+    React.createElement(
+      ProjectionContext.Provider,
+      { value: onlyFoldedValue },
+      React.createElement(AnchoredQuietEvents, { events: [foldedEvent] }),
+    ),
+  );
+  assert.match(anchoredHtml, /projection-rail is-anchored/);
+  assert.match(anchoredHtml, /已汇报的事件 \(1\)/);
+  assert.match(anchoredHtml, /aria-expanded="false"/);
+
+  // Receipt renders rich Markdown via MarkdownMessage (headings, bold, tables) and NEVER raw Markdown syntax in visible text.
+  const receiptHtml = renderToStaticMarkup(
+    React.createElement(
+      ProjectionContext.Provider,
+      { value: onlyFoldedValue },
+      React.createElement(Receipt, { item: onlyFoldedValue.snapshot.items[0] }),
+    ),
+  );
+  const receiptText = receiptHtml.replace(/<[^>]+>/g, '');
+  assert.match(receiptHtml, /<h4\b[^>]*>.*?#59 实测结论.*?<\/h4>/);
+  assert.match(receiptHtml, /<strong\b[^>]*>.*?关键发现.*?<\/strong>/);
+  assert.match(receiptHtml, /<table>/);
+  assert.doesNotMatch(receiptText, /## #59|\*\*关键发现\*\*|\|---\|---\|/);
+
+  // showSummary=false suppresses duplicated body when anchored directly under its own acked reply.
+  const compactReceiptHtml = renderToStaticMarkup(
+    React.createElement(
+      ProjectionContext.Provider,
+      { value: onlyFoldedValue },
+      React.createElement(Receipt, { item: onlyFoldedValue.snapshot.items[0], showSummary: false }),
+    ),
+  );
+  assert.doesNotMatch(compactReceiptHtml, /projection-summary/);
+});
+
+test('MatterDetailView top header shows honest L1 worktree fact with warn tone and renders Receipt summary as Markdown', () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const { ProjectionContext } = load(join(rendererSrc, 'project-agent/state/useBotProjection.ts')) as {
+    ProjectionContext: React.Context<unknown>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+
+  const renderWithItem = (projectedItem: Record<string, unknown>, locale: 'zh' | 'en' = 'zh') => {
+    const value = {
+      active: true,
+      locale,
+      scope: { workspaceId: 'ws-1', botId: 'bot-1', logicalConversationId: 'logical-1' },
+      snapshot: {
+        schemaVersion: 1,
+        generation: 1,
+        snapshotSeq: 9,
+        logicalConversationId: 'logical-1',
+        segmentNo: 1,
+        items: [projectedItem],
+        attempts: [],
+        rail: [],
+        actions: [],
+        tombstones: [],
+        resetRequired: false,
+      },
+      actions: [],
+      busy: undefined,
+      blocked: undefined,
+      notice: undefined,
+      act: async () => 'ok',
+      refresh: async () => {},
+    };
+    return renderToStaticMarkup(
+      React.createElement(
+        ProjectionContext.Provider,
+        { value },
+        React.createElement(MatterDetailView, {
+          workspaceId: 'ws-1',
+          matterId: baseMatter.matterId,
+          botName: '大皮',
+          hidden: false,
+          isZh: locale === 'zh',
+          i18n: createI18n(locale === 'zh' ? 'zh-CN' : 'en-US'),
+          workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+          read: {
+            value: {
+              matter: {
+                ...baseMatter,
+                number: 58,
+                title: '架构改版后旧任务迁移兼容性与收尾实测',
+                status: 'in_progress',
+                lifecycleState: 'in_review',
+                latestRunHostStatus: 'verification_failed',
+              },
+              activities: [],
+              runs: [],
+              nextActivitySeq: null,
+              nextRunOffset: null,
+            },
+            messages: [],
+            threadError: null,
+            error: null,
+          },
+        }),
+      ),
+    );
+  };
+
+  // L1 no_code_changes -> honest fact + data-tone="warn", zero "核对未通过", Markdown Receipt cleanly rendered
+  const noCodeHtml = renderWithItem({
+    matterId: baseMatter.matterId,
+    number: 58,
+    briefRevision: 1,
+    resultId: 'res-58',
+    version: 2,
+    executionOutcome: 'completed',
+    verification: { status: 'blocked', deliveryValidity: 'valid', l1: 'blocked', l2: null, reasonCodes: ['no_code_changes'] },
+    finalization: {
+      status: 'completed',
+      summary: '## #58 总结\n\n**结论**：本次未产生代码改动。\n\n| 检查项 | 状态 |\n|---|---|\n| 迁移 | 正常 |',
+    },
+    timeline: { status: 'acked', messageId: 'msg-58' },
+    resourceAvailability: 'unknown',
+    actionIds: [],
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 架构改版后旧任务迁移兼容性与收尾实测 · 本次未产生代码提交，已汇报结果', en: '#58 Migration · No code commit created, receipt delivered' },
+  });
+  const noCodeText = noCodeHtml.replace(/<[^>]+>/g, '');
+  assert.match(noCodeHtml, /class="matter-ledger-status"[^>]*data-tone="warn"/);
+  assert.ok(noCodeHtml.includes('本次未产生代码提交，已汇报'), noCodeHtml);
+  assert.doesNotMatch(noCodeHtml, /核对未通过/);
+  assert.match(noCodeHtml, /<h4\b[^>]*>.*?#58 总结.*?<\/h4>/);
+  assert.match(noCodeHtml, /<strong\b[^>]*>.*?结论.*?<\/strong>/);
+  assert.match(noCodeHtml, /<table>/);
+  assert.doesNotMatch(noCodeText, /## #58|\*\*结论\*\*|\|---\|---\|/);
+
+  // L1 dirty_worktree -> honest fact + data-tone="warn"
+  const dirtyHtml = renderWithItem({
+    matterId: baseMatter.matterId,
+    number: 59,
+    briefRevision: 1,
+    resultId: 'res-59',
+    version: 2,
+    executionOutcome: 'completed',
+    verification: { status: 'blocked', deliveryValidity: 'valid', l1: 'blocked', l2: null, reasonCodes: ['dirty_worktree'] },
+    finalization: { status: 'completed', summary: '已汇报' },
+    timeline: { status: 'acked', messageId: 'msg-59' },
+    resourceAvailability: 'unknown',
+    actionIds: [],
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#59 检查 · 工作树有未提交改动，已汇报结果', en: '#59 Check · Uncommitted worktree changes, receipt delivered' },
+  });
+  assert.match(dirtyHtml, /class="matter-ledger-status"[^>]*data-tone="warn"/);
+  assert.ok(dirtyHtml.includes('工作树有未提交改动，已汇报'), dirtyHtml);
+  assert.doesNotMatch(dirtyHtml, /核对未通过/);
+
+  // L1 invalid_report -> keeps data-tone="danger"
+  const invalidReportHtml = renderWithItem({
+    matterId: baseMatter.matterId,
+    number: 58,
+    briefRevision: 1,
+    resultId: 'res-58b',
+    version: 2,
+    executionOutcome: 'completed',
+    verification: { status: 'blocked', deliveryValidity: 'incomplete', l1: 'blocked', l2: null, reasonCodes: ['invalid_report'] },
+    finalization: { status: 'completed' },
+    timeline: { status: 'acked', messageId: 'msg-58b' },
+    resourceAvailability: 'unknown',
+    actionIds: [],
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 报告 · 报告未完整保存，已汇报结果', en: '#58 Report · Report missing or incomplete, receipt delivered' },
+  });
+  assert.match(invalidReportHtml, /class="matter-ledger-status"[^>]*data-tone="danger"/);
+  assert.ok(invalidReportHtml.includes('报告未完整保存，已汇报'), invalidReportHtml);
+
+  // Genuine L2 rejection -> keeps "核对未通过，已汇报" and no data-tone="warn"
+  const l2RejectedHtml = renderWithItem({
+    matterId: baseMatter.matterId,
+    number: 58,
+    briefRevision: 1,
+    resultId: 'res-58c',
+    version: 2,
+    executionOutcome: 'completed',
+    verification: { status: 'rejected', deliveryValidity: 'valid', l1: 'passed', l2: 'rejected', reasonCodes: [] },
+    finalization: { status: 'completed' },
+    timeline: { status: 'acked', messageId: 'msg-58c' },
+    resourceAvailability: 'unknown',
+    actionIds: [],
+    semanticCode: 'verification_failed_delivered',
+    display: { zh: '#58 核验 · 核对未通过，已汇报结果', en: '#58 Review · Verification failed, receipt delivered' },
+  });
+  assert.doesNotMatch(l2RejectedHtml, /class="matter-ledger-status"[^>]*data-tone="warn"/);
+  assert.ok(l2RejectedHtml.includes('核对未通过，已汇报'), l2RejectedHtml);
 });

@@ -1,9 +1,10 @@
 import { quarantineMessage } from '../state/projectionSnapshot';
-import { QuietEventRow } from './QuietEventRow';
+import { QuietEventRow, ReplyEntities } from './QuietEventRow';
 import { groupQuietTimeline } from '../state/quietFeedGrouping';
 import { useState, type ReactNode } from 'react';
 import { createFailureV1, isFailureV1, type MatterProjectionV2 as Matter, type NeedsYouActionProjection as Action,
-  type TurnAttemptProjection as Attempt } from '@peer-agent/protocol';
+  type QuietRailProjection, type TurnAttemptProjection as Attempt } from '@peer-agent/protocol';
+import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
 import { useProjection, type Projection } from '../state/useBotProjection';
 import type { MatterTarget } from '../state/botNavigationState';
@@ -67,35 +68,60 @@ export function FailureCard({attempt, author}: {attempt: Attempt; author: ReactN
   </div>;
 }
 
-export function Receipt({item, open, author}: {item: Matter; open?: Open; author?: ReactNode}) {
+export function Receipt({item, open, author, showSummary = true}: {
+  item: Matter;
+  open?: Open;
+  author?: ReactNode;
+  showSummary?: boolean;
+}) {
   const p = useProjection()!;
   const zh = p.locale === 'zh';
   const ack = item.timeline.status === 'acked';
+  const timelineStatus = item.timeline.status as string;
+  const summaryEligible = ack
+    || item.finalization.status === 'failed'
+    || item.finalization.status === 'unknown'
+    || timelineStatus === 'dead_letter'
+    || timelineStatus === 'unknown'
+    || timelineStatus === 'failed';
+  const summary = showSummary && summaryEligible && item.finalization.summary?.trim()
+    ? item.finalization.summary
+    : undefined;
   return <div className="projection-entry" {...stamp(p)} data-result={item.resultId}>
     {author}
     <article className="projection-card">
       <header><strong>{item.display[p.locale]}</strong>{open && <button type="button" onClick={() => open({matterId:item.matterId, number:item.number, title:item.display[p.locale],
           ...(ack && item.timeline.messageId ? {dossier:'timeline',replyTarget:{id:item.timeline.messageId}} : {})})}>
         {zh ? '查看详情' : 'Details'}<PeerIcon name="chevronRight" size={12}/></button>}</header>
-      {ack && item.finalization.summary && <p>{item.finalization.summary}</p>}
+      {summary && <div className="projection-summary"><ReplyEntities><MarkdownMessage content={summary}/></ReplyEntities></div>}
       <div className="projection-actions">{p.actions.filter(a => item.actionIds.includes(a.actionId)
         && ['retry_finalization','reconcile'].includes(a.kind)).map(a => button(p,a))}</div>
     </article>
   </div>;
 }
 
-export function ProjectionRail() {
+export function AnchoredQuietEvents({events}: {events: readonly QuietRailProjection[]}) {
+  const p = useProjection();
+  const [expanded, setExpanded] = useState(false);
+  if (!p?.active || !p.snapshot || events.length === 0) return null;
+  return <section className="projection-rail is-anchored" {...stamp(p)}>
+    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <PeerIcon name={expanded ? 'chevronDown' : 'chevronRight'} size={12}/>{p.locale === 'zh' ? '已汇报的事件' : 'Reported events'} ({events.length})</button>
+    {expanded && events.map(e => <QuietEventRow key={e.eventId} item={e} locale={p.locale}/>)}
+  </section>;
+}
+
+export function ProjectionRail({events}: {events?: readonly QuietRailProjection[]} = {}) {
   const p = useProjection()!;
-  const [expanded,setExpanded] = useState(false);
   const snapshot = p.snapshot;
   if (!p.active || !snapshot) return null;
-  const {ordered,folded} = groupQuietTimeline(snapshot);
-  if (ordered.length === 0 && folded.size === 0) return null;
+  const visible = events ?? (() => {
+    const {ordered, folded} = groupQuietTimeline(snapshot);
+    return ordered.filter(e => !folded.has(e));
+  })();
+  if (visible.length === 0) return null;
   return <section className="projection-rail" {...stamp(p)}>
-    {folded.size > 0 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <PeerIcon name={expanded ? 'chevronDown' : 'chevronRight'} size={12}/>{p.locale === 'zh' ? '已汇报的事件' : 'Reported events'} ({folded.size})</button>}
-    {ordered.filter(e => expanded || !folded.has(e)).map(e =>
-      <QuietEventRow key={e.eventId} item={e} locale={p.locale}/>)}
+    {visible.map(e => <QuietEventRow key={e.eventId} item={e} locale={p.locale}/>)}
   </section>;
 }
 

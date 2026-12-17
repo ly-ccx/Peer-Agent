@@ -1,6 +1,6 @@
 import { useProjection } from '../state/useBotProjection';
-import { FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
-import { activeFailedAttempts, filterRowsForProjection, isRenderableBotCard, partitionAnchoredAttempts, selectBottomReceipts } from '../state/projectionAnchoring';
+import { AnchoredQuietEvents, FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
+import { activeFailedAttempts, filterRowsForProjection, isRenderableBotCard, partitionAnchoredAttempts, partitionAnchoredReceipts, partitionQuietRail } from '../state/projectionAnchoring';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
@@ -154,15 +154,34 @@ export function BotMessageList({
   const projection = useProjection();
   const snapshot = projection?.snapshot;
   const attempts = useMemo(() => activeFailedAttempts(snapshot), [snapshot]);
-  const receipts = useMemo(() => selectBottomReceipts(snapshot, sourceRows), [snapshot, sourceRows]);
   const rows = useMemo(() => filterRowsForProjection(sourceRows, snapshot), [sourceRows, snapshot]);
   const anchoredAttempts = useMemo(() => partitionAnchoredAttempts(rows, attempts), [rows, attempts]);
+  const anchoredReceipts = useMemo(() => partitionAnchoredReceipts(rows, snapshot), [rows, snapshot]);
+  const quietRail = useMemo(() => partitionQuietRail(rows, snapshot), [rows, snapshot]);
   const author = <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
     executorKind={executorKind} runtimeManifestId={runtimeManifestId}/><span>{label}</span></div>;
   const rowFailures = (row: BotConversationViewRow) => {
     if (row.type !== 'message' || row.message.kind !== 'user_input') return null;
     const matched = anchoredAttempts.byRowId.get(row.message.id);
     return matched?.length ? matched.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>) : null;
+  };
+  const rowReceipts = (row: BotConversationViewRow) => {
+    const matched = anchoredReceipts.byRowKey.get(conversationRowKey(row));
+    if (!matched?.length) return null;
+    const showAuthor = row.type === 'message' && row.message.kind === 'user_input';
+    return matched.map(({ item, suppressSummary }) => (
+      <Receipt
+        key={item.resultId ?? item.matterId}
+        item={item}
+        open={onOpenMatter}
+        author={showAuthor ? author : undefined}
+        showSummary={!suppressSummary}
+      />
+    ));
+  };
+  const rowQuietEvents = (row: BotConversationViewRow) => {
+    const foldedEvents = quietRail.foldedByRowKey.get(conversationRowKey(row));
+    return foldedEvents?.length ? <AnchoredQuietEvents events={foldedEvents}/> : null;
   };
   const emptyThreadFailures = anchoredAttempts.unmatchedEmptyThread.map(a => <FailureCard key={a.attemptId} attempt={a} author={author}/>);
   const activeReplyActivity = useMemo(
@@ -269,7 +288,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
       {rows.length === 0 ? emptyContent : null}
-      {!emptyThreadFailures.length && !receipts.length && rows.length === 0 ? (
+      {!emptyThreadFailures.length && !anchoredReceipts.bottom.length && rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
             executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
@@ -407,6 +426,8 @@ export function BotMessageList({
           })()
         )}
         {rowFailures(row)}
+        {rowReceipts(row)}
+        {rowQuietEvents(row)}
         </ConversationRowView>
       ))}
       </HandoffReceiptScope>
@@ -414,8 +435,8 @@ export function BotMessageList({
         <div className="bot-thread-spacer" style={{ height: scroll.view.after }} />
       ) : null}
       {emptyThreadFailures}
-      {receipts.map(m => <Receipt key={m.resultId} item={m} open={onOpenMatter} author={author}/>)}
-      {projection && <ProjectionRail/>}
+      {anchoredReceipts.bottom.map(m => <Receipt key={m.resultId ?? m.matterId} item={m} open={onOpenMatter} author={author}/>)}
+      {projection && <ProjectionRail events={quietRail.unfolded}/>}
       <div className="bot-thread-tail"  ref={scroll.tailRef}>{trailing}</div>
     </div>
     {showConversationLatest(detached, scroll.following, scroll.canScrollDown) ? <button type="button" className="bot-thread-latest" aria-label={i18n.t('projectAgent.chat.latest')} title={i18n.t('projectAgent.chat.latest')} onClick={scroll.followLatest}><PeerIcon name="chevronDown" size={18} /></button> : null}
