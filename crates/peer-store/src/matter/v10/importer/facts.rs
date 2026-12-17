@@ -421,15 +421,24 @@ pub(super) fn import_facts(
             ],
         )?;
     }
-    // Contracted worktree writes with no result still require the independent
-    // stop and ownership proof in import_resources before they may be archived.
+    // Archiving a closed run grants no cleanup authority. Unproven worktree
+    // writes still need the independent stop and ownership proof in import_resources.
     db.execute(
-        "UPDATE legacy_map SET disposition=CASE WHEN new_id IN (
-            SELECT run_id FROM matter_runs WHERE state='settled' AND ended_at IS NOT NULL
-            AND NOT (execution_mode='write' AND isolation='worktree' AND contract_json!='{}')
-         ) THEN 'archive' ELSE 'unknown' END
-         WHERE kind='run' AND disposition='mapped' AND workspace_id=? AND new_id IN
-            (SELECT run_id FROM matter_runs WHERE state='effect_unknown' OR (ended_at IS NOT NULL AND run_id NOT
-            IN (SELECT run_id FROM matter_results)))", [&s.workspace_id])?;
+        "UPDATE legacy_map AS l SET disposition=CASE
+            WHEN r.state!='settled' OR coalesce(l.proof_json->>'$.unknownOutcome',0)=1
+                 OR coalesce(l.proof_json->>'$.effectUnknown',0)=1 THEN 'unknown'
+            WHEN EXISTS (SELECT 1 FROM matter_results t WHERE t.run_id=r.run_id) THEN 'mapped'
+            WHEN NOT (r.execution_mode='write' AND r.isolation='worktree' AND r.contract_json!='{}')
+                 OR l.proof_json->>'$.deliveryBinding.worktreeCleanup.status'='cleaned'
+                 OR (json_type(l.proof_json,'$.verificationV2')='object'
+                     AND l.proof_json->>'$.hostStatus' IN ('result_ready','verification_failed')
+                     AND EXISTS (SELECT 1 FROM matter_artifacts a WHERE a.matter_id=r.matter_id
+                         AND a.kind='report' AND a.run_id IN (r.session_id,r.run_id))) THEN 'archive'
+            ELSE 'unknown' END
+         FROM matter_runs r WHERE l.kind='run' AND l.disposition='mapped' AND l.workspace_id=?
+            AND r.scope=l.workspace_id AND r.run_id=l.new_id
+            AND (r.state='effect_unknown' OR r.ended_at IS NOT NULL)",
+        [&s.workspace_id],
+    )?;
     Ok(())
 }

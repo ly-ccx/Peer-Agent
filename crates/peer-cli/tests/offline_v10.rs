@@ -390,7 +390,14 @@ fn history_fixture(home: &std::path::Path, scale: bool) {
             fs::write(folder.join("manifest.jsonl"),format!("{}\n",json!({"number":1,"start":0,"end":log.len(),"messages":log.lines().count(),"sha256":peer_project_agent::sha256_hex(log.as_bytes()),"alias":true,"legacy_id":legacy}))).unwrap();
             fs::write(folder.join("active.jsonl"),"{\"id\":\"h-tool\",\"kind\":\"direct_tool_step\"}\n{\"id\":\"h-end\",\"timestamp\":42}\n").unwrap();
         }
-        let count = if scale { 400 } else { 20 };
+        // Extra negative controls share the already isolated workspace.
+        let count = if scale {
+            400
+        } else if i == 6 {
+            26
+        } else {
+            20
+        };
         db.execute("INSERT INTO matter_numbers VALUES(?,?)", params![w, count])
             .unwrap();
         for n in 1..=count {
@@ -415,6 +422,57 @@ fn history_fixture(home: &std::path::Path, scale: bool) {
                 if i == 6 && n == 1 {
                     run["endedAt"] = Value::Null;
                     run["state"] = json!("running");
+                }
+                if (i == 2 && (2..=5).contains(&n)) || (i == 6 && n > 20) {
+                    run["state"] = json!("settled");
+                    run["executionMode"] = json!("write");
+                    run["git"] = json!({"isolation":"worktree"});
+                    let contract = json!({"deliveryContract":"code_patch"}).to_string();
+                    db.execute(
+                        "INSERT INTO matter_contracts VALUES(?,?,?,?)",
+                        params![
+                            w,
+                            session,
+                            contract,
+                            peer_project_agent::sha256_hex(contract.as_bytes())
+                        ],
+                    )
+                    .unwrap();
+                    match n {
+                        2 | 3 | 21 => {
+                            run["hostStatus"] = json!(if n == 2 { "cancelled" } else { "failed" });
+                            run["deliveryBinding"] = json!({"worktreeCleanup":{"status":"cleaned"},"liveIsolationLost":true});
+                            if n == 21 {
+                                run["unknownOutcome"] = json!(true);
+                            }
+                        }
+                        4 | 5 | 22 | 23 | 24 => {
+                            run["hostStatus"] = json!(if n == 5 {
+                                "verification_failed"
+                            } else {
+                                "result_ready"
+                            });
+                            if n != 23 {
+                                run["verificationV2"] = json!({});
+                            }
+                            if n == 22 {
+                                run["effectUnknown"] = json!(true);
+                            }
+                            let report_run = if n == 24 {
+                                "different-session"
+                            } else {
+                                &session
+                            };
+                            db.execute("INSERT INTO matter_artifacts VALUES(?,'report',?,1,'report.md',?,6,?)",params![m,report_run,peer_project_agent::sha256_hex(b"report"),AT]).unwrap();
+                        }
+                        25 => run["hostStatus"] = json!("failed"),
+                        26 => {
+                            // A blocked run without endedAt has no proven terminal effect.
+                            run["state"] = json!("blocked");
+                            run["endedAt"] = Value::Null;
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 db.execute("INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES(?,?,?,1,?)",params![m,w,session,run.to_string()]).unwrap();
             }
@@ -484,6 +542,26 @@ fn historical_inputs_and_runs_reimport_without_replay() {
         assert_eq!(
             count("SELECT count(*) FROM turn_attempts WHERE state='answered'"),
             7 * 31
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM legacy_map WHERE kind='worktree_resource'"),
+            0
+        );
+        for (workspace, disposition, expected) in [("ws2", "archive", 4), ("ws6", "unknown", 5)] {
+            let actual: i64 = db.query_row(
+                "SELECT count(*) FROM legacy_map l JOIN matter_runs r ON l.new_id=r.run_id
+                 WHERE l.kind='run' AND l.workspace_id=? AND l.disposition=? AND r.execution_mode='write'
+                 AND r.isolation='worktree' AND r.contract_json!='{}' AND r.ended_at IS NOT NULL",
+                rusqlite::params![workspace, disposition], |r| r.get(0)).unwrap();
+            assert_eq!(actual, expected, "{workspace}");
+        }
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM legacy_map l JOIN matter_runs r ON l.new_id=r.run_id
+                   WHERE l.kind='run' AND l.disposition='unknown' AND r.session_id='s-ws6-m26'
+                   AND r.ended_at IS NULL AND r.contract_json!='{}'"
+            ),
+            1
         );
         assert_eq!(count("SELECT count(*) FROM matter_results"), 0);
         assert_eq!(
