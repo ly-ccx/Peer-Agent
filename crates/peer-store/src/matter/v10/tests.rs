@@ -4034,3 +4034,26 @@ fn worker_question_gate_is_single_use_and_bound_to_the_waiting_attempt() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut writer = MatterKernelV10::open_live(home)?;
+    let l = writer.initialize_workspace(F, 10000, "bot")?;
+    let mut heartbeat = WorkspaceHeartbeat::open(home)?;
+    assert!(!heartbeat.renew_idle(home, "w", "bot", "other", 200)?);
+    assert!(!heartbeat.renew_idle(home, "w", "bot", "host", 10000)?);
+    assert!(heartbeat.renew_idle(home, "w", "bot", "host", 200)?);
+    assert!(heartbeat.renew_idle(home, "w", "bot", "host", 400)?);
+    let state = writer.workspace_writer_state("w")?.unwrap();
+    assert_eq!((state.generation, state.lease_until), (1, 15400));
+    writer.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
+    assert!(matches!(
+        heartbeat.renew_idle(home, "w", "bot", "host", 600),
+        Err(Error::Fenced)
+    ));
+    assert!(!WorkspaceHeartbeat::open(home)?.renew_idle(home, "w", "bot", "host", 700)?);
+    assert_eq!(writer.foreground_depth("w", "bot", &l)?.queued, 1);
+    Ok(())
+}

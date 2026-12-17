@@ -274,9 +274,11 @@ pub fn lock_daemon_lifetime(data_home: &Path) -> std::io::Result<File> {
     Ok(lock)
 }
 
-// Read only the checkpointed user_version. Immutable mode avoids sidecars,
-// while the SQLite VFS defers close when another connection owns POSIX locks.
-// Never use this view for data. The guarded connection validates the live WAL.
+// Always go through the SQLite VFS for a database-sized file. Closing a raw
+// descriptor here can release another connection's process-wide POSIX locks.
+// Shared WAL readers must see committed frames during a partial checkpoint.
+// Only a detached image without a shared WAL index uses a sidecar-free
+// checkpointed header. The guarded connection rechecks version and integrity.
 pub(super) fn require_live_header(path: &Path) -> Result<()> {
     let path = path
         .parent()
@@ -302,8 +304,23 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
         }
         return Err(Error::Corrupt);
     }
+    let sidecar = |suffix: &str| -> Result<bool> {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::symlink_metadata(file) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(Error::Invalid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let shared = sidecar("-wal")? && sidecar("-shm")?;
     let mut uri = url::Url::from_file_path(path).map_err(|_| Error::Invalid)?;
-    uri.set_query(Some("mode=ro&immutable=1"));
+    uri.set_query(Some(if shared {
+        "mode=ro&readonly_shm=1"
+    } else {
+        "mode=ro&immutable=1"
+    }));
     use rusqlite::OpenFlags as Flags;
     let db = Connection::open_with_flags(
         uri.as_str(),
@@ -446,11 +463,11 @@ pub struct PausedWorkspace {
 }
 
 impl OfflineIsolation {
-    /// Immutable header preflight for ordinary clients. Never create SQLite sidecars.
+    /// Read-only header preflight for ordinary clients. Never create SQLite sidecars.
     pub fn requires_cutover(home: &Path) -> bool {
         super::super::MatterStore::new(home)
             .admitted_path()
-            .is_ok_and(|p| matches!(require_live_header(&p), Err(Error::Version(1..=9))))
+            .is_ok_and(|p| matches!(require_live_header(&p), Err(Error::Version(0..=9))))
     }
     /// None admits only an existing legacy image. Keep both guards across the
     /// decision and migration, including recovery after atomic replacement.
@@ -543,6 +560,135 @@ mod inspection_tests {
         });
         upgrade::integrity(&live.db)
     }
+    #[test]
+    fn large_wal_parallel_header_and_cold_reader() -> Result<()> {
+        use crate::matter::{MATTER_DATABASE, MatterStore, control_ops::Admission};
+        const CHILD: &str = "PEER_TEST_LARGE_WAL_READER";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let home = Path::new(&home);
+            for _ in 0..4 {
+                let k = MatterKernelV10::open_live(home)?;
+                let n: i64 = k.db.query_row(
+                    "SELECT count(*) FROM data_migration_markers WHERE workspace_id='large'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(n, 1200);
+                upgrade::integrity(&k.db)?;
+            }
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let k = MatterKernelV10::open_live(home)?;
+        let path = home.canonicalize()?.join(MATTER_DATABASE);
+        k.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1000;")?;
+        let populate = |first: i64, last: i64| -> Result<()> {
+            k.db.execute("WITH RECURSIVE n(i) AS (
+                SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+                INSERT INTO data_migration_markers
+                SELECT 'large',10,printf('%d',i),'snapshot','{}',hex(zeroblob(2200)),'active',1,0 FROM n",
+                [first, last])?;
+            Ok(())
+        };
+        populate(1, 450)?;
+        let reader = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        reader.execute_batch("BEGIN; SELECT count(*) FROM data_migration_markers;")?;
+        populate(451, 1200)?;
+        let (frames, done): (i64, i64) =
+            k.db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(1)?, r.get(2)?))
+            })?;
+        assert!(frames > 1000 && done > 0 && done < frames);
+        assert!(fs::metadata(path.with_extension("sqlite-wal"))?.len() > 4_200_000);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(
+                concat!(
+                    module_path!(),
+                    "::large_wal_parallel_header_and_cold_reader"
+                )
+                .strip_prefix("peer_store::")
+                .unwrap(),
+            )
+            .env(CHILD, home)
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let store = MatterStore::new(home);
+        for n in 0..6 {
+            let id = format!("wal-{n}");
+            let Admission::Execute(ticket) = store
+                .admit_control("w", "test", &id, "bus.send", None, &json!({}))
+                .unwrap()
+            else {
+                panic!("expected new operation")
+            };
+            store
+                .settle_control(ticket, Some(&json!({"id":id})))
+                .unwrap();
+            upgrade::integrity(&MatterKernelV10::open_live(home)?.db)?;
+        }
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        // A version change committed only in WAL must also fence new readers.
+        // Reading the checkpointed header alone would still admit version 10.
+        k.db.pragma_update(None, "user_version", 9)?;
+        assert!(matches!(require_live_header(&path), Err(Error::Version(9))));
+        reader.execute_batch("ROLLBACK")?;
+        upgrade::integrity(&k.db)
+    }
+
+    #[test]
+    fn legacy_headers_never_publish_sidecars() -> Result<()> {
+        use crate::matter::MATTER_DATABASE;
+        for v in 0..=9 {
+            let tmp = tempfile::tempdir()?;
+            let home = tmp.path();
+            let path = home.join(MATTER_DATABASE);
+            let root = path.parent().unwrap();
+            fs::create_dir_all(root)?;
+            let db = Connection::open(&path)?;
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE old(i INTEGER);")?;
+            db.pragma_update(None, "user_version", v)?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            drop(db);
+            let before = fs::read(&path)?;
+            for detached_wal in [false, true] {
+                if detached_wal {
+                    let db = Connection::open(&path)?;
+                    db.set_db_config(
+                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                        true,
+                    )?;
+                    db.execute("INSERT INTO old VALUES(1)", [])?;
+                    drop(db);
+                    let shm = path.with_extension("sqlite-shm");
+                    if shm.exists() {
+                        fs::remove_file(shm)?;
+                    }
+                }
+                let wal = path.with_extension("sqlite-wal");
+                let bytes = fs::read(&wal).ok();
+                assert_eq!(bytes.is_some(), detached_wal);
+                assert!(OfflineIsolation::requires_cutover(home));
+                assert!(
+                    matches!(MatterKernelV10::service_guard(home), Err(Error::Version(found)) if found==v)
+                );
+                assert_eq!(fs::read(&path)?, before);
+                assert_eq!(fs::read(&wal).ok(), bytes);
+                assert!(!path.with_extension("sqlite-shm").exists());
+                assert_eq!(fs::read_dir(root)?.count(), 1 + usize::from(detached_wal));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_and_profileless_paused() -> Result<()> {
         let tmp = tempfile::tempdir()?;

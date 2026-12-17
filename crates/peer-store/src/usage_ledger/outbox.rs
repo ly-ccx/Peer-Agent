@@ -360,12 +360,17 @@ fn repair_index(
 fn consume(rx: mpsc::Receiver<Job>) {
     let mut roots = HashSet::new();
     let mut published = HashSet::new();
-    let mut retries = HashMap::new();
+    let mut retries = HashMap::<Job, Retry>::new();
     let mut wal_check = Instant::now();
     let mut repair = HashMap::<PathBuf, Repair>::new();
     let mut sweep = Instant::now() + Duration::from_secs(60);
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        // New publications wake the channel directly. Otherwise wait only
+        // until the first retry, WAL check or missed-publication sweep.
+        let deadline = retries
+            .values()
+            .fold(wal_check.min(sweep), |at, r| at.min(r.next));
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(job) => {
                 published.insert(job.directory.clone());
                 if roots.insert(job.directory.clone()) {

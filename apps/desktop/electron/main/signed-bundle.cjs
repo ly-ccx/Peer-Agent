@@ -59,15 +59,16 @@ function production(version) {
       return [stat.dev, stat.ino, stat.ctimeNs].join('/');
     }).join(',');
   }
-  function resolve() {
+  function resolve({ fresh = false } = {}) {
     try {
-      let executable = current?.identity.executable ?? process.execPath;
-      const stat = lstatSync(executable, { throwIfNoEntry: false });
-      if (current && stat && fingerprint(current) === stamp) return current;
-      if (!stat || current) {
-        const images = run('/usr/sbin/lsof', ['-a', '-p', String(process.pid), '-d', 'txt', '-Fn']);
-        executable = images.split('\n').find(s => s.startsWith('n/') && s.endsWith('/Contents/MacOS/Peer Agent'))?.slice(1);
-      }
+      // RPCs retain the fast path. Credential calls always attest the live location.
+      if (!fresh && current && lstatSync(current.identity.executable, { throwIfNoEntry: false })
+        && fingerprint(current) === stamp) return current;
+      const images = run('/usr/sbin/lsof', ['-a', '-p', String(process.pid), '-d', 'txt', '-Fn']);
+      const matches = images.split('\n').filter(s => s.startsWith('n/') && s.endsWith('/Contents/MacOS/Peer Agent'));
+      if (matches.length !== 1) throw blocked();
+      // Normalize only the system /tmp alias. verify() rejects any remaining symlink.
+      const executable = matches[0].slice(1).replace(/^\/tmp\//, '/private/tmp/');
       const next = verify(executable, version);
       loaded(process.pid, next.host);
       if (current && (current.host !== next.host || current.helperHash !== next.helperHash
@@ -79,4 +80,5 @@ function production(version) {
   }
   return { resolve, loaded };
 }
-module.exports = { verify, regular, production, loaded, blocked };
+const loadedSource = [blocked, run, loaded].join('\n');
+module.exports = { verify, regular, production, loaded, loadedSource, blocked };

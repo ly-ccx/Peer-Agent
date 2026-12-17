@@ -390,9 +390,38 @@ proptest! {
 #[test]
 fn property_io_five_plus_one_counts_unique_matter() {
     use peer_store::matter::{MATTER_DATABASE, MatterGroup, MatterStore, MatterStoreError};
+    use peer_store::{HostIdentity, HostLeaseStore, HostSurface, matter::v10::MatterKernelV10};
+    const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
+    let admit = |home: &std::path::Path| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let host = HostIdentity::new("test-host", HostSurface::Tui, std::process::id(), "fixture")
+            .unwrap();
+        HostLeaseStore::new(home)
+            .acquire("scope", &host, now)
+            .unwrap();
+        let mut kernel = MatterKernelV10::open_live(home).unwrap();
+        kernel.register_bot("scope", BOT).unwrap();
+        let state = kernel.workspace_writer_state("scope").unwrap().unwrap();
+        kernel
+            .acquire_or_renew_workspace_lease(
+                "scope",
+                host.host_id(),
+                Some(state.generation),
+                now,
+                600_000,
+            )
+            .unwrap();
+    };
+    let store = |home: &std::path::Path| {
+        MatterStore::new(home).with_registration(|_, _| Some(BOT.to_owned()))
+    };
     let initial = tempfile::tempdir().unwrap();
+    admit(initial.path());
     let create = |home: &std::path::Path, id: &str| {
-        MatterStore::new(home).mutate("scope",id,&json!({"title":id}),|tx| {
+        store(home).mutate("scope",id,&json!({"title":id}),|tx| {
             tx.create(id,json!({"revision":1,"briefRevision":1,"status":"pending","title":id,
                 "goal":"goal","doneMeans":"done","origin":{"kind":"explicit_user","ref":"request"},"cancelSettling":false,"deliveryHistory":[],
                 "needsYou":false,"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT}))
@@ -413,12 +442,13 @@ fn property_io_five_plus_one_counts_unique_matter() {
         if wal.exists() {
             fs::copy(&wal, db.with_extension("sqlite-wal")).unwrap();
         }
+        admit(home.path());
         let fresh = format!("id-5-{suffix}");
         let sixth = if distinct { fresh.as_str() } else { ids[alias] };
         let mut unique: std::collections::BTreeSet<_> = ids.into_iter().collect();
         let existed = !unique.insert(sixth);
         prop_assert_eq!(create(home.path(), sixth).replay, existed);
-        let (counts, preview, full) = MatterStore::new(home.path())
+        let (counts, preview, full) = store(home.path())
             .read("scope", |read| {
                 let read = read.unwrap();
                 Ok::<_, MatterStoreError>((

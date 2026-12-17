@@ -1,3 +1,4 @@
+import { quarantineMessage } from '../state/projectionSnapshot';
 import { QuietEventRow } from './QuietEventRow';
 import { groupQuietTimeline } from '../state/quietFeedGrouping';
 import { useState, type ReactNode } from 'react';
@@ -109,7 +110,7 @@ export function ProjectionBar({open, locate}: {open: Open; locate: (inputId:stri
   })[p.notice];
   return <div className="projection-footer" {...stamp(p)}>
     {(p.blocked || notice) && <div className="projection-note" role="status">
-      {p.blocked?.display[p.locale]} {reason && (/^[\u4e00-\u9fa5，。 ]{1,60}$/.test(reason) ? reason : zh ? '部分历史记录尚待核验，已暂停派单。' : 'History requires review. Dispatch paused.')}
+      {p.blocked && quarantineMessage(reason, p.locale)}
       {notice}<button type="button" onClick={() => void p.refresh()}>{zh ? '刷新状态' : 'Refresh'}</button>
     </div>}
     {a && <div className="needs-you-bar" data-result={item?.resultId} data-action={a.actionId}>

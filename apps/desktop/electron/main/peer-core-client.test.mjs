@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import workerSource from './signed-helper-worker.cjs';
 import signed from './signed-bundle.cjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -135,7 +136,7 @@ const legacyDaemonFixture = String.raw`
           reply({ result });
         }
       } else if (method === 'core.rebindBundle') {
-        reply({ result: { boundCdhash: params.executable === '/moved' ? params.nativeCdhash : 'wrong' } });
+        reply({ result: { boundCdhash: params.executable.endsWith('Renamed.app') ? params.nativeCdhash : 'wrong' } });
       } else if (id === 'fixture-host-ping' && options.cancelReverse) {
         writeFileSync('late-reply', 'received');
       } else if (method === 'core.ping' && options.cancelReverse) {
@@ -989,13 +990,19 @@ test('signed bundle refresh requires a matching authenticated relocation receipt
   const { child } = await startLegacyFixture(t, home, {
     descriptorVersion: releaseVersion, attest: true, cancelReverse: true, shutdownRpc: true,
   });
-  let identity = { executable: '/initial', nativeCdhash: 'candidate' };
+  const initial = path.join(home.dir, 'old', 'Peer Agent.app');
+  const moved = path.join(home.dir, 'moved', 'Renamed.app');
+  mkdirSync(initial, { recursive: true });
+  mkdirSync(path.dirname(moved));
+  let identity = { executable: initial, nativeCdhash: 'candidate' };
   const client = upgradeClient(home.dir, {
     signedBundle: { ownsEndpoint: () => true, resolve: () => ({ native: resolveTestBinary(), identity }), loaded: pid => assert.equal(pid, child.pid) },
   });
   try {
     await client.start();
-    identity = { ...identity, executable: '/moved' };
+    renameSync(initial, moved);
+    rmSync(path.dirname(initial), { recursive: true });
+    identity = { ...identity, executable: moved };
     assert.equal((await client.request('core.ping')).ok, true);
     identity = { ...identity, executable: '/forged' };
     await assert.rejects(client.request('core.ping'), { causeCode: 'BINDING_INVALID' });
@@ -1052,7 +1059,7 @@ test('signed helper worker writes only to the verified live image', { skip: proc
   for (const hash of [actual, '0'.repeat(40)]) {
     const input = Buffer.from('process.stdout.write("synthetic-only")');
     const shared = new SharedArrayBuffer(1024);
-    const worker = new Worker(new URL('./signed-helper-worker.cjs', import.meta.url), {
+    const worker = new Worker(workerSource, { eval: true,
       workerData: { helper, hash, input, deadline: Date.now() + 5000, shared },
     });
     await once(worker, 'exit');

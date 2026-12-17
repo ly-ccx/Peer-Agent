@@ -123,6 +123,68 @@ fn e03_offline_guard_and_replay() {
         .registration_id
         .unwrap();
     let k = MatterKernelV10::open_live(&home).unwrap();
+    let bad = profiles
+        .read_strict("bad")
+        .unwrap()
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let logical = k.logical_for_bot("bad", &bad).unwrap().unwrap();
+    let db =
+        rusqlite::Connection::open_with_flags(&live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let markers: String = db.query_row("SELECT group_concat(source) FROM data_migration_markers WHERE workspace_id='bad' AND state='quarantined'", [], |row| row.get(0)).unwrap();
+    let encoded_home = serde_json::to_string(&home).unwrap();
+    for needle in [
+        "workspace_id",
+        "profile.json",
+        "input-queue.jsonl",
+        "busy.jsonl",
+        &encoded_home[1..encoded_home.len() - 1],
+    ] {
+        assert!(markers.contains(needle), "missing fixture {needle}");
+    }
+    assert_eq!(
+        k.read_bot_projection_snapshot("bad", &bad, &logical, None, 32)
+            .unwrap()
+            .quarantine_reasons,
+        ["legacy_unknown"]
+    );
+    use peer_project_agent::vnext::projection;
+    let snapshot = projection::read(
+        &k,
+        projection::Main {
+            workspace: "bad",
+            bot: &bad,
+            logical: &logical,
+        },
+        &peer_protocol::projection::ReadProjectionV1Request {
+            workspace_id: "bad".into(),
+            bot_id: bad.clone(),
+            logical_conversation_id: logical.clone(),
+            limit: 32,
+            after_seq: None,
+            cursor: None,
+            locale: "en".into(),
+        },
+        vec![],
+    )
+    .unwrap();
+    assert!(snapshot.actions.iter().any(|a| a.kind == "quarantine"
+        && !a.enabled
+        && a.blocked_reason.as_deref() == Some("legacy_unknown")));
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    for forbidden in [
+        "/",
+        "\\",
+        ".json",
+        "input-queue",
+        "workspace_id",
+        "bot_id",
+        &bad,
+    ] {
+        assert!(!wire.contains(forbidden), "leaked {forbidden}");
+    }
     let l = k.logical_for_bot("good", &bot).unwrap().unwrap();
     let page = k.read_logical_timeline_page("good", &l, None, 10).unwrap();
     assert_eq!(

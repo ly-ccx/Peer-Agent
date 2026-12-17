@@ -342,9 +342,13 @@ impl MatterKernelV10 {
         let s = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?;
         let n = limit.clamp(1, 512);
         let quarantine_reasons = tx
-            .prepare("SELECT source FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined' UNION ALL
-            SELECT kind||':'||count(*) FROM legacy_map WHERE workspace_id=?1 AND disposition='unknown' GROUP BY
-            kind")?
+            .prepare(
+                "SELECT 'legacy_unknown' WHERE EXISTS (
+                SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined'
+            ) OR EXISTS (
+                SELECT 1 FROM legacy_map WHERE workspace_id=?1 AND disposition='unknown'
+            )",
+            )?
             .query_map([w], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(BotProjectionDbSnapshot {

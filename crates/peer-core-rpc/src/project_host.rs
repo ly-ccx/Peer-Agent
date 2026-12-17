@@ -14,6 +14,7 @@ mod groups;
 mod logical_input;
 pub(crate) mod presence;
 mod routines;
+mod store_wake;
 mod task_turn;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
@@ -1038,6 +1039,7 @@ impl ProjectHostRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 let mut tick_count: u64 = 0;
+                let mut heartbeat = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -1047,7 +1049,7 @@ impl ProjectHostRuntime {
                                 break;
                             }
                             tick_count += 1;
-                            rt_hb.heartbeat_and_check_takeovers().await;
+                            rt_hb.heartbeat_pass(&mut heartbeat).await;
                             if tick_count.is_multiple_of(MAINTENANCE_TICKS) {
                                 rt_hb.run_maintenance_pass(&cancel_hb);
                             }
@@ -1151,7 +1153,15 @@ impl ProjectHostRuntime {
         true
     }
 
+    #[cfg(test)]
     async fn heartbeat_and_check_takeovers(self: &Arc<Self>) {
+        self.heartbeat_pass(&mut None).await;
+    }
+
+    async fn heartbeat_pass(
+        self: &Arc<Self>,
+        heartbeat: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) {
         let profiles = self.active_profiles();
         let cancel = self
             .loop_cancel
@@ -1166,6 +1176,21 @@ impl ProjectHostRuntime {
             let ws_id = profile.workspace_id;
             self.observe_delivery_lease(&ws_id);
             if self.host.holds_lease(&ws_id) {
+                if !self.host.takeover_requested(&ws_id)
+                    && !self
+                        .wakes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending
+                        .contains(&ws_id)
+                    && self.host.heartbeat_idle(&ws_id, heartbeat)
+                {
+                    self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
+                    continue;
+                }
+                // Never pin an idle connection across active recovery or replay.
+                // Last-close checkpointing must remain available to live writers.
+                *heartbeat = None;
                 if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(&ws_id) {
                     self.block_delivery(&ws_id, InputDeliveryStage::Queue, code);
                 } else {

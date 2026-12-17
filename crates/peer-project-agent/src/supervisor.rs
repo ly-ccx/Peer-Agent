@@ -1901,6 +1901,16 @@ impl SessionSupervisor {
         all.extend(self.worker_summaries());
         all
     }
+    pub(crate) fn has_classic_session(
+        &self,
+        workspace: &str,
+        matches: impl Fn(&WorkSessionSummary) -> bool,
+    ) -> bool {
+        self.classic_summaries()
+            .iter()
+            .any(|s| s.workspace_id == workspace && s.matter_id.is_none() && matches(s))
+    }
+
     fn classic_summaries(&self) -> Vec<WorkSessionSummary> {
         let Some(cur_index_stamp) = peer_store::SourceRevision::read(&self.index_file())
             .ok()

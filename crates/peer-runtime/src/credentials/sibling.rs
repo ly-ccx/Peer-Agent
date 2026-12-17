@@ -92,6 +92,7 @@ pub mod mac {
     #[derive(Clone, PartialEq)]
     struct Binding {
         host: PathBuf,
+        pid: u32,
         host_hash: String,
         native_hash: String,
         helper_hash: String,
@@ -156,8 +157,81 @@ pub mod mac {
             .ok_or(Denied)?
             .join("Resources/bin"))
     }
+    fn image(pid: u32, suffix: &str) -> Result<PathBuf> {
+        let output = run(
+            "/usr/sbin/lsof",
+            &["-a", "-p", &pid.to_string(), "-d", "txt"],
+            Path::new("-Fn"),
+        )?;
+        let mut paths = output
+            .lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .map(Path::new)
+            .filter(|path| path.is_absolute() && path.ends_with(suffix));
+        let path = paths.next().ok_or(Denied)?;
+        if paths.next().is_some() {
+            return Err(Denied);
+        }
+        fs::canonicalize(path).map_err(|_| Denied)
+    }
+
+    #[test]
+    fn live_image_tracks_move_and_refuses_untrusted_siblings() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let old = root.join("old/Peer Agent.app");
+        let moved = root.join("moved/Renamed App.app");
+        let suffix = "Contents/Resources/bin/peer-native";
+        let native = old.join(suffix);
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &native).unwrap();
+        // A relocated Apple platform binary can be terminated before lsof sees it.
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&native)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut process = Command::new(&native).arg("10").spawn().unwrap();
+        let first = image(process.id(), suffix);
+        fs::rename(&old, &moved).unwrap();
+        fs::remove_dir(root.join("old")).unwrap();
+        let second = image(process.id(), suffix);
+        let _ = process.kill();
+        process.wait().unwrap();
+        assert_eq!(first.unwrap(), native);
+        let current = second.unwrap();
+        assert_eq!(current, moved.join(suffix));
+        let helper = current.with_file_name("peer-credential-helper");
+        fs::copy(&current, &helper).unwrap();
+        regular(&helper).unwrap();
+        assert_eq!(verify(&helper), Err(Denied)); // wrong signing identity
+        fs::write(&helper, b"tampered").unwrap();
+        assert_eq!(verify(&helper), Err(Denied));
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(regular(&helper), Err(Denied));
+        fs::remove_file(&helper).unwrap();
+        symlink("/bin/sleep", &helper).unwrap();
+        assert_eq!(regular(&helper), Err(Denied));
+        assert_eq!(verify(&helper), Err(Denied));
+        assert_eq!(
+            regular(&current.parent().unwrap().join("../bin/peer-native")),
+            Err(Denied)
+        );
+    }
+
     pub fn bind(host: &Path, pid: u32, expected: &str) -> Result<String> {
         let dir = bin(host)?;
+        if image(pid, "Contents/MacOS/Peer Agent")? != host
+            || image(std::process::id(), "Contents/Resources/bin/peer-native")?
+                != dir.join("peer-native")
+        {
+            return Err(Denied);
+        }
         let contents = dir.parent().and_then(Path::parent).ok_or(Denied)?;
         let app = contents.parent().ok_or(Denied)?;
         let h = hash(host, "com.peeragent.desktop")?;
@@ -184,6 +258,7 @@ pub mod mac {
         )?;
         let next = Binding {
             host: host.into(),
+            pid,
             host_hash: h,
             native_hash: n.clone(),
             helper_hash,
@@ -200,12 +275,16 @@ pub mod mac {
         Ok(n)
     }
     pub(super) fn bound_native() -> Result<Option<PathBuf>> {
-        BINDING
-            .lock()
-            .map_err(|_| Denied)?
-            .as_ref()
-            .map(|b| Ok(bin(&b.host)?.join("peer-native")))
-            .transpose()
+        let Some(binding) = BINDING.lock().map_err(|_| Denied)?.clone() else {
+            return Ok(None);
+        };
+        let native = image(std::process::id(), "Contents/Resources/bin/peer-native")?;
+        if native != bin(&binding.host)?.join("peer-native") {
+            // A background lookup can precede the next authenticated RPC rebind.
+            let host = image(binding.pid, "Contents/MacOS/Peer Agent")?;
+            bind(&host, binding.pid, &binding.native_hash)?;
+        }
+        Ok(Some(native))
     }
     pub(super) fn bound_helper() -> Result<PathBuf> {
         let binding = BINDING.lock().map_err(|_| Denied)?.clone().ok_or(Denied)?;
@@ -213,7 +292,12 @@ pub mod mac {
     }
     pub(crate) fn verify(path: &Path) -> Result<String> {
         use std::os::unix::fs::MetadataExt;
-        let file = fs::File::open(path).map_err(|_| Denied)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| Denied)?;
         let before = file.metadata().map_err(|_| Denied)?;
         let h = hash(path, "peer-credential-helper")?;
         if let Some(b) = BINDING.lock().map_err(|_| Denied)?.as_ref()

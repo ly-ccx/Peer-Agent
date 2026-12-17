@@ -10,6 +10,7 @@ base64 = "0.22"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 mdns-sd = "0.15"
+notify = { version = "8.2", default-features = false, features = ["macos_kqueue"] }
 peer-client-core = { path = "../peer-client-core" }
 peer-computer-use = { path = "../peer-computer-use" }
 peer-relay = { path = "../peer-relay" }

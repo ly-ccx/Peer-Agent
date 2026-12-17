@@ -239,6 +239,10 @@ fn r08_local_quarantine() -> Result<()> {
         assert_eq!(report.quarantined(), w == "bad");
         if w == "bad" {
             assert_eq!(report.unknown, 2);
+            assert!(k.db.prepare("SELECT 1 FROM data_migration_markers WHERE workspace_id=? AND state='quarantined' AND source LIKE '%workspace_id%'")?.exists([w])?);
+            let snapshot =
+                k.read_bot_projection_snapshot(w, w, src.logical(&reg(w).scope)?, None, 32)?;
+            assert_eq!(snapshot.quarantine_reasons, ["legacy_unknown"]);
             assert_eq!(
                 k.read_logical_timeline_page(w, src.logical(&reg(w).scope)?, None, 32)?
                     .messages
