@@ -515,13 +515,16 @@ impl CoordinationHub {
     }
 
     pub fn heartbeat(&self, workspace_id: &str, now_ms: i64) -> Result<bool, ProjectError> {
-        Ok(self.heartbeat_record(workspace_id, now_ms)?.is_some())
+        Ok(self
+            .heartbeat_record(workspace_id, now_ms, false)?
+            .is_some())
     }
 
     pub(crate) fn heartbeat_record(
         &self,
         workspace_id: &str,
         now_ms: i64,
+        idle_probe: bool,
     ) -> Result<Option<peer_protocol::HostLeaseRecord>, ProjectError> {
         let mut guard = self
             .stores
@@ -530,7 +533,12 @@ impl CoordinationHub {
         let Some(store) = guard.get_mut(workspace_id) else {
             return Ok(None);
         };
-        if store.heartbeat(now_ms).is_ok() {
+        let result = if idle_probe {
+            store.heartbeat_idle(now_ms)
+        } else {
+            store.heartbeat(now_ms)
+        };
+        if result.is_ok() {
             Ok(Some(store.lease().record().clone()))
         } else {
             guard.remove(workspace_id);

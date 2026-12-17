@@ -847,7 +847,7 @@ impl NativeProjectHost {
                     .supervisor
                     .has_classic_session(workspace, |s| s.status == "queued")
                 && !self.has_delivery_work(workspace, now)
-                && let Ok(Some(record)) = self.coordination.heartbeat_record(workspace, now)
+                && let Ok(Some(record)) = self.coordination.heartbeat_record(workspace, now, true)
             {
                 leases.insert(workspace.to_owned(), record);
                 candidates.push((workspace, bot));

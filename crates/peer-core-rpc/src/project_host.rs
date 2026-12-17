@@ -1196,7 +1196,7 @@ impl ProjectHostRuntime {
             }
         }
         let renewed = self.host.heartbeat_idle_batch(&candidates, heartbeat);
-        // Use the record just checked and published by the lease owner.
+        // Use the on-disk record just verified by the lease owner.
         // Re-read the file only for scopes falling back to normal recovery.
         for profile in &profiles {
             let ws = &profile.workspace_id;
