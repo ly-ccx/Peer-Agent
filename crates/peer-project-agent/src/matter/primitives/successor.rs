@@ -240,13 +240,14 @@ impl MatterService {
         let previous = required_text(&pending["request"], "previous")?;
         let next = required_text(pending, "next")?;
         let mut closed = self.meta(id, previous);
-        if !closed.is_object() {
+        if closed.is_object() {
+            closed["closed"] = json!(true);
+            MatterFiles::new(&self.home)
+                .write_run_meta(id, previous, &closed.to_string())
+                .map_err(file_error)?;
+        } else if pending["request"]["legacyResume"] != true {
             return Err(MatterError::Rejected("contract_missing"));
         }
-        closed["closed"] = json!(true);
-        MatterFiles::new(&self.home)
-            .write_run_meta(id, previous, &closed.to_string())
-            .map_err(file_error)?;
         let detail = self.get(scope, id, &DetailPage::default())?;
         let pack = &pending["pack"];
         let receipt = json!({"ok":true,"deduped":false,"matterId":id,"runId":next,"sessionId":next,
@@ -395,26 +396,46 @@ impl MatterService {
                 &doc["pendingHandoff"],
             );
         }
-        let previous = match doc["pendingHandoff"]["request"]["previous"]
-            .as_str()
-            .or_else(|| doc["activeRunId"].as_str())
-            .map(str::to_owned)
-        {
-            Some(active) => Some(active),
-            None => self.read(turn.scope, |read| {
-                let run = read
-                    .ok_or(MatterStoreError::NotFound)?
-                    .runs(id, 0, 1, false)?
-                    .pop();
-                Ok(run.and_then(|run| run["sessionId"].as_str().map(str::to_owned)))
-            })?,
-        };
-        let Some(previous_id) = previous else {
+        let (previous_id, previous_run, live_runs) = self.read(turn.scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let live_runs = read.runs(id, 0, 100, true)?;
+            let previous_from_doc = doc["pendingHandoff"]["request"]["previous"]
+                .as_str()
+                .or_else(|| doc["activeRunId"].as_str())
+                .map(str::to_owned);
+            let all_runs = read.runs(id, 0, 100, false)?;
+            let (previous_id, previous_run) = match previous_from_doc {
+                Some(active) => {
+                    let matched = all_runs.into_iter().find(|run| {
+                        run["sessionId"].as_str() == Some(active.as_str())
+                            || run["runId"].as_str() == Some(active.as_str())
+                    });
+                    (Some(active), matched)
+                }
+                None => {
+                    let latest = all_runs.into_iter().next();
+                    let sid = latest
+                        .as_ref()
+                        .and_then(|run| run["sessionId"].as_str().map(str::to_owned));
+                    (sid, latest)
+                }
+            };
+            Ok((previous_id, previous_run, live_runs))
+        })?;
+        let Some(previous_id) = previous_id else {
             return Err(MatterError::Rejected("contract_missing"));
         };
-        let Some(plan) = supervisor.find_plan_by_session(turn.scope, &previous_id) else {
-            return Err(MatterError::Rejected("contract_missing"));
-        };
+        let lookup_session_id = previous_run
+            .as_ref()
+            .and_then(|run| run["sessionId"].as_str())
+            .unwrap_or(&previous_id);
+        let plan = supervisor
+            .find_plan_by_session(turn.scope, &previous_id)
+            .or_else(|| {
+                (lookup_session_id != previous_id)
+                    .then(|| supervisor.find_plan_by_session(turn.scope, lookup_session_id))
+                    .flatten()
+            });
         let meta = self.meta(id, &previous_id);
         let previous_unknown = self.read(turn.scope, |read| {
             let Some(read) = read else {
@@ -424,14 +445,55 @@ impl MatterService {
                 .iter()
                 .any(|run| run["state"] == "unknown"))
         })?;
-        if meta["unknownOutcome"] == true
-            || previous_unknown
-            || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
-            || plan["status"] == "awaiting_outcome"
-            || plan["runner"]["status"] == "awaiting_outcome"
-            || plan["delegationOrigin"]["phase"] == "awaiting_outcome"
-        {
+        let any_unknown = live_runs
+            .iter()
+            .any(|run| run["state"] == "unknown" || run["hostStatus"] == "awaiting_outcome");
+        let plan_unknown = plan.as_ref().is_some_and(|plan| {
+            plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
+                || plan["status"] == "awaiting_outcome"
+                || plan["runner"]["status"] == "awaiting_outcome"
+                || plan["delegationOrigin"]["phase"] == "awaiting_outcome"
+        });
+        if meta["unknownOutcome"] == true || previous_unknown || plan_unknown {
             return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+        }
+        let raw_contract = self.store.read(turn.scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .execution_contract(&previous_id)
+        })?;
+        let legacy_contract_missing = match &raw_contract {
+            None => true,
+            Some(Value::Object(map)) if map.is_empty() => true,
+            Some(_) => false,
+        };
+        if (plan.is_none() || legacy_contract_missing) && any_unknown {
+            return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+        }
+        let settled_without_live = previous_run
+            .as_ref()
+            .is_some_and(|run| run["state"] == "settled" && run["endedAt"].is_string())
+            && live_runs.is_empty()
+            && (doc["activeRunId"].is_null()
+                || previous_run.as_ref().is_some_and(|run| {
+                    doc["activeRunId"] == run["runId"] || doc["activeRunId"] == run["sessionId"]
+                }));
+        let plan_settled_ok = plan.as_ref().is_none_or(|p| {
+            matches!(
+                crate::supervisor::derive_session_status(p).as_str(),
+                "completed"
+                    | "result_ready"
+                    | "cancelled"
+                    | "failed"
+                    | "interrupted"
+                    | "superseded"
+            )
+        });
+        if plan.is_none() && !settled_without_live {
+            return Err(MatterError::Rejected(if !live_runs.is_empty() {
+                "HANDOFF_BLOCKED_ACTIVE_RUN"
+            } else {
+                "contract_missing"
+            }));
         }
         require_active(&doc)?;
         let mut pack = json!({
@@ -439,6 +501,19 @@ impl MatterService {
             "report": self.artifact(turn.scope, id, "report"),
             "diff": self.artifact(turn.scope, id, "diff"),
         });
+        if pack["spec"].is_null() && legacy_contract_missing && settled_without_live {
+            let written_spec =
+                crate::matter::spec_files::publish_spec(&self.home, turn.scope, &doc, brief)?;
+            self.register(
+                turn.scope,
+                id,
+                "spec",
+                "matter",
+                doc["briefRevision"].as_i64().unwrap_or(1),
+                &written_spec,
+            )?;
+            pack["spec"] = pointer("spec", &written_spec);
+        }
         let encoded = serde_json::to_string(&pack).map_err(|_| invalid())?;
         if encoded.len() > HANDOFF_PACK_LIMIT {
             return Err(MatterError::ArtifactTooLarge {
@@ -454,15 +529,95 @@ impl MatterService {
             pack["spec"]["sha256"].as_str().ok_or_else(invalid)?,
             None,
         );
-        let mut parent: ExecutionContract = serde_json::from_value(
-            self.store
-                .read(turn.scope, |read| {
-                    read.ok_or(MatterStoreError::NotFound)?
-                        .execution_contract(&previous_id)
-                })?
-                .ok_or(MatterError::Rejected("contract_missing"))?,
-        )
-        .map_err(|_| invalid())?;
+        let (mut parent, legacy_resume, legacy_reference) = if !legacy_contract_missing {
+            let mut parent: ExecutionContract = serde_json::from_value(
+                raw_contract.ok_or(MatterError::Rejected("contract_missing"))?,
+            )
+            .map_err(|_| invalid())?;
+            parent.delivery_contract = Some(parent.delivery());
+            (parent, false, None)
+        } else {
+            if !settled_without_live || !plan_settled_ok {
+                return Err(MatterError::Rejected("contract_missing"));
+            }
+            let prev_run = previous_run
+                .as_ref()
+                .ok_or(MatterError::Rejected("contract_missing"))?;
+            let legacy_read_only = prev_run["executionMode"].as_str() != Some("write");
+            let legacy_delivery: DeliveryContract = prev_run["deliveryContract"]
+                .as_str()
+                .and_then(|s| serde_json::from_value(json!(s)).ok())
+                .unwrap_or(if legacy_read_only {
+                    DeliveryContract::ResearchReport
+                } else {
+                    DeliveryContract::CodePatch
+                });
+            let force_read_only = args
+                .get("narrow")
+                .and_then(|n| n["force_read_only"].as_bool())
+                .unwrap_or(false);
+            if legacy_read_only {
+                let mut parent =
+                    ExecutionContract::root(true, "none", &format!("legacy-resume:{operation}"))?;
+                parent.delivery_contract = Some(legacy_delivery);
+                (parent, true, None)
+            } else if force_read_only {
+                let mut parent =
+                    ExecutionContract::root(false, "none", &format!("legacy-resume:{operation}"))?;
+                parent.delivery_contract = Some(DeliveryContract::ResearchReport);
+                (parent, true, None)
+            } else {
+                let policy = crate::verifier::delegated_access(&self.home, turn.scope)
+                    .map_err(MatterError::RuntimeRejected)?
+                    .snapshot()
+                    .map_err(|_| MatterError::Rejected("permission_unavailable"))?;
+                if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
+                    return Err(MatterError::Rejected("write_not_authorized"));
+                }
+                let hint_repo = prev_run["deliveryBinding"]["repoKey"]
+                    .as_str()
+                    .or_else(|| {
+                        plan.as_ref()
+                            .and_then(|p| p["deliveryBinding"]["repoKey"].as_str())
+                    })
+                    .filter(|v| !v.is_empty());
+                let hint_base = prev_run["deliveryBinding"]["baseRef"]
+                    .as_str()
+                    .or_else(|| {
+                        plan.as_ref()
+                            .and_then(|p| p["deliveryBinding"]["baseRef"].as_str())
+                    })
+                    .filter(|v| !v.is_empty());
+                let repo = supervisor
+                    .admit_matter_dispatch(
+                        (turn.scope, turn.workspace),
+                        "worktree",
+                        false,
+                        (hint_repo, hint_base),
+                        runtime_spec.as_ref(),
+                    )
+                    .map_err(MatterError::RuntimeRejected)?
+                    .ok_or(MatterError::Rejected("needs-target"))?;
+                let reference = crate::git_baselines::resolve_dispatch_base(
+                    &self.home,
+                    turn.scope,
+                    Some(&repo),
+                    hint_base,
+                );
+                let base =
+                    crate::worktree::baseline(&turn.workspace.join(&repo), reference.as_deref())
+                        .map_err(MatterError::Rejected)?;
+                let mut parent = ExecutionContract::root(
+                    false,
+                    "worktree",
+                    &format!("legacy-resume:{operation}"),
+                )?;
+                parent.delivery_contract = Some(legacy_delivery);
+                parent.target_repo = Some(repo);
+                parent.base_ref = Some(base);
+                (parent, true, reference)
+            }
+        };
         parent.delivery_contract = Some(parent.delivery());
         if !upgrade
             && args
@@ -496,10 +651,17 @@ impl MatterService {
             };
             (
                 build_contract(Some(&parent), request, turn.holds_lease)?,
-                plan["deliveryBinding"]["baseRef"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned),
+                legacy_reference.or_else(|| {
+                    plan.as_ref()
+                        .and_then(|p| p["deliveryBinding"]["baseRef"].as_str())
+                        .or_else(|| {
+                            previous_run
+                                .as_ref()
+                                .and_then(|r| r["deliveryBinding"]["baseRef"].as_str())
+                        })
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                }),
             )
         };
         if !owner
@@ -534,9 +696,25 @@ impl MatterService {
             read.ok_or(MatterStoreError::NotFound)?
                 .handoff_lease_fence(id, &previous_id)
         })?;
-        let request = json!({"args":payload,"lease":lease,"activeRunId":doc["activeRunId"],"previous":previous_id,"anchors":turn.anchors,"conversation":turn.conversation_id,
-            "ownerApproved":owner,"briefRevision":doc["briefRevision"],"epoch":plan["delegationOrigin"]["followUpEpoch"],
+        let previous_epoch = plan
+            .as_ref()
+            .and_then(|p| p["delegationOrigin"]["followUpEpoch"].as_u64())
+            .or_else(|| {
+                previous_run
+                    .as_ref()
+                    .and_then(|r| r["followUpEpoch"].as_u64())
+            })
+            .unwrap_or_default();
+        let epoch_value = plan
+            .as_ref()
+            .map(|p| p["delegationOrigin"]["followUpEpoch"].clone())
+            .unwrap_or_else(|| json!(previous_epoch));
+        let mut request = json!({"args":payload,"lease":lease,"activeRunId":doc["activeRunId"],"previous":previous_id,"anchors":turn.anchors,"conversation":turn.conversation_id,
+            "ownerApproved":owner,"briefRevision":doc["briefRevision"],"epoch":epoch_value,
             "contractDigest":crate::sha256_json(&json!(c))});
+        if legacy_resume {
+            request["legacyResume"] = json!(true);
+        }
         let pending = &doc["pendingHandoff"];
         if pending.is_object() && pending["request"] != request {
             return Err(MatterError::Rejected("handoff_conflict"));
@@ -581,14 +759,14 @@ impl MatterService {
                     && (tx.handoff_lease_fence(id, &previous_id)? != lease
                         || latest["activeRunId"] != doc["activeRunId"]
                         || latest["briefRevision"] != doc["briefRevision"]
+                        || ((legacy_resume || plan.is_none())
+                            && !tx.runs(id, 0, 100, true)?.is_empty())
                         || Self::live_runs_for_session(tx, id, &previous_id)?
                             .iter()
                             .any(|r| {
                                 r["state"] == "unknown"
                                     || r["followUpEpoch"].as_u64().unwrap_or_default()
-                                        > plan["delegationOrigin"]["followUpEpoch"]
-                                            .as_u64()
-                                            .unwrap_or_default()
+                                        > previous_epoch
                             }))
                 {
                     return Err(MatterError::Rejected("handoff_changed"));
@@ -640,37 +818,59 @@ impl MatterService {
         } else {
             preflight()?;
         }
-        let status = crate::supervisor::derive_session_status(&plan);
-        let completed = status == "result_ready"
-            && self.read(turn.scope, |read| {
-                let origin = &plan["delegationOrigin"];
-                let row = read.ok_or(MatterStoreError::NotFound)?.run(
-                    id,
-                    origin["sessionId"].as_str().ok_or_else(invalid)?,
-                    origin["followUpEpoch"].as_u64().ok_or_else(invalid)?,
-                )?;
-                Ok(row["state"] == "settled"
-                    && row["resultId"].is_string()
-                    && row["runId"] == plan["checkpointRun"]
-                    && row["executionOutcome"] == "completed")
-            })?;
-        if !completed && !matches!(status.as_str(), "cancelled" | "failed" | "superseded") {
-            let stopped = supervisor
-                .cancel_session_by_agent(turn.scope, &previous_id, "matter handoff", true)
+        if let Some(plan) = plan.as_ref() {
+            let status = crate::supervisor::derive_session_status(plan);
+            let completed = status == "result_ready"
+                && self.read(turn.scope, |read| {
+                    let origin = &plan["delegationOrigin"];
+                    let row = read.ok_or(MatterStoreError::NotFound)?.run(
+                        id,
+                        origin["sessionId"].as_str().ok_or_else(invalid)?,
+                        origin["followUpEpoch"].as_u64().ok_or_else(invalid)?,
+                    )?;
+                    Ok(row["state"] == "settled"
+                        && row["resultId"].is_string()
+                        && row["runId"] == plan["checkpointRun"]
+                        && row["executionOutcome"] == "completed")
+                })?;
+            if !completed && !matches!(status.as_str(), "cancelled" | "failed" | "superseded") {
+                let stopped = supervisor
+                    .cancel_session_by_agent(turn.scope, &previous_id, "matter handoff", true)
+                    .map_err(MatterError::RuntimeRejected)?;
+                if !matches!(
+                    stopped.status.as_str(),
+                    "cancelled" | "failed" | "interrupted" | "superseded"
+                ) {
+                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
+                }
+            }
+            let stopped_plan = supervisor
+                .find_plan_by_session(turn.scope, &previous_id)
+                .or_else(|| {
+                    (lookup_session_id != previous_id)
+                        .then(|| supervisor.find_plan_by_session(turn.scope, lookup_session_id))
+                        .flatten()
+                })
+                .ok_or(MatterStoreError::NotFound)?;
+            supervisor
+                .guard_handoff_plan(&stopped_plan)
                 .map_err(MatterError::RuntimeRejected)?;
-            if !matches!(
-                stopped.status.as_str(),
-                "cancelled" | "failed" | "interrupted" | "superseded"
-            ) {
+        } else {
+            let current_live = self.read(turn.scope, |read| {
+                Ok(read
+                    .ok_or(MatterStoreError::NotFound)?
+                    .runs(id, 0, 100, true)?)
+            })?;
+            if current_live
+                .iter()
+                .any(|run| run["state"] == "unknown" || run["hostStatus"] == "awaiting_outcome")
+            {
+                return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+            }
+            if !current_live.is_empty() {
                 return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
             }
         }
-        let stopped_plan = supervisor
-            .find_plan_by_session(turn.scope, &previous_id)
-            .ok_or(MatterStoreError::NotFound)?;
-        supervisor
-            .guard_handoff_plan(&stopped_plan)
-            .map_err(MatterError::RuntimeRejected)?;
         checkpoint("stopped")?;
         let existing = supervisor
             .workspace_matter_plans(turn.scope)
@@ -769,7 +969,7 @@ impl MatterService {
             activation: Some(Activation {
                 fingerprint: &fingerprint,
                 pack: &pack,
-                new_root: upgrade,
+                new_root: upgrade || legacy_resume,
             }),
             contract: &contract,
             scope: turn.scope,

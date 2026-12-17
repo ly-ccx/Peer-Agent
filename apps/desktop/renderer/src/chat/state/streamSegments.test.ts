@@ -16,6 +16,7 @@ import {
   migrateToSegments,
   parseSerializedToolSegments,
   markDanglingToolCallsInterrupted,
+  normalizeToolCallResultForDesktop,
 } from './streamSegments.ts';
 import type { ContentSegment } from './types.ts';
 
@@ -519,5 +520,37 @@ describe('markDanglingToolCallsInterrupted', () => {
     assert.equal(toolOf(out, 0).result, 'X');
     assert.equal(toolOf(out, 1).result, 'ok');
     assert.equal(toolOf(out, 2).result, 'X');
+  });
+});
+
+describe('normalizeToolCallResultForDesktop', () => {
+  it('recognizes local.search.aggregate for offloaded ref and error envelopes', () => {
+    const offloaded = normalizeToolCallResultForDesktop({
+      capabilityId: 'local.search.aggregate',
+      status: 'success',
+      output: {
+        kind: 'local_tool_result_ref',
+        preview: '{"status":"success","totalUniqueMatches":4}',
+        truncated: true,
+      },
+      outputPreview: { kind: 'json' },
+    });
+    assert.ok(offloaded);
+    const parsedOffloaded = JSON.parse(offloaded);
+    assert.equal(parsedOffloaded.kind, 'local_tool_result_ref');
+    assert.equal(parsedOffloaded.envelopeStatus, 'success');
+
+    const denied = normalizeToolCallResultForDesktop({
+      capabilityId: 'local.search.aggregate',
+      status: 'denied',
+      error: { message: 'policy_blocked' },
+      outputPreview: { kind: 'json' },
+    });
+    assert.ok(denied);
+    assert.deepEqual(JSON.parse(denied), {
+      status: 'blocked',
+      reason: 'policy_blocked',
+      errorMessage: 'policy_blocked',
+    });
   });
 });

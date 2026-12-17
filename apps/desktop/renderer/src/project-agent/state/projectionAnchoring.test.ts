@@ -245,3 +245,68 @@ test('projectionStatusLabel maps semantic codes cleanly without duplicating #N t
     'Delivered',
   );
 });
+
+test('filterRowsForProjection drops empty system_card notice shells even without a projection snapshot', () => {
+  const rows: BotConversationViewRow[] = [
+    userRow({ id: 'u-1', inputId: 'in-1' }),
+    {
+      // Persisted seq 17482 style internal activity/notice decoded as empty system_card
+      type: 'message',
+      message: makeMessage({
+        id: 'notice-17482',
+        kind: 'system_card',
+        role: 'assistant',
+        content: '',
+        cards: [],
+      }),
+    },
+    {
+      // Actionless answered decision_gate shell with empty content
+      type: 'message',
+      message: makeMessage({
+        id: 'gate-answered-shell',
+        kind: 'system_card',
+        role: 'assistant',
+        content: '   ',
+        cards: [{ cardId: 'gate-answered-shell', kind: 'decision_gate', content: '', actions: [] }],
+      }),
+    },
+    {
+      // Real visible system_card with content must be preserved
+      type: 'message',
+      message: makeMessage({
+        id: 'real-notice',
+        kind: 'system_card',
+        role: 'assistant',
+        content: '本机模型配置暂被占用，消息已保存。',
+        cards: [],
+      }),
+    },
+    {
+      // Real actionable decision_gate must be preserved
+      type: 'message',
+      message: makeMessage({
+        id: 'real-gate',
+        kind: 'system_card',
+        role: 'assistant',
+        content: '',
+        cards: [{
+          cardId: 'real-gate',
+          kind: 'decision_gate',
+          content: '',
+          actions: [{ id: 'open_matter', payload: { workspaceId: 'ws-1', matterId: 'm-1', gateId: 'g-1' } }],
+        }],
+      }),
+    },
+  ];
+  const withoutSnapshot = filterRowsForProjection(rows, undefined);
+  assert.deepEqual(
+    withoutSnapshot.map(r => (r.type === 'message' ? r.message.id : '')),
+    ['u-1', 'real-notice', 'real-gate'],
+  );
+  const withSnapshot = filterRowsForProjection(rows, makeSnapshot({}));
+  assert.deepEqual(
+    withSnapshot.map(r => (r.type === 'message' ? r.message.id : '')),
+    ['u-1', 'real-notice', 'real-gate'],
+  );
+});

@@ -248,8 +248,10 @@ impl MatterWrite<'_> {
             .map_err(|_| E::Unavailable)?;
         // A leased turn still owns the old result. An unknown turn must be
         // reconciled, never hidden behind a replacement.
-        if self.db.prepare("SELECT 1 FROM worker_mailbox WHERE matter_id=?1 AND run_id=?2 AND state IN ('leased','unknown')
-             UNION ALL SELECT 1 FROM gate_continuation WHERE matter_id=?1 AND run_id=?2 AND state IN ('leased','unknown')")?.exists(params![matter,previous])? {
+        if self.db.prepare("SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND state IN ('leased','unknown')
+             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))
+             UNION ALL SELECT 1 FROM gate_continuation WHERE matter_id=?2 AND state IN ('leased','unknown')
+             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))")?.exists(params![self.scope,matter,previous])? {
             return Err(E::OperationConflict)
         }
         if self.db.execute("UPDATE matters SET active_run_id=?4 WHERE scope=?1 AND matter_id=?2
@@ -258,15 +260,18 @@ impl MatterWrite<'_> {
                JOIN matter_successors s ON s.scope=p.scope AND s.operation=p.operation_id
                WHERE p.scope=?1 AND p.matter_id=?2 AND p.operation_id=?3 AND p.run_id=?4 AND p.state='committed'
                AND n.state='reserved' AND n.brief_revision=matters.brief_revision AND s.previous=?5 AND s.successor=?4 AND s.phase='activated')
-            AND NOT EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=?1 AND r.matter_id=?2 AND r.session_id=?5 AND r.state!='settled')",
+            AND NOT EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=?1 AND r.matter_id=?2 AND (r.session_id=?5 OR r.run_id=?5) AND r.state!='settled')",
             params![self.scope,matter,operation,next,previous])?!=1{return Err(E::OperationConflict)}
         if self.db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1
-             WHERE matter_id=? AND run_id=? AND kind='settled' AND state='pending' AND lease_generation=0",params![matter,previous])?==1 {
+             WHERE matter_id=?2 AND kind='settled' AND state='pending' AND lease_generation=0
+             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))",params![self.scope,matter,previous])?==1 {
             if self.db.execute("UPDATE matter_results SET finalization_status='superseded',version=version+1
-               WHERE workspace_id=? AND matter_id=? AND run_id=? AND finalization_status='pending'",params![self.scope,matter,previous])?!=1{
+               WHERE workspace_id=?1 AND matter_id=?2 AND finalization_status='pending'
+               AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))",params![self.scope,matter,previous])?!=1{
                 return Err(E::OperationConflict)
             }
-        }else if self.db.prepare("SELECT 1 FROM worker_mailbox WHERE matter_id=? AND run_id=? AND kind='settled' AND state='pending'")?.exists(params![matter,previous])?{
+        }else if self.db.prepare("SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND kind='settled' AND state='pending'
+             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))")?.exists(params![self.scope,matter,previous])?{
             return Err(E::OperationConflict)
         }
         Ok(())

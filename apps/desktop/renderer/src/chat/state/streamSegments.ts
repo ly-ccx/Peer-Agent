@@ -574,6 +574,7 @@ export function normalizeToolCallResultForDesktop(
     if (output.kind === 'local_tool_result_ref' && typeof output.preview === 'string') {
       const isBatchSearch = toolName === 'batch_search'
         || rawResult.capabilityId === 'local.file.batch_search'
+        || rawResult.capabilityId === 'local.search.aggregate'
         || (output.preview.trimStart().startsWith('{') && output.preview.includes('"lanes"'));
       if (isBatchSearch) {
         return JSON.stringify({
@@ -587,7 +588,11 @@ export function normalizeToolCallResultForDesktop(
   }
 
   if (errorText) {
-    if (toolName === 'batch_search' || rawResult.capabilityId === 'local.file.batch_search') {
+    if (
+      toolName === 'batch_search'
+      || rawResult.capabilityId === 'local.file.batch_search'
+      || rawResult.capabilityId === 'local.search.aggregate'
+    ) {
       return JSON.stringify({
         status: rawResult.status === 'denied' ? 'blocked' : 'failed',
         reason: errorText,

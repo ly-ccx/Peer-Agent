@@ -1619,14 +1619,16 @@ impl BotDirectory {
             .map_err(|_| unavailable())?;
         #[cfg(test)]
         interleave_read();
-        let messages = page
-            .messages
-            .into_iter()
-            .map(|m| {
-                crate::vnext::conversation::message(w, m)
-                    .ok_or_else(|| ProjectError::code("INCOMPATIBLE_PROJECTION"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut messages = Vec::with_capacity(page.messages.len());
+        for m in page.messages {
+            match crate::vnext::conversation::decode(w, m) {
+                crate::vnext::conversation::Decoded::Message(msg) => messages.push(msg),
+                crate::vnext::conversation::Decoded::Skip => {}
+                crate::vnext::conversation::Decoded::Unsupported => {
+                    return Err(ProjectError::code("INCOMPATIBLE_PROJECTION"));
+                }
+            }
+        }
         Ok(LogicalSummary {
             logical: Some(l),
             runtime: head.runtime.map(|f| f.binding),
@@ -2030,8 +2032,13 @@ impl BotDirectory {
                     let mut more = false;
                     while let Some(row) = tx.previous_raw().map_err(|_| missing())? {
                         let seq = row["seq"].as_u64().ok_or_else(missing)?;
-                        let m = crate::vnext::conversation::message(workspace_id, row)
-                            .ok_or_else(missing)?;
+                        let m = match crate::vnext::conversation::decode(workspace_id, row) {
+                            crate::vnext::conversation::Decoded::Message(m) => m,
+                            crate::vnext::conversation::Decoded::Skip => continue,
+                            crate::vnext::conversation::Decoded::Unsupported => {
+                                return Err(missing());
+                            }
+                        };
                         if is_visible_bot_message(&m)
                             && let Some(item) = project(&m)
                         {

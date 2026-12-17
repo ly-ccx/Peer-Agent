@@ -2006,3 +2006,293 @@ fn reconcile_runs_records_previous_state_and_host_status_on_real_transition() {
         assert_eq!(payload["hostStatus"], to);
     }
 }
+
+#[test]
+fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contract_and_preserves_fences()
+ {
+    use peer_protocol::LocalAccessLevel;
+    use rusqlite::params;
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+
+    let init_git = |root: &Path| {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+            &["commit", "--allow-empty", "-qm", "base"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    };
+
+    // Helper: create a fresh Matter and insert an exact `runs.sql`-migrated pre-ADR-161
+    // historical run (`contract_json = '{}'`, `contract_digest = sha256('{}')`, `active_run_id = NULL`,
+    // `status = 'in_progress'`, no goal-plan file, no `runs/<old>/meta.json`, optional spec artifact).
+    let setup_migrated_legacy = |mode: &str,
+                                 state: &str,
+                                 with_spec: bool|
+     -> (Fixture, String, String) {
+        let f = Fixture::new();
+        init_git(f.workspace.path());
+        let brief: Brief = serde_json::from_value(json!({
+            "title": "Migrated Legacy Matter #58",
+            "goal": "Resume migrated v9 task without losing governance.",
+            "doneMeans": "Deliver verified result on a new v10 run."
+        }))
+        .unwrap();
+        let created = f
+            .service
+            .create_user(&f.scope, "create-legacy-58", brief)
+            .unwrap();
+        let matter_id = created.receipt["matterId"].as_str().unwrap().to_owned();
+        let legacy_session = "legacy-v9-session-58".to_owned();
+        let legacy_run_id = format!(
+            "{:x}",
+            Sha256::digest(format!("legacy:{matter_id}:{legacy_session}").as_bytes())
+        );
+        let empty_digest = format!("{:x}", Sha256::digest(b"{}"));
+        let started_at = now_ms() - 60_000;
+        let ended_at: Option<i64> = (state == "settled").then(|| now_ms() - 30_000);
+        let isolation = if mode == "write" { "worktree" } else { "none" };
+        let delivery = if mode == "write" {
+            "code_patch"
+        } else {
+            "research_report"
+        };
+        let db_path = f.home.path().join("project-runtime/matters.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO matter_session_owners(scope,session_id,matter_id) VALUES(?1,?2,?3)",
+            params![f.scope, legacy_session, matter_id],
+        )
+        .unwrap();
+        conn.execute(
+                "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,started_at,ended_at)
+                 VALUES(?1,?2,?3,1,?4,0,1,?5,?6,?7,'{}',?8,?9,?10,?11)",
+                params![
+                    legacy_run_id,
+                    f.scope,
+                    matter_id,
+                    legacy_session,
+                    mode,
+                    isolation,
+                    delivery,
+                    empty_digest,
+                    state,
+                    started_at,
+                    ended_at
+                ],
+            )
+            .unwrap();
+        conn.execute(
+                "UPDATE matters
+                 SET status='in_progress', active_run_id=NULL,
+                     brief_json=json_set(brief_json, '$.status', 'in_progress', '$.activeRunId', null)
+                 WHERE scope=?1 AND matter_id=?2",
+                params![f.scope, matter_id],
+            )
+            .unwrap();
+        drop(conn);
+        if with_spec {
+            let doc = f
+                .service
+                .store
+                .read(&f.scope, |r| r.unwrap().get(&matter_id))
+                .unwrap();
+            let written = crate::matter::spec_files::publish_spec(
+                f.home.path(),
+                &f.scope,
+                &doc,
+                "Legacy spec body.",
+            )
+            .unwrap();
+            f.service
+                .register(&f.scope, &matter_id, "spec", "matter", 1, &written)
+                .unwrap();
+        }
+        (f, matter_id, legacy_session)
+    };
+
+    // Case 1 (Positive - write #58): migrated settled write run without contract_json, plan,
+    // meta.json, or spec artifact resumes into a real governed v10 worktree write run with an
+    // immutable v10 ExecutionContract; subsequent deliveryContract downgrade stays blocked.
+    {
+        let (f, matter_id, legacy_session) = setup_migrated_legacy("write", "settled", false);
+        let turn = f.retry_turn();
+        let handoff = json!({
+            "matterId": matter_id,
+            "operationId": "resume-legacy-58-write",
+            "brief": "Resume migrated #58 with a fresh governed v10 worktree write run."
+        });
+        let resumed = f
+            .service
+            .handoff_supervised(f.supervisor(), &turn, &handoff)
+            .expect("migrated settled write run should resume cleanly");
+        assert_eq!(resumed["ok"], true);
+        let next_run = resumed["runId"].as_str().unwrap().to_owned();
+        assert_ne!(next_run, legacy_session);
+
+        let contract = f
+            .service
+            .store
+            .read(&f.scope, |r| r.unwrap().execution_contract(&next_run))
+            .unwrap()
+            .expect("resumed run must persist a valid v10 ExecutionContract");
+        assert_eq!(contract["execution_mode"], "write");
+        assert_eq!(contract["read_only"], false);
+        assert_eq!(contract["isolation"], "worktree");
+        assert_eq!(contract["deliveryContract"], "code_patch");
+        assert!(contract["target_repo"].is_string());
+        assert!(contract["base_ref"].is_string());
+        assert!(
+            contract["grant_origin"]
+                .as_str()
+                .unwrap()
+                .starts_with("dispatch:")
+        );
+
+        // Replay returns deduped receipt.
+        let replay = f
+            .service
+            .handoff_supervised(f.supervisor(), &turn, &handoff)
+            .unwrap();
+        assert_eq!(replay["deduped"], true);
+        assert_eq!(replay["runId"], next_run);
+
+        // Negative 2: once a real v10 ExecutionContract exists, downgrading deliveryContract is blocked.
+        let downgrade = f.service.handoff_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "matterId": matter_id,
+                "operationId": "downgrade-after-resume",
+                "brief": "Attempt to weaken frozen code_patch contract.",
+                "deliveryContract": "research_report"
+            }),
+        );
+        assert!(
+            matches!(
+                downgrade,
+                Err(MatterError::Rejected("delivery_contract_frozen"))
+            ),
+            "expected delivery_contract_frozen, got {downgrade:?}"
+        );
+    }
+
+    // Case 2 (Positive - read_only + Negative 3 - low-permission approval fence):
+    // Migrated settled read_only run stays read_only by default, rejects upgradeToWrite under
+    // RestrictedLocal / AskBeforeLocal, and allows plain read-only resume.
+    {
+        let (f, matter_id, _) = setup_migrated_legacy("read_only", "settled", true);
+        let turn = f.retry_turn();
+
+        // Low-permission fence: AskBeforeLocal & RestrictedLocal must reject upgradeToWrite.
+        for level in [
+            LocalAccessLevel::RestrictedLocal,
+            LocalAccessLevel::AskBeforeLocal,
+        ] {
+            let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
+            peer_store::PolicyStore::new(f.home.path())
+                .update_existing(&f.scope, policy.snapshot().unwrap().1, level, &now())
+                .unwrap();
+            let denied = f.service.handoff_supervised(
+                f.supervisor(),
+                &turn,
+                &json!({
+                    "matterId": matter_id,
+                    "operationId": format!("upgrade-denied-{level:?}"),
+                    "brief": "Try upgrading legacy read-only run under low permission.",
+                    "upgradeToWrite": {"targetRepo": "."}
+                }),
+            );
+            assert!(
+                matches!(
+                    denied,
+                    Err(MatterError::Rejected("independent_approval_required"))
+                ),
+                "expected independent_approval_required under {level:?}, got {denied:?}"
+            );
+        }
+
+        // Plain resume without upgradeToWrite preserves read_only_research / research_report.
+        let resumed_ro = f
+            .service
+            .handoff_supervised(
+                f.supervisor(),
+                &turn,
+                &json!({
+                    "matterId": matter_id,
+                    "operationId": "resume-legacy-readonly",
+                    "brief": "Continue read-only investigation on migrated matter."
+                }),
+            )
+            .expect("migrated settled read_only run should resume in read_only mode");
+        let ro_run = resumed_ro["runId"].as_str().unwrap();
+        let ro_contract = f
+            .service
+            .store
+            .read(&f.scope, |r| r.unwrap().execution_contract(ro_run))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ro_contract["read_only"], true);
+        assert_eq!(ro_contract["execution_mode"], "read_only_research");
+        assert_eq!(ro_contract["deliveryContract"], "research_report");
+    }
+
+    // Case 3 (Negative 3b): RestrictedLocal rejects resuming a migrated write run as write.
+    {
+        let (f, matter_id, _) = setup_migrated_legacy("write", "settled", true);
+        let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
+        peer_store::PolicyStore::new(f.home.path())
+            .update_existing(
+                &f.scope,
+                policy.snapshot().unwrap().1,
+                LocalAccessLevel::RestrictedLocal,
+                &now(),
+            )
+            .unwrap();
+        let refused = f.service.handoff_supervised(
+            f.supervisor(),
+            &f.retry_turn(),
+            &json!({
+                "matterId": matter_id,
+                "operationId": "resume-write-restricted",
+                "brief": "Must not resume write run under RestrictedLocal."
+            }),
+        );
+        assert!(
+            matches!(refused, Err(MatterError::Rejected("write_not_authorized"))),
+            "expected write_not_authorized, got {refused:?}"
+        );
+    }
+
+    // Case 4 (Negative 1): Unknown outcome (`effect_unknown`) on a migrated run with missing
+    // contract_json and missing plan MUST still be rejected with HANDOFF_BLOCKED_UNKNOWN_OUTCOME.
+    {
+        let (f, matter_id, _) = setup_migrated_legacy("write", "effect_unknown", true);
+        let refused = f.service.handoff_supervised(
+            f.supervisor(),
+            &f.retry_turn(),
+            &json!({
+                "matterId": matter_id,
+                "operationId": "resume-legacy-unknown",
+                "brief": "Must never bypass unknown outcome fence."
+            }),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"))
+            ),
+            "expected HANDOFF_BLOCKED_UNKNOWN_OUTCOME, got {refused:?}"
+        );
+    }
+}

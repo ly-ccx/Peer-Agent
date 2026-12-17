@@ -1,6 +1,6 @@
 import { useProjection } from '../state/useBotProjection';
 import { FailureCard, ProjectionRail, Receipt } from './ProjectionSurfaces';
-import { activeFailedAttempts, filterRowsForProjection, partitionAnchoredAttempts, selectBottomReceipts } from '../state/projectionAnchoring';
+import { activeFailedAttempts, filterRowsForProjection, isRenderableBotCard, partitionAnchoredAttempts, selectBottomReceipts } from '../state/projectionAnchoring';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
@@ -468,10 +468,17 @@ function SystemCard({
   readonly runtimeManifestId?: string | null;
   readonly i18n: I18nRuntime;
 }) {
-  const cards = message.cards.length > 0
-    ? message.cards
-    : [{ cardId: message.id, kind: 'system_card', content: message.content, actions: [] }];
-  const retired = isRetiredRecovery(cards);
+  const renderableCards = message.cards.filter(isRenderableBotCard);
+  const hasContent = message.content.trim().length > 0;
+  if (!welcome && !narration.length && !activity && !processRounds?.length && !hasContent && renderableCards.length === 0) {
+    return null;
+  }
+  const cards = renderableCards.length > 0
+    ? renderableCards
+    : hasContent
+      ? [{ cardId: message.id, kind: 'system_card', content: message.content, actions: [] }]
+      : [];
+  const retired = cards.length > 0 && isRetiredRecovery(cards);
   return (
     <div className={`bot-system${message.cards.some(card => card.handoff) ? ' bot-system-handoff' : ''}${welcome ? ' bot-system-welcome' : ''}${highlighted ? ' is-anchored' : ''}`} id={`bot-msg-${message.id}`}>
       {welcome ? <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}

@@ -79,6 +79,77 @@ function parseMaybeJson(value: unknown): unknown {
   return undefined;
 }
 
+function extractErrorText(record: Record<string, unknown> | undefined): string | undefined {
+  if (!record) return undefined;
+  if (typeof record.errorMessage === 'string' && record.errorMessage.trim()) {
+    return record.errorMessage.trim();
+  }
+  if (typeof record.reason === 'string' && record.reason.trim()) {
+    return record.reason.trim();
+  }
+  if (typeof record.error === 'string' && record.error.trim()) {
+    return record.error.trim();
+  }
+  if (isRecord(record.error)) {
+    const message = typeof record.error.message === 'string' ? record.error.message.trim() : '';
+    const code = typeof record.error.code === 'string' ? record.error.code.trim() : '';
+    if (message) return message;
+    if (code) return code;
+  }
+  return undefined;
+}
+
+/**
+ * 解码截断 JSON 中某个字符串字段的部分原始值（例如外层流截断后的 `"preview":"{\"status\":...`）。
+ */
+function extractPartialJsonStringField(raw: string, fieldName: string): string | undefined {
+  const keyMatch = new RegExp(`"${fieldName}"\\s*:\\s*"`).exec(raw);
+  if (!keyMatch) return undefined;
+  let i = keyMatch.index + keyMatch[0].length;
+  let out = '';
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"') break;
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) break;
+      const next = raw[i + 1];
+      if (next === '"' || next === '\\' || next === '/') {
+        out += next;
+        i += 2;
+      } else if (next === 'n') {
+        out += '\n';
+        i += 2;
+      } else if (next === 'r') {
+        out += '\r';
+        i += 2;
+      } else if (next === 't') {
+        out += '\t';
+        i += 2;
+      } else if (next === 'b') {
+        out += '\b';
+        i += 2;
+      } else if (next === 'f') {
+        out += '\f';
+        i += 2;
+      } else if (next === 'u' && i + 5 < raw.length) {
+        const hex = raw.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 6;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * 从 Rust `local_tool_result_ref.preview` 截断的 JSON 头部中无回溯恢复
  * 顶层 status、已完整的 lanes 对象以及（若存在）aggregated.totalUniqueMatches。
@@ -90,7 +161,7 @@ function extractTruncatedBatchSearchPreview(
   const full = parseMaybeJson(preview);
   if (isRecord(full)) return full;
 
-  const statusMatch = preview.match(/"status"\s*:\s*"(success|partial|failed|cancelled|blocked|completed)"/);
+  const statusMatch = preview.match(/"status"\s*:\s*"(success|partial|failed|cancelled|blocked|denied|completed)"/);
   const status = statusMatch?.[1]
     ?? (typeof envelopeStatus === 'string' && envelopeStatus ? envelopeStatus : 'success');
 
@@ -151,6 +222,37 @@ function extractTruncatedBatchSearchPreview(
   };
 }
 
+/**
+ * 从被流式截断（例如 `format_tool_result_for_stream` 追加 `… [truncated at ...]`）
+ * 的已结算非空工具回执字符串中尽可能恢复结构化分路与终态。
+ */
+function extractTruncatedStreamResult(raw: string): Record<string, unknown> {
+  const outerStatusMatch = raw.match(/"status"\s*:\s*"(success|partial|failed|cancelled|blocked|denied|completed)"/);
+  const outerStatus = outerStatusMatch?.[1];
+  const nestedPreview = extractPartialJsonStringField(raw, 'preview');
+  if (nestedPreview && (nestedPreview.includes('"lanes"') || nestedPreview.includes('"status"'))) {
+    const recovered = extractTruncatedBatchSearchPreview(nestedPreview, outerStatus);
+    if (outerStatus === 'denied') return { ...recovered, status: 'blocked' };
+    return recovered;
+  }
+  const outputIndex = raw.indexOf('"output"');
+  if (outputIndex >= 0) {
+    const braceStart = raw.indexOf('{', outputIndex);
+    if (braceStart >= 0) {
+      const recovered = extractTruncatedBatchSearchPreview(raw.slice(braceStart), outerStatus);
+      if (outerStatus === 'denied') return { ...recovered, status: 'blocked' };
+      return recovered;
+    }
+  }
+  if (raw.trimStart().startsWith('{') && (raw.includes('"lanes"') || outerStatus)) {
+    const recovered = extractTruncatedBatchSearchPreview(raw, outerStatus);
+    if (outerStatus === 'denied') return { ...recovered, status: 'blocked' };
+    return recovered;
+  }
+  // 任何已收到非空 result 回执的异常文本都属于已结算终态，绝不能退回「检索中…」。
+  return { status: 'failed', reason: raw.trim().slice(0, 200) };
+}
+
 function normalizeAggregate(raw: unknown): BatchSearchAggregateView | undefined {
   if (!isRecord(raw)) return undefined;
   const matchesRaw = Array.isArray(raw.matches) ? raw.matches : [];
@@ -193,18 +295,78 @@ export function buildBatchSearchView(
     order.push(laneId);
   });
 
+  const hasSettledResult =
+    result !== undefined
+    && result !== null
+    && !(typeof result === 'string' && result.trim().length === 0);
   const parsed = parseMaybeJson(result);
   const resultRecord = isRecord(parsed) ? parsed : undefined;
 
-  // 后端会把聚合 Provider 结果包裹成：
-  // 1) local_capability_result_ref：{ kind, tool, status: 'completed', outputPreview: { status, lanes, aggregated } }
-  // 2) Rust local_tool_result_ref（大结果卸载）：{ kind: 'local_tool_result_ref', preview: '{"status":"success","lanes":[...<truncated>' }
-  // 此处统一解包，同时兼容历史「裸结构」（直接是 { status, lanes, aggregated }）。
-  const innerRecord = (() => {
-    if (!resultRecord) return undefined;
-    if (isRecord(resultRecord.outputPreview)) return resultRecord.outputPreview;
+  // 后端会把聚合 Provider 结果包裹成多种形态：
+  // 1) Rust 实时流外层工具包络：{ toolCallId, capabilityId: 'local.search.aggregate', status, output, outputPreview: { kind: 'json' }, error? }
+  // 2) Rust 大结果卸载引用：{ kind: 'local_tool_result_ref', preview: '{"status":"success","lanes":[...<truncated>' }
+  // 3) 旧版能力结果包裹：{ kind: 'local_capability_result_ref', tool, status: 'completed', outputPreview: { status, lanes, aggregated } }
+  // 4) 流式截断 JSON 字符串：format_tool_result_for_stream 截断后追加 `… [truncated at ...]`
+  // 5) 历史裸结构：{ status, lanes, aggregated }
+  const innerRecord = ((): Record<string, unknown> | undefined => {
+    if (!resultRecord) {
+      if (typeof result === 'string' && result.trim().length > 0) {
+        return extractTruncatedStreamResult(result);
+      }
+      return undefined;
+    }
+    const outerStatus = typeof resultRecord.status === 'string' ? resultRecord.status : undefined;
+    const outerError = extractErrorText(resultRecord);
+    const mergeOuterError = (payload: Record<string, unknown>): Record<string, unknown> => {
+      if (outerStatus === 'denied') {
+        return {
+          ...payload,
+          status: 'blocked',
+          ...(outerError && !payload.errorMessage ? { errorMessage: outerError } : {}),
+          ...(outerError && !payload.reason ? { reason: outerError } : {}),
+        };
+      }
+      const allFailed = outerStatus === 'failed'
+        && (payload.completedCount === 0 || payload.status === 'failed' || !payload.status);
+      if (allFailed || (outerStatus === 'failed' && outerError)) {
+        return {
+          ...payload,
+          ...(allFailed ? { status: 'failed' } : {}),
+          ...(outerError && !payload.errorMessage ? { errorMessage: outerError } : {}),
+          ...(outerError && !payload.reason ? { reason: outerError } : {}),
+        };
+      }
+      return payload;
+    };
+
+    if (isRecord(resultRecord.output)) {
+      const output = resultRecord.output;
+      if (output.kind === 'local_tool_result_ref' && typeof output.preview === 'string') {
+        return mergeOuterError(extractTruncatedBatchSearchPreview(output.preview, outerStatus));
+      }
+      if (Array.isArray(output.lanes) || typeof output.status === 'string') {
+        return mergeOuterError(output);
+      }
+    }
+    // 仅当 outputPreview 本身承载了真实 lanes 或 status 时才解包，
+    // 绝不命中 Rust 外层包络的元数据壳 `{ kind: 'json' }`。
+    if (
+      isRecord(resultRecord.outputPreview)
+      && (Array.isArray(resultRecord.outputPreview.lanes) || typeof resultRecord.outputPreview.status === 'string')
+    ) {
+      return resultRecord.outputPreview;
+    }
     if (resultRecord.kind === 'local_tool_result_ref' && typeof resultRecord.preview === 'string') {
-      return extractTruncatedBatchSearchPreview(resultRecord.preview, resultRecord.envelopeStatus);
+      return mergeOuterError(
+        extractTruncatedBatchSearchPreview(resultRecord.preview, resultRecord.envelopeStatus ?? outerStatus),
+      );
+    }
+    if (outerStatus === 'denied' || outerStatus === 'blocked' || outerStatus === 'failed' || outerError) {
+      return {
+        ...resultRecord,
+        status: outerStatus === 'denied' || outerStatus === 'blocked' ? 'blocked' : 'failed',
+        ...(outerError ? { errorMessage: outerError, reason: outerError } : {}),
+      };
     }
     return resultRecord;
   })();
@@ -212,10 +374,11 @@ export function buildBatchSearchView(
   // blocked / 无结果（运行中）处理。
   const status = ((): BatchSearchView['status'] => {
     const s = innerRecord?.status;
-    if (s === 'blocked') return 'blocked';
+    if (s === 'blocked' || s === 'denied') return 'blocked';
     // 后端能力包裹层用 'completed' 表达成功终态，归一为视图的 'success'。
     if (s === 'completed') return 'success';
     if (s === 'success' || s === 'partial' || s === 'failed' || s === 'cancelled') return s;
+    if (hasSettledResult) return 'failed';
     return 'running';
   })();
 
