@@ -167,6 +167,18 @@ impl SnapshotSource {
             .ok_or(Error::Unknown)
     }
 }
+fn explicit_time(m: &Value) -> Option<i64> {
+    let parse = |v: &Value| {
+        chrono::DateTime::parse_from_rfc3339(v.as_str()?)
+            .ok()
+            .map(|t| t.timestamp_millis())
+    };
+    m["message_created_at_utc_ms"]
+        .as_i64()
+        .or_else(|| parse(&m["createdAt"]))
+        .or_else(|| m["timestamp"].as_i64())
+        .or_else(|| parse(&m["timestamp"]))
+}
 fn stage(
     db: &Connection,
     logical: &str,
@@ -176,18 +188,35 @@ fn stage(
 ) -> Result<()> {
     let mut insert = db.prepare_cached("INSERT INTO history VALUES(?,?,?,?,?,?,?,?)")?;
     let mut prev = None;
-    for (index, line) in BufReader::new(File::open(path)?).lines().enumerate() {
+    let mut previous_time = None;
+    let lines = || Ok::<_, Error>(BufReader::new(File::open(path)?).lines());
+    for (index, line) in lines()?.enumerate() {
         let line = line?;
         let m: Value = serde_json::from_str(&line)?;
-        let time = m["message_created_at_utc_ms"]
-            .as_i64()
-            .or_else(|| {
-                m["createdAt"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.timestamp_millis())
-            })
-            .ok_or(Error::Unknown)?;
+        let time = if let Some(t) = explicit_time(&m) {
+            t
+        } else {
+            if ["message_created_at_utc_ms", "createdAt", "timestamp"]
+                .iter()
+                .any(|k| m.get(k).is_some())
+                || !(matches!(m["kind"].as_str(), Some("direct_tool_step" | "system_card"))
+                    || m["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("lifecycle-")))
+            {
+                return Err(Error::Unknown);
+            }
+            if previous_time.is_none() {
+                for next in lines()? {
+                    previous_time = explicit_time(&serde_json::from_str(&next?)?);
+                    if previous_time.is_some() {
+                        break;
+                    }
+                }
+            }
+            previous_time.ok_or(Error::Unknown)?
+        };
+        previous_time = Some(time);
         let ordinal = m
             .get("original_ordinal")
             .map_or_else(|| f.ordinal_base.checked_add(index as i64), Value::as_i64)
@@ -244,6 +273,16 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         let state = if f.bound_to.is_none()
             || registration.is_none()
             || f.expected_digest.as_ref().is_some_and(|d| *d != e.digest)
+            || (f.kind == Cursor
+                && !entries.iter().any(|q| {
+                    q.kind == Queue
+                        && q.scope == f.scope
+                        && q.authorized
+                        && q.bytes > 0
+                        && q.legacy_key == "input-queue.jsonl"
+                })
+                && !queue::empty_cursor(&archive.join(&e.digest))?)
+            || (matches!(f.kind, Queue | Journal) && e.line_boundary != e.bytes)
             || f.ordinal_base < 0
             || f.generation < 0
         {

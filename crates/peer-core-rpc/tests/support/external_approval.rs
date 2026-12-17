@@ -23,6 +23,9 @@ pub fn probe(source: &rusqlite::Connection, root: &Path, w: &str, l: &str, id: &
             .execute("VACUUM INTO ?", [path.to_str().unwrap()])
             .unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
+        // VACUUM INTO creates a rollback-journal image. Finish provisioning
+        // this fixture before presenting it to the WAL-only live reader.
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
         let (bot,attempt,generation,lease,turn,owner,writer,until):(String,String,i64,i64,String,String,i64,i64)=db.query_row("SELECT p.bot_id,p.attempt_id,p.generation,p.lease_epoch,p.turn_id,p.host_owner,p.writer_generation,w.lease_until FROM external_protocol_approvals p JOIN workspace_writer w USING(workspace_id) WHERE p.phase='open' AND p.approval_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).unwrap();
         let mut row = peer_store::ApprovalStore::new(root)
             .list_project_turn(w, l, &turn)

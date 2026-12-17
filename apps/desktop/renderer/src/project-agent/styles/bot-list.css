@@ -1238,6 +1238,19 @@
     var(--paper-sheet);
 }
 
+.bot-catalog-error {
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.bot-catalog-error .projection-card {
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  padding: var(--space-6);
+  gap: var(--space-4);
+}
+
 .bot-main-empty-drag {
   position: absolute;
   inset: 0 0 auto;

@@ -30,7 +30,9 @@ INSERT INTO legacy_map SELECT m.scope,
  CASE WHEN o.kind IN ('dispatch_run','stop_run') THEN 'legacy-control-'||o.id
       WHEN o.kind='memory_delivery_candidate' THEN o.activity_id END,sha256(o.payload_json),
  json_object('matter',o.matter_id,'activity',o.activity_id,'kind',o.kind,'state',o.state,'payload',json(o.payload_json)),
- CASE WHEN o.state='settled' THEN 'archive'
+ CASE WHEN o.state='settled' OR (o.kind='wake_matter_thread' AND
+      (m.status IN ('delivered','cancelled') OR o.payload_json->>'$.wakeRetry.exhausted'=1
+      OR o.payload_json->>'$.wakeRetry.status'='exhausted')) THEN 'archive'
       WHEN o.kind='memory_delivery_candidate' AND o.state='pending' THEN 'mapped'
       ELSE 'unknown' END
  FROM legacy.matter_outbox o JOIN matters m USING(matter_id);

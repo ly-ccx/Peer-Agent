@@ -908,6 +908,13 @@ export function BotListShell({
       'Older local data detected. Quit and complete the offline migration before reopening. Original files have been preserved.'}</p>
     <small>{isZh ? '数据版本' : 'Data version'} {list.cutover}</small>
   </main>;
+  if (!list.catalog.length && list.status === 'error') return <main className="bot-main-empty bot-catalog-error">
+    <div className="bot-main-empty-drag" aria-hidden="true" />
+    <div className="projection-card" role="alert">
+      <strong>{i18n.t('projectAgent.list.loadFailed')}</strong>
+      <button type="button" className="ui-button" onClick={() => void list.reload()}>{i18n.t('resources.retryRead')}</button>
+    </div>
+  </main>;
   return (
     <BotChannelProvider entries={runtimeDirectory.entries}><ResourceWorkspaceOpenMirror openRef={resourceOpenRef} onOpen={closeInspector} /><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div

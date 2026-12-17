@@ -6,16 +6,24 @@ use super::*;
 struct History {
     source: Option<String>,
     anchor: bool,
+    repeated_terminal: bool,
     terminal: Option<&'static str>,
     conflict: bool,
     cause: Option<String>,
 }
 impl History {
-    fn observe(&mut self, source: &str, row: &Value, anchor: bool) {
-        if self.source.as_deref().is_some_and(|s| s != source) {
-            self.conflict = true;
+    fn observe(&mut self, source: &str, row: &Value, anchor: bool, chain: &[String]) {
+        if let Some(first) = &self.source {
+            if first != source {
+                // A verified handoff may finish an earlier input. Siblings
+                // have no such relation even when their input IDs collide.
+                let position = |id: &str| chain.iter().position(|c| c == id);
+                self.conflict |=
+                    !matches!((position(first),position(source)),(Some(a),Some(b)) if a<b);
+            }
+        } else {
+            self.source = Some(source.to_owned());
         }
-        self.source = Some(source.to_owned());
         if anchor {
             self.conflict |= self.anchor || self.terminal.is_some();
             self.anchor = true;
@@ -41,19 +49,42 @@ impl History {
             (Some("agent_turn"), Some("assistant")) => {
                 match row["meta"]["diagnosticTiming"]["outcome"].as_str() {
                     Some("stopped" | "cancelled") => "cancelled",
-                    Some("completed" | "success") => return,
+                    Some("completed" | "success" | "done" | "yielded") | None => return,
+                    Some("error") => "failed",
                     _ => {
                         self.conflict = true;
                         return;
                     }
                 }
             }
+            (Some("system_card"), _) if row["card"] == "agent_stopped" => "cancelled",
+            (Some("system_card"), _)
+                if matches!(
+                    row["card"].as_str(),
+                    Some(
+                        "matter_delivery" | "matter_candidate_review" | "decision_gate" | "notice"
+                    )
+                ) =>
+            {
+                return;
+            }
+            (
+                Some(
+                    "direct_tool_step" | "tool_use" | "tool_result" | "thinking"
+                    | "context_boundary",
+                ),
+                _,
+            ) => return,
             _ => {
                 self.conflict = true;
                 return;
             }
         };
-        self.conflict |= !self.anchor || self.terminal.replace(state).is_some();
+        self.conflict |= !self.anchor;
+        if state != "failed" {
+            self.cause = None;
+        }
+        self.repeated_terminal |= self.terminal.replace(state).is_some();
     }
 }
 #[derive(serde::Deserialize, Default)]
@@ -68,6 +99,19 @@ struct Progress {
     #[serde(rename = "consumedAt")]
     _consumed_at: Option<String>,
 }
+// Without rows, no per-input classification can quarantine a dangling cursor.
+pub(super) fn empty_cursor(path: &Path) -> Result<bool> {
+    let Ok(progress) = serde_json::from_slice::<Progress>(&fs::read(path)?) else {
+        return Ok(false);
+    };
+    Ok(progress.input_id.is_none()
+        && progress.executed_input_id.is_none()
+        && progress.completed_input_ids.is_empty()
+        && progress.abandoned_input_ids.is_empty()
+        && progress.explicit_retries.is_empty()
+        && progress.quarantined_inputs.is_empty())
+}
+
 pub(super) struct QueueProof {
     positions: BTreeMap<String, usize>,
     history: BTreeMap<String, History>,
@@ -91,7 +135,7 @@ impl QueueProof {
         let Some(queue) = sources.next() else {
             return Ok(None);
         };
-        let mut valid = sources.next().is_none();
+        let mut valid = sources.next().is_none() && queue.bytes == queue.line_boundary;
         let mut positions = BTreeMap::new();
         for (n, line) in BufReader::new(File::open(archive.join(&queue.digest))?)
             .lines()
@@ -126,6 +170,13 @@ impl QueueProof {
         if let Some(id) = &progress.executed_input_id {
             valid &= positions.get(id).is_some_and(|p| Some(*p) <= through);
         }
+        valid &= progress
+            .completed_input_ids
+            .iter()
+            .chain(&progress.abandoned_input_ids)
+            .chain(progress.explicit_retries.keys())
+            .chain(progress.quarantined_inputs.keys())
+            .all(|id| positions.contains_key(id));
         let l = src.logical(s)?;
         let reg = src
             .registrations
@@ -139,14 +190,17 @@ impl QueueProof {
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
             let m: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let mut seen = BTreeSet::new();
             if let Some(id) = m["inputId"].as_str().filter(|i| positions.contains_key(*i)) {
                 let h = history.entry(id.into()).or_default();
-                h.conflict |= m["role"] != "user"
-                    || m["kind"] != "user_input"
-                    || m["id"] != format!("input-{id}");
-                h.observe(&source, &m, true);
+                let anchor = m["kind"] == "user_input";
+                if anchor {
+                    h.conflict |= m["role"] != "user" || m["id"] != format!("input-{id}");
+                } else {
+                    seen.insert(id);
+                }
+                h.observe(&source, &m, anchor, &reg.chain);
             }
-            let mut seen = BTreeSet::new();
             for field in ["replyTo", "userInputs"] {
                 let refs = &m[field];
                 for key in refs
@@ -161,7 +215,7 @@ impl QueueProof {
                         history
                             .entry(id.into())
                             .or_default()
-                            .observe(&source, &m, false);
+                            .observe(&source, &m, false, &reg.chain);
                     }
                 }
             }
@@ -176,7 +230,7 @@ impl QueueProof {
             chain,
         }))
     }
-    pub(super) fn normalized(&self, v: &Value) -> Result<Value> {
+    pub(super) fn normalized(&self, v: &Value) -> Result<Option<Value>> {
         let input = v["inputId"].as_str().ok_or(Error::Unknown)?;
         let n = *self.positions.get(input).ok_or(Error::Unknown)?;
         let at =
@@ -189,11 +243,21 @@ impl QueueProof {
         if !self.valid
             || !v["text"].is_string()
             || !v["surface"].is_string()
-            || !v["matterId"].is_null()
-            || p.explicit_retries.contains_key(input)
+            || (p.explicit_retries.contains_key(input)
+                && (Some(n) > self.through || !h.is_some_and(|h| h.anchor && h.terminal.is_some())))
             || p.quarantined_inputs.contains_key(input)
-            || h.is_some_and(|h| h.conflict)
+            || h.is_some_and(|h| h.conflict || (h.repeated_terminal && Some(n) > self.through))
         {
+            return Err(Error::Unknown);
+        }
+        if target["kind"] == "matter"
+            && Some(n) <= self.through
+            && target["matterId"].as_str().is_some_and(|id| !id.is_empty())
+            && (v["matterId"].is_null() || v["matterId"] == target["matterId"])
+        {
+            return Ok(None);
+        }
+        if !v["matterId"].is_null() {
             return Err(Error::Unknown);
         }
         match target["kind"].as_str() {
@@ -212,6 +276,9 @@ impl QueueProof {
             "cancelled"
         } else if let Some(status) = h.and_then(|h| h.terminal) {
             status
+        } else if Some(n) <= self.through && h.is_some_and(|h| h.anchor) {
+            // A consumed anchor alone proves neither delivery nor admission.
+            return Ok(None);
         } else if h.is_none() && Some(n) > self.through && !p.completed_input_ids.contains(input) {
             "unexecuted"
         } else {
@@ -219,9 +286,9 @@ impl QueueProof {
         };
         // LockedConversationRuntime carries neither the selected model nor a
         // host-verified policy/provider digest. Do not synthesize an admission.
-        Ok(
+        Ok(Some(
             json!({"inputId":input,"inputRef":format!("archive:queue:{}:{n}",self.digest),
             "at":at,"state":state,"cause":h.and_then(|h|h.cause.as_deref()),"retryable":state=="unexecuted"}),
-        )
+        ))
     }
 }

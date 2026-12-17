@@ -19,7 +19,11 @@ impl MaintenanceWriter {
             cutover::require_live_header(path)?;
         }
         let db = upgrade::connect(path)?;
-        upgrade::validate(&db)?;
+        if path.file_name() == Some(std::ffi::OsStr::new("matters.sqlite")) {
+            upgrade::validate_live(&db, path)?;
+        } else {
+            upgrade::validate_full(&db)?;
+        }
         db.authorizer(Some(|ctx: AuthContext<'_>| {
             if matches!(
                 ctx.action,
@@ -116,7 +120,7 @@ impl MaintenanceWriter {
 impl MatterKernelV10 {
     pub fn erase_workspace(&mut self, f: Fence, allow_unknown: bool) -> Result<()> {
         let mut eraser = upgrade::connect(Path::new(self.db.path().ok_or(Error::Invalid)?))?;
-        upgrade::validate(&eraser)?;
+        upgrade::validate_full(&eraser)?;
         f.check(&eraser)?;
         // Match the appender lock order. No file operation runs under a SQLite write lock.
         let mut locks = Vec::new();

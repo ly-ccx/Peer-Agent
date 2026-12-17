@@ -60,10 +60,50 @@ pub(super) fn integrity(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn validate(db: &Connection) -> Result<()> {
+pub(super) fn validate_full(db: &Connection) -> Result<()> {
+    verify_schema(db, true)?;
+    integrity(db)
+}
+
+pub(super) fn validate_live(db: &Connection, path: &Path) -> Result<()> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::Invalid);
+    }
+    #[cfg(unix)]
+    let key = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{:?}", meta.dev(), meta.ino(), meta.created().ok())
+    };
+    #[cfg(not(unix))]
+    let key = format!(
+        "{:?}:{:?}:{}",
+        path.canonicalize()?,
+        meta.created()?,
+        meta.len()
+    );
+    let tx = db.unchecked_transaction()?;
+    let cookie = tx.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?;
+    let mut cache = CACHE.lock().map_err(|_| Error::Corrupt)?;
+    let hit = cache.iter().any(|(k, v)| k == &key && *v == cookie);
+    // Migration receipts are rows and can change without a schema cookie bump.
+    verify_schema(&tx, !hit)?;
+    if !hit {
+        cache.retain(|(k, _)| k != &key);
+        if cache.len() >= 64 {
+            cache.remove(0);
+        }
+        cache.push((key, cookie));
+    }
+    drop(cache);
+    tx.commit()?;
+    Ok(())
+}
+
+fn verify_schema(db: &Connection, check_signature: bool) -> Result<()> {
     version(db)?;
-    // Only cache the fingerprint of the compiled migrations. Each actual
-    // database still undergoes signature, migration and integrity checks.
     static EXPECTED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     if EXPECTED.get().is_none() {
         let expected = Connection::open_in_memory()?;
@@ -73,14 +113,14 @@ pub(super) fn validate(db: &Connection) -> Result<()> {
         let _ = EXPECTED.set((target, checksum));
     }
     let (schema_hash, checksum) = EXPECTED.get().ok_or(Error::Corrupt)?;
-    if signature(db)? != *schema_hash
+    if (check_signature && signature(db)? != *schema_hash)
         || !db
             .prepare("SELECT 1 FROM schema_migrations WHERE version=10 AND checksum=?")?
             .exists([checksum])?
     {
         return Err(Error::Corrupt);
     }
-    integrity(db)
+    Ok(())
 }
 pub(super) fn connect(path: &Path) -> Result<Connection> {
     open(path, false)
@@ -97,7 +137,11 @@ fn open(path: &Path, fresh: bool) -> Result<Connection> {
     if !fresh {
         version(&db)?;
     }
-    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    let mode: String = if fresh {
+        db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?
+    } else {
+        db.pragma_query_value(None, "journal_mode", |r| r.get(0))?
+    };
     if mode != "wal" {
         return Err(Error::Corrupt);
     }
@@ -212,7 +256,7 @@ pub(super) fn upgrade_registered(
             [migration_checksum(&checksum, &signature(&tx)?)],
         )?;
         tx.execute_batch("PRAGMA main.user_version=10")?;
-        validate(&tx)?;
+        validate_full(&tx)?;
         tx.commit()?;
         if db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| {
             r.get::<_, i64>(0)

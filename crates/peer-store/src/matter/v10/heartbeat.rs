@@ -8,6 +8,7 @@ pub struct WorkspaceHeartbeat {
     kernel: MatterKernelV10,
     identity: SqliteFile,
     version: i64,
+    idle: std::collections::BTreeSet<(String, String)>,
 }
 
 impl WorkspaceHeartbeat {
@@ -25,6 +26,7 @@ impl WorkspaceHeartbeat {
             kernel,
             identity,
             version,
+            idle: Default::default(),
         })
     }
 
@@ -52,13 +54,18 @@ impl WorkspaceHeartbeat {
         if tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? != self.version {
             return Err(Error::Fenced);
         }
-        let idle = tx.prepare_cached("SELECT 1 FROM logical_conversations c
+        // Only lease renewals use this connection. An external commit fences
+        // this entire snapshot before any previously proven scope is reused.
+        let key = (workspace.to_owned(), bot.to_owned());
+        let idle = self.idle.contains(&key)
+            || tx
+                .prepare_cached(concat!(
+                    "SELECT 1 FROM logical_conversations c
             WHERE c.workspace_id=?1 AND c.bot_id=?2
-            AND NOT EXISTS (SELECT 1 FROM matters WHERE scope=?1)
-            AND NOT EXISTS (SELECT 1 FROM turn_attempts WHERE logical_conversation_id=c.logical_conversation_id
-                AND state IN ('queued','preparing','running','parked','suspended','waiting_children'))
-            AND NOT EXISTS (SELECT 1 FROM timeline_outbox WHERE target_logical_conversation_id=c.logical_conversation_id AND state!='acked')")?
-            .exists(params![workspace,bot])?;
+            AND ",
+                    include_str!("idle.sql")
+                ))?
+                .exists(params![workspace, bot])?;
         if !idle {
             return Ok(false);
         }
@@ -75,17 +82,20 @@ impl WorkspaceHeartbeat {
             ])?;
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         tx.commit()?;
+        if updated == 1 {
+            self.idle.insert(key);
+        }
         Ok(updated == 1)
     }
 }
 
 impl MatterKernelV10 {
-    /// A workspace without Matters cannot have a handoff or a control intent
-    /// in the compatibility views. Delivery reconciliation is independent.
-    pub fn has_workspace_matters(&self, workspace: &str) -> Result<bool> {
-        Ok(self
-            .db
-            .prepare_cached("SELECT 1 FROM matters WHERE scope=?1")?
-            .exists([workspace])?)
+    /// Include terminal Matters with outstanding recovery or worktree cleanup.
+    pub fn needs_matter_maintenance(&self, workspace: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(concat!("SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
+            EXISTS (SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id) WHERE scope=?1 AND
+                (x.worktree_cleanup_state IN ('live','claimed','blocked') OR
+                 (x.worktree_cleanup_state='unknown' AND r.isolation='worktree')))
+            OR NOT (",include_str!("idle.sql"),"))"))?.exists([workspace])?)
     }
 }

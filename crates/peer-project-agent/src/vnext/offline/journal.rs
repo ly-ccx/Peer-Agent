@@ -5,6 +5,37 @@ use peer_runtime::coordination::NativeCoordinationReducer;
 use peer_store::CoordinationStore;
 use serde_json::json;
 
+// Only the verified shared prefix and a matching closed run can retire
+// historical coordination. Never infer closure from file age or a cursor.
+fn historical(
+    scope: &ArchiveScope,
+    item: &Value,
+    source: &str,
+    db: &rusqlite::Connection,
+) -> Option<Value> {
+    let matter = item["matterId"].as_str()?;
+    let session = item["sessionId"].as_str()?;
+    let epoch = item["followUpEpoch"].as_i64()?;
+    if item["erased"] == true
+        || item
+            .get("workspaceId")
+            .is_some_and(|w| w != &scope.workspace_id)
+    {
+        return None;
+    }
+    let closed =db.prepare("SELECT 1 FROM matter_runs r JOIN matters m USING(scope,matter_id)
+          WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.follow_up_epoch=?
+          AND r.ended_at IS NOT NULL AND m.status IN ('delivered','cancelled') AND m.cancel_settling=0")
+            .ok()?.exists(rusqlite::params![scope.workspace_id,matter,session,epoch]).ok()?;
+    if !closed {
+        return None;
+    }
+    Some(
+        json!({"historical":true,"matter":matter,"session":session,"epoch":epoch,
+        "sourceDigest":source,"recordDigest":crate::sha256_json(item),"exchange":item}),
+    )
+}
+
 fn exchange(
     scope: &ArchiveScope,
     state: &Value,
@@ -106,7 +137,8 @@ pub(super) fn collect(
                     .collect();
                 items.sort_by_key(|i| i["seq"].as_str().and_then(|v| v.parse::<u64>().ok()));
                 for item in items {
-                    let line = exchange(&r.scope, state, item, &snapshot.hash, &db).unwrap_or_else(
+                    let line = historical(&r.scope,item,&snapshot.hash,&db)
+                    .or_else(||exchange(&r.scope, state, item, &snapshot.hash, &db)).unwrap_or_else(
                         || json!({"unknown":crate::sha256_json(item),"sourceDigest":snapshot.hash}),
                     );
                     serde_json::to_writer(&mut lines, &line).map_err(invalid)?;
@@ -128,7 +160,18 @@ pub(super) fn collect(
                                 || item["matterId"] != row["binding"]["matterId"]
                                 || item["sessionId"] != row["binding"]["sessionId"]
                             {
-                                serde_json::to_writer(&mut lines,&json!({"unknown":crate::sha256_json(row),"sourceDigest":snapshot.hash})).map_err(invalid)?;
+                                let binding = &row["binding"];
+                                let closed = if item.is_null()
+                                    && binding["workspaceId"] == *w
+                                    && (row["matterId"].is_null()
+                                        || row["matterId"] == binding["matterId"])
+                                {
+                                    historical(&r.scope, binding, &snapshot.hash, &db)
+                                } else {
+                                    None
+                                };
+                                let record=closed.unwrap_or_else(||json!({"unknown":crate::sha256_json(row),"sourceDigest":snapshot.hash}));
+                                serde_json::to_writer(&mut lines, &record).map_err(invalid)?;
                                 lines.push(b'\n');
                             }
                         }
@@ -156,6 +199,39 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_journal_needs_exact_closed_run_and_owner() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE matters(scope,matter_id,status,cancel_settling);
+            CREATE TABLE matter_runs(scope,matter_id,session_id,follow_up_epoch,ended_at);
+            INSERT INTO matters VALUES('ws','m','delivered',0);
+            INSERT INTO matter_runs VALUES('ws','m','s',1,5);",
+        )
+        .unwrap();
+        let scope = ArchiveScope {
+            workspace_id: "ws".into(),
+            bot_id: "bot".into(),
+        };
+        let item = json!({"workspaceId":"ws","matterId":"m","sessionId":"s","followUpEpoch":1});
+        assert_eq!(
+            historical(&scope, &item, "source", &db).unwrap()["historical"],
+            true
+        );
+        for (key, value) in [
+            ("workspaceId", json!("other")),
+            ("sessionId", json!("other")),
+            ("followUpEpoch", json!(2)),
+        ] {
+            let mut wrong = item.clone();
+            wrong[key] = value;
+            assert!(historical(&scope, &wrong, "source", &db).is_none());
+        }
+        db.execute_batch("UPDATE matter_runs SET ended_at=NULL")
+            .unwrap();
+        assert!(historical(&scope, &item, "source", &db).is_none());
+    }
+
     #[test]
     fn journal_proof_rejects_cross_session_epoch_and_missing_attempt() {
         let home = tempfile::tempdir().unwrap();

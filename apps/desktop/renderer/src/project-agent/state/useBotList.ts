@@ -97,9 +97,20 @@ export function useBotList(active = true, startupFocus = true) {
     setCatalog(sorted);
   }, []);
 
+  const loadedOnce = useRef(false);
+  const reloadGeneration = useRef(0);
   const reload = useCallback(async () => {
+    const generation = ++reloadGeneration.current;
+    loadedOnce.current = false;
     const beforeRead = catalogRef.current;
-    const result = await clientApi.projectAgentList();
+    let result;
+    try {
+      result = await clientApi.projectAgentList();
+    } catch {
+      if (generation === reloadGeneration.current) setStatus('error');
+      return;
+    }
+    if (generation !== reloadGeneration.current) return;
     setBindingInvalid(result.code === 'BINDING_INVALID');
     setCutover(result.code === 'offline_cutover_required' ? result.userVersion : undefined);
     if (!result?.ok) {
@@ -108,6 +119,7 @@ export function useBotList(active = true, startupFocus = true) {
       return;
     }
     replaceCatalog(result.items ?? [], beforeRead);
+    loadedOnce.current = true;
     if (!restoreStarted.current && catalogRef.current.some(row => !isGlobalBotProfile(row.profile))) {
       restoreStarted.current = true;
       const selected = storedBotSelection();
@@ -141,6 +153,7 @@ export function useBotList(active = true, startupFocus = true) {
       return;
     }
     const beforeRead = catalogRef.current;
+    const generation = reloadGeneration.current;
     // Fetch updated bot details concurrently in bounded batches instead of serial N+1 awaits.
     const results = await Promise.all(
       workspaceIds.map(async (workspaceId) => ({ workspaceId, result: await readBotDetails(workspaceId) })),
@@ -150,7 +163,7 @@ export function useBotList(active = true, startupFocus = true) {
       if (result?.ok && result.item) updates.push({ workspaceId, item: result.item });
       else if (result?.code === 'ARCHIVED' || result?.code === 'NOT_FOUND') updates.push({ workspaceId, item: null });
     }
-    if (updates.length === 0) return;
+    if (generation !== reloadGeneration.current || updates.length === 0) return;
     replaceCatalog(applyBotRefresh(catalogRef.current, updates), beforeRead);
   }, [reload, replaceCatalog]);
 
@@ -158,9 +171,17 @@ export function useBotList(active = true, startupFocus = true) {
     const pending = new Set<string>();
     let all = true;
     const refresh = createConversationRefresh(async () => {
-      const ids = all ? [] : [...pending];
-      pending.clear(); all = false;
-      await refreshIds(ids).catch(() => setStatus('error'));
+      const ids = all || !loadedOnce.current ? [] : [...pending];
+      pending.clear();
+      // Events during the read belong to the next batch.
+      all = false;
+      try {
+        await refreshIds(ids);
+        all ||= !loadedOnce.current;
+      } catch {
+        all = true;
+        setStatus('error');
+      }
     }, { delayMs: 80, active: activeRef.current });
     refreshRef.current = refresh;
     const onChange = (event: { workspaceIds?: readonly string[] }) => {

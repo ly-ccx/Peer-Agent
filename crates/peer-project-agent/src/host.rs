@@ -842,7 +842,7 @@ impl NativeProjectHost {
             return false;
         };
         let now = chrono::Utc::now().timestamp_millis();
-        // renew_idle rejects *any* Matter in the workspace under the writer
+        // renew_idle rejects unsettled work in the workspace under the writer
         // transaction. Worker inventory joins those same Matters, so only
         // classic sessions can add work that this transaction cannot see.
         if self
@@ -3368,7 +3368,7 @@ impl NativeProjectHost {
         let fg = foreground::Foreground::open(self, &profile)?;
         let has_matters = fg
             .kernel
-            .has_workspace_matters(workspace_id)
+            .needs_matter_maintenance(workspace_id)
             .map_err(foreground::error)?;
         let logical = fg.logical;
         drop(fg.kernel);
