@@ -1,7 +1,7 @@
 //! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
 mod heartbeat;
 mod worker_launch;
-pub use heartbeat::WorkspaceHeartbeat;
+pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ mod upgrade;
 mod v10_timeline;
 pub use attempts::*;
 pub use mailbox::*;
-pub use maintenance::{MaintenanceWriter, WorktreeCard};
+pub use maintenance::{MaintenanceWriter, UnknownWorktreeCandidate, WorktreeCard};
 pub use results::*;
 pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;

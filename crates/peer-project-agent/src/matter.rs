@@ -20,6 +20,8 @@ mod adr164_wave_a_tests;
 #[cfg(test)]
 mod adr164_wave_c_tests;
 #[cfg(test)]
+mod adr164_wave_d_tests;
+#[cfg(test)]
 pub(crate) mod cancel_cleanup_tests;
 mod candidate_review;
 pub(crate) mod decision_gate;

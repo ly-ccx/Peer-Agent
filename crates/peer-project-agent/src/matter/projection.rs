@@ -61,14 +61,16 @@ impl Cursor {
 
     fn from_row(scope: &str, group: &str, row: &Value) -> Option<String> {
         let at = if group == "delivered" {
-            &row["delivery"]["deliveredAt"]
+            row["delivery"]["deliveredAt"]
+                .as_str()
+                .or_else(|| row["lastEffectiveChangeAt"].as_str())
         } else {
-            &row["lastEffectiveChangeAt"]
+            row["lastEffectiveChangeAt"].as_str()
         };
         serde_json::to_string(&Self {
             scope: scope.to_owned(),
             group: group.to_owned(),
-            at: at.as_str()?.to_owned(),
+            at: at?.to_owned(),
             number: row["number"].as_u64()?,
         })
         .ok()

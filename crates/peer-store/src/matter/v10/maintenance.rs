@@ -1,6 +1,20 @@
 use super::*;
 use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownWorktreeCandidate {
+    pub run_id: String,
+    pub matter_id: String,
+    pub session_id: String,
+    pub epoch: i64,
+    pub isolation: String,
+    pub run_state: String,
+    pub matter_status: String,
+    pub resource_revision: i64,
+    pub receipt_ref: Option<String>,
+    pub resource_json: String,
+}
+
 pub struct MaintenanceWriter(pub(super) Connection, #[allow(dead_code)] std::fs::File);
 impl MaintenanceWriter {
     pub fn open_isolated(root: &Path) -> Result<Self> {
@@ -78,6 +92,68 @@ impl MaintenanceWriter {
             }
         }));
         Ok(Self(db, guard))
+    }
+    pub fn list_unknown_worktree_candidates(
+        &self,
+        workspace: &str,
+        after_run_id: &str,
+        limit: usize,
+    ) -> Result<Vec<UnknownWorktreeCandidate>> {
+        let limit = limit.clamp(1, 2000) as i64;
+        let mut stmt = self.0.prepare(
+            "SELECT r.run_id, r.matter_id, r.session_id, r.epoch, r.isolation, r.state, m.status,
+                    x.resource_revision, x.receipt_ref, x.resource_json
+             FROM run_resources x
+             JOIN matter_runs r ON r.run_id = x.run_id
+             JOIN matters m ON m.matter_id = r.matter_id AND m.scope = r.scope
+             WHERE r.scope = ?1
+               AND r.run_id > ?2
+               AND x.worktree_cleanup_state = 'unknown'
+               AND r.state = 'settled'
+               AND NOT EXISTS (
+                 SELECT 1 FROM matter_run_leases l
+                 WHERE l.run_id = r.run_id AND l.state = 'active'
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM worker_fences f
+                 WHERE f.scope = r.scope AND f.session_id = r.session_id
+                   AND (f.fenced = 1 OR f.disposition != 'stopped')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM control_operations c
+                 WHERE c.scope = r.scope AND c.state = 'unknown'
+                   AND c.subject_id IN (r.run_id, r.matter_id, r.session_id)
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM worker_mailbox b
+                 WHERE b.matter_id = r.matter_id AND b.run_id = r.run_id
+                   AND b.state IN ('leased', 'unknown')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM worker_checkpoints cp
+                 WHERE cp.run_id = r.run_id
+                   AND NOT EXISTS (SELECT 1 FROM worker_plan_heads h WHERE h.run_id = cp.run_id)
+               )
+             ORDER BY r.run_id
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![workspace, after_run_id, limit], |r| {
+                Ok(UnknownWorktreeCandidate {
+                    run_id: r.get(0)?,
+                    matter_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    epoch: r.get(3)?,
+                    isolation: r.get(4)?,
+                    run_state: r.get(5)?,
+                    matter_status: r.get(6)?,
+                    resource_revision: r.get(7)?,
+                    receipt_ref: r.get(8)?,
+                    resource_json: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
     pub fn update_run_resource(
         &mut self,

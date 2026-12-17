@@ -3,13 +3,30 @@
 //! full path, as do any external commits, pending inputs or Matter work.
 use super::*;
 use crate::sqlite_file::SqliteFile;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct WorkspaceHeartbeat {
     kernel: MatterKernelV10,
     identity: SqliteFile,
     version: i64,
     idle: BTreeSet<(String, String)>,
+    maintenance_detail: BTreeMap<(String, String), MaintenanceNeedDetail>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceNeedDetail {
+    pub has_business_work: bool,
+    pub has_resource_work: bool,
+    /// Connection-independent fingerprint `(projection_seq, rev_sum, state_mix)` populated
+    /// when `!has_business_work && has_resource_work` so retained on-disk worktrees do not
+    /// trigger 60s maintenance wake storms while any DB mutation invalidates immediately.
+    pub resource_signature: (i64, i64, i64),
+}
+
+impl MaintenanceNeedDetail {
+    pub fn any(self) -> bool {
+        self.has_business_work || self.has_resource_work
+    }
 }
 
 impl WorkspaceHeartbeat {
@@ -28,21 +45,44 @@ impl WorkspaceHeartbeat {
             identity,
             version,
             idle: Default::default(),
+            maintenance_detail: Default::default(),
         })
     }
 
     /// Idle lease renewal alone does not prove that terminal worktrees are clean.
     pub fn needs_matter_maintenance(&mut self, workspace: &str, bot: &str) -> Result<bool> {
+        Ok(self.maintenance_need_detail(workspace, bot)?.any())
+    }
+
+    pub fn maintenance_need_detail(
+        &mut self,
+        workspace: &str,
+        bot: &str,
+    ) -> Result<MaintenanceNeedDetail> {
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         // Pin the same snapshot for data_version and the resource query. A
         // changed database or another logical owner still gets the full check.
         let tx = self.kernel.db.transaction()?;
-        let proven = self.idle.contains(&(workspace.to_owned(), bot.to_owned()))
-            && tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? == self.version;
-        let needed = needs_maintenance(&tx, workspace, proven.then_some(bot))?;
+        let current_version =
+            tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))?;
+        let key = (workspace.to_owned(), bot.to_owned());
+        let same_version = current_version == self.version;
+        if same_version && let Some(&cached) = self.maintenance_detail.get(&key) {
+            self.identity.check_current().map_err(|_| Error::Fenced)?;
+            tx.commit()?;
+            return Ok(cached);
+        }
+        if !same_version {
+            self.maintenance_detail.clear();
+        }
+        let proven = same_version && self.idle.contains(&key);
+        let detail = maintenance_need_detail_on_conn(&tx, workspace, proven.then_some(bot))?;
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         tx.commit()?;
-        Ok(needed)
+        if same_version {
+            self.maintenance_detail.insert(key, detail);
+        }
+        Ok(detail)
     }
 
     pub fn renew_idle(
@@ -115,20 +155,70 @@ impl WorkspaceHeartbeat {
 impl MatterKernelV10 {
     /// Include terminal Matters with outstanding recovery or worktree cleanup.
     pub fn needs_matter_maintenance(&self, workspace: &str) -> Result<bool> {
-        needs_maintenance(&self.db, workspace, None)
+        Ok(self.maintenance_need_detail(workspace)?.any())
+    }
+
+    pub fn maintenance_need_detail(&self, workspace: &str) -> Result<MaintenanceNeedDetail> {
+        maintenance_need_detail_on_conn(&self.db, workspace, None)
     }
 }
 
-fn needs_maintenance(
+fn maintenance_need_detail_on_conn(
     db: &rusqlite::Connection,
     workspace: &str,
     idle_bot: Option<&str>,
-) -> Result<bool> {
-    Ok(db.prepare_cached(concat!(
-        "SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
-            EXISTS (SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id) WHERE scope=?1 AND
-                (x.worktree_cleanup_state IN ('live','claimed','blocked') OR
-                 (x.worktree_cleanup_state='unknown' AND r.isolation='worktree')))
-            OR CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",include_str!("idle.sql"),") END)"
-    ))?.exists(params![workspace,idle_bot])?)
+) -> Result<MaintenanceNeedDetail> {
+    let has_business_work = db
+        .prepare_cached(concat!(
+            "SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
+                CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",
+            include_str!("idle.sql"),
+            ") END)"
+        ))?
+        .exists(params![workspace, idle_bot])?;
+    let has_resource_work = db
+        .prepare_cached(
+            "SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND EXISTS (
+                SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id)
+                WHERE r.scope=?1 AND (
+                    x.worktree_cleanup_state IN ('live','claimed','blocked')
+                    OR (x.worktree_cleanup_state='unknown'
+                        AND (r.isolation='worktree' OR (r.isolation='none' AND r.state='settled')))
+                )
+            )",
+        )?
+        .exists(params![workspace])?;
+    let resource_signature = if !has_business_work && has_resource_work {
+        db.prepare_cached(
+            "SELECT
+                coalesce((SELECT projection_seq FROM workspace_writer WHERE workspace_id=?1), 0),
+                coalesce(SUM(x.resource_revision), 0),
+                coalesce(SUM(CASE x.worktree_cleanup_state
+                    WHEN 'live' THEN 1
+                    WHEN 'claimed' THEN 1000003
+                    WHEN 'blocked' THEN 1000000007
+                    WHEN 'unknown' THEN 1000000000039
+                    ELSE 0 END), 0)
+             FROM matter_runs r JOIN run_resources x USING(run_id)
+             WHERE r.scope=?1 AND (
+                x.worktree_cleanup_state IN ('live','claimed','blocked')
+                OR (x.worktree_cleanup_state='unknown'
+                    AND (r.isolation='worktree' OR (r.isolation='none' AND r.state='settled')))
+             )",
+        )?
+        .query_row(params![workspace], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+    } else {
+        (0, 0, 0)
+    };
+    Ok(MaintenanceNeedDetail {
+        has_business_work,
+        has_resource_work,
+        resource_signature,
+    })
 }

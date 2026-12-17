@@ -278,20 +278,40 @@ function BotConversationContent({
     });
   }, [onCiteToBot, session]);
   useEffect(() => {
-    const onPrefill = (event: Event) => {
-      const detail = (event as CustomEvent<{ workspaceId?: string; text?: string }>).detail;
-      if (detail?.workspaceId !== workspaceId || !detail.text) return;
+    const applyPrefill = (text: string) => {
       const current = session.getSnapshot().draft;
       const trimmed = current.text.trim();
       const nextText = !trimmed
-        ? detail.text
-        : current.text.includes(detail.text)
+        ? text
+        : current.text.includes(text)
           ? current.text
-          : `${current.text.trimEnd()}\n\n${detail.text}`;
+          : `${current.text.trimEnd()}\n\n${text}`;
       session.edit({ text: nextText });
       requestAnimationFrame(() => {
         thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus();
       });
+    };
+    const clearPendingIfMatch = (targetWorkspace: string) => {
+      try {
+        const raw = window.sessionStorage?.getItem('peer:pending-bot-composer-prefill');
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as { workspaceId?: string; text?: string };
+        if (parsed?.workspaceId === targetWorkspace && typeof parsed.text === 'string' && parsed.text) {
+          window.sessionStorage.removeItem('peer:pending-bot-composer-prefill');
+          return parsed.text;
+        }
+      } catch {
+        // Ignore storage read failures in restricted contexts.
+      }
+      return null;
+    };
+    const pendingText = clearPendingIfMatch(workspaceId);
+    if (pendingText) applyPrefill(pendingText);
+    const onPrefill = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceId?: string; text?: string }>).detail;
+      if (detail?.workspaceId !== workspaceId || !detail.text) return;
+      clearPendingIfMatch(workspaceId);
+      applyPrefill(detail.text);
     };
     window.addEventListener('peer:prefill-bot-composer', onPrefill);
     return () => window.removeEventListener('peer:prefill-bot-composer', onPrefill);

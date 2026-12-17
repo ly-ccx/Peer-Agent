@@ -350,16 +350,32 @@ impl MatterService {
                 } = prepared_handoff;
                 let mut frozen: contract::ExecutionContract =
                     match tx.execution_contract(&source_session)? {
-                        Some(value) => parse(value)?,
-                        None => contract::ExecutionContract::root(
-                            read_only,
-                            if handoff_commit.is_some() {
-                                "worktree"
+                        Some(value) if !value.as_object().is_some_and(|m| m.is_empty()) => {
+                            parse(value)?
+                        }
+                        _ => {
+                            let mut legacy = if !read_only && handoff_commit.is_none() {
+                                contract::ExecutionContract::root_orthogonal(
+                                    contract::TaskKind::General,
+                                    contract::AccessMode::WorkspaceWrite,
+                                    contract::WorkspaceBinding::InPlace,
+                                    contract::DeliveryContract::ConditionalFix,
+                                    &operation,
+                                )?
                             } else {
-                                "none"
-                            },
-                            &operation,
-                        )?,
+                                contract::ExecutionContract::root(
+                                    read_only,
+                                    if handoff_commit.is_some() {
+                                        "worktree"
+                                    } else {
+                                        "none"
+                                    },
+                                    &operation,
+                                )?
+                            };
+                            legacy.legacy_compat = true;
+                            legacy
+                        }
                     };
                 let delivery = frozen.delivery();
                 if input.delivery_contract.is_some_and(|d| d != delivery)

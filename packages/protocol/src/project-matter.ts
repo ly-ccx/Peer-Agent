@@ -417,9 +417,9 @@ interface MatterRequests {
   link_external: Write & Target & CAS & { link: MatterExternalLinkInput };
   close_preview: Scope & Target;
   handoff_runtime_preview: Scope & Target & { targetRuntime: import('./project.ts').WorkerRuntimeSpec };
-  close: Write & Target & CAS & { summary?: string } & ({ force?: false } | { force: true; forceReason: string });
+  close: Write & Target & CAS & { summary?: string } & ({ force?: false } | { force: true; forceReason: string; reconcileUnknown?: boolean });
   retry_finalization: Write & Target & FinalizationIdentity;
-  force_close: Write & Target & CAS & { forceReason: string };
+  force_close: Write & Target & CAS & { forceReason: string; reconcileUnknown?: boolean };
   handoff_runtime: Scope & Target & {
     targetRuntime: import('./project.ts').WorkerRuntimeSpec;
     instruction?: string;

@@ -232,13 +232,21 @@ impl MatterService {
         versions: MatterVersions,
         mut input: CloseInput,
     ) -> Result<MatterCommit> {
+        if input.reconcile_unknown && !input.force {
+            return Err(invalid());
+        }
         if input.force {
             let provided = input
                 .force_reason
                 .as_deref()
                 .map(str::trim)
                 .filter(|reason| !reason.is_empty());
-            input.force_reason = Some(provided.unwrap_or("用户手动结案").to_owned());
+            let default_reason = if input.reconcile_unknown {
+                "人工核对并关闭"
+            } else {
+                "用户手动结案"
+            };
+            input.force_reason = Some(provided.unwrap_or(default_reason).to_owned());
         } else if input.force_reason.is_some() {
             return Err(invalid());
         }
@@ -246,6 +254,7 @@ impl MatterService {
             summary,
             force,
             force_reason,
+            reconcile_unknown,
         } = &input;
         if let Some(summary) = summary {
             validate_text(summary, MAX_TEXT)?;
@@ -254,25 +263,86 @@ impl MatterService {
             validate_text(reason, MAX_TEXT)?;
         }
         let _transition = supervisor.transition_lock_for_matter()?;
+        let live_sessions: std::collections::HashSet<String> = if *reconcile_unknown {
+            supervisor
+                .list_sessions(scope)
+                .into_iter()
+                .filter(|s| {
+                    matches!(
+                        s.status.as_str(),
+                        "queued" | "starting" | "running" | "verifying"
+                    )
+                })
+                .map(|s| s.session_id)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let op = user_operation(scope, operation_id);
         self.mutate(&op, &json!(["close", id, versions.revision, versions.brief_revision, input]), |tx| {
             let mut doc = checked(tx, id, versions)?;
-            require_active(&doc)?;
+            if *reconcile_unknown {
+                if tx.is_workspace_quarantined()? {
+                    return Err(MatterError::Rejected("WORKSPACE_QUARANTINED"));
+                }
+                let is_active = !matches!(doc["status"].as_str(), Some("delivered" | "cancelled"));
+                let is_legacy_delivered = doc["status"].as_str() == Some("delivered")
+                    && tx.has_legacy_closeable_state(id)?;
+                if !is_active && !is_legacy_delivered {
+                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+                }
+                let runs = tx.runs(id, 0, 100, false)?;
+                if runs.iter().any(|r| {
+                    r["sessionId"]
+                        .as_str()
+                        .is_some_and(|sid| live_sessions.contains(sid))
+                }) {
+                    return Err(MatterError::Rejected("ACTIVE_RUN_PRESENT"));
+                }
+            } else {
+                require_active(&doc)?;
+            }
             let mut blockers = self.closing_blockers(tx, &doc, true)?;
             let activity = if let Some(reason) = force_reason {
-                tx.cancel_pending_notices(id)?;
-                tx.cancel_blocked_preparations(id)?;
-                let settling = tx.has_unsettled_execution(id)?;
-                doc["cancelReason"] = json!(reason);
-                doc["cancelSettling"] = json!(settling);
-                let audit = json!({"forceReason":reason, "closingBlockers":blockers, "cancelSettling":settling});
-                let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
-                if settling {
-                    tx.request_stop(id, &activity.activity_id)?;
-                } else {
+                if *reconcile_unknown {
+                    let now_iso = now();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let reconciled_count = tx
+                        .reconcile_unknown_matter_state(id, operation_id, reason, now_ms, &now_iso)
+                        .map_err(|err| match err {
+                            MatterStoreError::Unavailable => {
+                                MatterError::Rejected("ACTIVE_RUN_PRESENT")
+                            }
+                            other => MatterError::Store(other),
+                        })?;
+                    doc["activeRunId"] = Value::Null;
+                    doc["cancelReason"] = json!(reason);
+                    doc["cancelSettling"] = json!(false);
+                    let audit = json!({
+                        "forceReason": reason,
+                        "reconciledUnknown": true,
+                        "reconciledCount": reconciled_count,
+                        "closingBlockers": blockers,
+                        "cancelSettling": false
+                    });
+                    let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
                     finalize_cancel(&mut doc)?;
+                    activity
+                } else {
+                    tx.cancel_pending_notices(id)?;
+                    tx.cancel_blocked_preparations(id)?;
+                    let settling = tx.has_unsettled_execution(id)?;
+                    doc["cancelReason"] = json!(reason);
+                    doc["cancelSettling"] = json!(settling);
+                    let audit = json!({"forceReason":reason, "closingBlockers":blockers, "cancelSettling":settling});
+                    let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
+                    if settling {
+                        tx.request_stop(id, &activity.activity_id)?;
+                    } else {
+                        finalize_cancel(&mut doc)?;
+                    }
+                    activity
                 }
-                activity
             } else {
                 if !blockers.is_empty() {
                     return Err(MatterError::ClosingBlocked(blockers));
@@ -424,4 +494,6 @@ pub struct CloseInput {
     #[serde(default)]
     pub force: bool,
     pub force_reason: Option<String>,
+    #[serde(default)]
+    pub reconcile_unknown: bool,
 }

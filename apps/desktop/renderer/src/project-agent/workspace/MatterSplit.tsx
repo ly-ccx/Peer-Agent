@@ -160,7 +160,13 @@ export function MatterSplit({
   };
   if (projection && archived === target.matterId) return <aside className="projection-history" onKeyDown={onKeyDown}>
     <button type="button" onClick={() => setArchived(undefined)}><PeerIcon name="chevronLeft" size={14}/>{matterLabel}</button>
-    <h3>{zh ? '迁移自旧版 · 只读归档' : 'Migrated from legacy · Read-only archive'}</h3>
+    <div className="projection-archive-head">
+      <span className="projection-archive-badge" data-archive-badge="legacy-readonly">
+        <PeerIcon name="historyLog" size={13}/>
+        <span>{zh ? '迁移自旧版 · 只读归档' : 'Migrated from legacy version · Read-only archive'}</span>
+      </span>
+    </div>
+    <h3>{matter ? matter.title : matterLabel}</h3>
     {projectedPres ? (
       <div className="projection-actions">
         <span className="projection-badge" data-tone={projectedPres.tone} data-phase={projectedPres.phase}>
@@ -170,7 +176,7 @@ export function MatterSplit({
       </div>
     ) : null}
     <div className="projection-actions">
-      <button type="button" className="projection-primary" onClick={continueInMainChat}>
+      <button type="button" className="projection-primary" data-archive-action="continue-in-main-chat" onClick={continueInMainChat}>
         <PeerIcon name="arrowUpRight" size={13}/>{zh ? '在主聊引用继续' : 'Continue in main chat'}
       </button>
     </div>

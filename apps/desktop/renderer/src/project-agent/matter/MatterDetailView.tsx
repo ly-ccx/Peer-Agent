@@ -236,7 +236,31 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
       if (!result.ok) { setError(result.code); return; }
       lifecycle.current.clear();
       setChange(null);
-      await read.reload();
+      await Promise.all([read.reload(), projection?.refresh()]);
+    } catch { setError('MATTER_UNAVAILABLE'); }
+    finally { submitLock.current = false; setBusy(false); }
+  }
+
+  async function reconcileAndClose(labelReason?: string) {
+    if (!matter || submitLock.current) return;
+    const forceReason = labelReason?.trim() || (isZh ? '人工核对并关闭' : 'Reconciled and closed by user');
+    const payload = {
+      method: 'force_close' as const,
+      workspaceId,
+      matterId,
+      revision: matter.revision,
+      briefRevision: matter.briefRevision,
+      forceReason,
+      reconcileUnknown: true,
+    };
+    submitLock.current = true;
+    setBusy(true); setError('');
+    try {
+      const result = await clientApi.projectMatter({ ...payload, operationId: lifecycle.current.for(payload) });
+      if (!result.ok) { setError(result.code); return; }
+      lifecycle.current.clear();
+      setChange(null);
+      await Promise.all([read.reload(), projection?.refresh()]);
     } catch { setError('MATTER_UNAVAILABLE'); }
     finally { submitLock.current = false; setBusy(false); }
   }
@@ -283,7 +307,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
   const stalled = !projection && (Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
     && (presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle')));
-  const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
+  const authoritativeTerminal = authoritativePresentation?.phase === 'cancelled' || authoritativePresentation?.phase === 'done';
+  const canCancel = Boolean(matter && !authoritativeTerminal && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
   useEffect(() => {
     if (!askCancelRef) return undefined;
     askCancelRef.current = canCancel ? () => setChange(current => current === 'cancel' ? null : 'cancel') : null;
@@ -415,6 +440,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
         );
         if (projAction && projection) {
           void projection.act(projAction);
+        } else if (action.kind === 'reconcile_unknown') {
+          void reconcileAndClose(action.label[locale]);
         } else {
           void read.reload();
         }
@@ -427,9 +454,19 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
       case 'rerun_matter':
         void rerun();
         return;
-      case 'close_matter':
-        setChange('cancel');
+      case 'close_matter': {
+        const useReconcileClose = authoritativePresentation?.phase === 'effect_unknown'
+          || Boolean(matter?.legacyCompat)
+          || matter?.status === 'waiting'
+          || matter?.status === 'pending'
+          || (matter?.status === 'delivered' && authoritativePresentation?.phase !== 'done');
+        if (useReconcileClose) {
+          void reconcileAndClose(action.label[locale]);
+        } else {
+          setChange('cancel');
+        }
         return;
+      }
       case 'open_permissions':
         if (onOpenPermissions) {
           onOpenPermissions();
@@ -438,7 +475,11 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
         }
         return;
       case 'open_detail':
-        setDossierOverride('report');
+        setDossierOverride(
+          matter?.legacyCompat && !matter.specArtifact?.relativePath && !matter.latestReportArtifact?.relativePath
+            ? 'timeline'
+            : 'report',
+        );
         return;
     }
   }
@@ -488,6 +529,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                   latestRun={latestRun}
                   totalRuns={detail.runs.length}
                   delivered={delivered}
+                  matterStatus={matter.status}
+                  legacyCompat={Boolean(matter.legacyCompat)}
                   busy={busy || Boolean(projection?.busy)}
                   i18n={i18n}
                   onAction={handlePresentationAction}
@@ -705,6 +748,8 @@ function MatterPresentationSummary({
   latestRun,
   totalRuns,
   delivered,
+  matterStatus,
+  legacyCompat,
   busy,
   i18n,
   onAction,
@@ -723,6 +768,8 @@ function MatterPresentationSummary({
   latestRun?: MatterRun;
   totalRuns: number;
   delivered: boolean;
+  matterStatus: string;
+  legacyCompat: boolean;
   busy: boolean;
   i18n: I18nRuntime;
   onAction: (action: AvailableAction) => void;
@@ -733,7 +780,16 @@ function MatterPresentationSummary({
   const trimmedSummary = summary?.trim() || '';
   const detailLine = presentation.detailLine?.[locale] || '';
   const duration = formatDuration(presentation.durationMs, i18n.locale);
-  const surfaceActions = presentation.actions.filter(a => a.kind !== 'open_detail' && a.kind !== 'close_matter');
+  const showInlineClose = matterStatus !== 'cancelled' && (
+    presentation.phase === 'effect_unknown'
+    || presentation.phase === 'failed'
+    || presentation.phase === 'needs_user'
+    || presentation.phase === 'queued'
+    || legacyCompat
+  );
+  const surfaceActions = presentation.actions.filter(a => (
+    a.kind !== 'open_detail' && (a.kind !== 'close_matter' || showInlineClose)
+  ));
   const hasEvidenceSummary = Boolean(
     evidenceFacts
     && (evidenceFacts.evidenceCaptured || evidenceFacts.toolCallCount > 0 || evidenceFacts.deniedToolCount > 0 || evidenceFacts.failedToolCount > 0),
@@ -927,7 +983,9 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
         {action}
       </div>
     </header>
-    <MatterAttentionStrip attention={matter.attention} i18n={i18n} />
+    {authoritative?.phase !== 'cancelled' && authoritative?.phase !== 'done'
+      ? <MatterAttentionStrip attention={matter.attention} i18n={i18n} />
+      : null}
     <MatterWaitLinks links={matter.waitLinks} isZh={isZh} />
     {(matter.openGate || matter.lastGate) && <DecisionGateView surface="detail" i18n={i18n}
       reference={(matter.openGate ?? matter.lastGate)!} initial={matter.openGate ?? matter.lastGate} />}

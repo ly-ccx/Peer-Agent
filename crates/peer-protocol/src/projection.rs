@@ -831,4 +831,22 @@ pub struct ReadProjectionV1Response {
     )]
     pub next_cursor: Option<String>,
     pub reset_required: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub archived_total: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub has_more_archived: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub next_archived_cursor: Option<String>,
 }

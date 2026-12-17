@@ -136,7 +136,9 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   const context = [title, isMatter ? matterStatus : detail, matterHint, durationText].filter(Boolean);
   const rowLabel = [...context, signal, stamp].filter(Boolean).join(' · ');
   const tooltip = (row.session && !context.includes(detail) ? [...context, detail] : context).join('\n');
-  const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter' && canQuickCancelMatter(row.target.matter);
+  const closeAction = authoritative?.actions.find(a => a.kind === 'close_matter' && a.enabled);
+  const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter'
+    && (canQuickCancelMatter(row.target.matter) || Boolean(closeAction));
   const body = <>
     {isMatter ? <CraftedObjectIcon kind="matter" size={17} /> : <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -157,7 +159,12 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
         aria-label={rowLabel} title={tooltip}
         onClick={() => onOpen(row)}>{body}</button>
-      <MatterQuickClose number={row.matterNumber} isZh={isZh} onCancel={() => onQuickCancel(row)} />
+      <MatterQuickClose
+        number={row.matterNumber}
+        isZh={isZh}
+        actionLabel={closeAction?.label[isZh ? 'zh' : 'en']}
+        onCancel={() => onQuickCancel(row)}
+      />
     </div>;
   }
   return <button type="button" className="bot-work-panel-row"
@@ -167,21 +174,23 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
     onClick={() => onOpen(row)}>{body}</button>;
 }
 
-function MatterQuickClose({ number, isZh, onCancel }: { number: number; isZh: boolean; onCancel: () => Promise<boolean> }) {
+function MatterQuickClose({ number, isZh, actionLabel, onCancel }: { number: number; isZh: boolean; actionLabel?: string; onCancel: () => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (!open) return <button type="button" className="bot-work-matter-close" title={isZh ? '取消任务书' : 'Cancel matter'}
-    aria-label={isZh ? `取消任务书 #${number}` : `Cancel matter #${number}`}
+  const titleLabel = actionLabel || (isZh ? '取消任务书' : 'Cancel matter');
+  const confirmLabel = actionLabel || (isZh ? '确认取消' : 'Confirm cancel');
+  if (!open) return <button type="button" className="bot-work-matter-close" title={titleLabel}
+    aria-label={`${titleLabel} #${number}`}
     onClick={event => { event.stopPropagation(); setOpen(true); }}>
     <PeerIcon name="close" size={13} />
   </button>;
-  return <div className="bot-work-matter-confirm" role="group" aria-label={isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}
+  return <div className="bot-work-matter-confirm" role="group" aria-label={`${titleLabel} #${number}？`}
     onClick={event => event.stopPropagation()}>
-    <span>{isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}</span>
+    <span>{`${titleLabel} #${number}${isZh ? '？' : '?'}`}</span>
     <button type="button" disabled={busy} onClick={() => setOpen(false)}>{isZh ? '算了' : 'Keep'}</button>
     <button type="button" className="is-confirm" disabled={busy} onClick={() => {
       setBusy(true);
       void onCancel().then(ok => { if (!ok) { setBusy(false); return; } setOpen(false); });
-    }}>{isZh ? '确认取消' : 'Confirm cancel'}</button>
+    }}>{confirmLabel}</button>
   </div>;
 }

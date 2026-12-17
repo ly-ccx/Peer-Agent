@@ -157,6 +157,8 @@ pub struct MaintenanceReport {
     pub reclaimed_worktrees: usize,
     #[serde(default)]
     pub trimmed_worktree_caches: usize,
+    #[serde(default)]
+    pub self_healed_worktrees: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -281,6 +283,8 @@ impl PreparedInputDelivery {
     }
 }
 
+type ResourceQuiesceEntry = ((i64, i64, i64), i64);
+
 pub struct NativeProjectHost {
     data_home: PathBuf,
     host_identity: HostIdentity,
@@ -310,6 +314,7 @@ pub struct NativeProjectHost {
     active_candidate_reviews: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
     active_conversations: Mutex<HashMap<String, String>>,
     worktree_gc_last_run: Mutex<HashMap<String, i64>>,
+    maintenance_resource_quiesce: Mutex<HashMap<String, ResourceQuiesceEntry>>,
     directory: BotDirectory,
     conversations: ConversationStore,
     digests: DigestQueue,
@@ -577,6 +582,7 @@ impl NativeProjectHost {
             active_candidate_reviews: Arc::new(Mutex::new(HashMap::new())),
             active_conversations: Mutex::new(HashMap::new()),
             worktree_gc_last_run: Mutex::new(HashMap::new()),
+            maintenance_resource_quiesce: Mutex::new(HashMap::new()),
             host_identity,
             data_home: home,
         })
@@ -3372,12 +3378,33 @@ impl NativeProjectHost {
         // there are no plans to verify or worktrees to reclaim. A stranded
         // delivery cursor still needs reconciliation independently.
         let fg = foreground::Foreground::open(self, &profile)?;
-        let has_matters = fg
+        let mut has_matters = fg
             .kernel
             .needs_matter_maintenance(workspace_id)
             .map_err(foreground::error)?;
         let logical = fg.logical;
         drop(fg.kernel);
+        if has_matters && !cancel.is_cancelled() {
+            match self.self_heal_unknown_worktree_resources(workspace_id) {
+                Ok(healed) => {
+                    let count = healed.healed_none + healed.healed_cleaned;
+                    report.self_healed_worktrees = count;
+                    if count > 0
+                        && let Ok(k) =
+                            peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                        && let Ok(still_needed) = k.needs_matter_maintenance(workspace_id)
+                    {
+                        has_matters = still_needed;
+                    }
+                }
+                Err(error) => {
+                    peer_runtime::diagnostics::stderr_line(format_args!(
+                        "project-host worktree-self-heal failed workspace={workspace_id} code={}",
+                        error.code,
+                    ));
+                }
+            }
+        }
         let has_sessions =
             has_matters || self.supervisor.has_classic_session(workspace_id, |_| true);
         let mut plans = if has_sessions {
@@ -3554,6 +3581,11 @@ impl NativeProjectHost {
                 }
             }
         }
+
+        let quiesce_now_ms = parse_iso_ms(at_iso)
+            .or_else(|| parse_iso_ms(&now_iso()))
+            .unwrap_or_default();
+        self.update_maintenance_resource_quiesce(workspace_id, quiesce_now_ms);
 
         Ok(report)
     }
@@ -4531,6 +4563,7 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
         return false;
     }
     let mut active_referenced = Vec::new();
+    let mut plan_approval_referenced = Vec::new();
     let mut cancelled_referenced = Vec::new();
     for ev in events {
         let kind = ev["kind"].as_str().unwrap_or("");
@@ -4549,6 +4582,10 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
             if !active_referenced.contains(&sid) {
                 active_referenced.push(sid);
             }
+        } else if kind == "needs_user" && ev["payload"]["need"].as_str() == Some("plan_approval") {
+            if !plan_approval_referenced.contains(&sid) {
+                plan_approval_referenced.push(sid);
+            }
         } else if (kind == "session_ended"
             && ev["payload"]["status"].as_str() == Some("cancelled")
             && ev["payload"]["initiatedBy"].as_str() == Some("project_agent"))
@@ -4563,29 +4600,39 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
     }
     // Self-initiated cancellation echoes never need a fresh wake turn even if unrelated
     // historical sessions are waiting or result_ready.
-    if active_referenced.is_empty() && !cancelled_referenced.is_empty() {
+    if active_referenced.is_empty()
+        && plan_approval_referenced.is_empty()
+        && !cancelled_referenced.is_empty()
+    {
         return cancelled_referenced.iter().all(|sid| {
             sessions
                 .iter()
                 .any(|row| row.session_id == *sid && row.status == "cancelled")
         });
     }
+    let awaiting_plan_approval = |row: &crate::WorkSessionSummary| {
+        row.phase == "awaiting_approval" && row.status == "waiting_user"
+    };
     if sessions.iter().any(|row| {
         matches!(
             row.status.as_str(),
             "waiting_user" | "waiting_agent" | "result_ready" | "interrupted"
-        )
+        ) && !awaiting_plan_approval(row)
     }) {
         return false;
     }
     active_referenced.iter().all(|sid| {
         sessions.iter().any(|row| {
             row.session_id == *sid
-                && matches!(
+                && (matches!(
                     row.status.as_str(),
                     "queued" | "starting" | "running" | "verifying"
-                )
+                ) || awaiting_plan_approval(row))
         })
+    }) && plan_approval_referenced.iter().all(|sid| {
+        sessions
+            .iter()
+            .any(|row| row.session_id == *sid && awaiting_plan_approval(row))
     }) && cancelled_referenced.iter().all(|sid| {
         sessions
             .iter()
@@ -5230,6 +5277,76 @@ mod tests {
                 .unwrap()
                 .metadata
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn routine_host_wake_wait_absorbs_spawned_for_awaiting_approval_only() {
+        let session = crate::WorkSessionSummary {
+            session_id: "sess-approval".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            conversation_id: "sess-approval".to_owned(),
+            plan_id: "plan-approval".to_owned(),
+            title: "Plan approval session".to_owned(),
+            status: "waiting_user".to_owned(),
+            phase: "awaiting_approval".to_owned(),
+            read_only: false,
+            priority: "normal".to_owned(),
+            updated_at: "2026-12-17T00:00:00Z".to_owned(),
+            accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
+            accepted_by: None,
+            worktree_path: None,
+            approval_id: Some("appr-1".to_owned()),
+            handoff_status: None,
+            anchor_message_ids: Vec::new(),
+            follow_up_epoch: Some(0),
+        };
+        let spawned_and_plan_approval = vec![
+            json!({
+                "kind": "session_spawned",
+                "sessionId": "sess-approval",
+                "payload": { "phase": "awaiting_approval" }
+            }),
+            json!({
+                "kind": "needs_user",
+                "sessionId": "sess-approval",
+                "payload": { "need": "plan_approval" }
+            }),
+        ];
+        assert!(
+            is_routine_host_wake_wait(&spawned_and_plan_approval, std::slice::from_ref(&session)),
+            "session_spawned + durable plan_approval echo must not trigger a spurious host wake turn"
+        );
+        let worker_tool_approval = vec![json!({
+            "kind": "needs_user",
+            "sessionId": "sess-approval",
+            "payload": { "need": "approval" }
+        })];
+        assert!(
+            !is_routine_host_wake_wait(&worker_tool_approval, std::slice::from_ref(&session)),
+            "runtime tool approval needs_user must still wake host"
+        );
+        let ended = vec![json!({
+            "kind": "session_ended",
+            "sessionId": "sess-approval",
+            "payload": { "status": "completed" }
+        })];
+        assert!(
+            !is_routine_host_wake_wait(&ended, std::slice::from_ref(&session)),
+            "non-routine session_ended must still wake host"
+        );
+        let question = vec![json!({ "kind": "worker_question", "sessionId": "sess-approval" })];
+        assert!(
+            !is_routine_host_wake_wait(&question, std::slice::from_ref(&session)),
+            "worker_question must still wake host"
+        );
+        let mut waiting_runner = session.clone();
+        waiting_runner.phase = "running".to_owned();
+        assert!(
+            !is_routine_host_wake_wait(&spawned_and_plan_approval, &[waiting_runner]),
+            "non-approval waiting_user session must still prevent routine wake absorption"
         );
     }
 

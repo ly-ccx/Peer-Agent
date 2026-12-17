@@ -11,6 +11,8 @@ import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import { shouldAcceptBotActivity } from '../state/useBotConversation';
 
 export const matterGroups = ['needsYou', 'active', 'delivered', 'cancelled'] as const;
+export const INITIAL_CLOSED_MATTER_LIMIT = 30;
+export const ACTIVE_MATTER_PAGE_LIMIT = 100;
 
 export function normalizeMatterList(list: MatterList): MatterList {
   const seen = new Set<string>();
@@ -48,7 +50,11 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
       setLoading(true);
       const ticket = slot?.begin('matter');
       try {
-        const read = (page?: MatterListPage) => clientApi.projectMatter({ method: 'list', workspaceId, page: { limit: 100, deliveredLimit: 100, ...page } });
+        const read = (page?: MatterListPage) => clientApi.projectMatter({
+          method: 'list',
+          workspaceId,
+          page: { limit: INITIAL_CLOSED_MATTER_LIMIT, deliveredLimit: INITIAL_CLOSED_MATTER_LIMIT, ...page },
+        });
         const first = await read();
         if (!first.ok) throw Error(first.code);
         ticket?.commit(normalizeMatterList(first));
@@ -56,13 +62,21 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
         const counts = { ...pages.current };
         await Promise.all(matterGroups.map(async group => {
           const key = `${group}Cursor` as const;
-          // Load all live decisions and reviews, bounded by this snapshot's active count.
-          // Archive pages remain explicitly requested.
-          const additional = group === 'active' || group === 'needsYou'
-            ? Math.max(0, Math.ceil(first.activeCount / 100) - 1) : 0;
+          // Load 100% of live active/needsYou matters without truncating them;
+          // archive pages (delivered/cancelled) stay bounded at INITIAL_CLOSED_MATTER_LIMIT
+          // and are fetched incrementally only when the user explicitly requests more history.
+          const isLiveGroup = group === 'active' || group === 'needsYou';
+          const remainingLive = isLiveGroup ? Math.max(0, first.activeCount - INITIAL_CLOSED_MATTER_LIMIT) : 0;
+          const additional = isLiveGroup && remainingLive > 0
+            ? Math.ceil(remainingLive / ACTIVE_MATTER_PAGE_LIMIT) : 0;
           const budget = Math.max(additional, counts[group] ?? 0);
           for (let index = 0; index < budget && list[key] && live; index++) {
-            const next = await read({ [key]: list[key] });
+            const pageSize = isLiveGroup ? ACTIVE_MATTER_PAGE_LIMIT : INITIAL_CLOSED_MATTER_LIMIT;
+            const next = await read({
+              limit: pageSize,
+              deliveredLimit: pageSize,
+              [key]: list[key],
+            });
             if (!next.ok) throw Error(next.code);
             list[group] = [...list[group], ...next[group]];
             list[key] = next[key];

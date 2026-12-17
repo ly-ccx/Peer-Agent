@@ -347,6 +347,28 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             60,
         )
     };
+    let reconcile_and_close_matter = || {
+        available_action(
+            format!("close_matter-{id}"),
+            Kind::CloseMatter,
+            "核对并关闭",
+            "Reconcile & close",
+            true,
+            None,
+            15,
+        )
+    };
+    let mark_handled_matter = || {
+        available_action(
+            format!("close_matter-{id}"),
+            Kind::CloseMatter,
+            "标记已处理",
+            "Mark closed",
+            true,
+            None,
+            15,
+        )
+    };
     let open_permissions = || {
         available_action(
             format!("open_permissions-{id}"),
@@ -411,14 +433,17 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             .any(|c| is_restricted_local_code(c));
 
     // 1. EffectUnknown (crash / stop unconfirmed / mailbox unknown)
-    if matches!(
+    // Historical frozen `execution_outcome = 'unknown'` does not re-open an already
+    // reconciled/cancelled Matter once its run, finalization, timeline and mailbox settled.
+    let active_unknown = matches!(
         input.run_state.as_deref(),
         Some("effect_unknown" | "unknown")
-    ) || input.execution_outcome == Some(O::Unknown)
+    ) || (input.matter_status != "cancelled"
+        && input.execution_outcome == Some(O::Unknown))
         || input.finalization_status == F::Unknown
         || input.timeline_status == T::Unknown
-        || input.mailbox_unknown
-    {
+        || input.mailbox_unknown;
+    if active_unknown {
         let tool_calls = input
             .evidence_facts
             .as_ref()
@@ -441,7 +466,11 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             detail_line: Some(detail),
             attention_flags: flags,
             duration_ms,
-            actions: vec![reconcile_unknown(), open_detail(), close_matter()],
+            actions: vec![
+                reconcile_unknown(),
+                reconcile_and_close_matter(),
+                open_detail(),
+            ],
         };
     }
 
@@ -537,9 +566,41 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 actions: vec![rerun_matter(), open_detail(), close_matter()],
             };
         }
+        if input.matter_status == "waiting"
+            && !matches!(
+                input.run_state.as_deref(),
+                Some("running" | "reserved" | "stopping")
+            )
+        {
+            let detail = if input.legacy_compat {
+                loc(
+                    "迁移自旧版的遗留等待任务，可核对并关闭或重新执行",
+                    "Migrated waiting task; reconcile and close or rerun",
+                )
+            } else {
+                loc(
+                    "任务处于等待状态，可核对并关闭或继续推进",
+                    "Task is waiting; reconcile and close or continue",
+                )
+            };
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("等待处理", "Waiting"),
+                detail_line: Some(detail),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![reconcile_and_close_matter(), open_detail()],
+            };
+        }
         if input.matter_status == "pending"
             || matches!(input.run_state.as_deref(), Some("reserved" | "queued"))
         {
+            let mut actions = Vec::with_capacity(2);
+            if input.legacy_compat || input.run_state.is_none() {
+                actions.push(reconcile_and_close_matter());
+            }
+            actions.push(open_detail());
             return MatterPresentationV1 {
                 phase: Phase::Queued,
                 tone: Tone::Neutral,
@@ -547,7 +608,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 detail_line: None,
                 attention_flags: flags,
                 duration_ms,
-                actions: vec![open_detail()],
+                actions,
             };
         }
         return MatterPresentationV1 {
@@ -740,7 +801,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 detail_line: Some(loc("工作树无新增提交", "No new commits in worktree")),
                 attention_flags: flags,
                 duration_ms,
-                actions: vec![open_detail(), rerun_matter(), close_matter()],
+                actions: vec![open_detail(), rerun_matter(), mark_handled_matter()],
             };
         }
         return MatterPresentationV1 {
@@ -750,7 +811,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             detail_line: blocked_fact_copy(&input.reason_codes, false).map(|(zh, en)| loc(zh, en)),
             attention_flags: flags,
             duration_ms,
-            actions: vec![close_matter(), rerun_matter(), open_detail()],
+            actions: vec![mark_handled_matter(), rerun_matter(), open_detail()],
         };
     }
 
@@ -1668,7 +1729,7 @@ pub fn read(
         return Err(Error::Incompatible);
     }
     let s = k
-        .read_bot_projection_snapshot(
+        .read_bot_projection_snapshot_with_options(
             main.workspace,
             main.bot,
             main.logical,
@@ -1676,7 +1737,7 @@ pub fn read(
                 .map(i64::try_from)
                 .transpose()
                 .map_err(|_| Error::Incompatible)?,
-            512,
+            db::ProjectionSnapshotOptions::for_read_projection_v1(),
         )
         .map_err(|e| match e {
             db::Error::Fenced => Error::PermissionDenied,
@@ -1869,6 +1930,83 @@ pub fn read(
         tombstones: vec![],
         next_cursor,
         reset_required: reset,
+        archived_total: Some(s.archived_total as u64),
+        has_more_archived: Some(s.has_more_archived),
+        next_archived_cursor: s.next_archived_cursor.map(|c| c.encode()),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedMatterProjectionPage {
+    pub generation: u64,
+    pub snapshot_seq: u64,
+    pub items: Vec<MatterProjectionV2>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Read-only deterministic cursor pagination over fully closed archived Matters,
+/// projecting every item through the single authoritative `MatterPresentationV1` builder.
+pub fn read_archived_matters_page(
+    k: &db::MatterKernelV10,
+    main: Main<'_>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ArchivedMatterProjectionPage> {
+    if !(1..=100).contains(&limit) {
+        return Err(Error::Incompatible);
+    }
+    let decoded = cursor
+        .map(db::ArchivedMatterCursor::decode)
+        .transpose()
+        .map_err(|_| Error::Incompatible)?;
+    let page = k
+        .read_archived_matters_page(
+            main.workspace,
+            main.bot,
+            main.logical,
+            decoded.as_ref(),
+            limit,
+        )
+        .map_err(|e| match e {
+            db::Error::Fenced => Error::PermissionDenied,
+            e => e.into(),
+        })?;
+    let snapshot = db::BotProjectionDbSnapshot {
+        generation: page.generation,
+        snapshot_seq: page.snapshot_seq,
+        writer_mode: db::WorkspaceMode::Active,
+        quarantine_reasons: Vec::new(),
+        segment_no: None,
+        reset_required: false,
+        matters: page.matters,
+        runs: page.runs,
+        results: page.results,
+        resources: page.resources,
+        views: page.views,
+        attempts: Vec::new(),
+        gates: page.gates,
+        mailbox: page.mailbox,
+        activities: Vec::new(),
+        timeline: Vec::new(),
+        active_matter_count: 0,
+        archived_total: 0,
+        has_more_archived: page.has_more,
+        next_archived_cursor: page.next_cursor.clone(),
+    };
+    let mut actions = Vec::new();
+    let mut items = Vec::with_capacity(snapshot.matters.len());
+    for m in &snapshot.matters {
+        items.push(item(&snapshot, m, k.data_home(), &mut actions)?);
+    }
+    Ok(ArchivedMatterProjectionPage {
+        generation: snapshot.generation as u64,
+        snapshot_seq: snapshot.snapshot_seq as u64,
+        items,
+        has_more: page.has_more,
+        next_cursor: page.next_cursor.map(|c| c.encode()),
     })
 }
 fn page<T>(v: Vec<T>, start: usize, end: usize) -> Vec<T> {

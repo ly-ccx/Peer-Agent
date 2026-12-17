@@ -1273,6 +1273,138 @@ impl MatterWrite<'_> {
         Ok(())
     }
 
+    pub fn is_workspace_quarantined(&self) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state IN ('copying','quarantined'))
+             OR EXISTS(SELECT 1 FROM legacy_map WHERE workspace_id=?1 AND disposition='unknown')
+             OR EXISTS(SELECT 1 FROM workspace_writer WHERE workspace_id=?1 AND mode='paused')",
+            params![self.scope],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn has_legacy_closeable_state(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state!='settled')
+             OR EXISTS(SELECT 1 FROM matter_results WHERE workspace_id=?1 AND matter_id=?2
+                AND (verification_status IN ('blocked','unknown')
+                     OR execution_outcome='unknown'
+                     OR finalization_status IN ('pending','running','failed','unknown')
+                     OR timeline_delivery_status IN ('pending','dead_letter','unknown')
+                     OR needs_user_action_kind IS NOT NULL))
+             OR EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state IN ('pending','unknown')
+                AND (subject_id=?2
+                     OR subject_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2)
+                     OR subject_id IN (SELECT session_id FROM matter_runs WHERE scope=?1 AND matter_id=?2)))
+             OR EXISTS(SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND state IN ('pending','unknown'))
+             OR EXISTS(SELECT 1 FROM decision_gates WHERE scope=?1 AND matter_id=?2 AND status='open')
+             OR EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND matter_id=?2 AND state IN ('unknown','blocked'))",
+            params![self.scope, id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// ADR 164 Wave D (Module D3): Transactionally reconcile migrated/unconfirmed stuck state
+    /// (`effect_unknown` runs, legacy `control_operations`, pending/unknown mailbox/gates/results)
+    /// when no live worker process, active run lease, or active fence exists. Never bypasses
+    /// quarantine or touches unrelated matters.
+    pub fn reconcile_unknown_matter_state(
+        &self,
+        id: &str,
+        operation_id: &str,
+        reason: &str,
+        now_ms: i64,
+        now_iso: &str,
+    ) -> MatterStoreResult<usize> {
+        let has_live_execution: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state IN ('running','stopping'))
+             OR EXISTS(SELECT 1 FROM matter_run_leases WHERE matter_id=?2 AND state='active')
+             OR EXISTS(SELECT 1 FROM worker_fences f
+                JOIN matter_runs r ON r.scope=f.scope AND r.session_id=f.session_id
+                WHERE r.scope=?1 AND r.matter_id=?2 AND (f.fenced=1 OR f.disposition!='stopped'))
+             OR EXISTS(SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND state='leased')",
+            params![self.scope, id],
+            |r| r.get(0),
+        )?;
+        if has_live_execution {
+            return Err(MatterStoreError::Unavailable);
+        }
+
+        let mut reconciled = 0usize;
+        reconciled += self.db.execute(
+            "UPDATE matter_runs
+             SET state='settled', ended_at=coalesce(ended_at, ?3), version=version+1
+             WHERE scope=?1 AND matter_id=?2 AND state IN ('effect_unknown','waiting','reserved')",
+            params![self.scope, id, now_ms],
+        )?;
+        let receipt_json = serde_json::json!({
+            "reconciledBy": operation_id,
+            "reason": reason,
+            "at": now_ms,
+        })
+        .to_string();
+        reconciled += self.db.execute(
+            "UPDATE control_operations
+             SET state='committed', receipt_json=?3, updated_at_ms=?4
+             WHERE scope=?1 AND state IN ('pending','unknown')
+               AND (subject_id=?2
+                    OR subject_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2)
+                    OR subject_id IN (SELECT session_id FROM matter_runs WHERE scope=?1 AND matter_id=?2))",
+            params![self.scope, id, receipt_json, now_ms],
+        )?;
+        reconciled += self.db.execute(
+            "UPDATE worker_mailbox
+             SET state='cancelled', lease_owner=NULL, lease_until=NULL, version=version+1
+             WHERE matter_id=?2 AND state IN ('pending','unknown')
+               AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",
+            params![self.scope, id],
+        )?;
+        reconciled += self.db.execute(
+            "UPDATE decision_gates
+             SET status='cancelled', answers_json=NULL, updated_at=?3, version=version+1
+             WHERE scope=?1 AND matter_id=?2 AND status='open'",
+            params![self.scope, id, now_iso],
+        )?;
+        reconciled += self.db.execute(
+            "UPDATE gate_continuation
+             SET state='committed', lease_owner=NULL, lease_until=NULL, version=version+1
+             WHERE matter_id=?2 AND state IN ('pending','unknown')
+               AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",
+            params![self.scope, id],
+        )?;
+        reconciled += self.db.execute(
+            "UPDATE dispatch_preparations
+             SET plan_id=coalesce(plan_id, 'reconciled:' || operation_id),
+                 selection_json=coalesce(selection_json, '{}'),
+                 diagnostic_json=coalesce(diagnostic_json, json_object('reconciled', 1, 'operationId', ?3)),
+                 state='cancelled'
+             WHERE scope=?1 AND matter_id=?2 AND state IN ('unknown','blocked')",
+            params![self.scope, id, operation_id],
+        )?;
+        reconciled += self.db.execute(
+            "UPDATE matter_results
+             SET finalization_status=CASE
+                    WHEN finalization_status IN ('pending','running','failed','unknown') THEN 'superseded'
+                    ELSE finalization_status END,
+                 timeline_delivery_status=CASE
+                    WHEN timeline_delivery_status IN ('pending','dead_letter','unknown') THEN 'none'
+                    ELSE timeline_delivery_status END,
+                 needs_user_action_kind=NULL,
+                 needs_user_action_json=NULL,
+                 version=version+1
+             WHERE workspace_id=?1 AND matter_id=?2
+               AND (finalization_status IN ('pending','running','failed','unknown')
+                    OR timeline_delivery_status IN ('pending','dead_letter','unknown')
+                    OR needs_user_action_kind IS NOT NULL)",
+            params![self.scope, id],
+        )?;
+        self.db.execute(
+            "UPDATE matters SET active_run_id=NULL WHERE scope=?1 AND matter_id=?2",
+            params![self.scope, id],
+        )?;
+        Ok(reconciled)
+    }
+
     /// Read the committed result during settlement, scoped to the original Matter.
     /// Request admission and caller retries still require fingerprint-checked replay.
     pub fn dispatch_receipt(
