@@ -63,7 +63,7 @@ pub(crate) mod parent_coordination;
 pub(crate) use followup::SessionMessageSender;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod external_verifier;
-mod external_worker;
+pub(crate) mod external_worker;
 pub(crate) mod gate;
 mod runtime_identity;
 mod terminal;
@@ -4840,6 +4840,12 @@ impl SessionSupervisor {
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
             let origin = &mut updated["delegationOrigin"];
             origin["workerDiagnostic"] = outcome.stop["workerDiagnostic"].clone();
+            if outcome.stop["outputExceededLimit"] == true {
+                origin["outputExceededLimit"] = json!(true);
+            }
+            if !outcome.stop["overflowArtifactRef"].is_null() {
+                origin["overflowArtifactRef"] = outcome.stop["overflowArtifactRef"].clone();
+            }
             let external = external_worker::external(&updated);
             let is_matter = updated["delegationOrigin"]["matterId"].is_string();
             let mut delivery_failure = None;

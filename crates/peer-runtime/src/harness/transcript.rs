@@ -217,6 +217,7 @@ impl HarnessTranscript {
         tool: &str,
         allowed: bool,
         shell_denial: Option<(&str, Option<&str>)>,
+        summary: Option<&str>,
     ) -> Result<(), &'static str> {
         if self.is_task() {
             return Err("task_turn_tools_denied");
@@ -232,6 +233,16 @@ impl HarnessTranscript {
         if let Some((reason, param_hash)) = shell_denial {
             message["runtimeProtocol"]["denialReason"] = json!(reason);
             message["runtimeProtocol"]["paramHash"] = json!(param_hash);
+        }
+        if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+            let redacted = peer_store::memory_markdown::redact_credential_text(summary);
+            let mut end = redacted.len().min(240);
+            while end > 0 && !redacted.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                message["runtimeProtocol"]["summary"] = json!(&redacted[..end]);
+            }
         }
         if let Some(handler) = &self.foreground {
             return handler(&message).map(drop);

@@ -116,15 +116,18 @@ impl RuntimePermissionTranslator {
             allowed_tools: "",
             tools: match self {
                 Self::ReadOnly => "Read,Glob,Grep,LS",
-                Self::Ask | Self::AutoWorkspace => "Read,Glob,Grep,LS,Write,Edit",
-                Self::FullAccess => "Read,Glob,Grep,LS,Write,Edit,Bash",
+                Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
+                    "Read,Glob,Grep,LS,Write,Edit,Bash"
+                }
             },
-            // ReadOnly never admits writes or shell; Ask/AutoWorkspace keep shell gated;
-            // FullAccess admits Bash subject to hook and protected-path/secret checks.
+            // ReadOnly never admits writes or shell; Ask/AutoWorkspace admit Bash
+            // strictly through the private PreToolUse -> ClaudeApprovalBridge live
+            // approval card; FullAccess admits Bash subject to hook and red-line
+            // checks. NotebookEdit and PowerShell stay disallowed across all tiers
+            // until equivalent command/path red-line bridges exist.
             disallowed_tools: match self {
                 Self::ReadOnly => "Write,Edit,NotebookEdit,Bash,PowerShell",
-                Self::Ask | Self::AutoWorkspace => "NotebookEdit,Bash,PowerShell",
-                Self::FullAccess => "NotebookEdit,PowerShell",
+                Self::Ask | Self::AutoWorkspace | Self::FullAccess => "NotebookEdit,PowerShell",
             },
             policy: self,
         }
@@ -166,11 +169,27 @@ impl ClaudePermissions {
         self.policy.decide(access, in_workspace, protected)
     }
 
+    pub fn is_read_only(self) -> bool {
+        self.policy == RuntimePermissionTranslator::ReadOnly
+    }
+
     /// Bash under `FullAccess` still enforces the non-negotiable secret and
     /// protected-path red line across all modes.
     pub fn allows_bash_command(self, command: &str) -> bool {
         self.policy == RuntimePermissionTranslator::FullAccess
             && !command.trim().is_empty()
+            && !command_accesses_protected_resource(command)
+    }
+
+    /// Bash under `Ask` / `AutoWorkspace` is admitted to the live Core approval
+    /// card (`PreToolUse -> ClaudeApprovalBridge -> ExternalPermissionPort`)
+    /// only after passing the same non-negotiable secret and protected-path red
+    /// line. `ReadOnly` never admits Bash.
+    pub fn admits_bash_for_approval(self, command: &str) -> bool {
+        matches!(
+            self.policy,
+            RuntimePermissionTranslator::Ask | RuntimePermissionTranslator::AutoWorkspace
+        ) && !command.trim().is_empty()
             && !command_accesses_protected_resource(command)
     }
 }
@@ -400,8 +419,8 @@ mod tests {
                 LocalAccessLevel::AskBeforeLocal,
                 "read-only",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit",
-                "NotebookEdit,Bash,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 AskDecision,
             ),
             (
@@ -409,8 +428,8 @@ mod tests {
                 LocalAccessLevel::SessionLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit",
-                "NotebookEdit,Bash,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 CheckGrant,
             ),
             (
@@ -487,6 +506,24 @@ mod tests {
                 assert_ne!(acp.decide(Write, false, false), CheckGrant);
                 assert_ne!(acp.decide(Execute, true, false), CheckGrant);
                 assert!(!claude.allows_bash_command("git status --short"));
+                if matches!(level, Ask | AutoWorkspace) {
+                    assert!(claude.admits_bash_for_approval("git status --short"));
+                    for blocked in [
+                        "cat .env",
+                        "cat ~/.ssh/id_rsa",
+                        "cat ~/.aws/credentials",
+                        "cat ~/.netrc",
+                        "cat ~/.peer-agent/credentials.json",
+                        "echo sk-1234567890abcdefghijklmnop",
+                    ] {
+                        assert!(
+                            !claude.admits_bash_for_approval(blocked),
+                            "{level:?} must still hard-refuse protected command: {blocked}"
+                        );
+                    }
+                } else {
+                    assert!(!claude.admits_bash_for_approval("git status --short"));
+                }
             }
             if level == ReadOnly {
                 assert_eq!(claude.decide(Read, false, false), Deny);

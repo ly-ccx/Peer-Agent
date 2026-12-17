@@ -57,6 +57,8 @@ pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError>
         "pendingSteerEpoch",
         "matterWaitEventId",
         "agentWaitMessageId",
+        "outputExceededLimit",
+        "overflowArtifactRef",
     ] {
         if let Some(v) = o.get(k) {
             resume[k] = v.clone()

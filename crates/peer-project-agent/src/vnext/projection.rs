@@ -927,8 +927,40 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
     }
 }
 
+fn pre_crash_evidence_fallback(
+    data_home: Option<&std::path::Path>,
+    run: Option<&db::RunRecord>,
+    execution_outcome: Option<ProjectionOutcome>,
+) -> Option<ExecutionEvidenceFact> {
+    let home = data_home?;
+    let run = run?;
+    let is_unknown = matches!(run.state.as_str(), "effect_unknown" | "unknown")
+        || execution_outcome == Some(ProjectionOutcome::Unknown);
+    if !is_unknown || run.session_id.trim().is_empty() {
+        return None;
+    }
+    let rows = peer_store::ToolProvenance::new(home)
+        .list_for_conversation(&run.session_id, None)
+        .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let (facts, _) =
+        crate::supervisor::gate::collect_execution_evidence_from_rows(&rows, None, None, true);
+    (facts.tool_call_count > 0).then_some(facts)
+}
+
 pub fn build_matter_presentation_from_records(
     records: &db::MatterPresentationRecords,
+    awaiting_approval: bool,
+    failure_code: Option<&str>,
+) -> Result<MatterPresentationBundle> {
+    build_matter_presentation_from_records_with_home(records, None, awaiting_approval, failure_code)
+}
+
+pub fn build_matter_presentation_from_records_with_home(
+    records: &db::MatterPresentationRecords,
+    data_home: Option<&std::path::Path>,
     awaiting_approval: bool,
     failure_code: Option<&str>,
 ) -> Result<MatterPresentationBundle> {
@@ -939,6 +971,9 @@ pub fn build_matter_presentation_from_records(
     let extracted = extract_verification_evidence(r);
     let (is_git_worktree, legacy_compat) = parse_contract_binding(run);
     let execution_outcome = r.map(|res| state(&res.execution_outcome)).transpose()?;
+    let evidence_facts = extracted
+        .evidence_facts
+        .or_else(|| pre_crash_evidence_fallback(data_home, run, execution_outcome));
     let finalization_status = state(r.map_or("pending", |res| &res.finalization_status))?;
     let timeline_status = state(r.map_or("none", |res| &res.timeline_delivery_status))?;
     let ended_at_ms = run
@@ -971,7 +1006,7 @@ pub fn build_matter_presentation_from_records(
         timeline_status,
         mailbox_unknown: records.mailbox_unknown,
         needs_user_action_kind: r.and_then(|res| res.needs_user_action_kind.clone()),
-        evidence_facts: extracted.evidence_facts.clone(),
+        evidence_facts: evidence_facts.clone(),
         worktree_facts: extracted.worktree_facts.clone(),
         attention_flags: extracted.attention_flags,
         failure_code: failure_code.map(str::to_owned),
@@ -985,7 +1020,7 @@ pub fn build_matter_presentation_from_records(
         presentation,
         is_git_worktree,
         legacy_compat,
-        evidence_facts: extracted.evidence_facts,
+        evidence_facts,
         worktree_facts: extracted.worktree_facts,
     })
 }
@@ -1423,6 +1458,7 @@ fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
 fn item(
     s: &db::BotProjectionDbSnapshot,
     m: &db::MatterRecord,
+    data_home: Option<&std::path::Path>,
     actions: &mut Vec<NeedsYouActionProjection>,
 ) -> Result<MatterProjectionV2> {
     let run = s.runs.iter().find(|r| {
@@ -1488,6 +1524,9 @@ fn item(
         })
     });
     let extracted = extract_verification_evidence(r);
+    let evidence_facts = extracted
+        .evidence_facts
+        .or_else(|| pre_crash_evidence_fallback(data_home, run, execution_outcome));
     let (is_git_worktree, legacy_compat) = parse_contract_binding(run);
     let ended_at_ms = run
         .and_then(|x| x.ended_at)
@@ -1519,7 +1558,7 @@ fn item(
         timeline_status: timeline.status,
         mailbox_unknown,
         needs_user_action_kind: r.and_then(|x| x.needs_user_action_kind.clone()),
-        evidence_facts: extracted.evidence_facts,
+        evidence_facts,
         worktree_facts: extracted.worktree_facts,
         attention_flags: extracted.attention_flags,
         failure_code: None,
@@ -1679,7 +1718,7 @@ pub fn read(
     }
     let mut items = vec![];
     for m in &s.matters {
-        let x = item(&s, m, &mut actions)?;
+        let x = item(&s, m, k.data_home(), &mut actions)?;
         // ADR 164 §3.6 / §5.4: Once a Matter is acked into the natural main-chat timeline,
         // never push it into snapshot.rail (eliminates permanent bottom `> 已汇报的事件 (N)`).
         if x.timeline.status != TimelineState::Acked

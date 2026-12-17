@@ -263,6 +263,14 @@ impl MatterKernelV10 {
             _guard: guard,
         })
     }
+
+    /// Return the owning `<data_home>` directory when this kernel was opened on
+    /// a live `<data_home>/project-runtime/matters.sqlite` database.
+    pub fn data_home(&self) -> Option<&Path> {
+        (self.root.file_name() == Some(std::ffi::OsStr::new("project-runtime")))
+            .then(|| self.root.parent())
+            .flatten()
+    }
     pub fn installed_registration(&self, workspace: &str, root: &str) -> Result<String> {
         if self.db.path().map(Path::new).and_then(Path::file_name)
             != Some(std::ffi::OsStr::new("matters.sqlite"))

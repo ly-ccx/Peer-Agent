@@ -784,10 +784,22 @@ impl Host<'_> {
                         "Review the target and its expected revision before applying this update.",
                     )
                 } else if operation.requires_once_approval {
-                    (
-                        "project_creation_review",
-                        "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
-                    )
+                    if permission == ProviderPermission::ProjectWrite {
+                        (
+                            "project_creation_review",
+                            "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
+                        )
+                    } else if level == LocalAccessLevel::AskBeforeLocal {
+                        (
+                            "ask_before_local",
+                            "The current access level requires approval before this local call.",
+                        )
+                    } else {
+                        (
+                            "local_approval_required",
+                            "This action needs your approval before local execution.",
+                        )
+                    }
                 } else if operation.requires_process_approval {
                     (
                         "approval_required_no_os_sandbox",

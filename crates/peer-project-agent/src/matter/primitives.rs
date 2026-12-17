@@ -3479,7 +3479,10 @@ pub(crate) fn auto_submit_external_bound(
     if output.trim().is_empty() {
         return Ok(ExternalDelivery::Missing);
     }
-    if crate::supervisor::gate::error_envelope(output) {
+    if crate::supervisor::gate::error_envelope_with_tools(
+        output,
+        plan["deliveryToolCount"].as_u64().unwrap_or(0),
+    ) {
         let binding = &plan["deliveryBinding"];
         let changed = binding["worktreePath"]
             .as_str()

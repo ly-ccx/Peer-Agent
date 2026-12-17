@@ -15,7 +15,7 @@ fn required(value: &Value) -> Result<&str, ProjectError> {
 }
 
 impl SessionSupervisor {
-    pub(super) fn bound_worker_preflight(
+    pub(crate) fn bound_worker_preflight(
         &self,
         plan: &Value,
     ) -> Result<Option<db::WorkerLaunch>, ProjectError> {

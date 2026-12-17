@@ -1,5 +1,6 @@
 use super::*;
 use peer_protocol::project_matter::WorkerCheckoutFailure;
+use peer_protocol::projection::OverflowArtifactRef;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, WorkerEvent};
 use peer_runtime::{
     conversation_host::{ConversationAccess, DirectTurnOptions},
@@ -11,6 +12,7 @@ use peer_runtime::{
     },
     manifest::RuntimeInstanceStore,
 };
+use std::collections::{HashSet, VecDeque};
 
 pub(super) fn external(plan: &Value) -> bool {
     matches!(
@@ -308,10 +310,21 @@ impl SessionSupervisor {
                 HarnessRole::Worker,
             )
         };
-        let mut content = String::new();
-        let mut report_bytes = 0_usize;
-        let mut output_exceeded_limit = false;
+        let canonical_run_id = crate::matter::spec_files::canonical_matter_run_id(plan)
+            .unwrap_or(session)
+            .to_owned();
+        let mut report_accumulator = spec.is_some().then(|| {
+            ExternalReportAccumulator::new(
+                &self.data_home,
+                matter_id,
+                &canonical_run_id,
+                epoch,
+                peer_store::MAX_MATTER_ARTIFACT_BYTES as usize,
+            )
+        });
+        let mut non_spec_content = String::new();
         let mut tool_calls = 0_usize;
+        let mut observed_tool_ids = HashSet::<String>::new();
         let mut last_text = None::<std::time::Instant>;
         let mut denials = Vec::<(Option<String>, Value)>::new();
         let mut cancelled_steps = std::collections::BTreeSet::<String>::new();
@@ -457,19 +470,12 @@ impl SessionSupervisor {
         };
         let mut observe = |event| match event {
             WorkerObservation::Text(text) => {
-                if spec.is_some() {
-                    let limit = peer_store::MAX_MATTER_ARTIFACT_BYTES as usize;
-                    report_bytes = report_bytes.saturating_add(text.len());
-                    if report_bytes <= limit {
-                        content.push_str(&text);
-                    } else {
-                        output_exceeded_limit = true;
-                        content.clear();
-                    }
+                if let Some(accumulator) = report_accumulator.as_mut() {
+                    accumulator.push(&text);
                 } else {
-                    content.push_str(crate::runner::clip_utf8_bytes(
+                    non_spec_content.push_str(crate::runner::clip_utf8_bytes(
                         &crate::redact_shell_output(&text),
-                        64_000_usize.saturating_sub(content.len()),
+                        64_000_usize.saturating_sub(non_spec_content.len()),
                     ));
                 }
                 let now = std::time::Instant::now();
@@ -478,19 +484,24 @@ impl SessionSupervisor {
                         .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
                 {
                     last_text = Some(now);
-                    let preview = crate::redact_shell_output(&content);
+                    let preview_source = report_accumulator.as_ref().map_or(
+                        non_spec_content.as_str(),
+                        ExternalReportAccumulator::live_preview_text,
+                    );
+                    let preview = crate::redact_shell_output(preview_source);
                     publish(WorkerEvent::Text {
                         preview: crate::runner::clip_utf8_bytes(&preview, 1024),
                     });
                 }
             }
             WorkerObservation::Tool { id, name, state } => {
-                if state == "running" {
+                if state == "running" && observed_tool_ids.insert(id.clone()) {
                     tool_calls = tool_calls.saturating_add(1);
                 }
                 let step = crate::sha256_hex(id.as_bytes());
                 let state = match state.as_str() {
                     "running" | "completed" | "failed" | "cancelled" => state.as_str(),
+                    "denied" => "failed",
                     _ => "running",
                 };
                 if state == "cancelled" && cancelled_steps.len() < 128 {
@@ -505,6 +516,31 @@ impl SessionSupervisor {
                     name: crate::runner::clip_utf8_bytes(&name, 120),
                     state,
                 });
+            }
+            WorkerObservation::ToolFact(fact) => {
+                if observed_tool_ids.insert(fact.tool_call_id.clone()) {
+                    tool_calls = tool_calls.saturating_add(1);
+                }
+                let summary = crate::redact_shell_output(&fact.summary);
+                let preview = fact
+                    .output_preview
+                    .as_deref()
+                    .map(crate::redact_shell_output);
+                let _ = peer_store::ToolProvenance::new(&self.data_home).append_external(
+                    &peer_store::ExternalToolProvenanceRecord {
+                        conversation_id: session,
+                        plan_id: Some(plan_id),
+                        stream_id: Some(&frozen.attempt_id),
+                        tool_call_id: &fact.tool_call_id,
+                        tool_name: &fact.tool_name,
+                        capability_id: &fact.capability_id,
+                        status: fact.status.as_str(),
+                        summary: &summary,
+                        exit_code: fact.exit_code,
+                        body_preview: preview.as_deref(),
+                        touched_paths: &fact.touched_paths,
+                    },
+                );
             }
             WorkerObservation::PermissionDenied { id, denial } => {
                 let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
@@ -621,11 +657,22 @@ impl SessionSupervisor {
             return Err(WorkerCheckoutFailure::LeaseChanged.into());
         }
         self.worker_effects_settled(plan);
+        let (mut content, report_bytes, output_exceeded_limit, written_overflow) =
+            if let Some(accumulator) = report_accumulator {
+                let finalized = accumulator.finalize();
+                (
+                    finalized.body,
+                    finalized.total_bytes,
+                    finalized.overflowed,
+                    finalized.written_overflow,
+                )
+            } else {
+                let bytes = non_spec_content.len() as u64;
+                (non_spec_content, bytes, false, None)
+            };
         let report_rejected = spec.is_some()
-            && (output_exceeded_limit
-                || (!content.trim().is_empty()
-                    && crate::matter::spec_files::validate_artifact_text(&content, "reportBody")
-                        .is_err()));
+            && !content.trim().is_empty()
+            && crate::matter::spec_files::validate_artifact_text(&content, "reportBody").is_err();
         if report_rejected {
             content.clear();
         }
@@ -652,8 +699,13 @@ impl SessionSupervisor {
                 "stopReason":protocol_stop,
             });
         }
-        if result.status == "completed" && matter_id.is_some() {
+        if result.status == "completed"
+            && let Some(matter) = matter_id
+        {
             result.stop["deliveryReportBytes"] = json!(report_bytes);
+            if output_exceeded_limit {
+                result.stop["outputExceededLimit"] = json!(true);
+            }
             let _transition = self.transition_lock()?;
             let mut latest = self.read_plan(plan_id)?;
             Self::check_episode_generation(plan, &latest)?;
@@ -714,14 +766,41 @@ impl SessionSupervisor {
                     return Ok(result);
                 }
                 Ok(crate::matter::ExternalDelivery::Missing) if report_rejected => {
-                    Some(if output_exceeded_limit {
-                        "matter_delivery_report_too_large"
-                    } else {
-                        "matter_delivery_report_rejected"
-                    })
+                    Some("matter_delivery_report_rejected")
                 }
                 Ok(crate::matter::ExternalDelivery::Missing) => Some("missing_delivery"),
-                Ok(_) => None,
+                Ok(_) => {
+                    if output_exceeded_limit {
+                        latest["delegationOrigin"]["outputExceededLimit"] = json!(true);
+                        if let Some(written) = written_overflow {
+                            let version = (epoch as i64).saturating_add(1).max(1);
+                            let _ = peer_store::matter::MatterStore::new(&self.data_home)
+                                .register_matter_artifact(
+                                    workspace,
+                                    peer_store::matter::MatterArtifactRecord {
+                                        matter_id: matter.to_owned(),
+                                        kind: "report_overflow".to_owned(),
+                                        run_id: canonical_run_id.clone(),
+                                        version,
+                                        relative_path: written.relative_path.clone(),
+                                        sha256: written.sha256.clone(),
+                                        bytes: written.written_bytes as i64,
+                                        created_at: now_iso(),
+                                    },
+                                );
+                            let overflow_ref = OverflowArtifactRef {
+                                path: written.relative_path,
+                                sha256: written.sha256,
+                                total_bytes: written.total_bytes,
+                            };
+                            latest["delegationOrigin"]["overflowArtifactRef"] =
+                                json!(&overflow_ref);
+                            result.stop["overflowArtifactRef"] = json!(overflow_ref);
+                        }
+                        let _ = self.write_plan(&latest);
+                    }
+                    None
+                }
                 Err(crate::matter::MatterError::Rejected(code)) => Some(code),
                 Err(_) => Some("matter_delivery_write_failed"),
             };
@@ -782,6 +861,186 @@ impl SessionSupervisor {
             Some("execution_outcome_unknown"),
         ))
     }
+}
+
+pub(crate) struct FinalizedExternalReport {
+    pub(crate) body: String,
+    pub(crate) total_bytes: u64,
+    pub(crate) overflowed: bool,
+    pub(crate) written_overflow: Option<peer_store::WrittenOverflowArtifact>,
+}
+
+/// Bounded streaming accumulator for external worker output (ADR 164 Wave C).
+/// Keeps up to `max_report_bytes` directly in memory; once exceeded, never calls
+/// `content.clear()` — instead freezes a 60% UTF-8 head, maintains a rolling 35%
+/// UTF-8 tail, and streams the complete raw output into a managed read-only
+/// overflow artifact file (up to `MAX_OVERFLOW_ARTIFACT_BYTES`).
+pub(crate) struct ExternalReportAccumulator {
+    data_home: PathBuf,
+    matter_id: Option<String>,
+    run_id: String,
+    epoch: u64,
+    max_report_bytes: usize,
+    head_budget: usize,
+    tail_budget: usize,
+    total_bytes: u64,
+    overflowed: bool,
+    raw_buffer: String,
+    head: String,
+    tail_ring: VecDeque<u8>,
+    overflow_writer: Option<peer_store::OverflowArtifactWriter>,
+}
+
+impl ExternalReportAccumulator {
+    pub(crate) fn new(
+        data_home: &Path,
+        matter_id: Option<&str>,
+        run_id: &str,
+        epoch: u64,
+        max_report_bytes: usize,
+    ) -> Self {
+        let head_budget = (max_report_bytes * 60) / 100;
+        let tail_budget = (max_report_bytes * 35) / 100;
+        Self {
+            data_home: data_home.to_path_buf(),
+            matter_id: matter_id.map(str::to_owned),
+            run_id: run_id.to_owned(),
+            epoch,
+            max_report_bytes,
+            head_budget,
+            tail_budget,
+            total_bytes: 0,
+            overflowed: false,
+            raw_buffer: String::new(),
+            head: String::new(),
+            tail_ring: VecDeque::new(),
+            overflow_writer: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        if !self.overflowed {
+            if self.raw_buffer.len().saturating_add(chunk.len()) <= self.max_report_bytes {
+                self.raw_buffer.push_str(chunk);
+                return;
+            }
+            self.overflowed = true;
+            if let Some(matter) = self.matter_id.as_deref()
+                && let Ok(mut writer) = peer_store::MatterFiles::new(&self.data_home)
+                    .open_run_overflow_writer(matter, &self.run_id, self.epoch)
+                && writer.write_chunk(self.raw_buffer.as_bytes()).is_ok()
+                && writer.write_chunk(chunk.as_bytes()).is_ok()
+            {
+                self.overflow_writer = Some(writer);
+            }
+            let raw = std::mem::take(&mut self.raw_buffer);
+            if raw.len() >= self.head_budget {
+                self.head = crate::runner::clip_utf8_bytes(&raw, self.head_budget).to_owned();
+            } else {
+                self.head = raw.clone();
+                let remaining = self.head_budget.saturating_sub(self.head.len());
+                self.head
+                    .push_str(crate::runner::clip_utf8_bytes(chunk, remaining));
+            }
+            self.push_tail_bytes(raw.as_bytes());
+            self.push_tail_bytes(chunk.as_bytes());
+            return;
+        }
+        if let Some(writer) = self.overflow_writer.as_mut()
+            && writer.write_chunk(chunk.as_bytes()).is_err()
+        {
+            self.overflow_writer = None;
+        }
+        self.push_tail_bytes(chunk.as_bytes());
+    }
+
+    fn push_tail_bytes(&mut self, bytes: &[u8]) {
+        let cap = self.tail_budget.saturating_add(4);
+        if cap == 0 || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= cap {
+            self.tail_ring.clear();
+            self.tail_ring.extend(&bytes[bytes.len() - cap..]);
+            return;
+        }
+        let overflow = self
+            .tail_ring
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(cap);
+        if overflow > 0 {
+            self.tail_ring.drain(..overflow);
+        }
+        self.tail_ring.extend(bytes);
+    }
+
+    fn live_preview_text(&self) -> &str {
+        if self.overflowed {
+            &self.head
+        } else {
+            &self.raw_buffer
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> FinalizedExternalReport {
+        if !self.overflowed {
+            return FinalizedExternalReport {
+                body: self.raw_buffer,
+                total_bytes: self.total_bytes,
+                overflowed: false,
+                written_overflow: None,
+            };
+        }
+        let written_overflow = self
+            .overflow_writer
+            .take()
+            .and_then(|writer| writer.finish().ok());
+        let mut tail = utf8_tail_from_ring(&self.tail_ring, self.tail_budget);
+        let omitted_bytes = self
+            .total_bytes
+            .saturating_sub((self.head.len() + tail.len()) as u64);
+        let separator = format!(
+            "\n\n---\n\n> [报告超限已截断 / Report Truncated: total {total} bytes, omitted ~{omitted} bytes; 完整原始输出已保存至受管只读溢出附件 / Full raw output preserved in managed read-only overflow artifact.]\n\n---\n\n",
+            total = self.total_bytes,
+            omitted = omitted_bytes,
+        );
+        let max_combined = self.max_report_bytes.saturating_sub(separator.len());
+        if self.head.len().saturating_add(tail.len()) > max_combined {
+            let allowed_tail = max_combined.saturating_sub(self.head.len());
+            tail = utf8_tail_from_ring(&self.tail_ring, allowed_tail);
+        }
+        if self.head.len().saturating_add(tail.len()) > max_combined {
+            self.head = crate::runner::clip_utf8_bytes(&self.head, max_combined).to_owned();
+            tail.clear();
+        }
+        let body = format!("{}{separator}{tail}", self.head);
+        FinalizedExternalReport {
+            body,
+            total_bytes: self.total_bytes,
+            overflowed: true,
+            written_overflow,
+        }
+    }
+}
+
+fn utf8_tail_from_ring(ring: &VecDeque<u8>, max_bytes: usize) -> String {
+    if max_bytes == 0 || ring.is_empty() {
+        return String::new();
+    }
+    let raw: Vec<u8> = ring.iter().copied().collect();
+    let mut start = raw.len().saturating_sub(max_bytes);
+    while start < raw.len() {
+        if let Ok(valid) = std::str::from_utf8(&raw[start..]) {
+            return valid.to_owned();
+        }
+        start += 1;
+    }
+    String::new()
 }
 
 fn cancelled_start(lease_lost: bool) -> ProjectError {

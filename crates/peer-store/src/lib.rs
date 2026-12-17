@@ -78,7 +78,7 @@ mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
 mod conversation_tool_provenance;
-pub use conversation_tool_provenance::ToolProvenance;
+pub use conversation_tool_provenance::{ExternalToolProvenanceRecord, ToolProvenance};
 pub mod delegation_handoff;
 pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;
@@ -142,7 +142,8 @@ pub mod channel_budget;
 mod matter_files;
 pub use atomic_publish::{PublishedFile, publish_private_file};
 pub use matter_files::{
-    ArtifactSlice, MAX_MATTER_ARTIFACT_BYTES, MatterFileError, MatterFiles, WrittenArtifact,
+    ArtifactSlice, MAX_MATTER_ARTIFACT_BYTES, MAX_OVERFLOW_ARTIFACT_BYTES, MatterFileError,
+    MatterFiles, OverflowArtifactWriter, WrittenArtifact, WrittenOverflowArtifact,
 };
 pub mod matter;
 pub mod usage_accounts;

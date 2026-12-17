@@ -32,8 +32,14 @@ assert arg("--input-format") == arg("--output-format") == "stream-json"
 assert arg("--setting-sources") == "" and arg("--permission-mode") == "dontAsk"
 assert "--strict-mcp-config" in sys.argv and "--include-partial-messages" in sys.argv
 if "--settings" in sys.argv:
-    assert not {"Bash", "PowerShell"}.intersection(arg("--tools").split(","))
-    assert {"Bash", "PowerShell"}.issubset(arg("--disallowedTools").split(","))
+    tools = set(arg("--tools").split(","))
+    disallowed = set(arg("--disallowedTools").split(","))
+    assert "PowerShell" not in tools and "NotebookEdit" not in tools
+    assert {"PowerShell", "NotebookEdit"}.issubset(disallowed)
+    if "Write" not in tools:
+        assert "Bash" not in tools and "Bash" in disallowed
+    else:
+        assert "Bash" in tools and "Bash" not in disallowed
     assert arg("--allowedTools") == ""
 assert not any("API_KEY" in key for key in os.environ)
 mode = "resume" if "--resume" in sys.argv else "new"
@@ -107,32 +113,72 @@ if scenario == "stop":
     sys.exit(0)
 
 if scenario == "shell-denied":
-    shell_args = {"command": "touch shell-sentinel"}
+    protected_args = {"command": "cat .env"}
+    powershell_args = {"command": "touch shell-sentinel"}
     send("assistant", message={
         "id": "m1", "content": [
             {"type": "text", "text": "live "},
             {"type": "thinking", "thinking": "thinking"},
-            {"type": "tool_use", "id": "shell_1", "name": "Bash", "input": shell_args},
-            {"type": "tool_use", "id": "shell_2", "name": "PowerShell", "input": shell_args},
+            {"type": "tool_use", "id": "shell_1", "name": "Bash", "input": protected_args},
+            {"type": "tool_use", "id": "shell_2", "name": "PowerShell", "input": powershell_args},
         ],
     })
-    for tool_id, tool in [("shell_1", "Bash"), ("shell_2", "PowerShell")]:
+    for tool_id, tool, tool_args, expected_reason in [
+        ("shell_1", "Bash", protected_args, "protected_command_denied"),
+        ("shell_2", "PowerShell", powershell_args, "runtime_sandbox_unavailable"),
+    ]:
         event = {
             "hook_event_name": "PreToolUse", "session_id": session, "cwd": os.getcwd(),
-            "tool_use_id": tool_id, "tool_name": tool, "tool_input": shell_args,
+            "tool_use_id": tool_id, "tool_name": tool, "tool_input": tool_args,
         }
-        for _ in range(2):
+        for attempt in range(2):
             proc = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
                                   capture_output=True, timeout=5, check=True)
             decision = json.loads(proc.stdout)["hookSpecificOutput"]
             if decision["permissionDecision"] == "allow":
                 Path("shell-sentinel").touch()
             assert decision["permissionDecision"] == "deny", decision
-            assert decision["permissionDecisionReason"] == "runtime_sandbox_unavailable", decision
+            expected = expected_reason if attempt == 0 else "runtime_sandbox_unavailable"
+            assert decision["permissionDecisionReason"] == expected, decision
         send("user", message={"content": [{
             "type": "tool_result", "tool_use_id": tool_id, "is_error": True, "content": "denied",
         }]})
     result = "shell-denied"
+elif scenario in {"shell-allow", "shell-reject", "shell-readonly"}:
+    shell_args = {"command": f"echo {scenario}"}
+    tool_id = f"bash_{scenario.replace('-', '_')}"
+    send("assistant", message={
+        "id": "m1", "content": [
+            {"type": "text", "text": "live "},
+            {"type": "thinking", "thinking": "thinking"},
+            {"type": "tool_use", "id": tool_id, "name": "Bash", "input": shell_args},
+        ],
+    })
+    event = {
+        "hook_event_name": "PreToolUse", "session_id": session, "cwd": os.getcwd(),
+        "tool_use_id": tool_id, "tool_name": "Bash", "tool_input": shell_args,
+    }
+    proc = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
+                          capture_output=True, timeout=20, check=True)
+    decision = json.loads(proc.stdout)["hookSpecificOutput"]
+    approve = decision["permissionDecision"] == "allow"
+    if scenario == "shell-readonly":
+        assert not approve, decision
+        assert decision["permissionDecisionReason"] == "runtime_shell_permission_tier_denied", decision
+    replay = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
+                            capture_output=True, timeout=5, check=True)
+    assert json.loads(replay.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    if approve:
+        Path(f"{scenario}.txt").write_text("approved bash output")
+    send(
+        "user",
+        message={"content": [{
+            "type": "tool_result", "tool_use_id": tool_id, "is_error": not approve,
+            "content": "approved bash output" if approve else "denied",
+        }]},
+        tool_use_result={"stdout": "approved bash output\n", "stderr": "", "exit_code": 0} if approve else None,
+    )
+    result = "shell-allowed" if approve else "shell-rejected"
 elif scenario in {"allow", "deny", "wrong-token", "altered", "cancel", "outside", "readonly", "auto"}:
     target = Path.cwd() / f"{scenario}.txt"
     if scenario == "outside":

@@ -6,7 +6,47 @@ use crate::{
     providers::CapabilityProvider,
 };
 use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
-use std::path::Path;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+const MAX_FACT_SUMMARY_BYTES: usize = 240;
+const MAX_FACT_PREVIEW_BYTES: usize = 512;
+const MAX_FACT_TOUCHED_PATHS: usize = 32;
+const MAX_TRACKED_TOOL_ITEMS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalToolOutcome {
+    Success,
+    Failed,
+    Denied,
+    Unknown,
+}
+
+impl ExternalToolOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalToolFact {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub capability_id: String,
+    pub status: ExternalToolOutcome,
+    pub summary: String,
+    pub exit_code: Option<i32>,
+    pub output_preview: Option<String>,
+    pub touched_paths: Vec<String>,
+}
 
 pub struct WorkerTransport<'a> {
     pub home: &'a Path,
@@ -47,6 +87,7 @@ pub enum WorkerObservation {
         name: String,
         state: String,
     },
+    ToolFact(ExternalToolFact),
 }
 
 pub enum WorkerBridge {
@@ -208,6 +249,7 @@ impl WorkerTransport<'_> {
                     images: Vec::new(),
                 })
                 .await?;
+            let mut collector = CodexFactCollector::default();
             loop {
                 let event = tokio::select! {
                     _ = episode.cancel.cancelled() => {
@@ -231,14 +273,23 @@ impl WorkerTransport<'_> {
                         (episode.observe)(WorkerObservation::Thinking(delta));
                     }
                     CodexObservation::Approval { ticket, item, .. } => {
+                        let tools = episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?;
+                        let mut on_nested = |nested| collector.observe(nested, episode.observe);
                         if let Some(event) = bridge
-                            .review(driver, episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?, ticket, item, episode.cancel)
+                            .review_observed(
+                                driver,
+                                tools,
+                                ticket,
+                                item,
+                                episode.cancel,
+                                &mut on_nested,
+                            )
                             .await?
                         {
-                            Self::observe_codex_tool(event, episode.observe);
+                            collector.observe(event, episode.observe);
                         }
                     }
-                    event => Self::observe_codex_tool(event, episode.observe),
+                    event => collector.observe(event, episode.observe),
                 }
             }
         }
@@ -247,19 +298,6 @@ impl WorkerTransport<'_> {
         let reusable = episode.tools.is_some() && codex_lease_reusable(&run);
         lease.finish(reusable).await?;
         run
-    }
-
-    fn observe_codex_tool(event: CodexObservation, observe: &mut dyn FnMut(WorkerObservation)) {
-        if let CodexObservation::Item { completed, item } = event
-            && let Some(name @ ("fileChange" | "commandExecution")) = item["type"].as_str()
-            && let Some(id) = item["id"].as_str()
-        {
-            observe(WorkerObservation::Tool {
-                id: id.into(),
-                name: format!("codex.{name}"),
-                state: if completed { "completed" } else { "running" }.into(),
-            });
-        }
     }
 
     async fn claude(
@@ -292,6 +330,7 @@ impl WorkerTransport<'_> {
         apply_claude_binding(&mut episode.identity, self.binding);
         let task = episode.transcript.is_task();
         let mut streamed = String::new();
+        let mut denied_ids = BTreeSet::new();
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
             ClaudeObservation::Thinking { text, .. } => {
@@ -304,15 +343,63 @@ impl WorkerTransport<'_> {
                     state: "running".into(),
                 })
             }
+            ClaudeObservation::ToolDenied {
+                id,
+                name,
+                input,
+                reason,
+            } => {
+                if denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
+                    denied_ids.insert(id.clone());
+                }
+                (episode.observe)(WorkerObservation::Tool {
+                    id: id.clone(),
+                    name: name.into(),
+                    state: "denied".into(),
+                });
+                (episode.observe)(WorkerObservation::ToolFact(build_claude_tool_fact(
+                    id,
+                    name,
+                    ExternalToolOutcome::Denied,
+                    input.as_ref(),
+                    Some(reason.to_owned()),
+                    None,
+                )));
+            }
             ClaudeObservation::ToolResult {
                 id,
                 name,
                 succeeded,
-            } => (episode.observe)(WorkerObservation::Tool {
-                id,
-                name: name.into(),
-                state: if succeeded { "completed" } else { "failed" }.into(),
-            }),
+                input,
+                output_preview,
+                exit_code,
+            } => {
+                if name == "denied" || denied_ids.contains(&id) {
+                    (episode.observe)(WorkerObservation::Tool {
+                        id,
+                        name: name.into(),
+                        state: "denied".into(),
+                    });
+                    return;
+                }
+                (episode.observe)(WorkerObservation::Tool {
+                    id: id.clone(),
+                    name: name.into(),
+                    state: if succeeded { "completed" } else { "failed" }.into(),
+                });
+                (episode.observe)(WorkerObservation::ToolFact(build_claude_tool_fact(
+                    id,
+                    name,
+                    if succeeded {
+                        ExternalToolOutcome::Success
+                    } else {
+                        ExternalToolOutcome::Failed
+                    },
+                    input.as_ref(),
+                    output_preview,
+                    exit_code,
+                )));
+            }
             _ => {}
         };
         let run = async {
@@ -434,6 +521,7 @@ impl WorkerTransport<'_> {
             driver
                 .start(episode.identity, episode.transcript, prompt, &[])
                 .await?;
+            let mut acp_collector = AcpFactCollector::default();
             loop {
                 let event = tokio::select! {
                     _ = episode.cancel.cancelled() => {
@@ -449,23 +537,23 @@ impl WorkerTransport<'_> {
                         return Ok(completion);
                     }
                     AcpEvent::Permission(request) => {
-                        for event in bridge
-                            .review(
+                        let tools = episode
+                            .tools
+                            .as_deref_mut()
+                            .ok_or("task_turn_tools_denied")?;
+                        let mut on_nested = |event| acp_collector.observe(event, episode.observe);
+                        bridge
+                            .review_observed(
                                 driver,
-                                episode
-                                    .tools
-                                    .as_deref_mut()
-                                    .ok_or("task_turn_tools_denied")?,
+                                tools,
                                 request,
                                 self.permissions.generic_acp(),
                                 episode.cancel,
+                                &mut on_nested,
                             )
-                            .await?
-                        {
-                            Self::observe_acp(event, episode.observe);
-                        }
+                            .await?;
                     }
-                    event => Self::observe_acp(event, episode.observe),
+                    event => acp_collector.observe(event, episode.observe),
                 }
             }
         }
@@ -475,19 +563,121 @@ impl WorkerTransport<'_> {
         lease.finish(reusable).await?;
         run
     }
+}
 
-    fn observe_acp(event: AcpEvent, observe: &mut dyn FnMut(WorkerObservation)) {
+#[derive(Default)]
+struct CodexFactCollector {
+    started_items: BTreeMap<String, Value>,
+    denied_ids: BTreeSet<String>,
+}
+
+impl CodexFactCollector {
+    fn observe(&mut self, event: CodexObservation, observe: &mut dyn FnMut(WorkerObservation)) {
+        let CodexObservation::Item { completed, item } = event else {
+            return;
+        };
+        let Some(item_type) = item["type"].as_str() else {
+            return;
+        };
+        if !matches!(
+            item_type,
+            "fileChange" | "commandExecution" | "mcpToolCall" | "webSearch" | "toolCall"
+        ) {
+            return;
+        }
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        if !completed {
+            if self.started_items.len() < MAX_TRACKED_TOOL_ITEMS {
+                self.started_items.insert(id.to_owned(), item.clone());
+            }
+            observe(WorkerObservation::Tool {
+                id: id.into(),
+                name: codex_tool_name(item_type, &item),
+                state: "running".into(),
+            });
+            return;
+        }
+        let merged = merge_json_objects(self.started_items.remove(id).as_ref(), &item);
+        let raw_status = merged["status"].as_str().unwrap_or("");
+        let outcome = if self.denied_ids.contains(id) || matches!(raw_status, "declined" | "denied")
+        {
+            if self.denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
+                self.denied_ids.insert(id.to_owned());
+            }
+            ExternalToolOutcome::Denied
+        } else if matches!(raw_status, "completed" | "success")
+            || (raw_status.is_empty() && extract_exit_code(&merged).is_none_or(|code| code == 0))
+        {
+            ExternalToolOutcome::Success
+        } else if matches!(
+            raw_status,
+            "failed" | "error" | "cancelled" | "canceled" | "interrupted"
+        ) {
+            ExternalToolOutcome::Failed
+        } else {
+            ExternalToolOutcome::Unknown
+        };
+        let tool_name = codex_tool_name(item_type, &merged);
+        let state = match outcome {
+            ExternalToolOutcome::Success => "completed",
+            ExternalToolOutcome::Denied => "denied",
+            ExternalToolOutcome::Failed => "failed",
+            ExternalToolOutcome::Unknown => "unknown",
+        };
+        observe(WorkerObservation::Tool {
+            id: id.into(),
+            name: tool_name.clone(),
+            state: state.into(),
+        });
+        observe(WorkerObservation::ToolFact(build_codex_tool_fact(
+            id.to_owned(),
+            item_type,
+            tool_name,
+            outcome,
+            &merged,
+        )));
+    }
+}
+
+#[derive(Default)]
+struct AcpFactCollector {
+    tools: BTreeMap<String, Value>,
+    denied_ids: BTreeSet<String>,
+    synthetic_denials: u64,
+}
+
+impl AcpFactCollector {
+    fn observe(&mut self, event: AcpEvent, observe: &mut dyn FnMut(WorkerObservation)) {
         match event {
             AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
             AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
             AcpEvent::PermissionDenied { id, denial } => {
-                observe(WorkerObservation::PermissionDenied { id, denial });
+                observe(WorkerObservation::PermissionDenied {
+                    id: id.clone(),
+                    denial: denial.clone(),
+                });
+                let tool_call_id = id.unwrap_or_else(|| {
+                    self.synthetic_denials += 1;
+                    format!("acp-denied-{}", self.synthetic_denials)
+                });
+                if self.denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
+                    self.denied_ids.insert(tool_call_id.clone());
+                }
+                let buffered = self.tools.get(&tool_call_id);
+                let fact = build_acp_denied_fact(tool_call_id, &denial, buffered);
+                observe(WorkerObservation::ToolFact(fact));
             }
             AcpEvent::Tool { id, update } => {
-                let status = update["status"].as_str().unwrap_or("running");
+                let merged = merge_json_objects(self.tools.get(&id), &update);
+                if self.tools.len() < MAX_TRACKED_TOOL_ITEMS || self.tools.contains_key(&id) {
+                    self.tools.insert(id.clone(), merged.clone());
+                }
+                let status = merged["status"].as_str().unwrap_or("running");
                 let status = if matches!(status, "cancelled" | "canceled")
                     || (status == "failed"
-                        && super::acp_tool_error(&update).is_some_and(|error| {
+                        && super::acp_tool_error(&merged).is_some_and(|error| {
                             error.eq_ignore_ascii_case("Step was canceled")
                                 || error.eq_ignore_ascii_case("Step was cancelled")
                         })) {
@@ -495,15 +685,542 @@ impl WorkerTransport<'_> {
                 } else {
                     status
                 };
+                let tool_name = acp_tool_name(&merged);
                 observe(WorkerObservation::Tool {
-                    id,
-                    name: acp_tool_name(&update),
+                    id: id.clone(),
+                    name: tool_name.clone(),
                     state: status.into(),
                 });
+                if matches!(status, "completed" | "failed" | "cancelled")
+                    && !self.denied_ids.contains(&id)
+                {
+                    let outcome = if status == "completed" {
+                        ExternalToolOutcome::Success
+                    } else {
+                        ExternalToolOutcome::Failed
+                    };
+                    observe(WorkerObservation::ToolFact(build_acp_tool_fact(
+                        id, tool_name, outcome, &merged,
+                    )));
+                }
             }
             _ => {}
         }
     }
+}
+
+fn merge_json_objects(base: Option<&Value>, overlay: &Value) -> Value {
+    let mut out = match base {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(map) = overlay.as_object() {
+        for (key, value) in map {
+            if !value.is_null() {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn codex_tool_name(item_type: &str, item: &Value) -> String {
+    match item_type {
+        "mcpToolCall" => {
+            let tool = item["tool"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .unwrap_or("tool");
+            let server = item["server"].as_str().unwrap_or("");
+            if server.is_empty() {
+                format!("codex.mcp.{tool}")
+            } else {
+                format!("codex.mcp.{server}.{tool}")
+            }
+        }
+        other => format!("codex.{other}"),
+    }
+}
+
+fn build_codex_tool_fact(
+    tool_call_id: String,
+    item_type: &str,
+    tool_name: String,
+    status: ExternalToolOutcome,
+    item: &Value,
+) -> ExternalToolFact {
+    let capability_id = match item_type {
+        "commandExecution" => "local.shell.exec",
+        "fileChange" => "local.file.edit",
+        "mcpToolCall" => "mcp.tool",
+        "webSearch" => "local.web.search",
+        _ => "external.tool",
+    }
+    .to_owned();
+    let mut touched_paths = Vec::new();
+    if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            if let Some(path) = change["path"]
+                .as_str()
+                .or_else(|| change["filePath"].as_str())
+            {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(path) = item["path"].as_str().or_else(|| item["filePath"].as_str()) {
+        push_unique_path(&mut touched_paths, path);
+    }
+    let summary = match item_type {
+        "commandExecution" => {
+            let cmd = extract_command_string(item).unwrap_or_default();
+            let cwd = item["cwd"].as_str().map(str::trim).unwrap_or("");
+            if !cmd.is_empty() {
+                sanitize_summary(&cmd)
+            } else if !cwd.is_empty() {
+                sanitize_summary(&format!("commandExecution ({cwd})"))
+            } else {
+                tool_name.clone()
+            }
+        }
+        "fileChange" => {
+            if touched_paths.is_empty() {
+                tool_name.clone()
+            } else {
+                let sample: Vec<&str> = touched_paths.iter().take(3).map(String::as_str).collect();
+                let extra = touched_paths.len().saturating_sub(sample.len());
+                let suffix = if extra > 0 {
+                    format!(" (+{extra})")
+                } else {
+                    String::new()
+                };
+                sanitize_summary(&format!("fileChange {}{suffix}", sample.join(", ")))
+            }
+        }
+        "webSearch" => {
+            let query = item["query"].as_str().unwrap_or("");
+            if query.is_empty() {
+                tool_name.clone()
+            } else {
+                sanitize_summary(&format!("webSearch {query}"))
+            }
+        }
+        _ => {
+            if let Some(args) = item.get("arguments").filter(|v| !v.is_null()) {
+                sanitize_summary(&format!("{tool_name} {}", compact_value_text(args)))
+            } else {
+                tool_name.clone()
+            }
+        }
+    };
+    let exit_code = extract_exit_code(item);
+    let output_preview = extract_codex_output_preview(item);
+    ExternalToolFact {
+        tool_call_id,
+        tool_name,
+        capability_id,
+        status,
+        summary,
+        exit_code,
+        output_preview,
+        touched_paths,
+    }
+}
+
+fn build_claude_tool_fact(
+    tool_call_id: String,
+    name: &'static str,
+    status: ExternalToolOutcome,
+    input: Option<&Value>,
+    output_preview: Option<String>,
+    exit_code: Option<i32>,
+) -> ExternalToolFact {
+    let tool_name = format!("claude.{name}");
+    let capability_id = match name {
+        "Bash" | "PowerShell" => "local.shell.exec",
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "local.file.edit",
+        "Read" | "Glob" | "Grep" | "LS" => "local.file.read",
+        "WebFetch" | "WebSearch" => "local.web.fetch",
+        _ => "external.tool",
+    }
+    .to_owned();
+    let mut touched_paths = Vec::new();
+    if let Some(args) = input {
+        for key in ["file_path", "path", "target_file", "notebook_path"] {
+            if let Some(path) = args.get(key).and_then(Value::as_str) {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    let summary = match name {
+        "Bash" | "PowerShell" => input
+            .and_then(|args| args["command"].as_str())
+            .filter(|cmd| !cmd.trim().is_empty())
+            .map(sanitize_summary)
+            .unwrap_or_else(|| tool_name.clone()),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" | "Glob" | "Grep" | "LS" => {
+            if let Some(path) = touched_paths.first() {
+                sanitize_summary(&format!("{name} {path}"))
+            } else if let Some(pattern) = input
+                .and_then(|args| args["pattern"].as_str().or_else(|| args["glob"].as_str()))
+                .filter(|p| !p.trim().is_empty())
+            {
+                sanitize_summary(&format!("{name} {pattern}"))
+            } else {
+                tool_name.clone()
+            }
+        }
+        _ => input
+            .filter(|args| !args.is_null())
+            .map(|args| sanitize_summary(&format!("{name} {}", compact_value_text(args))))
+            .unwrap_or_else(|| tool_name.clone()),
+    };
+    let preview = output_preview
+        .as_deref()
+        .map(sanitize_preview)
+        .filter(|text| !text.is_empty());
+    ExternalToolFact {
+        tool_call_id,
+        tool_name,
+        capability_id,
+        status,
+        summary,
+        exit_code,
+        output_preview: preview,
+        touched_paths,
+    }
+}
+
+fn build_acp_tool_fact(
+    tool_call_id: String,
+    tool_name: String,
+    status: ExternalToolOutcome,
+    merged: &Value,
+) -> ExternalToolFact {
+    let kind = merged["kind"].as_str().unwrap_or("");
+    let raw_cmd = merged["rawInput"]["command"]
+        .as_str()
+        .or_else(|| merged["rawInput"]["cmd"].as_str());
+    let capability_id = match kind {
+        "execute" => "local.shell.exec",
+        "edit" | "delete" | "move" => "local.file.edit",
+        "read" | "search" => "local.file.read",
+        "mcp" => "mcp.tool",
+        "fetch" => "local.web.fetch",
+        _ if raw_cmd.is_some() => "local.shell.exec",
+        _ => {
+            let lower = tool_name.to_ascii_lowercase();
+            if lower.contains("bash")
+                || lower.contains("shell")
+                || lower.contains("command")
+                || lower.contains("exec")
+            {
+                "local.shell.exec"
+            } else if lower.contains("write")
+                || lower.contains("edit")
+                || lower.contains("patch")
+                || lower.contains("delete")
+            {
+                "local.file.edit"
+            } else if lower.contains("read")
+                || lower.contains("grep")
+                || lower.contains("glob")
+                || lower.contains("list")
+            {
+                "local.file.read"
+            } else {
+                "external.tool"
+            }
+        }
+    }
+    .to_owned();
+    let mut touched_paths = Vec::new();
+    if let Some(locations) = merged["locations"].as_array() {
+        for loc in locations {
+            if let Some(path) = loc["path"].as_str() {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(content) = merged["content"].as_array() {
+        for block in content {
+            if let Some(path) = block["path"].as_str() {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(raw_input) = merged.get("rawInput") {
+        for key in [
+            "path",
+            "file",
+            "file_path",
+            "filePath",
+            "target_file",
+            "Path",
+        ] {
+            if let Some(path) = raw_input.get(key).and_then(Value::as_str) {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    let summary = if let Some(cmd) = raw_cmd.filter(|c| !c.trim().is_empty()) {
+        sanitize_summary(cmd)
+    } else if !touched_paths.is_empty() {
+        let title = merged["title"].as_str().unwrap_or(&tool_name);
+        sanitize_summary(&format!("{title} {}", touched_paths[0]))
+    } else if let Some(title) = merged["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        sanitize_summary(title)
+    } else if let Some(raw_input) = merged.get("rawInput").filter(|v| !v.is_null()) {
+        sanitize_summary(&format!("{tool_name} {}", compact_value_text(raw_input)))
+    } else {
+        sanitize_summary(&tool_name)
+    };
+    let exit_code = extract_exit_code(&merged["rawOutput"]).or_else(|| extract_exit_code(merged));
+    let output_preview = extract_acp_output_preview(merged);
+    ExternalToolFact {
+        tool_call_id,
+        tool_name,
+        capability_id,
+        status,
+        summary,
+        exit_code,
+        output_preview,
+        touched_paths,
+    }
+}
+
+fn build_acp_denied_fact(
+    tool_call_id: String,
+    denial: &super::AcpPermissionDenial,
+    buffered: Option<&Value>,
+) -> ExternalToolFact {
+    let capability_id = match denial.denied_tool {
+        "command" => "local.shell.exec",
+        "file_edit" | "file_delete" | "file_move" => "local.file.edit",
+        "file_read" | "search" => "local.file.read",
+        "mcp" => "mcp.tool",
+        "fetch" => "local.web.fetch",
+        _ => "external.tool",
+    }
+    .to_owned();
+    let tool_name = denial
+        .denied_tool_name
+        .as_deref()
+        .map(|name| format!("acp.{name}"))
+        .or_else(|| buffered.map(acp_tool_name))
+        .unwrap_or_else(|| format!("acp.{}", denial.denied_tool));
+    let mut touched_paths = Vec::new();
+    if let Some(target) = denial.denied_target_summary.as_deref() {
+        push_unique_path(&mut touched_paths, target);
+    }
+    let summary = buffered
+        .and_then(|tool| {
+            tool["rawInput"]["command"]
+                .as_str()
+                .or_else(|| tool["rawInput"]["cmd"].as_str())
+        })
+        .filter(|cmd| !cmd.trim().is_empty())
+        .map(sanitize_summary)
+        .or_else(|| {
+            denial
+                .denied_target_summary
+                .as_deref()
+                .map(|target| sanitize_summary(&format!("{} {target}", denial.denied_tool)))
+        })
+        .unwrap_or_else(|| {
+            sanitize_summary(&format!("{tool_name} ({})", denial.denial_reason_code))
+        });
+    ExternalToolFact {
+        tool_call_id,
+        tool_name,
+        capability_id,
+        status: ExternalToolOutcome::Denied,
+        summary,
+        exit_code: None,
+        output_preview: Some(sanitize_preview(denial.denial_reason_code)),
+        touched_paths,
+    }
+}
+
+fn extract_command_string(item: &Value) -> Option<String> {
+    if let Some(cmd) = item["command"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(cmd.to_owned());
+    }
+    for key in ["command", "argv", "args"] {
+        if let Some(parts) = item.get(key).and_then(Value::as_array) {
+            let joined: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(" "));
+            }
+        }
+    }
+    None
+}
+
+fn extract_exit_code(value: &Value) -> Option<i32> {
+    value
+        .get("exitCode")
+        .or_else(|| value.get("exit_code"))
+        .or_else(|| value.get("returnCode"))
+        .or_else(|| value.get("returncode"))
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+}
+
+fn extract_codex_output_preview(item: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for key in [
+        "aggregatedOutput",
+        "output",
+        "stdout",
+        "stderr",
+        "result",
+        "error",
+    ] {
+        if let Some(val) = item.get(key).filter(|v| !v.is_null()) {
+            let text = compact_value_text(val);
+            if !text.is_empty() {
+                parts.push(text);
+                if key == "aggregatedOutput" || key == "output" {
+                    break;
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let preview = sanitize_preview(&parts.join("\n"));
+    (!preview.is_empty()).then_some(preview)
+}
+
+fn extract_acp_output_preview(merged: &Value) -> Option<String> {
+    if let Some(raw) = merged.get("rawOutput").filter(|v| !v.is_null()) {
+        let mut parts = Vec::new();
+        if let Some(s) = raw.as_str() {
+            parts.push(s.to_owned());
+        } else if let Some(obj) = raw.as_object() {
+            for key in ["stdout", "output", "text", "stderr", "error", "message"] {
+                if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                    let text = compact_value_text(val);
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+            if parts.is_empty() {
+                parts.push(compact_value_text(raw));
+            }
+        } else {
+            parts.push(compact_value_text(raw));
+        }
+        let preview = sanitize_preview(&parts.join("\n"));
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    if let Some(content) = merged.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for block in content {
+            if let Some(text) = block["content"]["text"]
+                .as_str()
+                .or_else(|| block["text"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(text.to_owned());
+            }
+        }
+        if !parts.is_empty() {
+            let preview = sanitize_preview(&parts.join("\n"));
+            if !preview.is_empty() {
+                return Some(preview);
+            }
+        }
+    }
+    super::acp_tool_error(merged)
+        .as_deref()
+        .map(sanitize_preview)
+        .filter(|text| !text.is_empty())
+}
+
+fn compact_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<String>, raw: &str) {
+    if paths.len() >= MAX_FACT_TOUCHED_PATHS {
+        return;
+    }
+    let clean = sanitize_summary(raw);
+    if !clean.is_empty() && !paths.iter().any(|existing| existing == &clean) {
+        paths.push(clean);
+    }
+}
+
+fn sanitize_summary(raw: &str) -> String {
+    let redacted = peer_store::memory_markdown::redact_credential_text(raw);
+    let collapsed: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    head_tail_clip(&collapsed, MAX_FACT_SUMMARY_BYTES)
+}
+
+fn sanitize_preview(raw: &str) -> String {
+    let redacted = peer_store::memory_markdown::redact_credential_text(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch == '\n' {
+                '\n'
+            } else if ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    head_tail_clip(cleaned.trim(), MAX_FACT_PREVIEW_BYTES)
+}
+
+fn head_tail_clip(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const SEP: &str = " … ";
+    if max_bytes <= SEP.len() + 8 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let budget = max_bytes - SEP.len();
+    let head_budget = (budget * 3) / 5;
+    let tail_budget = budget - head_budget;
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return text.to_owned();
+    }
+    format!("{}{SEP}{}", &text[..head_end], &text[tail_start..])
 }
 
 pub(crate) fn codex_lease_reusable(result: &Result<WorkerCompletion, &'static str>) -> bool {
