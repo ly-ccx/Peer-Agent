@@ -831,7 +831,8 @@ impl NativeProjectHost {
         &self,
         profiles: &[&BotProfile],
         slot: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
-    ) -> std::collections::BTreeSet<String> {
+    ) -> std::collections::BTreeMap<String, HostLeaseRecord> {
+        let mut leases = std::collections::BTreeMap::new();
         let now = chrono::Utc::now().timestamp_millis();
         let mut candidates = Vec::new();
         for profile in profiles {
@@ -846,8 +847,9 @@ impl NativeProjectHost {
                     .supervisor
                     .has_classic_session(workspace, |s| s.status == "queued")
                 && !self.has_delivery_work(workspace, now)
-                && matches!(self.coordination.heartbeat(workspace, now), Ok(true))
+                && let Ok(Some(record)) = self.coordination.heartbeat_record(workspace, now)
             {
+                leases.insert(workspace.to_owned(), record);
                 candidates.push((workspace, bot));
             }
         }
@@ -872,7 +874,8 @@ impl NativeProjectHost {
                     .is_some_and(|epoch| bus.heartbeat_holder(workspace, &epoch).is_ok())
             });
         }
-        renewed
+        leases.retain(|w, _| renewed.contains(w));
+        leases
     }
 
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).

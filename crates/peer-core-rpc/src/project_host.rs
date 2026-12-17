@@ -642,6 +642,14 @@ impl ProjectHostRuntime {
         let Ok(current) = self.host.active_lease(workspace_id) else {
             return;
         };
+        self.observe_lease_record(workspace_id, current);
+    }
+
+    fn observe_lease_record(
+        &self,
+        workspace_id: &str,
+        current: Option<peer_protocol::HostLeaseRecord>,
+    ) {
         let mut observed = self
             .observed_leases
             .lock()
@@ -1175,7 +1183,6 @@ impl ProjectHostRuntime {
                 return;
             }
             let ws = &profile.workspace_id;
-            self.observe_delivery_lease(ws);
             if self.host.holds_lease(ws)
                 && !self.host.takeover_requested(ws)
                 && !self
@@ -1189,15 +1196,23 @@ impl ProjectHostRuntime {
             }
         }
         let renewed = self.host.heartbeat_idle_batch(&candidates, heartbeat);
-        for ws in &renewed {
-            self.clear_delivery_blocker(ws, &[InputDeliveryStage::Queue]);
+        // Use the record just checked and published by the lease owner.
+        // Re-read the file only for scopes falling back to normal recovery.
+        for profile in &profiles {
+            let ws = &profile.workspace_id;
+            if let Some(record) = renewed.get(ws) {
+                self.observe_lease_record(ws, Some(record.clone()));
+                self.clear_delivery_blocker(ws, &[InputDeliveryStage::Queue]);
+            } else {
+                self.observe_delivery_lease(ws);
+            }
         }
         for profile in profiles {
             if !self.is_enabled() || cancel.is_cancelled() {
                 break;
             }
             let ws_id = profile.workspace_id;
-            if renewed.contains(&ws_id) {
+            if renewed.contains_key(&ws_id) {
                 continue;
             }
             if self.host.holds_lease(&ws_id) {
