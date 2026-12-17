@@ -421,7 +421,14 @@ pub(super) fn import_facts(
             ],
         )?;
     }
-    db.execute("UPDATE legacy_map SET disposition=CASE WHEN new_id IN (SELECT run_id FROM matter_runs WHERE state='settled' AND ended_at IS NOT NULL) THEN 'archive' ELSE 'unknown' END WHERE kind='run' AND disposition='mapped' AND workspace_id=? AND new_id IN
+    // Contracted worktree writes with no result still require the independent
+    // stop and ownership proof in import_resources before they may be archived.
+    db.execute(
+        "UPDATE legacy_map SET disposition=CASE WHEN new_id IN (
+            SELECT run_id FROM matter_runs WHERE state='settled' AND ended_at IS NOT NULL
+            AND NOT (execution_mode='write' AND isolation='worktree' AND contract_json!='{}')
+         ) THEN 'archive' ELSE 'unknown' END
+         WHERE kind='run' AND disposition='mapped' AND workspace_id=? AND new_id IN
             (SELECT run_id FROM matter_runs WHERE state='effect_unknown' OR (ended_at IS NOT NULL AND run_id NOT
             IN (SELECT run_id FROM matter_results)))", [&s.workspace_id])?;
     Ok(())

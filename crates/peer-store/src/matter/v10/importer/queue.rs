@@ -170,10 +170,12 @@ impl QueueProof {
         if let Some(id) = &progress.executed_input_id {
             valid &= positions.get(id).is_some_and(|p| Some(*p) <= through);
         }
+        // Completed IDs can outlive compacted queue rows (the KXT backlog).
+        // Only current rows consume those hints. Cursor positions above and
+        // unresolved retry/quarantine references must still resolve exactly.
         valid &= progress
-            .completed_input_ids
+            .abandoned_input_ids
             .iter()
-            .chain(&progress.abandoned_input_ids)
             .chain(progress.explicit_retries.keys())
             .chain(progress.quarantined_inputs.keys())
             .all(|id| positions.contains_key(id));
