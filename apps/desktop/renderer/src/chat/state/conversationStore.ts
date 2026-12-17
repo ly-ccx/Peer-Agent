@@ -503,6 +503,11 @@ export class ConversationStore {
   // initial snapshot, then replay revisions beyond its atomic registry cursor.
   private readonly attaching = new Map<string, Array<() => void>>();
   private readonly workerRevision = new Map<string, number>();
+  private workerBackgroundDiscarder: ((cid: string) => void) | null = null;
+
+  setWorkerBackgroundDiscarder(discarder: ((cid: string) => void) | null): void {
+    this.workerBackgroundDiscarder = discarder;
+  }
 
   async reattachWorker(cid: string, read: () => Promise<StreamReattachResult>): Promise<void> {
     if (this.attaching.has(cid)) return;
@@ -520,18 +525,27 @@ export class ConversationStore {
         }
         return;
       }
-      if (current.isStreaming) return;
+      const snapshotRevision = (snapshot as { streamRevision?: number }).streamRevision ?? 0;
+      const localRevision = this.workerRevision.get(snapshot.streamId) ?? 0;
+      if (current.isStreaming && current.streamId === snapshot.streamId && snapshotRevision <= localRevision) {
+        return;
+      }
+      if (current.streamId && current.streamId !== snapshot.streamId && current.streamId.startsWith('worker-')) {
+        this.clearStream(current.streamId);
+      }
       const { streamId, accumulatedText, accumulatedThinking } = snapshot;
       const segments: NonNullable<ChatMsg['segments']> = snapshot.segments?.map(segment => ({ ...segment })) ?? [];
       if (!segments.length) {
-        if (accumulatedThinking) segments.push({ type: 'thinking', content: accumulatedThinking });
+        if (accumulatedThinking) segments.push({ type: 'thinking', content: accumulatedThinking, kind: 'reasoning' });
         if (accumulatedText) segments.push({ type: 'text', content: accumulatedText });
       }
-      this.workerRevision.set(streamId, (snapshot as { streamRevision?: number }).streamRevision ?? 0);
+      this.workerBackgroundDiscarder?.(cid);
+      this.workerRevision.set(streamId, snapshotRevision);
       this.routeStream(streamId, cid);
+      const replacedStreamId = current.streamId?.startsWith('worker-') ? current.streamId : null;
       this.commitLoad(cid, {
         streamId, isStreaming: true, turnStartedAt: snapshot.startedAt ?? Date.now(),
-        messages: [...current.messages.filter(m => m.id !== streamId),
+        messages: [...current.messages.filter(m => m.id !== streamId && (!replacedStreamId || m.id !== replacedStreamId)),
           { id: streamId, role: 'assistant', content: accumulatedText, segments }],
       });
     } catch {

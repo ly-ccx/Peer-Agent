@@ -2466,13 +2466,33 @@ impl NativeProjectHost {
         worker_permission: &mut impl PermissionInput,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        Box::pin(self.run_promoted_external_worker_with_output(
+            workspace_id,
+            session_id,
+            verifier_model,
+            worker_permission,
+            None,
+            cancel,
+        ))
+        .await
+    }
+
+    pub async fn run_promoted_external_worker_with_output(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        verifier_model: Option<&NativeModel>,
+        worker_permission: &mut impl PermissionInput,
+        output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
+        cancel: &CancellationToken,
+    ) -> Result<EpisodeOutcome, ProjectError> {
         Box::pin(self.run_promoted_worker(
             workspace_id,
             session_id,
             None,
             verifier_model,
             worker_permission,
-            None,
+            output,
             None,
             cancel,
         ))

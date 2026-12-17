@@ -2153,13 +2153,13 @@ impl ProjectHostRuntime {
                     live_approvals: Arc::clone(&self.live_approvals),
                     shutdown: cancel.clone(),
                 };
+                let mut output = crate::classic::WorkerConversationOutput::new(
+                    self.peer.clone(),
+                    self.streams.clone(),
+                    cancel.clone(),
+                );
                 let result = if let Some(worker_model) = worker_model {
-                    let mut output = crate::classic::WorkerConversationOutput::new(
-                        self.peer.clone(),
-                        self.streams.clone(),
-                        cancel.clone(),
-                    );
-                    let result = Box::pin(self.host.run_promoted_session_with_output(
+                    Box::pin(self.host.run_promoted_session_with_output(
                         workspace_id,
                         session_id,
                         &worker_model,
@@ -2169,17 +2169,7 @@ impl ProjectHostRuntime {
                         peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
                         cancel,
                     ))
-                    .await;
-                    let error = match &result {
-                        Err(err) => Some(err.code),
-                        Ok(out) if out.status == "cancelled" => Some("CANCELLED"),
-                        Ok(out) if out.status == "failed" => {
-                            Some(out.stop["error"].as_str().unwrap_or("worker_failed"))
-                        }
-                        _ => None,
-                    };
-                    output.finish(error).await;
-                    result
+                    .await
                 } else {
                     let mut permission = DirectApprovalPermissionInput {
                         due: self.due_work.clone(),
@@ -2188,15 +2178,30 @@ impl ProjectHostRuntime {
                         approvals: Arc::clone(&self.live_approvals),
                         peer: self.peer.clone(),
                     };
-                    Box::pin(self.host.run_promoted_external_worker(
+                    Box::pin(self.host.run_promoted_external_worker_with_output(
                         workspace_id,
                         session_id,
                         verifier_model.as_ref(),
                         &mut permission,
+                        Some(&mut output),
                         cancel,
                     ))
                     .await
                 };
+                let error = match &result {
+                    Err(err) => Some(err.code),
+                    Ok(out) if out.status == "cancelled" => Some("CANCELLED"),
+                    Ok(out) if out.status == "awaiting_outcome" => Some(
+                        out.stop["error"]
+                            .as_str()
+                            .unwrap_or("execution_outcome_unknown"),
+                    ),
+                    Ok(out) if out.status == "failed" => {
+                        Some(out.stop["error"].as_str().unwrap_or("worker_failed"))
+                    }
+                    _ => None,
+                };
+                output.finish(error).await;
                 if let Err(err) = result
                     && !cancel.is_cancelled()
                     && !matches!(

@@ -1159,6 +1159,30 @@ impl CodexAppServerHarness {
                         delta: p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
                     });
                 }
+                "item/reasoning/textDelta" => {
+                    return Ok(CodexObservation::ReasoningSummaryDelta {
+                        item_id: wire_id(&p["itemId"])?,
+                        summary_index: p["contentIndex"]
+                            .as_u64()
+                            .or_else(|| p["summaryIndex"].as_u64())
+                            .unwrap_or(0),
+                        delta: p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
+                    });
+                }
+                "agentReasoningDelta" => {
+                    let item_id = p
+                        .get("itemId")
+                        .and_then(|v| wire_id(v).ok())
+                        .unwrap_or_else(|| "reasoning".to_owned());
+                    return Ok(CodexObservation::ReasoningSummaryDelta {
+                        item_id,
+                        summary_index: p["summaryIndex"]
+                            .as_u64()
+                            .or_else(|| p["contentIndex"].as_u64())
+                            .unwrap_or(0),
+                        delta: p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
+                    });
+                }
                 "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
                     return Ok(CodexObservation::WorkOutputDelta {
                         item_id: wire_id(&p["itemId"])?,

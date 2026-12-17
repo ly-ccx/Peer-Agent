@@ -164,3 +164,95 @@ test('late snapshots cannot reopen a worker after a terminal event', async () =>
   assert.equal(h.child().streamId, null);
   assert.equal(h.store.resolveConversation('worker-test'), null);
 });
+
+test('E03-E1 repeated Bot-switch and TaskWorkspace reattach with concurrent old/new revisions keeps exact Chinese+Emoji+Thinking+deduped tools and hides WorkerProgress', async () => {
+  const h = harness();
+  let resolveReattach: ((value: any) => void) | null = null;
+  let reattachCount = 0;
+  const origReattach = h.store.reattachWorker.bind(h.store);
+
+  // Start streaming Chinese + Emoji Thinking & Text from external worker
+  assert.ok(h.progress('streaming'));
+  h.send('Thinking', 1, { content: '正在分析目录结构 ', kind: 'reasoning' });
+  h.send('Thinking', 2, { content: '🔍…', kind: 'reasoning' });
+  h.send('Delta', 3, { content: '第一步：清理缓存目录 🚀' });
+  assert.equal(h.progress('streaming'), null);
+
+  // Simulate Bot switch away (bucket reset / fresh attach) and switch back with deferred RPC
+  h.store.reset('child');
+  const firstAttach = origReattach('child', () => new Promise(resolve => {
+    reattachCount += 1;
+    resolveReattach = resolve;
+  }));
+  // While reattach RPC is in flight, both stale (<= 4) and newer (5, 6, 7) events arrive!
+  h.send('Delta', 4, { content: '✨，预计释放 ' });
+  h.send('ToolCall', 5, { tool: 'codex.commandExecution', displayName: 'codex.commandExecution', args: { summary: 'df -h' }, toolCallId: 'tool_e1_1' });
+  // Duplicate ToolCall with same toolCallId must update in place, never create 2nd card
+  h.send('ToolCall', 6, { tool: 'codex.commandExecution', displayName: 'codex.commandExecution', args: { summary: 'df -h' }, toolCallId: 'tool_e1_1' });
+  h.send('ToolResult', 7, { toolCallId: 'tool_e1_1', result: '{"status":"success","exitCode":0}' });
+
+  resolveReattach!({
+    conversationId: 'child',
+    streamId: 'worker-test',
+    isStreaming: true,
+    streamRevision: 4,
+    accumulatedThinking: '正在分析目录结构 🔍…',
+    accumulatedText: '第一步：清理缓存目录 🚀✨，预计释放 ',
+    segments: [
+      { type: 'thinking', content: '正在分析目录结构 🔍…', kind: 'reasoning' },
+      { type: 'text', content: '第一步：清理缓存目录 🚀✨，预计释放 ' },
+    ],
+  });
+  await firstAttach;
+
+  // Verify revision 4 was NOT duplicated and revisions 5..7 were replayed with deduped tool card
+  let tail = h.render().lastMessage;
+  assert.equal(tail.content, '第一步：清理缓存目录 🚀✨，预计释放 ');
+  assert.equal(tail.segments.filter((s: any) => s.type === 'tool-call').length, 1);
+  assert.equal(tail.segments[2].result, '{"status":"success","exitCode":0}');
+  assert.equal(h.progress('streaming'), null);
+
+  // Simulate a second reattach while already streaming where server is ahead (missed gap revs 8..9)
+  // AND a stale revision 7 arrives concurrently
+  h.send('Thinking', 7, { content: '重复思考不应拼入', kind: 'reasoning' });
+  await origReattach('child', async () => {
+    reattachCount += 1;
+    return {
+      conversationId: 'child',
+      streamId: 'worker-test',
+      isStreaming: true,
+      streamRevision: 9,
+      accumulatedThinking: '正在分析目录结构 🔍…工具已返回 🧠',
+      accumulatedText: '第一步：清理缓存目录 🚀✨，预计释放 12.4 GB',
+      segments: [
+        { type: 'thinking', content: '正在分析目录结构 🔍…', kind: 'reasoning' },
+        { type: 'text', content: '第一步：清理缓存目录 🚀✨，预计释放 ' },
+        { type: 'tool-call', tool: 'codex.commandExecution', displayName: 'codex.commandExecution', args: { summary: 'df -h' }, toolCallId: 'tool_e1_1', result: '{"status":"success","exitCode":0}' },
+        { type: 'thinking', content: '工具已返回 🧠', kind: 'reasoning' },
+        { type: 'text', content: '12.4 GB' },
+      ],
+    };
+  });
+  // Replay stale rev 9 (ignored) and fresh rev 10 (appended!)
+  h.send('Delta', 9, { content: '重复尾巴' });
+  h.send('Delta', 10, { content: ' 空间。🎉' });
+
+  tail = h.render().lastMessage;
+  assert.equal(reattachCount, 2);
+  assert.equal(tail.content, '第一步：清理缓存目录 🚀✨，预计释放 12.4 GB 空间。🎉');
+  assert.deepEqual(
+    tail.segments.map((s: any) => s.type),
+    ['thinking', 'text', 'tool-call', 'thinking', 'text'],
+  );
+  assert.equal(tail.segments[0].content, '正在分析目录结构 🔍…');
+  assert.equal(tail.segments[3].content, '工具已返回 🧠');
+  assert.equal(h.progress('streaming'), null);
+
+  // Smooth transition to settled disk history with zero duplicate assistant message
+  h.commit('第一步：清理缓存目录 🚀✨，预计释放 12.4 GB 空间。🎉');
+  h.send('Done', 11);
+  h.render(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.child().isStreaming, false);
+  assert.deepEqual(h.child().messages.map((m: any) => m.id), ['prompt', 'saved']);
+});

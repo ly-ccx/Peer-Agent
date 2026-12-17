@@ -86,6 +86,7 @@ pub enum WorkerObservation {
         id: String,
         name: String,
         state: String,
+        summary: Option<String>,
     },
     ToolFact(ExternalToolFact),
 }
@@ -329,79 +330,7 @@ impl WorkerTransport<'_> {
         };
         apply_claude_binding(&mut episode.identity, self.binding);
         let task = episode.transcript.is_task();
-        let mut streamed = String::new();
-        let mut denied_ids = BTreeSet::new();
-        let mut observe = |event| match event {
-            ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
-            ClaudeObservation::Thinking { text, .. } => {
-                (episode.observe)(WorkerObservation::Thinking(text))
-            }
-            ClaudeObservation::ToolProposed { id, name } => {
-                (episode.observe)(WorkerObservation::Tool {
-                    id,
-                    name: name.into(),
-                    state: "running".into(),
-                })
-            }
-            ClaudeObservation::ToolDenied {
-                id,
-                name,
-                input,
-                reason,
-            } => {
-                if denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
-                    denied_ids.insert(id.clone());
-                }
-                (episode.observe)(WorkerObservation::Tool {
-                    id: id.clone(),
-                    name: name.into(),
-                    state: "denied".into(),
-                });
-                (episode.observe)(WorkerObservation::ToolFact(build_claude_tool_fact(
-                    id,
-                    name,
-                    ExternalToolOutcome::Denied,
-                    input.as_ref(),
-                    Some(reason.to_owned()),
-                    None,
-                )));
-            }
-            ClaudeObservation::ToolResult {
-                id,
-                name,
-                succeeded,
-                input,
-                output_preview,
-                exit_code,
-            } => {
-                if name == "denied" || denied_ids.contains(&id) {
-                    (episode.observe)(WorkerObservation::Tool {
-                        id,
-                        name: name.into(),
-                        state: "denied".into(),
-                    });
-                    return;
-                }
-                (episode.observe)(WorkerObservation::Tool {
-                    id: id.clone(),
-                    name: name.into(),
-                    state: if succeeded { "completed" } else { "failed" }.into(),
-                });
-                (episode.observe)(WorkerObservation::ToolFact(build_claude_tool_fact(
-                    id,
-                    name,
-                    if succeeded {
-                        ExternalToolOutcome::Success
-                    } else {
-                        ExternalToolOutcome::Failed
-                    },
-                    input.as_ref(),
-                    output_preview,
-                    exit_code,
-                )));
-            }
-            _ => {}
-        };
+        let mut collector = ClaudeWorkerCollector::new(task);
         let run = async {
             (episode.freeze)(&episode.identity, driver.session_id())?;
             if episode.cancel.is_cancelled() {
@@ -415,40 +344,21 @@ impl WorkerTransport<'_> {
                     .await?
                 {
                     ClaudeObservation::Completed { success, result } => {
-                        // A structured task reply may be sent as deltas and again
-                        // as the complete result. Admit exactly one consistent value.
-                        if task && !streamed.is_empty() {
-                            if result.as_ref().is_some_and(|r| r.trim() != streamed.trim()) {
-                                return Ok(WorkerCompletion::Failed);
-                            }
-                            observe(ClaudeObservation::Text(streamed));
-                        } else if let Some(text) = result {
-                            // Worker/verifier observers already received partial text.
-                            // A repeated final JSON document would be ambiguous.
-                            let suffix = text.strip_prefix(&streamed).unwrap_or(&text);
-                            if !suffix.is_empty() {
-                                observe(ClaudeObservation::Text(suffix.to_owned()));
-                            }
-                        }
-                        return Ok(if success {
-                            WorkerCompletion::Completed
-                        } else {
-                            WorkerCompletion::Failed
-                        });
+                        return Ok(collector.finish(success, result, episode.observe));
                     }
                     ClaudeObservation::Text(text) if task => {
-                        if streamed.len().saturating_add(text.len()) > 65536 {
-                            return Err("task_turn_reply_too_large");
-                        }
-                        streamed.push_str(&text);
+                        collector.push_task_text(&text)?;
                     }
-                    ClaudeObservation::Text(text) => {
-                        if streamed.len().saturating_add(text.len()) <= 65536 {
-                            streamed.push_str(&text);
-                        }
-                        observe(ClaudeObservation::Text(text));
+                    ClaudeObservation::ToolProposed { id, name } => {
+                        let input = driver.take_tool_input(&id);
+                        collector.observe(
+                            ClaudeObservation::ToolProposed { id, name },
+                            input,
+                            episode.observe,
+                        );
                     }
                     ClaudeObservation::Approval(request) => {
+                        let mut observe = |event| collector.observe(event, None, episode.observe);
                         bridge
                             .review(
                                 &mut driver,
@@ -463,7 +373,7 @@ impl WorkerTransport<'_> {
                             )
                             .await?;
                     }
-                    observation => observe(observation),
+                    observation => collector.observe(observation, None, episode.observe),
                 }
             }
         }
@@ -565,6 +475,175 @@ impl WorkerTransport<'_> {
     }
 }
 
+struct ClaudeWorkerCollector {
+    task: bool,
+    streamed: String,
+    last_segment_streamed: String,
+    saw_streamed_text: bool,
+    streamed_truncated: bool,
+    denied_ids: BTreeSet<String>,
+}
+
+impl ClaudeWorkerCollector {
+    fn new(task: bool) -> Self {
+        Self {
+            task,
+            streamed: String::new(),
+            last_segment_streamed: String::new(),
+            saw_streamed_text: false,
+            streamed_truncated: false,
+            denied_ids: BTreeSet::new(),
+        }
+    }
+
+    fn push_task_text(&mut self, text: &str) -> Result<(), &'static str> {
+        if self.streamed.len().saturating_add(text.len()) > 65536 {
+            return Err("task_turn_reply_too_large");
+        }
+        self.streamed.push_str(text);
+        Ok(())
+    }
+
+    fn observe(
+        &mut self,
+        event: ClaudeObservation,
+        proposed_input: Option<Value>,
+        observe: &mut dyn FnMut(WorkerObservation),
+    ) {
+        match event {
+            ClaudeObservation::Text(text) => {
+                if !self.task {
+                    self.saw_streamed_text = true;
+                    if self.streamed.len().saturating_add(text.len()) <= 65536 {
+                        self.streamed.push_str(&text);
+                    } else {
+                        self.streamed_truncated = true;
+                    }
+                    if self.last_segment_streamed.len().saturating_add(text.len()) <= 65536 {
+                        self.last_segment_streamed.push_str(&text);
+                    }
+                }
+                observe(WorkerObservation::Text(text));
+            }
+            ClaudeObservation::Thinking { text, .. } => {
+                observe(WorkerObservation::Thinking(text));
+            }
+            ClaudeObservation::ToolProposed { id, name } => {
+                self.last_segment_streamed.clear();
+                let tool_name = format!("claude.{name}");
+                let summary = proposed_input
+                    .as_ref()
+                    .map(|input| claude_tool_summary(name, &tool_name, Some(input)));
+                observe(WorkerObservation::Tool {
+                    id,
+                    name: tool_name,
+                    state: "running".into(),
+                    summary,
+                });
+            }
+            ClaudeObservation::ToolDenied {
+                id,
+                name,
+                input,
+                reason,
+            } => {
+                self.last_segment_streamed.clear();
+                if self.denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
+                    self.denied_ids.insert(id.clone());
+                }
+                let fact = build_claude_tool_fact(
+                    id.clone(),
+                    name,
+                    ExternalToolOutcome::Denied,
+                    input.as_ref(),
+                    Some(reason.to_owned()),
+                    None,
+                );
+                observe(WorkerObservation::Tool {
+                    id,
+                    name: fact.tool_name.clone(),
+                    state: "denied".into(),
+                    summary: Some(fact.summary.clone()),
+                });
+                observe(WorkerObservation::ToolFact(fact));
+            }
+            ClaudeObservation::ToolResult {
+                id,
+                name,
+                succeeded,
+                input,
+                output_preview,
+                exit_code,
+            } => {
+                self.last_segment_streamed.clear();
+                if name == "denied" || self.denied_ids.contains(&id) {
+                    observe(WorkerObservation::Tool {
+                        id,
+                        name: format!("claude.{name}"),
+                        state: "denied".into(),
+                        summary: None,
+                    });
+                    return;
+                }
+                let fact = build_claude_tool_fact(
+                    id.clone(),
+                    name,
+                    if succeeded {
+                        ExternalToolOutcome::Success
+                    } else {
+                        ExternalToolOutcome::Failed
+                    },
+                    input.as_ref(),
+                    output_preview,
+                    exit_code,
+                );
+                observe(WorkerObservation::Tool {
+                    id,
+                    name: fact.tool_name.clone(),
+                    state: if succeeded { "completed" } else { "failed" }.into(),
+                    summary: Some(fact.summary.clone()),
+                });
+                observe(WorkerObservation::ToolFact(fact));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(
+        self,
+        success: bool,
+        result: Option<String>,
+        observe: &mut dyn FnMut(WorkerObservation),
+    ) -> WorkerCompletion {
+        // A structured task reply may be sent as deltas and again
+        // as the complete result. Admit exactly one consistent value.
+        if self.task && !self.streamed.is_empty() {
+            if result
+                .as_ref()
+                .is_some_and(|r| r.trim() != self.streamed.trim())
+            {
+                return WorkerCompletion::Failed;
+            }
+            observe(WorkerObservation::Text(self.streamed));
+        } else if let Some(text) = result
+            && let Some(suffix) = claude_completed_extra_text(
+                &text,
+                self.saw_streamed_text,
+                self.streamed_truncated,
+                &self.streamed,
+                &self.last_segment_streamed,
+            )
+        {
+            observe(WorkerObservation::Text(suffix.to_owned()));
+        }
+        if success {
+            WorkerCompletion::Completed
+        } else {
+            WorkerCompletion::Failed
+        }
+    }
+}
+
 #[derive(Default)]
 struct CodexFactCollector {
     started_items: BTreeMap<String, Value>,
@@ -573,71 +652,86 @@ struct CodexFactCollector {
 
 impl CodexFactCollector {
     fn observe(&mut self, event: CodexObservation, observe: &mut dyn FnMut(WorkerObservation)) {
-        let CodexObservation::Item { completed, item } = event else {
-            return;
-        };
-        let Some(item_type) = item["type"].as_str() else {
-            return;
-        };
-        if !matches!(
-            item_type,
-            "fileChange" | "commandExecution" | "mcpToolCall" | "webSearch" | "toolCall"
-        ) {
-            return;
-        }
-        let Some(id) = item["id"].as_str() else {
-            return;
-        };
-        if !completed {
-            if self.started_items.len() < MAX_TRACKED_TOOL_ITEMS {
-                self.started_items.insert(id.to_owned(), item.clone());
+        match event {
+            CodexObservation::Delta(text) => {
+                observe(WorkerObservation::Text(text));
             }
-            observe(WorkerObservation::Tool {
-                id: id.into(),
-                name: codex_tool_name(item_type, &item),
-                state: "running".into(),
-            });
-            return;
-        }
-        let merged = merge_json_objects(self.started_items.remove(id).as_ref(), &item);
-        let raw_status = merged["status"].as_str().unwrap_or("");
-        let outcome = if self.denied_ids.contains(id) || matches!(raw_status, "declined" | "denied")
-        {
-            if self.denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
-                self.denied_ids.insert(id.to_owned());
+            CodexObservation::ReasoningSummaryDelta { delta, .. } => {
+                observe(WorkerObservation::Thinking(delta));
             }
-            ExternalToolOutcome::Denied
-        } else if matches!(raw_status, "completed" | "success")
-            || (raw_status.is_empty() && extract_exit_code(&merged).is_none_or(|code| code == 0))
-        {
-            ExternalToolOutcome::Success
-        } else if matches!(
-            raw_status,
-            "failed" | "error" | "cancelled" | "canceled" | "interrupted"
-        ) {
-            ExternalToolOutcome::Failed
-        } else {
-            ExternalToolOutcome::Unknown
-        };
-        let tool_name = codex_tool_name(item_type, &merged);
-        let state = match outcome {
-            ExternalToolOutcome::Success => "completed",
-            ExternalToolOutcome::Denied => "denied",
-            ExternalToolOutcome::Failed => "failed",
-            ExternalToolOutcome::Unknown => "unknown",
-        };
-        observe(WorkerObservation::Tool {
-            id: id.into(),
-            name: tool_name.clone(),
-            state: state.into(),
-        });
-        observe(WorkerObservation::ToolFact(build_codex_tool_fact(
-            id.to_owned(),
-            item_type,
-            tool_name,
-            outcome,
-            &merged,
-        )));
+            CodexObservation::Item { completed, item } => {
+                let Some(item_type) = item["type"].as_str() else {
+                    return;
+                };
+                if !matches!(
+                    item_type,
+                    "fileChange" | "commandExecution" | "mcpToolCall" | "webSearch" | "toolCall"
+                ) {
+                    return;
+                }
+                let Some(id) = item["id"].as_str() else {
+                    return;
+                };
+                if !completed {
+                    if self.started_items.len() < MAX_TRACKED_TOOL_ITEMS {
+                        self.started_items.insert(id.to_owned(), item.clone());
+                    }
+                    let tool_name = codex_tool_name(item_type, &item);
+                    let summary = codex_tool_summary(item_type, &tool_name, &item);
+                    observe(WorkerObservation::Tool {
+                        id: id.into(),
+                        name: tool_name,
+                        state: "running".into(),
+                        summary: Some(summary),
+                    });
+                    return;
+                }
+                let merged = merge_json_objects(self.started_items.remove(id).as_ref(), &item);
+                let raw_status = merged["status"].as_str().unwrap_or("");
+                let outcome = if self.denied_ids.contains(id)
+                    || matches!(raw_status, "declined" | "denied")
+                {
+                    if self.denied_ids.len() < MAX_TRACKED_TOOL_ITEMS {
+                        self.denied_ids.insert(id.to_owned());
+                    }
+                    ExternalToolOutcome::Denied
+                } else if matches!(raw_status, "completed" | "success")
+                    || (raw_status.is_empty()
+                        && extract_exit_code(&merged).is_none_or(|code| code == 0))
+                {
+                    ExternalToolOutcome::Success
+                } else if matches!(
+                    raw_status,
+                    "failed" | "error" | "cancelled" | "canceled" | "interrupted"
+                ) {
+                    ExternalToolOutcome::Failed
+                } else {
+                    ExternalToolOutcome::Unknown
+                };
+                let tool_name = codex_tool_name(item_type, &merged);
+                let state = match outcome {
+                    ExternalToolOutcome::Success => "completed",
+                    ExternalToolOutcome::Denied => "denied",
+                    ExternalToolOutcome::Failed => "failed",
+                    ExternalToolOutcome::Unknown => "unknown",
+                };
+                let fact = build_codex_tool_fact(
+                    id.to_owned(),
+                    item_type,
+                    tool_name.clone(),
+                    outcome,
+                    &merged,
+                );
+                observe(WorkerObservation::Tool {
+                    id: id.into(),
+                    name: tool_name,
+                    state: state.into(),
+                    summary: Some(fact.summary.clone()),
+                });
+                observe(WorkerObservation::ToolFact(fact));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -667,6 +761,12 @@ impl AcpFactCollector {
                 }
                 let buffered = self.tools.get(&tool_call_id);
                 let fact = build_acp_denied_fact(tool_call_id, &denial, buffered);
+                observe(WorkerObservation::Tool {
+                    id: fact.tool_call_id.clone(),
+                    name: fact.tool_name.clone(),
+                    state: "denied".into(),
+                    summary: Some(fact.summary.clone()),
+                });
                 observe(WorkerObservation::ToolFact(fact));
             }
             AcpEvent::Tool { id, update } => {
@@ -675,21 +775,26 @@ impl AcpFactCollector {
                     self.tools.insert(id.clone(), merged.clone());
                 }
                 let status = merged["status"].as_str().unwrap_or("running");
-                let status = if matches!(status, "cancelled" | "canceled")
+                let status = if self.denied_ids.contains(&id) {
+                    "denied"
+                } else if matches!(status, "cancelled" | "canceled")
                     || (status == "failed"
                         && super::acp_tool_error(&merged).is_some_and(|error| {
                             error.eq_ignore_ascii_case("Step was canceled")
                                 || error.eq_ignore_ascii_case("Step was cancelled")
-                        })) {
+                        }))
+                {
                     "cancelled"
                 } else {
                     status
                 };
                 let tool_name = acp_tool_name(&merged);
+                let summary = acp_tool_summary(&tool_name, &merged);
                 observe(WorkerObservation::Tool {
                     id: id.clone(),
                     name: tool_name.clone(),
                     state: status.into(),
+                    summary: Some(summary),
                 });
                 if matches!(status, "completed" | "failed" | "cancelled")
                     && !self.denied_ids.contains(&id)
@@ -739,6 +844,180 @@ fn codex_tool_name(item_type: &str, item: &Value) -> String {
             }
         }
         other => format!("codex.{other}"),
+    }
+}
+
+fn claude_completed_extra_text<'a>(
+    result: &'a str,
+    saw_streamed_text: bool,
+    streamed_truncated: bool,
+    streamed: &str,
+    last_segment_streamed: &str,
+) -> Option<&'a str> {
+    if result.is_empty() {
+        return None;
+    }
+    if !saw_streamed_text {
+        return Some(result);
+    }
+    if streamed_truncated {
+        return None;
+    }
+    if let Some(suffix) = result.strip_prefix(streamed) {
+        return (!suffix.is_empty()).then_some(suffix);
+    }
+    if !last_segment_streamed.is_empty()
+        && let Some(suffix) = result.strip_prefix(last_segment_streamed)
+    {
+        return (!suffix.is_empty()).then_some(suffix);
+    }
+    if last_segment_streamed.is_empty() && streamed.trim() != result.trim() {
+        return Some(result);
+    }
+    None
+}
+
+fn codex_tool_summary(item_type: &str, tool_name: &str, item: &Value) -> String {
+    let mut touched_paths = Vec::new();
+    if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            if let Some(path) = change["path"]
+                .as_str()
+                .or_else(|| change["filePath"].as_str())
+            {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(path) = item["path"].as_str().or_else(|| item["filePath"].as_str()) {
+        push_unique_path(&mut touched_paths, path);
+    }
+    match item_type {
+        "commandExecution" => {
+            let cmd = extract_command_string(item).unwrap_or_default();
+            let cwd = item["cwd"].as_str().map(str::trim).unwrap_or("");
+            if !cmd.is_empty() {
+                sanitize_summary(&cmd)
+            } else if !cwd.is_empty() {
+                sanitize_summary(&format!("commandExecution ({cwd})"))
+            } else {
+                tool_name.to_owned()
+            }
+        }
+        "fileChange" => {
+            if touched_paths.is_empty() {
+                tool_name.to_owned()
+            } else {
+                let sample: Vec<&str> = touched_paths.iter().take(3).map(String::as_str).collect();
+                let extra = touched_paths.len().saturating_sub(sample.len());
+                let suffix = if extra > 0 {
+                    format!(" (+{extra})")
+                } else {
+                    String::new()
+                };
+                sanitize_summary(&format!("fileChange {}{suffix}", sample.join(", ")))
+            }
+        }
+        "webSearch" => {
+            let query = item["query"].as_str().unwrap_or("");
+            if query.is_empty() {
+                tool_name.to_owned()
+            } else {
+                sanitize_summary(&format!("webSearch {query}"))
+            }
+        }
+        _ => {
+            if let Some(args) = item.get("arguments").filter(|v| !v.is_null()) {
+                sanitize_summary(&format!("{tool_name} {}", compact_value_text(args)))
+            } else {
+                tool_name.to_owned()
+            }
+        }
+    }
+}
+
+fn claude_tool_summary(name: &str, tool_name: &str, input: Option<&Value>) -> String {
+    let mut touched_paths = Vec::new();
+    if let Some(args) = input {
+        for key in ["file_path", "path", "target_file", "notebook_path"] {
+            if let Some(path) = args.get(key).and_then(Value::as_str) {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    match name {
+        "Bash" | "PowerShell" => input
+            .and_then(|args| args["command"].as_str())
+            .filter(|cmd| !cmd.trim().is_empty())
+            .map(sanitize_summary)
+            .unwrap_or_else(|| tool_name.to_owned()),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" | "Glob" | "Grep" | "LS" => {
+            if let Some(path) = touched_paths.first() {
+                sanitize_summary(&format!("{name} {path}"))
+            } else if let Some(pattern) = input
+                .and_then(|args| args["pattern"].as_str().or_else(|| args["glob"].as_str()))
+                .filter(|p| !p.trim().is_empty())
+            {
+                sanitize_summary(&format!("{name} {pattern}"))
+            } else {
+                tool_name.to_owned()
+            }
+        }
+        _ => input
+            .filter(|args| !args.is_null())
+            .map(|args| sanitize_summary(&format!("{name} {}", compact_value_text(args))))
+            .unwrap_or_else(|| tool_name.to_owned()),
+    }
+}
+
+fn acp_tool_summary(tool_name: &str, merged: &Value) -> String {
+    let raw_cmd = merged["rawInput"]["command"]
+        .as_str()
+        .or_else(|| merged["rawInput"]["cmd"].as_str());
+    let mut touched_paths = Vec::new();
+    if let Some(locations) = merged["locations"].as_array() {
+        for loc in locations {
+            if let Some(path) = loc["path"].as_str() {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(content) = merged["content"].as_array() {
+        for block in content {
+            if let Some(path) = block["path"].as_str() {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(raw_input) = merged.get("rawInput") {
+        for key in [
+            "path",
+            "file",
+            "file_path",
+            "filePath",
+            "target_file",
+            "Path",
+        ] {
+            if let Some(path) = raw_input.get(key).and_then(Value::as_str) {
+                push_unique_path(&mut touched_paths, path);
+            }
+        }
+    }
+    if let Some(cmd) = raw_cmd.filter(|c| !c.trim().is_empty()) {
+        sanitize_summary(cmd)
+    } else if !touched_paths.is_empty() {
+        let title = merged["title"].as_str().unwrap_or(tool_name);
+        sanitize_summary(&format!("{title} {}", touched_paths[0]))
+    } else if let Some(title) = merged["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        sanitize_summary(title)
+    } else if let Some(raw_input) = merged.get("rawInput").filter(|v| !v.is_null()) {
+        sanitize_summary(&format!("{tool_name} {}", compact_value_text(raw_input)))
+    } else {
+        sanitize_summary(tool_name)
     }
 }
 
@@ -1281,6 +1560,35 @@ mod resume_tests {
         assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Failed)));
         assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Cancelled)));
         assert!(!codex_lease_reusable(&Err("runtime_disconnected")));
+    }
+
+    #[test]
+    fn claude_completed_text_deduplicates_multiturn_and_oversize_streams() {
+        use super::claude_completed_extra_text;
+        assert_eq!(
+            claude_completed_extra_text("完整结果", false, false, "", ""),
+            Some("完整结果")
+        );
+        assert_eq!(
+            claude_completed_extra_text("第一步第二步", true, false, "第一步第二步", "第二步"),
+            None
+        );
+        assert_eq!(
+            claude_completed_extra_text("第二步", true, false, "第一步第二步", "第二步"),
+            None
+        );
+        assert_eq!(
+            claude_completed_extra_text("第一步补尾", true, false, "第一步", "第一步"),
+            Some("补尾")
+        );
+        assert_eq!(
+            claude_completed_extra_text("工具后的新回复", true, false, "工具前文本", ""),
+            Some("工具后的新回复")
+        );
+        assert_eq!(
+            claude_completed_extra_text("超长正文", true, true, "前64KB", "后段"),
+            None
+        );
     }
 
     #[test]

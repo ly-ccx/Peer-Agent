@@ -227,6 +227,9 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       return;
     }
     streamRouterOwner = lease.occupiedBy;
+    conversationStore.setWorkerBackgroundDiscarder((cid) => {
+      backgroundStreamBufferRef.current.drain(cid);
+    });
 
     // 按会话保存「完成后短暂停顿再隐藏」的 timer，并绑定触发它的 streamId。
     // 单例 timer 会让会话 A / 旧压缩流的迟到收尾误清会话 B / 新压缩流。
@@ -526,7 +529,24 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         const last = msgs[msgs.length - 1];
         if (!last || last.role !== 'assistant') return {};
         const segments = [...(last.segments || [])];
-        segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        const existingIndex = toolCallId
+          ? segments.findIndex((seg) => seg.type === 'tool-call' && seg.toolCallId === toolCallId)
+          : -1;
+        if (existingIndex >= 0) {
+          const existing = segments[existingIndex];
+          if (existing.type === 'tool-call') {
+            const hasArgs = Boolean(args && Object.keys(args).length > 0);
+            segments[existingIndex] = {
+              ...existing,
+              tool: tool || existing.tool,
+              displayName: displayName ?? existing.displayName,
+              args: hasArgs ? args : existing.args,
+              startedAtMs: existing.startedAtMs ?? startedAtMs,
+            };
+          }
+        } else {
+          segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        }
         // 持久化真值由主进程累积代理负责，渲染端仅更新表达层，避免双写。
         return { messages: [...msgs.slice(0, -1), { ...last, segments }] };
       });
@@ -821,6 +841,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
 
     return () => {
       streamRouterOwner = releaseStreamRouterLease(streamRouterOwner, ownerId);
+      conversationStore.setWorkerBackgroundDiscarder(null);
       for (const { timer } of compactionDoneTimers.values()) clearTimeout(timer);
       compactionDoneTimers.clear();
       // 先把待提交的 accounting 落库，再丢弃订阅：否则最后一次快照会丢。

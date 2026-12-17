@@ -1040,30 +1040,36 @@ impl ConversationOutput for RpcConversationOutput {
             match event {
                 ConversationEvent::Started { .. } | ConversationEvent::AssistantText(_) => {}
                 ConversationEvent::ThinkingDelta(content) => {
-                    self.streams
-                        .append_thinking_delta(&stream_id, content, "reasoning");
-                    let _ = self
-                        .notify_stream(
-                            "chat:stream:thinking",
-                            json!({
-                                "streamId": stream_id,
-                                "content": content,
-                                "kind": "reasoning",
-                            }),
-                        )
-                        .await;
+                    if let Some((_rev, accepted)) =
+                        self.streams
+                            .append_thinking_delta(&stream_id, content, "reasoning")
+                    {
+                        let _ = self
+                            .notify_stream(
+                                "chat:stream:thinking",
+                                json!({
+                                    "streamId": stream_id,
+                                    "content": accepted,
+                                    "kind": "reasoning",
+                                }),
+                            )
+                            .await;
+                    }
                 }
                 ConversationEvent::AssistantDelta(content) => {
-                    self.streams.append_text_delta(&stream_id, content);
-                    let _ = self
-                        .notify_stream(
-                            "chat:stream:delta",
-                            json!({
-                                "streamId": stream_id,
-                                "content": content,
-                            }),
-                        )
-                        .await;
+                    if let Some((_rev, accepted)) =
+                        self.streams.append_text_delta(&stream_id, content)
+                    {
+                        let _ = self
+                            .notify_stream(
+                                "chat:stream:delta",
+                                json!({
+                                    "streamId": stream_id,
+                                    "content": accepted,
+                                }),
+                            )
+                            .await;
+                    }
                 }
                 ConversationEvent::ToolPrepared {
                     call_id,
