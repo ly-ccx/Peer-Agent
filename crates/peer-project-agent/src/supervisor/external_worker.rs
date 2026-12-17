@@ -40,12 +40,14 @@ impl SessionSupervisor {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_external_worker(
         &self,
         plan: &Value,
         binding_ids: (&str, &str),
         held_lease: &mut Option<WorkerRunLease>,
         permission: &mut impl PermissionInput,
+        output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
         cancel: &CancellationToken,
         owns: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -451,6 +453,23 @@ impl SessionSupervisor {
         if let (Some(_), Some(control), Some(token)) = (&spec, &control, lease_token) {
             control.bind_worker_lease(epoch, token)?;
         }
+        let mut output = output;
+        if let Some(out) = output.as_deref_mut() {
+            let _ = out
+                .publish(
+                    peer_runtime::conversation_host::ConversationEvent::Started {
+                        conversation_id: session,
+                    },
+                )
+                .await;
+        }
+        let stream_started_at = std::time::Instant::now();
+        let mut streamed_chars = 0_usize;
+        let mut last_phase_notify = None::<std::time::Instant>;
+        let (stream_tx, mut stream_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ExternalStreamEvent>();
+        let mut stream_prepared_tools = HashSet::<String>::new();
+        let mut transcript_builder = ExternalTranscriptBuilder::new();
         let publish = |event: WorkerEvent<'_>| {
             if owns() && !local_cancel.is_cancelled() {
                 if let (Some(run), Some(token)) = (lease_run.as_deref(), lease_token) {
@@ -467,89 +486,6 @@ impl SessionSupervisor {
                     "runId":plan_id, "attemptId":frozen.attempt_id, "followUpEpoch":epoch, "workerEvent":event,
                 }));
             }
-        };
-        let mut observe = |event| match event {
-            WorkerObservation::Text(text) => {
-                if let Some(accumulator) = report_accumulator.as_mut() {
-                    accumulator.push(&text);
-                } else {
-                    non_spec_content.push_str(crate::runner::clip_utf8_bytes(
-                        &crate::redact_shell_output(&text),
-                        64_000_usize.saturating_sub(non_spec_content.len()),
-                    ));
-                }
-                let now = std::time::Instant::now();
-                if !text.is_empty()
-                    && last_text
-                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
-                {
-                    last_text = Some(now);
-                    let preview_source = report_accumulator.as_ref().map_or(
-                        non_spec_content.as_str(),
-                        ExternalReportAccumulator::live_preview_text,
-                    );
-                    let preview = crate::redact_shell_output(preview_source);
-                    publish(WorkerEvent::Text {
-                        preview: crate::runner::clip_utf8_bytes(&preview, 1024),
-                    });
-                }
-            }
-            WorkerObservation::Tool { id, name, state } => {
-                if state == "running" && observed_tool_ids.insert(id.clone()) {
-                    tool_calls = tool_calls.saturating_add(1);
-                }
-                let step = crate::sha256_hex(id.as_bytes());
-                let state = match state.as_str() {
-                    "running" | "completed" | "failed" | "cancelled" => state.as_str(),
-                    "denied" => "failed",
-                    _ => "running",
-                };
-                if state == "cancelled" && cancelled_steps.len() < 128 {
-                    cancelled_steps.insert(step.clone());
-                }
-                if state == "completed" {
-                    denials.retain(|(id, _)| id.as_deref() != Some(step.as_str()));
-                }
-                let name = crate::redact_shell_output(&name);
-                publish(WorkerEvent::Tool {
-                    step_id: &step,
-                    name: crate::runner::clip_utf8_bytes(&name, 120),
-                    state,
-                });
-            }
-            WorkerObservation::ToolFact(fact) => {
-                if observed_tool_ids.insert(fact.tool_call_id.clone()) {
-                    tool_calls = tool_calls.saturating_add(1);
-                }
-                let summary = crate::redact_shell_output(&fact.summary);
-                let preview = fact
-                    .output_preview
-                    .as_deref()
-                    .map(crate::redact_shell_output);
-                let _ = peer_store::ToolProvenance::new(&self.data_home).append_external(
-                    &peer_store::ExternalToolProvenanceRecord {
-                        conversation_id: session,
-                        plan_id: Some(plan_id),
-                        stream_id: Some(&frozen.attempt_id),
-                        tool_call_id: &fact.tool_call_id,
-                        tool_name: &fact.tool_name,
-                        capability_id: &fact.capability_id,
-                        status: fact.status.as_str(),
-                        summary: &summary,
-                        exit_code: fact.exit_code,
-                        body_preview: preview.as_deref(),
-                        touched_paths: &fact.touched_paths,
-                    },
-                );
-            }
-            WorkerObservation::PermissionDenied { id, denial } => {
-                let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
-                if denials.len() < 32 && !denials.iter().any(|(id, _)| *id == step) {
-                    denials.push((step.clone(), json!({"stepId":step,"denial":denial})));
-                }
-            }
-            WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
-            WorkerObservation::Thinking(_) => {}
         };
         let mut last_frozen = None;
         let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
@@ -610,25 +546,312 @@ impl SessionSupervisor {
         if let Some(lease) = &mut lease {
             lease.retain();
         }
-        let result = observer
-            .observe(launch.run(transport.run(
-                &bridge,
-                WorkerEpisode {
-                    tools: Some(&mut tools),
-                    identity: frozen.clone(),
-                    transcript: transcript(),
-                    prompt: &prompt,
-                    prompt_without_control:
-                        without_control.as_ref().map(|result| {
-                            result.as_ref().map(String::as_str).map_err(|error| *error)
-                        }),
-                    cancel: &local_cancel,
-                    authority: &authority,
-                    freeze: &mut freeze,
-                    observe: &mut observe,
-                },
-            )))
-            .await;
+        let attempt_id = frozen.attempt_id.clone();
+        let (result, ()) = tokio::join!(
+            async {
+                let mut observe = |event| match event {
+                    WorkerObservation::Text(text) => {
+                        if let Some(accumulator) = report_accumulator.as_mut() {
+                            accumulator.push(&text);
+                        } else {
+                            non_spec_content.push_str(crate::runner::clip_utf8_bytes(
+                                &crate::redact_shell_output(&text),
+                                64_000_usize.saturating_sub(non_spec_content.len()),
+                            ));
+                        }
+                        if !text.is_empty() {
+                            let redacted =
+                                peer_store::memory_markdown::redact_credential_text(&text);
+                            if !redacted.is_empty() {
+                                transcript_builder.push_text(&redacted);
+                                let _ = stream_tx.send(ExternalStreamEvent::Text(redacted));
+                            }
+                            streamed_chars = streamed_chars.saturating_add(text.chars().count());
+                            let now = std::time::Instant::now();
+                            if last_phase_notify.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_millis(250)
+                            }) {
+                                last_phase_notify = Some(now);
+                                peer_runtime::model::notify_phase(
+                                    peer_runtime::model::RequestPhase::Streaming {
+                                        chars: streamed_chars,
+                                        elapsed_ms: stream_started_at.elapsed().as_millis() as u64,
+                                    },
+                                );
+                            }
+                            if last_text.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_millis(500)
+                            }) {
+                                last_text = Some(now);
+                                let preview_source = report_accumulator.as_ref().map_or(
+                                    non_spec_content.as_str(),
+                                    ExternalReportAccumulator::live_preview_text,
+                                );
+                                let preview = crate::redact_shell_output(preview_source);
+                                publish(WorkerEvent::Text {
+                                    preview: crate::runner::clip_utf8_bytes(&preview, 1024),
+                                });
+                            }
+                        }
+                    }
+                    WorkerObservation::Thinking(thinking) => {
+                        if !thinking.is_empty() {
+                            let redacted =
+                                peer_store::memory_markdown::redact_credential_text(&thinking);
+                            if !redacted.is_empty() {
+                                transcript_builder.push_thinking(&redacted);
+                                let _ = stream_tx.send(ExternalStreamEvent::Thinking(redacted));
+                            }
+                            streamed_chars =
+                                streamed_chars.saturating_add(thinking.chars().count());
+                            let now = std::time::Instant::now();
+                            if last_phase_notify.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_millis(250)
+                            }) {
+                                last_phase_notify = Some(now);
+                                peer_runtime::model::notify_phase(
+                                    peer_runtime::model::RequestPhase::Streaming {
+                                        chars: streamed_chars,
+                                        elapsed_ms: stream_started_at.elapsed().as_millis() as u64,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    WorkerObservation::Tool {
+                        id,
+                        name,
+                        state,
+                        summary,
+                    } => {
+                        if state == "running" && observed_tool_ids.insert(id.clone()) {
+                            tool_calls = tool_calls.saturating_add(1);
+                        }
+                        let step = crate::sha256_hex(id.as_bytes());
+                        let raw_state = state.as_str();
+                        let event_state = match raw_state {
+                            "running" | "completed" | "failed" | "cancelled" => raw_state,
+                            "denied" => "failed",
+                            _ => "running",
+                        };
+                        if event_state == "cancelled" && cancelled_steps.len() < 128 {
+                            cancelled_steps.insert(step.clone());
+                        }
+                        if event_state == "completed" {
+                            denials.retain(|(id, _)| id.as_deref() != Some(step.as_str()));
+                        }
+                        let redacted_name = crate::redact_shell_output(&name);
+                        let clipped_name =
+                            crate::runner::clip_utf8_bytes(&redacted_name, 120).to_owned();
+                        let redacted_summary = summary
+                            .as_deref()
+                            .map(crate::redact_shell_output)
+                            .map(|s| crate::runner::clip_utf8_bytes(&s, 240).to_owned())
+                            .filter(|s| !s.is_empty());
+                        let args = redacted_summary
+                            .as_deref()
+                            .map(|s| json!({ "summary": s }))
+                            .unwrap_or_else(|| json!({}));
+                        if event_state == "running" {
+                            last_phase_notify = None;
+                            peer_runtime::model::notify_phase(
+                                peer_runtime::model::RequestPhase::ExecutingTool,
+                            );
+                            if stream_prepared_tools.insert(id.clone()) {
+                                transcript_builder.tool_prepared(&id, &clipped_name, &args);
+                                let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                                    id: id.clone(),
+                                    tool: clipped_name.clone(),
+                                    args,
+                                });
+                            }
+                        } else {
+                            if stream_prepared_tools.insert(id.clone()) {
+                                transcript_builder.tool_prepared(&id, &clipped_name, &args);
+                                let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                                    id: id.clone(),
+                                    tool: clipped_name.clone(),
+                                    args,
+                                });
+                            }
+                            let mut settled = json!({
+                                "status": raw_state,
+                                "tool": clipped_name,
+                            });
+                            if let Some(ref s) = redacted_summary {
+                                settled["summary"] = json!(s);
+                            }
+                            transcript_builder.tool_settled(&id, &settled);
+                            let _ = stream_tx.send(ExternalStreamEvent::ToolSettled {
+                                id: id.clone(),
+                                result: settled,
+                            });
+                            last_phase_notify = Some(std::time::Instant::now());
+                            peer_runtime::model::notify_phase(
+                                peer_runtime::model::RequestPhase::Streaming {
+                                    chars: streamed_chars,
+                                    elapsed_ms: stream_started_at.elapsed().as_millis() as u64,
+                                },
+                            );
+                        }
+                        publish(WorkerEvent::Tool {
+                            step_id: &step,
+                            name: &clipped_name,
+                            state: event_state,
+                        });
+                    }
+                    WorkerObservation::ToolFact(fact) => {
+                        if observed_tool_ids.insert(fact.tool_call_id.clone()) {
+                            tool_calls = tool_calls.saturating_add(1);
+                        }
+                        let redacted_tool = crate::redact_shell_output(&fact.tool_name);
+                        let clipped_tool =
+                            crate::runner::clip_utf8_bytes(&redacted_tool, 120).to_owned();
+                        let summary = crate::redact_shell_output(&fact.summary);
+                        let preview = fact
+                            .output_preview
+                            .as_deref()
+                            .map(crate::redact_shell_output);
+                        let redacted_paths: Vec<String> = fact
+                            .touched_paths
+                            .iter()
+                            .map(|p| crate::redact_shell_output(p))
+                            .collect();
+                        let _ = peer_store::ToolProvenance::new(&self.data_home).append_external(
+                            &peer_store::ExternalToolProvenanceRecord {
+                                conversation_id: session,
+                                plan_id: Some(plan_id),
+                                stream_id: Some(&attempt_id),
+                                tool_call_id: &fact.tool_call_id,
+                                tool_name: &clipped_tool,
+                                capability_id: &fact.capability_id,
+                                status: fact.status.as_str(),
+                                summary: &summary,
+                                exit_code: fact.exit_code,
+                                body_preview: preview.as_deref(),
+                                touched_paths: &redacted_paths,
+                            },
+                        );
+                        if stream_prepared_tools.insert(fact.tool_call_id.clone()) {
+                            let args = if summary.is_empty() {
+                                json!({})
+                            } else {
+                                json!({ "summary": crate::runner::clip_utf8_bytes(&summary, 240) })
+                            };
+                            transcript_builder.tool_prepared(
+                                &fact.tool_call_id,
+                                &clipped_tool,
+                                &args,
+                            );
+                            let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                                id: fact.tool_call_id.clone(),
+                                tool: clipped_tool.clone(),
+                                args,
+                            });
+                        }
+                        let mut settled = json!({
+                            "status": fact.status.as_str(),
+                            "tool": clipped_tool,
+                            "summary": crate::runner::clip_utf8_bytes(&summary, 240),
+                        });
+                        if let Some(code) = fact.exit_code {
+                            settled["exitCode"] = json!(code);
+                        }
+                        if let Some(ref preview_text) = preview {
+                            settled["outputPreview"] =
+                                json!(crate::runner::clip_utf8_bytes(preview_text, 1024));
+                        }
+                        if !redacted_paths.is_empty() {
+                            settled["touchedPaths"] = json!(redacted_paths);
+                        }
+                        transcript_builder.tool_settled(&fact.tool_call_id, &settled);
+                        let _ = stream_tx.send(ExternalStreamEvent::ToolSettled {
+                            id: fact.tool_call_id,
+                            result: settled,
+                        });
+                        last_phase_notify = Some(std::time::Instant::now());
+                        peer_runtime::model::notify_phase(
+                            peer_runtime::model::RequestPhase::Streaming {
+                                chars: streamed_chars,
+                                elapsed_ms: stream_started_at.elapsed().as_millis() as u64,
+                            },
+                        );
+                    }
+                    WorkerObservation::PermissionDenied { id, denial } => {
+                        let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
+                        if denials.len() < 32 && !denials.iter().any(|(id, _)| *id == step) {
+                            denials.push((step.clone(), json!({"stepId":step,"denial":denial})));
+                        }
+                    }
+                    WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
+                };
+                let res = observer
+                    .observe(launch.run(transport.run(
+                        &bridge,
+                        WorkerEpisode {
+                            tools: Some(&mut tools),
+                            identity: frozen.clone(),
+                            transcript: transcript(),
+                            prompt: &prompt,
+                            prompt_without_control: without_control.as_ref().map(|result| {
+                                result.as_ref().map(String::as_str).map_err(|error| *error)
+                            }),
+                            cancel: &local_cancel,
+                            authority: &authority,
+                            freeze: &mut freeze,
+                            observe: &mut observe,
+                        },
+                    )))
+                    .await;
+                drop(stream_tx);
+                res
+            },
+            async {
+                while let Some(event) = stream_rx.recv().await {
+                    if let Some(out) = output.as_deref_mut() {
+                        match event {
+                            ExternalStreamEvent::Text(delta) => {
+                                let _ = out
+                                    .publish(
+                                        peer_runtime::conversation_host::ConversationEvent::AssistantDelta(&delta),
+                                    )
+                                    .await;
+                            }
+                            ExternalStreamEvent::Thinking(delta) => {
+                                let _ = out
+                                    .publish(
+                                        peer_runtime::conversation_host::ConversationEvent::ThinkingDelta(&delta),
+                                    )
+                                    .await;
+                            }
+                            ExternalStreamEvent::ToolPrepared { id, tool, args } => {
+                                let _ = out
+                                    .publish(
+                                        peer_runtime::conversation_host::ConversationEvent::ToolPrepared {
+                                            call_id: &id,
+                                            tool: &tool,
+                                            arguments: &args,
+                                        },
+                                    )
+                                    .await;
+                            }
+                            ExternalStreamEvent::ToolSettled { id, result } => {
+                                let _ = out
+                                    .publish(
+                                        peer_runtime::conversation_host::ConversationEvent::ToolSettled {
+                                            call_id: &id,
+                                            result: &result,
+                                            evidence_ref: None,
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        );
+        peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
         let receipt = last_frozen
             .as_ref()
             .map(|identity| transcript().receipt(identity))
@@ -638,16 +861,27 @@ impl SessionSupervisor {
             Ok(Some(None)) | Err(_) => true,
             Ok(None) => false,
         };
+        let persist_external_transcript =
+            |builder: &ExternalTranscriptBuilder, interrupted_note: Option<&str>| {
+                if let Some(msg) = builder.to_assistant_message(&frozen, interrupted_note) {
+                    let at = msg["createdAt"].as_str().unwrap_or("").to_owned();
+                    let _ = self
+                        .conversations
+                        .append_message_idempotent(session, &msg, &at, None);
+                }
+            };
         if unconfirmed
             || lease_lost() && last_frozen.is_some()
             || result
                 .as_ref()
                 .is_err_and(|error| *error == "runtime_stop_unconfirmed")
         {
+            persist_external_transcript(&transcript_builder, Some("工具调用已中断（连接出错）"));
             drop(tools);
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if Box::pin(tools.finish()).await.is_err() || lease_lost() && last_frozen.is_some() {
+            persist_external_transcript(&transcript_builder, Some("工具调用已中断（连接出错）"));
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if let Some(lease) = &mut lease {
@@ -760,6 +994,7 @@ impl SessionSupervisor {
                         &Value::Null,
                     )?;
                     drop(lease);
+                    persist_external_transcript(&transcript_builder, None);
                     result.status = "waiting_agent";
                     result.stop["status"] = json!("waiting_agent");
                     result.stop["matterWaitEventId"] = json!(event);
@@ -819,6 +1054,18 @@ impl SessionSupervisor {
                     Some("The worker's delivery could not be published by the host.".into());
             }
         }
+        let delivery_error_stub = matches!(
+            result.stop["failureReasonCode"].as_str(),
+            Some("error_stub_rejected" | "delivery_error_suspected")
+        );
+        if !delivery_error_stub {
+            let interrupted_note = match result.status {
+                "completed" | "waiting_agent" => None,
+                "cancelled" => Some("工具调用已中断（生成停止）"),
+                _ => Some("工具调用已中断（连接出错）"),
+            };
+            persist_external_transcript(&transcript_builder, interrupted_note);
+        }
         *held_lease = lease;
         Ok(result)
     }
@@ -860,6 +1107,187 @@ impl SessionSupervisor {
             0,
             Some("execution_outcome_unknown"),
         ))
+    }
+}
+
+enum ExternalStreamEvent {
+    Text(String),
+    Thinking(String),
+    ToolPrepared {
+        id: String,
+        tool: String,
+        args: Value,
+    },
+    ToolSettled {
+        id: String,
+        result: Value,
+    },
+}
+
+const MAX_TRANSCRIPT_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TRANSCRIPT_THINKING_BYTES: usize = 1024 * 1024;
+const MAX_TRANSCRIPT_SEGMENTS: usize = 1024;
+const TRANSCRIPT_TRUNCATION_MARKER: &str = "\n… [实时预览已达上限 / Stream preview truncated]";
+
+struct ExternalTranscriptBuilder {
+    text: String,
+    thinking_bytes: usize,
+    text_truncated: bool,
+    thinking_truncated: bool,
+    segments: Vec<Value>,
+}
+
+impl ExternalTranscriptBuilder {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            thinking_bytes: 0,
+            text_truncated: false,
+            thinking_truncated: false,
+            segments: Vec::new(),
+        }
+    }
+
+    fn push_text(&mut self, delta: &str) {
+        if delta.is_empty() || self.text_truncated {
+            return;
+        }
+        let can_extend = self.segments.last().is_some_and(|seg| {
+            seg["type"] == "text" && seg.get("content").is_some_and(Value::is_string)
+        });
+        if !can_extend && self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
+            self.text_truncated = true;
+            return;
+        }
+        let remaining = MAX_TRANSCRIPT_TEXT_BYTES.saturating_sub(self.text.len());
+        let accepted = if delta.len() <= remaining {
+            delta.to_owned()
+        } else {
+            self.text_truncated = true;
+            format!(
+                "{}{TRANSCRIPT_TRUNCATION_MARKER}",
+                crate::runner::clip_utf8_bytes(delta, remaining)
+            )
+        };
+        self.text.push_str(&accepted);
+        if let Some(last) = self.segments.last_mut()
+            && last["type"] == "text"
+            && let Some(Value::String(content)) = last.get_mut("content")
+        {
+            content.push_str(&accepted);
+        } else {
+            self.segments
+                .push(json!({ "type": "text", "content": accepted }));
+        }
+    }
+
+    fn push_thinking(&mut self, delta: &str) {
+        if delta.is_empty() || self.thinking_truncated {
+            return;
+        }
+        let can_extend = self.segments.last().is_some_and(|seg| {
+            seg["type"] == "thinking"
+                && seg["kind"].as_str() == Some("reasoning")
+                && seg.get("content").is_some_and(Value::is_string)
+        });
+        if !can_extend && self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
+            self.thinking_truncated = true;
+            return;
+        }
+        let remaining = MAX_TRANSCRIPT_THINKING_BYTES.saturating_sub(self.thinking_bytes);
+        let accepted = if delta.len() <= remaining {
+            delta.to_owned()
+        } else {
+            self.thinking_truncated = true;
+            format!(
+                "{}{TRANSCRIPT_TRUNCATION_MARKER}",
+                crate::runner::clip_utf8_bytes(delta, remaining)
+            )
+        };
+        self.thinking_bytes = self.thinking_bytes.saturating_add(accepted.len());
+        if let Some(last) = self.segments.last_mut()
+            && last["type"] == "thinking"
+            && last["kind"].as_str() == Some("reasoning")
+            && let Some(Value::String(content)) = last.get_mut("content")
+        {
+            content.push_str(&accepted);
+        } else {
+            self.segments
+                .push(json!({ "type": "thinking", "content": accepted, "kind": "reasoning" }));
+        }
+    }
+
+    fn tool_prepared(&mut self, call_id: &str, tool: &str, args: &Value) {
+        if let Some(existing) =
+            self.segments.iter_mut().rev().find(|seg| {
+                seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
+            })
+        {
+            if args.as_object().is_some_and(|map| !map.is_empty()) {
+                existing["args"] = args.clone();
+            }
+            return;
+        }
+        if self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
+            return;
+        }
+        self.segments.push(json!({
+            "type": "tool-call",
+            "tool": tool,
+            "displayName": tool,
+            "args": args,
+            "toolCallId": call_id,
+            "startedAtMs": chrono::Utc::now().timestamp_millis(),
+        }));
+    }
+
+    fn tool_settled(&mut self, call_id: &str, result: &Value) {
+        let serialized = serde_json::to_string(result).unwrap_or_else(|_| "{}".to_owned());
+        let clipped = crate::runner::clip_utf8_bytes(&serialized, 16 * 1024);
+        let ended_at = chrono::Utc::now().timestamp_millis();
+        if let Some(seg) =
+            self.segments.iter_mut().rev().find(|seg| {
+                seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
+            })
+        {
+            seg["result"] = json!(clipped);
+            seg["endedAtMs"] = json!(ended_at);
+            if let Some(start) = seg["startedAtMs"].as_i64() {
+                seg["durationMs"] = json!((ended_at - start).max(0));
+            }
+        }
+    }
+
+    fn to_assistant_message(
+        &self,
+        frozen: &RuntimeFrozenIdentity,
+        interrupted_note: Option<&str>,
+    ) -> Option<Value> {
+        if self.segments.is_empty() && self.text.is_empty() {
+            return None;
+        }
+        let mut segments = self.segments.clone();
+        if let Some(note) = interrupted_note {
+            for seg in &mut segments {
+                if seg["type"] == "tool-call" && seg.get("result").is_none() {
+                    seg["result"] = json!(note);
+                }
+            }
+        }
+        let at = now_iso();
+        let mut msg = json!({
+            "id": format!("external-worker-{}", frozen.attempt_id),
+            "role": "assistant",
+            "content": self.text,
+            "segments": segments,
+            "turnId": frozen.turn_id,
+            "runtimeIdentity": frozen,
+            "createdAt": at,
+        });
+        if interrupted_note.is_some() {
+            msg["interrupted"] = json!(true);
+        }
+        Some(msg)
     }
 }
 

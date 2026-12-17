@@ -47,6 +47,7 @@ export const ConversationSceneDrawer = memo(function ConversationSceneDrawer({
           transcriptContext={transcriptContext}
           showHeader={!seamless}
           externalStreaming={isLive}
+          reattachOnActivate={isLive || Boolean(task)}
           isActive={active}
           i18n={i18n}
           isZh={isZh}

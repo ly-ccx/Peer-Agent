@@ -3937,6 +3937,9 @@ impl SessionSupervisor {
                 (workspace_id, session_id),
                 &mut worker_lease,
                 permission,
+                output.as_mut().map(|port| {
+                    &mut **port as &mut dyn peer_runtime::conversation_host::ConversationOutput
+                }),
                 cancel,
                 &owns_lease,
             ))

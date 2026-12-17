@@ -41,6 +41,7 @@ export interface ReadOnlyConversationViewProps {
   readonly transcriptContext?: ChatTranscriptContext;
   readonly showHeader: boolean;
   readonly externalStreaming?: boolean;
+  readonly reattachOnActivate?: boolean;
   readonly isActive?: boolean;
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
@@ -59,6 +60,7 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
   transcriptContext,
   showHeader,
   externalStreaming = false,
+  reattachOnActivate,
   isActive = true,
   i18n,
   isZh,
@@ -98,10 +100,11 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
     if (conversationStore.getSnapshot(conversationId).loadStatus === 'idle') convActions.beginLoad();
   }, [conversationId, convActions]);
 
+  const shouldReattach = externalStreaming || Boolean(reattachOnActivate);
   useEffect(() => {
-    if (!externalStreaming || !isActive) return;
+    if (!shouldReattach || !isActive) return;
     void conversationStore.reattachWorker(conversationId, () => clientApi.chatStreamReattach({ conversationId }));
-  }, [conversationId, externalStreaming, isActive]);
+  }, [conversationId, shouldReattach, isActive]);
 
   // While streaming, ignore the workspace polling tick. A new stream loads
   // its prompt once, and settlement replaces the preview with committed history.
