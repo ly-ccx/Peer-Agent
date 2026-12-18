@@ -25,6 +25,7 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
         ("legacy", "history")
         | ("digest", "summary")
         | ("lifecycle", "welcome" | "readme" | "resume" | "routine") => p["message"].clone(),
+        ("input", "input") if p["surface"] == "decision_gate" => return Decoded::Skip,
         ("input", "input") if p["message"].is_object() => p["message"].clone(),
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})

@@ -115,6 +115,196 @@ impl NativeProjectHost {
             runtime_override: None,
         })
     }
+
+    pub fn wake_main_bot_for_gate(
+        &self,
+        workspace_id: &str,
+        target: &db::StrandedMainBotGate,
+        self_heal: bool,
+    ) -> Result<bool, ProjectError> {
+        let mut k = db::MatterKernelV10::open_live(self.data_home())
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        if k.has_effect_unknown_for_matter(workspace_id, &target.matter_id)
+            .unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        let summary = summarize_gate_answer(&target.questions_json, &target.answers_json);
+        let input_id = gate_resume_input_id(&target.gate_id, target.gate_version);
+        let text = format!(
+            "[Decision Gate Answered]\nmatterId: {}\ngateId: {} (v{})\nownerDecision: {}\n\nThe owner has recorded their decision. Inspect this Matter and resume or hand off execution cleanly.",
+            target.matter_id, target.gate_id, target.gate_version, summary
+        );
+        let req = SubmitInputRequest {
+            workspace_id,
+            input_id: &input_id,
+            surface: "decision_gate",
+            text: &text,
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: Vec::new(),
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let submitted = self.submit_matter_input(&req, &target.matter_id)?;
+        if self_heal {
+            let main = Main {
+                workspace: workspace_id,
+                bot: &target.bot_id,
+                logical: &target.logical_conversation_id,
+            };
+            if let Ok(fence) = acquire_fence(self, &mut k, main, None) {
+                let _ = k.record_gate_self_heal_receipt(
+                    fence,
+                    &target.matter_id,
+                    &target.gate_id,
+                    target.gate_version,
+                    "heal_main_bot_gate",
+                    &serde_json::json!({
+                        "kind": "main_bot_gate",
+                        "gateId": target.gate_id,
+                        "gateVersion": target.gate_version,
+                        "matterId": target.matter_id,
+                        "inputId": submitted.input_id,
+                        "attemptId": submitted.attempt_id,
+                    }),
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn wake_main_bot_for_decision(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        request_id: &str,
+        receipt_id: &str,
+        summary: &str,
+    ) -> Result<bool, ProjectError> {
+        let k = db::MatterKernelV10::open_live(self.data_home())
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        if k.has_effect_unknown_for_matter(workspace_id, matter_id)
+            .unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        let candidate = format!("decision-resume:{receipt_id}");
+        let input_id = if crate::is_valid_input_id(&candidate) {
+            candidate
+        } else {
+            let digest = crate::sha256_hex(candidate.as_bytes());
+            format!("decision-resume:{}", &digest[..32])
+        };
+        let text = format!(
+            "[Owner Decision Recorded]\nmatterId: {matter_id}\nrequestId: {request_id}\nownerDecision: {summary}\n\nThe owner has responded to the pending decision request. Inspect this Matter and resume or hand off execution cleanly."
+        );
+        let req = SubmitInputRequest {
+            workspace_id,
+            input_id: &input_id,
+            surface: "decision_gate",
+            text: &text,
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: Vec::new(),
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let _ = self.submit_matter_input(&req, matter_id)?;
+        Ok(true)
+    }
+
+    /// Startup-only once-per-gate self-heal for stranded answered gates.
+    /// Called strictly inside `recover_workspace_barrier`, never on idle ticks.
+    pub fn heal_stranded_answered_gates(&self, workspace_id: &str) -> Result<usize, ProjectError> {
+        let Some(profile) = self
+            .profiles()
+            .read(workspace_id)
+            .filter(|p| p.is_active() && p.workspace_id == workspace_id)
+        else {
+            return Ok(0);
+        };
+        let Some(bot_id) = profile.registration_id.as_deref() else {
+            return Ok(0);
+        };
+        let Ok(mut k) = db::MatterKernelV10::open_live(self.data_home()) else {
+            return Ok(0);
+        };
+        let Ok(Some(logical)) = k.logical_for_bot(workspace_id, bot_id) else {
+            return Ok(0);
+        };
+        let main = Main {
+            workspace: workspace_id,
+            bot: bot_id,
+            logical: &logical,
+        };
+        let Ok(fence) = acquire_fence(self, &mut k, main, None) else {
+            return Ok(0);
+        };
+        let Ok(report) = k.heal_stranded_answered_gates(fence) else {
+            return Ok(0);
+        };
+        let mut healed = report.worker_gates.len();
+        drop(k);
+        for target in &report.main_bot_gates {
+            if self
+                .wake_main_bot_for_gate(workspace_id, target, true)
+                .unwrap_or(false)
+            {
+                healed += 1;
+            }
+        }
+        Ok(healed)
+    }
+}
+
+pub fn gate_resume_input_id(gate_id: &str, gate_version: i64) -> String {
+    let candidate = format!("gate-resume:{gate_id}:v{gate_version}");
+    if crate::is_valid_input_id(&candidate) {
+        candidate
+    } else {
+        let digest = crate::sha256_hex(candidate.as_bytes());
+        format!("gate-resume:{}:v{gate_version}", &digest[..32])
+    }
+}
+
+fn summarize_gate_answer(questions_json: &str, answers_json: &str) -> String {
+    let questions = serde_json::from_str::<serde_json::Value>(questions_json).ok();
+    let answers = serde_json::from_str::<serde_json::Value>(answers_json).ok();
+    let mut parts = Vec::new();
+    if let Some(items) = answers.as_ref().and_then(|v| v.as_array()) {
+        let q_list = questions.as_ref().and_then(|v| v.as_array());
+        for a in items {
+            if let Some(text) = a["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(text.to_owned());
+            } else if let Some(opt_id) = a["optionId"].as_str() {
+                let label = q_list
+                    .and_then(|qs| qs.iter().find(|q| q["questionId"] == a["questionId"]))
+                    .and_then(|q| q["options"].as_array())
+                    .and_then(|opts| opts.iter().find(|o| o["id"] == opt_id))
+                    .and_then(|o| o["label"].as_str())
+                    .unwrap_or(opt_id);
+                parts.push(label.to_owned());
+            } else if let Some(s) = a.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(s.to_owned());
+            } else if !a.is_null() {
+                parts.push(a.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        answers_json.trim().to_owned()
+    } else {
+        parts.join("; ")
+    }
 }
 
 use crate::{BotProfile, runtime_binding::DirectRuntimeSelection};

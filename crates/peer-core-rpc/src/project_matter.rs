@@ -124,11 +124,16 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             if method == "retry_finalization" {
                 return ctx.project_host.finalization_claimed(workspace, receipt);
             }
+            if method == "answer_decision" {
+                ctx.project_host
+                    .wake_after_answered_decision(workspace, receipt);
+            }
             ctx.project_host.emit_matter_changed(
                 workspace,
                 receipt["matterId"].as_str().unwrap_or_default(),
                 receipt["revision"].as_u64().unwrap_or_default(),
             );
+            ctx.project_host.emit_changed(vec![workspace.to_owned()]);
             ctx.project_host.wake_workspace(workspace);
         },
     ))

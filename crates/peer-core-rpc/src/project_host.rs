@@ -708,6 +708,7 @@ impl ProjectHostRuntime {
                 let _ = self
                     .orphan_changes
                     .send(OrphanSignal::Restore(workspace_id.to_owned()));
+                self.due_work.notify_one();
             }
         }
     }
@@ -757,6 +758,48 @@ impl ProjectHostRuntime {
             }
             let _ = peer.notify("project.bot.changed", event).await;
         });
+    }
+
+    pub(crate) fn wake_after_answered_gate(&self, workspace_id: &str, gate_id: &str) {
+        if gate_id.is_empty() {
+            return;
+        }
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home) else {
+            return;
+        };
+        let Ok(Some(target)) = k.read_answered_gate_wake_target(workspace_id, gate_id) else {
+            return;
+        };
+        drop(k);
+        let _ = self
+            .host
+            .wake_main_bot_for_gate(workspace_id, &target, false);
+    }
+
+    pub(crate) fn wake_after_answered_decision(&self, workspace_id: &str, receipt: &Value) {
+        let Some(matter_id) = receipt["matterId"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(receipt_id) = receipt["answerReceiptId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let request_id = receipt["activity"]["payload"]["requestId"]
+            .as_str()
+            .unwrap_or("decision");
+        let summary = receipt["activity"]["body"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Owner responded to decision.");
+        let _ = self.host.wake_main_bot_for_decision(
+            workspace_id,
+            matter_id,
+            request_id,
+            receipt_id,
+            summary,
+        );
     }
 
     pub(crate) fn finalization_claimed(self: &Arc<Self>, workspace: &str, receipt: &Value) {

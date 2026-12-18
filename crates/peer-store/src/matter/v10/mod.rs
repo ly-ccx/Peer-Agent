@@ -31,7 +31,7 @@ mod handoff;
 pub use handoff::HandoffQueue;
 mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
-pub use gates::GateLease;
+pub use gates::{GateLease, HealedWorkerGate, StrandedGateHealReport, StrandedMainBotGate};
 mod compat;
 mod effects;
 mod preparation;

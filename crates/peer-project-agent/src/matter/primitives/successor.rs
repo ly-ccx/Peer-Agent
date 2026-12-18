@@ -833,32 +833,56 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("upgrade_approval_stale"));
             }
+            let admit_base = if upgrade { reference } else { None };
             supervisor
                 .admit_matter_dispatch(
                     (turn.scope, turn.workspace),
                     c.isolation.name(),
                     c.read_only,
-                    (c.target_repo.as_deref(), reference),
+                    (c.target_repo.as_deref(), admit_base),
                     runtime_spec.as_ref(),
                 )
                 .map_err(MatterError::RuntimeRejected)?;
-            if let (Some(repo), Some(base)) = (&c.target_repo, &c.base_ref)
-                && crate::worktree::baseline(&turn.workspace.join(repo), reference)
-                    .ok()
-                    .as_ref()
-                    != Some(base)
+            if let (Some(repo), Some(base)) = (&c.target_repo, &c.base_ref) {
+                let repo_path = turn.workspace.join(repo);
+                if upgrade {
+                    if crate::worktree::baseline(&repo_path, reference)
+                        .ok()
+                        .as_ref()
+                        != Some(base)
+                    {
+                        return Err(MatterError::Rejected("base_changed"));
+                    }
+                } else if c.isolation == Isolation::Worktree
+                    && crate::worktree::resolve_commit(&repo_path, base).as_ref() != Some(base)
+                {
+                    return Err(MatterError::Rejected("base_changed"));
+                }
+            }
+            if !upgrade
+                && c.isolation == Isolation::Worktree
+                && let Some(p) = plan.as_ref()
+                && matches!(
+                    crate::supervisor::derive_session_status(p).as_str(),
+                    "cancelled" | "failed" | "superseded" | "result_ready"
+                )
+                && p["deliveryBinding"]["executionIsolation"] == "worktree"
+                && let Some(rev) =
+                    crate::worktree::candidate_worktree_revision(&p["deliveryBinding"])
+                && rev["clean"] != true
             {
-                return Err(MatterError::Rejected("base_changed"));
+                return Err(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"));
             }
             Ok(())
         };
         let advance = |expected: &str, phase: &str| -> Result<()> {
             self.store.write(turn.scope, |tx| {
                 let mut latest = tx.get(id)?;
-                if phase != "abort" {
+                let aborting = matches!(phase, "abort" | "abort_stopping_old");
+                if !aborting {
                     require_active(&latest)?;
                 }
-                if phase != "abort"
+                if !aborting
                     && (tx.handoff_lease_fence(id, &previous_id)? != lease
                         || latest["activeRunId"] != doc["activeRunId"]
                         || latest["briefRevision"] != doc["briefRevision"]
@@ -886,7 +910,7 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("handoff_conflict"));
                 }
-                if phase == "abort" {
+                if aborting {
                     latest
                         .as_object_mut()
                         .ok_or_else(invalid)?
@@ -921,6 +945,46 @@ impl MatterService {
         } else {
             preflight()?;
         }
+        let rollback_stopping_old = |err: &MatterError| {
+            let unknown_or_restart = match err {
+                MatterError::Rejected(code) => matches!(
+                    *code,
+                    "simulated_restart" | "HANDOFF_BLOCKED_UNKNOWN_OUTCOME" | "OUTCOME_UNKNOWN"
+                ),
+                MatterError::RuntimeRejected(e) => matches!(
+                    e.code,
+                    "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
+                        | "OUTCOME_UNKNOWN"
+                        | "DISPATCH_OUTCOME_UNKNOWN"
+                ),
+                _ => false,
+            };
+            if unknown_or_restart {
+                return;
+            }
+            let has_unknown_run = self
+                .read(turn.scope, |read| {
+                    Ok(read
+                        .ok_or(MatterStoreError::NotFound)?
+                        .runs(id, 0, 100, true)?
+                        .into_iter()
+                        .any(|r| r["state"] == "unknown" || r["hostStatus"] == "awaiting_outcome"))
+                })
+                .unwrap_or(true);
+            let successor_spawned = supervisor
+                .workspace_matter_plans(turn.scope)
+                .iter()
+                .any(|p| {
+                    let origin = &p["delegationOrigin"];
+                    origin["matterId"] == id
+                        && origin["inputId"] == operation
+                        && origin["sessionId"] != previous_id
+                });
+            if !has_unknown_run && !successor_spawned {
+                let _ = advance("stopping_old", "abort_stopping_old");
+            }
+        };
+        let mut handoff_commit: Option<String> = None;
         if let Some(plan) = plan.as_ref() {
             let status = crate::supervisor::derive_session_status(plan);
             let completed = status == "result_ready"
@@ -937,27 +1001,79 @@ impl MatterService {
                         && row["executionOutcome"] == "completed")
                 })?;
             if !completed && !matches!(status.as_str(), "cancelled" | "failed" | "superseded") {
-                let stopped = supervisor
+                let stopped = match supervisor
                     .cancel_session_by_agent(turn.scope, &previous_id, "matter handoff", true)
-                    .map_err(MatterError::RuntimeRejected)?;
+                    .map_err(MatterError::RuntimeRejected)
+                {
+                    Ok(stopped) => stopped,
+                    Err(err) => {
+                        rollback_stopping_old(&err);
+                        return Err(err);
+                    }
+                };
                 if !matches!(
                     stopped.status.as_str(),
                     "cancelled" | "failed" | "interrupted" | "superseded"
                 ) {
-                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
+                    let err = MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN");
+                    rollback_stopping_old(&err);
+                    return Err(err);
                 }
             }
-            let stopped_plan = supervisor
+            let stopped_plan = match supervisor
                 .find_plan_by_session(turn.scope, &previous_id)
                 .or_else(|| {
                     (lookup_session_id != previous_id)
                         .then(|| supervisor.find_plan_by_session(turn.scope, lookup_session_id))
                         .flatten()
                 })
-                .ok_or(MatterStoreError::NotFound)?;
-            supervisor
+                .ok_or(MatterStoreError::NotFound.into())
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    rollback_stopping_old(&err);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = supervisor
                 .guard_handoff_plan(&stopped_plan)
-                .map_err(MatterError::RuntimeRejected)?;
+                .map_err(MatterError::RuntimeRejected)
+            {
+                rollback_stopping_old(&err);
+                return Err(err);
+            }
+            if !upgrade
+                && c.isolation == Isolation::Worktree
+                && let (Some(repo), Some(frozen_base)) = (&c.target_repo, &c.base_ref)
+            {
+                let old_binding = &stopped_plan["deliveryBinding"];
+                let repo_path = turn.workspace.join(repo);
+                if old_binding["executionIsolation"] == "worktree" {
+                    if let Some(rev) = crate::worktree::candidate_worktree_revision(old_binding) {
+                        if rev["clean"] != true {
+                            let err = MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED");
+                            rollback_stopping_old(&err);
+                            return Err(err);
+                        }
+                        if let Some(tip) = rev["commit"].as_str()
+                            && crate::worktree::is_ancestor(&repo_path, frozen_base, tip)
+                        {
+                            handoff_commit = Some(tip.to_owned());
+                        }
+                    } else if let Some(branch) = old_binding["branch"].as_str()
+                        && let Some(tip) = crate::worktree::resolve_commit(
+                            &repo_path,
+                            &format!("refs/heads/{branch}"),
+                        )
+                        && crate::worktree::is_ancestor(&repo_path, frozen_base, &tip)
+                    {
+                        handoff_commit = Some(tip);
+                    }
+                }
+                if handoff_commit.is_none() {
+                    handoff_commit = Some(frozen_base.clone());
+                }
+            }
         } else {
             let current_live = self.read(turn.scope, |read| {
                 Ok(read
@@ -971,7 +1087,15 @@ impl MatterService {
                 return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
             }
             if !current_live.is_empty() {
-                return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
+                let err = MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN");
+                rollback_stopping_old(&err);
+                return Err(err);
+            }
+            if !upgrade
+                && c.isolation == Isolation::Worktree
+                && let Some(frozen_base) = &c.base_ref
+            {
+                handoff_commit = Some(frozen_base.clone());
             }
         }
         checkpoint("stopped")?;
@@ -1026,14 +1150,14 @@ impl MatterService {
                         worker_model_selection: Value::Null,
                     },
                     RunBinding {
-                    requested_contract: Some(c.clone()),
+                        requested_contract: Some(c.clone()),
                         matter_id: id.to_owned(),
                         operation_id: operation.to_owned(),
                         brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),
                         execution_mode: c.mode(),
                         review_commit: None,
                         context_handoff: None,
-                        handoff_commit: None,
+                        handoff_commit,
                     },
                     plan.as_ref().is_some_and(|p| {
                         p["delegationOrigin"]["requireIndependentVerifier"] == true

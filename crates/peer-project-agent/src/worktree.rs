@@ -261,7 +261,7 @@ pub(crate) fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_commit(repo: &Path, reference: &str) -> Option<String> {
+pub(crate) fn resolve_commit(repo: &Path, reference: &str) -> Option<String> {
     let commit = run_git(
         repo,
         &[
@@ -1155,11 +1155,23 @@ pub(crate) fn in_place_binding(requested: &str, path: &Path) -> Value {
     })
 }
 
+pub(crate) fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    valid_oid(ancestor)
+        && valid_oid(descendant)
+        && (ancestor == descendant
+            || run_git(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Baseline<'a> {
     Named(Option<&'a str>),
     Frozen(&'a str),
     Handoff(&'a str),
+    HandoffFrom {
+        base: &'a str,
+        head: &'a str,
+        reference: Option<&'a str>,
+    },
 }
 
 #[derive(Clone)]
@@ -1296,17 +1308,46 @@ impl GoalWorktreeAdapter {
         ) {
             return reject(binding, "prepare", error.code, &[]);
         }
-        let (reference, resolved) = match base {
-            Baseline::Named(reference) => {
-                (reference.unwrap_or("HEAD"), baseline(&repo.root, reference))
-            }
+        let (reference, resolved, handoff_head) = match base {
+            Baseline::Named(reference) => (
+                reference.unwrap_or("HEAD"),
+                baseline(&repo.root, reference),
+                None,
+            ),
             Baseline::Frozen(commit) | Baseline::Handoff(commit) => (
                 commit,
                 valid_oid(commit)
                     .then(|| resolve_commit(&repo.root, commit))
                     .flatten()
                     .ok_or("review_commit_unresolved"),
+                None,
             ),
+            Baseline::HandoffFrom {
+                base: frozen_base,
+                head,
+                reference,
+            } => {
+                let resolved_base = valid_oid(frozen_base)
+                    .then(|| resolve_commit(&repo.root, frozen_base))
+                    .flatten()
+                    .ok_or("review_commit_unresolved");
+                let resolved_head = valid_oid(head)
+                    .then(|| resolve_commit(&repo.root, head))
+                    .flatten()
+                    .ok_or("review_commit_unresolved");
+                match (resolved_base, resolved_head) {
+                    (Ok(base_sha), Ok(head_sha))
+                        if is_ancestor(&repo.root, &base_sha, &head_sha) =>
+                    {
+                        let ref_label = reference
+                            .filter(|r| safe_base_ref(r))
+                            .unwrap_or(frozen_base);
+                        let extra_head = (head_sha != base_sha).then_some(head_sha);
+                        (ref_label, Ok(base_sha), extra_head)
+                    }
+                    _ => (frozen_base, Err("review_commit_unresolved"), None),
+                }
+            }
         };
         let sha = match resolved {
             Ok(sha) => sha,
@@ -1332,6 +1373,9 @@ impl GoalWorktreeAdapter {
         binding["baseSha"] = json!(sha);
         binding["baseCommit"] = json!(sha);
         binding["baselineCommit"] = json!(sha);
+        if let Some(head_sha) = handoff_head {
+            binding["handoffCommit"] = json!(head_sha);
+        }
         binding["targetBranch"] = if frozen_review {
             Value::Null
         } else {
@@ -1393,6 +1437,10 @@ impl GoalWorktreeAdapter {
         let common = Path::new(binding["repoCommonDir"].as_str().ok_or(invalid)?);
         let branch = binding["taskBranch"].as_str().ok_or(invalid)?;
         let base = binding["baseSha"].as_str().ok_or(invalid)?;
+        let start = binding["handoffCommit"]
+            .as_str()
+            .filter(|s| valid_oid(s))
+            .unwrap_or(base);
         if git_path(repo, "--show-toplevel").as_deref() != Some(repo)
             || git_path(repo, "--git-common-dir").as_deref() != Some(common)
         {
@@ -1417,7 +1465,12 @@ impl GoalWorktreeAdapter {
                 {
                     return Err(ProjectError::code(invalid.1));
                 }
-                self.materialize_claimed(&path, (repo, common, branch, base), reuse_only, claim)
+                self.materialize_claimed(
+                    &path,
+                    (repo, common, branch, base, start),
+                    reuse_only,
+                    claim,
+                )
             },
         )
         .map_err(|error| match error.code {
@@ -1430,11 +1483,11 @@ impl GoalWorktreeAdapter {
     fn materialize_claimed(
         &self,
         path: &Path,
-        binding: (&Path, &Path, &str, &str),
+        binding: (&Path, &Path, &str, &str, &str),
         reuse_only: bool,
         claim: &mut ManagementClaim,
     ) -> Result<PathBuf, ProjectError> {
-        let (repo, common, branch, base) = binding;
+        let (repo, common, branch, base, start) = binding;
         let invalid = ProjectError::code("worktree_identity_mismatch");
         let io_error = || ProjectError::code("worktree_io_error");
         let parent = path.parent().ok_or_else(|| invalid.clone())?;
@@ -1473,7 +1526,7 @@ impl GoalWorktreeAdapter {
             return Err(ProjectError::code("task_branch_conflict"));
         }
         let path_arg = git_path_arg(&path).ok_or_else(io_error)?;
-        let checkout = ["worktree", "add", "-b", branch, &path_arg, base];
+        let checkout = ["worktree", "add", "-b", branch, &path_arg, start];
         let overrides = local_checkout_overrides(repo, &checkout)?;
         let args = overrides
             .iter()
@@ -1481,14 +1534,14 @@ impl GoalWorktreeAdapter {
             .chain(checkout)
             .collect::<Vec<_>>();
         claim.dispatch(WorktreeOperationIntent::Prepare {
-            base: base.into(),
+            base: start.into(),
             target_branch: String::new(),
         })?;
         claim
             .run_git(repo, &args)
             .map_err(|_| ProjectError::code("git_preparation_failed"))?;
         if !verify_worktree(&path, repo, common, branch, base)
-            || resolve_commit(&path, "HEAD").as_deref() != Some(base)
+            || resolve_commit(&path, "HEAD").as_deref() != Some(start)
         {
             return Err(invalid);
         }

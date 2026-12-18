@@ -193,6 +193,8 @@ pub struct MatterPresentationInput {
     pub open_gate_id: Option<String>,
     pub awaiting_approval: bool,
     pub waiting_question: bool,
+    pub gate_continuation_state: Option<String>,
+    pub resuming_after_decision: bool,
     pub restricted_local_denied: bool,
     pub execution_outcome: Option<ProjectionOutcome>,
     pub verification_status: ProjectionStatus,
@@ -230,6 +232,8 @@ impl Default for MatterPresentationInput {
             open_gate_id: None,
             awaiting_approval: false,
             waiting_question: false,
+            gate_continuation_state: None,
+            resuming_after_decision: false,
             restricted_local_denied: false,
             execution_outcome: None,
             verification_status: ProjectionStatus::Pending,
@@ -572,6 +576,39 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 Some("running" | "reserved" | "stopping")
             )
         {
+            if input.resuming_after_decision
+                || matches!(
+                    input.gate_continuation_state.as_deref(),
+                    Some("pending" | "leased")
+                )
+            {
+                return MatterPresentationV1 {
+                    phase: Phase::Running,
+                    tone: Tone::Active,
+                    badge_label: loc("推进中", "Resuming"),
+                    detail_line: Some(loc(
+                        "已收到拍板回复，正在唤醒继续执行",
+                        "Decision recorded; resuming execution",
+                    )),
+                    attention_flags: flags,
+                    duration_ms,
+                    actions: vec![open_detail()],
+                };
+            }
+            if input.gate_continuation_state.as_deref() == Some("unknown") {
+                return MatterPresentationV1 {
+                    phase: Phase::Failed,
+                    tone: Tone::Danger,
+                    badge_label: loc("续跑受阻", "Resume blocked"),
+                    detail_line: Some(loc(
+                        "拍板后的自动续跑未能完成，请重试或核对后处理",
+                        "Automatic resume after decision did not complete; retry or reconcile",
+                    )),
+                    attention_flags: flags,
+                    duration_ms,
+                    actions: vec![rerun_matter(), reconcile_and_close_matter(), open_detail()],
+                };
+            }
             let detail = if input.legacy_compat {
                 loc(
                     "迁移自旧版的遗留等待任务，可核对并关闭或重新执行",
@@ -1070,6 +1107,8 @@ pub fn build_matter_presentation_from_records_with_home(
         open_gate_id: records.open_gates.first().map(|g| g.gate_id.clone()),
         awaiting_approval,
         waiting_question: records.waiting_question,
+        gate_continuation_state: records.gate_continuation_state.clone(),
+        resuming_after_decision: records.resuming_after_decision,
         restricted_local_denied: failure_code.is_some_and(is_restricted_local_code),
         execution_outcome,
         verification_status: verification.status,
@@ -1601,6 +1640,35 @@ fn item(
                 && matches!(b.state.as_str(), "pending" | "leased")
         })
     });
+    let gate_continuation_state = s
+        .gate_continuations
+        .iter()
+        .find(|c| c.matter_id == m.matter_id)
+        .map(|c| c.state.clone());
+    let waiting_has_answer = m
+        .waiting_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|w| !w["answerSeq"].is_null());
+    let pending_worker_answer = run.is_some_and(|x| {
+        s.mailbox
+            .iter()
+            .any(|b| b.run_id == x.run_id && b.kind == "answer" && b.state == "pending")
+    });
+    let active_gate_wake = s.gates.iter().any(|g| {
+        g.matter_id == m.matter_id
+            && g.status == "answered"
+            && s.attempts.iter().any(|a| {
+                matches!(a.state.as_str(), "queued" | "preparing" | "running")
+                    && a.input_id == super::input::gate_resume_input_id(&g.gate_id, g.version)
+            })
+    });
+    let resuming_after_decision = matches!(
+        gate_continuation_state.as_deref(),
+        Some("pending" | "leased")
+    ) || waiting_has_answer
+        || pending_worker_answer
+        || active_gate_wake;
     let extracted = extract_verification_evidence(r);
     let evidence_facts = extracted
         .evidence_facts
@@ -1625,6 +1693,8 @@ fn item(
         open_gate_id: open_gates.first().map(|g| g.gate_id.clone()),
         awaiting_approval: false,
         waiting_question,
+        gate_continuation_state,
+        resuming_after_decision,
         restricted_local_denied: false,
         execution_outcome,
         verification_status: verification.status,
@@ -2005,6 +2075,7 @@ pub fn read_archived_matters_page(
         views: page.views,
         attempts: Vec::new(),
         gates: page.gates,
+        gate_continuations: Vec::new(),
         mailbox: page.mailbox,
         activities: Vec::new(),
         timeline: Vec::new(),
