@@ -1,5 +1,35 @@
+import {
+  INTERACTIVE_INSPECT_CAPABILITY as INSPECT,
+  INTERACTIVE_INSPECT_TOOL,
+  INTERACTIVE_PUBLISH_CAPABILITY as PUBLISH,
+  INTERACTIVE_PUBLISH_TOOL,
+} from '@peer-agent/protocol';
 import { executionIdentity } from './session-control-kernel.mjs';
-import { interactiveExcludedCapabilityPrefixes, workSessionCapabilityRequirements } from '../interactive-results/role-policy.mjs';
+
+function interactiveExecutionRole(profile = {}) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null;
+  if (profile.role === 'project_agent') return 'project_agent';
+  if (profile.role === 'work_session') {
+    const kind = profile.agentKind ?? profile.turnContext?.agentKind;
+    return kind === 'worker' ? 'session_worker' : ['verifier', 'visual_verifier'].includes(kind) ? kind : null;
+  }
+  return null;
+}
+function workSessionCapabilityRequirements(origin) {
+  const required = origin?.requiredCapabilities ?? origin?.capabilityAdmission?.required;
+  return Array.isArray(required) ? required : [];
+}
+function interactiveCapabilitiesForProfile(profile, required = profile?.requiredCapabilities ?? profile?.turnContext?.requiredCapabilities) {
+  const role = interactiveExecutionRole(profile);
+  if (role !== 'session_worker') return role ? [INSPECT] : [];
+  const requested = Array.isArray(required) ? required.filter(id => typeof id === 'string').map(id => id.trim().toLowerCase()) : [];
+  if (requested.includes(PUBLISH) || requested.includes(INTERACTIVE_PUBLISH_TOOL)) return [PUBLISH, INSPECT];
+  return requested.includes(INSPECT) || requested.includes(INTERACTIVE_INSPECT_TOOL) ? [INSPECT] : [];
+}
+function interactiveExcludedCapabilityPrefixes(profile) {
+  const allowed = interactiveCapabilitiesForProfile(profile);
+  return [PUBLISH, INSPECT].filter(capabilityId => !allowed.includes(capabilityId));
+}
 /**
  * 带 delegationOrigin 的 GoalPlan 是任务。
  * 任务回合使用开任务时冻结的模型；没有快照时由调用方传入 B1-09 的解析结果。

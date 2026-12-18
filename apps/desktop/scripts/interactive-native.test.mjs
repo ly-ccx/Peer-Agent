@@ -32,8 +32,10 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     import{app,BrowserWindow,ipcMain}from'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
-    import{createInteractiveResultStore,createInteractiveStateStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/interactive-results.mjs'))};
-    import{createDesktopInteractiveApplication}from${JSON.stringify(href('apps/desktop/electron/main/interactive-results/application-service.mjs'))};
+    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveBridgeApplication}from${JSON.stringify(href('scripts/native-cli/interactive-result-test-fixture.mjs'))};
+    import{createBotProfileStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs'))};
+    import{createPeerCoreClient}from${JSON.stringify(href('apps/desktop/electron/main/peer-core-client.mjs'))};
+    import{createClassicCoreBridge}from${JSON.stringify(href('apps/desktop/electron/main/classic-core-bridge.mjs'))};
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};
     import{createTrustedWindowRegistry}from${JSON.stringify(href('apps/desktop/electron/main/ipc/trusted-window-registry.mjs'))};
     import{createCatalogIpcMain}from${JSON.stringify(href('apps/desktop/electron/main/ipc/catalog-ipc-main.mjs'))};
@@ -43,8 +45,13 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});
     await app.whenReady();
-    const resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},assertCompatibility:()=>true});
-    const stateStore=createInteractiveStateStore({resultStore}),runtime={resultStore,stateStore},owner={workspaceId:'native-bot',conversationId:'native-parent'};
+    const resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))}});
+    const stateStore=createInteractiveStateStore({resultStore}),owner={workspaceId:'native-bot',conversationId:'native-parent'};
+    const profiles=createBotProfileStore({rootDir:${JSON.stringify(root)}});
+    profiles.create({...owner,displayName:'Native Bot',agentConversationId:owner.conversationId});
+    const coreClient=createPeerCoreClient({dataHome:${JSON.stringify(root)},repositoryRoot:${JSON.stringify(repo)},useDaemon:false,env:{...process.env,PEER_AGENT_HOME:${JSON.stringify(root)},PEER_AGENT_DATA_DIR:${JSON.stringify(root)},NO_PROXY:'127.0.0.1,localhost'}});
+    const bridge=createClassicCoreBridge({getClient:()=>coreClient});
+    await coreClient.ensureStarted();
     const program='$x=2\\n$name="Native trial"\\nroot=Col([Title($name),Input("name","Trial name",$name),NumberInput("x","Divisor",$x,0,10,1),Metric("Ratio",10/$x),'+Array.from({length:32},(_,i)=>'Text("Fixed saved model observation '+i+'. This text provides a stable reading position for the isolated native result.")').join(',')+'])';
     const draft={publication:{kind:'create'},title:'Native trial',textFallback:'Unverified saved model trial.',program,inputs:[]};
     const receipt=resultStore.commitPublication({owner,source:{conversationId:'worker',sessionId:'session',planId:'plan',executionEpoch:'epoch',toolCallId:'publication'},draft,content:await validateDraft(draft),provenance:[],dataLevel:'D3_private',grant:{toolCallId:'publication',grantId:'fixture-grant',granted:true}},()=>true);
@@ -53,7 +60,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     await source.loadURL('data:text/html,<html><body>Isolated source</body></html>');
     windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
     let host,legacyWrites=0,fileReads=0;const resource={kind:'interactive',reference:receipt.reference};
-    const interactive=createDesktopInteractiveApplication({getRole:sender=>windows.getRole(sender),getOwner:workspaceId=>workspaceId===owner.workspaceId?owner:null,getNativeBinding:sender=>host.interactiveBinding(sender),getRuntime:()=>runtime});
+    const interactive=createInteractiveBridgeApplication({bridge,getRole:sender=>windows.getRole(sender),getNativeBinding:sender=>host.interactiveBinding(sender)});
     const nativeWindows=[];
     function FixtureWindow(options) {
       const win=createWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
@@ -70,7 +77,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
       close(){const win=nativeWindows.findLast(win=>!win.isDestroyed());if(!win)throw Error('native window missing');let emitted=false;win.once('close',()=>{emitted=true});const binding=host.bootstrap(win.webContents);const reply=host.close(win.webContents,binding.context);return{emitted,phase:binding.context?.phase,status:binding.status,ok:reply.ok}},
       facts:()=>({legacyWrites,fileReads,versions:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM versions').get().n),operations:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM operations').get().n)}),
       corrupt(){resultStore.storage.connect(owner.workspaceId,true).db.prepare('UPDATE states SET snapshot=?').run('{}')}};
-    app.on('before-quit',()=>{interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close()});
+    app.on('before-quit',()=>{interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close();void coreClient.dispose().catch(()=>{});});
   `);
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);

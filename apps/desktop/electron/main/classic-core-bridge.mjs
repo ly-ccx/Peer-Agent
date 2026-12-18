@@ -2,7 +2,6 @@ import { isUiSenderReady } from './main-window-recovery.mjs';
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
-import { runInteractiveValidation } from './host-runtime/interactive-results.mjs';
 import {
   createRuntimeProjectionFromToolRegistry,
   createRuntimeToolRegistry,
@@ -123,6 +122,8 @@ export function createClassicCoreBridge({
   onLlmProvidersChanged = null,
   onSettingsChanged = null,
   onWorkspacesChanged = null,
+  onFsDirChanged = null,
+  onResourceEditChanged = null,
   openExternal = null,
   writeClipboard = null,
   sendOAuthEvent = null,
@@ -453,6 +454,26 @@ export function createClassicCoreBridge({
       if (params && typeof params === 'object') broadcast?.(workspaceChannel, params);
       if (method === 'routine.changed') {
         onRoutineChanged?.(params ?? {});
+      }
+      return;
+    }
+    if (method === 'fs.dir_changed') {
+      if (typeof onFsDirChanged === 'function') {
+        onFsDirChanged(params ?? {});
+      } else {
+        const dirPath = typeof params?.dirPath === 'string' && params.dirPath
+          ? params.dirPath
+          : (typeof params?.dir === 'string' ? params.dir : '');
+        if (dirPath) broadcast?.('fs:dir-changed', { dirPath });
+      }
+      return;
+    }
+    if (method === 'resource_edit.changed') {
+      if (typeof onResourceEditChanged === 'function') {
+        onResourceEditChanged(params ?? {});
+      } else if (params && typeof params === 'object') {
+        const { senderIds: _senderIds, ...notice } = params;
+        broadcast?.('resource-edit:changed', notice);
       }
       return;
     }
@@ -974,19 +995,6 @@ export function createClassicCoreBridge({
           ? await runVisualVerification(params)
           : { required: false, passed: true, report: null }
       ),
-      'host.interactive.validate': async (params = {}) => {
-        try {
-          const result = await runInteractiveValidation(params);
-          return { ok: true, result };
-        } catch (error) {
-          return {
-            ok: false,
-            code: typeof error?.code === 'string' && error.code ? error.code : 'interactive_validation_failed',
-            path: String(error?.path ?? '').slice(0, 240),
-            details: String(error?.details ?? error?.message ?? '').slice(0, 240),
-          };
-        }
-      },
     };
   }
 
@@ -2927,6 +2935,72 @@ export function createClassicCoreBridge({
     cancelLlmOAuth,
     inferLlm,
     countLlmTokens,
+    // Wave 3A Pillar 1: FileAccess / FS (`notify`) / Document Preview / Git / Project-Git (21 channels)
+    fileRequestPreview: (params = {}) => requireClient().request('file.request_preview', params),
+    fileRevokePreview: (params = {}) => requireClient().request('file.revoke_preview', params),
+    fileResolveDocument: (params = {}) => requireClient().request('file.resolve_document', params),
+    fileRead: (params = {}) => requireClient().request('file.read', params),
+    fileReadImageDataUrl: (params = {}) => requireClient().request('file.read_image_data_url', params),
+    fileWrite: (params = {}) => requireClient().request('file.write', params),
+    resourceWindowRead: (params = {}) => requireClient().request('resource_window.read', params),
+    fsExists: (params = {}) => requireClient().request('fs.exists', params),
+    fsMkdir: (params = {}) => requireClient().request('fs.mkdir', params),
+    fsReadDir: (params = {}) => requireClient().request('fs.read_dir', params),
+    fsWatchDirs: (params = {}) => requireClient().request('fs.watch_dirs', params),
+    gitDiff: (params = {}) => requireClient().request('git.diff', params),
+    gitDiffRange: (params = {}) => requireClient().request('git.diff_range', params),
+    gitListBranches: (params = {}) => requireClient().request('git.list_branches', params),
+    gitCreateBranch: (params = {}) => requireClient().request('git.create_branch', params),
+    projectGitStatus: (params = {}) => requireClient().request('project.git.status', params),
+    projectGitOverview: (params = {}) => requireClient().request('project.git.overview', params),
+    projectGitBranches: (params = {}) => requireClient().request('project.git.branches', params),
+    projectGitSwitchBranch: (params = {}) => requireClient().request('project.git.switch_branch', params),
+    projectGitCreateBranch: (params = {}) => requireClient().request('project.git.create_branch', params),
+    projectGitSetDefaultBase: (params = {}) => requireClient().request('project.git.set_default_base', params),
+    // Wave 3A Pillar 2: ResourceEdit (22 channels + sender cleanup)
+    resourceEditOpen: (params = {}) => requireClient().request('resource_edit.open', params),
+    resourceEditResume: (params = {}) => requireClient().request('resource_edit.resume', params),
+    resourceEditCancelOpen: (params = {}) => requireClient().request('resource_edit.cancel_open', params),
+    resourceEditRead: (params = {}) => requireClient().request('resource_edit.read', params),
+    resourceEditAcquire: (params = {}) => requireClient().request('resource_edit.acquire', params),
+    resourceEditSave: (params = {}) => requireClient().request('resource_edit.save', params),
+    resourceEditDiscard: (params = {}) => requireClient().request('resource_edit.discard', params),
+    resourceEditClose: (params = {}) => requireClient().request('resource_edit.close', params),
+    resourceEditList: (params = {}) => requireClient().request('resource_edit.list', params),
+    resourceEditHistory: (params = {}) => requireClient().request('resource_edit.history', params),
+    resourceEditSnapshot: (params = {}) => requireClient().request('resource_edit.snapshot', params),
+    resourceEditCleanup: (params = {}) => requireClient().request('resource_edit.cleanup', params),
+    resourceEditArchive: (params = {}) => requireClient().request('resource_edit.archive', params),
+    resourceEditClearDelivery: (params = {}) => requireClient().request('resource_edit.clear_delivery', params),
+    resourceEditSubmit: (params = {}) => requireClient().request('resource_edit.submit', params),
+    resourceEditContinueSubmission: (params = {}) => requireClient().request('resource_edit.continue_submission', params),
+    resourceEditOperationStatus: (params = {}) => requireClient().request('resource_edit.operation_status', params),
+    resourceEditReconcileSubmission: (params = {}) => requireClient().request('resource_edit.reconcile_submission', params),
+    resourceEditCancelSubmission: (params = {}) => requireClient().request('resource_edit.cancel_submission', params),
+    resourceEditDecideSubmissionPermission: (params = {}) => requireClient().request('resource_edit.decide_submission_permission', params),
+    resourceEditExecution: (params = {}) => requireClient().request('resource_edit.execution', params),
+    resourceEditSubmission: (params = {}) => requireClient().request('resource_edit.submission', params),
+    resourceEditReleaseSender: (params = {}) => requireClient().request('resource_edit.release_sender', params),
+    // Wave 3A Pillar 3: InteractiveResults / OpenUI & ResourcePresentation (12 channels + helpers)
+    interactiveResultsOpen: (params = {}) => requireClient().request('interactive_results.open', params),
+    interactiveResultsCancelOpen: (params = {}) => requireClient().request('interactive_results.cancel_open', params),
+    interactiveResultsAcquire: (params = {}) => requireClient().request('interactive_results.acquire', params),
+    interactiveResultsRelease: (params = {}) => requireClient().request('interactive_results.release', params),
+    interactiveResultsReadState: (params = {}) => requireClient().request('interactive_results.read_state', params),
+    interactiveResultsReadVersions: (params = {}) => requireClient().request('interactive_results.read_versions', params),
+    interactiveResultsOpenVersion: (params = {}) => requireClient().request('interactive_results.open_version', params),
+    interactiveResultsPrepareDraft: (params = {}) => requireClient().request('interactive_results.prepare_draft', params),
+    interactiveResultsSave: (params = {}) => requireClient().request('interactive_results.save', params),
+    interactiveResultsPrepareFollowup: (params = {}) => requireClient().request('interactive_results.prepare_followup', params),
+    resourcePresentationReadLayout: (params = {}) => requireClient().request('resource_presentation.read_layout', params),
+    resourcePresentationWriteLayout: (params = {}) => requireClient().request('resource_presentation.write_layout', params),
+    interactiveResultsPrepareResource: (params = {}) => requireClient().request('interactive_results.prepare_resource', params),
+    interactiveResultsWindowHistoryList: (params = {}) => requireClient().request('interactive_results.window_history_list', params),
+    interactiveResultsWindowHistoryFind: (params = {}) => requireClient().request('interactive_results.window_history_find', params),
+    interactiveResultsWindowHistorySave: (params = {}) => requireClient().request('interactive_results.window_history_save', params),
+    interactiveResultsWindowHistoryRemove: (params = {}) => requireClient().request('interactive_results.window_history_remove', params),
+    interactiveResultsReleaseSender: (params = {}) => requireClient().request('interactive_results.release_sender', params),
+    interactiveResultsValidateDraft: (params = {}) => requireClient().request('interactive_results.validate_draft', params),
     handleNotification,
     handleUnexpectedExit,
     createHostHandlers,

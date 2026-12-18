@@ -27,8 +27,6 @@ import {
   createRuntimeProjectionFromToolRegistry,
 } from './runtime-projection-tool-materializer.mjs';
 import { createToolRegistry } from './tool-registry.mjs';
-import { desktopInteractiveToolDefinitions } from '../interactive-results/runtime-port.mjs';
-import { admitInteractiveToolSet } from '../host-runtime/interactive-results.mjs';
 
 export { TOOL_NAMES } from './legacy-local-tool-definitions.mjs';
 export { createToolRegistry } from './tool-registry.mjs';
@@ -55,7 +53,7 @@ export function createDefaultToolRegistry() {
   });
 }
 
-export function createRuntimeToolRegistry({ mcpRegistry, skillStore, turnProfile } = {}) {
+export function createRuntimeToolRegistry({ mcpRegistry, skillStore } = {}) {
   return createToolRegistry({
     tools: [
       ...LEGACY_LOCAL_TOOL_DEFINITIONS,
@@ -70,16 +68,39 @@ export function createRuntimeToolRegistry({ mcpRegistry, skillStore, turnProfile
       ...AUTOMATION_TOOL_DEFINITIONS,
       ...WEB_TOOL_DEFINITIONS,
       ...(isDesktopPreviewAvailable() ? DESKTOP_PREVIEW_TOOL_DEFINITIONS : []),
-      ...desktopInteractiveToolDefinitions(turnProfile),
       ...createMcpToolDefinitionsFromRegistry(mcpRegistry),
       ...createSkillToolDefinitionsFromStore(skillStore),
     ],
   });
 }
 
-import { INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_PUBLISH_CAPABILITY } from '@peer-agent/protocol';
+import { INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_INSPECT_TOOL, INTERACTIVE_PUBLISH_CAPABILITY, INTERACTIVE_PUBLISH_TOOL } from '@peer-agent/protocol';
 import { isSelectionDiscussion } from '../selection-background-context.mjs';
-import { interactiveRoleAllows } from '../host-runtime/interactive-results.mjs';
+
+function interactiveRoleAllows(capabilityId, profile, required) {
+  if (capabilityId !== INTERACTIVE_PUBLISH_CAPABILITY && capabilityId !== INTERACTIVE_INSPECT_CAPABILITY) return true;
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return false;
+  const role = profile.role === 'project_agent'
+    ? 'project_agent'
+    : (profile.role === 'work_session'
+      ? ((profile.agentKind ?? profile.turnContext?.agentKind) === 'worker'
+        ? 'session_worker'
+        : (['verifier', 'visual_verifier'].includes(profile.agentKind ?? profile.turnContext?.agentKind)
+          ? (profile.agentKind ?? profile.turnContext?.agentKind) : null))
+      : null);
+  if (role !== 'session_worker') return role ? capabilityId === INTERACTIVE_INSPECT_CAPABILITY : false;
+  const req = required ?? profile.requiredCapabilities ?? profile.turnContext?.requiredCapabilities;
+  const requested = Array.isArray(req) ? req.filter(id => typeof id === 'string').map(id => id.trim().toLowerCase()) : [];
+  if (requested.includes(INTERACTIVE_PUBLISH_CAPABILITY) || requested.includes(INTERACTIVE_PUBLISH_TOOL)) return true;
+  return capabilityId === INTERACTIVE_INSPECT_CAPABILITY
+    && (requested.includes(INTERACTIVE_INSPECT_CAPABILITY) || requested.includes(INTERACTIVE_INSPECT_TOOL));
+}
+
+function admitInteractiveToolSet(tools) {
+  return tools.some(tool => tool.capabilityId === INTERACTIVE_INSPECT_CAPABILITY)
+    ? tools
+    : tools.filter(tool => tool.capabilityId !== INTERACTIVE_PUBLISH_CAPABILITY);
+}
 
 const WRITE_CAPABILITIES = new Set(['local.file.write', 'local.file.edit', 'local.shell.exec']);
 const WRITE_KINDS = new Set(['file-write', 'shell']);

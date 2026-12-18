@@ -7,19 +7,54 @@ import { normalizeProjectInputRuntimeOverride, normalizeResourceFeedbackList, re
  */
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   lstatSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { INPUT_ATTACHMENT_LIMIT, normalizeUserUpload } from './input-attachments.mjs';
 import { persistInputImageBlob, readInputImageBlob } from './input-image-blobs.mjs';
 import { pathOf } from '../data-store.mjs';
-import { acquireInputQueueLock } from './input-queue-lock.mjs';
+
+function acquireInputQueueLock(queueFilePath, timeoutMs = 5000) {
+  const dir = path.dirname(queueFilePath);
+  mkdirSync(dir, { recursive: true });
+  const lockPath = `${queueFilePath}.lock`;
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      closeSync(fd);
+      return {
+        release() {
+          try { unlinkSync(lockPath); } catch { /* best-effort */ }
+        },
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 30_000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch { /* retry */ }
+      if (Date.now() >= deadline) {
+        const busy = new Error('INPUT_QUEUE_BUSY');
+        busy.code = 'INPUT_QUEUE_BUSY';
+        throw busy;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
 
 const WORKSPACE_DIR = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;

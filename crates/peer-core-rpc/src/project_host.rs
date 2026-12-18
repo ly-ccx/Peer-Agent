@@ -20,8 +20,7 @@ use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
 use crate::{RpcPeer, classic::ModelLoader, server::LocalBackgroundSpawner};
 use peer_project_agent::{
-    BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
-    NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
+    BotProfile, LeaseStatus, NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
     host::CandidateReviewPermit,
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage, account_admission_code},
     is_valid_workspace_id, needs_recovery_attention, now_iso,
@@ -48,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -60,12 +59,6 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const MAINTENANCE_TICKS: u64 = 12; // 12 * 5s = 60s
 const DEFAULT_PERMISSION_WAIT: Duration = Duration::from_secs(300);
 const HOST_LEASE_YIELD_COOLDOWN: Duration = Duration::from_secs(20);
-const INTERACTIVE_VALIDATION_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-
-struct RpcInteractiveContentBridge {
-    peer: RpcPeer,
-    catalog_prompt: Arc<RwLock<Option<String>>>,
-}
 
 use peer_protocol::projection::{CauseCode as Cause, FailureFacts, FailureStage as Stage};
 #[derive(Debug)]
@@ -92,88 +85,6 @@ impl RoleLoadFailure {
                 Self::at(Stage::Selection, Cause::BindingInvalid)
             }
         }
-    }
-}
-impl RpcInteractiveContentBridge {
-    async fn call_validate(
-        peer: RpcPeer,
-        params: Value,
-        cancel: CancellationToken,
-    ) -> Result<Value, InteractiveValidationError> {
-        match peer
-            .call_host_with_timeout(
-                "host.interactive.validate",
-                params,
-                INTERACTIVE_VALIDATION_RPC_TIMEOUT,
-                &cancel,
-            )
-            .await
-        {
-            Ok(val) => {
-                if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                    Ok(val["result"].clone())
-                } else {
-                    Err(InteractiveValidationError::new(
-                        val.get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("interactive_validation_failed"),
-                        val.get("path").and_then(Value::as_str).unwrap_or(""),
-                        val.get("details").and_then(Value::as_str).unwrap_or(""),
-                    ))
-                }
-            }
-            Err(rpc_err) => Err(InteractiveValidationError::new(
-                if cancel.is_cancelled() {
-                    "interactive_cancelled"
-                } else {
-                    "interactive_worker_failed"
-                },
-                "",
-                rpc_err.message,
-            )),
-        }
-    }
-}
-
-impl InteractiveContentBridge for RpcInteractiveContentBridge {
-    fn validate_draft(
-        &self,
-        draft: Value,
-        bindings: Value,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, InteractiveValidationError>> + Send>> {
-        let peer = self.peer.clone();
-        Box::pin(Self::call_validate(
-            peer,
-            json!({
-                "operation": "validate",
-                "draft": draft,
-                "bindings": bindings,
-            }),
-            cancel,
-        ))
-    }
-
-    fn evaluate_content(
-        &self,
-        content: Value,
-        values: Value,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, InteractiveValidationError>> + Send>> {
-        let peer = self.peer.clone();
-        Box::pin(Self::call_validate(
-            peer,
-            json!({
-                "operation": "evaluate",
-                "content": content,
-                "values": values,
-            }),
-            cancel,
-        ))
-    }
-
-    fn catalog_prompt(&self) -> Option<String> {
-        self.catalog_prompt.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -365,7 +276,6 @@ pub struct ProjectHostRuntime {
     heartbeat_paused_inputs: Mutex<HashSet<String>>,
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
-    interactive_catalog: Arc<RwLock<Option<String>>>,
     presence: presence::Presence,
     presence_observation: Mutex<()>,
     interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
@@ -396,11 +306,9 @@ impl ProjectHostRuntime {
             app_version,
             None,
         )?);
-        let interactive_catalog = Arc::new(RwLock::new(None));
-        host.set_interactive_bridge(Some(Arc::new(RpcInteractiveContentBridge {
-            peer: peer.clone(),
-            catalog_prompt: Arc::clone(&interactive_catalog),
-        })));
+        host.set_interactive_bridge(Some(Arc::new(
+            crate::interactive_rpc::openui::NativeInteractiveContentBridge,
+        )));
         let live_approvals = Arc::new(Mutex::new(HashMap::new()));
         host.runner().set_page_changed_listener(Arc::new({
             let peer = peer.clone();
@@ -461,7 +369,6 @@ impl ProjectHostRuntime {
             yielded_until: Mutex::new(HashMap::new()),
             webhook_sources,
             loop_cancel: Mutex::new(None),
-            interactive_catalog,
             presence: presence::Presence::new(),
             presence_observation: Mutex::new(()),
             interaction_models: Mutex::new(None),
@@ -995,14 +902,6 @@ impl ProjectHostRuntime {
         }
         if let Some(ir_enabled) = params.get("interactiveResults").and_then(Value::as_bool) {
             self.host.set_interactive_enabled_override(Some(ir_enabled));
-        }
-        if let Some(ir_ctx) = params
-            .get("interactiveContext")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            && let Ok(mut guard) = self.interactive_catalog.write()
-        {
-            *guard = Some(ir_ctx.to_owned());
         }
 
         if let Some(workspaces) = params.get("workspaces").and_then(Value::as_array) {

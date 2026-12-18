@@ -1,33 +1,16 @@
 import path from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { createProjectInputDraftStore } from '../host-runtime/project-agent/input-draft-store.mjs';
-import { createInteractiveRuntime, createInteractiveTextReader } from '../host-runtime/interactive-results.mjs';
-import { readStoredWorkHistory } from '@peer-agent/conversation-store/persisted-history';
 import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 import { createEvidenceReader } from './evidence-reader.mjs';
 import { createEvidenceDeliveryProjection } from './evidence-deliveries.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
-import { createBotGitService } from './bot-git-service.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
 import { createProjectObjectivesService } from './project-objectives-service.mjs';
 import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-memory-ipc.mjs';
 import { createProjectMemoryService } from './project-memory-service.mjs';
 import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { createDiagnosticsExport } from './diagnostics-export.mjs';
-import { installDesktopInteractiveRuntime } from '../interactive-results/runtime-port.mjs';
-
-/** Per-workspace serialization queue for desktop Git operations. */
-function createWorkspaceMutationQueue() {
-  const tails = new Map();
-  return function withUserDirectoryMutation(workspaceId, fn) {
-    const prev = tails.get(workspaceId) ?? Promise.resolve();
-    const run = prev.catch(() => {}).then(fn);
-    const tail = run.finally(() => { if (tails.get(workspaceId) === tail) tails.delete(workspaceId); });
-    tails.set(workspaceId, tail);
-    return run;
-  };
-}
 
 /**
  * Desktop Project Bot host (ADR 133 & ADR 165 Wave 2B: Rust Peer Core owns all Bot
@@ -54,7 +37,6 @@ export function registerDesktopProjectAgent({
   acquireInteractiveRetentionCompatibility = null,
   classicCoreBridge = null,
 } = {}) {
-  const runtimeRoot = path.join(dataHome, 'project-runtime');
   // Passive read-only views backed exclusively by Rust Core RPC snapshots & notifications.
   let cachedBotItems = [];
   let botListRefreshInFlight = null;
@@ -101,33 +83,8 @@ export function registerDesktopProjectAgent({
     return match?.workspaceId ?? '';
   };
 
-  const resolveBotWorkspaceRoot = (workspaceId) => {
-    const entry = workspaceEntries().find((row) => row.workspaceId === workspaceId);
-    if (!entry) return undefined;
-    const profile = getBotProfile(workspaceId);
-    if (profile && profile.status === 'archived') return undefined;
-    return entry.realPath;
-  };
-
-  // Wave 3 interactive-results host (dormant until Wave 3 retirement).
-  const validateInteractiveFeedback = (row, workspaceId) => interactive.feedback.validate(row, workspaceId);
-  const wave3InteractiveDrafts = createProjectInputDraftStore({ rootDir: runtimeRoot, validateInteractiveFeedback });
-  const interactive = createInteractiveRuntime({
-    rootDir: runtimeRoot,
-    goalPlanStore,
-    conversationStore,
-    readPortableWorkHistory: (scope, readBudget) => readStoredWorkHistory(path.join(dataHome, 'conversations'), scope, readBudget),
-    retentionPorts: { drafts: wave3InteractiveDrafts, acquireCompatibility: acquireInteractiveRetentionCompatibility },
-    getBotConversationId: (id) => resolveConversationId(id),
-    holdsLease: () => false,
-    enabled: () => false,
-    classifyContext: () => 'D3_private',
-    getSession: () => null,
-  });
-  const uninstallInteractive = installDesktopInteractiveRuntime({ runtime: interactive, enabled: () => false });
-
   const readEvidenceBody = createEvidenceReader({
-    resolveScopedRecord: (ref, context) => interactive.publications.resolveEvidence(ref, context),
+    resolveScopedRecord: () => null,
     projectDeliveries: createEvidenceDeliveryProjection({
       getConversationId: (id) => getBotProfile(id)?.agentConversationId,
       getPlan: (id) => goalPlanStore.getPlan(id),
@@ -230,7 +187,7 @@ export function registerDesktopProjectAgent({
 
   const projectAgent = createProjectAgentApplicationService({
     validateDesignFeedback,
-    validateInteractiveFeedback,
+    validateInteractiveFeedback: () => true,
     resolveConversationId,
     getBotProfile,
     enabled,
@@ -275,22 +232,17 @@ export function registerDesktopProjectAgent({
     classicCoreBridge,
   });
 
-  const withUserDirectoryMutation = createWorkspaceMutationQueue();
-  const botGit = createBotGitService({
-    dataHome,
-    resolveWorkspaceRoot: resolveBotWorkspaceRoot,
-    withUserDirectoryMutation,
-    scopeRevision: (workspaceId) => cachedAccessPolicyRevisions.get(workspaceId) ?? '',
+  const botGit = Object.freeze({
+    readGitStatus: (payload = {}) => classicCoreBridge.projectGitStatus(payload),
+    overview: (payload = {}) => classicCoreBridge.projectGitOverview(payload),
+    branches: (payload = {}) => classicCoreBridge.projectGitBranches(payload),
+    switchBranch: (payload = {}) => classicCoreBridge.projectGitSwitchBranch(payload),
+    createBranch: (payload = {}) => classicCoreBridge.projectGitCreateBranch(payload),
+    setDefaultBase: (payload = {}) => classicCoreBridge.projectGitSetDefaultBase(payload),
+    invalidateWorkspace: () => {},
   });
 
   if (typeof onReady === 'function') {
-    const readInteractiveResult = createInteractiveTextReader({
-      resultStore: interactive.resultStore,
-      assertOwner: (owner) => {
-        const profile = getBotProfile(owner.workspaceId);
-        return profile?.status === 'active' && profile.agentConversationId === owner.conversationId;
-      },
-    });
     let needsYouRead = null;
     function listNeedsYouBots() {
       return needsYouRead ??= (async () => {
@@ -369,10 +321,8 @@ export function registerDesktopProjectAgent({
       projectAccess: {
         directory: remoteDirectory,
         inputQueue: remoteInputQueue,
-        readInteractiveResult,
         readAccessPolicy: projectAgent.readAccessPolicy,
         readEvidence: projectAgent.readEvidence,
-        containsDocumentWorktree: botGit.containsDocumentWorktree,
         getSession: () => null,
         getSessionAsync: async (sessionId) => {
           if (classicCoreBridge?.isAvailable?.()) {
@@ -398,13 +348,10 @@ export function registerDesktopProjectAgent({
         return profile && profile.status !== 'archived' ? profile.displayName : '';
       },
       workspaceIdForConversation,
-      interactive,
       readInputDraft: projectAgent.readInputDraft,
       notifyModelsChanged: () => notifyModelChange(),
       notifySettingsChanged: () => notifySettingsChanged(),
       dispose: () => {
-        uninstallInteractive();
-        interactive.close();
         projectAgent.dispose();
       },
     });

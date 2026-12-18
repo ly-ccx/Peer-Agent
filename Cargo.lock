@@ -3134,6 +3134,7 @@ dependencies = [
  "peer-runtime",
  "peer-store",
  "rcgen",
+ "regex",
  "rusqlite",
  "rustls",
  "serde",
