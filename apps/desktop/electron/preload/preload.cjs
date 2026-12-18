@@ -241,12 +241,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.invoke('browser:capture-page', { webContentsId, savePath }),
   /** 用系统默认浏览器打开当前 http(s) 页面。 */
   openBrowserExternal: (url) => ipcRenderer.invoke('browser:open-external', { url }),
-  /** 列出可导入会话的浏览器 Profile（无 Cookie value）。 */
-  listBrowserSessionSources: () => ipcRenderer.invoke('browser:list-session-sources'),
-  /** Agent 启动必需的 macOS 系统权限自检（不绑 Chrome 导入）。 */
+  /** Agent 启动必需的 macOS 系统权限自检。 */
   getStartupOsPermissions: () => ipcRenderer.invoke('os:startup-permissions'),
-  /** 导入前权限/环境自检。 */
-  getBrowserSessionImportPreflight: () => ipcRenderer.invoke('browser:session-import-preflight'),
   /** 打开 macOS 完全磁盘访问权限设置。 */
   openFullDiskAccessSettings: (payload) => ipcRenderer.invoke('browser:open-full-disk-access-settings', payload || {}),
   /** 获取可拖到“完全磁盘访问”列表的 App 路径与图标。 */
@@ -259,26 +255,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   /** 关闭 FDA 拖拽浮窗（设置下方的 always-on-top LOGO 条）。 */
   hideFdaDragFloat: () => ipcRenderer.sendSync('browser:hide-fda-drag-float-sync'),
   setFdaDragFloatDragging: (dragging) => ipcRenderer.send('browser:fda-drag-float-dragging', { dragging: Boolean(dragging) }),
-  /** 扫描 Profile 站点聚合（无 Cookie value）。 */
-  listBrowserSessionSites: (profileId) =>
-    ipcRenderer.invoke('browser:list-session-sites', { profileId }),
-  /**
-   * 导入选定站点 Cookie 到 当前已登记的浏览会话分区。
-   * 仅 Cookie，不导入密码。
-   */
-  importBrowserSiteSession: (payload) =>
-    ipcRenderer.invoke('browser:import-site-session', payload),
-  /** Password manager Phase 1：列表仅 meta，无 password 明文。 */
-  listPasswordVaultEntries: (origin) =>
-    ipcRenderer.invoke('password-vault:list', { origin }),
-  upsertPasswordVaultEntry: (payload) =>
-    ipcRenderer.invoke('password-vault:upsert', payload),
-  deletePasswordVaultEntry: (id) =>
-    ipcRenderer.invoke('password-vault:delete', { id }),
-  revealPasswordVaultEntry: (id) =>
-    ipcRenderer.invoke('password-vault:reveal', { id }),
-  fillPasswordVaultEntry: (payload) =>
-    ipcRenderer.invoke('password-vault:fill', payload),
   listShellTasks: () => ipcRenderer.invoke('shell:tasks:list'),
   stopActiveShellTask: () => ipcRenderer.invoke('shell:tasks:stop-active'),
   stopShellTask: (taskId) => ipcRenderer.invoke('shell:tasks:stop', { taskId }),

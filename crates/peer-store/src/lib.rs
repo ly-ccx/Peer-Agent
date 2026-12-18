@@ -72,7 +72,11 @@ pub use mcp_registry::{
     to_renderer_view as mcp_server_to_renderer_view,
 };
 mod mcp_credentials;
-pub use mcp_credentials::{McpCredentialBinding, McpCredentialStore, McpCredentialTransaction};
+pub use mcp_credentials::{
+    McpCredentialBinding, McpCredentialStore, McpCredentialTransaction, McpCredentialWriteLock,
+    normalize_credential_ref as normalize_mcp_credential_ref,
+    redact_credential_metadata as redact_mcp_credential_metadata,
+};
 mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;

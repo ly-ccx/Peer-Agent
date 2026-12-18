@@ -22,6 +22,7 @@ pub mod daemon;
 mod external_provider;
 mod group_chat;
 mod llm_coordinator;
+mod mcp_coordinator;
 mod pages;
 mod project;
 mod project_bot;

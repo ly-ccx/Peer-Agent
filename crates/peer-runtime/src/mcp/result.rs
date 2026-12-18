@@ -100,6 +100,9 @@ pub(crate) fn prepare_result(
 fn redact(value: Value, config: &Value) -> Value {
     redact_with(value, config, &[])
 }
+pub(crate) fn redact_value(value: Value, config: &Value, extra: &[String]) -> Value {
+    redact_with(value, config, extra)
+}
 fn redact_with(mut value: Value, config: &Value, extra: &[String]) -> Value {
     let mut secrets = zeroize::Zeroizing::new(extra.to_vec());
     if let Some(values) = config["_credentialRedaction"].as_array() {

@@ -267,9 +267,12 @@ function assertProviderAdaptersOwnProviderStreaming() {
     'crates/peer-runtime/src/model_config/account_usage.rs',
     'crates/peer-core-rpc/src/classic_llm.rs',
     'crates/peer-core-rpc/src/llm_coordinator.rs',
+    'crates/peer-runtime/src/mcp_manage.rs',
+    'crates/peer-core-rpc/src/classic_mcp.rs',
+    'crates/peer-core-rpc/src/mcp_coordinator.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustPath))) {
-      fail(`Rust Core LLM module is missing: ${rustPath}`);
+      fail(`Rust Core LLM/MCP module is missing: ${rustPath}`);
     }
   }
 }
@@ -358,10 +361,55 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/provider-diagnostics',
     'apps/desktop/electron/main/host-runtime/model-config-file.mjs',
     'apps/desktop/electron/main/host-runtime/shared-model-config.mjs',
+    'apps/desktop/electron/main/mcp-credential-store.mjs',
+    'apps/desktop/electron/main/mcp-oauth-callback.mjs',
+    'apps/desktop/electron/main/mcp-client.mjs',
+    'apps/desktop/electron/main/mcp-application-service.mjs',
+    'apps/desktop/electron/main/password-vault-store.mjs',
+    'apps/desktop/electron/main/password-vault-fill-application-service.mjs',
+    'apps/desktop/electron/main/ipc/register-password-vault-ipc.mjs',
+    'apps/desktop/electron/main/session-import',
+    'apps/desktop/electron/main/browser-session-import-application-service.mjs',
+    'apps/desktop/electron/main/model-credential-client.mjs',
+    'apps/desktop/electron/main/signed-helper-worker.cjs',
+    'packages/credential-helper',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
+  }
+
+  // ADR 165 Wave 1B: Electron main production code must not use safeStorage, plaintext fallback,
+  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, or @peer-agent/credential-helper.
+  const desktopMainProdFiles = collectFiles('apps/desktop/electron/main', ['.mjs', '.cjs', '.js', '.ts'])
+    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  const forbiddenMainTokens = [
+    'safeStorage',
+    'plaintext.local',
+    'password-vault.json',
+    'mcp-credentials.json',
+    'mcp-registry.json',
+    '@peer-agent/credential-helper',
+    'chrome-keychain',
+  ];
+  for (const filePath of desktopMainProdFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    const rel = relative(filePath);
+    for (const token of forbiddenMainTokens) {
+      if (content.includes(token)) {
+        fail(`${rel} must not contain retired Wave 1B token (${token}).`);
+      }
+    }
+  }
+
+  const desktopPkg = JSON.parse(readText('apps/desktop/package.json'));
+  const desktopDeps = {
+    ...(desktopPkg.dependencies || {}),
+    ...(desktopPkg.devDependencies || {}),
+    ...(desktopPkg.optionalDependencies || {}),
+  };
+  if ('@peer-agent/credential-helper' in desktopDeps) {
+    fail('apps/desktop/package.json must not depend on retired @peer-agent/credential-helper.');
   }
 
   for (const helperPath of [
@@ -730,7 +778,7 @@ function assertDesktopMainCompositionRootIsGoverned() {
     "name: 'first-main-window'",
     'unsubscribeRuntimeEvents',
     "nativeTheme.removeListener('updated'",
-    'closeMcpOAuthCallback',
+    'cancelMcpOAuth',
   ]) {
     if (!main.includes(required)) {
       fail(`${mainPath} must keep governed Desktop Composition Root ownership: ${required}`);

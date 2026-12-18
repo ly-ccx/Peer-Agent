@@ -80,7 +80,6 @@ function buildJavaScriptReferences() {
   if (dryRun || !existsSync(join(root, 'packages/runtime-core/dist/index.js'))) {
     run('pnpm', ['--filter', '@peer-agent/runtime-core', 'build']);
   }
-  run('pnpm', ['--filter', '@peer-agent/credential-helper', 'build']);
 }
 
 function buildVaultFixture() {
@@ -99,9 +98,7 @@ function verifyContracts() {
   run('node', ['scripts/native-cli/model-config-store.mjs']);
   run('node', ['--test', 'apps/desktop/electron/main/llm-config-store.test.mjs']);
   buildVaultFixture();
-  run('bun', ['scripts/native-cli/credential-cas.ts']);
-  run('bun', ['scripts/native-cli/model-oauth-coordination.ts']);
-  run('node', ['--test', 'apps/desktop/electron/main/mcp-credential-store.test.mjs', 'apps/desktop/electron/main/mcp-client.test.mjs', 'apps/desktop/electron/main/mcp-oauth-ownership.test.mjs', 'apps/desktop/electron/main/mcp-application-service.test.mjs']);
+  run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-mcp.test.mjs']);
   run('bun', ['scripts/native-cli/projection-contracts.ts']);
   run('node', ['scripts/native-cli/terminal-store-conformance.mjs']);
   run('bun', ['scripts/native-cli/native-process-contracts.ts']);

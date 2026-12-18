@@ -20,7 +20,6 @@ import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
-import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -57,21 +56,12 @@ import {
   unregisterBrowserWebContents,
   getActiveWebContentsId,
 } from './runtime-gateway/browser-control-registry.mjs';
-import { listChromeBrowserSources } from './session-import/chrome-profiles.mjs';
 import {
-  buildSessionImportPreflight,
+  buildStartupOsPermissions,
   openFullDiskAccessSettings,
   resolveFullDiskAccessDragTarget,
-} from './session-import/import-permission-preflight.mjs';
-import { buildStartupOsPermissions } from './startup-os-permissions.mjs';
+} from './startup-os-permissions.mjs';
 import { createFullDiskAccessDragFloatController } from './full-disk-access-drag-float.mjs';
-import {
-  loadCookiesForSites,
-  redactLoadedCookies,
-  scanProfileSites,
-} from './session-import/import-cookies.mjs';
-import { applyCookiesToSession } from './session-import/apply-cookies.mjs';
-import { createPasswordVaultStore } from './password-vault-store.mjs';
 import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
 import { createSkillStore } from './skill-store.mjs';
 import { createSkillHubApiClient } from './skillhub-api-client.mjs';
@@ -82,16 +72,12 @@ import { createShellEnvSnapshot } from './runtime-gateway/shell-env-snapshot.mjs
 import { createSettingsStore } from './settings-store.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
-import { createMcpRegistry } from './mcp-registry.mjs';
-import { createMcpCredentialResolver, createMcpCredentialStore } from './mcp-credential-store.mjs';
-import { disconnectMcp, finishMcpOAuth, getMcpPrompt, probeMcpConnection, readMcpResource, startMcpOAuth, testMcpConnection } from './mcp-client.mjs';
 import { collectUsageStats } from './usage-stats.mjs';
 import { collectCacheHitRateMetrics } from './cache-hit-rate.mjs';
 import { collectUsageDaily } from './usage-daily.mjs';
 import { collectUsageDay } from './usage-day.mjs';
 import { createHostRestarter } from './host-restart.mjs';
 import { createHostRestartApplicationService } from './host-restart-application-service.mjs';
-import { createMcpApplicationService } from './mcp-application-service.mjs';
 import { createPendingTaskApplicationService } from './pending-task-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
 import { createTrayController } from './tray-controller.mjs';
@@ -213,7 +199,6 @@ import { createDesktopInteractiveApplication } from './interactive-results/appli
 import { createInteractiveResultsIpcRegistrations } from './ipc/register-interactive-results-ipc.mjs';
 import { INTERACTIVE_CONTEXT } from '@peer-agent/interactive-content/context';
 import { createPendingTaskIpcRegistrations } from './ipc/register-pending-task-ipc.mjs';
-import { createPasswordVaultIpcRegistrations } from './ipc/register-password-vault-ipc.mjs';
 import { createProviderConfigurationIpcRegistrations } from './ipc/register-provider-configuration-ipc.mjs';
 import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
 import { createProviderSpendIpcRegistrations } from './ipc/register-provider-spend-ipc.mjs';
@@ -234,7 +219,6 @@ import {
 } from './settings-application-service.mjs';
 import { createBrowserCoreApplicationService } from './browser-core-application-service.mjs';
 import { createBrowserFdaDragApplicationService } from './browser-fda-drag-application-service.mjs';
-import { createBrowserSessionImportApplicationService } from './browser-session-import-application-service.mjs';
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
 import { createConversationApplicationService } from './conversation-application-service.mjs';
 import {
@@ -255,7 +239,6 @@ import { createOpenPathApplicationService } from './open-path-application-servic
 import { createEditorLaunchService } from './editor-launch-service.mjs';
 import { createEditorPreferenceService } from './editor-preference-service.mjs';
 import { planMacAppIconRead } from './mac-app-icon.mjs';
-import { createPasswordVaultFillApplicationService } from './password-vault-fill-application-service.mjs';
 import { createWorkspaceApplicationService } from './workspace-application-service.mjs';
 
 if (silentElectronTest) hideElectronTestDock(app);
@@ -386,22 +369,6 @@ let skillStore = disableLocalSkill
 let skillMarketplaceService;
 let skillHubMarketplaceService;
 let qoderMarketplaceService;
-
-const mcpRegistry = createMcpRegistry();
-const mcpCredentialStore = createMcpCredentialStore();
-const passwordVaultStore = createPasswordVaultStore();
-const baseMcpCredentialResolver = createMcpCredentialResolver(mcpCredentialStore);
-const mcpCredentialResolver = async (auth, server, context) => {
-  const injection = await baseMcpCredentialResolver(auth, server, context);
-  if (injection?.authProviderConfig) {
-    injection.authProviderConfig.openAuthorizationUrl = (url) => shell.openExternal(String(url));
-  }
-  return injection;
-};
-const mcpOAuthCallback = createMcpOAuthCallback();
-const MCP_OAUTH_CALLBACK_URL = mcpOAuthCallback.url;
-const closeMcpOAuthCallback = mcpOAuthCallback.dispose;
-const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
 // Read-only mirror populated from Rust Peer Core (`classic.llm.providers.*` and
 // `llm.providers.changed`). Electron main never reads or locks the config file.
@@ -1522,41 +1489,6 @@ const providerAccessApplicationService = Object.freeze({
   dispose: () => { void classicCoreBridge.cancelLlmOAuth().catch(() => {}); },
 });
 
-const mcpApplicationService = createMcpApplicationService({
-  listInstalled: () => mcpRegistry.listInstalled(),
-  listCapabilities: () => mcpRegistry.listCapabilityManifests(),
-  listCredentials: () => mcpCredentialStore.listCredentials(),
-  putCredential: (item) => mcpCredentialStore.putCredential(item),
-  deleteCredential: (credentialRef) => mcpCredentialStore.deleteCredential(credentialRef),
-  installServer: (item) => mcpRegistry.install(item),
-  upsertServer: (item) => mcpRegistry.upsertServer(item),
-  getServer: (serverId) => mcpRegistry.getServer(serverId),
-  uninstallServer: (serverId) => mcpRegistry.uninstall(serverId),
-  setServerEnabled: (serverId, enabled) => mcpRegistry.setEnabled(serverId, enabled),
-  setToolVisibility: (serverId, toolName, visible) =>
-    mcpRegistry.setToolVisibility(serverId, toolName, visible),
-  updateManifest: (serverId, manifest) => mcpRegistry.updateManifest(serverId, manifest),
-  updateHealth: (serverId, health) => mcpRegistry.updateHealth(serverId, health),
-  testConnection: (server) =>
-    testMcpConnection(server, { credentialResolver: mcpCredentialResolver }),
-  probeConnection: (server) =>
-    probeMcpConnection(server, { credentialResolver: mcpCredentialResolver }),
-  disconnectServer: (server) => disconnectMcp(server),
-  waitForOAuthCallback: () => waitForMcpOAuthCallback(),
-  closeOAuthCallback: () => closeMcpOAuthCallback(),
-  startOAuth: (server) =>
-    startMcpOAuth(server, { credentialResolver: mcpCredentialResolver }),
-  finishOAuth: (server, authorizationCode) =>
-    finishMcpOAuth(server, authorizationCode, { credentialResolver: mcpCredentialResolver }),
-  readResource: (server, uri) =>
-    readMcpResource(server, uri, { credentialResolver: mcpCredentialResolver }),
-  getPrompt: (server, name, args) =>
-    getMcpPrompt(server, name, args, { credentialResolver: mcpCredentialResolver }),
-  reportCredentialCleanupError: (error) => {
-    console.warn('[mcp] failed to remove bound credential:', error?.message ?? error);
-  },
-});
-
 const conversationApplicationService = createConversationApplicationService({
   listConversations: (params) => classicAdapter.listMeta(params),
   listConversationsByWorkspace: (workspacePath, params) =>
@@ -1715,25 +1647,6 @@ const embeddedBrowserHost = createEmbeddedBrowserHost({
   },
 });
 
-const browserSessionImportApplicationService = createBrowserSessionImportApplicationService({
-  getPlatform: () => process.platform,
-  buildPreflight: (platform) => buildSessionImportPreflight({ platform }),
-  resolveDragTarget: (platform) => resolveFullDiskAccessDragTarget({
-    platform,
-    appGetPath: (name) => app.getPath(name),
-    execPath: process.execPath,
-    resourcesPath: process.resourcesPath,
-  }),
-  resolveDragIconDataUrl: (appPath) => resolveDragIconDataUrl(appPath),
-  listBrowserSources: () => listChromeBrowserSources(),
-  scanProfileSites: (profileId) => scanProfileSites(profileId),
-  loadCookiesForSites: (input) => loadCookiesForSites(input),
-  getBrowserSession: activeBrowserSession,
-  applyCookiesToSession: (browserSession, cookies) =>
-    applyCookiesToSession(browserSession, cookies),
-  redactLoadedCookies: (loaded) => redactLoadedCookies(loaded),
-});
-
 const browserFdaDragApplicationService = createBrowserFdaDragApplicationService({
   getPlatform: () => process.platform,
   openSettings: () => openFullDiskAccessSettings({
@@ -1758,11 +1671,6 @@ const browserFdaDragApplicationService = createBrowserFdaDragApplicationService(
   }),
   resolveDragIconDataUrl: (appPath) => resolveDragIconDataUrl(appPath),
   warn: (...args) => console.warn(...args),
-});
-
-const passwordVaultFillApplicationService = createPasswordVaultFillApplicationService({
-  revealPassword: (id) => passwordVaultStore.revealPassword(id),
-  getWebContents: getOrdinaryBrowserContents,
 });
 
 const conversationSessionApplicationService = createConversationSessionApplicationService({
@@ -2233,7 +2141,6 @@ function registerDesktopIpcHost() {
         preparePartition: (sender, { conversationId }) => ({ partition: trustedWindowRegistry.getRole(sender) === 'main' ? browserPartition(conversationId) : null }),
         control: (sender, payload) => embeddedBrowserHost.control(sender, payload),
       },
-      sessionImport: browserSessionImportApplicationService,
       fdaDrag: browserFdaDragApplicationService,
       panelReveal: browserPanelRevealCoordinator,
     }),
@@ -2627,66 +2534,29 @@ function registerDesktopIpcHost() {
     }),
     ...createMcpIpcRegistrations({
       mcp: {
-        ...mcpApplicationService,
-        listInstalled: () => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.listInstalledMcp()
-            : mcpApplicationService.listInstalled()
-        ),
-        listCapabilities: () => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.listMcpCapabilities()
-            : mcpApplicationService.listCapabilities()
-        ),
-        listCredentials: () => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.listMcpCredentials()
-            : mcpApplicationService.listCredentials()
-        ),
-        install: (item) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.installMcpServer(item)
-            : mcpApplicationService.install(item)
-        ),
-        upsertServer: (item) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.upsertMcpServer(item)
-            : mcpApplicationService.upsertServer(item)
-        ),
-        setEnabled: (serverId, enabled) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.setMcpEnabled(serverId, enabled)
-            : mcpApplicationService.setEnabled(serverId, enabled)
-        ),
-        setToolVisibility: (serverId, toolName, visible) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.setMcpToolVisibility(serverId, toolName, visible)
-            : mcpApplicationService.setToolVisibility(serverId, toolName, visible)
-        ),
+        listInstalled: () => classicCoreBridge.listInstalledMcp(),
+        listCapabilities: () => classicCoreBridge.listMcpCapabilities(),
+        listCredentials: () => classicCoreBridge.listMcpCredentials(),
+        putCredential: (item) => classicCoreBridge.putMcpCredential(item),
+        deleteCredential: (credentialRef) => classicCoreBridge.deleteMcpCredential(credentialRef),
+        install: (item) => classicCoreBridge.installMcpServer(item),
+        upsertServer: (item) => classicCoreBridge.upsertMcpServer(item),
         uninstall: async (serverId) => {
-          if (!classicCoreBridge.isAvailable()) {
-            return mcpApplicationService.uninstall(serverId);
-          }
           const result = await classicCoreBridge.uninstallMcpServer(serverId);
-          if (result?.boundCredentialRef) {
-            try {
-              mcpCredentialStore.deleteCredential(result.boundCredentialRef);
-            } catch (error) {
-              console.warn('[mcp] failed to remove bound credential:', error?.message ?? error);
-            }
-          }
           return Array.isArray(result?.servers) ? result.servers : [];
         },
-      },
-    }),
-    ...createPasswordVaultIpcRegistrations({
-      passwordVault: {
-        listEntries: () => passwordVaultStore.listEntries(),
-        listForOrigin: (origin) => passwordVaultStore.listForOrigin(origin),
-        upsertEntry: (payload) => passwordVaultStore.upsertEntry(payload),
-        deleteEntry: (id) => passwordVaultStore.deleteEntry(id),
-        revealPassword: (id) => passwordVaultStore.revealPassword(id),
-        fill: (payload) => passwordVaultFillApplicationService.fill(payload),
+        setEnabled: (serverId, enabled) => classicCoreBridge.setMcpEnabled(serverId, enabled),
+        setToolVisibility: (serverId, toolName, visible) =>
+          classicCoreBridge.setMcpToolVisibility(serverId, toolName, visible),
+        testConnection: (params) => classicCoreBridge.testMcpConnection(params),
+        refreshManifest: (serverId) => classicCoreBridge.refreshMcpManifest(serverId),
+        startOAuth: (serverId) => classicCoreBridge.startMcpOAuth(serverId),
+        finishOAuth: (serverId, authorizationCode) =>
+          classicCoreBridge.finishMcpOAuth(serverId, authorizationCode),
+        readResource: (serverId, uri) => classicCoreBridge.readMcpResource(serverId, uri),
+        getPrompt: (serverId, name, args) => classicCoreBridge.getMcpPrompt(serverId, name, args),
+        connectAndRegister: (serverUrl, serverName) =>
+          classicCoreBridge.connectAndRegisterMcp(serverUrl, serverName),
       },
     }),
     ...createProviderConfigurationIpcRegistrations({
@@ -3672,6 +3542,16 @@ async function handleChatContextRestored(
   const workspacePath = conv.workspacePath || settingsStore.getAll().activeWorkspace || null;
   const mode = typeof conv.mode === 'string' && conv.mode ? conv.mode : 'chat';
 
+  const [installedMcp, mcpCapabilities] = classicCoreBridge.isAvailable()
+    ? await Promise.all([
+        classicCoreBridge.listInstalledMcp().catch(() => []),
+        classicCoreBridge.listMcpCapabilities().catch(() => []),
+      ])
+    : [[], []];
+  const mcpRegistrySnapshot = {
+    listInstalled: () => (Array.isArray(installedMcp) ? installedMcp : []),
+    listCapabilityManifests: () => (Array.isArray(mcpCapabilities) ? mcpCapabilities : []),
+  };
   const systemContext = buildSystemContext(workspacePath, {
     conversationId,
     continuityContext,
@@ -3681,13 +3561,13 @@ async function handleChatContextRestored(
     // 与真实发送的 buildSystemContext 尽量同成分(goal-plan / mcp-host source 在
     // goal 模式下占比最大);renderer 侧的 configInstructions/附件元数据为小头,缺失可接受。
     goalPlanStore,
-    mcpRegistry,
+    mcpRegistry: mcpRegistrySnapshot,
   });
   const systemPrompt = renderSystemContext(systemContext);
   let tools = null;
   try {
     const { modelProjection } = createRuntimeToolProjection({
-      mcpRegistry,
+      mcpRegistry: mcpRegistrySnapshot,
       skillStore,
       projectionOptions: { mode },
     });
@@ -4185,7 +4065,7 @@ const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionR
     { name: 'conversation-change-subscription', dispose: stopConversationChangeSubscription },
     { name: 'task-overview-broadcast', dispose: () => taskOverviewBroadcast.dispose() },
     { name: 'goal-plan-change-subscription', dispose: stopGoalPlanChangeSubscription },
-    { name: 'mcp-oauth-callback', dispose: closeMcpOAuthCallback },
+    { name: 'mcp-oauth-sessions', dispose: () => { void classicCoreBridge.cancelMcpOAuth().catch(() => {}); } },
     { name: 'browser-windows', dispose: () => browserWindowController?.dispose() },
     { name: 'resource-feedback-preparation', dispose: () => resourceFeedbackPreparation.dispose() },
     { name: 'resource-windows', dispose: () => resourceWindowController.dispose() },

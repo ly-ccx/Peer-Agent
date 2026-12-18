@@ -54,12 +54,11 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launchElectronTest } from './electron-test-launch.mjs';
-import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
-import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
+import { seedNativeLlmProviders } from './seed-native-llm-provider.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
 const mode = parseSmokeMode(process.argv.slice(2).filter(arg => arg !== '--hidden'), process.env.PEER_ENFORCE_CATALOG_PERF);
@@ -175,17 +174,28 @@ writeFileSync(path.join(home, '.synthetic-vault-key'), Buffer.alloc(32, 17), { m
 let botModelFixtures = [];
 {
   const reasoningEffortValues = args.includes('--effort-stability') ? ['low', 'high', 'max'] : ['low', 'high'];
-  const models = createLlmConfigStore({
-    configFile: path.join(home, 'llm-providers.json'),
-    credentialClient: new CredentialHelperClient(createSubprocessCredentialTransport({ explicitPath: fixtureVault, dataHome: home })),
-    providerFetch: () => { throw Error('No fixture model network allowed'); },
+  const seededProviders = await seedNativeLlmProviders({
+    coreBinary: nativeCore,
+    vaultBinary: fixtureVault,
+    dataHome: home,
+    providers: ['A', 'B'].map((suffix) => ({
+      provider: 'openai',
+      groupId: 'rc-model-menu-fixture',
+      model: `rc-bot-model-${suffix.toLowerCase()}`,
+      modelLabel: focusedTaskWorkspace && suffix === 'A' ? 'Claude Opus 4.6' : `RC Bot model ${suffix}`,
+      name: 'RC synthetic channel',
+      apiKey: 'rc-fixture-only-not-a-real-key',
+      baseUrl: model.url,
+      wireOverride: 'openai-chat',
+      metadataSource: 'custom',
+      supportsVision: true,
+      supportsReasoning: true,
+      reasoningParamStyle: 'openai-effort',
+      reasoningEffortValues,
+      reasoningEffortMap: Object.fromEntries(reasoningEffortValues.map((effort) => [effort, effort])),
+    })),
   });
-  for (const suffix of ['A', 'B']) models.addProvider({ provider: 'openai', groupId: 'rc-model-menu-fixture', model: `rc-bot-model-${suffix.toLowerCase()}`,
-    modelLabel: focusedTaskWorkspace && suffix === 'A' ? 'Claude Opus 4.6' : `RC Bot model ${suffix}`, name: 'RC synthetic channel', apiKey: 'rc-fixture-only-not-a-real-key', baseUrl: model.url,
-    wireOverride: 'openai-chat', metadataSource: 'custom', supportsVision: true, supportsReasoning: true,
-    reasoningParamStyle: 'openai-effort', reasoningEffortValues,
-    reasoningEffortMap: Object.fromEntries(reasoningEffortValues.map(effort => [effort, effort])) });
-  botModelFixtures = models.listProviders().map(model => ({ ...model, enabled: true, apiKeyConfigured: true,
+  botModelFixtures = seededProviders.map(model => ({ ...model, enabled: true, apiKeyConfigured: true,
     supportsTools: true, supportsStructured: true, supportsVision: true, supportsReasoning: true,
     reasoningEffortLevels: reasoningEffortValues, defaultEffort: 'low' }));
 }

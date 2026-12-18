@@ -7,9 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchElectronTest } from '../../scripts/electron-test-launch.mjs';
-import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
-import { createLlmConfigStore } from '../../electron/main/llm-config-store.mjs';
 import { seedBotShellHome } from '../../scripts/seed-bot-shell-home.mjs';
+import { seedNativeLlmProviders } from '../../scripts/seed-native-llm-provider.mjs';
 
 export const desktop = fileURLToPath(new URL('../../', import.meta.url));
 const core = path.resolve(desktop, '../../target/debug/peer-native');
@@ -156,19 +155,19 @@ export async function desktopFixture(t, { args = [], respondToStream, windowMode
   }
   await writeFile(path.join(home, '.native-cli-fixture'), 'isolated');
   await writeFile(path.join(home, '.synthetic-vault-key'), Buffer.alloc(32, 46), { mode: 0o600 });
-  createLlmConfigStore({
-    configFile: path.join(home, 'llm-providers.json'),
-    credentialClient: new CredentialHelperClient(
-      createSubprocessCredentialTransport({ explicitPath: vault, dataHome: home }),
-    ),
-  }).addProvider({
-    provider: 'openai',
-    groupId: 'phase2a-test',
-    model: 'peer-desktop-fixture',
-    name: 'Desktop fixture',
-    apiKey: 'fixture',
-    baseUrl: model.url,
-    wireOverride: 'openai-chat',
+  await seedNativeLlmProviders({
+    coreBinary: core,
+    vaultBinary: vault,
+    dataHome: home,
+    providers: [{
+      provider: 'openai',
+      groupId: 'phase2a-test',
+      model: 'peer-desktop-fixture',
+      name: 'Desktop fixture',
+      apiKey: 'fixture',
+      baseUrl: model.url,
+      wireOverride: 'openai-chat',
+    }],
   });
   const entry = path.join(root, 'entry.mjs');
   await writeFile(
