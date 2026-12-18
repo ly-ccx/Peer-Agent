@@ -13,7 +13,7 @@ export function createHostRestartApplicationService({
   const persistPendingTask = assertFunction(writePendingTask, 'writePendingTask');
   const reportError = assertFunction(reportPendingTaskError, 'reportPendingTaskError');
 
-  function restartWithHandoff(payload = {}) {
+  async function restartWithHandoff(payload = {}) {
     let hostDir = payload.hostDir;
     if (!hostDir && workspaceRoot) {
       hostDir = workspaceRoot.endsWith('-lab')
@@ -23,7 +23,7 @@ export function createHostRestartApplicationService({
 
     if (payload.pendingTask) {
       try {
-        persistPendingTask(payload.pendingTask);
+        await persistPendingTask(payload.pendingTask);
       } catch (error) {
         reportError(error);
       }

@@ -1,9 +1,7 @@
 import { createMainWindowRecovery, diagnosticWriter, sendWhenReady, isUiSenderReady, isWindowReadyForUi, getReadyUiWindows } from './main-window-recovery.mjs';
-import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes, markRoutingProbeFailure } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
-import { createDesktopInputPrediction } from './input-prediction/desktop-service.mjs';
 import { createInputPredictionIpcRegistrations } from './ipc/register-input-prediction-ipc.mjs';
 import { createResourceEditApplicationService } from './resource-edit-application-service.mjs';
 import { createResourceEditSources } from './resource-edit-sources.mjs';
@@ -32,7 +30,6 @@ const execFileAsync = promisify(execFile);
 import { resolveRoleRoute } from './host-runtime/models.mjs';
 import { createUsageRequestLog } from './usage-request-log.mjs';
 import { startOfLocalDayMs, sumRoleSpendUsd } from './usage-stats.mjs';
-import { createCapabilityRegistry } from './capability-registry.mjs';
 import { loadLocalEnv } from './env-loader.mjs';
 import { createLocalDesktopPreviewProvider } from './runtime-gateway/local-desktop-preview-provider.mjs';
 import { createGoalAcceptanceReportWriter } from './goal-acceptance-report-writer.mjs';
@@ -42,8 +39,6 @@ import { createDesktopHostVisualReview } from './runtime-gateway/desktop-host-vi
 import { createGoalVisualCompletionHandoff } from './goal-visual-completion-handoff.mjs';
 import { createDesktopPreviewArtifactStore } from './runtime-gateway/desktop-preview-artifacts.mjs';
 import { registerDesktopPreviewService, unregisterDesktopPreviewService } from './runtime-gateway/desktop-preview-service.mjs';
-import { readProjectIndex } from './project-index.mjs';
-import { createSessionStore, resolveLocalAccessLevel } from './session-store.mjs';
 import { createTaskOverviewBroadcastScheduler } from './task-overview-broadcast.mjs';
 import { createLocalToolHost } from './runtime-gateway/local-tool-host.mjs';
 import { setupRemoteAccess,readRemoteAccessSummary } from './runtime-gateway/setup-remote-access.mjs';
@@ -63,13 +58,7 @@ import {
 } from './startup-os-permissions.mjs';
 import { createFullDiskAccessDragFloatController } from './full-disk-access-drag-float.mjs';
 import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
-import { createSkillStore } from './skill-store.mjs';
-import { createSkillHubApiClient } from './skillhub-api-client.mjs';
-import { createQoderApiClient, createQoderMarketplaceService } from './qoder-marketplace-service.mjs';
-import { createSkillHubVerifiedInstaller } from './skillhub-verified-installer.mjs';
-import { createSkillHubMarketplaceService } from './skillhub-marketplace-service.mjs';
 import { createShellEnvSnapshot } from './runtime-gateway/shell-env-snapshot.mjs';
-import { createSettingsStore } from './settings-store.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
 import { collectUsageStats } from './usage-stats.mjs';
@@ -78,13 +67,11 @@ import { collectUsageDaily } from './usage-daily.mjs';
 import { collectUsageDay } from './usage-day.mjs';
 import { createHostRestarter } from './host-restart.mjs';
 import { createHostRestartApplicationService } from './host-restart-application-service.mjs';
-import { createPendingTaskApplicationService } from './pending-task-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
 import { createTrayController } from './tray-controller.mjs';
 import { createTrayPopoverController } from './tray-popover-window.mjs';
 import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
 import { createTrayIpcRegistrations } from './ipc/register-tray-ipc.mjs';
-import { clearPendingTask, peekPendingTask, readAndClearPendingTask, writePendingTask } from './pending-task-store.mjs';
 import {
   buildAnthropicToolsFromModelProjection,
   buildOpenAIToolsFromModelProjection,
@@ -93,10 +80,8 @@ import {
 import {
   createAutomationStore,
   createGoalPlanStore,
-  exportBundle,
   getDataHome,
   goalPlanIsSelfDriven,
-  importBundle,
   migrateFromLegacy,
   applyStartupApprovalRecovery,
   createApprovalStore,
@@ -208,15 +193,9 @@ import { createWorkspaceIpcRegistrations } from './ipc/register-workspace-ipc.mj
 import { registerDesktopProjectAgent } from './project-agent/project-agent-host.mjs';
 import { createSettingsIpcRegistrations } from './ipc/register-settings-ipc.mjs';
 import { createSkillsIpcRegistrations } from './ipc/register-skills-ipc.mjs';
-import { createSkillMarketplaceService } from './skill-marketplace-service.mjs';
-import { createSkillInstallTargetDirectory } from './skill-install-target.mjs';
 import { registerIpcOwners } from './ipc/register-all.mjs';
 import { createRemoteAccessIpcRegistrations } from './ipc/register-remote-access-ipc.mjs';
 import { createTrustedWindowRegistry } from './ipc/trusted-window-registry.mjs';
-import {
-  createPermissionGrantService,
-  createSettingsApplicationService,
-} from './settings-application-service.mjs';
 import { createBrowserCoreApplicationService } from './browser-core-application-service.mjs';
 import { createBrowserFdaDragApplicationService } from './browser-fda-drag-application-service.mjs';
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
@@ -227,8 +206,7 @@ import {
   projectConversationWindowPage,
 } from './conversation-read-projection.mjs';
 import { createConversationSessionApplicationService } from './conversation-session-application-service.mjs';
-import { createFileAccessApplicationService } from './file-access-application-service.mjs';
-import { readBoundedDirectoryEntries } from './workspace-file-search.mjs';
+import { createFileAccessApplicationService, readBoundedDirectoryEntries } from './file-access-application-service.mjs';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
 import { createBotDocumentSources } from './bot-document-sources.mjs';
 import { createDocumentPreviewAccess } from './document-preview-access.mjs';
@@ -239,7 +217,6 @@ import { createOpenPathApplicationService } from './open-path-application-servic
 import { createEditorLaunchService } from './editor-launch-service.mjs';
 import { createEditorPreferenceService } from './editor-preference-service.mjs';
 import { planMacAppIconRead } from './mac-app-icon.mjs';
-import { createWorkspaceApplicationService } from './workspace-application-service.mjs';
 
 if (silentElectronTest) hideElectronTestDock(app);
 import {
@@ -336,39 +313,63 @@ function readyWindows() {
 let peerCoreStartupPending = true;
 let coreStartupBlock = null;
 let peerCoreDisposing = false;
-const settingsStore = createSettingsStore({
-  onChange: (partial) => {
-    if (partial?.shortcuts && app.isReady()) rebuildAppMenu();
-    if (partial && Object.hasOwn(partial, 'projectAgent') && classicCoreBridge.isAvailable()) {
-      void syncProjectBotHostConfig();
-    }
+const LOCAL_ACCESS_LEVELS = new Set([
+  'ask_before_local',
+  'session_local',
+  'restricted_local',
+  'full_local',
+]);
+function resolveLocalAccessLevel(value) {
+  return typeof value === 'string' && LOCAL_ACCESS_LEVELS.has(value) ? value : 'ask_before_local';
+}
+
+let cachedSession = {
+  sessionId: 'local-pending',
+  status: 'cloud_only',
+  accessLevel: 'ask_before_local',
+  capabilityCount: 0,
+  pendingReviewCount: 0,
+  locale: 'zh-CN',
+  workspaceLabel: path.basename(resourcesRoot),
+};
+
+// Thin read-only memory adapters backed exclusively by Rust Peer Core RPC & push notifications.
+// Zero direct disk reads/writes/locks in Electron main (ADR 165 Wave 2A).
+const settingsStore = {
+  getAll: () => classicCoreBridge.getCachedSettings(),
+  getRuntimePolicy: () => {
+    const s = classicCoreBridge.getCachedSettings();
+    return {
+      projectAgent: s?.projectAgent && typeof s.projectAgent === 'object' ? s.projectAgent : {},
+      ...(s?.modelRouting && typeof s.modelRouting === 'object' ? { modelRouting: s.modelRouting } : {}),
+    };
   },
-});
-const initialSettings = settingsStore.getAll();
+  merge: (partial) => classicCoreBridge.updateSettings(partial),
+};
 
-const capabilityRegistry = createCapabilityRegistry({ workspaceRoot: resourcesRoot });
-const sessionStore = createSessionStore({
-  workspaceRoot: resourcesRoot,
-  userDataPath: dataHome,
-  listCapabilities: capabilityRegistry.listCapabilities,
-  preferredLocale: initialSettings.locale ?? process.env.PEER_AGENT_LOCALE,
-  preferredAccessLevel: initialSettings.localAccessLevel,
-});
+const sessionStore = {
+  getSession: () => ({
+    ...cachedSession,
+    locale: classicCoreBridge.getSettingsSyncMirror().locale || cachedSession.locale || 'zh-CN',
+    accessLevel: resolveLocalAccessLevel(
+      classicCoreBridge.getCachedSettings()?.localAccessLevel ?? cachedSession.accessLevel,
+    ),
+  }),
+  setLocale: (locale) => {
+    cachedSession = { ...cachedSession, locale };
+  },
+  setAccessLevel: (level) => {
+    const resolved = resolveLocalAccessLevel(level);
+    cachedSession = { ...cachedSession, accessLevel: resolved };
+    return resolved;
+  },
+};
 
-// SkillStore must exist before createLlmChatService so chat-time tool projection
-// can read enabled skills. Marketplace services remain lazy in startLocalRuntime.
 const disableLocalSkill = process.env.PEER_AGENT_DISABLE_LOCAL_SKILL === '1';
 const skillSourceRoots = [path.join(os.homedir(), '.agents', 'skills')];
-let skillStore = disableLocalSkill
-  ? null
-  : createSkillStore({
-      userDataPath: dataHome,
-      sourceRoots: skillSourceRoots,
-      workspacePath: initialSettings.activeWorkspace || null,
-    });
-let skillMarketplaceService;
-let skillHubMarketplaceService;
-let qoderMarketplaceService;
+const builtinMarketplaceCatalogRoot = isPackaged
+  ? path.join(process.resourcesPath, 'marketplace')
+  : path.join(workspaceRoot, 'marketplace', 'dist');
 
 // Read-only mirror populated from Rust Peer Core (`classic.llm.providers.*` and
 // `llm.providers.changed`). Electron main never reads or locks the config file.
@@ -468,6 +469,18 @@ const classicCoreBridge = createClassicCoreBridge({
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
   onProjectBotConversationChanged: (payload) => notifyProjectBotConversationChanged(payload),
   onLlmProvidersChanged: () => projectAgentDirectory?.notifyModelsChanged?.(),
+  onSettingsChanged: ({ partial, settings }) => {
+    if (partial && Object.prototype.hasOwnProperty.call(partial, 'appearance')) {
+      setDockIcon(settings?.appearance);
+    }
+    if ((partial?.shortcuts || partial?.locale) && app.isReady()) {
+      rebuildAppMenu();
+    }
+    if (partial && Object.prototype.hasOwnProperty.call(partial, 'projectAgent') && classicCoreBridge.isAvailable()) {
+      void syncProjectBotHostConfig();
+    }
+    projectAgentDirectory?.notifySettingsChanged?.();
+  },
   openExternal: (url) => shell.openExternal(url),
   writeClipboard: (text) => clipboard.writeText(text),
   sendOAuthEvent: (sender, channel, payload) => {
@@ -649,11 +662,6 @@ let taskNotificationBroker = null;
 let projectAgentNotifier = null;
 let viewingBotWorkspaceId = null;
 let lastViewedBotWorkspaceId = null;
-const skillInstallTargets = createSkillInstallTargetDirectory({
-  dataHome,
-  getSettings: () => settingsStore.getAll(),
-  getViewingBotId: () => lastViewedBotWorkspaceId,
-});
 let projectAgentDirectory = {
   listItems: () => [],
   botName: () => '',
@@ -1286,16 +1294,7 @@ function finalizeClassicGoalTurnOutcome(outcomePromise, {
 
 
 function buildRuntimeProjection() {
-  const session = sessionStore.getSession();
-  const baseCapabilities = capabilityRegistry.refreshCapabilities();
-  return {
-    projectionId: session.sessionId,
-    sessionId: session.sessionId,
-    accessLevel: session.accessLevel,
-    capabilities: baseCapabilities,
-    skills: skillStore?.listSkills() ?? [],
-    createdAt: new Date().toISOString(),
-  };
+  return classicCoreBridge.getRuntimeProjection({ resourcesRoot, workspaceRoot });
 }
 
 function getRendererIndexPath() {
@@ -1320,86 +1319,109 @@ function loadRendererWindow(targetWindow) {
 
 const shortcutService = createShortcutService({ settingsStore });
 
-const settingsApplicationService = createSettingsApplicationService({
-  getSettings: () => settingsStore.getAll(),
-  mergeSettings: (partial) => settingsStore.merge(partial),
-  applyAppearance: setDockIcon,
-  normalizeSystemInstructions,
-  recordInstructionBaseline,
-  resolveLocalAccessLevel,
-  setSessionAccessLevel: (accessLevel) => sessionStore.setAccessLevel(accessLevel),
-  setRuntimeAccessLevel: (accessLevel) => {
-    void classicCoreBridge.setLocalAccessLevel(accessLevel);
+const settingsApplicationService = Object.freeze({
+  get: () => classicCoreBridge.getSettings(),
+  getSyncMirror: () => classicCoreBridge.getSettingsSyncMirror(),
+  async update(partial) {
+    const before = classicCoreBridge.getCachedSettings();
+    const next = await classicCoreBridge.updateSettings(partial);
+    if (
+      partial && typeof partial === 'object' && !Array.isArray(partial)
+      && Object.prototype.hasOwnProperty.call(partial, 'systemInstructions')
+      && normalizeSystemInstructions(before.systemInstructions) !== normalizeSystemInstructions(next.systemInstructions)
+    ) {
+      recordInstructionBaseline(next.systemInstructions);
+    }
+    return next;
   },
-  chooseExportDirectory: async () => {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
-      title: '选择导出目录',
-      properties: ['openDirectory', 'createDirectory'],
-    });
-    return canceled ? null : (filePaths?.[0] ?? null);
-  },
-  chooseImportDirectory: async () => {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
-      title: '选择要导入的配置目录',
-      properties: ['openDirectory'],
-    });
-    return canceled ? null : (filePaths?.[0] ?? null);
-  },
-  exportBundle: (targetDirectory) => exportBundle(targetDirectory),
-  importBundle: (sourceDirectory) => importBundle(sourceDirectory),
-  diagnostics: () => ({
-    dataHome,
+  getDeveloperSettings: () => classicCoreBridge.getDeveloperSettings(),
+  updateDeveloperSettings: (partial) => classicCoreBridge.updateDeveloperSettings(partial),
+  resetDeveloperSettings: () => classicCoreBridge.resetDeveloperSettings(),
+  diagnostics: () => classicCoreBridge.getDeveloperDiagnostics({
     isDev,
     isPackaged,
     resourcesRoot,
     workspaceRoot,
     loadedEnvKeys,
-    classicCore: {
-      enabled: true,
-      daemonEnabled: isPeerCoreDaemonEnabled(),
-      active: classicCoreBridge.isAvailable(),
-      projectBotHostActive: classicCoreBridge.isProjectBotHostActive(),
-      engine: 'rust',
-      transport: peerCoreClient?.status?.()?.transport ?? null,
-      endpoint: peerCoreClient?.status?.()?.endpoint ?? null,
-      status: peerCoreClient?.status?.() ?? null,
-    },
   }),
-  setSessionLocale: (locale) => sessionStore.setLocale(locale),
-  rebuildAppMenu: () => rebuildAppMenu(),
-  getSession: () => sessionStore.getSession(),
+  async exportSettings() {
+    const { canceled, filePaths } = await dialog.showOpenDialog({
+      title: '选择导出目录',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    const targetDirectory = canceled ? null : (filePaths?.[0] ?? null);
+    if (!targetDirectory) return { canceled: true, exported: [] };
+    return classicCoreBridge.exportSettings(targetDirectory);
+  },
+  async importSettings() {
+    const { canceled, filePaths } = await dialog.showOpenDialog({
+      title: '选择要导入的配置目录',
+      properties: ['openDirectory'],
+    });
+    const sourceDirectory = canceled ? null : (filePaths?.[0] ?? null);
+    if (!sourceDirectory) return { canceled: true, imported: [] };
+    return classicCoreBridge.importSettings(sourceDirectory);
+  },
+  async updateLocale(payload) {
+    const session = await classicCoreBridge.setLocale({
+      locale: payload?.locale,
+      resourcesRoot,
+      workspaceRoot,
+    });
+    if (session && typeof session === 'object') cachedSession = session;
+    rebuildAppMenu();
+    return session;
+  },
 });
 
-const permissionGrantService = createPermissionGrantService({
-  createId: () => randomUUID(),
-  now: () => new Date(),
-  resolveGrant: (toolCallId, grant) => classicCoreBridge.resolvePermissionGrant(toolCallId, grant),
+const modelRoutingApplicationService = Object.freeze({
+  get: () => classicCoreBridge.modelRoutingGet(),
+  update: (partial) => classicCoreBridge.modelRoutingUpdate(partial),
+  preview: () => classicCoreBridge.modelRoutingPreview(),
+});
+
+const permissionGrantService = Object.freeze({
+  approve(payload) {
+    const grant = {
+      grantId: randomUUID(),
+      toolCallId: payload.toolCallId,
+      granted: true,
+      duration: payload.duration || 'once',
+      scope: payload.scope || 'client_session',
+      decidedAt: new Date().toISOString(),
+    };
+    classicCoreBridge.resolvePermissionGrant(payload.toolCallId, grant);
+    return grant;
+  },
+  deny(payload) {
+    const grant = {
+      grantId: randomUUID(),
+      toolCallId: payload.toolCallId,
+      granted: false,
+      duration: 'denied',
+      scope: payload.scope || 'client_session',
+      decidedAt: new Date().toISOString(),
+    };
+    classicCoreBridge.resolvePermissionGrant(payload.toolCallId, grant);
+    return grant;
+  },
 });
 
 const hostRestarter = createHostRestarter({ workspaceRoot });
 const hostRestartApplicationService = createHostRestartApplicationService({
   workspaceRoot,
   restartHost: (options) => hostRestarter.restartHost(options),
-  writePendingTask: (task) => writePendingTask(task),
+  writePendingTask: (task) => classicCoreBridge.pendingTaskWrite(task, workspaceRoot),
   reportPendingTaskError: (error) => {
     console.error('[pending-task] failed to persist before restart:', error);
   },
 });
 
-const pendingTaskApplicationService = createPendingTaskApplicationService({
-  workspaceRoot,
-  writePendingTask: (task) => writePendingTask(task),
-  consumePendingTask: () => readAndClearPendingTask(),
-  peekPendingTask: () => peekPendingTask(),
-  clearPendingTask: () => clearPendingTask(),
-  reportWorkspaceMismatch: (recordWorkspace, currentWorkspace) => {
-    console.warn(
-      '[pending-task] workspace mismatch, discarding:',
-      recordWorkspace,
-      '!=',
-      currentWorkspace,
-    );
-  },
+const pendingTaskApplicationService = Object.freeze({
+  write: (task = {}) => classicCoreBridge.pendingTaskWrite(task, workspaceRoot),
+  consume: () => classicCoreBridge.pendingTaskConsume(workspaceRoot),
+  peek: () => classicCoreBridge.pendingTaskPeek(workspaceRoot),
+  clear: () => classicCoreBridge.pendingTaskClear(),
 });
 
 const providerConfigurationApplicationService = Object.freeze({
@@ -1755,22 +1777,38 @@ const openPathApplicationService = createOpenPathApplicationService({
     }),
 });
 
-const workspaceApplicationService = createWorkspaceApplicationService({
-  getSettings: () => settingsStore.getAll(),
-  mergeSettings: (patch) => settingsStore.merge(patch),
-  pathExists: (candidate) => existsSync(candidate),
-  basename: (candidate) => path.basename(candidate),
-  getDefaultWorkspacePath: () => path.join(app.getPath('home'), 'PeerAgent'),
-  chooseDirectory: async (sender) => {
-    const { canceled, filePaths } = await dialog.showOpenDialog(
-      BrowserWindow.fromWebContents(sender),
-      { title: '选择项目目录', properties: ['openDirectory'] },
-    );
-    return canceled ? null : (filePaths?.[0] ?? null);
+async function chooseWorkspaceDirectory(sender) {
+  const { canceled, filePaths } = await dialog.showOpenDialog(
+    BrowserWindow.fromWebContents(sender),
+    { title: '选择项目目录', properties: ['openDirectory'] },
+  );
+  return canceled ? null : (filePaths?.[0] ?? null);
+}
+
+const workspaceApplicationService = Object.freeze({
+  listWorkspaces: () => classicCoreBridge.workspaceList(),
+  ensureDefaultWorkspace: () => classicCoreBridge.workspaceEnsureDefault(),
+  previewDefaultWorkspace: () => classicCoreBridge.workspacePreviewDefault(path.join(app.getPath('home'), 'PeerAgent')),
+  async addWorkspace(sender, payload = {}) {
+    const dir = typeof payload?.path === 'string' && payload.path.trim()
+      ? payload.path.trim()
+      : await chooseWorkspaceDirectory(sender);
+    if (!dir) return null;
+    return classicCoreBridge.workspaceAdd(dir);
   },
-  setChatWorkspacePath: () => {},
-  setSkillWorkspacePath: (candidate) => skillStore?.setWorkspacePath?.(candidate),
-  readProjectIndex: (options) => readProjectIndex(options),
+  setActiveWorkspace: (workspacePath) => classicCoreBridge.workspaceSetActive(workspacePath),
+  removeWorkspace: (workspacePath) => classicCoreBridge.workspaceRemove(workspacePath),
+  updateWorkspace: (payload) => classicCoreBridge.workspaceUpdate(payload),
+  async addLinkedFolder(sender, payload = {}) {
+    const folderPath = typeof payload?.folderPath === 'string' && payload.folderPath.trim()
+      ? payload.folderPath.trim()
+      : await chooseWorkspaceDirectory(sender);
+    return classicCoreBridge.workspaceAddLinkedFolder({ ...payload, folderPath });
+  },
+  removeLinkedFolder: (payload) => classicCoreBridge.workspaceRemoveLinkedFolder(payload),
+  setPrimaryFolder: (payload) => classicCoreBridge.workspaceSetPrimary(payload),
+  getWorkspaceInfo: (workspacePath) => classicCoreBridge.workspaceInfo(workspacePath),
+  searchFiles: (payload) => classicCoreBridge.workspaceSearchFiles(payload),
 });
 
 const isProtectedDocumentPath = createDocumentPathPolicy({ dataHome });
@@ -1809,6 +1847,7 @@ const fileAccessApplicationService = createFileAccessApplicationService({
   watchDirectory: (candidate, options, onChange) => fsWatch(candidate, options, onChange),
   executeGit: (cwd, args, options) =>
     execFileAsync('git', ['-C', cwd, ...args], options),
+  searchWorkspaceFiles: (payload) => classicCoreBridge.workspaceSearchFiles(payload),
 });
 
 const interactiveResultsApplication = createDesktopInteractiveApplication({ getRole: sender => trustedWindowRegistry.getRole(sender),
@@ -2045,12 +2084,14 @@ const goalApplicationService = createGoalApplicationService({
 });
 
 function registerDesktopIpcHost() {
-  const inputPrediction = createDesktopInputPrediction({ getSettings: () => settingsStore.getAll(),
-    listModels: () => classicCoreBridge.getCachedLlmProviders(),
-    inferLlm: (params) => classicCoreBridge.inferLlm(params),
-    conversationStore,
-    getProjectAgent: () => projectAgentDirectory, trustedWindows: trustedWindowRegistry,
-    isBusy: id => chatStreamApplicationService.listActive().conversationIds.includes(id) });
+  const inputPrediction = Object.freeze({
+    request: (request, ownerId) => classicCoreBridge.inputPredictionRequest(request, ownerId),
+    cancel: (reference, ownerId) => classicCoreBridge.inputPredictionCancel(reference, ownerId),
+    cancelOwner: (ownerId) => classicCoreBridge.inputPredictionCancelOwner(ownerId),
+    validate: (reference, ownerId) => classicCoreBridge.inputPredictionValidate(reference, ownerId),
+    status: (ownerId) => classicCoreBridge.inputPredictionStatus(ownerId),
+    dispose: () => {},
+  });
   const productLinkService = createProductLinkService({
     openExternal: (url) => shell.openExternal(url),
   });
@@ -2059,7 +2100,7 @@ function registerDesktopIpcHost() {
   registrations: [
     ...createTrayIpcRegistrations({ bridge: trayBridge }),
     ...createBotBusIpcRegistrations({ getClient: () => peerCoreClient }),
-    ...createInputPredictionIpcRegistrations({ prediction: inputPrediction }),
+    ...createInputPredictionIpcRegistrations({ prediction: inputPrediction, trustedWindows: trustedWindowRegistry }),
     ...createDesktopIpcRegistrations({
     about: {
       openLink: (kind) => productLinkService.open(kind),
@@ -2071,21 +2112,19 @@ function registerDesktopIpcHost() {
     },
     shortcuts: { ...shortcutService, setRecording: setShortcutRecording },
     bootstrap: {
-      getBootstrap: async () => ({
-        session: sessionStore.getSession(),
-        capabilities: capabilityRegistry.refreshCapabilities(),
-        // 冷启动：monorepo git 项目索引不阻塞 bootstrap；projects:list 仍可按需同步读取。
-        projects: [],
-        activeProjectId: 'workspace-root',
-        availableLocales,
-        llmProviders: classicCoreBridge.isAvailable()
-          ? await classicCoreBridge.listLlmProviders()
-          : classicCoreBridge.getCachedLlmProviders(),
-      }),
-      getSession: () => sessionStore.getSession(),
-      listCapabilities: () => capabilityRegistry.refreshCapabilities(),
-      listProjects: () => readProjectIndex({ workspaceRoot: resourcesRoot }),
-      getRuntimeProjection: () => buildRuntimeProjection(),
+      getBootstrap: async () => {
+        const result = await classicCoreBridge.getBootstrap({ resourcesRoot, workspaceRoot });
+        if (result?.session && typeof result.session === 'object') cachedSession = result.session;
+        return result;
+      },
+      getSession: async () => {
+        const sess = await classicCoreBridge.getSession({ resourcesRoot, workspaceRoot });
+        if (sess && typeof sess === 'object') cachedSession = sess;
+        return sess;
+      },
+      listCapabilities: () => classicCoreBridge.listCapabilities({ resourcesRoot }),
+      listProjects: () => classicCoreBridge.projectsList({ workspaceRoot: resourcesRoot }),
+      getRuntimeProjection: () => classicCoreBridge.getRuntimeProjection({ resourcesRoot, workspaceRoot }),
     },
     updater: {
       getStatus: () => getUpdaterStatus(),
@@ -2098,13 +2137,13 @@ function registerDesktopIpcHost() {
         },
       }),
       openReleasePage: () => openReleasePage(),
-      setChannel: (preference) => {
+      setChannel: async (preference) => {
         // settings 是通道偏好的权限真相，先写回再切换运行时配置。
         const pref =
           preference === 'beta' || preference === 'stable' || preference === 'auto'
             ? preference
             : 'auto';
-        settingsStore.merge({ updateChannel: pref });
+        await classicCoreBridge.updateSettings({ updateChannel: pref });
         const status = setChannelPreference(pref);
         // 切换通道后用新通道重新检查一次（事件会经 updater:event 广播给渲染层）。
         void checkForUpdates();
@@ -2114,8 +2153,8 @@ function registerDesktopIpcHost() {
     }),
     ...createSettingsIpcRegistrations({
       settings: settingsApplicationService,
-      listRoutingRuntimes: () => readRoutingRuntimeDirectory(classicCoreBridge),
-      permissions: permissionGrantService, listProviders: () => classicCoreBridge.getCachedLlmProviders(),
+      modelRouting: modelRoutingApplicationService,
+      permissions: permissionGrantService,
     }),
     ...createHostIpcRegistrations({
       os: {
@@ -2151,8 +2190,8 @@ function registerDesktopIpcHost() {
     }),
     ...createChatIpcRegistrations({
       chat: {
-        send: (...args) => { inputPrediction.preempt(); return handleChatSend(...args); },
-        startTask: (...args) => { inputPrediction.preempt(); return handleChatStartTask(...args); },
+        send: (...args) => handleChatSend(...args),
+        startTask: (...args) => handleChatStartTask(...args),
         abort: (payload) => chatStreamApplicationService.abort(payload),
         reattach: (payload) => chatStreamApplicationService.reattach(payload),
         listActive: () => chatStreamApplicationService.listActive(),
@@ -2307,15 +2346,6 @@ function registerDesktopIpcHost() {
       },
       runtime: {
         ...classicCoreBridge,
-        runtimeInstancesProbe: async (params) => {
-          try {
-            const observations = await classicCoreBridge.runtimeInstancesProbe(params);
-            return recordRoutingRuntimeProbes(classicCoreBridge, observations);
-          } catch (error) {
-            markRoutingProbeFailure(classicCoreBridge, params);
-            throw error;
-          }
-        },
       },
       usage: {
         snapshot: classicCoreBridge.usageGetSnapshot,
@@ -2388,145 +2418,64 @@ function registerDesktopIpcHost() {
     }),
     ...createSkillsIpcRegistrations({
       skills: {
-        listInstallTargets: skillInstallTargets.list,
+        listInstallTargets: () => classicCoreBridge.listSkillInstallTargets({ viewingBotId: lastViewedBotWorkspaceId }),
         list: (workspacePaths) => {
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            return classicCoreBridge.listSkills(workspacePaths, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-          }
-          return skillStore?.listSkills(workspacePaths) ?? [];
+          if (disableLocalSkill) return [];
+          return classicCoreBridge.listSkills(workspacePaths);
         },
         getDetail: (skillId, workspacePath) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            return classicCoreBridge.getSkillDetail(skillId, workspacePath, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-          }
-          return skillStore.getSkillDetail(skillId, workspacePath);
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.getSkillDetail(skillId, workspacePath);
         },
         refresh: (workspacePaths) => {
-          skillStore?.refresh();
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            return classicCoreBridge.listSkills(workspacePaths, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-          }
-          return skillStore?.listSkills(workspacePaths) ?? [];
+          if (disableLocalSkill) return [];
+          return classicCoreBridge.refreshSkills(workspacePaths);
         },
         upload: (zipBase64) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          return skillStore.installSkillFromZip(Buffer.from(zipBase64, 'base64'));
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.uploadSkillZip({ zipBase64 });
         },
-        saveFromPrompt: async (request) => {
-          if (disableLocalSkill || !classicCoreBridge.isAvailable()) {
-            throw new Error('skill_store_not_available');
-          }
-          const result = await classicCoreBridge.saveSkillFromPrompt(request);
-          if (result.ok) skillStore?.refresh();
-          return result;
+        saveFromPrompt: (request) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.saveSkillFromPrompt(request);
         },
-        enable: async (skillId, workspacePath) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            const updated = await classicCoreBridge.enableSkill(skillId, workspacePath, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-            skillStore?.refresh?.();
-            return updated;
-          }
-          return skillStore.enableSkill(skillId, workspacePath);
+        enable: (skillId, workspacePath) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.enableSkill(skillId, workspacePath);
         },
-        disable: async (skillId, workspacePath) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            const updated = await classicCoreBridge.disableSkill(skillId, workspacePath, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-            skillStore?.refresh?.();
-            return updated;
-          }
-          return skillStore.disableSkill(skillId, workspacePath);
+        disable: (skillId, workspacePath) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.disableSkill(skillId, workspacePath);
         },
         listAvailable: () => {
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            return classicCoreBridge.listAvailableSkills({ sourceRoots: skillSourceRoots });
-          }
-          return skillStore?.listAvailableSkills() ?? [];
+          if (disableLocalSkill) return [];
+          return classicCoreBridge.listAvailableSkills({ sourceRoots: skillSourceRoots });
         },
-        link: async (skillId) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            const result = await classicCoreBridge.linkSkill(skillId, { sourceRoots: skillSourceRoots });
-            skillStore?.refresh?.();
-            return result;
-          }
-          return skillStore.linkSkill(skillId);
+        link: (skillId) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.linkSkill(skillId, { sourceRoots: skillSourceRoots });
         },
-        unlink: async (skillId) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            const result = await classicCoreBridge.unlinkSkill(skillId);
-            skillStore?.refresh?.();
-            return result;
-          }
-          return skillStore.unlinkSkill(skillId);
+        unlink: (skillId) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.unlinkSkill(skillId);
         },
-        uninstall: async (skillId, workspacePath) => {
-          if (!skillStore) throw new Error('skill_store_not_available');
-          if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
-            const result = await classicCoreBridge.uninstallSkill(skillId, workspacePath, {
-              activeWorkspace: settingsStore.getAll().activeWorkspace || null,
-            });
-            skillStore?.refresh?.();
-            return result;
-          }
-          return skillStore.uninstallSkill(skillId, workspacePath);
+        uninstall: (skillId, workspacePath) => {
+          if (disableLocalSkill) throw new Error('skill_store_not_available');
+          return classicCoreBridge.uninstallSkill(skillId, workspacePath);
         },
-        marketplaceList: () => skillMarketplaceService?.list() ?? { schemaVersion: 1, catalogId: 'peer-agent', generatedAt: '', entries: [] },
-        marketplaceGetDetail: (catalogId) => skillMarketplaceService?.getDetail(catalogId) ?? null,
-        marketplaceInstall: (catalogId) => {
-          if (!skillMarketplaceService) return { ok: false, error: 'skill_marketplace_not_available' };
-          return skillMarketplaceService.install(catalogId);
-        },
-        skillHubQuery: (query) => {
-          if (!skillHubMarketplaceService) throw new Error('skillhub_marketplace_not_available');
-          return skillHubMarketplaceService.query(query);
-        },
-        skillHubGetDetail: (identity) => {
-          if (!skillHubMarketplaceService) throw new Error('skillhub_marketplace_not_available');
-          return skillHubMarketplaceService.getDetail(identity);
-        },
-        skillHubGetStatus: () => skillHubMarketplaceService?.getStatus() ?? { status: 'idle', nextPage: 1, total: 0, indexed: 0, updatedAt: null, error: null },
-        skillHubSync: (options) => {
-          if (!skillHubMarketplaceService) throw new Error('skillhub_marketplace_not_available');
-          return skillHubMarketplaceService.sync(options);
-        },
-        skillHubInstall: (identity) => {
-          if (!skillHubMarketplaceService) throw new Error('skillhub_marketplace_not_available');
-          return skillHubMarketplaceService.install(identity);
-        },
-        skillHubListCategories: () => {
-          if (!skillHubMarketplaceService) throw new Error('skillhub_marketplace_not_available');
-          return skillHubMarketplaceService.listCategories();
-        },
-        qoderQuery: (query) => {
-          if (!qoderMarketplaceService) throw new Error('qoder_marketplace_not_available');
-          return qoderMarketplaceService.query(query);
-        },
-        qoderGetDetail: (identity) => {
-          if (!qoderMarketplaceService) throw new Error('qoder_marketplace_not_available');
-          return qoderMarketplaceService.getSkillDetailWithReadme(identity);
-        },
-        qoderInstall: (identity) => {
-          if (!qoderMarketplaceService) throw new Error('qoder_marketplace_not_available');
-          return qoderMarketplaceService.install(identity);
-        },
-        qoderListTaxonomies: () => {
-          if (!qoderMarketplaceService) throw new Error('qoder_marketplace_not_available');
-          return qoderMarketplaceService.listTaxonomies();
-        },
+        marketplaceList: () => classicCoreBridge.marketplaceList({ catalogRoot: builtinMarketplaceCatalogRoot }),
+        marketplaceGetDetail: (catalogId) => classicCoreBridge.marketplaceGetDetail(catalogId, { catalogRoot: builtinMarketplaceCatalogRoot }),
+        marketplaceInstall: (catalogId) => classicCoreBridge.marketplaceInstall(catalogId, { catalogRoot: builtinMarketplaceCatalogRoot }),
+        skillHubQuery: (query) => classicCoreBridge.skillHubQuery(query),
+        skillHubGetDetail: (identity) => classicCoreBridge.skillHubGetDetail(identity),
+        skillHubGetStatus: () => classicCoreBridge.skillHubGetStatus(),
+        skillHubSync: (options) => classicCoreBridge.skillHubSync(options),
+        skillHubInstall: (identity) => classicCoreBridge.skillHubInstall(identity),
+        skillHubListCategories: () => classicCoreBridge.skillHubListCategories(),
+        qoderQuery: (query) => classicCoreBridge.qoderQuery(query),
+        qoderGetDetail: (identity) => classicCoreBridge.qoderGetDetail(identity),
+        qoderInstall: (identity) => classicCoreBridge.qoderInstall(identity),
+        qoderListTaxonomies: () => classicCoreBridge.qoderListTaxonomies(),
       },
     }),
     ...createPendingTaskIpcRegistrations({
@@ -3568,7 +3517,6 @@ async function handleChatContextRestored(
   try {
     const { modelProjection } = createRuntimeToolProjection({
       mcpRegistry: mcpRegistrySnapshot,
-      skillStore,
       projectionOptions: { mode },
     });
     tools = provider?.provider === 'anthropic'
@@ -3726,31 +3674,6 @@ async function startRecoveryAndAppearance() {
 
 function startLocalRuntime() {
   const userDataPath = dataHome;
-  // skillStore 已在模块初始化阶段创建（供 chat tool projection 使用）。
-  // 这里只挂 marketplace，并把当前 workspace 再同步一次。
-  skillStore?.setWorkspacePath?.(settingsStore.getAll().activeWorkspace || null);
-  skillMarketplaceService = createSkillMarketplaceService({
-    catalogRoot: isPackaged ? path.join(process.resourcesPath, 'marketplace') : path.join(workspaceRoot, 'marketplace', 'dist'),
-    installSkillFromZip: (zipBuffer) => skillStore.installSkillFromZip(zipBuffer),
-  });
-  const skillHubApiClient = createSkillHubApiClient();
-  const skillHubInstaller = createSkillHubVerifiedInstaller({
-    apiClient: skillHubApiClient,
-    prepareSkillFromZip: (zipBuffer, options) => skillStore.prepareSkillFromZip(zipBuffer, options),
-    targetDirectory: skillInstallTargets,
-  });
-  // SkillHub 与 Qoder 一样走远程列表查询：搜索、分类、分页、排序都打官方接口。
-  skillHubMarketplaceService = createSkillHubMarketplaceService({
-    installer: skillHubInstaller,
-    apiClient: skillHubApiClient,
-  });
-  // Qoder 市场：qoder.com apphub 支持服务端搜索 + 分页，无需本地索引同步。
-  qoderMarketplaceService = createQoderMarketplaceService({
-    apiClient: createQoderApiClient(),
-    prepareSkillFromZip: (zipBuffer, options) => skillStore.prepareSkillFromZip(zipBuffer, options),
-    targetDirectory: skillInstallTargets,
-  });
-
   localToolHost = createLocalToolHost({
     workspaceRoot: resourcesRoot,
     userDataPath,
@@ -3769,13 +3692,13 @@ function startLocalRuntime() {
       ? current
       : null;
     if (!seeded?.gatewayOrigin && process.env.PEER_GATEWAY_ORIGIN) {
-      settingsStore.merge({
+      void classicCoreBridge.updateSettings({
         remoteAccess: {
           enabled: true,
           gatewayOrigin: process.env.PEER_GATEWAY_ORIGIN,
           workspaceId: process.env.PEER_REMOTE_WORKSPACE || 'default',
         },
-      });
+      }).catch(() => {});
       console.log('[remote] seeded settings from environment');
     }
     remoteAccess = createRemoteAccessController({
@@ -3896,7 +3819,7 @@ async function startDesktopAffordances() {
     const shortcuts = settingsStore.getAll().shortcuts;
     if (shortcuts && typeof shortcuts === 'object' && shortcuts.appshot) {
       const { appshot: _removed, ...rest } = shortcuts;
-      settingsStore.merge({ shortcuts: rest });
+      void classicCoreBridge.updateSettings({ shortcuts: rest }).catch(() => {});
     }
   } catch (err) {
     console.warn('[appshot] failed to clear persisted appshot shortcut:', err?.message ?? err);
@@ -4026,7 +3949,11 @@ async function startPeerCoreBridge() {
   try {
     const initialized = await client.start();
     const clientStatus = client.status();
-    const initialAccessLevel = resolveLocalAccessLevel(settingsStore.getAll());
+    await classicCoreBridge.warmSettingsCache();
+    const warmedSession = await classicCoreBridge.getSession({ resourcesRoot, workspaceRoot }).catch(() => null);
+    if (warmedSession && typeof warmedSession === 'object') cachedSession = warmedSession;
+    setDockIcon(classicCoreBridge.getSettingsSyncMirror().appearance);
+    const initialAccessLevel = resolveLocalAccessLevel(classicCoreBridge.getCachedSettings()?.localAccessLevel);
     await classicCoreBridge.setLocalAccessLevel(initialAccessLevel);
     const botConfig = buildProjectBotHostConfig({ includeWorkspaces: true });
     const botHostStatus = await classicCoreBridge.configureProjectBotHost(botConfig);

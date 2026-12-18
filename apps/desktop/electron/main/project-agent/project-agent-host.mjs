@@ -7,7 +7,6 @@ import {
   createProjectInputDraftStore,
   readInputImageBlob,
 } from '../host-runtime/project-agent.mjs';
-import { createProjectRegistry } from '../host-runtime/providers.mjs';
 import { createInteractiveRuntime, createInteractiveTextReader } from '../host-runtime/interactive-results.mjs';
 import { readStoredWorkHistory } from '@peer-agent/conversation-store/persisted-history';
 import { flushObligationLog } from '../host-runtime/project-agent/obligation-log.mjs';
@@ -16,7 +15,6 @@ import { createProjectAgentApplicationService } from './project-agent-applicatio
 import { createEvidenceReader } from './evidence-reader.mjs';
 import { createEvidenceDeliveryProjection } from './evidence-deliveries.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
-import { readFileRevision } from '../file-revision.mjs';
 import { createBotModelDirectory } from './model-controls.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
@@ -66,9 +64,21 @@ export function registerDesktopProjectAgent({
   classicCoreBridge = null,
 } = {}) {
   const runtimeRoot = path.join(dataHome, 'project-runtime');
-  const registry = createProjectRegistry({
-    filePath: path.join(dataHome, 'projects', 'registry.json'),
-  });
+  // Read-only workspace registry view backed by Rust Core's cached workspaces (no direct disk reads).
+  const registry = {
+    list() {
+      const items = classicCoreBridge?.getCachedWorkspaces?.() ?? getSettings?.()?.workspaces ?? [];
+      return (Array.isArray(items) ? items : [])
+        .filter((w) => w && typeof w.id === 'string' && typeof w.path === 'string')
+        .map((w) => ({ workspaceId: w.id, path: w.path, realPath: w.path }));
+    },
+    get(workspaceId) {
+      return this.list().find((row) => row.workspaceId === workspaceId) ?? null;
+    },
+    findByPath(folder) {
+      return this.list().find((row) => row.path === folder) ?? null;
+    },
+  };
   const profileStore = createBotProfileStore({ rootDir: dataHome });
   const accessAuthority = createBotAccessPolicyAuthority({
     dataHome,
@@ -123,8 +133,8 @@ export function registerDesktopProjectAgent({
     readArtifact: (ref, record) => readRegisteredArtifact(dataHome, ref, record),
   });
 
-  const settingsFile = path.join(dataHome, 'settings.json');
   let observedModelRevision = 0;
+  let observedSettingsRevision = 0;
   // Only project-agent-relevant settings keys should trigger model/team invalidation
   // and renderer-wide project-agent:changed reloads. UI-only workbench/sidebar writes
   // (openByConversation, width, activeTab, documentSessions, etc.) must NOT cause a storm.
@@ -155,35 +165,33 @@ export function registerDesktopProjectAgent({
     const workspaceIds = registry.list().map(row => row.workspaceId);
     if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
   }
+  function notifySettingsChanged() {
+    observedSettingsRevision += 1;
+    const nextFingerprint = readRelevantSettingsFingerprint();
+    if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
+      return;
+    }
+    observedSettingsFingerprint = nextFingerprint;
+    modelDirectory.invalidate();
+    void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+    void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
+    const workspaceIds = registry.list().map(row => row.workspaceId);
+    if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+  }
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
-    revision: () => {
-      const routing = readFileRevision(settingsFile);
-      return routing === undefined ? undefined : `${observedModelRevision}|${routing}`;
-    },
+    revision: () => `${observedModelRevision}|${observedSettingsRevision}`,
   });
 
+  // Settings change notifications arrive via Rust Core `settings.changed` RPC (no fs.watch on settings).
   const policyWatchers = [
-    [dataHome, false, name => name === 'settings.json'],
     [path.join(dataHome, 'projects'), true, name => path.basename(name) === 'profile.json'],
     [runtimeRoot, false, name => name === 'memory-format.json'],
   ].flatMap(([directoryPath, recursive, matches]) => {
     try {
       const watcher = watch(directoryPath, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
-        if (directoryPath === dataHome && filename === 'settings.json') {
-          const nextFingerprint = readRelevantSettingsFingerprint();
-          if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
-            return;
-          }
-          observedSettingsFingerprint = nextFingerprint;
-        }
-        if (directoryPath === dataHome) modelDirectory.invalidate();
-        if (directoryPath === dataHome && filename === 'settings.json') {
-          void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
-          void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
-        }
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
       });
@@ -425,6 +433,7 @@ export function registerDesktopProjectAgent({
       interactive,
       readInputDraft: projectAgent.readInputDraft,
       notifyModelsChanged: () => notifyModelChange(),
+      notifySettingsChanged: () => notifySettingsChanged(),
       dispose: () => {
         for (const watcher of policyWatchers) watcher.close();
         uninstallInteractive();

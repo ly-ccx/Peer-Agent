@@ -373,14 +373,51 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/model-credential-client.mjs',
     'apps/desktop/electron/main/signed-helper-worker.cjs',
     'packages/credential-helper',
+    // ADR 165 Wave 2A: retired Electron main settings / workspace / routing / skills / input-prediction JS stores.
+    'apps/desktop/electron/main/settings-store.mjs',
+    'apps/desktop/electron/main/settings-application-service.mjs',
+    'apps/desktop/electron/main/session-store.mjs',
+    'apps/desktop/electron/main/capability-registry.mjs',
+    'apps/desktop/electron/main/pending-task-store.mjs',
+    'apps/desktop/electron/main/pending-task-application-service.mjs',
+    'apps/desktop/electron/main/workspace-application-service.mjs',
+    'apps/desktop/electron/main/project-index.mjs',
+    'apps/desktop/electron/main/workspace-file-search.mjs',
+    'apps/desktop/electron/main/routing-runtime-directory.mjs',
+    'apps/desktop/electron/main/skill-store.mjs',
+    'apps/desktop/electron/main/skill-install-target.mjs',
+    'apps/desktop/electron/main/skill-marketplace-service.mjs',
+    'apps/desktop/electron/main/skillhub-api-client.mjs',
+    'apps/desktop/electron/main/skillhub-marketplace-service.mjs',
+    'apps/desktop/electron/main/skillhub-verified-installer.mjs',
+    'apps/desktop/electron/main/qoder-marketplace-service.mjs',
+    'apps/desktop/electron/main/input-prediction',
+    'apps/desktop/electron/main/host-runtime/settings-migrations.mjs',
+    'apps/desktop/electron/main/host-runtime/project-registry.mjs',
+    'apps/desktop/electron/main/host-runtime/skill-store.mjs',
+    'apps/desktop/electron/main/host-runtime/input-prediction',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
   }
 
-  // ADR 165 Wave 1B: Electron main production code must not use safeStorage, plaintext fallback,
-  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, or @peer-agent/credential-helper.
+  // ADR 165 Wave 2A: required Rust RPC modules owning Settings, Workspace, ModelRouting, Skills & InputPrediction.
+  for (const rustRpcModule of [
+    'crates/peer-core-rpc/src/settings_rpc.rs',
+    'crates/peer-core-rpc/src/workspace_rpc.rs',
+    'crates/peer-core-rpc/src/model_routing_rpc.rs',
+    'crates/peer-core-rpc/src/classic_skills.rs',
+    'crates/peer-core-rpc/src/input_prediction_rpc.rs',
+  ]) {
+    if (!existsSync(path.join(repoRoot, rustRpcModule))) {
+      fail(`Required Rust Peer Core Wave 2A RPC module is missing: ${rustRpcModule}`);
+    }
+  }
+
+  // ADR 165 Wave 1B + Wave 2A: Electron main production code must not use safeStorage, plaintext fallback,
+  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, @peer-agent/credential-helper,
+  // or directly read/write/watch settings.json, pending-task.json, projects/registry.json, or input-prediction.jsonl.
   const desktopMainProdFiles = collectFiles('apps/desktop/electron/main', ['.mjs', '.cjs', '.js', '.ts'])
     .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
   const forbiddenMainTokens = [
@@ -391,15 +428,24 @@ function assertDesktopConvergedOnRustCore() {
     'mcp-registry.json',
     '@peer-agent/credential-helper',
     'chrome-keychain',
+    'settings.json',
+    'pending-task.json',
+    'projects/registry.json',
+    'input-prediction.jsonl',
   ];
   for (const filePath of desktopMainProdFiles) {
     const content = readFileSync(filePath, 'utf8');
     const rel = relative(filePath);
     for (const token of forbiddenMainTokens) {
       if (content.includes(token)) {
-        fail(`${rel} must not contain retired Wave 1B token (${token}).`);
+        fail(`${rel} must not contain retired Wave 1B/2A token (${token}).`);
       }
     }
+  }
+
+  const settingsIpc = readText('apps/desktop/electron/main/ipc/register-settings-ipc.mjs');
+  if (settingsIpc.includes('usage-request-log.mjs')) {
+    fail('register-settings-ipc.mjs must not directly import usage-request-log.mjs (ADR 165 Wave 2A).');
   }
 
   const desktopPkg = JSON.parse(readText('apps/desktop/package.json'));
@@ -500,7 +546,6 @@ function assertPromptBaselineIsRecorded() {
   }
 
   const main = readText('apps/desktop/electron/main/main.mjs');
-  const settingsService = readText('apps/desktop/electron/main/settings-application-service.mjs');
   const dataIpcRegistrar = readText('apps/desktop/electron/main/ipc/register-data-ipc.mjs');
   if (!main.includes('recordBaseline')) {
     fail('manual chat:compact must record a prompt baseline after successful compaction.');
@@ -513,7 +558,7 @@ function assertPromptBaselineIsRecorded() {
     fail('LLM provider default/model changes must record a Context Baseline through context-baseline-recorder.');
   }
   if (
-    !settingsService.includes('recordInstructionBaseline')
+    !main.includes('recordInstructionBaseline')
     || !readText(baselineRecorderPath).includes("'instruction_change'")
     || !readText(baselineRecorderPath).includes('systemInstructions')
   ) {

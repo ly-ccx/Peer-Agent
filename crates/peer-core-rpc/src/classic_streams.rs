@@ -658,6 +658,16 @@ impl ClassicStreamRegistry {
         })
     }
 
+    pub fn is_active(&self, conversation_id: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner
+            .streams
+            .values()
+            .any(|entry| entry.running && entry.conversation_id == conversation_id)
+    }
+
     pub fn list_active(&self) -> Value {
         let Ok(mut inner) = self.inner.lock() else {
             return json!({ "conversationIds": [], "streams": [] });

@@ -677,6 +677,7 @@ pub fn handle_access_set(ctx: &ServerContext, params_val: Value) -> Result<Value
     ctx.access
         .set(level)
         .map_err(|err| RpcError::internal_error(err.0))?;
+    ctx.session().set_access_level(level);
     Ok(json!({
         "ok": true,
         "accessLevel": level.as_str(),

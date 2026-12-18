@@ -18,7 +18,7 @@ use crate::{
 use peer_project_agent::memory::migration::{
     MEMORY_WRITER_FLOOR, MemoryRootStatus, memory_root_status,
 };
-use peer_protocol::{JsonDecodeError, JsonLimits, LocalAccessLevel, decode_json_bounded};
+use peer_protocol::{JsonDecodeError, JsonLimits, decode_json_bounded};
 use peer_runtime::{
     CancellationToken,
     conversation_host::{ConversationAccess, NativeConversationRuntime},
@@ -789,6 +789,10 @@ pub struct CoreEngine {
     pub goals: ClassicGoalRegistry,
     pub llm: Arc<crate::llm_coordinator::LlmCoordinator>,
     pub mcp: Arc<crate::mcp_coordinator::McpCoordinator>,
+    pub(crate) session: Arc<crate::settings_rpc::SessionState>,
+    pub(crate) routing_probes: Arc<crate::model_routing_rpc::RoutingProbeCache>,
+    pub(crate) skills_market: Arc<crate::classic_skills::SkillsMarketState>,
+    pub(crate) input_prediction: Arc<crate::input_prediction_rpc::InputPredictionCoordinator>,
     pub project_host: Arc<ProjectHostRuntime>,
     routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
@@ -859,7 +863,8 @@ impl CoreEngine {
             shutdown.clone(),
             config.reverse_request_timeout,
         );
-        let access = ConversationAccess::new(LocalAccessLevel::AskBeforeLocal);
+        let session = Arc::new(crate::settings_rpc::SessionState::new(&config.data_home));
+        let access = ConversationAccess::new(session.initial_access_level());
         let runtime = Arc::new(NativeConversationRuntime::new(
             &config.data_home,
             access.clone(),
@@ -923,6 +928,12 @@ impl CoreEngine {
             goals: ClassicGoalRegistry::new(),
             llm: Arc::new(crate::llm_coordinator::LlmCoordinator::new()),
             mcp: Arc::new(crate::mcp_coordinator::McpCoordinator::new()),
+            session,
+            routing_probes: Arc::new(crate::model_routing_rpc::RoutingProbeCache::new()),
+            skills_market: Arc::new(crate::classic_skills::SkillsMarketState::new()),
+            input_prediction: Arc::new(
+                crate::input_prediction_rpc::InputPredictionCoordinator::new(),
+            ),
             project_host,
             routine_wake,
             project_io: Arc::new(ProjectIo::default()),
@@ -1027,6 +1038,7 @@ impl CoreEngine {
         self.project_host.begin_shutdown();
         self.llm.shutdown();
         self.mcp.shutdown();
+        self.input_prediction.shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
@@ -1075,6 +1087,26 @@ impl ServerContext {
     }
     pub(crate) fn mcp(&self) -> &Arc<crate::mcp_coordinator::McpCoordinator> {
         &self.engine.mcp
+    }
+    pub(crate) fn session(&self) -> &Arc<crate::settings_rpc::SessionState> {
+        &self.engine.session
+    }
+    pub(crate) fn routing_probes(&self) -> &Arc<crate::model_routing_rpc::RoutingProbeCache> {
+        &self.engine.routing_probes
+    }
+    pub(crate) fn skills_market(&self) -> &Arc<crate::classic_skills::SkillsMarketState> {
+        &self.engine.skills_market
+    }
+    pub(crate) fn input_prediction(
+        &self,
+    ) -> &Arc<crate::input_prediction_rpc::InputPredictionCoordinator> {
+        &self.engine.input_prediction
+    }
+    pub(crate) fn client_id(&self) -> u64 {
+        self.client_id
+    }
+    pub(crate) fn daemon_status_value(&self) -> Result<Value, RpcError> {
+        self.daemon_status()
     }
     pub(crate) fn hub(&self) -> &Arc<PeerHub> {
         &self.engine.hub
@@ -1626,6 +1658,9 @@ impl ServerContext {
                 }
             }
         }
+        if method == "project.bot.submitInput" {
+            self.input_prediction().preempt();
+        }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
             let handle = if method == "project.profile.update" {
                 handle_profile_update
@@ -1691,7 +1726,75 @@ impl ServerContext {
             })
             .map_err(|err| RpcError::internal_error(err.to_string())),
             "core.daemon.status" => self.daemon_status(),
-            "classic.chat.send" => classic::handle_send(self, params).await,
+            "core.bootstrap" => crate::settings_rpc::handle_core_bootstrap(self, params).await,
+            "session.get" => crate::settings_rpc::handle_session_get(self, params),
+            "capabilities.list" => crate::settings_rpc::handle_capabilities_list(self, params),
+            "runtime.projection.get" => {
+                crate::settings_rpc::handle_runtime_projection_get(self, params)
+            }
+            "settings.get" => crate::settings_rpc::handle_settings_get(self).await,
+            "settings.update" => crate::settings_rpc::handle_settings_update(self, params).await,
+            "settings.export" => crate::settings_rpc::handle_settings_export(self, params).await,
+            "settings.import" => crate::settings_rpc::handle_settings_import(self, params).await,
+            "developer_settings.get" => {
+                crate::settings_rpc::handle_developer_settings_get(self).await
+            }
+            "developer_settings.update" => {
+                crate::settings_rpc::handle_developer_settings_update(self, params).await
+            }
+            "developer_settings.reset" => {
+                crate::settings_rpc::handle_developer_settings_reset(self).await
+            }
+            "developer_settings.diagnostics" => {
+                crate::settings_rpc::handle_developer_settings_diagnostics(self, params)
+            }
+            "locale.set" => crate::settings_rpc::handle_locale_set(self, params).await,
+            "pending_task.write" => {
+                crate::settings_rpc::handle_pending_task_write(self, params).await
+            }
+            "pending_task.consume" => {
+                crate::settings_rpc::handle_pending_task_consume(self, params).await
+            }
+            "pending_task.peek" => {
+                crate::settings_rpc::handle_pending_task_peek(self, params).await
+            }
+            "pending_task.clear" => crate::settings_rpc::handle_pending_task_clear(self).await,
+            "workspace.list" => crate::workspace_rpc::handle_list(self).await,
+            "workspace.ensure_default" => crate::workspace_rpc::handle_ensure_default(self).await,
+            "workspace.preview_default" => {
+                crate::workspace_rpc::handle_preview_default(self, params).await
+            }
+            "workspace.add" => crate::workspace_rpc::handle_add(self, params).await,
+            "workspace.set_active" => crate::workspace_rpc::handle_set_active(self, params).await,
+            "workspace.remove" => crate::workspace_rpc::handle_remove(self, params).await,
+            "workspace.update" => crate::workspace_rpc::handle_update(self, params).await,
+            "workspace.add_linked_folder" => {
+                crate::workspace_rpc::handle_add_linked_folder(self, params).await
+            }
+            "workspace.remove_linked_folder" => {
+                crate::workspace_rpc::handle_remove_linked_folder(self, params).await
+            }
+            "workspace.set_primary" => crate::workspace_rpc::handle_set_primary(self, params).await,
+            "workspace.info" => crate::workspace_rpc::handle_info(params).await,
+            "workspace.search_files" => crate::workspace_rpc::handle_search_files(params).await,
+            "projects.list" => crate::workspace_rpc::handle_projects_list(self, params).await,
+            "model_routing.get" => crate::model_routing_rpc::handle_get(self).await,
+            "model_routing.update" => crate::model_routing_rpc::handle_update(self, params).await,
+            "model_routing.preview" => crate::model_routing_rpc::handle_preview(self).await,
+            "input_prediction.request" => {
+                crate::input_prediction_rpc::handle_request(self, params).await
+            }
+            "input_prediction.cancel" => crate::input_prediction_rpc::handle_cancel(self, params),
+            "input_prediction.validate" => {
+                crate::input_prediction_rpc::handle_validate(self, params).await
+            }
+            "input_prediction.status" => {
+                crate::input_prediction_rpc::handle_status(self, params).await
+            }
+            "classic.chat.send" => {
+                self.input_prediction().preempt();
+                classic::handle_send(self, params).await
+            }
             "classic.chat.abort" => classic::handle_abort(self, params),
             "classic.chat.reattach" => classic::handle_reattach(self, params),
             "classic.chat.listActive" => classic::handle_list_active(self),
@@ -1760,17 +1863,58 @@ impl ServerContext {
                 classic_usage::handle_save_channel_budget(self, params)
             }
             "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self).await,
-            "classic.skills.list" => classic_skills::handle_list(self, params),
-            "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
-            "classic.skills.saveFromPrompt" => {
+            "classic.skills.list" | "classic.skills.refresh" => {
+                classic_skills::handle_list(self, params)
+            }
+            "classic.skills.getDetail" | "classic.skills.get_detail" => {
+                classic_skills::handle_get_detail(self, params)
+            }
+            "classic.skills.saveFromPrompt" | "classic.skills.save_from_prompt" => {
                 classic_skills::handle_save_from_prompt(self, params)
             }
             "classic.skills.enable" => classic_skills::handle_set_enabled(self, params, true),
             "classic.skills.disable" => classic_skills::handle_set_enabled(self, params, false),
-            "classic.skills.listAvailable" => classic_skills::handle_list_available(self, params),
+            "classic.skills.listAvailable" | "classic.skills.list_available" => {
+                classic_skills::handle_list_available(self, params)
+            }
             "classic.skills.link" => classic_skills::handle_link(self, params),
             "classic.skills.unlink" => classic_skills::handle_unlink(self, params),
             "classic.skills.uninstall" => classic_skills::handle_uninstall(self, params),
+            "classic.skills.install_targets" => {
+                classic_skills::handle_install_targets(self, params).await
+            }
+            "classic.skills.upload_zip" => classic_skills::handle_upload_zip(self, params).await,
+            "classic.skills.marketplace_list" => {
+                classic_skills::handle_marketplace_list(self, params).await
+            }
+            "classic.skills.marketplace_detail" => {
+                classic_skills::handle_marketplace_detail(self, params).await
+            }
+            "classic.skills.marketplace_install" => {
+                classic_skills::handle_marketplace_install(self, params).await
+            }
+            "classic.skills.skillhub_query" => {
+                classic_skills::handle_skillhub_query(self, params).await
+            }
+            "classic.skills.skillhub_detail" => {
+                classic_skills::handle_skillhub_detail(params).await
+            }
+            "classic.skills.skillhub_status" => classic_skills::handle_skillhub_status(self),
+            "classic.skills.skillhub_sync" => classic_skills::handle_skillhub_sync(self),
+            "classic.skills.skillhub_install" => {
+                classic_skills::handle_skillhub_install(self, params).await
+            }
+            "classic.skills.skillhub_categories" => {
+                classic_skills::handle_skillhub_categories(params).await
+            }
+            "classic.skills.qoder_query" => classic_skills::handle_qoder_query(params).await,
+            "classic.skills.qoder_detail" => classic_skills::handle_qoder_detail(params).await,
+            "classic.skills.qoder_install" => {
+                classic_skills::handle_qoder_install(self, params).await
+            }
+            "classic.skills.qoder_taxonomies" => {
+                classic_skills::handle_qoder_taxonomies(params).await
+            }
             "classic.mcp.listInstalled" | "classic.mcp.list_installed" => {
                 classic_mcp::handle_list_installed(self)
             }

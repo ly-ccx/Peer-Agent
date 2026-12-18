@@ -2604,3 +2604,1259 @@ async fn wave1b_t3_mcp_oauth2_shell_agnostic_prompt_callback_cancel_and_manual_f
     handle.await.unwrap().unwrap();
     oauth_server_task.abort();
 }
+
+// ===========================================================================
+// ADR 165 Wave 2A — End-to-End JSON-RPC Integration Tests (T1–T5, No Electron)
+// ===========================================================================
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Pure safe-Rust stored-mode ZIP builder for testing valid packages and Zip-Slip / symlink attacks.
+fn build_test_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data, external_attr) in entries {
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix version-made-by
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&external_attr.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn wave2a_t1_settings_developer_locale_pending_task_bootstrap_and_redacted_export_import() {
+    let home = init_wave1a_home();
+    // Pre-seed settings.json with an unknown field and a sensitive-looking field to prove
+    // unknown-field preservation on update AND secret stripping on export.
+    fs::write(
+        home.path().join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 3,
+            "appearance": { "mode": "light", "density": "comfortable" },
+            "locale": "zh-CN",
+            "customUnknownFlag": "keep-me-forever",
+            "apiKey": "sk-top-secret-must-never-export",
+            "nested": { "accessToken": "tok-secret-never-export", "safe": 42 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Seed a device-only auth secret that MUST NOT be exported.
+    fs::create_dir_all(home.path().join("auth")).unwrap();
+    fs::write(
+        home.path().join("auth/device-secret.bin"),
+        "device-token-xyz",
+    )
+    .unwrap();
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // 1. settings.get + settings.update preserve unknown fields and broadcast settings.changed with 3-field mirror.
+    let initial = client.call("settings.get", json!({})).await;
+    assert!(initial["error"].is_null(), "{initial}");
+    assert_eq!(initial["result"]["customUnknownFlag"], "keep-me-forever");
+
+    let updated = client
+        .call(
+            "settings.update",
+            json!({
+                "appearance": { "mode": "dark", "density": "compact" },
+                "shortcuts": { "sendMessage": "mod-enter" }
+            }),
+        )
+        .await;
+    assert!(updated["error"].is_null(), "{updated}");
+    assert_eq!(updated["result"]["customUnknownFlag"], "keep-me-forever");
+    assert_eq!(updated["result"]["appearance"]["mode"], "dark");
+
+    let changed = client
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+    let mirror = &changed["params"]["mirror"];
+    assert_eq!(mirror["appearance"]["mode"], "dark");
+    assert_eq!(mirror["locale"], "zh-CN");
+    assert_eq!(mirror["shortcuts"]["sendMessage"], "mod-enter");
+    assert_eq!(
+        mirror.as_object().unwrap().len(),
+        3,
+        "mirror must contain strictly 3 fields: {mirror}"
+    );
+
+    // 2. developer_settings.{get,update,diagnostics,reset}
+    let dev_get = client.call("developer_settings.get", json!({})).await;
+    assert!(dev_get["error"].is_null(), "{dev_get}");
+    let dev_upd = client
+        .call(
+            "developer_settings.update",
+            json!({ "verboseLogging": true }),
+        )
+        .await;
+    assert!(dev_upd["error"].is_null(), "{dev_upd}");
+    assert_eq!(dev_upd["result"]["verboseLogging"], true);
+    let _dev_changed = client
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+    let dev_diag = client
+        .call("developer_settings.diagnostics", json!({}))
+        .await;
+    assert!(dev_diag["error"].is_null(), "{dev_diag}");
+    assert!(dev_diag["result"].is_object());
+    let dev_reset = client.call("developer_settings.reset", json!({})).await;
+    assert!(dev_reset["error"].is_null(), "{dev_reset}");
+    let _dev_reset_changed = client
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+
+    // 3. locale.set updates locale & emits settings.changed.
+    let loc = client
+        .call("locale.set", json!({ "locale": "en-US" }))
+        .await;
+    assert!(loc["error"].is_null(), "{loc}");
+    assert_eq!(loc["result"]["locale"], "en-US");
+    let loc_changed = client
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+    assert_eq!(loc_changed["params"]["mirror"]["locale"], "en-US");
+
+    // 4. session.get & core.bootstrap
+    let session = client.call("session.get", json!({})).await;
+    assert!(session["error"].is_null(), "{session}");
+    assert_eq!(session["result"]["locale"], "en-US");
+    let bootstrap = client
+        .call("core.bootstrap", json!({ "platform": "darwin" }))
+        .await;
+    assert!(bootstrap["error"].is_null(), "{bootstrap}");
+    assert_eq!(bootstrap["result"]["session"]["locale"], "en-US");
+    assert!(bootstrap["result"]["availableLocales"].is_array());
+
+    // 5. pending_task.{write,peek,consume,clear}
+    let pt_write = client
+        .call(
+            "pending_task.write",
+            json!({
+                "prompt": "Resume wave 2a build",
+                "workspacePath": "/tmp/ws-alpha",
+                "conversationId": "conv-1"
+            }),
+        )
+        .await;
+    assert!(pt_write["error"].is_null(), "{pt_write}");
+    let pt_peek = client.call("pending_task.peek", json!({})).await;
+    assert_eq!(pt_peek["result"]["prompt"], "Resume wave 2a build");
+    let pt_consume = client
+        .call(
+            "pending_task.consume",
+            json!({ "workspacePath": "/tmp/ws-alpha" }),
+        )
+        .await;
+    assert_eq!(pt_consume["result"]["prompt"], "Resume wave 2a build");
+    let pt_after = client.call("pending_task.peek", json!({})).await;
+    assert!(pt_after["result"].is_null(), "{pt_after}");
+    let _ = client
+        .call("pending_task.write", json!({ "prompt": "Clear me" }))
+        .await;
+    let pt_clear = client.call("pending_task.clear", json!({})).await;
+    assert!(pt_clear["error"].is_null(), "{pt_clear}");
+    assert!(client.call("pending_task.peek", json!({})).await["result"].is_null());
+
+    // 6. settings.export (zero secret leakage, excludes auth/ and strips apiKey/accessToken) & settings.import
+    let export_dir = TempDir::new().unwrap();
+    let exported = client
+        .call(
+            "settings.export",
+            json!({ "targetDirectory": export_dir.path().to_string_lossy() }),
+        )
+        .await;
+    assert!(exported["error"].is_null(), "{exported}");
+    assert!(
+        !export_dir.path().join("auth").exists(),
+        "auth/ must never be exported"
+    );
+    let exported_settings = fs::read_to_string(export_dir.path().join("settings.json")).unwrap();
+    assert!(
+        !exported_settings.contains("sk-top-secret-must-never-export"),
+        "apiKey leaked in export: {exported_settings}"
+    );
+    assert!(
+        !exported_settings.contains("tok-secret-never-export"),
+        "accessToken leaked in export: {exported_settings}"
+    );
+    assert!(
+        exported_settings.contains("keep-me-forever"),
+        "safe custom field should survive export"
+    );
+
+    // Import into a clean second home and confirm settings.changed broadcasts.
+    let home2 = init_wave1a_home();
+    let (mut client2, shutdown2, handle2) = Wave1aClient::connect(home2.path()).await;
+    let imported = client2
+        .call(
+            "settings.import",
+            json!({ "sourceDirectory": export_dir.path().to_string_lossy() }),
+        )
+        .await;
+    assert!(imported["error"].is_null(), "{imported}");
+    let import_changed = client2
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+    assert_eq!(import_changed["params"]["mirror"]["locale"], "en-US");
+    let imported_settings = client2.call("settings.get", json!({})).await;
+    assert_eq!(
+        imported_settings["result"]["customUnknownFlag"],
+        "keep-me-forever"
+    );
+
+    shutdown2.cancel();
+    handle2.await.unwrap().unwrap();
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave2a_t2_workspace_crud_linked_folders_projects_and_search_security() {
+    let home = init_wave1a_home();
+    let ws_root = TempDir::new().unwrap();
+    let ws_a = ws_root.path().join("alpha-repo");
+    let ws_b = ws_root.path().join("beta-linked");
+    let outside = ws_root.path().join("outside-secret");
+    fs::create_dir_all(ws_a.join("src")).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws_a.join("README.md"), "# Alpha").unwrap();
+    fs::write(ws_a.join("src/widget.rs"), "pub fn widget() {}").unwrap();
+    fs::write(outside.join("secret.txt"), "top secret outside").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws_a.join("escape-link.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, ws_a.join("escape-dir")).unwrap();
+    }
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // preview_default & ensure_default (read-only when no active workspace exists yet)
+    let preview = client.call("workspace.preview_default", json!({})).await;
+    assert!(preview["error"].is_null(), "{preview}");
+    let ensured = client.call("workspace.ensure_default", json!({})).await;
+    assert!(ensured["error"].is_null(), "{ensured}");
+    assert_eq!(ensured["result"]["created"], false);
+
+    // add alpha-repo -> emits workspaces.changed
+    let ws_a_str = ws_a.to_string_lossy().into_owned();
+    let ws_b_str = ws_b.to_string_lossy().into_owned();
+    let added = client
+        .call("workspace.add", json!({ "path": ws_a_str }))
+        .await;
+    assert!(added["error"].is_null(), "{added}");
+    let ws_changed = client
+        .wait_notification("workspaces.changed", Duration::from_secs(5))
+        .await;
+    assert!(
+        ws_changed["params"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["path"] == ws_a_str)
+    );
+
+    // list, set_active, update, add_linked_folder, set_primary, remove_linked_folder, info, projects.list
+    let listed = client.call("workspace.list", json!({})).await;
+    assert_eq!(listed["result"]["workspaces"].as_array().unwrap().len(), 1);
+
+    let active = client
+        .call("workspace.set_active", json!({ "path": ws_a_str }))
+        .await;
+    assert!(active["error"].is_null(), "{active}");
+
+    let renamed = client
+        .call(
+            "workspace.update",
+            json!({ "path": ws_a_str, "name": "Alpha Renamed" }),
+        )
+        .await;
+    assert!(renamed["error"].is_null(), "{renamed}");
+
+    let linked = client
+        .call(
+            "workspace.add_linked_folder",
+            json!({ "path": ws_a_str, "folderPath": ws_b_str }),
+        )
+        .await;
+    assert!(linked["error"].is_null(), "{linked}");
+
+    let primary = client
+        .call(
+            "workspace.set_primary",
+            json!({ "path": ws_a_str, "folderPath": ws_b_str }),
+        )
+        .await;
+    assert!(primary["error"].is_null(), "{primary}");
+
+    let primary_back = client
+        .call(
+            "workspace.set_primary",
+            json!({ "path": ws_b_str, "folderPath": ws_a_str }),
+        )
+        .await;
+    assert!(primary_back["error"].is_null(), "{primary_back}");
+
+    let unlinked = client
+        .call(
+            "workspace.remove_linked_folder",
+            json!({ "path": ws_a_str, "folderPath": ws_b_str }),
+        )
+        .await;
+    assert!(unlinked["error"].is_null(), "{unlinked}");
+
+    let info = client
+        .call("workspace.info", json!({ "path": ws_a_str }))
+        .await;
+    assert!(info["error"].is_null(), "{info}");
+
+    let projects = client.call("projects.list", json!({})).await;
+    assert!(projects["error"].is_null(), "{projects}");
+    assert!(projects["result"].is_array());
+
+    // search_files: finds in-repo files, NEVER returns symlink escapes, rejects path traversal!
+    let search = client
+        .call(
+            "workspace.search_files",
+            json!({ "workspacePath": ws_a_str, "query": "widget", "limit": 20 }),
+        )
+        .await;
+    assert!(search["error"].is_null(), "{search}");
+    let files = search["result"]["files"].as_array().unwrap();
+    assert!(
+        files.iter().any(|f| f["relPath"] == "src/widget.rs"),
+        "expected src/widget.rs in {search}"
+    );
+
+    let search_all = client
+        .call(
+            "workspace.search_files",
+            json!({ "workspacePath": ws_a_str, "query": "", "limit": 50 }),
+        )
+        .await;
+    let all_paths: Vec<&str> = search_all["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["relPath"].as_str())
+        .collect();
+    assert!(
+        !all_paths
+            .iter()
+            .any(|p| p.contains("secret") || p.contains("escape")),
+        "symlink escape must never appear in search results: {all_paths:?}"
+    );
+
+    let traversal = client
+        .call(
+            "workspace.search_files",
+            json!({ "workspacePath": format!("{ws_a_str}/../outside-secret"), "query": "secret" }),
+        )
+        .await;
+    let trav_files = traversal["result"]["files"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        !traversal["error"].is_null() || trav_files == 0,
+        "path traversal outside workspace must not return outside-secret: {traversal}"
+    );
+
+    // remove workspace
+    let removed = client
+        .call("workspace.remove", json!({ "path": ws_a_str }))
+        .await;
+    assert!(removed["error"].is_null(), "{removed}");
+    let after_list = client.call("workspace.list", json!({})).await;
+    assert!(
+        !after_list["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["path"] == ws_a_str)
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave2a_t3_model_routing_three_in_one_and_preview() {
+    let home = init_wave1a_home();
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // Add two Peer providers (one reasoning-capable text default, one vision) via classic.llm.providers.add.
+    let add_text = client
+        .call(
+            "classic.llm.providers.add",
+            json!({
+                "name": "GPT-5 Text",
+                "channelId": "openai-compatible",
+                "provider": "openai",
+                "baseUrl": "https://api.example.invalid/v1",
+                "apiKey": "sk-test-text-1",
+                "model": "gpt-5",
+                "isDefault": true,
+                "supportsTools": true,
+                "supportsStructured": true,
+                "supportsVision": false,
+                "contextWindow": 200000
+            }),
+        )
+        .await;
+    assert!(add_text["error"].is_null(), "{add_text}");
+    let text_id = add_text["result"]["id"].as_str().unwrap().to_owned();
+
+    let add_vision = client
+        .call(
+            "classic.llm.providers.add",
+            json!({
+                "name": "Vision Claude",
+                "channelId": "anthropic",
+                "provider": "anthropic",
+                "baseUrl": "https://api.anthropic.invalid/v1",
+                "apiKey": "sk-ant-test-2",
+                "model": "claude-sonnet-4-6",
+                "isDefault": false,
+                "supportsTools": true,
+                "supportsStructured": true,
+                "supportsVision": true,
+                "contextWindow": 200000
+            }),
+        )
+        .await;
+    assert!(add_vision["error"].is_null(), "{add_vision}");
+    let vision_id = add_vision["result"]["id"].as_str().unwrap().to_owned();
+
+    // 1. model_routing.get
+    let initial = client.call("model_routing.get", json!({})).await;
+    assert!(initial["error"].is_null(), "{initial}");
+    assert_eq!(initial["result"]["singleModel"], false);
+
+    // 1b. Invalid reasoningEffort must be rejected with INVALID_REASONING_EFFORT.
+    let bad_effort = client
+        .call(
+            "model_routing.update",
+            json!({
+                "roles": {
+                    "input_predictor": {
+                        "mode": "fixed",
+                        "target": {
+                            "modelId": text_id,
+                            "reasoningEffort": "ultra-bogus"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        bad_effort["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("INVALID_REASONING_EFFORT")),
+        "invalid reasoningEffort must be rejected: {bad_effort}"
+    );
+
+    // 2. model_routing.update with 3-in-1 (engine/modelId/reasoningEffort) role binding & settings.changed push.
+    let updated = client
+        .call(
+            "model_routing.update",
+            json!({
+                "verifierPreferDifferentFamily": false,
+                "roles": {
+                    "visual_verifier": {
+                        "mode": "fixed",
+                        "target": {
+                            "modelId": vision_id,
+                            "reasoningEffort": "high"
+                        }
+                    },
+                    "input_predictor": {
+                        "mode": "fixed",
+                        "target": {
+                            "modelId": text_id,
+                            "reasoningEffort": "low"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(updated["error"].is_null(), "{updated}");
+    assert_eq!(
+        updated["result"]["routing"]["verifierPreferDifferentFamily"],
+        false
+    );
+    assert_eq!(
+        updated["result"]["routing"]["roles"]["visual_verifier"]["target"]["reasoningEffort"],
+        "high"
+    );
+    let _routing_changed = client
+        .wait_notification("settings.changed", Duration::from_secs(5))
+        .await;
+
+    // 3. model_routing.preview resolves visual_verifier -> vision_id (high) and input_predictor -> text_id (low).
+    let preview = client.call("model_routing.preview", json!({})).await;
+    assert!(preview["error"].is_null(), "{preview}");
+    let resolutions = preview["result"]["resolutions"].as_array().unwrap();
+    let visual = resolutions
+        .iter()
+        .find(|r| r["role"] == "visual_verifier")
+        .expect("visual_verifier resolution");
+    assert_eq!(visual["ok"], true);
+    assert_eq!(visual["modelProviderId"], vision_id);
+    assert_eq!(visual["reasoningEffort"], "high");
+
+    let predictor = resolutions
+        .iter()
+        .find(|r| r["role"] == "input_predictor")
+        .expect("input_predictor resolution");
+    assert_eq!(predictor["ok"], true);
+    assert_eq!(predictor["modelProviderId"], text_id);
+    assert_eq!(predictor["reasoningEffort"], "low");
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave2a_t4_skills_crud_zip_slip_guard_and_three_marketplaces_including_qoder() {
+    use base64::Engine as _;
+
+    let home = init_wave1a_home();
+    let ws_dir = TempDir::new().unwrap();
+    let builtin_catalog = TempDir::new().unwrap();
+
+    // Seed a real SHA-256 + size verified built-in marketplace catalog entry.
+    let builtin_zip = build_test_zip(&[(
+        "builtin-hello/SKILL.md",
+        b"---\nname: builtin-hello\ndescription: Local builtin catalog skill\n---\nSay hello cleanly.\n",
+        0o100644 << 16,
+    )]);
+    let artifacts_dir = builtin_catalog.path().join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    fs::write(artifacts_dir.join("builtin-hello.zip"), &builtin_zip).unwrap();
+    let builtin_sha = {
+        use sha2::{Digest as _, Sha256};
+        format!("{:x}", Sha256::digest(&builtin_zip))
+    };
+    fs::write(
+        builtin_catalog.path().join("catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "catalogId": "peer-agent",
+            "generatedAt": "2026-12-18T00:00:00Z",
+            "entries": [{
+                "catalogId": "builtin-hello",
+                "skillId": "builtin-hello",
+                "name": "Builtin Hello",
+                "description": "Local builtin catalog skill",
+                "category": "productivity",
+                "reviewStatus": "approved",
+                "artifact": {
+                    "format": "zip",
+                    "downloadUrl": "./artifacts/builtin-hello.zip",
+                    "sha256": builtin_sha,
+                    "size": builtin_zip.len()
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Build a valid Qoder skill ZIP for loopback download.
+    let qoder_zip = build_test_zip(&[(
+        "qoder-git-helper/SKILL.md",
+        b"---\nname: qoder-git-helper\ndescription: Qoder skill preserved per ADR 136\n---\nInspect git status.\n",
+        0o100644 << 16,
+    )]);
+    let qoder_zip_shared = Arc::new(qoder_zip);
+
+    // Start local loopback HTTP mock server serving BOTH SkillHub and ADR 136 Qoder Skill Marketplace.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let base_url_for_srv = base_url.clone();
+    let qoder_zip_for_srv = Arc::clone(&qoder_zip_shared);
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base = base_url_for_srv.clone();
+            let zip_bytes = Arc::clone(&qoder_zip_for_srv);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut socket).await;
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body): (&str, &str, Vec<u8>) = if path
+                    .starts_with("/apphub/api/v1/marketplace/extensions/taxonomies")
+                {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "taxonomies": [
+                                { "dimension": "category", "code": "coding", "label": "编程开发", "description": "Dev tools", "sort_order": 1 }
+                            ]
+                        }))
+                        .unwrap(),
+                    )
+                } else if path.starts_with("/apphub/api/v1/marketplace/catalog/extensions") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "skills": {
+                                "items": [{
+                                    "skill_id": "qoder-git-helper",
+                                    "skill_name": "Qoder Git Helper",
+                                    "description": "Qoder skill preserved per ADR 136",
+                                    "author_name": "Qoder Team",
+                                    "version": "1.2.0",
+                                    "category": "coding",
+                                    "install_count": 420,
+                                    "download_url": format!("{base}/downloads/qoder-git-helper.zip")
+                                }],
+                                "pages": { "current_page": 1, "last_page": 1, "page_size": 20, "total_size": 1 }
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                } else if path
+                    .starts_with("/apphub/api/v1/marketplace/skills/qoder-git-helper/detail")
+                {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "skill": {
+                                "skill_id": "qoder-git-helper",
+                                "skill_name": "Qoder Git Helper",
+                                "description": "Qoder skill preserved per ADR 136",
+                                "author_name": "Qoder Team",
+                                "version": "1.2.0",
+                                "category": "coding",
+                                "install_count": 420,
+                                "download_url": format!("{base}/downloads/qoder-git-helper.zip")
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                } else if path == "/downloads/qoder-git-helper.zip" {
+                    ("200 OK", "application/zip", (*zip_bytes).clone())
+                } else if path.starts_with("/api/v1/categories") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "items": [
+                                { "slug": "dev", "name": "Development", "count": 10, "sortOrder": 1 }
+                            ]
+                        }))
+                        .unwrap(),
+                    )
+                } else if path.starts_with("/api/skills?") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "data": {
+                                "total": 1,
+                                "skills": [{
+                                    "slug": "hub-demo",
+                                    "name": "Hub Demo",
+                                    "description": "SkillHub sample",
+                                    "namespace": { "handle": "peer", "canonicalName": "@peer/hub-demo" },
+                                    "version": "1.0.0",
+                                    "downloads": 99,
+                                    "stars": 12,
+                                    "installs": 40
+                                }]
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                } else if path.starts_with("/api/v1/skills/hub-demo") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "data": {
+                                "slug": "hub-demo",
+                                "name": "Hub Demo",
+                                "namespace": "peer",
+                                "latestVersion": "1.0.0"
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                } else {
+                    ("404 Not Found", "application/json", b"{}".to_vec())
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // Register a workspace so install_targets returns a real workspace target.
+    let ws_canon = fs::canonicalize(ws_dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let _ = client
+        .call("workspace.add", json!({ "path": ws_canon }))
+        .await;
+    let targets = client
+        .call("classic.skills.install_targets", json!({}))
+        .await;
+    assert!(targets["error"].is_null(), "{targets}");
+    assert!(
+        targets["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["path"] == ws_canon),
+        "expected registered workspace in install_targets: {targets}"
+    );
+
+    // 1. Zip-Slip attack (../escape.txt), absolute path (/tmp/evil.txt), and symlink MUST be rejected!
+    let slip_zip = build_test_zip(&[
+        ("ok/SKILL.md", b"---\nname: Evil\n---\n", 0o100644 << 16),
+        ("../escape.txt", b"pwned", 0o100644 << 16),
+    ]);
+    let slip_res = client
+        .call(
+            "classic.skills.upload_zip",
+            json!({ "zipBase64": base64::engine::general_purpose::STANDARD.encode(&slip_zip) }),
+        )
+        .await;
+    assert!(
+        !slip_res["error"].is_null(),
+        "Zip-Slip ../escape.txt MUST be rejected: {slip_res}"
+    );
+    assert!(!home.path().join("escape.txt").exists());
+
+    let abs_zip = build_test_zip(&[
+        ("/etc/evil.txt", b"pwned", 0o100644 << 16),
+        ("SKILL.md", b"---\nname: Abs\n---\n", 0o100644 << 16),
+    ]);
+    let abs_res = client
+        .call(
+            "classic.skills.upload_zip",
+            json!({ "zipBase64": base64::engine::general_purpose::STANDARD.encode(&abs_zip) }),
+        )
+        .await;
+    assert!(
+        !abs_res["error"].is_null(),
+        "Absolute path entry in ZIP MUST be rejected: {abs_res}"
+    );
+
+    let sym_zip = build_test_zip(&[
+        ("demo/SKILL.md", b"---\nname: Sym\n---\n", 0o100644 << 16),
+        ("demo/link.txt", b"/etc/passwd", 0o120777 << 16),
+    ]);
+    let sym_res = client
+        .call(
+            "classic.skills.upload_zip",
+            json!({ "zipBase64": base64::engine::general_purpose::STANDARD.encode(&sym_zip) }),
+        )
+        .await;
+    assert!(
+        !sym_res["error"].is_null(),
+        "Symlink entry in ZIP MUST be rejected: {sym_res}"
+    );
+
+    // 2. Valid ZIP upload -> list -> disable -> enable -> uninstall
+    let good_zip = build_test_zip(&[(
+        "uploaded-demo/SKILL.md",
+        b"---\nname: Uploaded Demo\ndescription: Clean uploaded zip skill\n---\nFollow instructions.\n",
+        0o100644 << 16,
+    )]);
+    let uploaded = client
+        .call(
+            "classic.skills.upload_zip",
+            json!({ "zipBase64": base64::engine::general_purpose::STANDARD.encode(&good_zip) }),
+        )
+        .await;
+    assert!(uploaded["error"].is_null(), "{uploaded}");
+    let uploaded_id = uploaded["result"]["skillId"].as_str().unwrap().to_owned();
+
+    let disabled = client
+        .call("classic.skills.disable", json!({ "skillId": uploaded_id }))
+        .await;
+    assert!(disabled["error"].is_null(), "{disabled}");
+    let enabled = client
+        .call("classic.skills.enable", json!({ "skillId": uploaded_id }))
+        .await;
+    assert!(enabled["error"].is_null(), "{enabled}");
+    let uninstalled = client
+        .call(
+            "classic.skills.uninstall",
+            json!({ "skillId": uploaded_id }),
+        )
+        .await;
+    assert!(uninstalled["error"].is_null(), "{uninstalled}");
+
+    // 3. Built-in Marketplace (list / detail / install)
+    let cat_root = builtin_catalog.path().to_string_lossy().into_owned();
+    let mp_list = client
+        .call(
+            "classic.skills.marketplace_list",
+            json!({ "catalogRoot": cat_root }),
+        )
+        .await;
+    assert!(mp_list["error"].is_null(), "{mp_list}");
+    assert_eq!(mp_list["result"]["entries"].as_array().unwrap().len(), 1);
+    let mp_detail = client
+        .call(
+            "classic.skills.marketplace_detail",
+            json!({ "catalogRoot": cat_root, "catalogId": "builtin-hello" }),
+        )
+        .await;
+    assert!(mp_detail["error"].is_null(), "{mp_detail}");
+    let mp_install = client
+        .call(
+            "classic.skills.marketplace_install",
+            json!({ "catalogRoot": cat_root, "catalogId": "builtin-hello" }),
+        )
+        .await;
+    assert!(mp_install["error"].is_null(), "{mp_install}");
+    assert_eq!(mp_install["result"]["ok"], true);
+
+    // 4. SkillHub Marketplace (query / detail / status / sync / categories)
+    let sh_cats = client
+        .call(
+            "classic.skills.skillhub_categories",
+            json!({ "baseUrl": base_url }),
+        )
+        .await;
+    assert!(sh_cats["error"].is_null(), "{sh_cats}");
+    let sh_query = client
+        .call(
+            "classic.skills.skillhub_query",
+            json!({ "baseUrl": base_url, "keyword": "hub" }),
+        )
+        .await;
+    assert!(sh_query["error"].is_null(), "{sh_query}");
+    assert_eq!(sh_query["result"]["items"][0]["slug"], "hub-demo");
+    let sh_detail = client
+        .call(
+            "classic.skills.skillhub_detail",
+            json!({ "baseUrl": base_url, "namespace": "peer", "slug": "hub-demo" }),
+        )
+        .await;
+    assert!(sh_detail["error"].is_null(), "{sh_detail}");
+    let sh_status = client
+        .call("classic.skills.skillhub_status", json!({}))
+        .await;
+    assert_eq!(sh_status["result"]["indexed"], 1);
+    let sh_sync = client.call("classic.skills.skillhub_sync", json!({})).await;
+    assert!(sh_sync["error"].is_null(), "{sh_sync}");
+
+    // 5. ADR 136 Qoder Skill Marketplace (taxonomies / query / detail / install)
+    let q_tax = client
+        .call(
+            "classic.skills.qoder_taxonomies",
+            json!({ "baseUrl": base_url }),
+        )
+        .await;
+    assert!(q_tax["error"].is_null(), "{q_tax}");
+    assert_eq!(q_tax["result"]["items"][0]["code"], "coding");
+
+    let q_query = client
+        .call(
+            "classic.skills.qoder_query",
+            json!({ "baseUrl": base_url, "keyword": "git" }),
+        )
+        .await;
+    assert!(q_query["error"].is_null(), "{q_query}");
+    assert_eq!(q_query["result"]["items"][0]["skillId"], "qoder-git-helper");
+
+    let q_detail = client
+        .call(
+            "classic.skills.qoder_detail",
+            json!({ "baseUrl": base_url, "skillId": "qoder-git-helper" }),
+        )
+        .await;
+    assert!(q_detail["error"].is_null(), "{q_detail}");
+    assert_eq!(q_detail["result"]["version"], "1.2.0");
+
+    let q_install = client
+        .call(
+            "classic.skills.qoder_install",
+            json!({ "baseUrl": base_url, "skillId": "qoder-git-helper" }),
+        )
+        .await;
+    assert!(q_install["error"].is_null(), "{q_install}");
+    assert_eq!(q_install["result"]["skillId"], "qoder-git-helper");
+
+    let all_skills = client.call("classic.skills.list", json!({})).await;
+    assert!(
+        all_skills["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["skillId"] == "qoder-git-helper"),
+        "ADR 136 installed Qoder skill must appear in skills.list: {all_skills}"
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn wave2a_t5_input_prediction_adr115_and_independent_ledger() {
+    let home = init_wave1a_home();
+    let ws_dir = TempDir::new().unwrap();
+    let ws_str = ws_dir.path().to_string_lossy().into_owned();
+
+    // Start local loopback OpenAI-compatible mock server for input prediction inference.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+    let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_srv = Arc::clone(&seen_requests);
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_for_srv);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut socket).await;
+                seen.lock().await.push(req);
+                let sse = [
+                    format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "chatcmpl-pred-1",
+                            "object": "chat.completion.chunk",
+                            "model": "gpt-4o-mini",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": "{\"kind\":\"continuation\",\"suffix\":\" and check the build output\"}"
+                                },
+                                "finish_reason": null
+                            }]
+                        })
+                    ),
+                    format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "chatcmpl-pred-1",
+                            "object": "chat.completion.chunk",
+                            "model": "gpt-4o-mini",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                            "usage": {
+                                "prompt_tokens": 64,
+                                "completion_tokens": 12,
+                                "total_tokens": 76
+                            }
+                        })
+                    ),
+                    "data: [DONE]\n\n".to_owned(),
+                ]
+                .join("");
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(sse.as_bytes()).await;
+            });
+        }
+    });
+
+    let base_url_for_loader = format!("{base_url}/chat/completions");
+    let loader: peer_core_rpc::ModelLoader =
+        Arc::new(move |_home, _pid, _effort, _thinking, _ct| {
+            let ep = base_url_for_loader.clone();
+            Box::pin(async move {
+                let generation = GenerationOptions {
+                    chat_dialect: ChatDialect::Environment,
+                    ..Default::default()
+                };
+                let model = NativeModel::new(
+                    ModelConfig {
+                        endpoint: ep,
+                        model: "gpt-4o-mini".into(),
+                        provider: "mock-openai".into(),
+                        wire: Wire::Chat,
+                        generation,
+                    },
+                    None,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+                Ok(ResolvedTurnModel {
+                    provider_id: "pred-prov::gpt-4o-mini".into(),
+                    effort: "default".into(),
+                    model,
+                })
+            })
+        });
+
+    let (mut client, shutdown, handle) = spawn_server(home.path(), Some(loader)).await;
+
+    // 1. Before configuring input_predictor role, status MUST report model_unconfigured (never silently falls back!).
+    let status_before = client.call("input_prediction.status", json!({})).await;
+    assert!(status_before["error"].is_null(), "{status_before}");
+    assert_eq!(status_before["result"]["reason"], "model_unconfigured");
+
+    // 2. Register workspace, add provider, bind input_predictor role, and create a classic conversation with public turns.
+    let added_ws = client
+        .call("workspace.add", json!({ "path": ws_str }))
+        .await;
+    assert!(added_ws["error"].is_null(), "{added_ws}");
+    let ws_id = added_ws["result"]["id"].as_str().unwrap().to_owned();
+
+    let added_prov = client
+        .call(
+            "classic.llm.providers.add",
+            json!({
+                "name": "Predictor Mini",
+                "channelId": "openai-compatible",
+                "provider": "openai",
+                "baseUrl": base_url,
+                "apiKey": "sk-local-mock",
+                "model": "gpt-4o-mini",
+                "isDefault": true,
+                "supportsTools": true,
+                "supportsStructured": true,
+                "contextWindow": 128000,
+                "inputPrice": 0.15,
+                "outputPrice": 0.60
+            }),
+        )
+        .await;
+    assert!(added_prov["error"].is_null(), "{added_prov}");
+    let prov_id = added_prov["result"]["id"].as_str().unwrap().to_owned();
+
+    let routed = client
+        .call(
+            "model_routing.update",
+            json!({
+                "roles": {
+                    "input_predictor": {
+                        "mode": "fixed",
+                        "target": { "modelId": prov_id }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(routed["error"].is_null(), "{routed}");
+
+    let status_ready = client.call("input_prediction.status", json!({})).await;
+    assert_eq!(status_ready["result"]["reason"], "ready");
+
+    // Create classic conversation and persist a completed user + assistant turn.
+    let conv = client
+        .call(
+            "classic.conversations.create",
+            json!({ "title": "Pred Conv", "workspacePath": ws_str, "mode": "chat" }),
+        )
+        .await;
+    assert!(conv["error"].is_null(), "{conv}");
+    let conv_id = conv["result"]["id"].as_str().unwrap().to_owned();
+    let append_u1 = client
+        .call(
+            "classic.conversations.appendMessage",
+            json!({
+                "id": conv_id,
+                "message": { "id": "m-u1", "role": "user", "content": "How do I run tests?" }
+            }),
+        )
+        .await;
+    assert!(append_u1["error"].is_null(), "{append_u1}");
+    let append_a1 = client
+        .call(
+            "classic.conversations.appendMessage",
+            json!({
+                "id": conv_id,
+                "message": { "id": "m-a1", "role": "assistant", "content": "Run cargo test in the workspace root." }
+            }),
+        )
+        .await;
+    assert!(append_a1["error"].is_null(), "{append_a1}");
+
+    // 3. input_prediction.request -> candidate minted with zero tools in upstream model call.
+    let draft = "Please run cargo test";
+    let draft_utf16 = draft.encode_utf16().count();
+    let pred_req = client
+        .call(
+            "input_prediction.request",
+            json!({
+                "requestId": "req-1",
+                "workspaceId": ws_id,
+                "conversationId": conv_id,
+                "composerInstanceId": "composer-1",
+                "surface": "desktop_classic",
+                "mode": "continuation",
+                "draftVersion": 1,
+                "draftText": draft,
+                "selectionStart": draft_utf16,
+                "selectionEnd": draft_utf16
+            }),
+        )
+        .await;
+    assert!(pred_req["error"].is_null(), "{pred_req}");
+    assert_eq!(pred_req["result"]["kind"], "candidate", "{pred_req}");
+    let candidate = &pred_req["result"]["candidate"];
+    assert_eq!(candidate["insertionText"], " and check the build output");
+    let candidate_id = candidate["candidateId"].as_str().unwrap().to_owned();
+
+    // 4. input_prediction.validate -> valid once, stale on second use (one-shot consumption!).
+    let valid_1 = client
+        .call(
+            "input_prediction.validate",
+            json!({
+                "composerInstanceId": "composer-1",
+                "requestId": "req-1",
+                "candidateId": candidate_id
+            }),
+        )
+        .await;
+    assert_eq!(valid_1["result"]["kind"], "valid");
+    let valid_2 = client
+        .call(
+            "input_prediction.validate",
+            json!({
+                "composerInstanceId": "composer-1",
+                "requestId": "req-1",
+                "candidateId": candidate_id
+            }),
+        )
+        .await;
+    assert_eq!(valid_2["result"]["kind"], "stale");
+
+    // 5. input_prediction.cancel
+    let cancelled = client
+        .call(
+            "input_prediction.cancel",
+            json!({ "composerInstanceId": "composer-1", "requestId": "req-2" }),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["kind"], "cancelled");
+
+    // 6. ADR 115 independent ledger verification:
+    //    - Written to <data_home>/usage/input-prediction.jsonl (reservation + settlement)
+    //    - NEVER contains draftText or candidate insertionText
+    //    - NEVER touches <data_home>/usage/requests.jsonl
+    let ledger_path = home.path().join("usage/input-prediction.jsonl");
+    assert!(
+        ledger_path.exists(),
+        "independent prediction ledger must exist"
+    );
+    let ledger_text = fs::read_to_string(&ledger_path).unwrap();
+    let rows: Vec<Value> = ledger_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        rows.len() >= 2,
+        "expected reserved + settled rows: {rows:?}"
+    );
+    assert!(rows.iter().any(|r| r["accountingState"] == "reserved"));
+    assert!(rows.iter().any(|r| r["accountingState"] == "settled"));
+    assert!(
+        !ledger_text.contains(draft) && !ledger_text.contains("check the build output"),
+        "ADR 115 violation: ledger must never persist draft or candidate text: {ledger_text}"
+    );
+    assert!(
+        !home.path().join("usage/requests.jsonl").exists(),
+        "ADR 115 violation: prediction must not write into main usage/requests.jsonl"
+    );
+
+    let status_after = client.call("input_prediction.status", json!({})).await;
+    assert_eq!(status_after["result"]["requests"], 1);
+    assert!(status_after["result"]["tokens"].as_u64().unwrap() >= 76);
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    llm_server.abort();
+}

@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
 import os from 'node:os';
 import path from 'node:path';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotDirectory, createProjectRegistry, createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
+import { createBotDirectory, createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
+import { createFixtureProjectRegistry as createProjectRegistry } from './fixture-project-registry.mjs';
 import { assertIsolatedHome, seedBotShellHome, RC_SCALE } from './seed-bot-shell-home.mjs';
 import { seedExecutionHistory, EXECUTION_HISTORY_SCALE } from './seed-execution-history.mjs';
 import { seedExecutionWorkload } from './seed-execution-workload.mjs';

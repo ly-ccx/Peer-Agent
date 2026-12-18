@@ -1,7 +1,7 @@
 /** Actual release-tag data compatibility; all writes confined to mkdtemp roots. */
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
@@ -10,9 +10,80 @@ import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from '../packages/protocol/node_modules/typescript/lib/typescript.js';
 import { createConversationStore } from '../packages/conversation-store/dist/index.mjs';
-import { createGoalPlanStore, createAutomationStore, createProjectRegistry, createBotProfileStore,
-  loadMigratedSettings } from '../apps/desktop/electron/main/host-runtime/index.mjs';
+import { createGoalPlanStore, createAutomationStore, createBotProfileStore } from '../apps/desktop/electron/main/host-runtime/index.mjs';
+import { createFixtureProjectRegistry as createProjectRegistry } from '../apps/desktop/scripts/fixture-project-registry.mjs';
 import { createTaggedSource } from './rc-tagged-source.mjs';
+
+function resolvePeerNativeBinary() {
+  const candidates = [
+    process.env.PEER_CORE_BINARY_PATH,
+    path.join(repository, 'target/release/peer-native'),
+    path.join(repository, 'target/debug/peer-native'),
+    path.join(repository, 'target/release/peer-native.exe'),
+    path.join(repository, 'target/debug/peer-native.exe'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  execFileSync('cargo', ['build', '--locked', '-p', 'peer-cli', '--bin', 'peer-native'], {
+    cwd: repository,
+    stdio: 'ignore',
+  });
+  return path.join(repository, process.platform === 'win32' ? 'target/debug/peer-native.exe' : 'target/debug/peer-native');
+}
+
+async function loadMigratedSettings(settingsFile, { now } = {}) {
+  const binary = resolvePeerNativeBinary();
+  const dataHome = path.dirname(settingsFile);
+  const env = {
+    ...process.env,
+    PEER_AGENT_HOME: dataHome,
+    NO_PROXY: '127.0.0.1,localhost',
+    ...(typeof now === 'function' ? { PEER_SETTINGS_MIGRATION_NOW: now().toISOString() } : {}),
+  };
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, ['core', '--stdio'], {
+      cwd: repository,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buffer = '';
+    let settled = false;
+    let result = null;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+    child.on('error', (err) => finish(err));
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line.startsWith('{')) continue;
+        const msg = JSON.parse(line);
+        if (msg.id === 1) {
+          if (msg.error) return finish(new Error(`core.initialize failed: ${JSON.stringify(msg.error)}`));
+          send({ jsonrpc: '2.0', id: 2, method: 'settings.get', params: {} });
+        } else if (msg.id === 2) {
+          if (msg.error) return finish(new Error(`settings.get failed: ${JSON.stringify(msg.error)}`));
+          result = msg.result?.settings ?? msg.result ?? {};
+          send({ jsonrpc: '2.0', id: 3, method: 'core.shutdown', params: {} });
+          child.stdin.end();
+        }
+      }
+    });
+    child.on('close', () => {
+      if (result !== null) finish(null, result);
+      else finish(new Error('peer-native core --stdio closed before returning settings.get'));
+    });
+    send({ jsonrpc: '2.0', id: 1, method: 'core.initialize', params: { protocolVersion: 1, client: { name: 'rc-upgrade-matrix', version: '1.0.0' } } });
+  });
+}
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 const entries = ['apps/desktop/electron/main/settings-store.mjs', 'packages/conversation-store/src/index.mjs',
@@ -126,7 +197,7 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const settings = upgrade(consecutive, betas[i]); identity ??= settings.workspaces[0].id; assert.equal(settings.workspaces[0].id, identity); preserved(consecutive);
       return { stableIdentity: true };
     });
-    await check('beta.5 -> 0.0.18 reader/write -> RC re-upgrade preserves all new data', () => {
+    await check('beta.5 -> 0.0.18 reader/write -> RC re-upgrade preserves all new data', async () => {
       const f = fixture('downgrade'); const settings = upgrade(f, betas.at(-1)), workspaceId = settings.workspaces[0].id;
       const conversations = createConversationStore({ storeDir: path.join(f.home, 'conversations') });
       const agent = conversations.createConversation({ role: 'project_agent', workspaceId, workspacePath: f.folder, title: 'New bot' });
@@ -146,13 +217,13 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const oldConversations = old.conversations.createConversationStore({ storeDir: path.join(f.home, 'conversations') });
       for (const row of [f.classic, agent, task]) assert.ok(oldConversations.getPersistedConversationHistory(row.id).messages.length > 0);
       verifyFiles(f.home, protectedFiles);
-      assert.equal(loadMigratedSettings(f.settingsFile).workspaces[0].id, workspaceId); verifyFiles(f.home, protectedFiles); preserved(f, true);
+      assert.equal((await loadMigratedSettings(f.settingsFile)).workspaces[0].id, workspaceId); verifyFiles(f.home, protectedFiles); preserved(f, true);
       return { classicAndNewConversationsReadable: 3, protectedFiles: Object.keys(protectedFiles).length };
     });
-    await check('migration backup failure keeps original settings and legacy data', () => {
+    await check('migration backup failure keeps original settings and legacy data', async () => {
       const f = fixture('backup-failure'), original = readFileSync(f.settingsFile), now = () => new Date('2026-10-01T00:00:00.000Z');
       mkdirSync(path.join(f.home, 'settings.json.bak-v0-2026-10-01T00-00-00.000Z'));
-      const result = loadMigratedSettings(f.settingsFile, { now, log() {} }); assert.equal(result.schemaVersion, undefined);
+      const result = await loadMigratedSettings(f.settingsFile, { now, log() {} }); assert.equal(result.schemaVersion, undefined);
       assert.deepEqual(readFileSync(f.settingsFile), original); preserved(f);
     });
     for (const version of updaterVersions) await check(`${version} auto -> GA stable updater graduation`, async () => {
