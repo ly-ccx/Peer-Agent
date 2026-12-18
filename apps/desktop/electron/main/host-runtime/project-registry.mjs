@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { withRecoverableDirectoryLock } from './model-config-file.mjs';
+import { withRecoverableDirectoryLock } from './directory-lock.mjs';
 import { DATA_STORE_ENTRIES } from './data-store.mjs';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

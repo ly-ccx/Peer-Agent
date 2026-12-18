@@ -9,6 +9,25 @@ use serde_json::{Value, json};
 use std::sync::OnceLock;
 mod go;
 
+pub(super) fn go_wire_for_model(model: &str) -> &'static str {
+    go::wire(model)
+}
+
+pub(super) fn go_base_url(wire: Wire, configured: &str, default: &str) -> String {
+    go::base_url(wire, configured, default)
+}
+
+pub(super) fn go_reasoning(wire: &str, model: &str, flat: &Value) -> Result<Value, ModelError> {
+    go::reasoning(wire, model, flat)
+}
+
+pub(super) fn go_headers(
+    wire: Wire,
+    flat: &Value,
+) -> Result<serde_json::Map<String, Value>, ModelError> {
+    go::headers(wire, flat)
+}
+
 pub(super) struct Channel {
     pub wire: Wire,
     pub endpoint: String,

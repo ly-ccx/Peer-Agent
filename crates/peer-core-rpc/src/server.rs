@@ -315,7 +315,11 @@ impl PeerHub {
         Ok(merged)
     }
 
-    async fn broadcast_notification(&self, method: &str, params: Value) -> io::Result<()> {
+    pub(crate) async fn broadcast_notification(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> io::Result<()> {
         let writers: Vec<FrameWriter> = {
             let Ok(guard) = self.clients.lock() else {
                 return Ok(());
@@ -783,6 +787,7 @@ pub struct CoreEngine {
     pub runtime: Arc<NativeConversationRuntime>,
     pub streams: ClassicStreamRegistry,
     pub goals: ClassicGoalRegistry,
+    pub llm: Arc<crate::llm_coordinator::LlmCoordinator>,
     pub project_host: Arc<ProjectHostRuntime>,
     routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
@@ -915,6 +920,7 @@ impl CoreEngine {
             runtime,
             streams,
             goals: ClassicGoalRegistry::new(),
+            llm: Arc::new(crate::llm_coordinator::LlmCoordinator::new()),
             project_host,
             routine_wake,
             project_io: Arc::new(ProjectIo::default()),
@@ -1017,6 +1023,7 @@ impl CoreEngine {
         let engine = Arc::clone(&self.computer_use);
         let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
         self.project_host.begin_shutdown();
+        self.llm.shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
@@ -1060,6 +1067,15 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) fn llm(&self) -> &Arc<crate::llm_coordinator::LlmCoordinator> {
+        &self.engine.llm
+    }
+    pub(crate) fn hub(&self) -> &Arc<PeerHub> {
+        &self.engine.hub
+    }
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.engine.shutdown.clone()
+    }
     /// Select response formatting only. Client labels confer no authority.
     pub(crate) fn control_format(&self) -> bool {
         self.engine.hub.clients.lock().ok().is_some_and(|slots| {
@@ -1766,6 +1782,42 @@ impl ServerContext {
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,
             "classic.llm.quota" => classic_llm::handle_quota(self, params).await,
+            "classic.llm.channels.list" => classic_llm::handle_channels_list(),
+            "classic.llm.service_templates.list" => classic_llm::handle_service_templates_list(),
+            "classic.llm.providers.list" => classic_llm::handle_providers_list(self),
+            "classic.llm.providers.groups" => classic_llm::handle_providers_groups(self),
+            "classic.llm.providers.add" => classic_llm::handle_providers_add(self, params).await,
+            "classic.llm.providers.update" => {
+                classic_llm::handle_providers_update(self, params).await
+            }
+            "classic.llm.providers.duplicate" => {
+                classic_llm::handle_providers_duplicate(self, params).await
+            }
+            "classic.llm.providers.add_model" => {
+                classic_llm::handle_providers_add_model(self, params).await
+            }
+            "classic.llm.providers.duplicate_model" => {
+                classic_llm::handle_providers_duplicate_model(self, params).await
+            }
+            "classic.llm.providers.remove" => {
+                classic_llm::handle_providers_remove(self, params).await
+            }
+            "classic.llm.providers.remove_group" => {
+                classic_llm::handle_providers_remove_group(self, params).await
+            }
+            "classic.llm.providers.set_default" => {
+                classic_llm::handle_providers_set_default(self, params).await
+            }
+            "classic.llm.providers.test" => classic_llm::handle_providers_test(self, params).await,
+            "classic.llm.models.list" => classic_llm::handle_models_list(self, params).await,
+            "classic.llm.models.fetch" => classic_llm::handle_models_fetch(self, params).await,
+            "classic.llm.pricing.backfill" => classic_llm::handle_pricing_backfill(self).await,
+            "classic.llm.account_usage" => classic_llm::handle_account_usage(self, params).await,
+            "classic.llm.oauth.start" => classic_llm::handle_oauth_start(self, params).await,
+            "classic.llm.oauth.cancel" => classic_llm::handle_oauth_cancel(self, params).await,
+            "classic.llm.oauth.pending" => classic_llm::handle_oauth_pending(self),
+            "classic.llm.infer" => classic_llm::handle_infer(self, params).await,
+            "classic.llm.countTokens" => classic_llm::handle_count_tokens(self, params).await,
             "project.memory.pin" => project::handle_memory_pin(self, params),
             "project.memory.forget" => project::handle_memory_forget(self, params),
             "project.memory.restore" => project::handle_memory_restore(self, params),

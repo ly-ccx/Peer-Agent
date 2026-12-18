@@ -26,12 +26,16 @@ function fixture(t, decorateDirectory = directory => directory) {
     conversationStore: { listConversations: () => [meta], getPersistedConversationHistory: () => history,
       subscribeChanges(listener) { onChange = listener; return () => {}; } },
     getProjectAgent: () => ({ projectAccess: { directory: decorateDirectory({ get: () => bot }) } }),
-    llmConfigStore: { getDecryptedApiKey: () => 'fixture-key' },
     trustedWindows: { getRole: value => value === sender ? 'main' : null },
     usageLog: createUsageRequestLog({ logFile: path.join(directory, 'usage.jsonl') }),
-    fetchImpl: async (_url, init) => {
-      bodies.push(JSON.parse(init.body));
-      return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: '{"kind":"next_turn","text":"检查一下过渡。"}' } }], usage: { prompt_tokens: 10, completion_tokens: 10 } })}\n\ndata: [DONE]\n\n`);
+    inferLlm: async (payload) => {
+      bodies.push(payload);
+      return {
+        ok: true,
+        content: '{"kind":"next_turn","text":"检查一下过渡。"}',
+        toolCalls: [],
+        usage: { inputTokens: 10, outputTokens: 10 },
+      };
     },
   });
   t.after(service.dispose);
@@ -132,13 +136,17 @@ test('reasoning-capable models disable thinking (reasoning_effort=none) and hand
       reasoningEffortValues: ['none', 'minimal', 'low', 'medium', 'high'], contextWindow: 1000000 }],
     conversationStore: { listConversations: () => [meta], getPersistedConversationHistory: () => history, subscribeChanges: () => () => {} },
     getProjectAgent: () => ({ projectAccess: { directory: { get: () => bot } } }),
-    llmConfigStore: { getDecryptedApiKey: () => 'fixture-key' },
     trustedWindows: { getRole: value => value === sender ? 'main' : null },
     usageLog: createUsageRequestLog({ logFile: path.join(directory, 'usage.jsonl') }),
-    fetchImpl: async (_url, init) => {
-      bodies.push(JSON.parse(init.body));
+    inferLlm: async (payload) => {
+      bodies.push(payload);
       const fenced = '```json\n{"kind":"next_turn","text":"一起修完并提 PR。"}\n```';
-      return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: fenced } }], usage: { prompt_tokens: 180, completion_tokens: 18 } })}\n\ndata: [DONE]\n\n`);
+      return {
+        ok: true,
+        content: fenced,
+        toolCalls: [],
+        usage: { inputTokens: 180, outputTokens: 18 },
+      };
     },
   });
   t.after(service.dispose);
@@ -147,5 +155,5 @@ test('reasoning-capable models disable thinking (reasoning_effort=none) and hand
   assert.equal(result.kind, 'candidate');
   assert.equal(result.candidate.insertionText, '一起修完并提 PR。');
   assert.equal(bodies.length, 1);
-  assert.equal(bodies[0].reasoning_effort, 'none', 'reasoning models supporting none must explicitly disable thinking');
+  assert.equal(bodies[0].effort, 'none', 'reasoning models supporting none must explicitly disable thinking');
 });

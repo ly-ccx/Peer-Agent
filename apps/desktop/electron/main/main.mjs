@@ -85,20 +85,14 @@ import { getOAuthWindowWebContents } from './window-routing.mjs';
 import { createMcpRegistry } from './mcp-registry.mjs';
 import { createMcpCredentialResolver, createMcpCredentialStore } from './mcp-credential-store.mjs';
 import { disconnectMcp, finishMcpOAuth, getMcpPrompt, probeMcpConnection, readMcpResource, startMcpOAuth, testMcpConnection } from './mcp-client.mjs';
-import { createLlmConfigStore } from './llm-config-store.mjs';
 import { collectUsageStats } from './usage-stats.mjs';
 import { collectCacheHitRateMetrics } from './cache-hit-rate.mjs';
 import { collectUsageDaily } from './usage-daily.mjs';
 import { collectUsageDay } from './usage-day.mjs';
-import { listChannelDescriptors, listServiceTemplates, resolveChannel } from './provider-channels.mjs';
-import { fetchWithConnectionRecovery } from './provider-transports/recovering-fetch.mjs';
-import { resolveModelsDevCachePath } from './provider-adapters/models-dev-registry.mjs';
 import { createHostRestarter } from './host-restart.mjs';
 import { createHostRestartApplicationService } from './host-restart-application-service.mjs';
 import { createMcpApplicationService } from './mcp-application-service.mjs';
 import { createPendingTaskApplicationService } from './pending-task-application-service.mjs';
-import { createProviderConfigurationApplicationService } from './provider-configuration-application-service.mjs';
-import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
 import { createTrayController } from './tray-controller.mjs';
 import { createTrayPopoverController } from './tray-popover-window.mjs';
@@ -152,10 +146,6 @@ import {
   reprojectContextAccountingWindow,
 } from '@peer-agent/runtime-core';
 import { contextAccountingModelKey } from '@peer-agent/protocol';
-import {
-  countAnthropicCanonicalRequest,
-  countGeminiCanonicalRequest,
-} from './provider-adapters/context-count-adapter.mjs';
 import { buildSystemContext, renderSystemContext } from './llm-prompts.mjs';
 import { createContextBaselineRecorder } from './prompt/context-baseline-recorder.mjs';
 import { createPromptSnapshotStore } from './prompt/prompt-snapshot-store.mjs';
@@ -173,7 +163,6 @@ import { createGoalTaskBranchAdapter } from './goal-task-branch.mjs';
 import { createGoalDeliveryHandoff } from './goal-delivery-handoff.mjs';
 import { preparePlanExecutionWorkspace } from './goal-preferred-worktree.mjs';
 import { resolveGitBranchPrefix } from '@peer-agent/system-context';
-import { fetchProviderAccountUsage as fetchProviderSubscriptionQuota } from './account-usage.mjs';
 import {
   applyGoalMessageRoute,
   consumesRequestedUserInput,
@@ -187,7 +176,6 @@ import {
   getCompaction,
   updateCompactionProgress,
 } from './compaction-registry.mjs';
-import { resolveProviderCredential, refreshExpiredOAuthProviders } from './provider-credential-resolver.mjs';
 import {
   bindDesktopAppLifecycle,
   closeMainWindowForQuit,
@@ -415,11 +403,11 @@ const MCP_OAUTH_CALLBACK_URL = mcpOAuthCallback.url;
 const closeMcpOAuthCallback = mcpOAuthCallback.dispose;
 const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
-const llmConfigStore = createLlmConfigStore({
-  invalidateCatalog: id => {
-    if (classicCoreBridge.isAvailable()) void classicCoreBridge.subscriptionModels({ id, invalidate: true }).catch(() => {});
-  },
-});
+// Read-only mirror populated from Rust Peer Core (`classic.llm.providers.*` and
+// `llm.providers.changed`). Electron main never reads or locks the config file.
+const llmProviderViewCache = {
+  listProviders: () => classicCoreBridge.getCachedLlmProviders(),
+};
 const conversationStore = createConversationStore();
 const readNotificationMessages = createConversationNotificationReader(conversationStore);
 const classicAdapter = createClassicJsonlAdapter(conversationStore);
@@ -512,6 +500,13 @@ const classicCoreBridge = createClassicCoreBridge({
   broadcast: broadcastToAllWindows,
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
   onProjectBotConversationChanged: (payload) => notifyProjectBotConversationChanged(payload),
+  onLlmProvidersChanged: () => projectAgentDirectory?.notifyModelsChanged?.(),
+  openExternal: (url) => shell.openExternal(url),
+  writeClipboard: (text) => clipboard.writeText(text),
+  sendOAuthEvent: (sender, channel, payload) => {
+    const target = getOAuthWindowWebContents(sender, BrowserWindow.getAllWindows());
+    if (isUiSenderReady(target)) target.send(channel, payload);
+  },
   onProjectBotHostStateChanged: ({ active, reason }) => {
     if (active) {
       broadcastToAllWindows('project-agent:obligation-grants', {});
@@ -656,7 +651,7 @@ const taskOverviewAggregator = createTaskOverviewAggregator({
   // localToolHost 在 startLocalRuntime 后才赋值；list 时惰性读取，避免启动环依赖。
   listShellTasks: () => localToolHost?.listShellTasks?.() ?? [],
   // 把 modelProviderId（配置项 UUID）解析成可读提供商/模型名；勿直接展示 id。
-  listProviders: () => llmConfigStore.listProviders(),
+  listProviders: () => classicCoreBridge.getCachedLlmProviders(),
   listActiveStreams: () => chatStreamApplicationService?.listActive?.().streams ?? [],
   artifactRoots: {
     shell: path.join(dataHome, 'shell-artifacts'),
@@ -721,7 +716,7 @@ function recordProviderBaseline(reason, provider) {
 }
 
 function getDefaultProviderView() {
-  const providers = llmConfigStore.listProviders();
+  const providers = classicCoreBridge.getCachedLlmProviders();
   return providers.find((provider) => provider.isDefault && provider.apiKeyConfigured)
     || providers.find((provider) => provider.apiKeyConfigured)
     || providers.find((provider) => provider.isDefault)
@@ -1075,8 +1070,8 @@ desktopPreviewProvider = !isPackaged && !isManagedPreview
     hostVisualReview: createDesktopHostVisualReview({
       runVerifier: (input) => runPlanVisualVerifier({
         ...input,
-        llmConfigStore,
-        resolveCredential: (provider) => resolveProviderCredential({ provider, llmConfigStore }),
+        listProviders: () => classicCoreBridge.listLlmProviders(),
+        inferLlm: (params) => classicCoreBridge.inferLlm(params),
         modelProviderId: resolveConversationModelProviderId({
           conversationStore, conversationId: input.plan?.conversationId,
         }),
@@ -1209,9 +1204,12 @@ async function runClassicVisualVerification({
     role: 'visual_verifier',
     sinceMs: startOfLocalDayMs(),
   });
+  const visualProviders = classicCoreBridge.isAvailable()
+    ? await classicCoreBridge.listLlmProviders()
+    : classicCoreBridge.getCachedLlmProviders();
   const routed = resolveRoleRoute({
     role: 'visual_verifier',
-    providers: llmConfigStore.listProviders(),
+    providers: visualProviders,
     routing: settingsStore.getAll()?.modelRouting,
     workerModelProviderId,
     spentUsd,
@@ -1243,8 +1241,8 @@ async function runClassicVisualVerification({
       signal: controller.signal,
       goalPlanStore,
       workspacePath: resolvedWorkspace,
-      llmConfigStore,
-      resolveCredential: (provider) => resolveProviderCredential({ provider, llmConfigStore }),
+      listProviders: () => classicCoreBridge.listLlmProviders(),
+      inferLlm: (params) => classicCoreBridge.inferLlm(params),
       modelProviderId: routed.selection?.modelProviderId || workerModelProviderId,
     });
     return {
@@ -1437,55 +1435,67 @@ const pendingTaskApplicationService = createPendingTaskApplicationService({
   },
 });
 
-const modelsDevCachePath = resolveModelsDevCachePath(dataHome);
-
-const providerConfigurationApplicationService = createProviderConfigurationApplicationService({
-  listChannels: () => listChannelDescriptors(),
-  listServiceTemplates: () => listServiceTemplates(),
-  refreshExpiredOAuth: () => refreshExpiredOAuthProviders({ llmConfigStore }),
-  backfillMissingPricing: () => llmConfigStore.backfillMissingPricingFromModelsDev({
-    fetchImpl: fetchWithConnectionRecovery,
-    cachePath: modelsDevCachePath,
-  }),
-  listProviders: () => llmConfigStore.listProviders(),
-  listGroups: () => llmConfigStore.listGroups(),
-  addProvider: (config) => llmConfigStore.addProvider(config),
-  updateProvider: (id, patch) => llmConfigStore.updateProvider(id, patch),
-  duplicateProvider: (id) => llmConfigStore.duplicateProvider(id),
-  duplicateModel: (id) => llmConfigStore.duplicateModel(id),
-  addModel: (groupId, patch) => llmConfigStore.addModel(groupId, patch),
-  removeProvider: (id) => llmConfigStore.removeProvider(id),
-  removeGroup: (groupId) => llmConfigStore.removeGroup(groupId),
-  setDefault: (id) => llmConfigStore.setDefault(id),
-  testConnection: (id) => llmConfigStore.testConnection(id),
-  completePrompt: (params) => (
-    classicCoreBridge.isAvailable()
-      ? classicCoreBridge.completeLlmPrompt(params)
-      : llmConfigStore.completePrompt(params)
-  ),
-  recordBaseline: (reason, provider) => recordProviderBaseline(reason, provider),
-  notifyOAuthRefreshed: ({ reason, refreshed }) => {
-    console.info(`[llm] silent oauth refresh (${reason}): refreshed ${refreshed} credential(s)`);
-    broadcastToAllWindows('llm:oauth:refreshed', { reason, refreshed });
+const providerConfigurationApplicationService = Object.freeze({
+  listChannels: () => classicCoreBridge.listLlmChannels(),
+  listServiceTemplates: () => classicCoreBridge.listLlmServiceTemplates(),
+  listGroups: () => classicCoreBridge.listLlmGroups(),
+  listProviders: () => classicCoreBridge.listLlmProviders(),
+  listChatProviders: () => classicCoreBridge.listLlmProviders(),
+  async add(config) {
+    const provider = await classicCoreBridge.addLlmProvider(config);
+    if (provider?.isDefault) recordProviderBaseline('initial', provider);
+    return provider;
   },
-  reportRefreshError: (error) => {
-    console.warn('[llm] silent oauth refresh failed:', error?.message || error);
-  },
-  reportBackfillResult: (reason, result) => {
-    if (result?.updated) {
-      console.info(
-        `[llm] models.dev pricing backfill (${reason}): updated ${result.updated}/${result.examined}`,
-      );
+  async update(id, patch) {
+    const before = classicCoreBridge.getCachedLlmProviders().find((p) => p.id === id) ?? null;
+    const updated = await classicCoreBridge.updateLlmProvider(id, patch);
+    if (updated?.isDefault && (!before || before.provider !== updated.provider || before.model !== updated.model)) {
+      recordProviderBaseline('model_switch', updated);
     }
+    return updated;
   },
-  reportBackfillError: (error) => {
-    console.warn('[llm] models.dev pricing backfill failed:', error?.message || error);
+  duplicate: (id) => classicCoreBridge.duplicateLlmProvider(id),
+  duplicateModel: (id) => classicCoreBridge.duplicateLlmModel(id),
+  addModel: (groupId, patch) => classicCoreBridge.addLlmModel(groupId, patch),
+  async remove(id) {
+    const beforeDefault = classicCoreBridge.getCachedLlmProviders().find((p) => p.isDefault) ?? null;
+    const providers = await classicCoreBridge.removeLlmProvider(id);
+    const afterDefault = providers.find((p) => p.isDefault) ?? null;
+    if (beforeDefault?.id === id && afterDefault) {
+      recordProviderBaseline('model_switch', afterDefault);
+    }
+    return providers;
   },
+  async removeGroup(groupId) {
+    const beforeDefault = classicCoreBridge.getCachedLlmProviders().find((p) => p.isDefault) ?? null;
+    const providers = await classicCoreBridge.removeLlmGroup(groupId);
+    const afterDefault = providers.find((p) => p.isDefault) ?? null;
+    if (beforeDefault && (beforeDefault.groupId ?? beforeDefault.id) === groupId && afterDefault) {
+      recordProviderBaseline('model_switch', afterDefault);
+    }
+    return providers;
+  },
+  async setDefault(id) {
+    const beforeDefault = classicCoreBridge.getCachedLlmProviders().find((p) => p.isDefault) ?? null;
+    const providers = await classicCoreBridge.setDefaultLlmProvider(id);
+    const afterDefault = providers.find((p) => p.id === id) ?? null;
+    if (afterDefault && beforeDefault?.id !== afterDefault.id) {
+      recordProviderBaseline('model_switch', afterDefault);
+    }
+    return providers;
+  },
+  test: (id) => classicCoreBridge.testLlmProvider(id),
+  complete: (params) => classicCoreBridge.completeLlmPrompt(params),
 });
 
 const providerBillingSync = createProviderBillingSync({
   BrowserWindow, session,
-  getProvider: groupId => llmConfigStore.listProviders().find(item => (item.groupId || item.id) === groupId),
+  getProvider: async (groupId) => {
+    const list = classicCoreBridge.isAvailable()
+      ? await classicCoreBridge.listLlmProviders()
+      : classicCoreBridge.getCachedLlmProviders();
+    return list.find(item => (item.groupId || item.id) === groupId);
+  },
   readBudget: classicCoreBridge.getChannelBudget,
   saveBudget: classicCoreBridge.saveChannelBudget,
 });
@@ -1496,36 +1506,20 @@ function getOrdinaryBrowserContents(id) {
   return providerBillingSync.ownsContents(contents) ? null : contents;
 }
 
-const providerAccessApplicationService = createProviderAccessApplicationService({
-  listAccountModels: params => classicCoreBridge.subscriptionModels(params),
-  fetchQuota: (id, force) => fetchProviderSubscriptionQuota({
-    providerId: id,
-    llmConfigStore,
-    force,
-    readBudget: classicCoreBridge.getChannelBudget,
-    fetchImpl: (url, init) => fetchWithConnectionRecovery(url, init, {
-      provider: 'subscription-quota',
-      model: 'quota',
-    }),
-  }),
-  listProviders: () => llmConfigStore.listProviders(),
-  addProvider: (draft) => llmConfigStore.addProvider(draft),
-  updateProvider: (id, patch) => llmConfigStore.updateProvider(id, patch),
-  removeProvider: (id) => llmConfigStore.removeProvider(id),
-  getCredential: (id) => llmConfigStore.getCredential(id, { timeoutMs: 0 }),
-  setOAuthTokens: (id, tokens, options) => llmConfigStore.setOAuthTokens(id, tokens, options),
-  refreshOAuthTokens: (id, tokens, refresh) => llmConfigStore.refreshOAuthTokens(id, tokens, refresh),
-  getApiKeyRequestConfig: (id) => llmConfigStore.getApiKeyRequestConfig(id, { timeoutMs: 0 }),
-  fetchWithRecovery: (url, init, context) => fetchWithConnectionRecovery(url, init, context),
-  registryFetchImpl: fetchWithConnectionRecovery,
-  registryCachePath: modelsDevCachePath,
-  openExternal: (url) => shell.openExternal(url),
-  writeClipboard: (text) => clipboard.writeText(text),
-  sendOAuthEvent: (sender, channel, payload) => {
-    const target = getOAuthWindowWebContents(sender, BrowserWindow.getAllWindows());
-    if (isUiSenderReady(target)) target.send(channel, payload);
+const providerAccessApplicationService = Object.freeze({
+  quota: (id, force = false) => classicCoreBridge.fetchLlmAccountUsage(id, Boolean(force)),
+  async startOAuth(caller, params = {}) {
+    const result = await classicCoreBridge.startLlmOAuth(caller, params);
+    if (result?.success && result.provider) {
+      recordProviderBaseline('oauth_login', result.provider);
+    }
+    return result;
   },
-  recordBaseline: (reason, provider) => recordProviderBaseline(reason, provider),
+  openPendingOAuth: () => classicCoreBridge.openPendingLlmOAuth(),
+  cancelOAuth: () => classicCoreBridge.cancelLlmOAuth(),
+  listModels: (id, force = false) => classicCoreBridge.listLlmModels(id, Boolean(force)),
+  fetchModels: (config) => classicCoreBridge.fetchLlmModels(config),
+  dispose: () => { void classicCoreBridge.cancelLlmOAuth().catch(() => {}); },
 });
 
 const mcpApplicationService = createMcpApplicationService({
@@ -1572,7 +1566,7 @@ const conversationApplicationService = createConversationApplicationService({
   getConversation: createConversationReadProjection({
     conversationStore,
     goalPlanStore,
-    llmConfigStore,
+    llmConfigStore: llmProviderViewCache,
     readWindow: (id, options = {}) => classicAdapter.getWindow({
       conversationId: id,
       ...(options.limit != null ? { limit: options.limit } : {}),
@@ -2144,9 +2138,11 @@ const goalApplicationService = createGoalApplicationService({
 
 function registerDesktopIpcHost() {
   const inputPrediction = createDesktopInputPrediction({ getSettings: () => settingsStore.getAll(),
-    listModels: llmConfigStore.listProviders, llmConfigStore, conversationStore,
+    listModels: () => classicCoreBridge.getCachedLlmProviders(),
+    inferLlm: (params) => classicCoreBridge.inferLlm(params),
+    conversationStore,
     getProjectAgent: () => projectAgentDirectory, trustedWindows: trustedWindowRegistry,
-    isBusy: id => chatStreamApplicationService.listActive().conversationIds.includes(id), fetchImpl: (...args) => net.fetch(...args) });
+    isBusy: id => chatStreamApplicationService.listActive().conversationIds.includes(id) });
   const productLinkService = createProductLinkService({
     openExternal: (url) => shell.openExternal(url),
   });
@@ -2174,7 +2170,9 @@ function registerDesktopIpcHost() {
         projects: [],
         activeProjectId: 'workspace-root',
         availableLocales,
-        llmProviders: llmConfigStore.listProviders(),
+        llmProviders: classicCoreBridge.isAvailable()
+          ? await classicCoreBridge.listLlmProviders()
+          : classicCoreBridge.getCachedLlmProviders(),
       }),
       getSession: () => sessionStore.getSession(),
       listCapabilities: () => capabilityRegistry.refreshCapabilities(),
@@ -2209,7 +2207,7 @@ function registerDesktopIpcHost() {
     ...createSettingsIpcRegistrations({
       settings: settingsApplicationService,
       listRoutingRuntimes: () => readRoutingRuntimeDirectory(classicCoreBridge),
-      permissions: permissionGrantService, listProviders: () => llmConfigStore.listProviders(),
+      permissions: permissionGrantService, listProviders: () => classicCoreBridge.getCachedLlmProviders(),
     }),
     ...createHostIpcRegistrations({
       os: {
@@ -2299,7 +2297,7 @@ function registerDesktopIpcHost() {
             return conversationApplicationService.get(payload);
           }
           const page = await classicCoreBridge.getConversation(payload);
-          return projectConversationWindowPage(page, { goalPlanStore, llmConfigStore });
+          return projectConversationWindowPage(page, { goalPlanStore, llmConfigStore: llmProviderViewCache });
         },
         updateTitle: (payload) => (
           classicCoreBridge.isAvailable()
@@ -2417,7 +2415,7 @@ function registerDesktopIpcHost() {
         stats: () => (
           classicCoreBridge.isAvailable()
             ? classicCoreBridge.getUsageStats()
-            : collectUsageStats({ conversationStore, llmConfigStore })
+            : collectUsageStats({ conversationStore, llmConfigStore: llmProviderViewCache })
         ),
         daily: (params) => (
           classicCoreBridge.isAvailable()
@@ -2427,7 +2425,7 @@ function registerDesktopIpcHost() {
         day: (params) => (
           classicCoreBridge.isAvailable()
             ? classicCoreBridge.getUsageDay(params)
-            : collectUsageDay({ ...params, llmConfigStore })
+            : collectUsageDay({ ...params, llmConfigStore: llmProviderViewCache })
         ),
         cacheHitRate: () => (
           classicCoreBridge.isAvailable()
@@ -2717,7 +2715,7 @@ function registerDesktopIpcHost() {
       workspace: workspaceApplicationService, broadcast: broadcastToAllWindows,
       hostLeases, holdsLease: (workspaceId) => hostLeases.holds(workspaceId), acquireLease: (id) => hostLeases.acquire(id), releaseLease: (id) => hostLeases.release(id),
       getSettings: () => settingsStore.getAll(), readRuntimePolicy: () => settingsStore.getRuntimePolicy(), mergeSettings: (patch) => settingsStore.merge(patch),
-      dialog, BrowserWindow, shell, listModels: () => llmConfigStore.listProviders(),
+      dialog, BrowserWindow, shell, listModels: () => classicCoreBridge.getCachedLlmProviders(),
       readUiDelivery: (plan) => desktopPreviewProvider?.authority.read(plan.planId, plan),
       onReady: (api) => { projectAgentDirectory = api; trayController?.refreshBadge(); },
       onViewing: (workspaceId) => {
@@ -3595,7 +3593,10 @@ async function handleChatCompact({ conversationId, streamId }) {
   try {
     const refreshed = conversationStore.getConversation(conversationId);
     const refreshedHistory = refreshed?.messages ? projectConversationHistory(refreshed.messages) : null;
-    const providers = llmConfigStore.listProviders().filter((p) => p.apiKeyConfigured);
+    const allProviders = classicCoreBridge.isAvailable()
+      ? await classicCoreBridge.listLlmProviders()
+      : classicCoreBridge.getCachedLlmProviders();
+    const providers = allProviders.filter((p) => p.apiKeyConfigured);
     const provider = (conv.modelProviderId && providers.find((p) => p.id === conv.modelProviderId))
       || providers.find((p) => p.isDefault)
       || providers[0]
@@ -3659,7 +3660,10 @@ async function handleChatContextRestored(
   if (activeMessages.length === 0) return null;
   const continuityContext = desktopContinuityContextFromProjection(canonicalHistory);
 
-  const providers = llmConfigStore.listProviders().filter((p) => p.apiKeyConfigured);
+  const allProviders = classicCoreBridge.isAvailable()
+    ? await classicCoreBridge.listLlmProviders()
+    : classicCoreBridge.getCachedLlmProviders();
+  const providers = allProviders.filter((p) => p.apiKeyConfigured);
   const provider = (modelProviderId && providers.find((p) => p.id === modelProviderId))
     || (conv.modelProviderId && providers.find((p) => p.id === conv.modelProviderId))
     || providers.find((p) => p.isDefault)
@@ -3705,42 +3709,18 @@ async function handleChatContextRestored(
       : 0,
     modelKey: contextAccountingModelKey(provider?.id, provider?.model),
   };
-  const resolvedChannel = provider ? resolveChannel(provider) : null;
-  let credential = null;
-  try {
-    credential = provider
-      ? await resolveProviderCredential({ provider, llmConfigStore })
-      : null;
-  } catch {
-    credential = null;
-  }
-  const exactAnthropic = resolvedChannel?.wire === 'anthropic-messages'
-    && Boolean(credential?.apiKey);
-  const exactGemini = resolvedChannel?.wire === 'gemini'
-    && credential?.authMethod === 'api_key'
-    && Boolean(credential?.apiKey);
-  const countCapability = exactAnthropic || exactGemini
+  const exactAnthropic = provider?.resolvedWire === 'anthropic-messages'
+    && (provider?.authMethod || 'api_key') === 'api_key'
+    && Boolean(provider?.apiKeyConfigured);
+  const exactGemini = provider?.resolvedWire === 'gemini'
+    && (provider?.authMethod || 'api_key') === 'api_key'
+    && Boolean(provider?.apiKeyConfigured);
+  const countCapability = (exactAnthropic || exactGemini) && classicCoreBridge.isAvailable()
     ? { kind: 'provider_count_api' }
     : { kind: 'observed_usage_only' };
   let snapshot;
-  if (exactAnthropic || exactGemini) {
-    const canonicalRequest = exactAnthropic
-      ? {
-          model: provider.model,
-          system: systemPrompt,
-          messages: projectedMessages.filter((message) => message.role !== 'system'),
-          tools,
-          effort: conv.effort || 'default',
-          supportsReasoning: Boolean(provider.supportsReasoning),
-          promptCaching: provider.supportsPromptCaching !== false,
-          maxOutputTokens: provider.maxOutputTokens || 0,
-        }
-      : {
-          model: provider.model,
-          messages: projectedMessages,
-          tools,
-          maxOutputTokens: provider.maxOutputTokens || 0,
-        };
+  if (countCapability.kind === 'provider_count_api') {
+    const nonSystemMessages = projectedMessages.filter((message) => message.role !== 'system');
     const pipeline = createContextAccountingCompactionPipeline({
       identity,
       contextWindow: provider.contextWindow || null,
@@ -3752,20 +3732,20 @@ async function handleChatContextRestored(
           : null,
         provider?.contextWindow,
       ),
-      buildRequest: () => canonicalRequest,
-      countRequest: exactAnthropic
-        ? (request) => countAnthropicCanonicalRequest({
-            baseUrl: provider.baseUrl,
-            apiKey: credential.apiKey,
-            headers: resolvedChannel?.headers,
-            ...request,
-          })
-        : (request) => countGeminiCanonicalRequest({
-            baseUrl: provider.baseUrl,
-            apiKey: credential.apiKey,
-            headers: resolvedChannel?.headers,
-            ...request,
-          }),
+      buildRequest: () => ({
+        id: provider.id,
+        system: systemPrompt,
+        messages: nonSystemMessages,
+        tools,
+        effort: conv.effort || 'default',
+      }),
+      countRequest: async (request) => {
+        const res = await classicCoreBridge.countLlmTokens(request);
+        if (!res || typeof res.inputTokens !== 'number') {
+          throw new Error(res?.error || 'context_count_unavailable');
+        }
+        return { inputTokens: res.inputTokens };
+      },
       compact: ({ state }) => ({ compacted: false, state }),
       send: async () => {
         throw new Error('restored_count_only_must_not_send');
@@ -4073,7 +4053,11 @@ async function startDesktopAffordances() {
 async function startBackgroundWork() {
   await wait(0);
   // 首窗和 IPC ready 后再启动非关键后台工作；失败只降级，不影响 Desktop 可用性。
-  void providerConfigurationApplicationService.scheduleMissingPricingBackfill('startup');
+  if (classicCoreBridge.isAvailable()) {
+    void classicCoreBridge.backfillLlmPricing().catch((err) => {
+      console.warn('[llm] models.dev pricing backfill failed:', err?.message || err);
+    });
+  }
   void createShellEnvSnapshot().catch((err) => {
     console.warn('[shell-env-snapshot] background create failed:', err?.message || err);
   });
@@ -4148,7 +4132,10 @@ async function startPeerCoreBridge() {
     },
     hostHandlers: classicCoreBridge.createHostHandlers(),
     embeddedBrowserHost,
-    onReady: () => notifyBotBus({ type: 'ready' }),
+    onReady: () => {
+      notifyBotBus({ type: 'ready' });
+      void classicCoreBridge.warmLlmProvidersCache().catch(() => {});
+    },
     onUnexpectedExit: (error) => {
       classicCoreBridge.handleUnexpectedExit(error);
       notifyBotBus({ type: 'disconnected' });
@@ -4163,6 +4150,7 @@ async function startPeerCoreBridge() {
     await classicCoreBridge.setLocalAccessLevel(initialAccessLevel);
     const botConfig = buildProjectBotHostConfig({ includeWorkspaces: true });
     const botHostStatus = await classicCoreBridge.configureProjectBotHost(botConfig);
+    await classicCoreBridge.warmLlmProvidersCache().catch(() => {});
     peerCoreStartupPending = false;
     const botSummary = botHostStatus?.enabled === true
       ? `active(owned=${botHostStatus.ownedWorkspaces?.length ?? 0})`

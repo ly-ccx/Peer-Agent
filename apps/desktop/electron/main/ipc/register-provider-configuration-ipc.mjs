@@ -26,6 +26,7 @@ export function createProviderConfigurationIpcRegistrations({ providers } = {}) 
     removeGroup: assertFunction(providers?.removeGroup, 'providers.removeGroup'),
     setDefault: assertFunction(providers?.setDefault, 'providers.setDefault'),
     test: assertFunction(providers?.test, 'providers.test'),
+    complete: assertFunction(providers?.complete || (() => ({ success: false, error: 'unavailable', text: '' })), 'providers.complete'),
   };
 
   return Object.freeze([

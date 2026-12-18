@@ -11,9 +11,16 @@ use crate::{
 use peer_protocol::{JsonLimits, decode_json_bounded};
 use serde_json::Value;
 use std::{io::Read, path::Path, time::Duration};
+pub mod account_usage;
 mod binding;
+pub mod catalog_data;
 mod channel;
+pub mod connectivity;
+pub mod crud;
+pub mod models_catalog;
 mod transaction;
+#[cfg(test)]
+mod wave1a_tests;
 pub(crate) use binding::ModelBinding;
 pub(crate) use transaction::acquire as transaction;
 /// Legacy stored rows may still carry retired identifiers. Never resolve those rows as custom API keys.

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync, renameSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { previewRequirementRevision as revisionOf, readPreviewFile, ensurePreviewDirectory } from './desktop-preview-artifacts.mjs';
 import path from 'node:path';
-import { consumeVerifiedVisualResponse } from '../provider-transports/visual-request-context.mjs';
+import { consumeVerifiedVisualResponse } from './visual-request-context.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const JUDGMENT_DECISIONS = new Set(['passed', 'failed', 'unknown']);

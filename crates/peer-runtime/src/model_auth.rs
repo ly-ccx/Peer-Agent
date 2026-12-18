@@ -249,6 +249,224 @@ fn random() -> Result<zeroize::Zeroizing<String>, ModelError> {
         URL_SAFE_NO_PAD.encode(bytes.as_ref()),
     ))
 }
+pub(crate) async fn acquire_token(
+    home: &Path,
+    auth: &str,
+    cancel: &CancellationToken,
+    present: impl FnOnce(&peer_protocol::ModelAuthorizationPrompt) -> Result<(), ModelError>,
+) -> Result<Token, ModelError> {
+    let descriptor = provider(auth).ok_or(ModelError::new("native_model_auth_unsupported"))?;
+    if descriptor["login"]["kind"] == "device" {
+        return device::authorize_token(home, auth, cancel, present).await;
+    }
+    let config = LoginConfig::load(home, descriptor)?;
+    let verifier = random()?;
+    let state = random()?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (listener, redirect) = oauth_callback::listen(&config.redirect)
+        .await
+        .map_err(callback_error)?;
+    let mut authorization = config.authorization;
+    {
+        let mut query = authorization.query_pairs_mut();
+        for (key, value) in descriptor["login"]["parameters"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            query.append_pair(
+                key,
+                value
+                    .as_str()
+                    .ok_or(ModelError::new("model_oauth_config_invalid"))?,
+            );
+        }
+        query
+            .append_pair("client_id", descriptor["clientId"].as_str().unwrap())
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", &redirect)
+            .append_pair(
+                "scope",
+                descriptor["login"]["scope"]
+                    .as_str()
+                    .ok_or(ModelError::new("model_oauth_config_invalid"))?,
+            )
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state);
+    }
+    if cancel.is_cancelled() {
+        return Err(ModelError::new("CANCELLED"));
+    }
+    present(&peer_protocol::ModelAuthorizationPrompt {
+        authorization_url: authorization.to_string(),
+        user_code: None,
+        expires_at: None,
+    })?;
+    let callback = oauth_callback::wait(
+        listener,
+        &redirect,
+        authorization.as_str(),
+        cancel,
+        config.wait,
+        true,
+    )
+    .await
+    .map_err(callback_error)?;
+    let callback =
+        Url::parse(&callback).map_err(|_| ModelError::new("model_oauth_callback_failed"))?;
+    let code = zeroize::Zeroizing::new(
+        callback
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned(),
+    );
+    let mut form = Url::parse("https://unused.invalid").unwrap();
+    {
+        let mut query = form.query_pairs_mut();
+        query
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", descriptor["clientId"].as_str().unwrap())
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", &redirect)
+            .append_pair("code_verifier", &verifier);
+        if let Some(secret) = descriptor["clientSecret"].as_str() {
+            query.append_pair("client_secret", secret);
+        }
+    }
+    let form = zeroize::Zeroizing::new(form.query().unwrap().to_owned());
+    let network = crate::network::Network::new().map_err(|e| ModelError::new(e.0))?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ModelError::new("CANCELLED")),
+        result = token_http::request(&network, cancel, &config.token, &form, None) => {
+            result.map_err(|_| ModelError::new("model_oauth_exchange_failed"))?
+        }
+    };
+    Token::login(&response, auth, now_ms()?)
+}
+
+pub struct InteractiveOAuthResult {
+    pub provider: serde_json::Value,
+    pub models: Option<Vec<serde_json::Value>>,
+}
+
+/// Complete an interactive OAuth login (PKCE or Device Flow) against either an
+/// existing provider `existing_id` or a draft config `draft`.
+///
+/// The acquired OAuth token stays strictly inside `peer-runtime`, is persisted
+/// via `HelperClient` Vault under a guarded transaction, and scrubbed on drop.
+pub async fn run_interactive_oauth(
+    home: &Path,
+    existing_id: Option<&str>,
+    draft: Option<&serde_json::Value>,
+    auth_method: &str,
+    cancel: &CancellationToken,
+    present: impl FnOnce(&peer_protocol::ModelAuthorizationPrompt) -> Result<(), ModelError>,
+    on_token_ready: impl FnOnce(),
+) -> Result<InteractiveOAuthResult, String> {
+    if existing_id.is_none() && draft.is_none() {
+        return Err("provider id or draft required".to_owned());
+    }
+    if let Some(d) = draft
+        && crate::model_config::catalog_data::retired_model_config_code(d).is_some()
+    {
+        return Err(format!("unsupported_oauth_method:{auth_method}"));
+    }
+    if !matches!(auth_method, "oauth_chatgpt" | "oauth_grok") {
+        return Err(format!("unsupported_oauth_method:{auth_method}"));
+    }
+    let token = acquire_token(home, auth_method, cancel, present)
+        .await
+        .map_err(|e| e.code.to_owned())?;
+    on_token_ready();
+
+    let mut provider = crate::model_config::crud::commit_oauth_login(
+        home,
+        existing_id,
+        draft,
+        auth_method,
+        &token,
+        cancel,
+    )
+    .await?;
+
+    let mut models = None;
+    if auth_method == "oauth_grok"
+        && let Some(access) = token.text("access")
+        && let Ok(catalog) = crate::model_config::models_catalog::list_grok_models_with_token(
+            home,
+            provider.get("baseUrl").and_then(serde_json::Value::as_str),
+            access,
+            cancel,
+        )
+        .await
+        && let Some(list) = catalog.get("models").and_then(serde_json::Value::as_array)
+    {
+        let preferred = list
+            .iter()
+            .find(|m| m.get("id").and_then(serde_json::Value::as_str) == Some("grok-4.5"))
+            .or_else(|| list.first());
+        if let Some(pref) = preferred
+            && let Some(pref_id) = pref.get("id").and_then(serde_json::Value::as_str)
+            && provider.get("model").and_then(serde_json::Value::as_str) != Some(pref_id)
+            && let Some(target_id) = provider.get("id").and_then(serde_json::Value::as_str)
+        {
+            let mut patch = serde_json::Map::new();
+            patch.insert("model".into(), serde_json::json!(pref_id));
+            if let Some(cw) = pref.get("contextWindow").filter(|v| !v.is_null()) {
+                patch.insert("contextWindow".into(), cw.clone());
+            }
+            if let Some(sv) = pref.get("supportsVision").filter(|v| !v.is_null()) {
+                patch.insert("supportsVision".into(), sv.clone());
+            }
+            if let Some(sr) = pref.get("supportsReasoning").filter(|v| !v.is_null()) {
+                patch.insert("supportsReasoning".into(), sr.clone());
+            }
+            if let Ok(updated) = crate::model_config::crud::update_provider(
+                home,
+                target_id,
+                &serde_json::Value::Object(patch),
+                cancel,
+            )
+            .await
+            {
+                provider = updated;
+            }
+        }
+        models = Some(list.clone());
+    }
+
+    Ok(InteractiveOAuthResult { provider, models })
+}
+
+pub async fn refresh_channel_oauth(
+    home: &Path,
+    group_id: &str,
+    auth_method: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, ModelError> {
+    if !matches!(auth_method, "oauth_chatgpt" | "oauth_grok") {
+        return Err(ModelError::new("native_model_auth_unsupported"));
+    }
+    let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+    let channel = Account::channel(&config, group_id)?;
+    let before_expires = channel["oauthExpires"].as_u64();
+    let binding = crate::model_config::ModelBinding::for_catalog(home, &channel);
+    let key = format!("model/{group_id}/oauth-tokens");
+    let oauth =
+        crate::model_oauth::ModelOAuth::load(home, &key, auth_method, binding, cancel).await?;
+    let _ = oauth.access(cancel).await?;
+    let after = crate::model_config::read(&home.join("llm-providers.json")).ok();
+    let after_expires = after
+        .as_ref()
+        .and_then(|cfg| Account::channel(cfg, group_id).ok())
+        .and_then(|ch| ch["oauthExpires"].as_u64());
+    Ok(after_expires.is_some() && after_expires != before_expires)
+}
+
 pub async fn authorize(
     home: &Path,
     id: &str,

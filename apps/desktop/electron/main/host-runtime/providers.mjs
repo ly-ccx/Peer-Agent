@@ -4,15 +4,11 @@ export { createNodeHookRunner, matchesNodeHook, mostRestrictiveNodeHookDecision 
 export { createConfiguredNodeHookRunner, getNodeHookConfigPaths, loadNodeHookConfig, mergeNodeHookConfigs } from './node-hook-config.mjs';
 export { loadMigratedSettings, runSettingsMigrations, SETTINGS_MIGRATIONS } from './settings-migrations.mjs';
 export { createProjectRegistry, defaultProjectRegistryFile, isRemoteWorkspaceId, readRemoteAliases } from './project-registry.mjs';
-export { encodeGeminiGenerateContentRequest } from './provider-encoders/gemini-encoder.mjs';
-export { OPENAI_COMPLETION_TOKEN_PROBE, usesMaxCompletionTokens, adaptOpenAIChatParamRejection } from './provider-encoders/openai-completion-tokens.mjs';
-export { createProviderStreamTrace } from './provider-diagnostics/provider-trace-recorder.mjs';
 export { createMcpRegistry, slugifyMcpId } from './mcp-registry.mjs';
 export { __mcpClientInternals, callMcpTool, disconnectAll, disconnectMcp, discoverMcpManifest, finishMcpOAuth, getMcpPrompt, listMcpTools, normalizeMcpToolResult, probeMcpConnection, readMcpResource, startMcpOAuth, testMcpConnection } from './mcp-client.mjs';
 export { createMcpToolDefinitionsFromRegistry } from './mcp-tool-definitions.mjs';
 export { createSkillToolDefinition, createSkillToolDefinitionsFromStore, SKILL_PREFIX } from './skill-tool-definitions.mjs';
 export { createFailedClientToolResult, createPermissionGrant, nowIso } from './tool-result-factory.mjs';
-export { createAccountUsageAdapters } from './account-usage-adapters.mjs';
 export { emptyModelResponseCorrection, emptyModelResponseError, hasEmptyWriteNarration, hasIncompleteActionNarration, hasLiteralToolCallSyntax, hasUnsupportedToolClaim, shouldRetryNoToolResponse, thinkingOnlyResponseCorrection, thinkingOnlyResponseError, unsupportedToolResponseCorrection, unsupportedToolResponseError } from './chat-runtime/response-guard.mjs';
 export { startRemoteDeviceConnector } from './remote-device-connector.mjs';
 export { createRemoteBindingStore } from './remote-binding-store.mjs';

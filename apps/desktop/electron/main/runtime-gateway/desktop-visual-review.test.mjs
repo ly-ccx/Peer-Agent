@@ -12,7 +12,7 @@ import { createDesktopPreviewArtifactStore } from './desktop-preview-artifacts.m
 import { fingerprintPreviewSources, fingerprintPreviewBuild } from './desktop-preview-adapter.mjs';
 import { registerDesktopPreviewService, unregisterDesktopPreviewService } from './desktop-preview-service.mjs';
 import { runPlanVisualVerifier, requireDesktopVisualReview, cancelDesktopVisualReview } from './desktop-visual-review.mjs';
-import { encodedVisualImageHashes } from '../provider-encoders/visual-request-images.mjs';
+import { encodedVisualImageHashes } from './visual-request-context.mjs';
 
 // Fixture PNG + loopback SSE exercise real service/encoders/transports/authority.
 // They do NOT prove live model understanding or product UI acceptance.
@@ -67,32 +67,62 @@ function sse(wire, text) {
         : [{ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] }];
   return frames.map(v => `data: ${JSON.stringify(v)}\n\n`).join('') + (wire === 'openai' ? 'data: [DONE]\n\n' : '');
 }
-async function service(t, f, wire, scenario) {
+async function service(_t, f, wire, scenario) {
   const received = [];
-  const server = createServer(async (req, res) => {
-    const chunks = []; for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString('utf8'); received.push(body);
+  let inferCalls = 0;
+  const [channelId, resolvedWire] = formats[wire];
+  const config = {
+    id: 'fixture',
+    channelId,
+    resolvedWire,
+    wireOverride: resolvedWire,
+    model: 'fixture-model',
+    baseUrl: 'http://127.0.0.1:1/v1',
+    supportsVision: scenario !== 'no-vision',
+    supportsReasoning: false,
+    contextWindow: 100000,
+    apiKeyConfigured: true,
+    isDefault: true,
+  };
+  const inferLlm = async (payload) => {
+    inferCalls++;
+    const body = JSON.stringify({ system: payload.system, messages: payload.messages, tools: [] });
+    received.push(body);
     if (scenario === 'cancel') f.controller.abort();
     if (scenario === 'stale') writeFileSync(path.join(f.root, 'apps/desktop/renderer/changed.txt'), 'changed');
     const verdict = ['failed', 'inconclusive'].includes(scenario) ? scenario : 'passed';
-    const report = { kind: 'ui_visual_judgment', version: 1, assessments: [{ artifactRef: f.stored.artifactRef, verdict,
-      findings: ['fixture-private-answer'], repairSuggestions: verdict === 'failed' ? ['fixture-fix'] : [] }] };
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(sse(wire, scenario === 'malformed' ? 'not a report' : JSON.stringify(report)));
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  let credentials = 0;
-  const [channelId, wireOverride] = formats[wire];
-  const config = { id: 'fixture', channelId, wireOverride, model: 'fixture-model', baseUrl: `http://127.0.0.1:${server.address().port}`,
-    supportsVision: scenario !== 'no-vision', supportsReasoning: false, contextWindow: 100000, apiKeyConfigured: true, isDefault: true };
-  const llmConfigStore = {
-    listProviders: () => [config],
-    getDecryptedApiKey: () => { credentials++; return 'fixture-not-a-secret'; },
+    const report = {
+      kind: 'ui_visual_judgment',
+      version: 1,
+      assessments: [{
+        artifactRef: f.stored.artifactRef,
+        verdict,
+        findings: ['fixture-private-answer'],
+        repairSuggestions: verdict === 'failed' ? ['fixture-fix'] : [],
+      }],
+    };
+    return {
+      ok: true,
+      content: scenario === 'malformed' ? 'not a report' : JSON.stringify(report),
+      toolCalls: [],
+      usage: null,
+    };
   };
-  return { llmConfigStore, received, config, credentials: () => credentials,
-    invoke: () => runPlanVisualVerifier({ plan: f.plan, verifierRunId: `review:${randomUUID()}`, signal: f.controller.signal,
-      goalPlanStore: f.store, workspacePath: f.root, llmConfigStore, modelProviderId: 'fixture' }) };
+  return {
+    received,
+    config,
+    credentials: () => inferCalls,
+    invoke: () => runPlanVisualVerifier({
+      plan: f.plan,
+      verifierRunId: `review:${randomUUID()}`,
+      signal: f.controller.signal,
+      goalPlanStore: f.store,
+      workspacePath: f.root,
+      listProviders: async () => [config],
+      inferLlm,
+      modelProviderId: 'fixture',
+    }),
+  };
 }
 for (const wire of Object.keys(formats)) {
   for (const scene of ['application', 'background-runtime']) for (const scenario of ['passed', 'failed', 'inconclusive', 'missing-image', 'no-vision', 'cancel', 'stale', 'malformed']) {
@@ -130,7 +160,7 @@ for (const wire of Object.keys(formats)) {
         assert.equal(s.credentials(), 0); assert.equal(s.received.length, 0);
       } else {
         assert.equal(s.received.length, 1);
-        assert.deepEqual([...encodedVisualImageHashes(s.received[0], wire)], [f.stored.artifactHash]);
+        assert.deepEqual([...encodedVisualImageHashes(s.received[0], 'openai-chat')], [f.stored.artifactHash]);
         assert.match(s.received[0], /ui_visual_judgment/);
         assert.ok(s.received[0].includes(scene), 'scene facts must reach the model request');
         const body = JSON.parse(s.received[0]); assert.ok(!body.tools?.length, 'no tool execution loop');
@@ -158,44 +188,13 @@ test('review handles reject cloning, wrong scope and repeated use', async t => {
   assert.throws(() => requireDesktopVisualReview(handle, scope), /scope/);
 });
 
-test('independent review sends the same grok identity headers as chat', async t => {
-  const f = fixture(t);
-  const received = [];
-  const originalFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = originalFetch; });
-  globalThis.fetch = async (url, init = {}) => {
-    if (String(url) === 'https://x.ai/cli/stable') return new Response('1.0.46');
-    received.push({ url: String(url), headers: init.headers || {} });
-    return new Response('Upgrade Required', { status: 426, headers: { 'content-type': 'text/plain' } });
-  };
-  const config = { id: 'fixture', channelId: 'grok', authMethod: 'oauth_grok', model: 'grok-4.6',
-    supportsVision: true, supportsReasoning: false, contextWindow: 100000, apiKeyConfigured: true, isDefault: true };
-  const llmConfigStore = {
-    listProviders: () => [config],
-    getDecryptedApiKey: () => 'fixture-not-a-secret',
-    refreshOAuthTokens: async (_id, tokens) => {
-      assert.ok(tokens.expires > Date.now() + 60_000, 'this model-wire fixture supplies fresh credentials');
-      return { tokens, refreshed: false };
-    },
-    getCredential: () => ({ tokens: { access: 'fixture-not-a-secret', scope: 'api:access', expires: Date.now() + 3_600_000 } }),
-  };
-  await assert.rejects(runPlanVisualVerifier({ plan: f.plan, verifierRunId: `review:${randomUUID()}`,
-    signal: f.controller.signal, goalPlanStore: f.store, workspacePath: f.root, llmConfigStore, modelProviderId: 'fixture' }));
-  assert.equal(received.length, 1, 'review must still reach Grok');
-  const headers = new Headers(received[0].headers);
-  const value = (name) => headers.get(name);
-  assert.equal(value('x-grok-client-surface'), 'grok-build');
-  assert.equal(value('x-grok-client-version'), '1.0.46');
-  assert.equal(value('X-XAI-Token-Auth') ?? value('x-xai-token-auth'), 'xai-grok-cli');
-  assert.match(String(value('Authorization') ?? value('authorization') ?? ''), /^Bearer /);
-});
-
-test('unsupported wire and unavailable selected model fail before credential lookup', async t => {
+test('unsupported wire and unavailable selected model fail before inference', async t => {
   const f = fixture(t); const s = await service(t, f, 'openai', 'passed');
+  s.config.resolvedWire = 'not-a-supported-wire';
   s.config.wireOverride = 'not-a-supported-wire';
   await assert.rejects(s.invoke(), /wire/);
   assert.equal(s.credentials(), 0); assert.equal(s.received.length, 0);
-  s.config.wireOverride = 'openai-chat'; s.config.id = 'different-provider';
+  s.config.resolvedWire = 'openai-chat'; s.config.wireOverride = 'openai-chat'; s.config.id = 'different-provider';
   await assert.rejects(s.invoke(), /selected-provider-missing/);
   assert.equal(s.credentials(), 0); assert.equal(s.received.length, 0);
 });

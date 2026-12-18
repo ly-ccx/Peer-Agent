@@ -155,6 +155,114 @@ fn verification(
     }
     Ok(url.into())
 }
+pub(super) async fn authorize_token(
+    home: &Path,
+    auth: &str,
+    cancel: &CancellationToken,
+    present: impl FnOnce(&ModelAuthorizationPrompt) -> Result<(), ModelError>,
+) -> Result<Token, ModelError> {
+    let descriptor = provider(auth).ok_or(ModelError::new("native_model_auth_unsupported"))?;
+    let config = Config::load(home, descriptor)?;
+    let network = crate::network::Network::new().map_err(|e| ModelError::new(e.0))?;
+    let started = Instant::now();
+    let attempt = started + config.wait;
+    let request = form(&[
+        ("client_id", descriptor["clientId"].as_str().unwrap()),
+        ("scope", descriptor["login"]["scope"].as_str().unwrap()),
+    ]);
+    let (status, device) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ModelError::new("CANCELLED")),
+        response = tokio::time::timeout_at(
+            attempt,
+            token_http::exchange(&network, cancel, &config.device, &request, None, true),
+        ) => response.unwrap_or_else(|_| Err(ModelError::new("grok_device_code_expired")))?,
+    };
+    if !status.is_success() {
+        return Err(ModelError::new("grok_oauth_device_rejected"));
+    }
+    let secret = device
+        .text("device_code")
+        .filter(|v| v.len() <= 4096)
+        .ok_or(ModelError::new("grok_device_response_invalid"))?;
+    let code = device
+        .text("user_code")
+        .filter(|v| v.len() <= 128 && !v.chars().any(char::is_control) && !v.contains(secret))
+        .ok_or(ModelError::new("grok_device_response_invalid"))?;
+    let raw = device
+        .text("verification_uri_complete")
+        .or_else(|| device.text("verification_uri"))
+        .ok_or(ModelError::new("grok_device_response_invalid"))?;
+    let authorization_url = verification(raw, secret, &config, descriptor)?;
+    let lifetime = seconds(&device, "expires_in", 900)?;
+    let mut interval = Duration::from_secs(seconds(&device, "interval", 5)?);
+    let deadline = (Instant::now() + Duration::from_secs(lifetime)).min(attempt);
+    let expires = now_ms()?
+        .checked_add(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        )
+        .ok_or(ModelError::new("grok_device_response_invalid"))?;
+    let expires_at = time::OffsetDateTime::from_unix_timestamp_nanos(expires as i128 * 1000000)
+        .map_err(|_| ModelError::new("grok_device_response_invalid"))?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ModelError::new("grok_device_response_invalid"))?;
+    if cancel.is_cancelled() {
+        return Err(ModelError::new("CANCELLED"));
+    }
+    present(&ModelAuthorizationPrompt {
+        authorization_url,
+        user_code: Some(code.into()),
+        expires_at: Some(expires_at),
+    })?;
+    let request = form(&[
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", secret),
+        ("client_id", descriptor["clientId"].as_str().unwrap()),
+    ]);
+    loop {
+        let next = Instant::now() + interval;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ModelError::new("CANCELLED")),
+            _ = tokio::time::sleep_until(next.min(deadline)) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(ModelError::new("grok_device_code_expired"));
+        }
+        let (status, response) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ModelError::new("CANCELLED")),
+            response = tokio::time::timeout_at(
+                deadline,
+                token_http::exchange(&network, cancel, &config.token, &request, None, true),
+            ) => response.unwrap_or_else(|_| Err(ModelError::new("grok_device_code_expired")))?,
+        };
+        if status.is_success() {
+            let mut token = Token::login(&response, auth, now_ms()?)?;
+            if let Some(profile) = userinfo(&network, &config.userinfo, &token, cancel).await {
+                token.with_profile(&profile);
+            }
+            if cancel.is_cancelled() {
+                return Err(ModelError::new("CANCELLED"));
+            }
+            return Ok(token);
+        }
+        match response.text("error") {
+            Some("authorization_pending") => {}
+            Some("slow_down") => {
+                interval = interval
+                    .checked_add(Duration::from_secs(5))
+                    .ok_or(ModelError::new("grok_device_code_expired"))?
+            }
+            Some("access_denied") => return Err(ModelError::new("grok_oauth_access_denied")),
+            Some("expired_token") => return Err(ModelError::new("grok_device_code_expired")),
+            _ => return Err(ModelError::new("grok_oauth_login_rejected")),
+        }
+    }
+}
+
 pub(super) async fn authorize(
     account: &Account,
     before: &CredentialSnapshot,

@@ -258,12 +258,18 @@ function assertSystemContextProtocolContracts() {
 }
 
 function assertProviderAdaptersOwnProviderStreaming() {
-  for (const filePath of [
-    'apps/desktop/electron/main/provider-adapters/openai-chat-adapter.mjs',
-    'apps/desktop/electron/main/provider-adapters/anthropic-messages-adapter.mjs',
+  // ADR 165 Wave 1A: LLM provider streaming, config CRUD, OAuth, model catalog, and quota
+  // live 100% in Rust `peer-runtime` + `peer-core-rpc`. Legacy JS provider modules stay deleted.
+  for (const rustPath of [
+    'crates/peer-runtime/src/model.rs',
+    'crates/peer-runtime/src/model_config/crud.rs',
+    'crates/peer-runtime/src/model_config/models_catalog.rs',
+    'crates/peer-runtime/src/model_config/account_usage.rs',
+    'crates/peer-core-rpc/src/classic_llm.rs',
+    'crates/peer-core-rpc/src/llm_coordinator.rs',
   ]) {
-    if (!existsSync(path.join(repoRoot, filePath))) {
-      fail(`Provider streaming adapter is missing: ${filePath}`);
+    if (!existsSync(path.join(repoRoot, rustPath))) {
+      fail(`Rust Core LLM module is missing: ${rustPath}`);
     }
   }
 }
@@ -339,6 +345,19 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/runtime-gateway/local-goal-provider.mjs',
     'apps/desktop/electron/main/runtime-gateway/local-search-aggregate-provider.mjs',
     'apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs',
+    'apps/desktop/electron/main/llm-config-store.mjs',
+    'apps/desktop/electron/main/llm-oauth',
+    'apps/desktop/electron/main/provider-credential-resolver.mjs',
+    'apps/desktop/electron/main/provider-channels.mjs',
+    'apps/desktop/electron/main/provider-connectivity.mjs',
+    'apps/desktop/electron/main/account-usage.mjs',
+    'apps/desktop/electron/main/subscription-quota.mjs',
+    'apps/desktop/electron/main/provider-adapters',
+    'apps/desktop/electron/main/provider-encoders',
+    'apps/desktop/electron/main/provider-transports',
+    'apps/desktop/electron/main/provider-diagnostics',
+    'apps/desktop/electron/main/host-runtime/model-config-file.mjs',
+    'apps/desktop/electron/main/host-runtime/shared-model-config.mjs',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
@@ -351,9 +370,7 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/runtime-gateway/local-permission-gate.mjs',
     'apps/desktop/electron/main/runtime-gateway/objective-probe-gate.mjs',
     'apps/desktop/electron/main/runtime-gateway/visual-observation-projection.mjs',
-    'apps/desktop/electron/main/provider-adapters/message-sanitizer.mjs',
-    'apps/desktop/electron/main/provider-transports/provider-request-recovery.mjs',
-    'apps/desktop/electron/main/provider-transports/desktop-provider-request.mjs',
+    'apps/desktop/electron/main/runtime-gateway/visual-request-context.mjs',
   ]) {
     if (!existsSync(path.join(repoRoot, helperPath))) {
       fail(`Relocated Desktop host/transport helper is missing: ${helperPath}`);
@@ -376,6 +393,10 @@ function assertDesktopConvergedOnRustCore() {
     'chat-runtime/',
     'agent-host/',
     'tsGoalRunner',
+    'llm-config-store',
+    'llm-providers.json',
+    'withModelConfigLock',
+    'refreshExpiredOAuthProviders',
   ]) {
     if (main.includes(forbidden)) {
       fail(`main.mjs must not retain retired TS engine dependency: ${forbidden}`);
