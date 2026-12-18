@@ -4712,3 +4712,529 @@ fn fail_gate_turn_retries_bounded_before_unknown() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let admission = test_admission();
+    let res = k.settle_run(op("settle-1"), R, evidence("rep-1"))?;
+    let r_settled = Run { version: 2, ..R };
+
+    // 1. Without real main-chat history, autonomous_wake must NOT activate (preserves isolated tests).
+    let elig_empty = k.autonomous_wake_eligibility("w", "bot", &l, "m", &res)?;
+    assert!(!elig_empty.has_real_history);
+    assert!(!elig_empty.eligible());
+
+    // 2. Admit one real owner input -> becomes eligible.
+    k.enqueue_admitted_input(
+        op("owner-1"),
+        &l,
+        "owner-msg-1",
+        "Handle all steps",
+        None,
+        Some(&admission),
+    )?;
+    let elig = k.autonomous_wake_eligibility("w", "bot", &l, "m", &res)?;
+    assert!(elig.eligible());
+
+    // Claim the settled mail (transitions matter_results to running, version=2; mailbox leased, lease_gen=1, version=2).
+    let key = json!(["r", 0, 1]).to_string();
+    let snap = k.claim_task_turn(op("claim-1"), "bot", &key, 5000)?;
+    let mail = snap.target.unwrap();
+    let result = snap.result.unwrap();
+    let lease = Lease {
+        seq: mail.seq,
+        owner: "host",
+        generation: mail.lease_generation,
+        version: mail.version,
+    };
+
+    // 3. Atomic handoff + exact idempotency replay produces 1 attempt and 0 duplicate bubbles.
+    let handoff = || AutonomousWakeHandoff {
+        bot: "bot",
+        logical: &l,
+        run: r_settled,
+        lease,
+        result_id: &result.result_id,
+        result_version: result.version,
+        input_id: "auto-wake:r1",
+        prompt_text: "[Autonomous Progression Wake]\nProceed to step 2.",
+        evidence_digest: &result.evidence_digest,
+        source_progress: true,
+        admission: &admission,
+    };
+    let attempt_1 = k.handoff_settled_to_autonomous_wake(op("handoff-1"), handoff())?;
+    let attempt_1_replay = k.handoff_settled_to_autonomous_wake(op("handoff-1"), handoff())?;
+    assert_eq!(attempt_1, attempt_1_replay);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM turn_attempts WHERE input_id='auto-wake:r1'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='acked'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE finalization_status='no_reply' AND timeline_delivery_status='none'"
+        ),
+        1
+    );
+
+    // 4. pending_inputs() MUST hide autonomous_wake (and decision_gate) while exposing real owner input!
+    let snap_win = k.interaction_snapshot("w", "bot", &l, None)?;
+    let (pending, total, _) = snap_win.pending_inputs()?;
+    assert_eq!(
+        total, 1,
+        "only owner-msg-1 should be visible in pending_inputs"
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["inputId"], "owner-msg-1");
+    drop(snap_win);
+
+    // 5. foreground_submission works cleanly for autonomous_wake (task = None).
+    let sub = k
+        .foreground_submission("w", "bot", &l, "auto-wake:r1")?
+        .expect("autonomous_wake foreground submission");
+    assert_eq!(sub["surface"], "autonomous_wake");
+    assert_eq!(sub["workspaceId"], "w");
+    assert!(sub["lockedRuntime"].is_object());
+
+    // 6. Claim owner-msg-1 first so queue advances to auto-wake:r1, and verify finish_quiet_autonomous_turn REJECTS non-autonomous_wake!
+    let owner_claim = k
+        .claim_next_due_input(op("claim-owner"), &l, 5000)?
+        .unwrap();
+    assert_eq!(owner_claim.input_id, "owner-msg-1");
+    k.transition_attempt(
+        op("run-owner"),
+        &owner_claim.attempt_id,
+        owner_claim.version,
+        Transition::Running("t-owner"),
+    )?;
+    let owner_exec = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &owner_claim.attempt_id,
+        turn: "t-owner",
+        lease_generation: owner_claim.lease_generation,
+    };
+    k.record_foreground_execution(
+        owner_exec,
+        &json!({"id":"t-owner","turnId":"t-owner","kind":"agent_turn"}),
+        &[],
+    )?;
+    assert!(
+        matches!(
+            k.finish_quiet_autonomous_turn(owner_exec),
+            Err(Error::Fenced)
+        ),
+        "ordinary user input must NEVER be silently finished via finish_quiet_autonomous_turn"
+    );
+    let owner_msg = k.seal_foreground_reply(
+        owner_exec,
+        &json!({"kind":"agent_reply","role":"assistant","content":"On it."}),
+    )?;
+    k.finish_foreground_reply(
+        owner_exec,
+        &json!({"id":"t-owner-final","turnId":"t-owner","kind":"agent_turn"}),
+        &[],
+    )?;
+    assert!(!owner_msg.is_empty());
+
+    // 7. Claim auto-wake:r1, record private agent_turn, and finish quietly -> state='answered' with NULL timeline_message_id!
+    let wake_claim = k.claim_next_due_input(op("claim-wake"), &l, 5000)?.unwrap();
+    assert_eq!(wake_claim.input_id, "auto-wake:r1");
+    let claimed_info = k.claimed_input(F, "bot", &l, &wake_claim)?.unwrap();
+    assert_eq!(claimed_info.surface, "autonomous_wake");
+    assert_eq!(claimed_info.source_matter_id.as_deref(), Some("m"));
+    assert_eq!(
+        claimed_info.source_result_id.as_deref(),
+        Some(result.result_id.as_str())
+    );
+    k.transition_attempt(
+        op("run-wake"),
+        &wake_claim.attempt_id,
+        wake_claim.version,
+        Transition::Running("t-wake-1"),
+    )?;
+    let wake_exec = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &wake_claim.attempt_id,
+        turn: "t-wake-1",
+        lease_generation: wake_claim.lease_generation,
+    };
+    // Missing private agent_turn must be fenced.
+    assert!(matches!(
+        k.finish_quiet_autonomous_turn(wake_exec),
+        Err(Error::Fenced)
+    ));
+    k.record_foreground_execution(
+        wake_exec,
+        &json!({"id":"t-wake-1","turnId":"t-wake-1","kind":"agent_turn"}),
+        &[],
+    )?;
+    k.finish_quiet_autonomous_turn(wake_exec)?;
+    let (wake_state, wake_msg): (String, Option<String>) = k.db.query_row(
+        "SELECT state, timeline_message_id FROM turn_attempts WHERE attempt_id=?",
+        [&wake_claim.attempt_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(wake_state, "answered");
+    assert!(wake_msg.is_none());
+
+    // 8. Second matter settles -> visible final reply -> link_autonomous_finalization_reply links without duplicate timeline row!
+    let r2 = Run {
+        matter: "m2",
+        run: "r2",
+        epoch: 0,
+        version: 1,
+    };
+    k.initialize_run(
+        op("create-2"),
+        &l,
+        r2,
+        "s2",
+        &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),
+        10000,
+    )?;
+    let res2 = k.settle_run(op("settle-2"), r2, evidence("rep-2"))?;
+    let snap2 = k.claim_task_turn(op("claim-2"), "bot", &json!(["r2", 0, 1]).to_string(), 5000)?;
+    let mail2 = snap2.target.unwrap();
+    let result2 = snap2.result.unwrap();
+    k.handoff_settled_to_autonomous_wake(
+        op("handoff-2"),
+        AutonomousWakeHandoff {
+            bot: "bot",
+            logical: &l,
+            run: Run { version: 2, ..r2 },
+            lease: Lease {
+                seq: mail2.seq,
+                owner: "host",
+                generation: mail2.lease_generation,
+                version: mail2.version,
+            },
+            result_id: &result2.result_id,
+            result_version: result2.version,
+            input_id: "auto-wake:r2",
+            prompt_text: "[Autonomous Progression Wake]\nWrap up.",
+            evidence_digest: &result2.evidence_digest,
+            source_progress: true,
+            admission: &admission,
+        },
+    )?;
+    let wake2_claim = k
+        .claim_next_due_input(op("claim-wake-2"), &l, 5000)?
+        .unwrap();
+    k.transition_attempt(
+        op("run-wake-2"),
+        &wake2_claim.attempt_id,
+        wake2_claim.version,
+        Transition::Running("t-wake-2"),
+    )?;
+    let wake2_exec = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &wake2_claim.attempt_id,
+        turn: "t-wake-2",
+        lease_generation: wake2_claim.lease_generation,
+    };
+    let final_msg_id = k.seal_foreground_reply(
+        wake2_exec,
+        &json!({"kind":"agent_reply","role":"assistant","content":"All steps complete."}),
+    )?;
+    k.finish_foreground_reply(
+        wake2_exec,
+        &json!({"id":"t-wake-2","turnId":"t-wake-2","kind":"agent_turn"}),
+        &[],
+    )?;
+    assert!(k.link_autonomous_finalization_reply(F, &l, &wake2_claim.attempt_id, &res2)?);
+    // Idempotent second call returns false and writes zero extra rows.
+    assert!(!k.link_autonomous_finalization_reply(F, &l, &wake2_claim.attempt_id, &res2)?);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE entity_kind='result' AND purpose='reply'"
+        ),
+        0,
+        "link_autonomous_finalization_reply must NOT enqueue a second result/reply row"
+    );
+    while k.commit_next_timeline_item(F, &l)?.is_some() {}
+    let (fin_status, fin_msg, fin_summary, tl_status, tl_msg): (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = k.db.query_row(
+        "SELECT finalization_status,finalization_reply_message_id,finalization_summary,timeline_delivery_status,timeline_message_id
+         FROM matter_results WHERE result_id=?",
+        [&res2],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    assert_eq!(fin_status, "completed");
+    assert_eq!(fin_msg.as_deref(), Some(final_msg_id.as_str()));
+    assert_eq!(fin_summary.as_deref(), Some("All steps complete."));
+    assert_eq!(tl_status, "acked");
+    assert_eq!(tl_msg.as_deref(), Some(final_msg_id.as_str()));
+    Ok(())
+}
+
+#[test]
+fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let admission = test_admission();
+    k.enqueue_admitted_input(
+        op("owner-init"),
+        &l,
+        "owner-0",
+        "Start chain",
+        None,
+        Some(&admission),
+    )?;
+
+    // Helper to create + settle + claim a matter with given outcome & verification_json.
+    let spawn_and_claim = |k: &mut MatterKernelV10,
+                           tag: &str,
+                           now: i64,
+                           outcome: &str,
+                           verification_json: Value|
+     -> Result<(Run<'static>, Lease<'static>, ResultRecord)> {
+        let m: &'static str = Box::leak(format!("m-{tag}").into_boxed_str());
+        let r_id: &'static str = Box::leak(format!("r-{tag}").into_boxed_str());
+        let s_id = format!("s-{tag}");
+        let f = Fence { now, ..F };
+        let run = Run {
+            matter: m,
+            run: r_id,
+            epoch: 0,
+            version: 1,
+        };
+        k.initialize_run(
+            Operation { key: &format!("init-{tag}"), fence: f },
+            &l,
+            run,
+            &s_id,
+            &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),
+            50_000,
+        )?;
+        let res_id = k.settle_run(
+            Operation {
+                key: &format!("settle-{tag}"),
+                fence: f,
+            },
+            run,
+            Evidence {
+                report_digest: &format!("dig-{tag}"),
+                commit: None,
+                evidence_refs: vec!["proof".into()],
+                outcome,
+                lease_token: 1,
+            },
+        )?;
+        k.record_verification(
+            Operation {
+                key: &format!("ver-{tag}"),
+                fence: f,
+            },
+            Run { version: 2, ..run },
+            &res_id,
+            1,
+            if outcome == "completed" {
+                "passed"
+            } else {
+                "blocked"
+            },
+            &verification_json,
+        )?;
+        let snap = k.claim_task_turn(
+            Operation {
+                key: &format!("claim-{tag}"),
+                fence: f,
+            },
+            "bot",
+            &json!([r_id, 0, 1]).to_string(),
+            now + 5000,
+        )?;
+        let mail = snap.target.unwrap();
+        let res = snap.result.unwrap();
+        Ok((
+            Run { version: 2, ..run },
+            Lease {
+                seq: mail.seq,
+                owner: "host",
+                generation: mail.lease_generation,
+                version: mail.version,
+            },
+            res,
+        ))
+    };
+
+    // Part A: 3 consecutive no-progress settlements -> 1st & 2nd allowed, 3rd trips ConsecutiveNoProgress!
+    for (idx, (outcome, ver)) in [
+        ("failed", json!({})),
+        (
+            "completed",
+            json!({"attentionFlags":["zero_tool_execution"]}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = 200 + (idx as i64) * 10;
+        let (run, lease, res) = spawn_and_claim(&mut k, &format!("idle-{idx}"), now, outcome, ver)?;
+        let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
+        assert!(!chain.current_progress);
+        assert_eq!(chain.effective_idle, (idx as u32) + 1);
+        assert!(chain.breaker_reason.is_none());
+        k.handoff_settled_to_autonomous_wake(
+            Operation {
+                key: &format!("handoff-idle-{idx}"),
+                fence: Fence { now, ..F },
+            },
+            AutonomousWakeHandoff {
+                bot: "bot",
+                logical: &l,
+                run,
+                lease,
+                result_id: &res.result_id,
+                result_version: res.version,
+                input_id: &format!("auto-wake:idle-{idx}"),
+                prompt_text: "No-progress retry",
+                evidence_digest: &res.evidence_digest,
+                source_progress: chain.current_progress,
+                admission: &admission,
+            },
+        )?;
+    }
+
+    let (run3, lease3, res3) = spawn_and_claim(
+        &mut k,
+        "idle-2",
+        250,
+        "completed",
+        json!({"attentionFlags":["zero_tool_execution"]}),
+    )?;
+    let chain3 = k.evaluate_autonomous_chain("w", "bot", &l, &res3)?;
+    assert_eq!(chain3.effective_idle, 3);
+    assert_eq!(
+        chain3.breaker_reason,
+        Some(AutonomousBreakerReason::ConsecutiveNoProgress)
+    );
+    let gate_id = k.trip_autonomous_chain_breaker(
+        Operation {
+            key: "trip-idle",
+            fence: Fence { now: 250, ..F },
+        },
+        AutonomousBreakerTrip {
+            bot: "bot",
+            logical: &l,
+            run: run3,
+            lease: lease3,
+            result_id: &res3.result_id,
+            result_version: res3.version,
+            reason: AutonomousBreakerReason::ConsecutiveNoProgress,
+            summary: "连续 3 轮无实质进展，已暂停并挂起拍板卡。",
+        },
+    )?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM decision_gates WHERE context_md='autonomous_chain_limit' AND status='open'"
+        ),
+        1
+    );
+
+    // Answering the gate resets the watermark to 0!
+    k.answer_decision_gate(
+        Operation {
+            key: "ans-breaker",
+            fence: Fence { now: 260, ..F },
+        },
+        &gate_id,
+        1,
+        &json!([{"questionId":"autonomous_chain_continue","optionId":"continue_autonomous"}]),
+    )?;
+    let wake_target = k.read_answered_gate_wake_target("w", &gate_id)?;
+    assert!(
+        wake_target.is_some(),
+        "answered breaker gate must yield Main Bot wake target"
+    );
+
+    // Part B: 6 successful hops -> 7th trips TotalChainLimit -> owner message resets to 0!
+    for idx in 0..6 {
+        let now = 300 + (idx as i64) * 10;
+        let (run, lease, res) =
+            spawn_and_claim(&mut k, &format!("ok-{idx}"), now, "completed", json!({}))?;
+        let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
+        assert!(chain.current_progress);
+        assert_eq!(chain.chain_total, idx as u32);
+        assert_eq!(chain.effective_idle, 0);
+        assert!(chain.breaker_reason.is_none());
+        k.handoff_settled_to_autonomous_wake(
+            Operation {
+                key: &format!("handoff-ok-{idx}"),
+                fence: Fence { now, ..F },
+            },
+            AutonomousWakeHandoff {
+                bot: "bot",
+                logical: &l,
+                run,
+                lease,
+                result_id: &res.result_id,
+                result_version: res.version,
+                input_id: &format!("auto-wake:ok-{idx}"),
+                prompt_text: "Next hop",
+                evidence_digest: &res.evidence_digest,
+                source_progress: true,
+                admission: &admission,
+            },
+        )?;
+    }
+    let (_run7, _lease7, res7) = spawn_and_claim(&mut k, "ok-6", 400, "completed", json!({}))?;
+    let chain7 = k.evaluate_autonomous_chain("w", "bot", &l, &res7)?;
+    assert_eq!(chain7.chain_total, 6);
+    assert_eq!(
+        chain7.breaker_reason,
+        Some(AutonomousBreakerReason::TotalChainLimit)
+    );
+
+    // Owner sends a new foreground message -> counter resets to 0 immediately!
+    k.enqueue_admitted_input(
+        Operation {
+            key: "owner-reset",
+            fence: Fence { now: 410, ..F },
+        },
+        &l,
+        "owner-msg-2",
+        "Keep going!",
+        None,
+        Some(&admission),
+    )?;
+    let after_owner = k.evaluate_autonomous_chain("w", "bot", &l, &res7)?;
+    assert_eq!(after_owner.chain_total, 0);
+    assert!(after_owner.breaker_reason.is_none());
+
+    // Effect-unknown fence blocks eligibility & handoff!
+    k.db.execute(
+        "UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE run_id='r'",
+        [],
+    )?;
+    let elig_unk = k.autonomous_wake_eligibility("w", "bot", &l, "m", "missing")?;
+    assert!(elig_unk.has_effect_unknown);
+    assert!(!elig_unk.eligible());
+    Ok(())
+}

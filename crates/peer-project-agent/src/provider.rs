@@ -51,6 +51,7 @@ pub struct TurnExecutionState {
     pub turn_id: String,
     pub kind: String,
     pub(crate) allow_quiet: bool,
+    pub(crate) autonomous_wake: bool,
     pub(crate) bus_parent: Option<String>,
     pub current_input_anchors: Vec<String>,
     pub current_input_id: String,

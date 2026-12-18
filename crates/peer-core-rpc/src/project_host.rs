@@ -1941,6 +1941,24 @@ impl ProjectHostRuntime {
         }
     }
 
+    pub(crate) fn promote_and_spawn_queued_workers(self: &Arc<Self>, workspace_id: &str) {
+        if !self.is_enabled() || !self.host.holds_lease(workspace_id) {
+            return;
+        }
+        if let Ok(promoted) = self.host.supervisor().promote_queued(workspace_id, true) {
+            for sid in promoted.start {
+                self.spawn_worker_session(workspace_id, &sid);
+            }
+        }
+        for session in self
+            .host
+            .supervisor()
+            .pending_external_worker_launches(workspace_id)
+        {
+            self.spawn_worker_session(workspace_id, &session);
+        }
+    }
+
     pub fn spawn_worker_session(self: &Arc<Self>, workspace_id: &str, session_id: &str) {
         if !self.is_enabled() {
             return;
@@ -3706,6 +3724,9 @@ mod image_approval_tests {
 
 #[cfg(test)]
 mod handoff_recovery_tests;
+
+#[cfg(test)]
+mod autonomous_progression_tests;
 
 #[cfg(test)]
 #[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]

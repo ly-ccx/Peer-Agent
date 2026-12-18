@@ -338,6 +338,7 @@ impl InteractionSnapshot<'_> {
         FROM turn_attempts a JOIN timeline_outbox t ON t.target_logical_conversation_id=a.logical_conversation_id AND t.deterministic_message_id=a.input_ref
         WHERE a.logical_conversation_id=? AND a.attempt_kind='foreground' AND a.state IN ('queued','preparing','running','failed','effect_unknown') AND a.parent_attempt_id IS NULL
         AND t.entity_kind='input' AND t.purpose='input' AND t.state NOT IN ('committed','acked')
+        AND coalesce(t.payload_json->>'surface','') NOT IN ('decision_gate','autonomous_wake')
         ORDER BY t.seq DESC LIMIT 50")?;
         let mut rows = q.query([&self.logical])?;
         let mut inputs = Vec::new();

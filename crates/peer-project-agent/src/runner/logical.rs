@@ -664,6 +664,8 @@ impl crate::NativeProjectHost {
                             == peer_protocol::runtime_harness::RuntimeKind::Peer)
             })
             .ok_or_else(denied)?;
+        let wake_surface = checked.surface.clone();
+        let source_result_id = checked.source_result_id.clone();
         let a = &checked.admission;
         self.revalidate_input(w, a).map_err(|_| denied())?;
         let row: ProjectInput = serde_json::from_value(if checked.matter.is_some() {
@@ -757,8 +759,30 @@ impl crate::NativeProjectHost {
                 Err(error) => return Err(error),
             };
             match &out.end {
-                TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => (),
+                TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => {
+                    if wake_surface == "autonomous_wake"
+                        && let Some(rid) = source_result_id.as_deref()
+                    {
+                        let _ = ctx.kernel().and_then(|mut k| {
+                            k.link_autonomous_finalization_reply(
+                                ctx.token().fence,
+                                t.logical,
+                                &t.claim.attempt_id,
+                                rid,
+                            )
+                            .map_err(|_| denied())
+                        });
+                    }
+                }
                 TurnEndKind::ReplyCommitted { .. } => return Err(denied()),
+                TurnEndKind::QuietSettled { .. } | TurnEndKind::AwaitingChildren { .. }
+                    if wake_surface == "autonomous_wake"
+                        && ctx.phase.load(Ordering::Acquire) == 0 =>
+                {
+                    ctx.kernel()?
+                        .finish_quiet_autonomous_turn(ctx.token())
+                        .map_err(|_| denied())?;
+                }
                 TurnEndKind::UserStopped => ctx.end_external(db::ExternalExit::Stopped)?,
                 TurnEndKind::Failed { code }
                     if matches!(
@@ -809,10 +833,32 @@ impl crate::NativeProjectHost {
                 return Err(denied());
             }
         }
-        if matches!(result.end, TurnEndKind::ReplyCommitted { .. })
-            && ctx.phase.load(Ordering::Acquire) != 2
-        {
-            return Err(denied());
+        if matches!(result.end, TurnEndKind::QuietSettled { .. }) {
+            if wake_surface == "autonomous_wake" && ctx.phase.load(Ordering::Acquire) == 0 {
+                ctx.kernel()?
+                    .finish_quiet_autonomous_turn(ctx.token())
+                    .map_err(|_| denied())?;
+            } else {
+                return Err(denied());
+            }
+        }
+        if matches!(result.end, TurnEndKind::ReplyCommitted { .. }) {
+            if ctx.phase.load(Ordering::Acquire) != 2 {
+                return Err(denied());
+            }
+            if wake_surface == "autonomous_wake"
+                && let Some(rid) = source_result_id.as_deref()
+            {
+                let _ = ctx.kernel().and_then(|mut k| {
+                    k.link_autonomous_finalization_reply(
+                        ctx.token().fence,
+                        t.logical,
+                        &t.claim.attempt_id,
+                        rid,
+                    )
+                    .map_err(|_| denied())
+                });
+            }
         }
         Ok(result)
     }

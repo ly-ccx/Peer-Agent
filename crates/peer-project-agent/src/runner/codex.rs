@@ -1040,22 +1040,33 @@ impl ProjectAgentRunner {
         let turn = &frozen.turn_id;
         let turn_kind = if prepared.is_wake { "wake" } else { "user" };
         let at = now_iso();
+        let allow_quiet = prepared.input.surface == "autonomous_wake";
         let reply = if content.reply.trim().is_empty() {
             &content.streamed
         } else {
             &content.reply
         };
+        let parsed_quiet = allow_quiet.then(|| super::parse_quiet_reply(reply.trim()));
+        let quiet_settled = parsed_quiet.as_ref().is_some_and(|p| p.is_pure_quiet);
+        let visible_reply: &str = match &parsed_quiet {
+            Some(p) => p.leading_text.trim(),
+            None => reply,
+        };
         let result = result.and_then(|()| {
-            if reply.trim().is_empty() {
+            if !quiet_settled && visible_reply.trim().is_empty() {
                 Err(ProjectError::code("empty_model_response"))
             } else {
                 Ok(())
             }
         });
         let result = match result {
-            Err(error) if frozen.run_runtime_kind == RuntimeKind::Acp => Err(
-                classify_acp_interruption(error, content, reply.trim().is_empty()),
-            ),
+            Err(error) if frozen.run_runtime_kind == RuntimeKind::Acp => {
+                Err(classify_acp_interruption(
+                    error,
+                    content,
+                    !quiet_settled && visible_reply.trim().is_empty(),
+                ))
+            }
             other => other,
         };
         let diagnostic = (result.is_err() && frozen.run_runtime_kind == RuntimeKind::Acp)
@@ -1078,6 +1089,13 @@ impl ProjectAgentRunner {
             .filter(|facts| facts.as_object().is_some_and(|fields| !fields.is_empty()));
         let mut private_diagnostic = None;
         let (phase, end, hold) = match result {
+            Ok(()) if quiet_settled => (
+                "done",
+                TurnEndKind::QuietSettled {
+                    reason: "autonomous_step_quiet".into(),
+                },
+                None,
+            ),
             Ok(()) => {
                 let mut meta = json!({
                     "model": frozen.model,
@@ -1095,7 +1113,7 @@ impl ProjectAgentRunner {
                         "id": reply_id,
                         "role": "assistant",
                         "kind": "agent_reply",
-                        "content": reply,
+                        "content": visible_reply,
                         "replyTo": prepared.reply_to,
                         "turnId": turn,
                         "turnKind": turn_kind,
@@ -1212,12 +1230,16 @@ impl ProjectAgentRunner {
             &at,
             None,
         )?;
-        self.update_activity(opts.workspace_id, |activity| {
-            activity.phase = phase.into();
-            activity.reply_text = clip_utf8_bytes(reply, MAX_STREAM_TEXT_BYTES).into();
-            activity.finished_at.get_or_insert(activity_end);
-            activity.model_spans = content.model_trace.settled_spans().to_vec();
-        });
+        if matches!(end, TurnEndKind::QuietSettled { .. }) {
+            self.dispose_activity(opts.workspace_id);
+        } else {
+            self.update_activity(opts.workspace_id, |activity| {
+                activity.phase = phase.into();
+                activity.reply_text = clip_utf8_bytes(visible_reply, MAX_STREAM_TEXT_BYTES).into();
+                activity.finished_at.get_or_insert(activity_end);
+                activity.model_spans = content.model_trace.settled_spans().to_vec();
+            });
+        }
         let failure_card_in_thread = matches!(end, TurnEndKind::Failed { .. });
         let halt_foreground = hold.is_some() || matches!(end, TurnEndKind::CircuitOpen);
         let matter_effects = external_control::ExternalMatterEffects::take(&content.matter_effects);
