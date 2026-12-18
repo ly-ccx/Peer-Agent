@@ -2102,6 +2102,9 @@ fn commit_natural_reply(
     }
     let clean = strip_literal_tool_call_blocks(raw_text);
     let parsed = parse_quiet_reply(clean.trim());
+    if state.autonomous_wake && parsed.is_pure_quiet {
+        return Ok(NaturalReplyOutcome::QuietSettled);
+    }
     if state.allow_quiet && parsed.is_pure_quiet {
         state.reply_committed_id = Some("silent".into());
         return Ok(NaturalReplyOutcome::QuietSettled);
@@ -2127,10 +2130,15 @@ fn commit_natural_reply(
         let has_work =
             !state.spawned_session_ids.is_empty() || !state.messaged_session_ids.is_empty();
         let has_matter_change = !state.matter_changes.is_empty();
+        if state.autonomous_wake && (has_work || has_matter_change) {
+            return Ok(NaturalReplyOutcome::QuietSettled);
+        }
         if !has_work && !has_matter_change && state.published_interactive_refs.is_empty() {
-            return Ok(NaturalReplyOutcome::NeedsRepair(
-                "This is a direct user message; NO_REPLY is only allowed on background wake turns. Please answer the user directly.",
-            ));
+            return Ok(NaturalReplyOutcome::NeedsRepair(if state.autonomous_wake {
+                "This is an autonomous progression wake; advance the next step and output NO_REPLY, or deliver a concise final summary/blocker to the user."
+            } else {
+                "This is a direct user message; NO_REPLY is only allowed on background wake turns. Please answer the user directly."
+            }));
         }
         let user_text = state
             .user_anchor_candidates
@@ -4275,6 +4283,10 @@ impl ProjectAgentRunner {
             .user_inputs
             .iter()
             .any(|input| input.surface == "remote");
+        let is_autonomous_wake = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "autonomous_wake");
         let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
             let include_memory = include_memory && thread.is_none();
             let prior = self.context_tracker.prior(&context_id, epoch);
@@ -4286,7 +4298,11 @@ impl ProjectAgentRunner {
                     communication_style,
                     provider: model.provider(),
                     model: model.model_id(),
-                    turn_kind: opts.kind,
+                    turn_kind: if is_autonomous_wake {
+                        "autonomous_wake"
+                    } else {
+                        opts.kind
+                    },
                     instructions: &instructions,
                     vault_rules: vault_rules.as_ref(),
                     omitted_memories: if include_memory { omitted_memories } else { 0 },
@@ -4402,6 +4418,7 @@ impl ProjectAgentRunner {
             kind: opts.kind.to_owned(),
             bus_parent: isolated.and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
             allow_quiet: isolated.is_some_and(|context| context.allow_quiet),
+            autonomous_wake: is_autonomous_wake,
             current_input_anchors: current_input_anchors.clone(),
             current_input_id,
             quote_scope: quote_scope.clone(),
@@ -5130,7 +5147,12 @@ impl ProjectAgentRunner {
                     }
                     Ok(NaturalReplyOutcome::QuietSettled) => {
                         final_end = TurnEndKind::QuietSettled {
-                            reason: "no_reply_marker".into(),
+                            reason: if is_autonomous_wake {
+                                "autonomous_step_quiet"
+                            } else {
+                                "no_reply_marker"
+                            }
+                            .into(),
                         };
                     }
                     Ok(NaturalReplyOutcome::NeedsRepair(instruction)) if !delivery_repair_used => {
@@ -6014,6 +6036,16 @@ impl ProjectAgentRunner {
                                             &mut public_update_chars,
                                             &text,
                                         );
+                                    }
+                                    Ok(NaturalReplyOutcome::QuietSettled) => {
+                                        final_end = TurnEndKind::QuietSettled {
+                                            reason: if is_autonomous_wake {
+                                                "autonomous_step_quiet"
+                                            } else {
+                                                "no_reply_marker"
+                                            }
+                                            .into(),
+                                        };
                                     }
                                     Ok(NaturalReplyOutcome::NeedsRepair(_)) => {
                                         trial_guard.active = false;

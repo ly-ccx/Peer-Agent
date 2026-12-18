@@ -73,7 +73,7 @@ def check_control_read():
     tools = request("tools/list", {})["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert "workspace_read" in names and names.issubset(
-        {"workspace_read", "memory_read", "matter_read"}
+        {"workspace_read", "memory_read", "matter_read", "matter_list"}
     ), names
     denied = request("tools/call", {"name": "workspace_read", "arguments": {"path": "../peer-private"}})
     assert "RESOURCE_DENIED" in json.dumps(denied)

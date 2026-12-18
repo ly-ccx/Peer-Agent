@@ -69,10 +69,20 @@ impl MatterKernelV10 {
         if body.get("matterId").is_some() {
             return Err(Error::OperationConflict);
         }
-        let mut message = body["message"].clone();
-        if !message.is_object() {
+        let mut message = if body["message"].is_object() {
+            body["message"].clone()
+        } else if matches!(
+            body["surface"].as_str(),
+            Some("autonomous_wake" | "decision_gate")
+        ) {
+            json!({
+                "inputId": input,
+                "createdAt": body["createdAt"],
+                "surface": body["surface"],
+            })
+        } else {
             return Err(Error::Conflict);
-        }
+        };
         if let Some(binding) = admission {
             let a: InputAdmission = serde_json::from_str(&binding)?;
             message["lockedRuntime"] = json!(a.locked);

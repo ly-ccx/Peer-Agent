@@ -191,6 +191,9 @@ mod tests {
                     tombstones: vec![],
                     next_cursor: None,
                     reset_required: false,
+                    archived_total: None,
+                    has_more_archived: None,
+                    next_archived_cursor: None,
                 },
                 legacy_map: vec![
                     LegacyIdMapping {

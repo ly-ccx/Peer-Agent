@@ -28,6 +28,8 @@ pub struct ClaimedInput {
     pub brief_revision: Option<u64>,
     pub surface: String,
     pub created_at: String,
+    pub source_matter_id: Option<String>,
+    pub source_result_id: Option<String>,
 }
 pub(super) fn save_admission(
     db: &Connection,
@@ -470,6 +472,8 @@ impl MatterKernelV10 {
             surface: body["surface"].as_str().unwrap_or("remote").to_owned(),
             created_at: body["createdAt"].as_str().unwrap_or_default().to_owned(),
             matter: body["matterId"].as_str().map(str::to_owned),
+            source_matter_id: body["sourceMatterId"].as_str().map(str::to_owned),
+            source_result_id: body["sourceResultId"].as_str().map(str::to_owned),
         }))
     }
 

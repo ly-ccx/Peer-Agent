@@ -150,7 +150,41 @@ impl NativeProjectHost {
             history_snapshot_id: None,
             history_confirmed: None,
         };
-        let submitted = self.submit_matter_input(&req, &target.matter_id)?;
+        let (submitted_input_id, submitted_attempt_id) = if k
+            .is_autonomous_chain_limit_gate(workspace_id, &target.gate_id)
+            .unwrap_or(false)
+        {
+            let main = Main {
+                workspace: workspace_id,
+                bot: &target.bot_id,
+                logical: &target.logical_conversation_id,
+            };
+            let fence = acquire_fence(self, &mut k, main, None)
+                .map_err(|_| ProjectError::code("LEASE_REQUIRED"))?;
+            crate::verifier::delegated_access(self.data_home(), workspace_id)?;
+            let admission = self
+                .freeze_input(&k, main)
+                .map_err(|_| ProjectError::code("BINDING_INVALID"))?;
+            let op_key = format!("input:{input_id}");
+            let attempt_id = k
+                .enqueue_autonomous_gate_resume(
+                    db::Operation {
+                        fence,
+                        key: &op_key,
+                    },
+                    &target.bot_id,
+                    &target.logical_conversation_id,
+                    &target.matter_id,
+                    &input_id,
+                    &text,
+                    &admission,
+                )
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+            (input_id.clone(), attempt_id)
+        } else {
+            let submitted = self.submit_matter_input(&req, &target.matter_id)?;
+            (submitted.input_id, submitted.attempt_id)
+        };
         if self_heal {
             let main = Main {
                 workspace: workspace_id,
@@ -169,8 +203,8 @@ impl NativeProjectHost {
                         "gateId": target.gate_id,
                         "gateVersion": target.gate_version,
                         "matterId": target.matter_id,
-                        "inputId": submitted.input_id,
-                        "attemptId": submitted.attempt_id,
+                        "inputId": submitted_input_id,
+                        "attemptId": submitted_attempt_id,
                     }),
                 );
             }
@@ -276,6 +310,16 @@ pub fn gate_resume_input_id(gate_id: &str, gate_version: i64) -> String {
     }
 }
 
+pub fn autonomous_wake_input_id(result_id: &str) -> String {
+    let candidate = format!("auto-wake:{result_id}");
+    if crate::is_valid_input_id(&candidate) {
+        candidate
+    } else {
+        let digest = crate::sha256_hex(candidate.as_bytes());
+        format!("auto-wake:{}", &digest[..32])
+    }
+}
+
 fn summarize_gate_answer(questions_json: &str, answers_json: &str) -> String {
     let questions = serde_json::from_str::<serde_json::Value>(questions_json).ok();
     let answers = serde_json::from_str::<serde_json::Value>(answers_json).ok();
@@ -362,6 +406,32 @@ impl NativeProjectHost {
             provider_digest,
         })
     }
+    pub fn freeze_input_for_autonomous_wake(
+        &self,
+        k: &db::MatterKernelV10,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+    ) -> Result<db::InputAdmission, CauseCode> {
+        self.freeze_input(
+            k,
+            Main {
+                workspace,
+                bot,
+                logical,
+            },
+        )
+    }
+
+    pub fn allows_autonomous_wake(&self, workspace: &str) -> bool {
+        let Ok(access) = crate::verifier::delegated_access(self.data_home(), workspace) else {
+            return false;
+        };
+        access
+            .snapshot()
+            .is_ok_and(|(level, _)| level != peer_protocol::LocalAccessLevel::RestrictedLocal)
+    }
+
     /// Never use the currently selected runtime to repair a failed historical input.
     pub fn revalidate_input(&self, w: &str, a: &db::InputAdmission) -> Result<(), CauseCode> {
         let (profile, revision) = self.input_principal(w, &a.bot)?;

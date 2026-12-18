@@ -1426,6 +1426,15 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
             assert!(!tool_available(body,"update_matter") && !tool_available(body,"matter_resolve"));
             return sse_text_response("Worker finished. Review the result.");
         }
+        if body["messages"]
+            .to_string()
+            .contains("[Autonomous Progression Wake]")
+        {
+            assert!(
+                tool_available(body, "matter_dispatch") && tool_available(body, "matter_read")
+            );
+            return sse_text_response("Worker finished. Review the result.");
+        }
         if !body["messages"].to_string().contains("Delegate a verifiable isolated file write") && tool_available(body,"read_file") && live_matter_context(body).is_none() && !tool_available(body,"create_matter"){
             if let Some(proof)=tool_output(body,"direct-proof"){
                 assert!(proof.to_string().contains("Recorded choice 5"),"{proof}");

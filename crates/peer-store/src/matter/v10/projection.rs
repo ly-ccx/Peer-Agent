@@ -1511,7 +1511,10 @@ impl MatterKernelV10 {
             if kind == "boundary" || m["kind"] == "context_boundary" {
                 break;
             }
-            if m["compaction"].is_object() || m["_compaction"].is_object() {
+            if m["compaction"].is_object()
+                || m["_compaction"].is_object()
+                || p["surface"] == "autonomous_wake"
+            {
                 continue;
             }
             let source = p["source"]["source_legacy_conversation_id"]
