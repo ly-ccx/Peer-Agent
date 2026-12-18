@@ -1217,3 +1217,249 @@ for raw in sys.stdin:
     assert_eq!(full_decisions["b_ssh"], "deny", "{full_decisions}");
     assert_eq!(full_decisions["ps1"], "deny", "{full_decisions}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_full_access_allows_external_non_protected_reads_but_blocks_writes_and_secrets() {
+    use super::RuntimePermissionTranslator;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("peer-home");
+    let ws = base.join("Peer-Agent");
+    let knowledge = base.join("Peer-Knowledge");
+    let decisions_dir = knowledge.join("knowledge/decisions");
+    let external_ssh = base.join(".ssh");
+    let host_matters = home.join("project-runtime/matters/m-other");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&decisions_dir).unwrap();
+    fs::create_dir_all(knowledge.join(".git")).unwrap();
+    fs::create_dir_all(&external_ssh).unwrap();
+    fs::create_dir_all(&host_matters).unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let adr_file = decisions_dir.join("00-adr-map.md");
+    fs::write(&adr_file, "# ADR Map\nADR 156\n").unwrap();
+    let ext_env = knowledge.join(".env");
+    fs::write(&ext_env, "API_KEY=secret\n").unwrap();
+    let ext_git = knowledge.join(".git/config");
+    fs::write(&ext_git, "[core]\n").unwrap();
+    let ssh_key = external_ssh.join("id_rsa");
+    fs::write(&ssh_key, "PRIVATE KEY\n").unwrap();
+    let host_spec = host_matters.join("spec.md");
+    fs::write(&host_spec, "host private spec\n").unwrap();
+
+    let script = install(
+        &home,
+        "claude-ext-read-parity",
+        r#"#!/usr/bin/env python3
+import http.client, json, os, sys
+
+args = sys.argv[1:]
+sid = args[args.index("--session-id") + 1]
+port = int(os.environ["PEER_CLAUDE_HOOK_PORT"])
+token = os.environ["PEER_CLAUDE_HOOK_TOKEN"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_hook(tool_use_id, tool_name, tool_input):
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": sid,
+        "cwd": os.getcwd(),
+        "tool_use_id": tool_use_id,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("POST", "/pre-tool-use", json.dumps(event), {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    })
+    resp = conn.getresponse()
+    body = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    return body["hookSpecificOutput"]["permissionDecision"]
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        send({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}},
+        })
+        continue
+    if msg.get("type") == "user":
+        cases = json.loads(msg["message"]["content"])
+        send({"type": "system", "subtype": "init", "session_id": sid, "model": "claude-sonnet-4-6"})
+        blocks = [
+            {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
+            for c in cases
+        ]
+        send({"type": "assistant", "session_id": sid, "message": {"id": "m-ext", "content": blocks}})
+        decisions = {}
+        results = []
+        for c in cases:
+            dec = call_hook(c["id"], c["name"], c["input"])
+            decisions[c["id"]] = dec
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": c["id"],
+                "is_error": dec != "allow",
+                "content": dec,
+            })
+        send({"type": "user", "session_id": sid, "message": {"content": results}})
+        send({
+            "type": "result",
+            "session_id": sid,
+            "subtype": "success",
+            "is_error": False,
+            "result": json.dumps(decisions),
+        })
+        sys.exit(0)
+"#,
+    );
+
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+
+    let run_cases = |permission: RuntimePermissionTranslator,
+                     cases: serde_json::Value,
+                     suffix: &str| {
+        let script = script.clone();
+        let frozen_inst = frozen_inst.clone();
+        let ws = ws.clone();
+        let home = home.clone();
+        let suffix = suffix.to_owned();
+        async move {
+            let cid = conversation(&home);
+            let mut launch = super::cli_resolve::fixture_launch(&script);
+            let cfg_dir = home.join(format!("cfg-ext-{suffix}"));
+            fs::create_dir_all(&cfg_dir).unwrap();
+            launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+            let mut driver = super::ClaudeStreamJsonDriver::connect_worker(
+                super::AdmittedClaudeLaunch(launch),
+                &frozen_inst,
+                &ws,
+                &home,
+                permission,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut id = identity(RuntimeKind::ClaudeCode);
+            id.attempt_id = format!("attempt-ext-{suffix}");
+            id.turn_id = format!("turn-ext-{suffix}");
+            let tr =
+                super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Worker);
+            driver.start(id, tr, &cases.to_string(), &[]).await.unwrap();
+            let cancel = crate::CancellationToken::new();
+            let mut approvals = Vec::new();
+            let final_result;
+            loop {
+                match driver.next(&cancel).await.unwrap() {
+                    super::ClaudeObservation::Approval(request) => {
+                        let force = request.force_approval;
+                        approvals.push((request.id.clone(), request.tool, force));
+                        // Auto-grant only non-forced approvals (mirrors FullLocal bridge)
+                        driver.decide(*request, !force).await.unwrap();
+                    }
+                    super::ClaudeObservation::Completed { success, result } => {
+                        assert!(success, "expected completed turn for {suffix}");
+                        final_result = result;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            driver.stop().await.unwrap();
+            (
+                serde_json::from_str::<serde_json::Value>(final_result.as_deref().unwrap())
+                    .unwrap(),
+                approvals,
+            )
+        }
+    };
+
+    // 1. FullAccess: external Read/Glob/Grep/LS on sibling Peer-Knowledge pass;
+    //    external Edit/Write and protected paths (.env/.ssh/.git/host project-runtime) are hard-denied.
+    let (full, full_approvals) = run_cases(
+        RuntimePermissionTranslator::FullAccess,
+        json!([
+            {"id": "read_rel", "name": "Read", "input": {"file_path": "../Peer-Knowledge/knowledge/decisions/00-adr-map.md"}},
+            {"id": "read_abs", "name": "Read", "input": {"file_path": adr_file.to_string_lossy()}},
+            {"id": "glob_rel", "name": "Glob", "input": {"path": "../Peer-Knowledge/knowledge/decisions", "pattern": "*.md"}},
+            {"id": "grep_abs", "name": "Grep", "input": {"path": decisions_dir.to_string_lossy(), "pattern": "ADR 156"}},
+            {"id": "ls_rel", "name": "LS", "input": {"path": "../Peer-Knowledge/knowledge/decisions"}},
+            {"id": "edit_ext", "name": "Edit", "input": {"file_path": adr_file.to_string_lossy(), "old_string": "ADR", "new_string": "X"}},
+            {"id": "write_ext", "name": "Write", "input": {"file_path": knowledge.join("new.md").to_string_lossy(), "content": "nope"}},
+            {"id": "read_env", "name": "Read", "input": {"file_path": ext_env.to_string_lossy()}},
+            {"id": "read_ssh", "name": "Read", "input": {"file_path": ssh_key.to_string_lossy()}},
+            {"id": "read_git", "name": "Read", "input": {"file_path": ext_git.to_string_lossy()}},
+            {"id": "read_host", "name": "Read", "input": {"file_path": host_spec.to_string_lossy()}},
+            {"id": "ls_host", "name": "LS", "input": {"path": host_matters.to_string_lossy()}},
+        ]),
+        "full",
+    )
+    .await;
+    assert_eq!(full["read_rel"], "allow", "{full}");
+    assert_eq!(full["read_abs"], "allow", "{full}");
+    assert_eq!(full["glob_rel"], "allow", "{full}");
+    assert_eq!(full["grep_abs"], "allow", "{full}");
+    assert_eq!(full["ls_rel"], "allow", "{full}");
+    assert_eq!(full["edit_ext"], "deny", "{full}");
+    assert_eq!(full["write_ext"], "deny", "{full}");
+    assert_eq!(full["read_env"], "deny", "{full}");
+    assert_eq!(full["read_ssh"], "deny", "{full}");
+    assert_eq!(full["read_git"], "deny", "{full}");
+    assert_eq!(full["read_host"], "deny", "{full}");
+    assert_eq!(full["ls_host"], "deny", "{full}");
+    assert!(
+        full_approvals
+            .iter()
+            .all(|(_, tool, force)| *tool == "Read" && !force),
+        "FullAccess external Read should not force approval and writes/secrets must not prompt: {full_approvals:?}"
+    );
+
+    // 2. ReadOnly: all external reads stay denied without prompting.
+    let (ro, ro_approvals) = run_cases(
+        RuntimePermissionTranslator::ReadOnly,
+        json!([
+            {"id": "read_rel", "name": "Read", "input": {"file_path": "../Peer-Knowledge/knowledge/decisions/00-adr-map.md"}},
+            {"id": "glob_rel", "name": "Glob", "input": {"path": "../Peer-Knowledge/knowledge/decisions", "pattern": "*.md"}},
+            {"id": "ls_abs", "name": "LS", "input": {"path": decisions_dir.to_string_lossy()}},
+        ]),
+        "ro",
+    )
+    .await;
+    assert!(
+        ro_approvals.is_empty(),
+        "ReadOnly must not prompt: {ro_approvals:?}"
+    );
+    assert_eq!(ro["read_rel"], "deny", "{ro}");
+    assert_eq!(ro["glob_rel"], "deny", "{ro}");
+    assert_eq!(ro["ls_abs"], "deny", "{ro}");
+
+    // 3. AutoWorkspace: external discovery stays denied; external Read forces explicit approval.
+    let (auto_ws, auto_approvals) = run_cases(
+        RuntimePermissionTranslator::AutoWorkspace,
+        json!([
+            {"id": "read_rel", "name": "Read", "input": {"file_path": "../Peer-Knowledge/knowledge/decisions/00-adr-map.md"}},
+            {"id": "glob_rel", "name": "Glob", "input": {"path": "../Peer-Knowledge/knowledge/decisions", "pattern": "*.md"}},
+        ]),
+        "auto",
+    )
+    .await;
+    assert_eq!(auto_ws["glob_rel"], "deny", "{auto_ws}");
+    assert_eq!(auto_ws["read_rel"], "deny", "{auto_ws}");
+    assert_eq!(
+        auto_approvals,
+        vec![("read_rel".to_owned(), "Read", true)],
+        "AutoWorkspace external Read must require forced approval"
+    );
+}

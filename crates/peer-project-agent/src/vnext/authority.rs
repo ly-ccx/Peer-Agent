@@ -146,8 +146,9 @@ fn check(k: &db::MatterKernelV10, q: AuthorizationRequest<'_>) -> Result<db::Run
             epoch,
             attempt_no,
         } => {
-            q.action == ReadWorkerResource
-                && (session_id, epoch, attempt_no) == (q.session_id, r.epoch, q.attempt_no)
+            (q.action == ReadWorkerResource
+                && (session_id, epoch, attempt_no) == (q.session_id, r.epoch, q.attempt_no))
+                || q.action == ReadMatter
         }
     };
     if !valid || write && matches!(g.access, Access::Read) {

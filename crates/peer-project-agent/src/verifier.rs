@@ -39,7 +39,7 @@ pub const WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES: [&str; 4] = [
     "local.memory.",
 ];
 
-pub const READ_ONLY_CAPABILITY_CEILING: [&str; 7] = [
+pub const READ_ONLY_CAPABILITY_CEILING: [&str; 9] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -47,9 +47,11 @@ pub const READ_ONLY_CAPABILITY_CEILING: [&str; 7] = [
     "local.search.aggregate",
     "local.image.read",
     "local.tool-result.read",
+    "local.matter.list",
+    "local.matter.read",
 ];
 
-pub const WORKER_CAPABILITY_CEILING: [&str; 22] = [
+pub const WORKER_CAPABILITY_CEILING: [&str; 24] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -57,6 +59,8 @@ pub const WORKER_CAPABILITY_CEILING: [&str; 22] = [
     "local.search.aggregate",
     "local.image.read",
     "local.tool-result.read",
+    "local.matter.list",
+    "local.matter.read",
     "local.file.write",
     "local.file.edit",
     "local.shell.exec",

@@ -44,7 +44,7 @@ pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer
 
 /// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
 /// and starting with `"You are this project's lead."`.
-pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. When dispatching via matter_dispatch, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
 
 const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
@@ -211,6 +211,7 @@ impl ExternalTurn<'_> {
                 allowed_tools.insert(ControlTool::MatterHandoffRun);
             }
         } else if self.matter.is_some() {
+            allowed_tools.insert(ControlTool::MatterList);
             allowed_tools.insert(ControlTool::MatterRead);
         }
         if permission_tier != RuntimePermissionLevel::Readonly {
@@ -836,6 +837,11 @@ mod tests {
         assert!(
             worker_caps
                 .iter()
+                .any(|c| c == "local.peer_control.matter_list")
+        );
+        assert!(
+            worker_caps
+                .iter()
                 .any(|c| c == "local.peer_control.matter_read")
         );
         assert!(
@@ -849,7 +855,6 @@ mod tests {
                 .any(|c| c == "local.peer_control.matter_submit")
         );
         for forbidden in [
-            "local.peer_control.matter_list",
             "local.peer_control.matter_dispatch",
             "local.peer_control.matter_cancel",
             "local.peer_control.matter_resolve",

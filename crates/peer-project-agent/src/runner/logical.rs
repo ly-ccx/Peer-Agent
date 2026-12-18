@@ -838,8 +838,11 @@ pub(super) fn record(
 #[cfg(test)]
 impl LogicalTurn {
     /// Exercise the same fenced input and execution records as the native runner.
-    pub(super) fn fixture(host: &crate::NativeProjectHost, w: &str, turn: &str) -> Self {
+    pub(crate) fn fixture(host: &crate::NativeProjectHost, w: &str, turn: &str) -> Self {
         Self::fixture_for(host, w, turn, None)
+    }
+    pub(crate) fn session_handle(&self) -> db::ForegroundSession {
+        self.session.clone()
     }
     pub(super) fn fixture_for(
         host: &crate::NativeProjectHost,

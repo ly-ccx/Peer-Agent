@@ -809,7 +809,13 @@ fn admit_git(
         {
             return Err(COMMAND_DENIED);
         }
-        if arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+        if arg == "-C" {
+            let value = words.get(index + 1).ok_or(COMMAND_DENIED)?;
+            bind_read(scope, cwd, value, paths)?;
+            index += 2;
+            continue;
+        }
+        if arg == "--git-dir" || arg == "--work-tree" {
             let value = words.get(index + 1).ok_or(COMMAND_DENIED)?;
             bind_write(scope, cwd, value, paths)?;
             index += 2;
@@ -1521,5 +1527,76 @@ mod tests {
             .unwrap();
         assert_eq!(code, 0);
         assert_eq!(stdout.len(), 200_000);
+    }
+
+    #[test]
+    fn full_local_external_non_protected_reads_allow_reference_repo_but_block_writes_and_secrets() {
+        let base = tempfile::tempdir().unwrap();
+        let base_path = std::fs::canonicalize(base.path()).unwrap();
+        let home = base_path.join("peer-home");
+        let work = base_path.join("Peer-Agent");
+        let knowledge = base_path.join("Peer-Knowledge");
+        let ssh_dir = base_path.join(".ssh");
+        let host_runtime = home.join("project-runtime/matters/m-other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(knowledge.join("knowledge/decisions")).unwrap();
+        std::fs::create_dir_all(knowledge.join(".git")).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&host_runtime).unwrap();
+        std::fs::write(
+            knowledge.join("knowledge/decisions/00-adr-map.md"),
+            "ADR 156 read scope\n",
+        )
+        .unwrap();
+        std::fs::write(knowledge.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(knowledge.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ssh_dir.join("id_rsa"), "PRIVATE\n").unwrap();
+        std::fs::write(host_runtime.join("spec.md"), "other matter\n").unwrap();
+        std::fs::write(home.join("credentials.vault.json"), "{}\n").unwrap();
+
+        let mut scope = WriteScope::open(&home, &work, "plan-ext-read").unwrap();
+
+        // Default (false): external sibling read is denied.
+        assert!(
+            prepare(
+                &scope,
+                "cat ../Peer-Knowledge/knowledge/decisions/00-adr-map.md"
+            )
+            .is_err()
+        );
+
+        // FullLocal non-managed flag enabled: external non-protected reads succeed.
+        scope.set_external_non_protected_reads(true);
+        let read_cmd = prepare(
+            &scope,
+            "cat ../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
+        )
+        .unwrap();
+        let (code, stdout, _) = read_cmd
+            .run_with_path(&std::env::var_os("PATH").unwrap())
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(stdout.contains("ADR 156 read scope"), "{stdout}");
+        assert!(prepare(&scope, "rg 'ADR 156' ../Peer-Knowledge/knowledge/decisions").is_ok());
+        assert!(prepare(&scope, "git -C ../Peer-Knowledge status").is_ok());
+
+        // Writes outside executionRoot and all protected/host paths stay hard-denied.
+        for denied in [
+            "echo bad > ../Peer-Knowledge/evil.md".to_owned(),
+            "cat ../Peer-Knowledge/.env".to_owned(),
+            "cat ../Peer-Knowledge/.git/config".to_owned(),
+            "cat ../.ssh/id_rsa".to_owned(),
+            format!("cat '{}'", host_runtime.join("spec.md").display()),
+            format!("cat '{}'", home.join("credentials.vault.json").display()),
+            "git -C ../Peer-Knowledge commit -m nope".to_owned(),
+        ] {
+            let err = match prepare(&scope, &denied) {
+                Ok(_) => panic!("expected command to be denied: {denied}"),
+                Err(error) => error,
+            };
+            assert_eq!(err.code, "write_scope_denied", "{denied}");
+        }
+        assert!(!knowledge.join("evil.md").exists());
     }
 }

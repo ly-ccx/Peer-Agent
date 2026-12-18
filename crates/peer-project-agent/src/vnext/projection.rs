@@ -596,18 +596,32 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         if input.matter_status == "pending"
             || matches!(input.run_state.as_deref(), Some("reserved" | "queued"))
         {
+            let genuinely_queued =
+                matches!(input.run_state.as_deref(), Some("reserved" | "queued"));
             let mut actions = Vec::with_capacity(2);
-            if input.legacy_compat || input.run_state.is_none() {
+            if input.legacy_compat || !genuinely_queued {
                 actions.push(reconcile_and_close_matter());
             }
             actions.push(open_detail());
+            let (badge_label, detail_line) = if genuinely_queued {
+                (loc("排队中", "Queued"), None)
+            } else {
+                let detail = (input.legacy_compat || input.run_state.is_some()).then(|| {
+                    loc(
+                        "历史未关闭任务，可核对并关闭或重新派发",
+                        "Legacy unclosed task; reconcile & close or dispatch again",
+                    )
+                });
+                (loc("未启动", "Not started"), detail)
+            };
             return MatterPresentationV1 {
                 phase: Phase::Queued,
                 tone: Tone::Neutral,
-                badge_label: loc("排队中", "Queued"),
-                detail_line: None,
+                badge_label,
+                detail_line,
                 attention_flags: flags,
-                duration_ms,
+                // Never carry a stale historical run's duration onto a queued or unstarted task.
+                duration_ms: None,
                 actions,
             };
         }

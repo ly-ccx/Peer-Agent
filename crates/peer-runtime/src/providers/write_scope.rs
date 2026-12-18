@@ -44,12 +44,14 @@ pub(crate) fn recorded(error: &Value) -> Option<InputDiagnostic> {
 #[derive(Clone)]
 pub struct WriteScope {
     root: PathBuf,
+    home: PathBuf,
     /// Source checkout identity for Vault only. Never expands readable or writable paths.
     pub(crate) task_repository: Option<PathBuf>,
     temporary: PathBuf,
     root_identity: String,
     temporary_identity: String,
     read_roots: Vec<PathBuf>,
+    allow_external_non_protected_reads: bool,
 }
 
 fn identity(path: &Path) -> Result<String, HostError> {
@@ -85,12 +87,21 @@ impl WriteScope {
         let temporary_identity = identity(&temporary)?;
         Ok(Self {
             root: root.to_owned(),
+            home,
             task_repository: None,
             temporary,
             root_identity,
             temporary_identity,
             read_roots: Vec::new(),
+            allow_external_non_protected_reads: false,
         })
+    }
+
+    /// Under `FullLocal` on non-managed Bots, allow read-only commands to inspect
+    /// non-protected external directories (such as companion reference repos).
+    /// Writes remain strictly locked to `self.root` and `self.temporary`.
+    pub(crate) fn set_external_non_protected_reads(&mut self, allow: bool) {
+        self.allow_external_non_protected_reads = allow;
     }
 
     /// A verified origin workspace may be read. Writes stay on the execution root.
@@ -199,9 +210,21 @@ impl WriteScope {
     }
 
     fn contains_read(&self, path: &Path) -> bool {
-        !has_git_component(path)
-            && !sensitive_path(path)
-            && (self.contains(path) || self.read_roots.iter().any(|root| path.starts_with(root)))
+        if has_git_component(path) || sensitive_path(path) {
+            return false;
+        }
+        if self.contains(path) || self.read_roots.iter().any(|root| path.starts_with(root)) {
+            return true;
+        }
+        self.allow_external_non_protected_reads && !self.protected_external_read(path)
+    }
+
+    fn protected_external_read(&self, path: &Path) -> bool {
+        has_git_component(path)
+            || sensitive_path(path)
+            || crate::harness::permissions::protected_runtime_path(path)
+            || crate::manifest::contains_high_confidence_secret(&path.to_string_lossy())
+            || path.starts_with(&self.home)
     }
 }
 

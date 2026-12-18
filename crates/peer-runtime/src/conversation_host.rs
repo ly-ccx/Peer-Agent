@@ -603,6 +603,15 @@ impl NativeConversationRuntime {
         self
     }
 
+    /// Allow read-only commands under `FullLocal` on non-managed Bots to inspect
+    /// non-protected external directories. Writes remain on the execution root.
+    pub fn with_external_non_protected_reads(mut self, allow: bool) -> Self {
+        if let Some(scope) = self.delegated_write_scope.as_mut() {
+            scope.set_external_non_protected_reads(allow);
+        }
+        self
+    }
+
     pub fn with_parent_notice_handler(
         mut self,
         notify: impl Fn(
