@@ -7,7 +7,21 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createMcpIpcRegistrations({ mcp } = {}) {
+export function createMcpIpcRegistrations({ mcp, bridge } = {}) {
+  if (!mcp && bridge) {
+    mcp = {
+      listInstalled: bridge.listInstalledMcp, listCapabilities: bridge.listMcpCapabilities,
+      listCredentials: bridge.listMcpCredentials, putCredential: bridge.putMcpCredential,
+      deleteCredential: bridge.deleteMcpCredential, install: bridge.installMcpServer,
+      upsertServer: bridge.upsertMcpServer,
+      uninstall: async (id) => { const r = await bridge.uninstallMcpServer(id); return Array.isArray(r?.servers) ? r.servers : []; },
+      setEnabled: bridge.setMcpEnabled, setToolVisibility: bridge.setMcpToolVisibility,
+      testConnection: bridge.testMcpConnection, refreshManifest: bridge.refreshMcpManifest,
+      startOAuth: bridge.startMcpOAuth, finishOAuth: bridge.finishMcpOAuth,
+      readResource: bridge.readMcpResource, getPrompt: bridge.getMcpPrompt,
+      connectAndRegister: bridge.connectAndRegisterMcp,
+    };
+  }
   const ports = {
     listInstalled: assertFunction(mcp?.listInstalled, 'mcp.listInstalled'),
     listCapabilities: assertFunction(mcp?.listCapabilities, 'mcp.listCapabilities'),

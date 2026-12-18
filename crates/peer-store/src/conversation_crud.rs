@@ -1785,6 +1785,159 @@ impl ConversationStore {
         }
         Ok(Some(updated))
     }
+
+    pub fn list_selection_children(
+        &self,
+        parent_conversation_id: &str,
+    ) -> Result<Vec<Value>, StoreError> {
+        if !valid_id(parent_conversation_id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let file = self.directory.join("index.jsonl");
+        if files::identity(&file)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows = log::read_records(&file, None)?;
+        let mut out = Vec::new();
+        for row in rows {
+            if row["selectionOrigin"]["parentConversationId"].as_str()
+                != Some(parent_conversation_id)
+            {
+                continue;
+            }
+            let source_ref = row["selectionOrigin"]["reference"].clone();
+            let has_draft = row["selectionDraft"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || row["selectionDraft"]["references"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty());
+            let mut meta = with_message_count(normalize_meta(row));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("selectionOrigin");
+                obj.remove("selectionDraft");
+                obj.insert("parentConversationId".into(), json!(parent_conversation_id));
+                obj.insert("sourceReference".into(), source_ref);
+                obj.insert("hasDraft".into(), json!(has_draft));
+            }
+            out.push(meta);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_selection_child_record(
+        &self,
+        parent_conversation_id: &str,
+        request_id: &str,
+        request_selection: &Value,
+        build_child: impl FnOnce(&Value) -> Result<Value, String>,
+    ) -> Result<Result<Value, String>, StoreError> {
+        if !valid_id(parent_conversation_id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let mut index = if files::identity(&file)?.is_some() {
+            log::read_records(&file, None)?
+        } else {
+            Vec::new()
+        };
+        let Some(parent) = index
+            .iter()
+            .find(|row| row["id"].as_str() == Some(parent_conversation_id))
+            .cloned()
+        else {
+            return Ok(Err("CHILD_PARENT_MISSING".to_owned()));
+        };
+        if let Some(existing) = index.iter().find(|row| {
+            row["selectionOrigin"]["parentConversationId"].as_str() == Some(parent_conversation_id)
+                && row["selectionOrigin"]["requestId"].as_str() == Some(request_id)
+        }) {
+            if &existing["selectionOrigin"]["requestSelection"] != request_selection {
+                return Ok(Err("CHILD_REQUEST_CONFLICT".to_owned()));
+            }
+            return Ok(Ok(with_message_count(normalize_meta(existing.clone()))));
+        }
+        let child = match build_child(&parent) {
+            Ok(child) => child,
+            Err(code) => return Ok(Err(code)),
+        };
+        let mut normalized = normalize_meta(child);
+        preview(&mut normalized, &[]);
+        index.push(normalized.clone());
+        log::replace_records(&file, &index, None)?;
+        let published = with_message_count(normalized);
+        self.write_change_event(&published, "created");
+        Ok(Ok(published))
+    }
+
+    pub fn update_selection_child_draft(
+        &self,
+        id: &str,
+        text: &str,
+        reference_ids: &[String],
+    ) -> Result<Result<Value, String>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(Err("SESSION_CHILD_MISSING".to_owned()));
+        };
+        let mut row = selected.metadata;
+        if !row.get("selectionOrigin").is_some_and(Value::is_object) {
+            return Ok(Err("SESSION_CHILD_MISSING".to_owned()));
+        }
+        let mut owned: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        if let Some(origin_ref) = row["selectionOrigin"].get("reference")
+            && let Some(ref_id) = origin_ref["id"].as_str()
+        {
+            owned.insert(ref_id.to_owned(), origin_ref.clone());
+        }
+        if let Some(existing_refs) = row["selectionDraft"]["references"].as_array() {
+            for r in existing_refs {
+                if let Some(ref_id) = r["id"].as_str() {
+                    owned.insert(ref_id.to_owned(), r.clone());
+                }
+            }
+        }
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for ref_id in reference_ids {
+            if seen.insert(ref_id.as_str()) {
+                unique_ids.push(ref_id.as_str());
+            }
+        }
+        let mut resolved_refs = Vec::with_capacity(unique_ids.len());
+        for ref_id in unique_ids {
+            let Some(found) = owned.get(ref_id) else {
+                return Ok(Err("CHILD_DRAFT_REFERENCE_INVALID".to_owned()));
+            };
+            resolved_refs.push(found.clone());
+        }
+        let draft = json!({
+            "text": text,
+            "references": resolved_refs,
+        });
+        row["selectionDraft"] = draft.clone();
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        Ok(Ok(draft))
+    }
 }
 
 #[cfg(test)]

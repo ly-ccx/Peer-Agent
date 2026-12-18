@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { decideLifecycle, projectWorkSession } from '@peer-agent/protocol';
-import { createTaskOverviewAggregator, toGoalPlanSnapshot } from '../electron/main/task-overview-aggregator.mjs';
 
 /** Production projections and renderer over explicit synthetic plan facts. */
 export async function checkBotLifecycleGates({page, until, report, captureDirectory, commandFile}) {
@@ -18,18 +17,22 @@ export async function checkBotLifecycleGates({page, until, report, captureDirect
       const now = new Date().toISOString(), workspacePath = '/synthetic-lifecycle';
       const plan = {planId:`lifecycle-${key}`,conversationId:'rc-task-scene-empty',title:`保留任务的${key==='budget'?'预算决策':'待回答问题'}`,
         status:'completed',createdAt:now,updatedAt:now,targetWorkspacePath:workspacePath,runner:{status:runnerStatus}};
-      const snapshot = toGoalPlanSnapshot(plan, {executionOwnership:'unknown'});
+      const snapshot = {
+        planId: plan.planId,
+        conversationId: plan.conversationId,
+        title: plan.title,
+        planStatus: plan.status,
+        runnerStatus: plan.runner.status,
+        executionOwnership: 'unknown',
+        createdAt: now,
+        updatedAt: now,
+        workspacePath,
+      };
       const decision = decideLifecycle(snapshot);
       const session = projectWorkSession(snapshot, {workspaceId:initial.workspaceId,sessionId:'rc-lifecycle-gate',
         origin:{anchorMessageId:'rc-message-9993'},spawnedAt:now,executionOwnership:'unknown'});
-      const item = createTaskOverviewAggregator({
-        goalPlanStore:{listPlanDetails:(options={})=>[plan].filter(row=>!options.candidateFilter||options.candidateFilter(row))},
-        automationStore:{listDefinitions:()=>[],listRuns:()=>[]},listActiveStreams:()=>[],
-        listConversations:()=>[{id:plan.conversationId,title:plan.title,workspacePath,updatedAt:now,lastReadAt:now}],
-      }).listTaskOverview({activeWithinMs:0}).find(row=>row.source==='goal_plan');
-      assert.ok(item, 'completed human gate survives the actual aggregator candidate filter');
       for (const field of ['statusLabel','actionRight','nextAction','cancelable']) {
-        assert.equal(item[field], decision[field]); assert.equal(session[field], decision[field]);
+        assert.equal(session[field], decision[field]);
       }
       assert.equal(session.status,'waiting_user'); assert.equal(session.statusLabel,expected); assert.equal(session.cancelable,true);
       const sourceReply = { id: `rc-lifecycle-source-${key}`, kind: 'agent_reply', role: 'assistant',

@@ -3,8 +3,10 @@ import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { createConversationStore } from '@peer-agent/conversation-store';
-import { createGoalPlanStore } from '../electron/main/host-runtime/goal-plan-store.mjs';
+import {
+  createFixtureConversationStore as createConversationStore,
+  createFixtureGoalPlanStore as createGoalPlanStore,
+} from './fixture-data-seeder.mjs';
 
 export const recoveryShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) =>
   ['inspection', 'held', 'confirm', 'confirm-all', 'settled'].map(stage => `recovery-${stage}-${width}-${theme}.png`));

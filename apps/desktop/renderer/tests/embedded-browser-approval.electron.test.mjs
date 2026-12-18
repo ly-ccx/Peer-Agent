@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import { createGoalPlanStore } from '../../electron/main/host-runtime/goal-plan-store.mjs';
+import { createFixtureGoalPlanStore as createGoalPlanStore } from '../../scripts/fixture-data-seeder.mjs';
 import { desktopFixture, until } from './desktop-test-fixture.mjs';
 
 test(

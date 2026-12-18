@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createConversationStore } from '@peer-agent/conversation-store';
+import { createFixtureConversationStore as createConversationStore } from './fixture-data-seeder.mjs';
 import { disclosureHeightSnapped } from './disclosure-height-sample.mjs';
 import { installMotionCapture } from './motion-capture.mjs';
 

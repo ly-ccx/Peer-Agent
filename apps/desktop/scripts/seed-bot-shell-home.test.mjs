@@ -3,9 +3,11 @@ import test from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotDirectory } from '../electron/main/host-runtime/project-agent/bot-directory.mjs';
-import { createGoalPlanStore } from '../electron/main/host-runtime/goal-plan-store.mjs';
+import {
+  createFixtureConversationStore as createConversationStore,
+  createFixtureBotDirectory as createBotDirectory,
+  createFixtureGoalPlanStore as createGoalPlanStore,
+} from './fixture-data-seeder.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from './fixture-project-registry.mjs';
 import { assertIsolatedHome, seedBotShellHome, RC_SCALE } from './seed-bot-shell-home.mjs';
 import { seedExecutionHistory, EXECUTION_HISTORY_SCALE } from './seed-execution-history.mjs';

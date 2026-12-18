@@ -3,6 +3,9 @@ import path from 'node:path';
 
 import { pickExistingTrayIconPath, pickTrayIconSlot, resolveTrayIconPaths } from './tray-icon-paths.mjs';
 import { trayMenuLabels } from './tray-copy.mjs';
+import { createTrayPopoverController } from './tray-popover-window.mjs';
+import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
+import { sendWhenReady } from './main-window-recovery.mjs';
 
 export const TRAY_RECENT_LIMIT = 5;
 /** 托盘「更多」二级菜单最多展示到第 N 条（含一级已展示的前 TRAY_RECENT_LIMIT 条）。 */
@@ -639,4 +642,75 @@ export function createTrayController({
       }
     },
   };
+}
+
+/** Class A desktop tray + popover composition backed by Core RPC snapshots. */
+export function createDesktopTraySubsystem({
+  app, BrowserWindow, Menu, nativeImage, powerMonitor, screen, systemPreferences, Tray,
+  isPackaged, workspaceRoot, resourcesRoot, preloadPath, rendererLocation, trustedWindowRegistry,
+  classicCoreBridge, getSettings, getProjectAgentDirectory, showOrCreateMainWindow, openNotificationRoute,
+}) {
+  const readAutomationRuntime = async () => {
+    const [rt, active] = await Promise.all([
+      classicCoreBridge.routineRuntimeState().catch(() => ({ globallyPaused: false })),
+      classicCoreBridge.routineList({ statuses: ['active'] }).catch(() => []),
+    ]);
+    return { ...(rt || {}), activeCount: Array.isArray(active) ? active.length : 0 };
+  };
+  const listTrayBots = async () => {
+    try { const rows = await getProjectAgentDirectory().listTrayBots?.(); return Array.isArray(rows) ? rows : []; }
+    catch { return []; }
+  };
+  const popover = createTrayPopoverController({
+    BrowserWindow, screen, preloadPath, rendererLocation,
+    registerWindow: (record) => trustedWindowRegistry.registerWindow(record),
+    getSnapshot: async () => buildTrayPopoverSnapshot({
+      bots: await listTrayBots(),
+      automationRuntime: await readAutomationRuntime(),
+      locale: getSettings()?.locale || 'zh-CN',
+    }),
+    onAction: async (action) => {
+      const sendNav = (kind) => sendWhenReady(showOrCreateMainWindow(), 'tray:navigate', { kind });
+      if (action?.action === 'open-main') { showOrCreateMainWindow(); return { ok: true }; }
+      if (action?.action === 'open-bot') { openNotificationRoute({ workspaceId: action.workspaceId, source: 'project-agent-notification' }); return { ok: Boolean(action.workspaceId) }; }
+      if (action?.action === 'open-automations') { openNotificationRoute({ automationId: '' }); return { ok: true }; }
+      if (action?.action === 'toggle-automations') { await classicCoreBridge.routineSetPaused({ paused: action.paused !== false }); return { ok: true }; }
+      if (action?.action === 'ask-peer') {
+        const globalBot = (await listTrayBots()).find((b) => b?.profile?.kind === 'global');
+        if (globalBot?.workspaceId) openNotificationRoute({ workspaceId: globalBot.workspaceId, source: 'project-agent-notification' });
+        else showOrCreateMainWindow();
+        return { ok: true };
+      }
+      if (action?.action === 'quota' || action?.action === 'settings') { sendNav(action.action); return { ok: true }; }
+      if (action?.action === 'quit') { app.quit(); return { ok: true }; }
+      return { ok: false };
+    },
+  });
+  const controller = createTrayController({
+    popover, powerMonitor, systemPreferences, Tray, Menu, nativeImage, app, isPackaged, workspaceRoot, resourcesRoot,
+    getLocale: () => getSettings()?.locale || 'zh-CN',
+    getWorkingCount: async () => countWorkingBots(await listTrayBots()),
+    listRecentAutomationRuns: async ({ limit = 3 } = {}) => {
+      const runs = await classicCoreBridge.routineListRuns({ limit }).catch(() => []);
+      return (Array.isArray(runs) ? runs : [])
+        .filter((r) => r.receipt?.summary || r.failureReason || r.blockedReason)
+        .map((r) => ({ automationId: r.automationId, runId: r.runId, automationName: r.snapshot?.name, status: r.status, summary: r.receipt?.summary || r.failureReason || r.blockedReason }));
+    },
+    getAutomationRuntime: readAutomationRuntime,
+    handlers: {
+      onNewChat: () => sendWhenReady(showOrCreateMainWindow(), 'shortcuts:action', 'newConversation'),
+      onOpenApp: () => showOrCreateMainWindow(),
+      onOpenAutomations: () => openNotificationRoute({ automationId: '' }),
+      onOpenAutomationRun: (target) => openNotificationRoute(target),
+      onToggleAutomations: (paused) => { void classicCoreBridge.routineSetPaused({ paused }).catch(() => {}); },
+      onOpenBot: (payload) => openNotificationRoute({ ...payload, source: 'project-agent-notification' }),
+      onOpenSettings: () => sendWhenReady(showOrCreateMainWindow(), 'tray:navigate', { kind: 'settings' }),
+      onQuit: () => app.quit(),
+    },
+    isProjectAgentEnabled: () => true,
+    listNeedsYouBots: () => getProjectAgentDirectory().listNeedsYouBots?.(),
+    getNeedsYouCount: () => getProjectAgentDirectory().readNeedsYouCount?.() ?? 0,
+  });
+  if (!controller.isActive()) { popover.destroy(); return { controller, popover: null }; }
+  return { controller, popover };
 }

@@ -3,8 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createConversationStore } from '../../../../../packages/conversation-store/src/index.mjs';
-import { createGoalPlanStore } from '../host-runtime/goal-plan-store.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from '../../../scripts/fixture-project-registry.mjs';
 import { registerDesktopProjectAgent } from './project-agent-host.mjs';
 
@@ -25,8 +23,6 @@ test('registerDesktopProjectAgent converges onto Rust Core without booting a dor
     enabled: () => true,
     getSettings: () => ({}),
     holdsLease: () => false,
-    conversationStore: createConversationStore({ storeDir: path.join(dir, 'conversations') }),
-    goalPlanStore: createGoalPlanStore({ storeDir: path.join(dir, 'goal-plans') }),
     BrowserWindow: { fromWebContents: contents => contents === sender ? owner : null },
     dialog: { showSaveDialog: async (parent, options) => {
       assert.equal(parent, owner);

@@ -9,9 +9,11 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from '../packages/protocol/node_modules/typescript/lib/typescript.js';
-import { createConversationStore } from '../packages/conversation-store/dist/index.mjs';
-import { createGoalPlanStore } from '../apps/desktop/electron/main/host-runtime/goal-plan-store.mjs';
-import { createBotProfileStore } from '../apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs';
+import {
+  createFixtureConversationStore as createConversationStore,
+  createFixtureGoalPlanStore as createGoalPlanStore,
+  createFixtureBotProfileStore as createBotProfileStore,
+} from '../apps/desktop/scripts/fixture-data-seeder.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from '../apps/desktop/scripts/fixture-project-registry.mjs';
 import { createTaggedSource } from './rc-tagged-source.mjs';
 

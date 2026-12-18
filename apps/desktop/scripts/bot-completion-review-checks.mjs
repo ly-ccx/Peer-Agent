@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
-import { projectCards } from '../electron/main/host-runtime/project-agent/card-projection.mjs';
+import { projectFixtureCards as projectCards } from './fixture-data-seeder.mjs';
 
 /** Synthetic host facts exercise the production card, pager and IPC dispatch. */
 export async function checkBotCompletionReview({ page, until, report, captureDirectory, commandFile }) {

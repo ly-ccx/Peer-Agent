@@ -1,10 +1,9 @@
 import signed from './signed-bundle.cjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { readMemoryWriterGuard } from './host-runtime/data-store.mjs';
 import {
   ownsUnixEndpoint,
   offlineCutoverError,
@@ -16,6 +15,93 @@ import {
   signalLegacyDaemon,
   waitForDaemonExit,
 } from './peer-core-daemon-handoff.mjs';
+
+const WORKSPACE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MEMORY_FORMAT = path.join('project-runtime', 'memory-format.json');
+const MEMORY_FENCE = 'RC.46 memory is archived. Use a supported Peer Agent to access it.\n';
+const MEMORY_LEGACY_FILES = ['items.jsonl', 'episodes.jsonl', 'candidates.jsonl', 'snapshots.jsonl', 'curator-clock.json'];
+
+function lstatOptional(target) {
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw new Error('memory_path_escape');
+    return info;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function readSmallJson(file, maximum) {
+  const info = lstatOptional(file);
+  if (!info) return null;
+  if (!info.isFile() || info.size > maximum) throw new Error('invalid_memory_format');
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function hasLegacyMemoryDrift(root) {
+  const projects = path.join(root, 'projects');
+  const projectMetadata = lstatOptional(projects);
+  if (projectMetadata && !projectMetadata.isDirectory()) return true;
+  const homes = [path.join(root, 'memory')];
+  if (projectMetadata) {
+    for (const entry of readdirSync(projects)) {
+      if (!WORKSPACE_UUID.test(entry)) continue;
+      const directory = path.join(projects, entry);
+      const info = lstatOptional(directory);
+      if (info && !info.isDirectory()) return true;
+      homes.push(path.join(directory, 'memory'));
+    }
+  }
+  for (const home of homes) {
+    const info = lstatOptional(home);
+    if (info && !info.isDirectory()) return true;
+    for (const name of MEMORY_LEGACY_FILES) {
+      const file = path.join(home, name);
+      const old = lstatOptional(file);
+      if (!old) continue;
+      if (!old.isDirectory()) return true;
+      const marker = path.join(file, '.peer-migrated-v16');
+      const markerInfo = lstatOptional(marker);
+      if (!markerInfo?.isFile() || markerInfo.size !== Buffer.byteLength(MEMORY_FENCE)
+        || readFileSync(marker, 'utf8') !== MEMORY_FENCE) return true;
+    }
+  }
+  return false;
+}
+
+/** Bootstrap projection of the device writer guard. Native Core enforces writes. */
+export function readMemoryWriterGuard(root) {
+  const result = (code, writerFloor = null) => ({ code, writerFloor, readOnly: code !== 'legacy' });
+  let format;
+  try {
+    lstatOptional(root);
+    const runtime = lstatOptional(path.join(root, 'project-runtime'));
+    if (runtime && !runtime.isDirectory()) return result('invalid_memory_format');
+    const marker = path.join(root, MEMORY_FORMAT);
+    if (!lstatOptional(marker)) return result('legacy');
+    format = readSmallJson(marker, 4096);
+  } catch {
+    return result('invalid_memory_format');
+  }
+  if (Number.isInteger(format?.writerFloor) && format.writerFloor > 16) {
+    return result('memory_writer_floor_unsupported', format.writerFloor);
+  }
+  if (format?.writerFloor !== 16 || format.schemaVersion !== 1
+    || typeof format.migrationId !== 'string' || !WORKSPACE_UUID.test(format.migrationId)
+    || typeof format.updatedAt !== 'string' || !Number.isFinite(Date.parse(format.updatedAt))
+    || !['inventory', 'quiesced', 'staged', 'checked', 'fenced', 'published'].includes(format.phase)
+    || Object.keys(format).some((key) => !['writerFloor', 'schemaVersion', 'migrationId', 'updatedAt', 'phase'].includes(key))) {
+    return result('invalid_memory_format');
+  }
+  if (format.phase !== 'published') return result('memory_migration_incomplete', 16);
+  try {
+    if (!hasLegacyMemoryDrift(root)) return result('legacy_memory_writer_fenced', 16);
+  } catch {
+    // An unreadable or linked path cannot establish a safe published root.
+  }
+  return result('legacy_drift_detected', 16);
+}
 
 export const PEER_CORE_PROTOCOL_VERSION = 1;
 export const PEER_CORE_MAX_FRAME_BYTES = 64 * 1024 * 1024;

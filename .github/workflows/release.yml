@@ -572,7 +572,7 @@ jobs:
           fail_on_unmatched_files: true
 
   # ── npm 发布：Open Runtime 库 + CLI 安装器 ──
-  # 1) protocol / runtime-core：开放 Runtime 产品面（随 VERSION stamp）
+  # 1) @peer-agent/protocol：开放协议包（随 VERSION stamp）
   # 2) @peer-agent/cli：CLI 薄安装器（postinstall 拉 GitHub Release 二进制）
   # runtime-node 保持 private，永不 publish。
   # 无 NPM_TOKEN 时跳过 npm 发布（GitHub Release 仍会发布）。
@@ -601,9 +601,7 @@ jobs:
         run: node scripts/stamp-version.mjs ${{ needs.meta.outputs.version }}
 
       - name: Build open runtime libraries
-        run: |
-          pnpm --filter @peer-agent/protocol build
-          pnpm --filter @peer-agent/runtime-core build
+        run: pnpm --filter @peer-agent/protocol build
 
       - name: Guard runtime package manifests
         run: node scripts/check-runtime-packages.mjs --contents
@@ -630,7 +628,7 @@ jobs:
           echo "Publishing open runtime packages @$VERSION with dist-tag $TAG"
           # Publish leaf → dependent order so dependencies resolve after publish.
           # Exact-version lookup makes release reruns idempotent: npm versions are immutable.
-          for pkg in protocol runtime-core; do
+          for pkg in protocol; do
             SPEC="@peer-agent/$pkg@$VERSION"
             if npm view "$SPEC" version >/dev/null 2>&1; then
               echo "→ $SPEC already exists; skipping"

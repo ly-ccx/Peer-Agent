@@ -51,3 +51,31 @@ export function createFileAccessIpcRegistrations({ fileAccess, requestDocumentPr
     }),
   ]);
 }
+
+export function createCoreFileAccessService({ bridge, senderIdOf }) {
+  const trackedFsWatchSenders = new WeakSet();
+  return Object.freeze({
+    getGitDiff: (p, ctx) => bridge.gitDiff({ ...(p || {}), ...(ctx?.sender ? { senderId: senderIdOf(ctx.sender) } : {}) }),
+    getGitRangeDiff: (p) => bridge.gitDiffRange(p ?? {}),
+    listGitBranches: (p) => bridge.gitListBranches(p ?? {}),
+    createGitBranch: (p) => bridge.gitCreateBranch(p ?? {}),
+    exists: (p) => bridge.fsExists(p ?? {}),
+    readDirectory: (p) => bridge.fsReadDir(p ?? {}),
+    watchDirectories: (sender, p) => {
+      const senderId = senderIdOf(sender);
+      if (sender && !trackedFsWatchSenders.has(sender) && typeof sender.once === 'function') {
+        trackedFsWatchSenders.add(sender);
+        sender.once('destroyed', () => {
+          if (bridge.isAvailable()) void bridge.fsWatchDirs({ senderId, dirs: [] }).catch(() => {});
+        });
+      }
+      return bridge.fsWatchDirs({ ...(p || {}), senderId });
+    },
+    readFile: (p, _opts, ctx) => bridge.fileRead({ ...(p || {}), ...(ctx?.sender ? { senderId: senderIdOf(ctx.sender) } : {}) }),
+    readImageDataUrl: (p, _opts, ctx) => bridge.fileReadImageDataUrl({ ...(p || {}), ...(ctx?.sender ? { senderId: senderIdOf(ctx.sender) } : {}) }),
+    writeFile: (p) => bridge.fileWrite(p ?? {}),
+    mkdir: (p) => bridge.fsMkdir(p ?? {}),
+    searchWorkspaceFiles: (p) => bridge.workspaceSearchFiles(p ?? {}),
+    dispose: () => {},
+  });
+}

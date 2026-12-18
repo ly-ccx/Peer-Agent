@@ -553,3 +553,146 @@ export function createFullDiskAccessDragFloatController(deps) {
     _readSystemSettingsWindowBounds: readSystemSettingsWindowBounds,
   };
 }
+
+/** Resolve macOS Full Disk Access drag/float icons (Class A OS chrome). */
+export function createFdaIconResolver({
+  app,
+  nativeImage,
+  existsSync,
+  path,
+  workspaceRoot,
+  baseDir,
+  resolveDragTarget,
+}) {
+  let cachedDragIcon = null;
+  let cachedDragIconKey = '';
+
+  function resolveAppIconNativeImage(appPath) {
+    const candidates = [
+      ...(workspaceRoot
+        ? [
+            path.join(workspaceRoot, 'apps/desktop/public/logo.png'),
+            path.join(workspaceRoot, 'apps/desktop/build/icon.png'),
+            path.join(workspaceRoot, 'apps/desktop/build/icon.icns'),
+          ]
+        : []),
+      path.join(baseDir, '../../public/logo.png'),
+      path.join(baseDir, '../../dist/logo.png'),
+      path.join(baseDir, '../../build/icon.png'),
+      path.join(baseDir, '../../build/icon.icns'),
+      path.join(baseDir, '../../dist/favicon.png'),
+      ...(process.resourcesPath
+        ? [
+            path.join(process.resourcesPath, 'logo.png'),
+            path.join(process.resourcesPath, 'app.asar.unpacked', 'dist', 'logo.png'),
+            path.join(process.resourcesPath, 'app.asar.unpacked', 'public', 'logo.png'),
+          ]
+        : []),
+      ...(appPath && typeof appPath === 'string'
+        ? [
+            path.join(appPath, 'Contents', 'Resources', 'icon.icns'),
+            path.join(appPath, 'Contents', 'Resources', 'app-icons', 'icon.icns'),
+            path.join(appPath, 'Contents', 'Resources', 'logo.png'),
+            path.join(appPath, 'Contents', 'Resources', 'electron.icns'),
+          ]
+        : []),
+    ];
+    for (const file of candidates) {
+      try {
+        if (!file || !existsSync(file)) continue;
+        const img = nativeImage.createFromPath(file);
+        if (img && !img.isEmpty()) return img;
+      } catch { /* continue */ }
+    }
+    return nativeImage.createEmpty();
+  }
+
+  function resolveLogoPath() {
+    const candidates = [
+      workspaceRoot ? path.join(workspaceRoot, 'apps/desktop/public/logo.png') : null,
+      workspaceRoot ? path.join(workspaceRoot, 'apps/desktop/dist/logo.png') : null,
+      path.join(baseDir, '../../public/logo.png'),
+      path.join(baseDir, '../../dist/logo.png'),
+      path.join(baseDir, '../../build/icon.png'),
+      process.resourcesPath ? path.join(process.resourcesPath, 'logo.png') : null,
+      process.resourcesPath ? path.join(process.resourcesPath, 'app.asar.unpacked', 'dist', 'logo.png') : null,
+    ].filter(Boolean);
+    for (const file of candidates) {
+      try {
+        if (file && existsSync(file)) return file;
+      } catch { /* continue */ }
+    }
+    return null;
+  }
+
+  function resolveLogoDataUrl() {
+    try {
+      const file = resolveLogoPath();
+      if (file) {
+        const img = nativeImage.createFromPath(file);
+        if (img && !img.isEmpty()) {
+          const dataUrl = img.toDataURL();
+          if (dataUrl) return dataUrl;
+        }
+      }
+    } catch { /* fall through */ }
+    try {
+      const drag = resolveDragTarget();
+      const icon = resolveAppIconNativeImage(drag?.ok ? drag.appPath : '');
+      if (icon && !icon.isEmpty()) {
+        const dataUrl = icon.toDataURL();
+        if (dataUrl) return dataUrl;
+      }
+    } catch { /* fall through */ }
+    return null;
+  }
+
+  async function resolveDragIconDataUrl(appPath) {
+    try {
+      let icon = resolveAppIconNativeImage(appPath);
+      if (icon.isEmpty() && appPath) {
+        try { icon = await app.getFileIcon(appPath, { size: 'normal' }); } catch { /* ignore */ }
+      }
+      if (icon && !icon.isEmpty()) return icon.toDataURL();
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function getCachedDragIcon(filePath) {
+    const key = String(filePath || '');
+    if (cachedDragIcon && !cachedDragIcon.isEmpty() && cachedDragIconKey === key) return cachedDragIcon;
+    let icon = resolveAppIconNativeImage(filePath);
+    if (icon.isEmpty()) {
+      const fallbacks = [
+        workspaceRoot ? path.join(workspaceRoot, 'apps/desktop/public/logo.png') : null,
+        path.join(baseDir, '../../public/logo.png'),
+        path.join(baseDir, '../../dist/logo.png'),
+        process.resourcesPath ? path.join(process.resourcesPath, 'logo.png') : null,
+      ].filter(Boolean);
+      for (const file of fallbacks) {
+        try {
+          if (!existsSync(file)) continue;
+          const img = nativeImage.createFromPath(file);
+          if (img && !img.isEmpty()) { icon = img; break; }
+        } catch { /* continue */ }
+      }
+    }
+    if (icon.isEmpty()) {
+      icon = nativeImage.createFromDataURL(
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5W7tUAAAAASUVORK5CYII=',
+      );
+    } else {
+      try {
+        const size = icon.getSize();
+        if (size.width > 48 || size.height > 48) {
+          icon = icon.resize({ width: 48, height: 48, quality: 'better' });
+        }
+      } catch { /* keep original */ }
+    }
+    cachedDragIcon = icon;
+    cachedDragIconKey = key;
+    return icon;
+  }
+
+  return { resolveLogoPath, resolveLogoDataUrl, resolveDragIconDataUrl, getCachedDragIcon };
+}

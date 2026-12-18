@@ -1814,6 +1814,89 @@ fn scoped_tool_rows(
     Ok(rows)
 }
 
+fn resolve_interactive_evidence_item(
+    data_home: &Path,
+    evidence_ref: &str,
+    context_val: Option<&Value>,
+    metadata_only: bool,
+) -> Value {
+    let Some(reference) =
+        peer_protocol::interactive_result::InteractiveResultReference::parse(evidence_ref)
+    else {
+        return if metadata_only {
+            json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "INVALID_REF" })
+        } else {
+            ok_fail("INVALID_REF")
+        };
+    };
+    if let Some(ctx_ws) = context_val
+        .and_then(|c| c.get("workspaceId"))
+        .and_then(Value::as_str)
+        && ctx_ws != reference.owner.workspace_id
+    {
+        return if metadata_only {
+            json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "SCOPE_DENIED" })
+        } else {
+            let mut res =
+                present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+            res["deliveryStatus"] = json!("scope_denied");
+            res["code"] = json!("SCOPE_DENIED");
+            res
+        };
+    }
+    match peer_store::read_interactive_result(data_home, &reference) {
+        Ok(summary) => {
+            if metadata_only {
+                return json!({
+                    "evidenceRef": evidence_ref,
+                    "title": summary.title,
+                    "interactiveAvailability": summary.availability.as_str(),
+                    "interactiveReference": summary.reference,
+                });
+            }
+            let text = summary.text_fallback.text.as_str();
+            let mut res = present_evidence(
+                evidence_ref,
+                Some("text"),
+                text,
+                summary.truncated,
+                Some("available"),
+                None,
+            );
+            res["title"] = json!(summary.title);
+            res["interactiveAvailability"] = json!(summary.availability.as_str());
+            res["interactiveReference"] = json!(summary.reference);
+            res["deliveryStatus"] = json!(if summary.availability.as_str() == "origin_only" {
+                "unavailable"
+            } else {
+                "available"
+            });
+            res
+        }
+        Err(err) if err.scope_denied() => {
+            if metadata_only {
+                json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "SCOPE_DENIED" })
+            } else {
+                let mut res =
+                    present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+                res["deliveryStatus"] = json!("scope_denied");
+                res["code"] = json!("SCOPE_DENIED");
+                res
+            }
+        }
+        Err(_) => {
+            if metadata_only {
+                json!({ "evidenceRef": evidence_ref, "availability": "unavailable" })
+            } else {
+                let mut res =
+                    present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+                res["deliveryStatus"] = json!("unavailable");
+                res
+            }
+        }
+    }
+}
+
 pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let data_home = &ctx.config.data_home;
     let obj = params_val.as_object();
@@ -1842,39 +1925,45 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 unique_refs.push(allowed);
             }
         }
-        if unique_refs
+        let (interactive_refs, tool_refs): (Vec<String>, Vec<String>) = unique_refs
             .iter()
-            .any(|r| r.starts_with("interactive-result://"))
-        {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-        }
-        let records = match scoped_tool_rows(data_home, context_val, &unique_refs) {
-            Ok(rows) => rows,
-            Err(StoreError::OutOfScope) => {
-                return Ok(json!({"ok":true,"items":unique_refs.into_iter().map(|r|
-                    json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"})
-                ).collect::<Vec<_>>()}));
+            .cloned()
+            .partition(|r| r.starts_with("interactive-result://"));
+        let records = if tool_refs.is_empty() {
+            Vec::new()
+        } else {
+            match scoped_tool_rows(data_home, context_val, &tool_refs) {
+                Ok(rows) => rows,
+                Err(StoreError::OutOfScope) => {
+                    return Ok(json!({"ok":true,"items":unique_refs.into_iter().map(|r|
+                        json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"})
+                    ).collect::<Vec<_>>()}));
+                }
+                Err(StoreError::EvidenceUnsupported) => Vec::new(),
+                Err(_) => return Ok(ok_fail("READ_FAILED")),
             }
-            Err(StoreError::EvidenceUnsupported) => {
-                return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-            }
-            Err(_) => return Ok(ok_fail("READ_FAILED")),
         };
+        let _ = interactive_refs;
         let by_ref: HashMap<&str, &Value> = records
             .iter()
             .filter_map(|r| Some((r.get("evidenceRef")?.as_str()?, r)))
             .collect();
         let items: Vec<Value> = unique_refs
             .into_iter()
-            .map(|r| match by_ref.get(r.as_str()) {
-                Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
-                    match browser_capsule(rec) {
-                        Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
-                        None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
-                    }
+            .map(|r| {
+                if r.starts_with("interactive-result://") {
+                    return resolve_interactive_evidence_item(data_home, &r, context_val, true);
                 }
-                Some(rec) => evidence_source_description(rec, &r),
-                None => json!({ "evidenceRef": r }),
+                match by_ref.get(r.as_str()) {
+                    Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
+                        match browser_capsule(rec) {
+                            Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
+                            None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
+                        }
+                    }
+                    Some(rec) => evidence_source_description(rec, &r),
+                    None => json!({ "evidenceRef": r }),
+                }
             })
             .collect();
         return Ok(json!({ "ok": true, "items": items }));
@@ -1887,7 +1976,12 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         return Ok(ok_fail("INVALID_REF"));
     };
     if evidence_ref.starts_with("interactive-result://") {
-        return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
+        return Ok(resolve_interactive_evidence_item(
+            data_home,
+            &evidence_ref,
+            context_val,
+            false,
+        ));
     }
 
     let record_opt =
@@ -1900,9 +1994,7 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 response["code"] = json!("SCOPE_DENIED");
                 return Ok(response);
             }
-            Err(StoreError::EvidenceUnsupported) => {
-                return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-            }
+            Err(StoreError::EvidenceUnsupported) => None,
             Err(_) => {
                 return Ok(present_evidence(
                     &evidence_ref,
@@ -1939,8 +2031,25 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 None => ok_fail("SCOPE_DENIED"),
             });
         }
-        if has_context && record_is_interactive(rec) {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
+        if has_context
+            && record_is_interactive(rec)
+            && let Some(locator) =
+                rec.get("userArtifacts")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("ref")
+                                .and_then(Value::as_str)
+                                .filter(|r| r.starts_with("interactive-result://"))
+                        })
+                    })
+        {
+            return Ok(resolve_interactive_evidence_item(
+                data_home,
+                locator,
+                context_val,
+                false,
+            ));
         }
         let source = evidence_source_description(rec, &evidence_ref);
         let mut delivery_extra: Option<(&'static str, Vec<Value>)> = None;
@@ -2018,22 +2127,8 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         return Ok(res);
     }
 
-    // No index record matched; handle interactive alias + watch evidence fallbacks.
+    // No index record matched; handle watch evidence fallbacks.
     if has_context {
-        if let Some(ctx_obj) = context_val.and_then(Value::as_object)
-            && ctx_obj.get("task").is_some_and(Value::is_object)
-            && evidence_ref.starts_with("tool-result://")
-            && let Some(ws) = ctx_obj.get("workspaceId").and_then(Value::as_str)
-            && is_scope_id(ws)
-            && data_home
-                .join("project-runtime")
-                .join(ws)
-                .join("interactive-results")
-                .exists()
-        {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-        }
-
         match read_watch_evidence(data_home, &evidence_ref) {
             Ok(Some(watch_rec)) => {
                 let ws_ok = context_val

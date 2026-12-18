@@ -7,7 +7,38 @@ function owner(owner, register) {
   return Object.freeze({ owner, register });
 }
 
-export function createDataIpcRegistrations({ conversations, promptSnapshots, runtime, usage } = {}) {
+export function createDataIpcRegistrations({ conversations, promptSnapshots, runtime, usage, bridge } = {}) {
+  if (bridge) {
+    conversations ||= {
+      list: bridge.listConversations, search: bridge.searchConversations,
+      create: bridge.createConversation, get: bridge.getConversation,
+      updateTitle: bridge.updateConversationTitle, updateMode: bridge.updateConversationMode,
+      updateFastMode: bridge.updateConversationFastMode,
+      updatePreferredExecutionIsolation: bridge.updateConversationPreferredExecutionIsolation,
+      updateModelEffort: bridge.updateConversationModelEffort,
+      appendMessage: bridge.appendConversationMessage, updateLastMessage: bridge.updateConversationLastMessage,
+      replaceMessages: bridge.replaceConversationMessages, archive: bridge.archiveConversation,
+      restore: bridge.restoreConversation, pin: bridge.pinConversation,
+      unpin: bridge.unpinConversation, reorderPinned: bridge.reorderPinnedConversations,
+      autoArchive: (p = {}) => bridge.autoArchiveConversations({
+        before: p?.before,
+        excludeIds: [...new Set([...(Array.isArray(p?.excludeIds) ? p.excludeIds : []), ...(bridge.listActiveSync().conversationIds ?? [])])],
+      }),
+      remove: bridge.deleteConversation, addUsage: bridge.addConversationUsage,
+    };
+    promptSnapshots ||= {
+      list: bridge.promptSnapshotsList,
+      get: bridge.promptSnapshotsGet,
+      listContextEpochs: bridge.promptContextEpochsList,
+      listContextEpochEvents: bridge.promptContextEpochEvents,
+      getContextEpochChain: bridge.promptContextEpochChain,
+    };
+    runtime ||= bridge;
+    usage ||= {
+      snapshot: bridge.usageGetSnapshot, stats: bridge.getUsageStats,
+      daily: bridge.getUsageDaily, day: bridge.getUsageDay, cacheHitRate: bridge.getUsageCacheHitRate,
+    };
+  }
   const conversation = {
     list: assertFunction(conversations?.list, 'conversations.list'),
     search: assertFunction(conversations?.search, 'conversations.search'),

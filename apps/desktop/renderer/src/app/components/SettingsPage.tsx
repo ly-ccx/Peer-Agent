@@ -17,7 +17,6 @@ const ShortcutsPanel = deferPanel(() => import('./ShortcutsPanel').then(module =
 const UpdatesPanel = deferPanel(() => import('./UpdatesPanel').then(module => ({ default: module.UpdatesPanel })));
 const SecuritySettings = deferPanel(() => import('./settings/SecuritySettings').then(module => ({ default: module.SecuritySettings })));
 const MobileRemoteAccess = deferPanel(() => import('./settings/MobileRemoteAccess').then(module => ({ default: module.MobileRemoteAccess })));
-const LegacyRemoteAccessPanel = deferPanel(() => import('./RemoteAccessPanel').then(module => ({ default: module.RemoteAccessPanel })));
 const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel').then(module => ({ default: module.UsageStatsPanel })));
 const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 
@@ -164,9 +163,7 @@ function SettingsPageContent({
             <WorkspaceVault onOpenPersonalization={() => selectSection('instructions', true)} i18n={i18n} ruleId={ruleId} />
           </SecuritySettings>
         ) : section === 'remote' ? (
-          <MobileRemoteAccess i18n={i18n}>
-            <LegacyRemoteAccessPanel i18n={i18n} />
-          </MobileRemoteAccess>
+          <MobileRemoteAccess i18n={i18n} />
         ) : (
           <AppearancePanel i18n={i18n} />
         )}

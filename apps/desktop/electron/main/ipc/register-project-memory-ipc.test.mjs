@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createBotProfileStore } from '../host-runtime/project-agent/bot-profile-store.mjs';
 
 import { createProjectMemoryService } from '../project-agent/project-memory-service.mjs';
 import { createProjectMemoryIpcRegistrations } from './register-project-memory-ipc.mjs';
@@ -99,22 +98,4 @@ test('export rereads native admission after the user chooses the destination', a
   const open = createProjectMemoryService({ classicCoreBridge: bridge, showSaveDialog: async () => ({ filePath }) });
   assert.equal((await open.exportMemory({ workspaceId, format: 'json' })).ok, true);
   assert.match(readFileSync(filePath, 'utf8'), /Native item/);
-});
-
-test('a legacy profile edit preserves the committed native memory switch', t => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'adr140-memory-profile-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const profiles = createBotProfileStore({ rootDir: root });
-  const created = profiles.create({ workspaceId, displayName: 'Before', agentConversationId: 'conv-1' });
-  assert.equal(created.ok, true);
-  const file = path.join(root, 'projects', workspaceId, 'profile.json');
-  writeFileSync(file, JSON.stringify({ ...created.profile, memoryEnabled: false }));
-  assert.equal(profiles.save({ ...created.profile, displayName: 'After', memoryEnabled: true }).ok, true);
-  assert.equal(profiles.read(workspaceId).displayName, 'After');
-  assert.equal(profiles.read(workspaceId).memoryEnabled, false);
-
-  const malformed = JSON.stringify({ ...created.profile, memoryEnabled: null });
-  writeFileSync(file, malformed);
-  assert.throws(() => profiles.save({ ...created.profile, displayName: 'Renamed' }), /invalid_memory_profile/);
-  assert.equal(readFileSync(file, 'utf8'), malformed);
 });

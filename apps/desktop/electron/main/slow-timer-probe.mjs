@@ -448,20 +448,6 @@ function installForElectron() {
     : null;
   watchEventLoop(log, appendRelease);
   import('electron').then(({ app }) => hookRendererLongTaskConsole(app, write)).catch(() => {});
-  // 计划写盘和诊断相位都走 runtime-node 的 dist 子路径。打包后的 asar 只保留这份 dist，
-  // 而且和主进程实际执行的是同一个模块实例。导入失败不能阻止主进程启动。
-  import('./host-runtime/goal-plan-files.mjs')
-    .then(({ setJsonWriteObserver }) => {
-      setJsonWriteObserver((sample) => {
-        log(formatPlanWrite(sample));
-      });
-    })
-    .catch(() => {});
-  import('./host-runtime/diagnostic-phase.mjs')
-    .then(({ setDiagnosticPhaseObserver }) => {
-      setDiagnosticPhaseObserver((name, fields) => recordDiagnosticPhase(name, fields));
-    })
-    .catch(() => {});
 }
 
 try {

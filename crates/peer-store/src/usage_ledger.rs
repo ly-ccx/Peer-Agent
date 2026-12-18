@@ -499,4 +499,20 @@ mod pricing_tests {
         assert!(row["estimatedCostUsd"].is_null());
         assert_eq!(row["catalogVersion"], "2026-12-05");
     }
+
+    #[test]
+    fn usage_ledger_contract_matches_protocol_json() {
+        let raw: Value = serde_json::from_str(include_str!(
+            "../../../packages/protocol/contracts/native-cli/usage-ledger-v1.json"
+        ))
+        .expect("parse usage-ledger-v1.json");
+        assert_eq!(raw["schemaVersion"].as_u64(), Some(SCHEMA_VERSION));
+        assert_eq!(raw["ledgerRelative"].as_str(), Some(LEDGER_RELATIVE));
+        assert_eq!(raw["intentFile"].as_str(), Some(INTENT_FILE));
+        assert_eq!(raw["limits"]["rowBytes"].as_u64(), Some(ROW_BYTES as u64));
+        assert_eq!(
+            raw["limits"]["intentBytes"].as_u64(),
+            Some(INTENT_BYTES as u64)
+        );
+    }
 }

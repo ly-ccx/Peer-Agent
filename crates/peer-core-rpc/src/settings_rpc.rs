@@ -1355,7 +1355,29 @@ pub(crate) async fn handle_settings_update(
     } else {
         return handle_settings_get(ctx).await;
     };
-    update_settings_and_notify(ctx, partial).await
+    let system_instructions_changed = partial.contains_key("systemInstructions");
+    let updated = update_settings_and_notify(ctx, partial).await?;
+    if system_instructions_changed {
+        let _ = crate::diagnostics_rpc::record_prompt_snapshot(
+            &ctx.config.data_home,
+            crate::diagnostics_rpc::PromptRecordInput {
+                conversation_id: None,
+                stream_id: None,
+                workspace_path: updated["activeWorkspace"].as_str().map(str::to_owned),
+                provider: None,
+                provider_id: None,
+                model: None,
+                mode: Some("chat".to_owned()),
+                effort: None,
+                baseline_reason: Some("instruction_change".to_owned()),
+                context_epoch_id: None,
+                rendered_text: updated["systemInstructions"].as_str().map(str::to_owned),
+                section_refs: vec!["instruction_change".to_owned()],
+                context_payload: None,
+            },
+        );
+    }
+    Ok(updated)
 }
 
 pub(crate) async fn handle_settings_export(

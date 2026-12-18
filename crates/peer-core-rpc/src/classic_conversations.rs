@@ -112,6 +112,17 @@ pub(crate) async fn emit_conversation_changed(
         .peer
         .notify("classic.conversations.changed", payload)
         .await;
+    if matches!(
+        change_type,
+        "created" | "archived" | "restored" | "deleted" | "metadata-updated"
+    ) {
+        crate::task_overview_rpc::emit_changed(
+            ctx,
+            change_type,
+            json!({ "conversationId": conversation_id }),
+        )
+        .await;
+    }
 }
 
 fn workspace_path_of(meta: &Value) -> Option<&str> {
@@ -1124,4 +1135,27 @@ pub async fn handle_context_restored(
         let _ = store.write_context_snapshot(&history, &snapshot);
     }
     Ok(snapshot)
+}
+
+pub async fn handle_set_active(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+    let conv_id = params_val["conversationId"]
+        .as_str()
+        .or_else(|| params_val["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ctx.notifications()
+        .set_foreground(None, Some(conv_id.clone()), None);
+    if let Some(ref id) = conv_id {
+        let store = ConversationStore::new(&ctx.config.data_home);
+        let _ = store.mark_read(id);
+        let _ = ctx.notifications().mark_read(id, None);
+        let _ = ctx
+            .task_overview()
+            .mark_read_batch(std::slice::from_ref(id), &Utc::now().to_rfc3339());
+    }
+    Ok(json!({
+        "ok": true,
+        "conversationId": conv_id,
+    }))
 }

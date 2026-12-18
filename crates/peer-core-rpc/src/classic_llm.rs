@@ -290,6 +290,27 @@ pub async fn handle_providers_set_default(
     let providers = crud::set_default(&ctx.config.data_home, &params.id, &cancel)
         .await
         .map_err(map_crud_error)?;
+    let selected = providers
+        .iter()
+        .find(|p| p["id"].as_str() == Some(params.id.as_str()));
+    let _ = crate::diagnostics_rpc::record_prompt_snapshot(
+        &ctx.config.data_home,
+        crate::diagnostics_rpc::PromptRecordInput {
+            conversation_id: None,
+            stream_id: None,
+            workspace_path: None,
+            provider: selected.and_then(|p| p["provider"].as_str().map(str::to_owned)),
+            provider_id: Some(params.id.clone()),
+            model: selected.and_then(|p| p["model"].as_str().map(str::to_owned)),
+            mode: Some("chat".to_owned()),
+            effort: None,
+            baseline_reason: Some("model_switch".to_owned()),
+            context_epoch_id: None,
+            rendered_text: None,
+            section_refs: vec!["model_switch".to_owned()],
+            context_payload: None,
+        },
+    );
     notify_providers_changed(ctx, "set_default", Some(&params.id)).await;
     Ok(Value::Array(providers))
 }

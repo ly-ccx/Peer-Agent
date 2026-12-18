@@ -3,7 +3,7 @@ import { taskEntry } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
-import { createConversationStore } from '@peer-agent/conversation-store';
+import { createFixtureConversationStore as createConversationStore } from './fixture-data-seeder.mjs';
 
 export async function setFixtureBotAccess(page, workspaceId, accessLevel) {
   const result = await page.evaluate(async ({ workspaceId, accessLevel }) => {

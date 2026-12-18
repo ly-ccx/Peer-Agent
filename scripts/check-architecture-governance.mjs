@@ -204,22 +204,22 @@ function assertSystemContextProtocolContracts() {
     fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into classicCoreBridge.');
   }
 
-  // ADR 165 Wave 2B: System Context assembly lives in Rust `crates/peer-runtime/src/system_context/`.
-  // Legacy `@peer-agent/system-context` package is retired.
+  // ADR 165 Wave 2B + Wave 3B: System Context assembly & Prompt Snapshot diagnostics live 100% in Rust.
+  // Legacy `@peer-agent/system-context` package and `apps/desktop/electron/main/prompt/` are retired.
   for (const rustSystemContextPath of [
     'crates/peer-runtime/src/system_context/instructions.rs',
     'crates/peer-runtime/src/system_context/ordinary.rs',
     'crates/peer-runtime/src/system_context/continuity.rs',
     'crates/peer-runtime/src/system_context/explorer.rs',
     'crates/peer-runtime/src/system_context/delegated.rs',
+    'crates/peer-core-rpc/src/diagnostics_rpc.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustSystemContextPath))) {
       fail(`Required Rust System Context module is missing: ${rustSystemContextPath}`);
     }
   }
-  const desktopPromptAdapter = readText('apps/desktop/electron/main/prompt/index.mjs');
-  if (/from\s+['"]@peer-agent\/system-context/.test(desktopPromptAdapter)) {
-    fail('Desktop prompt adapter must not import retired @peer-agent/system-context.');
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/prompt'))) {
+    fail('Retired Desktop prompt adapter directory must stay deleted: apps/desktop/electron/main/prompt.');
   }
 
   const host = readText('crates/peer-runtime/src/conversation_host.rs');
@@ -255,61 +255,25 @@ function assertProviderAdaptersOwnProviderStreaming() {
 }
 
 function assertToolSchemasMaterializeFromRuntimeProjection() {
-  const projectionMaterializerPath = 'apps/desktop/electron/main/tools/runtime-projection-tool-materializer.mjs';
-  if (!existsSync(path.join(repoRoot, projectionMaterializerPath))) {
-    fail(`Runtime Projection tool materializer is missing: ${projectionMaterializerPath}`);
-    return;
+  // ADR 165 Wave 3B: Electron main `tools/` is permanently retired; Rust `peer-runtime`
+  // owns Capability Provider -> Manifest -> Runtime Projection -> Tool Call materialization.
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools'))) {
+    fail('Retired Desktop JS tool directory must stay deleted: apps/desktop/electron/main/tools.');
   }
-  const projectionMaterializer = readText(projectionMaterializerPath);
-  for (const snippet of [
-    'createRuntimeProjectionFromToolRegistry',
-    'buildOpenAIToolsFromRuntimeProjection',
-    'buildAnthropicToolsFromRuntimeProjection',
+  for (const rustPath of [
+    'crates/peer-runtime/src/capability.rs',
+    'crates/peer-runtime/src/providers.rs',
   ]) {
-    if (!projectionMaterializer.includes(snippet)) {
-      fail(`${projectionMaterializerPath} is missing ${snippet}.`);
+    if (!existsSync(path.join(repoRoot, rustPath))) {
+      fail(`Rust Runtime Projection module is missing: ${rustPath}`);
     }
-  }
-
-  const toolIndex = readText('apps/desktop/electron/main/tools/index.mjs');
-  if (!toolIndex.includes('createRuntimeProjectionFromToolRegistry')) {
-    fail('tools/index.mjs must create Runtime Projection before materializing provider tools.');
-  }
-  if (!toolIndex.includes('buildOpenAIToolsFromRuntimeProjection')) {
-    fail('tools/index.mjs must materialize OpenAI tools from Runtime Projection.');
-  }
-  if (!toolIndex.includes('buildAnthropicToolsFromRuntimeProjection')) {
-    fail('tools/index.mjs must materialize Anthropic tools from Runtime Projection.');
   }
 }
 
 function assertToolPromptsAreAssetBacked() {
-  for (const filePath of [
-    'apps/desktop/electron/main/tools/prompts/bash.txt',
-    'apps/desktop/electron/main/tools/prompts/read_file.txt',
-    'apps/desktop/electron/main/tools/prompts/edit_file.txt',
-    'apps/desktop/electron/main/tools/prompts/write_file.txt',
-  ]) {
-    if (!existsSync(path.join(repoRoot, filePath))) {
-      fail(`Tool prompt asset is missing: ${filePath}`);
-    }
-  }
-
-  const legacyDefinitions = readText('apps/desktop/electron/main/tools/legacy-local-tool-definitions.mjs');
-  for (const forbidden of [
-    'function bashPrompt',
-    'function readFilePrompt',
-    'function editFilePrompt',
-    'function writeFilePrompt',
-    'bulletList',
-    'joinPromptSections',
-  ]) {
-    if (legacyDefinitions.includes(forbidden)) {
-      fail(`legacy-local-tool-definitions.mjs must not inline tool prompt text or rendering helpers (${forbidden}); use tools/prompts/*.txt.`);
-    }
-  }
-  if (!legacyDefinitions.includes('readPromptAsset')) {
-    fail('legacy-local-tool-definitions.mjs must load tool descriptions from tools/prompts/*.txt.');
+  // ADR 165 Wave 3B: Legacy Desktop JS tool prompts are retired; Rust runtime owns tool definitions.
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools/legacy-local-tool-definitions.mjs'))) {
+    fail('Retired legacy-local-tool-definitions.mjs must stay deleted.');
   }
 }
 
@@ -445,15 +409,38 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/interactive-results',
     'apps/desktop/electron/main/host-runtime/interactive-results.mjs',
     'apps/desktop/electron/main/host-runtime/interactive-results',
+    // ADR 165 Wave 3B: final legacy TS workspace packages & Electron main Class C retirement.
+    'packages/conversation-store',
+    'packages/runtime-core',
+    'apps/desktop/electron/main/host-runtime',
+    'apps/desktop/electron/main/tools',
+    'apps/desktop/electron/main/prompt',
+    'apps/desktop/electron/main/desktop-preview-entry.mjs',
+    'apps/desktop/electron/main/data-store.mjs',
+    'apps/desktop/electron/main/task-overview-aggregator.mjs',
+    'apps/desktop/electron/main/task-overview-broadcast.mjs',
+    'apps/desktop/electron/main/task-notification-broker.mjs',
+    'apps/desktop/electron/main/task-notification-policy.mjs',
+    'apps/desktop/electron/main/task-notification-receipt-store.mjs',
+    'apps/desktop/electron/main/selection-side-chat-service.mjs',
+    'apps/desktop/electron/main/selection-background-context.mjs',
+    'apps/desktop/electron/main/compaction-registry.mjs',
+    'apps/desktop/electron/main/conversation-session-application-service.mjs',
+    'apps/desktop/electron/main/chat-start-workspace.mjs',
+    'apps/desktop/electron/main/llm-prompts.mjs',
+    'apps/desktop/electron/main/ipc/register-remote-access-ipc.mjs',
+    'apps/desktop/electron/main/ipc/register-goal-ipc.mjs',
+    'apps/desktop/electron/main/ipc/register-runtime-host-ipc.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-tool-host.mjs',
+    'apps/desktop/electron/main/runtime-gateway/remote-access-controller.mjs',
+    'apps/desktop/electron/main/project-agent/project-agent-notifier.mjs',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
   }
 
-  // ADR 165 Wave 2A + 2B + 3A: required Rust RPC modules owning Settings, Workspace, ModelRouting,
-  // Skills, InputPrediction, Project Attachments/InlineCanvas, Obligation Audit Log,
-  // FileAccess/FS/Git, ResourceEdit, and InteractiveResults/OpenUI.
+  // ADR 165 Wave 2A + 2B + 3A + 3B: required Rust RPC modules owning all local business domains.
   for (const rustRpcModule of [
     'crates/peer-core-rpc/src/settings_rpc.rs',
     'crates/peer-core-rpc/src/workspace_rpc.rs',
@@ -465,24 +452,35 @@ function assertDesktopConvergedOnRustCore() {
     'crates/peer-core-rpc/src/fs_rpc.rs',
     'crates/peer-core-rpc/src/resource_edit_rpc.rs',
     'crates/peer-core-rpc/src/interactive_rpc.rs',
+    'crates/peer-core-rpc/src/task_overview_rpc.rs',
+    'crates/peer-core-rpc/src/diagnostics_rpc.rs',
+    'crates/peer-core-rpc/src/selection_rpc.rs',
+    'crates/peer-core-rpc/src/notifications_rpc.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustRpcModule))) {
-      fail(`Required Rust Peer Core Wave 2A/3A RPC module is missing: ${rustRpcModule}`);
+      fail(`Required Rust Peer Core Wave 2A/3A/3B RPC module is missing: ${rustRpcModule}`);
     }
   }
 
-  // ADR 165 Wave 1B + Wave 2A: Electron main production code must not use safeStorage, plaintext fallback,
-  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, @peer-agent/credential-helper,
+  // ADR 165 Wave 1B + Wave 2A + Wave 3B: Electron main production code must not use safeStorage, plaintext fallback,
+  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, any of the 5 retired TS packages,
   // or directly read/write/watch settings.json, pending-task.json, projects/registry.json, or input-prediction.jsonl.
   const desktopMainProdFiles = collectFiles('apps/desktop/electron/main', ['.mjs', '.cjs', '.js', '.ts'])
     .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  const retiredWorkspacePackages = [
+    '@peer-agent/conversation-store',
+    '@peer-agent/runtime-core',
+    '@peer-agent/runtime-sdk',
+    '@peer-agent/system-context',
+    '@peer-agent/credential-helper',
+  ];
   const forbiddenMainTokens = [
     'safeStorage',
     'plaintext.local',
     'password-vault.json',
     'mcp-credentials.json',
     'mcp-registry.json',
-    '@peer-agent/credential-helper',
+    ...retiredWorkspacePackages,
     'chrome-keychain',
     'settings.json',
     'pending-task.json',
@@ -494,7 +492,7 @@ function assertDesktopConvergedOnRustCore() {
     const rel = relative(filePath);
     for (const token of forbiddenMainTokens) {
       if (content.includes(token)) {
-        fail(`${rel} must not contain retired Wave 1B/2A token (${token}).`);
+        fail(`${rel} must not contain retired ADR 165 token (${token}).`);
       }
     }
   }
@@ -510,68 +508,66 @@ function assertDesktopConvergedOnRustCore() {
     ...(desktopPkg.devDependencies || {}),
     ...(desktopPkg.optionalDependencies || {}),
   };
-  for (const retiredDep of [
-    '@peer-agent/credential-helper',
-    '@peer-agent/runtime-sdk',
-    '@peer-agent/system-context',
-  ]) {
+  for (const retiredDep of retiredWorkspacePackages) {
     if (retiredDep in desktopDeps) {
-      fail(`apps/desktop/package.json must not depend on retired ${retiredDep}.`);
+      fail(`apps/desktop/package.json must not depend on retired ${retiredDep} (ADR 165 Wave 3B).`);
     }
   }
 
-  // ADR 165 Wave 2B: renderer must have zero imports from all 4 legacy TS packages.
-  const rendererFiles = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs']);
-  const legacyRendererPkgRe = /@peer-agent\/(?:conversation-store|runtime-core|runtime-sdk|system-context)(?:['"/]|$)/;
+  // ADR 165 Wave 3B: renderer must have zero imports from all 5 retired TS packages.
+  const rendererFiles = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs'])
+    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  const legacyRendererPkgRe = /@peer-agent\/(?:conversation-store|runtime-core|runtime-sdk|system-context|credential-helper)(?:['"/]|$)/;
   for (const filePath of rendererFiles) {
     const content = readFileSync(filePath, 'utf8');
     if (legacyRendererPkgRe.test(content)) {
-      fail(`Renderer file ${relative(filePath)} must not import retired/legacy TS packages (ADR 165 Wave 2B).`);
+      fail(`Renderer file ${relative(filePath)} must not import retired TS packages (ADR 165 Wave 3B).`);
     }
   }
 
-  // ADR 165 Wave 2B: zero fs.watch / watch( in Electron main project-agent production files,
-  // and main.mjs must not directly watch ~/.peer-agent business directories/files.
-  const projectAgentProdFiles = collectFiles('apps/desktop/electron/main/project-agent', ['.mjs', '.cjs', '.js'])
-    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
-  for (const filePath of projectAgentProdFiles) {
-    const content = readFileSync(filePath, 'utf8');
-    if (/\b(?:fs\.watch|fsWatch|watch)\s*\(/.test(content)) {
-      fail(`${relative(filePath)} must not call fs.watch/watch() (ADR 165 Wave 2B — Rust Core emits change notifications).`);
-    }
-  }
-  const mainSourceForWatchCheck = readText('apps/desktop/electron/main/main.mjs');
-  const mainWatchCalls = [...mainSourceForWatchCheck.matchAll(/\b(?:fs\.watch|fsWatch)\s*\(/g)];
-  if (mainWatchCalls.length > 0) {
-    fail(`apps/desktop/electron/main/main.mjs has ${mainWatchCalls.length} fs.watch calls; Wave 3A moved workspace watching to Rust notify (fs.watch_dirs).`);
-  }
-
-  // ADR 165 Wave 3A: zero host.interactive.validate reverse callback across Electron main and Rust crates.
-  const rustProdFiles = collectFiles('crates', ['.rs'])
-    .filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
-  for (const filePath of [...desktopMainProdFiles, ...rustProdFiles]) {
-    const content = readFileSync(filePath, 'utf8');
-    if (content.includes('host.interactive.validate')) {
-      fail(`${relative(filePath)} must not reference abolished reverse callback host.interactive.validate (ADR 165 Wave 3A).`);
-    }
-  }
-
-  // ADR 165 Wave 3A: Electron main production code must not open SQLite directly (node:sqlite /
-  // DatabaseSync / better-sqlite3). Exact 2-file allowlist for legacy Gateway remote-access:* stores,
-  // scheduled for physical deletion together with this allowlist in Wave 3B.
-  const wave3bLegacyGatewaySqliteAllowlist = new Set([
-    'apps/desktop/electron/main/host-runtime/remote-binding-store.mjs',
-    'apps/desktop/electron/main/host-runtime/remote-receipt-store.mjs',
-  ]);
+  // ADR 165 Wave 3B Final Gate #1: literal 0 SQLite in ALL Electron main production code (allowlist removed).
   const forbiddenSqliteRe = /\b(?:DatabaseSync|better-sqlite3)\b|node:sqlite/;
   for (const filePath of desktopMainProdFiles) {
     const rel = relative(filePath);
-    if (wave3bLegacyGatewaySqliteAllowlist.has(rel)) continue;
     const content = readFileSync(filePath, 'utf8');
     if (forbiddenSqliteRe.test(content)) {
-      fail(`${rel} must not directly open SQLite (ADR 165 Wave 3A — only Wave 3B legacy Gateway allowlist may remain temporarily).`);
+      fail(`${rel} must not directly open SQLite (ADR 165 Wave 3B: literal 0 SQLite in Electron main).`);
     }
   }
+
+  // ADR 165 Wave 3B Final Gate #2: literal 0 fs.watch / fsWatch / watch( in ALL Electron main production code.
+  const forbiddenWatchRe = /\b(?:fs\.watch|fsWatch|watch)\s*\(/;
+  for (const filePath of desktopMainProdFiles) {
+    const rel = relative(filePath);
+    const content = readFileSync(filePath, 'utf8');
+    if (forbiddenWatchRe.test(content)) {
+      fail(`${rel} must not call fs.watch/watch() (ADR 165 Wave 3B: Rust notify owns all watching).`);
+    }
+  }
+
+  // ADR 165 Wave 3B Final Gate #4: permanent ban on retired IPC channels and abolished reverse callbacks.
+  const rustProdFiles = collectFiles('crates', ['.rs'])
+    .filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
+  const ipcCatalogFiles = collectFiles('apps/desktop/electron/ipc', ['.mjs', '.cjs', '.js', '.ts']);
+  const retiredIpcPatterns = [
+    { label: 'goalPlans:', re: /\bgoalPlans:/ },
+    { label: 'remote-access: (non-daemon)', re: /(?<![a-zA-Z0-9-])remote-access:/ },
+    { label: 'client-tool:execute', re: /client-tool:execute/ },
+    { label: 'shell:permissions:', re: /shell:permissions:/ },
+    { label: 'shell:tasks:', re: /shell:tasks:/ },
+    { label: 'host.goal.', re: /host\.goal\./ },
+    { label: 'host.interactive.validate', re: /host\.interactive\.validate/ },
+  ];
+  for (const filePath of [...desktopMainProdFiles, ...ipcCatalogFiles, ...rendererFiles, ...rustProdFiles]) {
+    const content = readFileSync(filePath, 'utf8');
+    const rel = relative(filePath);
+    for (const { label, re } of retiredIpcPatterns) {
+      if (re.test(content)) {
+        fail(`${rel} must not reference retired IPC / abolished reverse callback ${label} (ADR 165 Wave 3B).`);
+      }
+    }
+  }
+
   for (const forbiddenWave2bImport of [
     'host-runtime/index.mjs',
     'conversation-application-service.mjs',
@@ -588,20 +584,12 @@ function assertDesktopConvergedOnRustCore() {
     }
   }
 
-  for (const helperPath of [
-    'apps/desktop/electron/main/compaction-registry.mjs',
-    'apps/desktop/electron/main/runtime-gateway/pending-permission-wait.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-permission-gate.mjs',
-    'apps/desktop/electron/main/runtime-gateway/objective-probe-gate.mjs',
-    'apps/desktop/electron/main/runtime-gateway/visual-observation-projection.mjs',
-    'apps/desktop/electron/main/runtime-gateway/visual-request-context.mjs',
-  ]) {
-    if (!existsSync(path.join(repoRoot, helperPath))) {
-      fail(`Relocated Desktop host/transport helper is missing: ${helperPath}`);
-    }
-  }
-
+  // ADR 165 Wave 3B Final Gate #5: Electron main entry must remain a thin shell (< 800 LOC).
   const main = readText('apps/desktop/electron/main/main.mjs');
+  const mainLineCount = main.split(/\r?\n/).length - (main.endsWith('\n') ? 1 : 0);
+  if (mainLineCount >= 800) {
+    fail(`apps/desktop/electron/main/main.mjs must stay < 800 LOC (ADR 165 Wave 3B), found ${mainLineCount} LOC.`);
+  }
   for (const required of [
     'createClassicCoreBridge',
     'createPeerCoreClient',
@@ -636,67 +624,41 @@ function assertDesktopConvergedOnRustCore() {
 }
 
 function assertPromptBaselineIsRecorded() {
-  const snapshotStorePath = 'apps/desktop/electron/main/prompt/prompt-snapshot-store.mjs';
-  if (!existsSync(path.join(repoRoot, snapshotStorePath))) {
-    fail(`Prompt snapshot store is missing: ${snapshotStorePath}`);
+  // ADR 165 Wave 3B: Prompt snapshot & Context Epoch ledger lives in Rust `crates/peer-core-rpc/src/diagnostics_rpc.rs`.
+  const diagnosticsRpcPath = 'crates/peer-core-rpc/src/diagnostics_rpc.rs';
+  if (!existsSync(path.join(repoRoot, diagnosticsRpcPath))) {
+    fail(`Rust diagnostics prompt snapshot RPC module is missing: ${diagnosticsRpcPath}`);
     return;
   }
-  const snapshotStore = readText(snapshotStorePath);
+  const diagnosticsRpc = readText(diagnosticsRpcPath);
   for (const snippet of [
-    'recordBaseline',
-    'listBaselines',
-    'getLatestBaseline',
-    'listContextEpochs',
-    'getLatestContextEpoch',
-    'listContextEpochEvents',
-    'getContextEpochChain',
-    'latest-baselines.json',
+    'record_prompt_snapshot',
+    'handle_snapshots_list',
+    'handle_snapshots_get',
+    'handle_context_epochs_list',
+    'handle_context_epochs_events',
+    'handle_context_epochs_chain',
     'context-epochs.jsonl',
-    'latest-context-epochs.json',
     'context-epoch-events.jsonl',
-    'epoch_created',
-    'epoch_replaced',
-    'snapshot_anchored',
   ]) {
-    if (!snapshotStore.includes(snippet)) {
-      fail(`${snapshotStorePath} must maintain lightweight Context Baseline records (${snippet}).`);
+    if (!diagnosticsRpc.includes(snippet)) {
+      fail(`${diagnosticsRpcPath} must maintain durable prompt snapshot / Context Epoch records (${snippet}).`);
     }
   }
-
-  const baselineRecorderPath = 'apps/desktop/electron/main/prompt/context-baseline-recorder.mjs';
-  if (!existsSync(path.join(repoRoot, baselineRecorderPath))) {
-    fail(`Context baseline recorder is missing: ${baselineRecorderPath}`);
-  } else {
-    const baselineRecorder = readText(baselineRecorderPath);
-    for (const snippet of ['recordProviderBaseline', 'recordConfiguredInstructionsBaseline', 'buildSystemContext', 'recordBaseline']) {
-      if (!baselineRecorder.includes(snippet)) {
-        fail(`${baselineRecorderPath} must record provider/instruction context changes as System Context baselines (${snippet}).`);
-      }
-    }
+  const settingsRpc = readText('crates/peer-core-rpc/src/settings_rpc.rs');
+  if (!settingsRpc.includes('record_prompt_snapshot')) {
+    fail('settings_rpc.rs must record an instruction_change prompt baseline on systemInstructions updates.');
+  }
+  const classicLlm = readText('crates/peer-core-rpc/src/classic_llm.rs');
+  if (!classicLlm.includes('record_prompt_snapshot')) {
+    fail('classic_llm.rs must record a model_switch prompt baseline on default provider changes.');
+  }
+  const classicRpc = readText('crates/peer-core-rpc/src/classic.rs');
+  if (!classicRpc.includes('record_prompt_snapshot')) {
+    fail('classic.rs handle_compact must record a manual_compact prompt baseline.');
   }
 
-  const main = readText('apps/desktop/electron/main/main.mjs');
   const dataIpcRegistrar = readText('apps/desktop/electron/main/ipc/register-data-ipc.mjs');
-  if (!main.includes('recordBaseline')) {
-    fail('manual chat:compact must record a prompt baseline after successful compaction.');
-  }
-  if (
-    !main.includes('createContextBaselineRecorder')
-    || !baselineRecorderPath
-    || !readText(baselineRecorderPath).includes('recordProviderBaseline')
-  ) {
-    fail('LLM provider default/model changes must record a Context Baseline through context-baseline-recorder.');
-  }
-  if (
-    !main.includes('recordInstructionBaseline')
-    || !readText(baselineRecorderPath).includes("'instruction_change'")
-    || !readText(baselineRecorderPath).includes('systemInstructions')
-  ) {
-    fail('Configured instruction changes must record an instruction_change Context Baseline.');
-  }
-  if (!main.includes('getActiveContextEpochId')) {
-    fail('Manual compaction prompt snapshots must be anchored to the active Context Epoch.');
-  }
   if (
     !dataIpcRegistrar.includes('prompt-context-epochs:list')
     || !dataIpcRegistrar.includes('prompt-context-epochs:events')
@@ -715,12 +677,10 @@ function assertPromptBaselineIsRecorded() {
 
 function assertContextAccountingPolicyIsCentralized() {
   const protocol = readText('packages/protocol/src/context-accounting.ts');
-  const pipeline = readText('packages/runtime-core/src/context-accounting-pipeline.ts');
   const classicHost = readText('crates/peer-cli/src/terminal/classic.rs');
   const nativeCognition = readText('crates/peer-runtime/src/cognition.rs');
   const rendererRouter = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
   const desktopMain = readText('apps/desktop/electron/main/main.mjs');
-  const conversationStore = readText('packages/conversation-store/src/index.mjs');
   const nativeCapacity = readText('crates/peer-runtime/src/context_accounting.rs');
   const classicView = readText('crates/peer-tui/src/classic_view.rs');
   const preload = readText('apps/desktop/electron/preload/preload.cjs');
@@ -731,11 +691,6 @@ function assertContextAccountingPolicyIsCentralized() {
   }
   if (!protocol.includes('export function contextAccountingModelKey')) {
     fail('Protocol must own the canonical providerId::modelId context identity.');
-  }
-  for (const stage of ['buildRequest', 'countRequest', 'compact', 'send', 'getUsage']) {
-    if (!pipeline.includes(stage)) {
-      fail(`runtime-core context accounting pipeline is missing stage ${stage}.`);
-    }
   }
   for (const legacy of ['requestProjection', 'nextRequestInputTokens', 'compactionPressureTokens']) {
     const rustName = legacy.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
@@ -795,15 +750,6 @@ function assertContextAccountingPolicyIsCentralized() {
       fail(`Context restore must never read billing/message usage: ${forbidden}.`);
     }
   }
-  if (!conversationStore.includes('getLatestContextObservation')) {
-    fail('Conversation store must expose the provider-request context observation sidecar.');
-  }
-  if (
-    !conversationStore.includes("path.join(storeDir, '.context-snapshots')")
-    || !conversationStore.includes('durableContextSnapshot(meta)')
-  ) {
-    fail('Shared context snapshots must survive legacy cross-process index rewrites via a sidecar.');
-  }
   if (
     !nativeCognition.includes('store.read_context_snapshot(&history, &key)')
     || !/capacity\s*\.restore\(\s*saved\.as_ref\(\)/.test(nativeCognition)
@@ -812,11 +758,8 @@ function assertContextAccountingPolicyIsCentralized() {
   ) {
     fail('TUI restore must consume the shared context observation sidecar.');
   }
-  if (
-    !conversationStore.includes('recordRuntimeTurnUsage')
-    || !readText('crates/peer-store/src/conversation_execution.rs').includes('.finish_runtime_usage(')
-  ) {
-    fail('Desktop/TUI must share the scoped runtime-turn persistence seam.');
+  if (!readText('crates/peer-store/src/conversation_execution.rs').includes('.finish_runtime_usage(')) {
+    fail('Rust peer-store must own the scoped runtime-turn persistence seam.');
   }
   if (!/None if view\.messages\.is_empty\(\)[\s\S]{0,180}Some\(0\)[\s\S]{0,60}None => None/.test(classicView)) {
     fail('A brand-new empty TUI conversation must display 0%, while restored unknown stays unknown.');
@@ -952,10 +895,9 @@ function assertDesktopMainCompositionRootIsGoverned() {
   for (const required of [
     'createDesktopCompositionRoot({',
     'bindDesktopAppLifecycle({',
-    "name: 'local-runtime'",
+    "name: 'peer-core-bridge'",
     "name: 'desktop-ipc'",
     "name: 'first-main-window'",
-    'unsubscribeRuntimeEvents',
     "nativeTheme.removeListener('updated'",
     'cancelMcpOAuth',
   ]) {
@@ -976,11 +918,11 @@ function assertDesktopMainCompositionRootIsGoverned() {
     fail(`${mainPath} must not restore the legacy eager Desktop IPC host.`);
   }
 
-  const localRuntimeIndex = main.indexOf("name: 'local-runtime'");
+  const peerCoreIndex = main.indexOf("name: 'peer-core-bridge'");
   const desktopIpcIndex = main.indexOf("name: 'desktop-ipc'");
   const firstWindowIndex = main.indexOf("name: 'first-main-window'");
-  if (!(localRuntimeIndex < desktopIpcIndex && desktopIpcIndex < firstWindowIndex)) {
-    fail(`${mainPath} startup order must remain local-runtime -> desktop-ipc -> first-main-window.`);
+  if (!(peerCoreIndex < desktopIpcIndex && desktopIpcIndex < firstWindowIndex)) {
+    fail(`${mainPath} startup order must remain peer-core-bridge -> desktop-ipc -> first-main-window.`);
   }
 
   const tuiFiles = [...collectFiles('crates/peer-tui/src', ['.rs']), ...collectFiles('crates/peer-cli/src', ['.rs'])];
