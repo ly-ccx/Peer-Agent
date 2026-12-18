@@ -788,6 +788,7 @@ pub struct CoreEngine {
     pub streams: ClassicStreamRegistry,
     pub goals: ClassicGoalRegistry,
     pub llm: Arc<crate::llm_coordinator::LlmCoordinator>,
+    pub mcp: Arc<crate::mcp_coordinator::McpCoordinator>,
     pub project_host: Arc<ProjectHostRuntime>,
     routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
@@ -921,6 +922,7 @@ impl CoreEngine {
             streams,
             goals: ClassicGoalRegistry::new(),
             llm: Arc::new(crate::llm_coordinator::LlmCoordinator::new()),
+            mcp: Arc::new(crate::mcp_coordinator::McpCoordinator::new()),
             project_host,
             routine_wake,
             project_io: Arc::new(ProjectIo::default()),
@@ -1024,6 +1026,7 @@ impl CoreEngine {
         let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
         self.project_host.begin_shutdown();
         self.llm.shutdown();
+        self.mcp.shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
@@ -1069,6 +1072,9 @@ pub struct ServerContext {
 impl ServerContext {
     pub(crate) fn llm(&self) -> &Arc<crate::llm_coordinator::LlmCoordinator> {
         &self.engine.llm
+    }
+    pub(crate) fn mcp(&self) -> &Arc<crate::mcp_coordinator::McpCoordinator> {
+        &self.engine.mcp
     }
     pub(crate) fn hub(&self) -> &Arc<PeerHub> {
         &self.engine.hub
@@ -1765,16 +1771,54 @@ impl ServerContext {
             "classic.skills.link" => classic_skills::handle_link(self, params),
             "classic.skills.unlink" => classic_skills::handle_unlink(self, params),
             "classic.skills.uninstall" => classic_skills::handle_uninstall(self, params),
-            "classic.mcp.listInstalled" => classic_mcp::handle_list_installed(self),
-            "classic.mcp.listCapabilities" => classic_mcp::handle_list_capabilities(self),
-            "classic.mcp.listCredentials" => classic_mcp::handle_list_credentials(self),
-            "classic.mcp.upsertServer" | "classic.mcp.install" => {
+            "classic.mcp.listInstalled" | "classic.mcp.list_installed" => {
+                classic_mcp::handle_list_installed(self)
+            }
+            "classic.mcp.listCapabilities" | "classic.mcp.list_capabilities" => {
+                classic_mcp::handle_list_capabilities(self)
+            }
+            "classic.mcp.listCredentials" | "classic.mcp.list_credentials" => {
+                classic_mcp::handle_list_credentials(self)
+            }
+            "classic.mcp.putCredential" | "classic.mcp.credential_put" => {
+                classic_mcp::handle_put_credential(self, params).await
+            }
+            "classic.mcp.deleteCredential" | "classic.mcp.credential_delete" => {
+                classic_mcp::handle_delete_credential(self, params).await
+            }
+            "classic.mcp.upsertServer" | "classic.mcp.upsert_server" | "classic.mcp.install" => {
                 classic_mcp::handle_upsert_server(self, params)
             }
-            "classic.mcp.uninstall" => classic_mcp::handle_uninstall(self, params),
-            "classic.mcp.setEnabled" => classic_mcp::handle_set_enabled(self, params),
-            "classic.mcp.setToolVisibility" => {
+            "classic.mcp.uninstall" => classic_mcp::handle_uninstall(self, params).await,
+            "classic.mcp.setEnabled" | "classic.mcp.set_enabled" => {
+                classic_mcp::handle_set_enabled(self, params)
+            }
+            "classic.mcp.setToolVisibility" | "classic.mcp.set_tool_visibility" => {
                 classic_mcp::handle_set_tool_visibility(self, params)
+            }
+            "classic.mcp.testConnection" | "classic.mcp.test_connection" => {
+                classic_mcp::handle_test_connection(self, params).await
+            }
+            "classic.mcp.refreshManifest" | "classic.mcp.refresh_manifest" => {
+                classic_mcp::handle_refresh_manifest(self, params).await
+            }
+            "classic.mcp.connectAndRegister" | "classic.mcp.connect_and_register" => {
+                classic_mcp::handle_connect_and_register(self, params).await
+            }
+            "classic.mcp.readResource" | "classic.mcp.read_resource" => {
+                classic_mcp::handle_read_resource(self, params).await
+            }
+            "classic.mcp.getPrompt" | "classic.mcp.get_prompt" => {
+                classic_mcp::handle_get_prompt(self, params).await
+            }
+            "classic.mcp.oauthStart" | "classic.mcp.oauth_start" | "classic.mcp.startOAuth" => {
+                classic_mcp::handle_oauth_start(self, params).await
+            }
+            "classic.mcp.oauthFinish" | "classic.mcp.oauth_finish" | "classic.mcp.finishOAuth" => {
+                classic_mcp::handle_oauth_finish(self, params).await
+            }
+            "classic.mcp.oauthCancel" | "classic.mcp.oauth_cancel" | "classic.mcp.cancelOAuth" => {
+                classic_mcp::handle_oauth_cancel(self, params).await
             }
             "classic.llm.subscriptionModels" => {
                 classic_llm::handle_subscription_models(self, params).await

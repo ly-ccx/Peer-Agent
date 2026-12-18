@@ -1869,3 +1869,738 @@ async fn classic_llm_models_fetch_connectivity_test_redaction_and_account_usage(
     handle.await.unwrap().unwrap();
     let _ = server_task.await;
 }
+
+// ---------------------------------------------------------------------------
+// Item #592 · ADR 165 Wave 1B: MCP CRUD / Vault-only / Client / OAuth2
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wave1b_t1_mcp_crud_vault_only_credentials_and_atomic_uninstall_cleanup() {
+    let home = init_wave1a_home();
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    let bearer_secret = "mcp-bearer-ultra-secret-wave1b-4455";
+    let header_secret = "mcp-header-ultra-secret-wave1b-6677";
+
+    // 1. Put bearer credential via Rust RPC -> encrypted in Vault, zero plaintext in JSON.
+    let put_bearer = client
+        .call(
+            "classic.mcp.credential_put",
+            json!({
+                "id": "demo-bearer",
+                "label": "Demo Bearer",
+                "kind": "http_bearer",
+                "secret": bearer_secret,
+            }),
+        )
+        .await;
+    assert!(put_bearer["error"].is_null(), "{put_bearer}");
+    assert_eq!(
+        put_bearer["result"]["credentialRef"],
+        "mcp-cred:demo-bearer"
+    );
+    assert_eq!(put_bearer["result"]["lastFour"], "4455");
+    assert_eq!(put_bearer["result"]["storage"], "vault");
+    assert!(put_bearer["result"].get("vaultKey").is_none());
+    assert!(put_bearer["result"].get("secret").is_none());
+
+    let put_header = client
+        .call(
+            "classic.mcp.credential_put",
+            json!({
+                "id": "demo-header",
+                "label": "Demo Header",
+                "kind": "http_header",
+                "headerName": "X-Custom-Key",
+                "secret": header_secret,
+            }),
+        )
+        .await;
+    assert!(put_header["error"].is_null(), "{put_header}");
+    assert_eq!(put_header["result"]["headerName"], "X-Custom-Key");
+
+    // Verify zero plaintext secret on disk in mcp-credentials.json, and Vault exists.
+    let creds_raw = fs::read_to_string(home.path().join("mcp-credentials.json")).unwrap();
+    assert!(!creds_raw.contains(bearer_secret));
+    assert!(!creds_raw.contains(header_secret));
+    let vault_before = fs::read_to_string(home.path().join("credentials.vault.json")).unwrap();
+    assert!(!vault_before.contains(bearer_secret));
+    assert!(!vault_before.contains(header_secret));
+    let vault_json_before: Value = serde_json::from_str(&vault_before).unwrap();
+    let vault_entries_before = vault_json_before["entries"]
+        .as_object()
+        .or_else(|| vault_json_before["records"].as_object())
+        .map_or(0, |m| m.len());
+    assert_eq!(
+        vault_entries_before, 2,
+        "vault should hold 2 encrypted slots: {vault_before}"
+    );
+
+    // 2. Upsert server bound to demo-bearer, toggle enabled/tool visibility.
+    let server = client
+        .call(
+            "classic.mcp.upsert_server",
+            json!({
+                "displayName": "Wave1B Secured Server",
+                "transport": "streamable_http",
+                "url": "https://mcp.example.invalid/mcp",
+                "auth": { "mode": "http_bearer", "credentialRef": "mcp-cred:demo-bearer" },
+                "tools": [
+                    { "name": "alpha", "description": "Alpha tool" },
+                    { "name": "beta", "description": "Beta tool" }
+                ]
+            }),
+        )
+        .await;
+    assert!(server["error"].is_null(), "{server}");
+    let server_id = server["result"]["id"].as_str().unwrap().to_owned();
+
+    let listed = client.call("classic.mcp.list_installed", json!({})).await;
+    assert_eq!(listed["result"].as_array().unwrap().len(), 1);
+
+    let toggled_vis = client
+        .call(
+            "classic.mcp.set_tool_visibility",
+            json!({ "serverId": server_id, "toolName": "beta", "visible": false }),
+        )
+        .await;
+    assert_eq!(toggled_vis["result"]["visibleToolsCount"], 1);
+    let caps = client
+        .call("classic.mcp.list_capabilities", json!({}))
+        .await;
+    assert_eq!(caps["result"].as_array().unwrap().len(), 1);
+
+    let disabled = client
+        .call(
+            "classic.mcp.set_enabled",
+            json!({ "serverId": server_id, "enabled": false }),
+        )
+        .await;
+    assert_eq!(disabled["result"]["enabled"], false);
+    let caps_disabled = client
+        .call("classic.mcp.list_capabilities", json!({}))
+        .await;
+    assert_eq!(caps_disabled["result"], json!([]));
+
+    // 3. Uninstall server -> atomically removes bound credential from BOTH mcp-credentials.json AND Vault!
+    let uninstalled = client
+        .call("classic.mcp.uninstall", json!({ "serverId": server_id }))
+        .await;
+    assert!(uninstalled["error"].is_null(), "{uninstalled}");
+    assert_eq!(uninstalled["result"]["servers"], json!([]));
+    assert_eq!(
+        uninstalled["result"]["boundCredentialRef"],
+        "mcp-cred:demo-bearer"
+    );
+    assert_eq!(uninstalled["result"]["credentialDeleted"], true);
+
+    let creds_after_uninstall = client.call("classic.mcp.list_credentials", json!({})).await;
+    let remaining_creds = creds_after_uninstall["result"].as_array().unwrap();
+    assert_eq!(remaining_creds.len(), 1);
+    assert_eq!(remaining_creds[0]["credentialRef"], "mcp-cred:demo-header");
+
+    let vault_mid: Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("credentials.vault.json")).unwrap(),
+    )
+    .unwrap();
+    let vault_entries_mid = vault_mid["entries"]
+        .as_object()
+        .or_else(|| vault_mid["records"].as_object())
+        .map_or(0, |m| m.len());
+    assert_eq!(
+        vault_entries_mid, 1,
+        "uninstall must delete bound slot from Vault: {vault_mid}"
+    );
+
+    // 4. Explicit credential_delete removes the remaining credential from both files.
+    let del = client
+        .call(
+            "classic.mcp.credential_delete",
+            json!({ "credentialRef": "mcp-cred:demo-header" }),
+        )
+        .await;
+    assert!(del["error"].is_null(), "{del}");
+    assert_eq!(del["result"]["deleted"], true);
+
+    let creds_final = client.call("classic.mcp.list_credentials", json!({})).await;
+    assert_eq!(creds_final["result"], json!([]));
+    let vault_final: Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("credentials.vault.json")).unwrap(),
+    )
+    .unwrap();
+    let vault_entries_final = vault_final["entries"]
+        .as_object()
+        .or_else(|| vault_final["records"].as_object())
+        .map_or(0, |m| m.len());
+    assert_eq!(
+        vault_entries_final, 0,
+        "credential_delete must clear Vault slot: {vault_final}"
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave1b_t2_mcp_loopback_probe_refresh_connect_resource_prompt_and_redaction() {
+    let home = init_wave1a_home();
+    let secret_token = "wave1b-loopback-bearer-secret-998877";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let expected_auth = format!("authorization: bearer {secret_token}");
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..48 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut socket).await;
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let lower = req.to_ascii_lowercase();
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+            if path == "/auth-required" {
+                let body = r#"{"error":"unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if path == "/secured" && !lower.contains(&expected_auth) {
+                let body = r#"{"error":"missing_bearer"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            let rpc: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+            let method = rpc["method"].as_str().unwrap_or("");
+            let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+
+            if method.starts_with("notifications/") {
+                let resp =
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                    "serverInfo": {
+                        "name": "loopback-mcp",
+                        "title": "Loopback MCP",
+                        "version": "2.1.0"
+                    }
+                }),
+                "tools/list" => json!({
+                    "tools": [
+                        { "name": "echo", "description": "Echo tool", "inputSchema": { "type": "object" } },
+                        { "name": "status", "description": "Status tool", "inputSchema": { "type": "object" } }
+                    ]
+                }),
+                "resources/list" => json!({
+                    "resources": [
+                        { "uri": "file:///notes.md", "name": "notes.md", "description": "Notes", "mimeType": "text/markdown" }
+                    ]
+                }),
+                "prompts/list" => json!({
+                    "prompts": [
+                        { "name": "summarize", "description": "Summarize input", "arguments": [] }
+                    ]
+                }),
+                "resources/read" => json!({
+                    "contents": [
+                        {
+                            "uri": "file:///notes.md",
+                            "mimeType": "text/markdown",
+                            "text": format!("Note content with echoed token {secret_token}")
+                        }
+                    ]
+                }),
+                "prompts/get" => json!({
+                    "description": "Summarize prompt",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": { "type": "text", "text": format!("Prompt text echoing {secret_token}") }
+                        }
+                    ]
+                }),
+                _ => json!({}),
+            };
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // 1. Invalid URL schemes rejected by connect_and_register.
+    let bad_scheme = client
+        .call(
+            "classic.mcp.connect_and_register",
+            json!({ "serverUrl": "file:///etc/passwd", "serverName": "Bad" }),
+        )
+        .await;
+    assert!(
+        bad_scheme["error"].is_object(),
+        "file:// must be rejected: {bad_scheme}"
+    );
+
+    // 2. connect_and_register against 401 server -> state == needs_auth.
+    let needs_auth = client
+        .call(
+            "classic.mcp.connect_and_register",
+            json!({ "serverUrl": format!("{base}/auth-required"), "serverName": "Auth Needed" }),
+        )
+        .await;
+    assert!(needs_auth["error"].is_null(), "{needs_auth}");
+    assert_eq!(needs_auth["result"]["state"], "needs_auth", "{needs_auth}");
+    assert_eq!(needs_auth["result"]["success"], false);
+    assert_eq!(needs_auth["result"]["auth"]["type"], "oauth");
+
+    // 3. connect_and_register against open loopback MCP server -> discovers tools/resources/prompts.
+    let connected = client
+        .call(
+            "classic.mcp.connect_and_register",
+            json!({ "serverUrl": format!("{base}/open"), "serverName": "Open Loopback" }),
+        )
+        .await;
+    assert!(connected["error"].is_null(), "{connected}");
+    assert_eq!(connected["result"]["state"], "connected", "{connected}");
+    assert_eq!(connected["result"]["success"], true);
+    assert_eq!(connected["result"]["toolsCount"], 2);
+    assert_eq!(connected["result"]["toolCount"], 2);
+    assert_eq!(connected["result"]["resourcesCount"], 1);
+    assert_eq!(connected["result"]["promptsCount"], 1);
+    assert_eq!(connected["result"]["view"]["displayName"], "Loopback MCP");
+    assert_eq!(connected["result"]["view"]["reportedVersion"], "2.1.0");
+
+    // 4. Secured server with Vault bearer token: test_connection, refresh_manifest, read_resource, get_prompt.
+    let cred = client
+        .call(
+            "classic.mcp.credential_put",
+            json!({
+                "id": "sec-cred",
+                "label": "Secured Loopback",
+                "kind": "http_bearer",
+                "secret": secret_token,
+            }),
+        )
+        .await;
+    assert!(cred["error"].is_null(), "{cred}");
+
+    let secured = client
+        .call(
+            "classic.mcp.upsert_server",
+            json!({
+                "id": "secured-loopback",
+                "displayName": "Secured Loopback",
+                "transport": "streamable_http",
+                "url": format!("{base}/secured"),
+                "auth": { "mode": "http_bearer", "credentialRef": "mcp-cred:sec-cred" },
+            }),
+        )
+        .await;
+    assert!(secured["error"].is_null(), "{secured}");
+
+    let tested = client
+        .call(
+            "classic.mcp.test_connection",
+            json!({ "serverId": "secured-loopback" }),
+        )
+        .await;
+    assert!(tested["error"].is_null(), "{tested}");
+    assert_eq!(tested["result"]["ok"], true, "{tested}");
+    assert_eq!(tested["result"]["toolsCount"], 2);
+
+    let refreshed = client
+        .call(
+            "classic.mcp.refresh_manifest",
+            json!({ "serverId": "secured-loopback" }),
+        )
+        .await;
+    assert!(refreshed["error"].is_null(), "{refreshed}");
+    assert_eq!(refreshed["result"]["state"], "connected");
+    assert_eq!(refreshed["result"]["view"]["toolsCount"], 2);
+
+    let resource = client
+        .call(
+            "classic.mcp.read_resource",
+            json!({ "serverId": "secured-loopback", "uri": "file:///notes.md" }),
+        )
+        .await;
+    assert!(resource["error"].is_null(), "{resource}");
+    let resource_str = resource["result"].to_string();
+    assert!(
+        resource_str.contains("[REDACTED]"),
+        "echoed bearer must be redacted: {resource_str}"
+    );
+    assert!(
+        !resource_str.contains(secret_token),
+        "raw secret leaked in resource: {resource_str}"
+    );
+
+    let prompt = client
+        .call(
+            "classic.mcp.get_prompt",
+            json!({ "serverId": "secured-loopback", "name": "summarize", "arguments": {} }),
+        )
+        .await;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let prompt_str = prompt["result"].to_string();
+    assert!(
+        prompt_str.contains("[REDACTED]"),
+        "echoed bearer must be redacted: {prompt_str}"
+    );
+    assert!(
+        !prompt_str.contains(secret_token),
+        "raw secret leaked in prompt: {prompt_str}"
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn wave1b_t3_mcp_oauth2_shell_agnostic_prompt_callback_cancel_and_manual_finish() {
+    let home = init_wave1a_home();
+    let access_secret = "mcp-oauth-access-secret-wave1b-1111";
+    let refresh_secret = "mcp-oauth-refresh-secret-wave1b-2222";
+    let client_secret = "mcp-oauth-client-secret-wave1b-3333";
+
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oauth_port = oauth_listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{oauth_port}");
+    let issuer = format!("{base}/issuer");
+
+    // Pick a free loopback port for fixed redirect_uri to verify cancel releases it!
+    let callback_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let redirect_url = format!("http://127.0.0.1:{callback_port}/mcp/oauth/callback");
+
+    let issuer_for_srv = issuer.clone();
+    let base_for_srv = base.clone();
+    let oauth_server_task = tokio::spawn(async move {
+        for _ in 0..80 {
+            let Ok((mut socket, _)) = oauth_listener.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut socket).await;
+            let first = req.lines().next().unwrap_or("");
+            let method = first.split_whitespace().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/");
+            let lower = req.to_ascii_lowercase();
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+            if method == "GET" && path == "/mcp" {
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{base_for_srv}/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if path.contains("oauth-protected-resource") {
+                let body = json!({
+                    "resource": format!("{base_for_srv}/mcp"),
+                    "authorization_servers": [issuer_for_srv],
+                    "scopes_supported": ["mcp.read"],
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if path.contains("oauth-authorization-server") || path.contains("openid-configuration")
+            {
+                let body = json!({
+                    "issuer": issuer_for_srv,
+                    "authorization_endpoint": format!("{base_for_srv}/authorize"),
+                    "token_endpoint": format!("{base_for_srv}/token"),
+                    "response_types_supported": ["code"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "scopes_supported": ["mcp.read"],
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if method == "POST" && path == "/token" {
+                let body = json!({
+                    "access_token": access_secret,
+                    "refresh_token": refresh_secret,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "mcp.read",
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if method == "POST" && path == "/mcp" {
+                if !lower.contains(&format!("authorization: bearer {access_secret}")) {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                let rpc: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                let rpc_method = rpc["method"].as_str().unwrap_or("");
+                let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+                if rpc_method.starts_with("notifications/") {
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                let result = match rpc_method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "oauth-mcp", "version": "1.0.0" }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [{ "name": "secure_ping", "description": "Ping", "inputSchema": { "type": "object" } }]
+                    }),
+                    "resources/list" => json!({ "resources": [] }),
+                    "prompts/list" => json!({ "prompts": [] }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // Seed OAuth2 credential + server via RPC.
+    let put_cred = client
+        .call(
+            "classic.mcp.credential_put",
+            json!({
+                "id": "oauth-demo",
+                "label": "OAuth Demo",
+                "kind": "oauth2",
+                "oauth": {
+                    "clientId": "prereg-client",
+                    "clientSecret": client_secret,
+                    "scopes": ["mcp.read"],
+                    "redirectUrl": redirect_url,
+                }
+            }),
+        )
+        .await;
+    assert!(put_cred["error"].is_null(), "{put_cred}");
+    assert_eq!(put_cred["result"]["oauth"]["clientSecretConfigured"], true);
+    assert_eq!(put_cred["result"]["oauth"]["tokenStatus"], "missing");
+
+    let upsert = client
+        .call(
+            "classic.mcp.upsert_server",
+            json!({
+                "id": "oauth-server",
+                "displayName": "OAuth MCP",
+                "transport": "streamable_http",
+                "url": format!("{base}/mcp"),
+                "auth": { "mode": "oauth2", "credentialRef": "mcp-cred:oauth-demo" },
+            }),
+        )
+        .await;
+    assert!(upsert["error"].is_null(), "{upsert}");
+
+    // 3A: Start OAuth -> receive mcp.oauth.prompt -> verify port bound -> cancel releases port!
+    let started_cancel = client
+        .call(
+            "classic.mcp.oauth_start",
+            json!({ "serverId": "oauth-server" }),
+        )
+        .await;
+    assert!(started_cancel["error"].is_null(), "{started_cancel}");
+    let cancel_sid = started_cancel["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(started_cancel["result"]["flow"], "pkce");
+
+    let prompt_1 = client
+        .wait_notification("mcp.oauth.prompt", Duration::from_secs(5))
+        .await;
+    assert_eq!(prompt_1["params"]["sessionId"], cancel_sid);
+    assert_eq!(prompt_1["params"]["serverId"], "oauth-server");
+    assert_eq!(prompt_1["params"]["flow"], "pkce");
+
+    // Port must be held while OAuth session is active.
+    assert!(
+        TcpListener::bind(("127.0.0.1", callback_port))
+            .await
+            .is_err(),
+        "callback port must be bound while OAuth session is active"
+    );
+
+    let cancelled = client
+        .call(
+            "classic.mcp.oauth_cancel",
+            json!({ "sessionId": cancel_sid }),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["success"], true);
+    let failed_1 = client
+        .wait_notification("mcp.oauth.failed", Duration::from_secs(5))
+        .await;
+    assert_eq!(failed_1["params"]["code"], "CANCELLED");
+
+    // Port MUST be released immediately after oauth_cancel!
+    let rebind = TcpListener::bind(("127.0.0.1", callback_port)).await;
+    assert!(
+        rebind.is_ok(),
+        "oauth_cancel must release callback port immediately"
+    );
+    drop(rebind);
+
+    // 3B: Start OAuth -> hit loopback callback -> Frost CSP HTML -> Vault commit -> mcp.oauth.completed!
+    let started_cb = client
+        .call(
+            "classic.mcp.oauth_start",
+            json!({ "serverId": "oauth-server" }),
+        )
+        .await;
+    assert!(started_cb["error"].is_null(), "{started_cb}");
+    let cb_sid = started_cb["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prompt_2 = client
+        .wait_notification("mcp.oauth.prompt", Duration::from_secs(5))
+        .await;
+    assert_eq!(prompt_2["params"]["sessionId"], cb_sid);
+    let state_2 = prompt_2["params"]["state"].as_str().unwrap().to_owned();
+
+    let mut cb_sock = tokio::net::TcpStream::connect(("127.0.0.1", callback_port))
+        .await
+        .expect("connect to loopback MCP OAuth callback");
+    let get_req = format!(
+        "GET /mcp/oauth/callback?code=wave1b-loopback-code&state={state_2} HTTP/1.1\r\nHost: 127.0.0.1:{callback_port}\r\nConnection: close\r\n\r\n"
+    );
+    cb_sock.write_all(get_req.as_bytes()).await.unwrap();
+    let mut cb_resp = String::new();
+    cb_sock.read_to_string(&mut cb_resp).await.unwrap();
+    assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
+    assert!(
+        cb_resp.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'")
+    );
+    assert!(cb_resp.contains("Authorization Complete"));
+
+    let completed_2 = client
+        .wait_notification("mcp.oauth.completed", Duration::from_secs(10))
+        .await;
+    assert_eq!(completed_2["params"]["sessionId"], cb_sid);
+    assert_eq!(completed_2["params"]["oauth"], "connected");
+    assert_eq!(completed_2["params"]["state"], "connected");
+    assert_eq!(completed_2["params"]["toolsCount"], 1);
+
+    // Verify ZERO plaintext secrets in JSON metadata files.
+    let creds_text = fs::read_to_string(home.path().join("mcp-credentials.json")).unwrap();
+    let reg_text = fs::read_to_string(home.path().join("mcp-registry.json")).unwrap();
+    for secret in [
+        access_secret,
+        refresh_secret,
+        client_secret,
+        "wave1b-loopback-code",
+    ] {
+        assert!(
+            !creds_text.contains(secret),
+            "secret leaked into mcp-credentials.json"
+        );
+        assert!(
+            !reg_text.contains(secret),
+            "secret leaked into mcp-registry.json"
+        );
+    }
+    let creds_list = client.call("classic.mcp.list_credentials", json!({})).await;
+    assert_eq!(creds_list["result"][0]["oauth"]["tokenStatus"], "available");
+
+    // 3C: Start OAuth -> complete via manual classic.mcp.oauth_finish (no loopback hit)!
+    let started_manual = client
+        .call(
+            "classic.mcp.oauth_start",
+            json!({ "serverId": "oauth-server" }),
+        )
+        .await;
+    assert!(started_manual["error"].is_null(), "{started_manual}");
+    let manual_sid = started_manual["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _prompt_3 = client
+        .wait_notification("mcp.oauth.prompt", Duration::from_secs(5))
+        .await;
+
+    let finished = client
+        .call(
+            "classic.mcp.oauth_finish",
+            json!({ "serverId": "oauth-server", "authorizationCode": "manual-pasted-code-777" }),
+        )
+        .await;
+    assert!(finished["error"].is_null(), "{finished}");
+    assert_eq!(finished["result"]["ok"], true);
+
+    let completed_3 = client
+        .wait_notification("mcp.oauth.completed", Duration::from_secs(10))
+        .await;
+    assert_eq!(completed_3["params"]["sessionId"], manual_sid);
+    assert_eq!(completed_3["params"]["oauth"], "connected");
+
+    // Port must be released after manual finish too!
+    let rebind_after_manual = TcpListener::bind(("127.0.0.1", callback_port)).await;
+    assert!(
+        rebind_after_manual.is_ok(),
+        "manual oauth_finish must release callback port"
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    oauth_server_task.abort();
+}

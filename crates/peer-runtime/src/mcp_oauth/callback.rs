@@ -44,3 +44,20 @@ pub(super) async fn wait(
     .await
     .map_err(code)
 }
+pub(super) async fn wait_interactive(
+    listener: TcpListener,
+    redirect: &str,
+    authorization: &str,
+    cancel: &CancellationToken,
+) -> Result<zeroize::Zeroizing<String>, &'static str> {
+    oauth_callback::wait(
+        listener,
+        redirect,
+        authorization,
+        cancel,
+        Duration::from_secs(300),
+        true,
+    )
+    .await
+    .map_err(code)
+}

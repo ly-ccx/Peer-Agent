@@ -6,10 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
-import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
+import { seedNativeLlmProviders } from './seed-native-llm-provider.mjs';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const repoRoot = path.resolve(desktop, '../..');
@@ -333,23 +332,23 @@ test('ADR 164 Wave E1 · E03-E1 #3 Real peer-native + Hidden Electron dual-theme
     // Isolated synthetic vault + mock Lead Bot model provider (zero keychain access)
     writeFileSync(path.join(home, '.native-cli-fixture'), 'isolated');
     writeFileSync(path.join(home, '.synthetic-vault-key'), Buffer.alloc(32, 17), { mode: 0o600 });
-    const models = createLlmConfigStore({
-      configFile: path.join(home, 'llm-providers.json'),
-      credentialClient: new CredentialHelperClient(createSubprocessCredentialTransport({ explicitPath: fixtureVault, dataHome: home })),
-      providerFetch: () => { throw Error('No fixture model network allowed'); },
-    });
-    models.addProvider({
-      provider: 'openai',
-      groupId: 'e1-lead-channel',
-      model: 'e1-lead-gpt',
-      modelLabel: 'E1 Lead Model',
-      name: 'E1 Synthetic',
-      apiKey: 'e1-fixture-only-not-a-real-key',
-      baseUrl: leadModel.url,
-      wireOverride: 'openai-chat',
-      metadataSource: 'custom',
-      supportsVision: false,
-      supportsReasoning: true,
+    await seedNativeLlmProviders({
+      coreBinary: core,
+      vaultBinary: fixtureVault,
+      dataHome: home,
+      providers: [{
+        provider: 'openai',
+        groupId: 'e1-lead-channel',
+        model: 'e1-lead-gpt',
+        modelLabel: 'E1 Lead Model',
+        name: 'E1 Synthetic',
+        apiKey: 'e1-fixture-only-not-a-real-key',
+        baseUrl: leadModel.url,
+        wireOverride: 'openai-chat',
+        metadataSource: 'custom',
+        supportsVision: false,
+        supportsReasoning: true,
+      }],
     });
 
     const configFile = path.join(home, 'settings.json');

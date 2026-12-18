@@ -11,8 +11,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
-import { CredentialHelperClient, createSubprocessCredentialTransport } from '../../packages/credential-helper/dist/index.js';
-import { createLlmConfigStore } from '../../apps/desktop/electron/main/llm-config-store.mjs';
+import { seedNativeLlmProviders } from '../../apps/desktop/scripts/seed-native-llm-provider.mjs';
 
 const [, , executable = 'target/debug/peer-native', helper = 'target/debug/examples/vault-fixture'] = process.argv;
 const measuredTool = 'read_file';
@@ -66,13 +65,21 @@ async function audit(otherConversations) {
   });
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
-  const config = createLlmConfigStore({ configFile: path.join(home, 'llm-providers.json'),
-    credentialClient: new CredentialHelperClient(createSubprocessCredentialTransport({ explicitPath: path.resolve(helper), dataHome: home })),
-    providerFetch: () => { throw new Error('No provider discovery in this fixture'); } });
-  config.addProvider({ provider: 'openai', groupId: 'daemon-audit', model: 'fixture', name: 'Fixture only',
-    apiKey: 'isolated-fixture-key', baseUrl: 'http://127.0.0.1:' + model.address().port,
-    wireOverride: 'openai-chat', metadataSource: 'custom' });
-  const [provider] = config.listProviders();
+  const [provider] = await seedNativeLlmProviders({
+    coreBinary: path.resolve(executable),
+    vaultBinary: path.resolve(helper),
+    dataHome: home,
+    providers: [{
+      provider: 'openai',
+      groupId: 'daemon-audit',
+      model: 'fixture',
+      name: 'Fixture only',
+      apiKey: 'isolated-fixture-key',
+      baseUrl: 'http://127.0.0.1:' + model.address().port,
+      wireOverride: 'openai-chat',
+      metadataSource: 'custom',
+    }],
+  });
 
   const daemon = spawn(path.resolve(executable), ['core', '--daemon'], {
     env: { ...process.env, PEER_AGENT_HOME: home, PEER_CREDENTIAL_HELPER_PATH: path.resolve(helper) },

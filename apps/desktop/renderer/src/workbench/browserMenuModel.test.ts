@@ -3,24 +3,23 @@ import { describe, it } from 'node:test';
 import {
   BROWSER_MENU_P0_ENABLED_IDS,
   buildBrowserOverflowMenu,
-  importSiteSessionPlaceholder,
 } from './browserMenuModel.ts';
 
 describe('buildBrowserOverflowMenu', () => {
-  it('includes Import site session wording, never cookies and passwords package', () => {
+  it('omits retired Chrome Cookie session import and password manager entries', () => {
     const en = buildBrowserOverflowMenu(false);
     const zh = buildBrowserOverflowMenu(true);
-    const enLabels = en.filter((i) => i.kind === 'action').map((i) => i.label);
-    const zhLabels = zh.filter((i) => i.kind === 'action').map((i) => i.label);
+    const enActions = en.filter((i) => i.kind === 'action');
+    const zhActions = zh.filter((i) => i.kind === 'action');
 
-    assert.ok(enLabels.some((l) => l.includes('Import site session')));
-    assert.ok(zhLabels.some((l) => l.includes('导入站点会话')));
-    assert.ok(!enLabels.some((l) => /cookies and passwords/i.test(l)));
-    assert.ok(!zhLabels.some((l) => /cookies and passwords/i.test(l)));
+    assert.equal(enActions.some((i) => /import|password/i.test(i.id)), false);
+    assert.equal(enActions.some((i) => /import site session|password manager/i.test(i.label)), false);
+    assert.equal(zhActions.some((i) => /导入站点会话|密码管理/.test(i.label)), false);
   });
 
-  it('enables only P0 actions', () => {
+  it('enables only active P0 actions (screenshot and clear_site_data)', () => {
     const items = buildBrowserOverflowMenu(false).filter((i) => i.kind === 'action');
+    assert.deepEqual([...BROWSER_MENU_P0_ENABLED_IDS].sort(), ['clear_site_data', 'screenshot']);
     for (const item of items) {
       if (BROWSER_MENU_P0_ENABLED_IDS.has(item.id)) {
         assert.equal(item.enabled, true, item.id);
@@ -28,23 +27,5 @@ describe('buildBrowserOverflowMenu', () => {
         assert.equal(item.enabled, false, item.id);
       }
     }
-  });
-
-  it('enables Password manager for Phase 1 user-facing vault', () => {
-    const item = buildBrowserOverflowMenu(false).find(
-      (i) => i.kind === 'action' && i.id === 'password_manager',
-    );
-    assert.ok(item && item.kind === 'action');
-    assert.equal(item.enabled, true);
-    assert.match(item.label, /Password manager/i);
-    assert.equal(BROWSER_MENU_P0_ENABLED_IDS.has('password_manager'), true);
-  });
-});
-
-describe('importSiteSessionPlaceholder', () => {
-  it('states cookies-only scope', () => {
-    assert.match(importSiteSessionPlaceholder(false), /cookies only/i);
-    assert.match(importSiteSessionPlaceholder(true), /Cookie/);
-    assert.doesNotMatch(importSiteSessionPlaceholder(false), /and passwords/i);
   });
 });

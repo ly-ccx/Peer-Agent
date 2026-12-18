@@ -141,6 +141,8 @@ export function createClassicCoreBridge({
   let activeOAuthPromptUrl = null;
   const pendingOAuthWaiters = new Map();
   const earlyOAuthResults = new Map();
+  const pendingMcpOAuthWaiters = new Map();
+  const earlyMcpOAuthResults = new Map();
   let projectBotHostActive = false;
   let projectBotHostDesiredEnabled = false;
   let botHostConfigureSeq = 0;
@@ -571,6 +573,47 @@ export function createClassicCoreBridge({
       return;
     }
 
+    if (method === 'mcp.oauth.prompt') {
+      const prompt = params && typeof params === 'object' ? params : null;
+      const authUrl = typeof prompt?.authorizationUrl === 'string' ? prompt.authorizationUrl : null;
+      if (authUrl && isAllowedExternalOAuthUrl(authUrl)) {
+        void Promise.resolve(openExternal?.(authUrl)).catch(() => {});
+      }
+      return;
+    }
+
+    if (method === 'mcp.oauth.completed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const payload = params && typeof params === 'object' ? params : { ok: true, oauth: 'connected' };
+      if (sessionId) {
+        const waiter = pendingMcpOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingMcpOAuthWaiters.delete(sessionId);
+          waiter.resolve(payload);
+        } else {
+          earlyMcpOAuthResults.set(sessionId, { ok: true, payload });
+        }
+      }
+      return;
+    }
+
+    if (method === 'mcp.oauth.failed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const message = typeof params?.message === 'string' && params.message
+        ? params.message
+        : (typeof params?.code === 'string' && params.code ? params.code : 'mcp_oauth_failed');
+      if (sessionId) {
+        const waiter = pendingMcpOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingMcpOAuthWaiters.delete(sessionId);
+          waiter.reject(new Error(message));
+        } else {
+          earlyMcpOAuthResults.set(sessionId, { ok: false, error: message });
+        }
+      }
+      return;
+    }
+
     if (method === 'goalPlans:changed') {
       if (typeof onGoalPlanChanged === 'function') {
         onGoalPlanChanged(params);
@@ -746,6 +789,14 @@ export function createClassicCoreBridge({
       earlyOAuthResults.clear();
       for (const waiter of waiters) {
         waiter.resolve({ success: false, error: 'peer_core_exited_unexpectedly' });
+      }
+    }
+    if (pendingMcpOAuthWaiters.size > 0) {
+      const waiters = [...pendingMcpOAuthWaiters.values()];
+      pendingMcpOAuthWaiters.clear();
+      earlyMcpOAuthResults.clear();
+      for (const waiter of waiters) {
+        waiter.reject(new Error('peer_core_exited_unexpectedly'));
       }
     }
     for (const [conversationId, streamId] of activeCompactions.entries()) {
@@ -1348,6 +1399,17 @@ export function createClassicCoreBridge({
     return requireClient().request('classic.mcp.listCredentials', {});
   }
 
+  async function putMcpCredential(item) {
+    return requireClient().request('classic.mcp.credential_put', item || {});
+  }
+
+  async function deleteMcpCredential(credentialRef) {
+    const params = typeof credentialRef === 'string'
+      ? { credentialRef }
+      : (credentialRef && typeof credentialRef === 'object' ? credentialRef : {});
+    return requireClient().request('classic.mcp.credential_delete', params);
+  }
+
   async function upsertMcpServer(item) {
     return requireClient().request('classic.mcp.upsertServer', item || {});
   }
@@ -1373,6 +1435,76 @@ export function createClassicCoreBridge({
       toolName,
       visible: Boolean(visible),
     });
+  }
+
+  async function testMcpConnection(params) {
+    return requireClient().request('classic.mcp.test_connection', params || {}, { timeoutMs: 45_000 });
+  }
+
+  async function refreshMcpManifest(serverId) {
+    return requireClient().request('classic.mcp.refresh_manifest', { serverId }, { timeoutMs: 45_000 });
+  }
+
+  async function connectAndRegisterMcp(serverUrl, serverName) {
+    return requireClient().request(
+      'classic.mcp.connect_and_register',
+      { serverUrl, serverName },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function readMcpResource(serverId, uri) {
+    return requireClient().request(
+      'classic.mcp.read_resource',
+      { serverId, uri },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function getMcpPrompt(serverId, name, args = {}) {
+    return requireClient().request(
+      'classic.mcp.get_prompt',
+      { serverId, name, arguments: args || {} },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function startMcpOAuth(serverId) {
+    const started = await requireClient().request(
+      'classic.mcp.oauth_start',
+      { serverId },
+      { timeoutMs: 45_000 },
+    );
+    const sessionId = typeof started?.sessionId === 'string' ? started.sessionId : null;
+    if (!sessionId) {
+      throw new Error('mcp_oauth_session_invalid');
+    }
+    if (earlyMcpOAuthResults.has(sessionId)) {
+      const early = earlyMcpOAuthResults.get(sessionId);
+      earlyMcpOAuthResults.delete(sessionId);
+      if (early.ok) return early.payload;
+      throw new Error(early.error || 'mcp_oauth_failed');
+    }
+    return new Promise((resolve, reject) => {
+      pendingMcpOAuthWaiters.set(sessionId, { resolve, reject });
+    });
+  }
+
+  async function finishMcpOAuth(serverId, authorizationCode) {
+    return requireClient().request(
+      'classic.mcp.oauth_finish',
+      { serverId, authorizationCode },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function cancelMcpOAuth(params = {}) {
+    if (!isAvailable()) return { success: true };
+    try {
+      return await requireClient().request('classic.mcp.oauth_cancel', params || {});
+    } catch {
+      return { success: true };
+    }
   }
 
   function isAllowedExternalOAuthUrl(raw) {
@@ -2102,11 +2234,21 @@ export function createClassicCoreBridge({
     listInstalledMcp,
     listMcpCapabilities,
     listMcpCredentials,
+    putMcpCredential,
+    deleteMcpCredential,
     upsertMcpServer,
     installMcpServer,
     uninstallMcpServer,
     setMcpEnabled,
     setMcpToolVisibility,
+    testMcpConnection,
+    refreshMcpManifest,
+    connectAndRegisterMcp,
+    readMcpResource,
+    getMcpPrompt,
+    startMcpOAuth,
+    finishMcpOAuth,
+    cancelMcpOAuth,
     listLlmCatalog,
     completeLlmPrompt,
     fetchLlmQuota,

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import workerSource from './signed-helper-worker.cjs';
 import signed from './signed-bundle.cjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -1048,23 +1047,3 @@ test('signed sibling validation rejects bad signatures, replacement, no execute 
     symlinkSync(native, helper);
     assert.throws(verify, blocked);
   });
-
-test('signed helper worker writes only to the verified live image', { skip: process.platform !== 'darwin' }, async () => {
-  const { Worker } = await import('node:worker_threads');
-  // Use the running Node slice. System tools can carry multiple arm64e slices.
-  const helper = process.execPath;
-  const info = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', String(process.pid)], { encoding: 'utf8' });
-  const actual = info.stderr.match(/^CDHash=([0-9a-f]{40})$/m)?.[1];
-  assert.ok(actual);
-  for (const hash of [actual, '0'.repeat(40)]) {
-    const input = Buffer.from('process.stdout.write("synthetic-only")');
-    const shared = new SharedArrayBuffer(1024);
-    const worker = new Worker(workerSource, { eval: true,
-      workerData: { helper, hash, input, deadline: Date.now() + 5000, shared },
-    });
-    await once(worker, 'exit');
-    const [status, size] = new Int32Array(shared, 0, 2);
-    assert.equal(status, hash === actual ? 1 : -1);
-    assert.equal(Buffer.from(shared, 8, size).toString(), hash === actual ? 'synthetic-only' : '');
-  }
-});

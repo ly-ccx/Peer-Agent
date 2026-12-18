@@ -53,7 +53,7 @@ test('stateful Desktop owners are admitted to deterministic cleanup', () => {
     "name: 'desktop-affordances'",
     "name: 'conversation-change-subscription'",
     "name: 'goal-plan-change-subscription'",
-    "name: 'mcp-oauth-callback'",
+    "name: 'mcp-oauth-sessions'",
     "name: 'catalog-ipc-main'",
     "name: 'trusted-window-registry'",
     "name: 'full-disk-access-drag-float'",

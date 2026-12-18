@@ -16,7 +16,6 @@ const businessFiles = [
   'capabilities/components/SkillDetailDialog.tsx',
   'capabilities/components/SkillsInstalledPanel.tsx',
   memoryTab,
-  'workbench/views/SessionImportWizard.tsx',
 ] as const;
 
 test('Switch exposes one governed native button switch contract', async () => {
@@ -64,7 +63,7 @@ test('boolean control CSS uses only declared Peer Frost tokens and all required 
   }
 });
 
-test('all product boolean usages follow the 14 Switch and 3 Checkbox semantic matrix', async () => {
+test('all product boolean usages follow the 14 Switch and 2 Checkbox semantic matrix', async () => {
   const sources = await Promise.all(businessFiles.map(read));
   const joined = sources.join('\n');
 
@@ -81,13 +80,12 @@ test('all product boolean usages follow the 14 Switch and 3 Checkbox semantic ma
   assert.deepEqual([...controls[1].matchAll(/\bkey: '([^']+)'/g)].map(match => match[1]), [
     'globalEnabled', 'projectEnabled', 'autoCurate', 'learnPreferences',
   ]);
-  assert.equal((joined.match(/<Checkbox\b/g) ?? []).length, 3);
+  assert.equal((joined.match(/<Checkbox\b/g) ?? []).length, 2);
   assert.equal(joined.includes('type="checkbox"'), false);
   assert.equal(joined.includes('role="switch"'), false);
 
   assert.match(await read('automations/AutomationCenter.tsx'), /<Switch\s+checked=\{draft\.notifySuccess\}/);
   assert.match(await read('app/components/ModelCatalogDialog.tsx'), /<Checkbox checked=\{checked\}/);
-  assert.match(await read('workbench/views/SessionImportWizard.tsx'), /<Checkbox\s+checked=\{checked\}/);
 });
 
 test('legacy private toggle implementations are removed', async () => {

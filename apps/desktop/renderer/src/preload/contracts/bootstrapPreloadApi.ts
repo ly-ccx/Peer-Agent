@@ -150,33 +150,6 @@ export type RemoteAccessIpcResult = {
   error?: string;
 };
 export type RemoteAccessPatch = import('@peer-agent/protocol').RemoteAccessPatch;
-export type BrowserSessionImportPreflightCheck = {
-  readonly id: string;
-  readonly status: 'ok' | 'missing' | 'blocked' | 'warn' | 'unsupported' | 'info';
-  readonly title: string;
-  readonly detail: string;
-  readonly action?: 'open_full_disk_access' | 'install_browser' | 'none';
-  readonly path?: string;
-};
-
-export type BrowserSessionImportPreflight = {
-  readonly ok: boolean;
-  readonly ready?: boolean;
-  readonly blocked?: boolean;
-  readonly checks: readonly BrowserSessionImportPreflightCheck[];
-  readonly openFullDiskAccessSupported?: boolean;
-  readonly guidance?: { readonly fullDiskAccess?: string };
-  readonly error?: string;
-  readonly dragTarget?: {
-    readonly ok: boolean;
-    readonly appPath?: string;
-    readonly displayName?: string;
-    readonly kind?: string;
-    readonly isPackagedApp?: boolean;
-    readonly iconDataUrl?: string | null;
-    readonly error?: string;
-  };
-};
 
 export interface PendingTask {
   readonly sessionId: string;
@@ -863,28 +836,8 @@ export interface BootstrapPreloadApi {
     readonly url?: string;
     readonly error?: string;
   }>;
-  /** 列出可导入会话的浏览器 Profile（无 Cookie value）。 */
-  readonly listBrowserSessionSources: () => Promise<{
-    readonly ok: boolean;
-    readonly sources?: readonly {
-      readonly adapterId: string;
-      readonly browserName: string;
-      readonly bundleId: string;
-      readonly profiles: readonly {
-        readonly profileId: string;
-        readonly displayName: string;
-        readonly directory: string;
-        readonly hasCookieDb: boolean;
-      }[];
-    }[];
-    readonly error?: string;
-    readonly preflight?: BrowserSessionImportPreflight;
-  }>;
-  /** 导入前权限/环境自检清单。 */
-  
   /**
    * Agent 启动必需权限快照（macOS Full Disk Access 等）。
-   * 与站点会话导入 preflight 解耦，不绑死 Chrome。
    */
   readonly getStartupOsPermissions: () => Promise<{
     readonly ok: boolean;
@@ -919,7 +872,6 @@ export interface BootstrapPreloadApi {
       readonly error?: string;
     };
   }>;
-  readonly getBrowserSessionImportPreflight: () => Promise<BrowserSessionImportPreflight>;
   /** 打开 macOS 完全磁盘访问权限设置页，并弹出设置下方的拖拽浮窗。 */
   readonly openFullDiskAccessSettings: (payload?: {
     readonly isZh?: boolean;
@@ -950,84 +902,6 @@ export interface BootstrapPreloadApi {
    */
   readonly hideFdaDragFloat?: () => { readonly ok?: boolean; readonly error?: string };
   readonly startAppDrag: (payload?: { readonly appPath?: string }) => void;
-  /** 扫描 Profile 站点聚合（无 Cookie value）。 */
-  readonly listBrowserSessionSites: (profileId: string) => Promise<{
-    readonly ok: boolean;
-    readonly profileId?: string;
-    readonly browserName?: string;
-    readonly displayName?: string;
-    readonly sites?: readonly {
-      readonly registrableDomain: string;
-      readonly cookieCount: number;
-      readonly hostCount: number;
-      readonly hosts: readonly string[];
-    }[];
-    readonly totalCookies?: number;
-    readonly error?: string;
-  }>;
-  /** 导入选定站点 Cookie（不含密码）到 peer-browser 分区。 */
-  readonly importBrowserSiteSession: (payload: {
-    readonly profileId: string;
-    readonly registrableDomains: readonly string[];
-    readonly includeSubdomains?: boolean;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly status?: string;
-    readonly added?: number;
-    readonly failed?: number;
-    readonly stats?: Record<string, unknown>;
-    readonly error?: string;
-  }>;
-  /** Password manager：列表仅 meta。 */
-  readonly listPasswordVaultEntries: (origin?: string) => Promise<{
-    readonly ok: boolean;
-    readonly entries?: readonly {
-      readonly id: string;
-      readonly origin: string;
-      readonly username: string;
-      readonly createdAt: string;
-      readonly updatedAt: string;
-      readonly lastUsedAt?: string;
-    }[];
-    readonly error?: string;
-  }>;
-  readonly upsertPasswordVaultEntry: (payload: {
-    readonly id?: string;
-    readonly origin: string;
-    readonly username: string;
-    readonly password: string;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly entry?: {
-      readonly id: string;
-      readonly origin: string;
-      readonly username: string;
-      readonly createdAt: string;
-      readonly updatedAt: string;
-    };
-    readonly error?: string;
-  }>;
-  readonly deletePasswordVaultEntry: (id: string) => Promise<{
-    readonly ok: boolean;
-    readonly error?: string;
-  }>;
-  readonly revealPasswordVaultEntry: (id: string) => Promise<{
-    readonly ok: boolean;
-    readonly id?: string;
-    readonly origin?: string;
-    readonly username?: string;
-    readonly password?: string;
-    readonly error?: string;
-  }>;
-  readonly fillPasswordVaultEntry: (payload: {
-    readonly id: string;
-    readonly webContentsId: number;
-    readonly fillUsername?: boolean;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly filledUsername?: boolean;
-    readonly error?: string;
-  }>;
   readonly listShellTasks: () => Promise<readonly import('@peer-agent/protocol').ManagedShellTask[]>;
   readonly stopActiveShellTask: () => Promise<Record<string, unknown>>;
   readonly stopShellTask: (taskId: string) => Promise<Record<string, unknown>>;
