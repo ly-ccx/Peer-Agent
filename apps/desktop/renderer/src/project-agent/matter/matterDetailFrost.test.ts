@@ -126,42 +126,62 @@ const blankSpamActivities: MatterActivity[] = [
   { activityId: 'a5', seq: 5, kind: 'status_changed', actorKind: 'host', body: '', payload: {}, createdAt: '2026-12-10T00:21:15.000Z' },
 ];
 
-test('MatterDossier renders 4 single-layer tabs with zero source-switch and empty report CTA to spec', () => {
+test('MatterDossier renders dynamic borderless tabs with zero empty tabs and zero source-switch', () => {
   const { MatterDossier } = load(join(rendererSrc, 'project-agent/matter/MatterDossier.tsx')) as {
     MatterDossier: React.ComponentType<Record<string, unknown>>;
   };
-  const html = renderToStaticMarkup(React.createElement(MatterDossier, {
+  const emptyArtifactsHtml = renderToStaticMarkup(React.createElement(MatterDossier, {
     workspaceId: 'ws-1',
     matter: baseMatter,
     isZh: true,
     activities: blankSpamActivities,
     onRefresh: () => {},
   }));
-  assert.doesNotMatch(html, /matter-source-switch/);
-  assert.match(html, /data-dossier-tab="report"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-dossier-tab="report"/);
-  assert.match(html, /data-dossier-tab="spec"/);
-  assert.match(html, /data-dossier-tab="diff"/);
-  assert.match(html, /data-dossier-tab="timeline"/);
-  assert.match(html, /尚未生成交付报告/);
-  assert.match(html, /查看任务规格/);
-  assert.match(html, /class="matter-doc-empty-cta"/);
+  assert.doesNotMatch(emptyArtifactsHtml, /matter-source-switch/);
+  assert.doesNotMatch(emptyArtifactsHtml, /data-dossier-tab="report"/, 'must hide empty Report tab when no report exists');
+  assert.doesNotMatch(emptyArtifactsHtml, /data-dossier-tab="diff"/, 'must hide empty Diff tab when no changes exist');
+  assert.doesNotMatch(emptyArtifactsHtml, /data-dossier-tab="spec"/, 'spec lives inside Details tab');
+  assert.match(emptyArtifactsHtml, /data-dossier-tab="timeline"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-dossier-tab="timeline"/);
+  assert.match(emptyArtifactsHtml, /data-dossier-tab="details"/);
+
+  const populatedMatter: Matter = {
+    ...baseMatter,
+    latestReportArtifact: { kind: 'report', relativePath: 'report.md', sha256: 'abc', bytes: 256, version: 1, createdAt: '2026-12-10T00:22:00.000Z' },
+    diffSummary: { diffStatus: 'ready', truncated: false, filesChanged: 2, insertions: 14, deletions: 3 },
+  };
+  const populatedHtml = renderToStaticMarkup(React.createElement(MatterDossier, {
+    workspaceId: 'ws-1',
+    matter: populatedMatter,
+    isZh: true,
+    activities: blankSpamActivities,
+    onRefresh: () => {},
+  }));
+  assert.doesNotMatch(populatedHtml, /matter-source-switch/);
+  assert.match(populatedHtml, /data-dossier-tab="report"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-dossier-tab="report"/);
+  assert.match(populatedHtml, /data-dossier-tab="diff"/);
+  assert.match(populatedHtml, /data-dossier-tab="timeline"/);
+  assert.match(populatedHtml, /data-dossier-tab="details"/);
 });
 
-test('MatterDossier honors spec, diff, and timeline deep links directly', () => {
+test('MatterDossier honors spec (-> details), diff, and timeline deep links directly', () => {
   const { MatterDossier } = load(join(rendererSrc, 'project-agent/matter/MatterDossier.tsx')) as {
     MatterDossier: React.ComponentType<Record<string, unknown>>;
   };
-  for (const target of ['spec', 'diff', 'timeline'] as const) {
+  const richMatter: Matter = {
+    ...baseMatter,
+    diffSummary: { diffStatus: 'ready', truncated: false, filesChanged: 1, insertions: 5, deletions: 1 },
+  };
+  for (const [target, expectedTab] of [['spec', 'details'], ['diff', 'diff'], ['timeline', 'timeline']] as const) {
     const html = renderToStaticMarkup(React.createElement(MatterDossier, {
       workspaceId: 'ws-1',
-      matter: baseMatter,
+      matter: richMatter,
       isZh: true,
       dossier: target,
       activities: blankSpamActivities,
       onRefresh: () => {},
     }));
-    const selectedTab = new RegExp(`aria-selected="true"[^>]*data-dossier-tab="${target}"|data-dossier-tab="${target}"[^>]*aria-selected="true"`);
-    assert.match(html, selectedTab, `expected ${target} tab selected`);
+    const selectedTab = new RegExp(`aria-selected="true"[^>]*data-dossier-tab="${expectedTab}"|data-dossier-tab="${expectedTab}"[^>]*aria-selected="true"`);
+    assert.match(html, selectedTab, `expected ${expectedTab} tab selected for deep link ${target}`);
     if (target === 'timeline') {
       assert.match(html, /已合并 3 条重复状态同步/);
       assert.equal((html.match(/<li /g) ?? []).length, 2);
@@ -169,7 +189,7 @@ test('MatterDossier honors spec, diff, and timeline deep links directly', () => 
   }
 });
 
-test('legacy matters without dossier artifacts still render an Activity frost card', () => {
+test('legacy matters without dossier artifacts default straight to timeline with zero empty tabs or error banners', () => {
   const { MatterDossier } = load(join(rendererSrc, 'project-agent/matter/MatterDossier.tsx')) as {
     MatterDossier: React.ComponentType<Record<string, unknown>>;
   };
@@ -187,19 +207,19 @@ test('legacy matters without dossier artifacts still render an Activity frost ca
     activities: blankSpamActivities,
     onRefresh: () => {},
   }));
-  assert.match(html, /matter-frost-card/);
-  assert.match(html, /matter-dossier-legacy/);
-  assert.doesNotMatch(html, /role="tablist"/);
+  assert.doesNotMatch(html, /data-dossier-tab="report"|data-dossier-tab="diff"|data-dossier-tab="spec"/);
+  assert.match(html, /data-dossier-tab="timeline"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-dossier-tab="timeline"/);
+  assert.match(html, /data-dossier-tab="details"/);
   assert.match(html, /已合并 3 条重复状态同步/);
   assert.match(html, /建立任务书/);
 });
 
-test('MatterDetailView embeds run link in stalled callout and omits duplicate Milestones section', () => {
+test('MatterDetailView shows single P3 focus slot on failure and consolidates run metadata inside Details tab', () => {
   const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
     MatterDetailView: React.ComponentType<Record<string, unknown>>;
   };
   const { createI18n } = require('@peer-agent/i18n');
-  const html = renderToStaticMarkup(React.createElement(MatterDetailView, {
+  const commonProps = {
     workspaceId: 'ws-1',
     matterId: baseMatter.matterId,
     hidden: false,
@@ -234,19 +254,20 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
       loadActivities: async () => {},
       loadRuns: async () => {},
     },
-  }));
-  const fold = html.match(/<details class="[^"]*matter-ledger-links"[^>]*>[\s\S]*?<\/details>/)?.[0];
-  assert.ok(fold);
-  for (const text of ['执行信息与外链', 'matter-thin-ledger', '执行引擎', 'Peer Core', 'work/4', '管理外链', '第 1 次尝试', '交接引擎…', '结案…']) {
-    assert.ok(fold.includes(text), text);
-  }
-  assert.match(html, /matter-callout-card is-stalled/);
+  };
+  const html = renderToStaticMarkup(React.createElement(MatterDetailView, commonProps));
+  assert.match(html, /data-matter-focus-slot="true"[^>]*data-priority="P3"/);
   assert.match(html, /等待主 Bot 回复/);
-  assert.equal(html.match(/matter_delivery_report_rejected/g)?.length, 1);
-  assert.match(html, /matter-callout-sublink/);
-  assert.match(html, /执行记录 #1 · worktree/);
+  assert.match(html, /执行现场 #1/);
   assert.doesNotMatch(html, /<h3>关键进展<\/h3>/);
   assert.doesNotMatch(html, /matter-source-switch/);
+  assert.doesNotMatch(html, /matter-finalization/);
+  assert.equal((html.match(/class="matter-btn-primary"/g) ?? []).length, 1);
+
+  const detailsHtml = renderToStaticMarkup(React.createElement(MatterDetailView, { ...commonProps, dossier: 'details' }));
+  for (const text of ['完成标准', '任务规格', '执行记录', '运行信息与外链', '执行引擎', 'Peer Core', 'work/4', '管理外链']) {
+    assert.ok(detailsHtml.includes(text), `Details tab should include ${text}`);
+  }
 });
 
 test('Matter failure receipts keep the task label in read-only views and show a chevron when actionable', () => {
@@ -446,13 +467,13 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
       }],
     },
   });
-  assert.match(reviewingToolHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
+  assert.match(reviewingToolHtml, /data-matter-focus-slot="true"[^>]*data-priority="P2"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
   assert.match(reviewingToolHtml, /class="matter-review-pulse"/);
   assert.doesNotMatch(reviewingToolHtml, /motion-spin/);
-  assert.match(reviewingToolHtml, /class="matter-review-elapsed"[^>]*>4[123]s<\/span>/);
+  assert.match(reviewingToolHtml, /matter-review-elapsed[^>]*>4[123]s<\/span>/);
   assert.match(reviewingToolHtml, /class="matter-review-live"[^>]*data-live-source="activity"/);
   assert.match(reviewingToolHtml, /正在阅读 diff\.json/);
-  assert.match(reviewingToolHtml, /class="matter-ledger-status"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
+  assert.match(reviewingToolHtml, /matter-ledger-status"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
 
   // 2. Active reviewing with live thinking activity + completed tool steps.
   const reviewingStepsHtml = renderMatter({
@@ -487,12 +508,12 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
     },
     runs: [{ sessionId: 'r2', followUpEpoch: 0, role: 'worker', state: 'running', hostStatus: 'verifying', updatedAt: ago(90) }],
   });
-  assert.match(verifyingHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
+  assert.match(verifyingHtml, /data-matter-focus-slot="true"[^>]*data-priority="P2"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
   assert.match(verifyingHtml, /class="matter-review-pulse"/);
-  assert.match(verifyingHtml, /class="matter-review-elapsed"[^>]*>1[89]s|20s<\/span>/);
+  assert.match(verifyingHtml, /matter-review-elapsed[^>]*>(?:1[89]s|20s)<\/span>/);
   assert.match(verifyingHtml, /class="matter-review-live"[^>]*data-live-source="phase"/);
   assert.match(verifyingHtml, /正在独立运行核验/);
-  assert.match(verifyingHtml, /class="matter-ledger-status"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
+  assert.match(verifyingHtml, /matter-ledger-status"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
 
   const submittingHtml = renderMatter({
     matter: {
@@ -501,50 +522,59 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
     },
     runs: [{ sessionId: 'r3', followUpEpoch: 0, role: 'worker', state: 'running', hostStatus: 'result_ready', updatedAt: ago(12) }],
   });
-  assert.match(submittingHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="submitting"[^>]*data-active="true"/);
-  assert.match(submittingHtml, /class="matter-review-elapsed"[^>]*>1[123]s<\/span>/);
+  assert.match(submittingHtml, /data-matter-focus-slot="true"[^>]*data-priority="P2"[^>]*data-review-phase="submitting"[^>]*data-active="true"/);
+  assert.match(submittingHtml, /matter-review-elapsed[^>]*>1[123]s<\/span>/);
   assert.match(submittingHtml, /class="matter-review-live"[^>]*data-live-source="phase"/);
   assert.match(submittingHtml, /执行者已交卷/);
 
-  // 4. Waiting phases (awaiting_review, awaiting_confirmation) stay static with clock icon and no pulse/elapsed/live strip.
-  for (const waitingPhase of ['awaiting_review', 'awaiting_confirmation'] as const) {
-    const waitingHtml = renderMatter({
-      matter: {
-        lifecycleState: 'in_review',
-        candidateReview: { phase: waitingPhase },
-      },
-      runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(50) }],
-    });
-    assert.equal(waitingHtml.match(/class="matter-callout-card is-review"/g)?.length, 1);
-    assert.match(waitingHtml, new RegExp(`class="matter-callout-card is-review"[^>]*data-review-phase="${waitingPhase}"`));
-    assert.doesNotMatch(waitingHtml, /class="matter-callout-card is-review"[^>]*data-active="true"/);
-    assert.match(waitingHtml, /data-peer-icon="clock"/);
-    assert.doesNotMatch(waitingHtml, /matter-review-pulse|matter-review-elapsed|matter-review-live/);
-    assert.doesNotMatch(waitingHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
-  }
+  // 4. Waiting review stays static with clock icon (P3), while awaiting_confirmation promotes to P1 owner_confirm.
+  const awaitingReviewHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'awaiting_review' },
+    },
+    runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(50) }],
+  });
+  assert.equal(awaitingReviewHtml.match(/data-matter-focus-slot="true"/g)?.length, 1);
+  assert.match(awaitingReviewHtml, /data-priority="P3"[^>]*data-review-phase="awaiting_review"/);
+  assert.match(awaitingReviewHtml, /data-peer-icon="clock"/);
+  assert.doesNotMatch(awaitingReviewHtml, /matter-review-pulse|matter-review-elapsed|matter-review-live/);
 
-  for (const [kind, attempts, expected] of [
-    ['queued', 0, /已排队，等待主机器人收尾/],
-    ['queued', 1, /第 1\/3 次失败，1[45] 秒后重试.*上次连接中断/],
-    ['queued', 2, /第 2\/3 次失败，1[45] 秒后重试.*上次响应超时/],
-    ['running', 1, /主机器人正在收尾中… · 已用 4[23]s/],
-    ['exhausted', 3, /验收唤醒异常/],
-    ['completed', 1, /主机器人已完成收尾/],
+  const awaitingConfirmHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'awaiting_confirmation' },
+    },
+    runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(50) }],
+  });
+  assert.equal(awaitingConfirmHtml.match(/data-matter-focus-slot="true"/g)?.length, 1);
+  assert.match(awaitingConfirmHtml, /data-priority="P1"[^>]*data-slot-kind="owner_confirm"/);
+  assert.doesNotMatch(awaitingConfirmHtml, /matter-review-pulse|matter-review-elapsed|matter-review-live/);
+
+  // Finalization states flow into single focus slot (P2 queued/running, P3 exhausted, P4 zero big card when completed).
+  for (const [kind, expected] of [
+    ['queued', /已排队，等待主机器人收尾/],
+    ['running', /主机器人正在收尾中/],
+    ['exhausted', /验收唤醒异常/],
   ] as const) {
-    for (const phase of ['awaiting_review', undefined] as const) {
-      const html = renderMatter({
-        matter: { lifecycleState: 'in_review', candidateReview: phase ? { phase } : undefined },
-        runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready',
-          finalizationState: { kind, attempts, startedAt: ago(42), nextAttemptAt: Date.now() + 15000,
-            lastErrorCode: attempts === 2 ? 'model_timeout' : 'model_transport_failed' } }],
-      });
-      assert.match(html, expected);
-      assert.equal(html.match(/class="matter-finalization"/g)?.length, 1);
-      assert.doesNotMatch(html, /matter-callout-card is-review|候选已交付，等待|model_transport_failed|model_timeout/);
-    }
+    const html = renderMatter({
+      matter: { lifecycleState: 'in_review', candidateReview: { phase: 'awaiting_review' } },
+      runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready',
+        finalizationState: { kind, attempts: 1, startedAt: ago(42), nextAttemptAt: Date.now() + 15000,
+          lastErrorCode: 'model_transport_failed' } }],
+    });
+    assert.match(html, expected);
+    assert.doesNotMatch(html, /class="matter-finalization"|model_transport_failed|model_timeout/);
   }
+  const completedFinalHtml = renderMatter({
+    matter: { lifecycleState: 'in_review', candidateReview: { phase: 'awaiting_review' } },
+    runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready',
+      finalizationState: { kind: 'completed', attempts: 1, replyMessageId: 'msg-done' } }],
+  });
+  assert.doesNotMatch(completedFinalHtml, /class="matter-finalization"|主机器人已完成收尾/);
+  assert.match(completedFinalHtml, /data-priority="P4"[^>]*data-slot-kind="settled_strip"/);
 
-  // 5. Failed review uses danger callout styling, warning icon, guidance text, and reasonCode.
+  // 5. Failed review uses danger focus slot styling, warning icon, guidance text, and hides raw reasonCode.
   const failedHtml = renderMatter({
     matter: {
       lifecycleState: 'in_review',
@@ -552,14 +582,14 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
     },
     runs: [{ sessionId: 'r5', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready' }],
   });
-  assert.match(failedHtml, /class="matter-callout-card is-review is-review-failed"[^>]*data-review-phase="review_failed"/);
+  assert.match(failedHtml, /class="matter-focus-slot tone-err"[^>]*data-review-phase="review_failed"/);
   assert.match(failedHtml, /role="alert"/);
-  assert.doesNotMatch(failedHtml, /is-review-failed[^>]*data-active="true"/);
+  assert.doesNotMatch(failedHtml, /tone-err[^>]*data-active="true"/);
   assert.match(failedHtml, /data-peer-icon="warning"/);
   assert.match(failedHtml, /未能自动唤醒 peer-dev 进行验收/);
   assert.doesNotMatch(failedHtml, /WAKE_RETRY_EXHAUSTED/);
-  assert.match(failedHtml, /class="matter-ledger-status"[^>]*data-review-phase="review_failed"/);
-  assert.doesNotMatch(failedHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
+  assert.match(failedHtml, /matter-ledger-status"[^>]*data-review-phase="review_failed"/);
+  assert.doesNotMatch(failedHtml, /matter-ledger-status"[^>]*data-active="true"/);
 });
 
 test('bot-matter.css enforces Frost pulse/ripple motion, review_failed danger tokens, hidden pause, reduced-motion, and forced-colors', () => {
@@ -626,7 +656,7 @@ test('MatterDetailView renders criteria without Evidence buttons even when verif
     ['zh-CN', true, ['已验', '已豁免', '待验']],
     ['en-US', false, ['Verified', 'Waived', 'Pending']],
   ] as const) {
-    const html = renderToStaticMarkup(React.createElement(MatterDetailView, {
+    const narrowHtml = renderToStaticMarkup(React.createElement(MatterDetailView, {
       workspaceId: 'ws-1',
       matterId: verifiedMatter.matterId,
       hidden: false,
@@ -652,7 +682,36 @@ test('MatterDetailView renders criteria without Evidence buttons even when verif
         loadRuns: async () => {},
       },
     }));
-    const listMatch = html.match(/<ul class="matter-ledger-criteria">[\s\S]*?<\/ul>/);
+    assert.doesNotMatch(narrowHtml, /matter-ledger-criteria/, 'criteria stay tucked in Details tab on narrow first screen');
+
+    const html = renderToStaticMarkup(React.createElement(MatterDetailView, {
+      workspaceId: 'ws-1',
+      matterId: verifiedMatter.matterId,
+      hidden: false,
+      dossier: 'details',
+      isZh,
+      botName: 'peer-dev',
+      i18n: createI18n(locale),
+      workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+      onRun: () => {},
+      onEvidence: () => {},
+      read: {
+        value: {
+          matter: verifiedMatter,
+          activities: blankSpamActivities,
+          runs: [{ sessionId: 'run-1', followUpEpoch: 0, planId: 'plan-1', role: 'worker', state: 'settled', hostStatus: 'result_ready' }],
+          nextActivitySeq: null,
+          nextRunOffset: null,
+        },
+        messages: [],
+        threadError: null,
+        error: null,
+        reload: async () => {},
+        loadActivities: async () => {},
+        loadRuns: async () => {},
+      },
+    }));
+    const listMatch = html.match(/<ul class="matter-ledger-criteria[^"]*">[\s\S]*?<\/ul>/);
     assert.ok(listMatch, `expected .matter-ledger-criteria list for ${locale}`);
     const listHtml = listMatch[0];
     assert.match(listHtml, /完成标准清单保持简洁排版/);
@@ -793,10 +852,12 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
     return el.props && 'children' in el.props ? findFirst(el.props.children, predicate) : null;
   }
 
-  // 1. Default state: breadcrumb shows Work panel / Matter #4 and detail pane is visible.
+  // 1. Default state: compact `< 工作现场 / #4` breadcrumb, strictly 3 icon buttons, zero standalone topbar archive text button.
   const closedZh = renderSplit('zh-CN');
   assert.match(closedZh.html, /工作现场/);
-  assert.match(closedZh.html, /任务书 #4/);
+  assert.match(closedZh.html, /matter-crumb-num">#4<\/span>/);
+  assert.doesNotMatch(closedZh.html, /历史归档/, 'archive button moved into overflow menu');
+  assert.equal((closedZh.html.match(/<div class="matter-ledger-tools">[\s\S]*?<\/div>/)?.[0].match(/<button\b/g) ?? []).length, 3);
   assert.doesNotMatch(closedZh.html, /matter-evidence-pane|data-evidence-open|查看内容/);
   assert.equal(captured.detailHidden, false);
   assert.ok(captured.onEvidence);
@@ -805,7 +866,7 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
   captured.onEvidence('runs/run-1/report.md', undefined, { sessionId: 'run-1', planId: 'plan-1', followUpEpoch: 0 });
   const openZh = renderSplit('zh-CN');
   assert.match(openZh.html, /data-evidence-open="true"/);
-  assert.match(openZh.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?任务书 #4<\/button>[\s\S]*?<span>查看内容<\/span><\/nav>/);
+  assert.match(openZh.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?任务书 #4<\/span><\/button>[\s\S]*?查看内容<\/span><\/nav>/);
   assert.doesNotMatch(openZh.html, /工作现场|返回任务书|Back to dossier/);
   assert.match(openZh.html, /<section class="matter-evidence-pane"[\s\S]*?<div class="matter-evidence-body"><div data-evidence-view="runs\/run-1\/report\.md">/);
   assert.match(openZh.html, /<main class="matter-detail" hidden="">/);
@@ -813,7 +874,7 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
 
   // English copy when evidence is open.
   const openEn = renderSplit('en-US');
-  assert.match(openEn.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?Matter #4<\/button>[\s\S]*?<span>View content<\/span><\/nav>/);
+  assert.match(openEn.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?Matter #4<\/span><\/button>[\s\S]*?View content<\/span><\/nav>/);
   assert.doesNotMatch(openEn.html, /Back to dossier|Work panel/);
 
   // 3. Clicking the top breadcrumb back button closes evidence directly without invoking onBack.
@@ -933,7 +994,7 @@ test('Matter question names the same responder in the cover and wait banner', ()
   }));
   const zh = render('zh-CN', 'parent_bot');
   assert.match(zh, /matter-lifecycle-hint">等待主 Bot 回复/);
-  assert.match(zh, /等待中<\/strong><p>协作助手已提问，等待主 Bot 回复/);
+  assert.match(zh, /等待中<\/span><\/span><\/div><p class="matter-focus-sub is-clamped">协作助手已提问，等待主 Bot 回复/);
   assert.doesNotMatch(zh, /等待关联的协作助手恢复执行/);
   assert.match(render('en-US', 'parent_bot'), /Worker asked a question and is waiting for the main Bot to reply/);
   for (const waiting of [undefined, 'external']) {

@@ -367,8 +367,9 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       assert.doesNotMatch(m11Dom.visibleText, /制品不可用|未找到 spec\.md/, `${theme}: no missing artifact error`);
       shots.legacyNoSpec = await captureRetina(page, `wave-d-1-legacy-nospec-timeline-${theme}`);
 
-      // Scene 3: Read-only legacy archive view on Matter #11 ("迁移自旧版 · 只读归档" + "在主聊引用继续")
-      await page.locator('.matter-ledger-tools button').filter({ hasText: '历史归档' }).first().click();
+      // Scene 3: Read-only legacy archive view on Matter #11 ("迁移自旧版 · 只读归档" + "在主聊引用继续") via `···` menu
+      await page.locator('.matter-ledger-tools button[aria-label="更多操作"]').click();
+      await page.locator('[role="menuitem"]').filter({ hasText: '历史归档' }).first().click();
       const archiveBadge = page.locator('aside.projection-history [data-archive-badge="legacy-readonly"]');
       await archiveBadge.waitFor();
       assert.match(await archiveBadge.textContent(), /迁移自旧版 · 只读归档/);
@@ -401,9 +402,11 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
       }
       await page.locator('.bot-work-panel [data-matter-row="m-wave-d-12"]').first().click();
       await page.locator('.matter-ledger-bar nav').filter({ hasText: '#12' }).waitFor();
-      const beforeCard = page.locator('.matter-presentation-card[data-phase="effect_unknown"][data-tone="warn"]');
+      const beforeCard = page.locator('[data-matter-focus-slot][data-slot-kind="reconcile"][data-phase="effect_unknown"][data-tone="warn"]');
       await beforeCard.waitFor();
-      assert.match(await beforeCard.textContent(), /待对账/);
+      assert.match(await beforeCard.textContent(), /执行结果待对账/);
+      assert.match(await page.locator('.matter-v2-status').textContent(), /待对账/);
+      assert.equal(await page.locator('.matter-attention-strip').count(), 0, `${theme}: effect_unknown must fold unconfirmed stop into focus slot, never separate attention strip`);
       const closeBtn = beforeCard.locator('[data-presentation-action="close_matter"]');
       await closeBtn.waitFor();
       assert.match(await closeBtn.textContent(), /核对并关闭/);
@@ -421,7 +424,7 @@ test('ADR 164 Wave D · R08-v2 #5 Real peer-native + Hidden Electron dual-theme 
 
       // Scene 2b: Click 1-click "核对并关闭" -> REAL IPC -> REAL peer-native SQLite transaction -> Cancelled!
       await closeBtn.click();
-      const afterCard = page.locator('.matter-presentation-card[data-phase="cancelled"][data-tone="neutral"]');
+      const afterCard = page.locator('[data-matter-focus-slot][data-slot-kind="settled_strip"][data-phase="cancelled"][data-tone="neutral"]');
       await afterCard.waitFor();
       assert.match(await afterCard.textContent(), /已取消/);
       assert.equal(await afterCard.locator('[data-presentation-action="close_matter"]').count(), 0);

@@ -10,6 +10,7 @@ import '../styles/decision-gate.css';
 type Surface = 'chat' | 'detail';
 type GateProps = ReturnType<typeof useDecisionGate> & {
   surface: Surface; i18n: I18nRuntime; onOpen?: () => void;
+  reasonTag?: string; headerRight?: import('react').ReactNode;
 };
 
 // Deliberately static inline Markdown. URLs, HTML and media remain inert text.
@@ -29,7 +30,7 @@ export function MatterAttentionStrip({ attention, i18n }: { attention?: MatterAt
 }
 
 export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, onAnswer, onFreeText,
-  onRefresh, onSubmit, onOpen, i18n }: GateProps) {
+  onRefresh, onSubmit, onOpen, i18n, reasonTag, headerRight }: GateProps) {
   const first = useRef<HTMLHeadingElement>(null);
   const t = i18n.t;
   const retry = <button className="decision-gate-link" type="button" disabled={busy} onClick={async () => {
@@ -44,15 +45,22 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
     ?.options.find(o => o.id === a.optionId)?.label).join(' · ');
   const locked = busy || conflict || error === 'loadFailed';
   const canSubmit = !locked && count === questions.length;
+  const isDetailOpen = surface === 'detail' && status === 'open';
   return <article className="decision-gate-card" data-surface={surface} data-status={status}
     data-gate-id={gate.gateId} aria-busy={busy}>
     <div className="decision-gate-header">
-      <span className="decision-gate-dot" aria-hidden="true" />
-      <span className="decision-gate-label" aria-live="polite">{t(`projectAgent.gate.${status}`)}
-        {status === 'answered' && Number.isFinite(Date.parse(gate.updatedAt)) && <time dateTime={gate.updatedAt}> · {new Date(gate.updatedAt).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit', hour12: false })}</time>}
-        {status === 'answered' && summary ? ' · ' + summary : null}</span>
+      {isDetailOpen
+        ? <span className="decision-gate-kicker"><PeerIcon name="info" size={13} /><span className="decision-gate-label" aria-live="polite">{t(`projectAgent.gate.${status}`)}</span></span>
+        : <>
+            <span className="decision-gate-dot" aria-hidden="true" />
+            <span className="decision-gate-label" aria-live="polite">{t(`projectAgent.gate.${status}`)}
+              {status === 'answered' && Number.isFinite(Date.parse(gate.updatedAt)) && <time dateTime={gate.updatedAt}> · {new Date(gate.updatedAt).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit', hour12: false })}</time>}
+              {status === 'answered' && summary ? ' · ' + summary : null}</span>
+          </>}
       {status === 'open' && multi && <span className="decision-gate-progress">
         {t('projectAgent.gate.progress', { count, total: questions.length })}</span>}
+      {isDetailOpen && !headerRight && reasonTag ? <span className="decision-gate-tag">{reasonTag}</span> : null}
+      {isDetailOpen && headerRight ? <span className="decision-gate-head-right">{headerRight}</span> : null}
       {surface === 'chat' && onOpen && <button type="button" className="decision-gate-link" onClick={onOpen}>
         {t('projectAgent.gate.view')}<PeerIcon name="chevronRight" size={12} /></button>}
     </div>
@@ -70,9 +78,15 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
             {options.map(option => {
               const chosen = answer?.optionId === option.id;
               return <button key={option.id} type="button" className="decision-gate-option" aria-pressed={chosen}
+                data-recommended={option.recommended ? 'true' : undefined}
                 disabled={locked || (!multi && free)} onClick={() => onAnswer(questionId, option.id)}>
-                <span>{option.label}</span>
-                {chosen ? <PeerIcon name="check" size={14} /> : option.recommended &&
+                <span className="decision-gate-option-left">
+                  {isDetailOpen ? <span className={`decision-gate-radio${chosen || option.recommended ? ' is-accent' : ''}`} aria-hidden="true">
+                    {(chosen || option.recommended) ? <PeerIcon name="check" size={10} /> : null}
+                  </span> : null}
+                  <span>{option.label}</span>
+                </span>
+                {chosen && !isDetailOpen ? <PeerIcon name="check" size={14} /> : option.recommended &&
                   <small>{t('projectAgent.gate.recommended')}</small>}
               </button>;
             })}
@@ -94,7 +108,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
               const block = e.currentTarget.parentElement;
               onFreeText(questionId, '');
               requestAnimationFrame(() => block?.querySelector('textarea')?.focus());
-            }}>{t('projectAgent.gate.reply')}</button>)}
+            }}><PeerIcon name="pencil" size={12} /><span>{t('projectAgent.gate.reply')}</span></button>)}
         </div>;
       })}
       {(multi || draft.get(questions[0]?.questionId)?.text !== undefined) &&
@@ -104,13 +118,15 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
   </article>;
 }
 
-export function DecisionGateView({ reference, initial, surface, i18n, onOpen, enabled = true }: {
+export function DecisionGateView({ reference, initial, surface, i18n, onOpen, enabled = true, reasonTag, headerRight }: {
   reference: DecisionGateRef; initial?: DecisionGate; surface: Surface; i18n: I18nRuntime;
   onOpen?: (target: MatterTarget) => void; enabled?: boolean;
+  reasonTag?: string; headerRight?: import('react').ReactNode;
 }) {
   const state = useDecisionGate(reference, initial);
   const target = state.target;
   return <DecisionGateCard {...state} busy={!enabled || state.busy} surface={surface} i18n={i18n}
+    reasonTag={reasonTag} headerRight={headerRight}
     onOpen={onOpen && target ? () => onOpen({ ...target, focusDecision: true }) : undefined} />;
 }
 

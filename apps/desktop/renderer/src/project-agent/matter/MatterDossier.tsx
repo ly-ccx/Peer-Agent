@@ -1,14 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { Matter, MatterActivity, MatterCollaborationEvent, MatterRun } from '@peer-agent/protocol';
+import type {
+  Matter,
+  MatterActivity,
+  MatterCollaborationEvent,
+  MatterPresentationV1,
+  MatterRun,
+} from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { MarkdownDocument } from '../../workbench/file-preview/MarkdownDocument';
 import { PeerIcon } from '../../ui/icons';
 import { isMatterLifecycleState } from '../state/matterDisplayState';
+import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterEvidence, MatterSettledEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
 import { MatterTime } from './MatterPrimitives';
 import {
-  artifactEmptyCopy,
   artifactFailureCopy,
   buildLiveRunProgress,
   diffArtifactPath,
@@ -24,7 +30,6 @@ import {
   parseDiffDocument,
   readMatterArtifact,
   reportReadTarget,
-  resolveDossierTab,
   revisionOperationId,
   submitMatterRevision,
   type ArtifactText,
@@ -34,6 +39,11 @@ import {
   type LiveRunProgress,
   type TimelineMessageHint,
 } from './collaboration';
+import {
+  selectDefaultMatterTab,
+  selectMatterTabs,
+  type MatterDetailTabId,
+} from './focusSlot';
 
 function settledTraceRun(found: MatterRun | undefined, target: Record<string, unknown>): MatterRun | undefined {
   if (found?.sessionId) return found;
@@ -50,6 +60,8 @@ function settledTraceRun(found: MatterRun | undefined, target: Record<string, un
 export function MatterDossier({
   workspaceId,
   matter,
+  presentation,
+  inlineReportSummary,
   isZh,
   i18n,
   botName,
@@ -57,9 +69,14 @@ export function MatterDossier({
   diffPath,
   onRefresh,
   hideRevision = false,
+  isWide = false,
   activities = [],
   runs = [],
-  messages, replyTarget,
+  workIndex,
+  messages,
+  replyTarget,
+  detailsContent,
+  parallelRunsContent,
   onRun,
   onEvidence,
   onQuote,
@@ -70,16 +87,22 @@ export function MatterDossier({
 }: {
   workspaceId: string;
   matter: Matter;
+  presentation?: MatterPresentationV1 | null;
+  inlineReportSummary?: string | null;
   isZh: boolean;
   i18n?: I18nRuntime;
   botName?: string;
-  dossier?: DossierTab;
+  dossier?: DossierTab | 'details' | 'runs';
   diffPath?: string;
   onRefresh: () => void;
   hideRevision?: boolean;
+  isWide?: boolean;
   activities?: readonly MatterActivity[];
   runs?: readonly MatterRun[];
+  workIndex?: BotWorkIndex;
   replyTarget?: { id: string };
+  detailsContent?: ReactNode;
+  parallelRunsContent?: ReactNode;
   messages?: ReadonlyMap<string, TimelineMessageHint>;
   onRun?: (run: MatterRun) => void;
   onEvidence?: OpenMatterEvidence;
@@ -90,62 +113,10 @@ export function MatterDossier({
   hasPendingMessage?: boolean;
 }) {
   const hasDossier = matterDossierVisible(matter);
-  const diffCount = matter.diffSummary?.filesChanged ?? 0;
-  const hasSpec = Boolean(matter.specArtifact?.relativePath);
-  const hasReport = Boolean(matter.latestReportArtifact?.relativePath);
-  const isInPlace = matter.workspaceBinding === 'in_place';
-  const isLegacyNoSpec = Boolean(matter.legacyCompat && !hasSpec);
-  const showReportTab = !(isLegacyNoSpec && !hasReport);
-  const showSpecTab = !isLegacyNoSpec;
-  const showDiffTab = !isInPlace && !(isLegacyNoSpec && diffCount === 0 && !matter.latestDiffArtifact);
-  const defaultTab: DossierTab = dossier
-    ? resolveDossierTab(dossier)
-    : isLegacyNoSpec
-      ? 'timeline'
-      : resolveDossierTab(undefined);
-  const [tab, setTab] = useState<DossierTab>(defaultTab);
-  const [filePath, setFilePath] = useState(diffPath && !diffPath.endsWith('diff.json') ? diffPath : '');
-  const [diffDocument, setDiffDocument] = useState(diffPath?.endsWith('diff.json') ? diffPath : '');
-  const [reportPath, setReportPath] = useState<string | undefined>();
   const [events, setEvents] = useState<readonly MatterCollaborationEvent[]>([]);
   const [eventsError, setEventsError] = useState('');
   const seen = useRef(0);
   const matterKey = useRef(matter.matterId);
-
-  useEffect(() => {
-    if (diffPath?.endsWith('diff.json')) setDiffDocument(diffPath);
-    else if (diffPath) setFilePath(diffPath);
-  }, [diffPath]);
-
-  useEffect(() => {
-    if (!dossier) return;
-    setTab(resolveDossierTab(dossier));
-    if (dossier === 'report' || dossier === 'spec') setReportPath(undefined);
-  }, [dossier]);
-
-  useEffect(() => {
-    if (matterKey.current !== matter.matterId) {
-      matterKey.current = matter.matterId;
-      seen.current = 0;
-      setEvents([]);
-      setEventsError('');
-      setReportPath(undefined);
-      if (!dossier) setTab(defaultTab);
-    }
-    if (!hasDossier) return;
-    let live = true;
-    const after = seen.current;
-    void clientApi.projectMatter({ method: 'events', workspaceId, matterId: matter.matterId, afterSeq: after, limit: 200 })
-      .then(result => {
-        if (!live) return;
-        if (!result.ok) { setEventsError(result.code); return; }
-        setEvents(current => mergeMatterEvents(after === 0 ? [] : current, result.events));
-        seen.current = result.latestSeq;
-        setEventsError('');
-      })
-      .catch(() => { if (live) setEventsError('MATTER_UNAVAILABLE'); });
-    return () => { live = false; };
-  }, [workspaceId, matter.matterId, matter.latestSeq, matter.revision, hasDossier]);
 
   const activeRunId = 'activeRunId' in matter && typeof matter.activeRunId === 'string' ? matter.activeRunId : undefined;
   const timelineItems = useMemo(
@@ -160,21 +131,96 @@ export function MatterDossier({
     [activeRunId, activities, events, hasDossier, isZh, botName, messages],
   );
 
-  const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
-  const terminal = lifecycle === 'done' || lifecycle === 'cancelled' || matter.status === 'delivered' || matter.status === 'cancelled';
+  const effectivePresentation = presentation ?? matter.presentation ?? null;
+  const tabs = useMemo(
+    () => selectMatterTabs({
+      matter,
+      runs,
+      presentation: effectivePresentation,
+      inlineReportSummary,
+      timelineCount: timelineItems.length,
+      isWide,
+      isZh,
+    }),
+    [matter, runs, effectivePresentation, inlineReportSummary, timelineItems.length, isWide, isZh],
+  );
+
+  const computedDefaultTab = useMemo(
+    () => selectDefaultMatterTab({
+      requested: dossier,
+      tabs,
+      matter,
+      runs,
+      presentation: effectivePresentation,
+    }),
+    [dossier, tabs, matter, runs, effectivePresentation],
+  );
+
+  const [tab, setTab] = useState<MatterDetailTabId>(computedDefaultTab);
+  const [filePath, setFilePath] = useState(diffPath && !diffPath.endsWith('diff.json') ? diffPath : '');
+  const [diffDocument, setDiffDocument] = useState(diffPath?.endsWith('diff.json') ? diffPath : '');
+  const [reportPath, setReportPath] = useState<string | undefined>();
 
   useEffect(() => {
-    if (tab === 'diff' && !showDiffTab) setTab(isLegacyNoSpec || !showReportTab ? 'timeline' : 'report');
-    else if (tab === 'spec' && !showSpecTab) setTab('timeline');
-    else if (tab === 'report' && !showReportTab) setTab('timeline');
-  }, [tab, showDiffTab, showSpecTab, showReportTab, isLegacyNoSpec]);
+    if (diffPath?.endsWith('diff.json')) setDiffDocument(diffPath);
+    else if (diffPath) setFilePath(diffPath);
+  }, [diffPath]);
+
+  useEffect(() => {
+    if (!dossier) return;
+    const mapped: MatterDetailTabId = dossier === 'spec' ? 'details' : dossier;
+    if (tabs.some(t => t.id === mapped)) {
+      setTab(mapped);
+      if (mapped === 'report') setReportPath(undefined);
+    }
+  }, [dossier, tabs]);
+
+  useEffect(() => {
+    if (matterKey.current !== matter.matterId) {
+      matterKey.current = matter.matterId;
+      seen.current = 0;
+      setEvents([]);
+      setEventsError('');
+      setReportPath(undefined);
+      setTab(computedDefaultTab);
+    }
+    if (!hasDossier) return;
+    let live = true;
+    const after = seen.current;
+    void clientApi.projectMatter({ method: 'events', workspaceId, matterId: matter.matterId, afterSeq: after, limit: 200 })
+      .then(result => {
+        if (!live) return;
+        if (!result.ok) { setEventsError(result.code); return; }
+        setEvents(current => mergeMatterEvents(after === 0 ? [] : current, result.events));
+        seen.current = result.latestSeq;
+        setEventsError('');
+      })
+      .catch(() => { if (live) setEventsError('MATTER_UNAVAILABLE'); });
+    return () => { live = false; };
+  }, [workspaceId, matter.matterId, matter.latestSeq, matter.revision, hasDossier, computedDefaultTab]);
+
+  // Keep selected tab valid when layout switches between drawer and wide mode or tabs change.
+  const activeTab: MatterDetailTabId = tabs.some(t => t.id === tab) ? tab : computedDefaultTab;
+  useEffect(() => {
+    if (!tabs.some(t => t.id === tab)) {
+      setTab(computedDefaultTab);
+    }
+  }, [tab, tabs, computedDefaultTab]);
+
+  const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
+  const terminal = lifecycle === 'done'
+    || lifecycle === 'cancelled'
+    || matter.status === 'delivered'
+    || matter.status === 'cancelled'
+    || effectivePresentation?.phase === 'done'
+    || effectivePresentation?.phase === 'cancelled';
 
   const dossierRoot = useRef<HTMLElement>(null);
   const focusedReply = useRef<typeof replyTarget>(undefined);
   const requestedPage = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!replyTarget || focusedReply.current === replyTarget) return;
-    if (hasDossier && tab !== 'timeline') { setTab('timeline'); return; }
+    if (activeTab !== 'timeline' && tabs.some(t => t.id === 'timeline')) { setTab('timeline'); return; }
     const item = dossierRoot.current?.querySelector<HTMLElement>(`[data-matter-reply="${CSS.escape(replyTarget.id)}"]`);
     if (item) {
       focusedReply.current = replyTarget;
@@ -184,211 +230,431 @@ export function MatterDossier({
       requestedPage.current = activities.length;
       onLoadMoreActivities?.();
     }
-  }, [replyTarget, tab, hasDossier, timelineItems, hasMoreActivities, activities.length, onLoadMoreActivities]);
+  }, [replyTarget, activeTab, tabs, timelineItems, hasMoreActivities, activities.length, onLoadMoreActivities]);
 
   function handleOpenArtifact(path: string) {
     const opened = openTimelineArtifact(path);
-    setTab(opened.tab);
+    if (opened.tab === 'spec') {
+      if (tabs.some(t => t.id === 'details')) setTab('details');
+      return;
+    }
+    if (tabs.some(t => t.id === opened.tab)) {
+      setTab(opened.tab);
+    }
     setReportPath(opened.reportPath);
     if (opened.diffPath) setDiffDocument(opened.diffPath);
   }
 
-  if (!hasDossier) {
-    return <section ref={dossierRoot} className="matter-frost-card matter-dossier matter-dossier-legacy" aria-label={isZh ? '动态' : 'Activity'}>
-      <div className="matter-dossier-legacy-head">
-        <h3>{isZh ? '动态' : 'Activity'}</h3>
-        <span className="matter-fold-summary">{timelineItems.length}</span>
-      </div>
-      <TimelinePane
-        workspaceId={workspaceId}
-        matterId={matter.matterId}
-        isZh={isZh}
-        i18n={i18n}
-        entries={timelineItems}
-        runs={runs}
-        error={eventsError}
-        onOpenArtifact={handleOpenArtifact}
-        onRun={onRun}
-        onEvidence={onEvidence}
-        onQuote={onQuote}
-        hasMoreActivities={hasMoreActivities}
-        onLoadMoreActivities={onLoadMoreActivities}
-        threadError={threadError}
-        hasPendingMessage={hasPendingMessage}
-      />
-    </section>;
-  }
+  return (
+    <section
+      ref={dossierRoot}
+      className="matter-v2-tabs-wrap matter-dossier"
+      data-matter-dossier
+      aria-label={isZh ? '任务材料' : 'Matter materials'}
+    >
+      {tabs.length > 1 || (tabs.length === 1 && !isWide) ? (
+        <div
+          className="matter-v2-tabbar matter-dossier-tabs"
+          role="tablist"
+          aria-label={isZh ? '任务材料' : 'Matter materials'}
+        >
+          {tabs.map(item => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              className={`matter-v2-tab${activeTab === item.id ? ' is-active' : ''}`}
+              aria-selected={activeTab === item.id}
+              data-dossier-tab={item.id}
+              onClick={() => {
+                setTab(item.id);
+                if (item.id === 'report') setReportPath(undefined);
+              }}
+            >
+              <span>{item.label}</span>
+              {item.count !== undefined ? <span className="matter-seg-count">{item.count}</span> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
-  return <section ref={dossierRoot} className="matter-frost-card matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
-    <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '任务材料' : 'Matter materials'}>
-      {showReportTab ? <button type="button" role="tab" aria-selected={tab === 'report'} data-dossier-tab="report"
-        onClick={() => { setTab('report'); setReportPath(undefined); }}>
-        <span>{isZh ? '报告' : 'Report'}</span>
-      </button> : null}
-      {showSpecTab ? <button type="button" role="tab" aria-selected={tab === 'spec'} data-dossier-tab="spec"
-        onClick={() => { setTab('spec'); setReportPath(undefined); }}>
-        <span>{isZh ? '规格' : 'Spec'}</span>
-      </button> : null}
-      {showDiffTab ? <button type="button" role="tab" aria-selected={tab === 'diff'} data-dossier-tab="diff"
-        onClick={() => setTab('diff')}>
-        <span>{isZh ? '改动' : 'Changes'}</span>
-        <span className="matter-seg-count">{diffCount}</span>
-      </button> : null}
-      <button type="button" role="tab" aria-selected={tab === 'timeline'} data-dossier-tab="timeline"
-        onClick={() => setTab('timeline')}>
-        <span>{isZh ? '动态' : 'Activity'}</span>
-        <span className="matter-seg-count">{timelineItems.length}</span>
-      </button>
-    </div>
-    {tab === 'report' || tab === 'spec' ? <DocumentPane
-      workspaceId={workspaceId}
-      matter={matter}
-      isZh={isZh}
-      kind={tab}
-      reportPath={tab === 'report' ? reportPath : undefined}
-      hasSpec={hasSpec}
-      onOpenSpec={() => { setTab('spec'); setReportPath(undefined); }}
-    /> : null}
-    {tab === 'diff' ? <DiffPane workspaceId={workspaceId} matter={matter} isZh={isZh} documentPath={diffDocument} selected={filePath} onSelect={setFilePath} /> : null}
-    {tab === 'timeline' ? <TimelinePane
-      workspaceId={workspaceId}
-      matterId={matter.matterId}
-      isZh={isZh}
-      i18n={i18n}
-      entries={timelineItems}
-      runs={runs}
-      error={eventsError}
-      onOpenArtifact={handleOpenArtifact}
-      onRun={onRun}
-      onEvidence={onEvidence}
-      onQuote={onQuote}
-      hasMoreActivities={hasMoreActivities}
-      onLoadMoreActivities={onLoadMoreActivities}
-      threadError={threadError}
-      hasPendingMessage={hasPendingMessage}
-    /> : null}
-    {matterRevisionVisible(matter) && !hideRevision ? <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
-      active={!terminal} isZh={isZh} onAccepted={onRefresh} /> : null}
-  </section>;
+      {activeTab === 'runs' && parallelRunsContent ? (
+        <div className="matter-dossier-pane" data-matter-runs-pane>
+          {parallelRunsContent}
+        </div>
+      ) : null}
+
+      {activeTab === 'report' ? (
+        <ReportPane
+          workspaceId={workspaceId}
+          matter={matter}
+          runs={runs}
+          presentation={effectivePresentation}
+          inlineReportSummary={inlineReportSummary}
+          isZh={isZh}
+          reportPath={reportPath}
+          onEvidence={onEvidence}
+        />
+      ) : null}
+
+      {activeTab === 'diff' ? (
+        <DiffPane
+          workspaceId={workspaceId}
+          matter={matter}
+          runs={runs}
+          isZh={isZh}
+          documentPath={diffDocument}
+          selected={filePath}
+          onSelect={setFilePath}
+        />
+      ) : null}
+
+      {activeTab === 'timeline' ? (
+        <TimelinePane
+          workspaceId={workspaceId}
+          matterId={matter.matterId}
+          isZh={isZh}
+          i18n={i18n}
+          entries={timelineItems}
+          runs={runs}
+          error={eventsError}
+          showLiveBanner={Boolean(!effectivePresentation || effectivePresentation.phase === 'running')}
+          onOpenArtifact={handleOpenArtifact}
+          onRun={onRun}
+          onEvidence={onEvidence}
+          onQuote={onQuote}
+          hasMoreActivities={hasMoreActivities}
+          onLoadMoreActivities={onLoadMoreActivities}
+          threadError={threadError}
+          hasPendingMessage={hasPendingMessage}
+        />
+      ) : null}
+
+      {activeTab === 'details' && !isWide ? (
+        <div className="matter-dossier-pane" data-matter-details-pane>
+          {detailsContent ?? (
+            <FallbackDetailsSummary matter={matter} runs={runs} workIndex={workIndex} isZh={isZh} />
+          )}
+        </div>
+      ) : null}
+
+      {matterRevisionVisible(matter) && !hideRevision ? (
+        <MatterRevisionForm
+          workspaceId={workspaceId}
+          matterId={matter.matterId}
+          revision={matter.revision}
+          active={!terminal}
+          isZh={isZh}
+          onAccepted={onRefresh}
+        />
+      ) : null}
+    </section>
+  );
 }
 
-function DocumentPane({ workspaceId, matter, isZh, kind, reportPath, hasSpec, onOpenSpec }: {
+function FallbackDetailsSummary({
+  matter,
+  runs,
+  isZh,
+}: {
+  readonly matter: Matter;
+  readonly runs: readonly MatterRun[];
+  readonly workIndex?: BotWorkIndex;
+  readonly isZh: boolean;
+}) {
+  const criteria = typeof matter.doneMeans === 'string'
+    ? (matter.doneMeans.trim() ? [{ id: 'done', text: matter.doneMeans, status: 'open' }] : [])
+    : matter.doneMeans;
+  return (
+    <div className="matter-v2-details">
+      {criteria.length > 0 ? (
+        <section className="matter-v2-detail-sec">
+          <header className="matter-v2-detail-head">
+            <span>{isZh ? '完成标准' : 'Done means'}</span>
+            <span>{criteria.filter(c => c.status === 'met').length} / {criteria.length} {isZh ? '已验' : 'verified'}</span>
+          </header>
+          <ul className="matter-ledger-criteria matter-v2-criteria">
+            {criteria.map(item => (
+              <li key={item.id}>
+                <span className="matter-criterion-mark" data-status={item.status || 'open'}>
+                  <PeerIcon name={item.status === 'met' ? 'check' : item.status === 'waived' ? 'minus' : 'circle'} size={13} />
+                </span>
+                <span>{item.text}</span>
+                <small data-status={item.status || 'open'}>
+                  {item.status === 'met' ? (isZh ? '已验' : 'Verified') : item.status === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待验' : 'Pending')}
+                </small>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {matter.goal ? (
+        <section className="matter-v2-detail-sec">
+          <header className="matter-v2-detail-head"><span>{isZh ? '任务规格' : 'Specification'}</span></header>
+          <p className="matter-v2-spec-prose">{matter.goal}</p>
+        </section>
+      ) : null}
+      {runs.length > 0 ? (
+        <section className="matter-v2-detail-sec">
+          <header className="matter-v2-detail-head">
+            <span>{isZh ? '执行记录' : 'Execution runs'}</span>
+            <span>{isZh ? `${runs.length} 次` : `${runs.length}`}</span>
+          </header>
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+function ReportPane({
+  workspaceId,
+  matter,
+  runs,
+  presentation,
+  inlineReportSummary,
+  isZh,
+  reportPath,
+  onEvidence,
+}: {
   workspaceId: string;
   matter: Matter;
+  runs: readonly MatterRun[];
+  presentation?: MatterPresentationV1 | null;
+  inlineReportSummary?: string | null;
   isZh: boolean;
-  kind: 'report' | 'spec';
   reportPath?: string;
-  hasSpec: boolean;
-  onOpenSpec: () => void;
+  onEvidence?: OpenMatterEvidence;
 }) {
+  const fallbackRunReport = runs.find(r => Boolean(r.reportPath))?.reportPath;
   const target = reportReadTarget({
-    source: kind,
-    reportPath,
+    source: 'report',
+    reportPath: reportPath || (!matter.latestReportArtifact?.relativePath ? fallbackRunReport : undefined),
     specArtifact: matter.specArtifact,
     latestReportArtifact: matter.latestReportArtifact,
   });
   const path = 'read' in target ? target.read : '';
   const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
-  const notFound = loaded?.error ? artifactFailureCopy(loaded.error, kind, isZh) : null;
-  const empty = !path || Boolean(notFound);
-  const displayName = path ? (path.split('/').at(-1) || path) : (kind === 'spec' ? 'spec.md' : 'report.md');
+  const notFound = loaded?.error ? artifactFailureCopy(loaded.error, 'report', isZh) : null;
+  const fallbackMarkdown = (inlineReportSummary || matter.delivery?.summary || '').trim();
+  const displayText = loaded && !loaded.error && loaded.text.trim()
+    ? loaded.text
+    : (!path || notFound) && fallbackMarkdown
+      ? fallbackMarkdown
+      : '';
+  const displayName = path ? (path.split('/').at(-1) || path) : 'report.md';
+  const totalBytes = loaded?.totalBytes || matter.latestReportArtifact?.bytes || 0;
+  const overflow = matter.evidenceFacts?.overflowArtifactRef;
+  const reportTruncated = Boolean(overflow || presentation?.attentionFlags.includes('report_truncated'));
+  const [copied, setCopied] = useState(false);
 
-  if (empty) {
-    return <div className="matter-dossier-pane">
-      <div className="matter-doc-empty" role="status">
-        <div className="matter-doc-empty-badge" aria-hidden="true">
-          <PeerIcon name="fileText" size={15} />
-        </div>
-        <p className="matter-doc-empty-title">
-          {kind === 'report'
-            ? (isZh ? '尚未生成交付报告' : 'No delivery report yet')
-            : (isZh ? '暂无派单规格' : 'No specification yet')}
-        </p>
-        <p className="matter-doc-empty-sub">
-          {kind === 'report'
-            ? (isZh
-              ? <>执行完成后将自动呈现 <code>report.md</code> 结论{hasSpec ? '，当前可先查看派单规格。' : '。'}</>
-              : <>Once execution finishes, <code>report.md</code> will appear here{hasSpec ? '. You can inspect the spec meanwhile.' : '.'}</>)
-            : artifactEmptyCopy('spec', isZh)}
-        </p>
-        {kind === 'report' && hasSpec ? (
-          <button type="button" className="matter-doc-empty-cta" onClick={onOpenSpec}>
-            <span>{isZh ? '查看任务规格' : 'View task spec'}</span>
-            <PeerIcon name="chevronRight" size={11} />
-          </button>
-        ) : null}
-      </div>
-    </div>;
+  async function copyReport() {
+    if (!displayText) return;
+    try {
+      await navigator.clipboard.writeText(displayText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
   }
 
-  return <div className="matter-dossier-pane">
-    <div className="matter-doc-head">
-      <code>{displayName}</code>
-      {loaded?.totalBytes ? <span>{formatBytes(loaded.totalBytes)}</span> : null}
+  return (
+    <div className="matter-dossier-pane matter-v2-report">
+      <div className="matter-v2-report-bar">
+        <span className="matter-v2-report-meta">
+          <code>{displayName}</code>
+          {totalBytes > 0 ? <><span>·</span><span>{formatBytes(totalBytes)}</span></> : null}
+        </span>
+        <div className="matter-v2-report-tools">
+          {overflow && onEvidence ? (
+            <button
+              type="button"
+              className="matter-quiet-link"
+              onClick={() => onEvidence(overflow.path)}
+            >
+              <PeerIcon name="externalLink" size={12} />
+              <span>{isZh ? '完整溢出归档' : 'Full overflow'}</span>
+            </button>
+          ) : null}
+          {displayText ? (
+            <button
+              type="button"
+              className="matter-quiet-link"
+              onClick={() => void copyReport()}
+            >
+              <PeerIcon name={copied ? 'check' : 'copy'} size={12} />
+              <span>{copied ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy')}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {reportTruncated ? (
+        <div className="matter-v2-overflow-note" role="status">
+          <PeerIcon name="info" size={12} />
+          <span>
+            {isZh
+              ? '报告较长，已保留完整溢出归档。'
+              : 'Long report; full overflow artifact is preserved.'}
+          </span>
+        </div>
+      ) : null}
+
+      <div className="matter-report-doc" data-matter-report-doc>
+        {loaded?.error && !notFound && !displayText ? (
+          <p className="matter-diff-note" role="status">
+            {isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})
+          </p>
+        ) : displayText ? (
+          <MarkdownDocument
+            isZh={isZh}
+            content={displayText}
+            emptyLabel={isZh ? '文档为空。' : 'The document is empty.'}
+            copyLabel={isZh ? '复制' : 'Copy'}
+            copiedLabel={isZh ? '已复制' : 'Copied'}
+          />
+        ) : loaded === null && path ? (
+          <p className="matter-diff-note" role="status">{isZh ? '正在读取报告…' : 'Loading report…'}</p>
+        ) : (
+          <p className="matter-diff-note" role="status">
+            {isZh ? '本次任务尚未生成交付报告。' : 'No delivery report yet.'}
+          </p>
+        )}
+      </div>
+
+      {loaded?.truncated ? (
+        <button type="button" className="matter-text-button" onClick={() => loaded.more()}>
+          {isZh ? '继续加载剩余内容' : 'Load the rest'}
+        </button>
+      ) : null}
     </div>
-    <div className="matter-report-doc" data-matter-report-doc>
-      {loaded?.error ? <p role="status">{isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})</p>
-        : loaded ? <MarkdownDocument isZh={isZh} content={loaded.text} emptyLabel={isZh ? '文档为空。' : 'The document is empty.'}
-          copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} /> : null}
-    </div>
-    {loaded?.truncated ? <button type="button" className="matter-text-button" onClick={() => loaded.more()}>
-      {isZh ? '继续加载剩余内容' : 'Load the rest'}
-    </button> : null}
-  </div>;
+  );
 }
 
-function DiffPane({ workspaceId, matter, isZh, documentPath, selected, onSelect }: {
-  workspaceId: string; matter: Matter; isZh: boolean; documentPath: string; selected: string; onSelect: (path: string) => void;
+function DiffPane({
+  workspaceId,
+  matter,
+  runs,
+  isZh,
+  documentPath,
+  selected,
+  onSelect,
+}: {
+  workspaceId: string;
+  matter: Matter;
+  runs: readonly MatterRun[];
+  isZh: boolean;
+  documentPath: string;
+  selected: string;
+  onSelect: (path: string) => void;
 }) {
   const path = diffArtifactPath({ explicitPath: documentPath, latestDiffArtifact: matter.latestDiffArtifact }) ?? '';
   const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
   const failure = loaded?.error ? artifactFailureCopy(loaded.error, 'diff', isZh) : null;
   const parsed = loaded?.text ? parseDiffDocument(loaded.text) : null;
   const summary = matter.diffSummary;
-  const quiet = summary && summary.diffStatus !== 'ready' && summary.diffStatus !== 'ok';
-  const file = parsed?.files.find(item => item.path === selected) ?? parsed?.files[0];
+  const wf = matter.worktreeFacts;
+  const branch = runs[0]?.git?.taskBranch ?? runs[0]?.deliveryBinding?.taskBranch;
+  const dirtyCount = wf ? (wf.dirtyCount + wf.untrackedCount) : 0;
 
-  if (!path || failure || (parsed && parsed.files.length === 0)) {
-    return <div className="matter-dossier-pane">
-      <div className="matter-doc-empty" role="status">
-        <div className="matter-doc-empty-badge" aria-hidden="true">
-          <PeerIcon name="gitBranch" size={15} />
-        </div>
-        <p className="matter-doc-empty-title">{isZh ? '暂无代码改动' : 'No code changes yet'}</p>
-        <p className="matter-doc-empty-sub">
-          {isZh ? '本次执行未产生可展示的 Git 文件级 diff。' : 'This run produced no file-level Git diff to display.'}
+  // Fallback to live worktreeFacts.changedFiles if diff.json has not been snapshotted yet (e.g., dirty worktree)
+  const fallbackFiles: readonly DiffFileView[] = useMemo(() => {
+    if (parsed && parsed.files.length > 0) return parsed.files;
+    if (!wf?.changedFiles.length) return [];
+    return wf.changedFiles.map(filePath => ({
+      path: filePath,
+      status: wf.untrackedCount > 0 ? 'A' : 'M',
+    }));
+  }, [parsed, wf]);
+
+  const file = fallbackFiles.find(item => item.path === selected) ?? fallbackFiles[0];
+  const sumIns = summary?.insertions ?? 0;
+  const sumDel = summary?.deletions ?? 0;
+  const wfIns = wf?.diffStat?.insertions ?? 0;
+  const wfDel = wf?.diffStat?.deletions ?? 0;
+  const groupStats = (sumIns > 0 || sumDel > 0)
+    ? `+${sumIns} -${sumDel}`
+    : (wfIns > 0 || wfDel > 0)
+      ? `+${wfIns} -${wfDel}`
+      : '';
+
+  if ((!path || failure) && fallbackFiles.length === 0) {
+    return (
+      <div className="matter-dossier-pane">
+        <p className="matter-diff-note" role="status">
+          {isZh ? '本次执行未产生可展示的 Git 文件改动。' : 'This run produced no file-level Git diff to display.'}
         </p>
       </div>
-    </div>;
+    );
   }
 
-  return <div className="matter-dossier-pane">
-    {quiet ? <p className="matter-diff-note" role="status">{isZh ? '这次没有可展示的代码改动。' : 'This run has no code diff to show.'}</p> : null}
-    {parsed?.truncated || summary?.truncated ? <p className="matter-diff-note" role="status">{isZh ? '改动较大，已展示摘要与主要片段。' : 'The change is large. This is the summary and the main excerpts.'}</p> : null}
-    <div className="matter-diff-layout">
-      <div className="matter-diff-files" role="list">
-        {parsed?.files.map(item => <button key={item.path} type="button" role="listitem" aria-current={file?.path === item.path}
-          onClick={() => onSelect(item.path)}>
-          <span className="matter-diff-mark" data-diff-status={item.status.slice(0, 1)}>{item.status.slice(0, 1)}</span>
-          <span className="matter-diff-path">{item.path}</span>
-          <span className="matter-diff-stat" data-diff-line="add">{item.insertions === undefined ? '' : `+${item.insertions}`}</span>
-          <span className="matter-diff-stat" data-diff-line="del">{item.deletions === undefined ? '' : `-${item.deletions}`}</span>
-          <PeerIcon name="chevronRight" size={12} />
-        </button>)}
+  return (
+    <div className="matter-dossier-pane matter-v2-diff">
+      {(branch || dirtyCount > 0 || fallbackFiles.length > 0) ? (
+        <div className="matter-v2-diff-group-head">
+          <span>
+            {branch
+              ? `${branch}${dirtyCount > 0 ? (isZh ? '（未提交）' : ' (uncommitted)') : ''}`
+              : (dirtyCount > 0 ? (isZh ? '托管工作树（未提交）' : 'Managed worktree (uncommitted)') : (isZh ? '工作树改动' : 'Worktree changes'))}
+          </span>
+          <span className="matter-v2-num">
+            {isZh ? `${fallbackFiles.length} 文件` : `${fallbackFiles.length} ${fallbackFiles.length === 1 ? 'file' : 'files'}`}
+            {groupStats ? ` · ${groupStats}` : ''}
+          </span>
+        </div>
+      ) : null}
+
+      {parsed?.truncated || summary?.truncated ? (
+        <p className="matter-diff-note" role="status">
+          {isZh ? '改动较大，已展示摘要与主要片段。' : 'The change is large. Showing summary and main excerpts.'}
+        </p>
+      ) : null}
+
+      <div className="matter-diff-layout">
+        <div className="matter-diff-files" role="list">
+          {fallbackFiles.map(item => (
+            <button
+              key={item.path}
+              type="button"
+              role="listitem"
+              aria-current={file?.path === item.path}
+              onClick={() => onSelect(item.path)}
+            >
+              <span className="matter-diff-mark" data-diff-status={item.status.slice(0, 1)}>{item.status.slice(0, 1)}</span>
+              <span className="matter-diff-path">{item.path}</span>
+              <span className="matter-diff-stat" data-diff-line="add">{item.insertions === undefined ? '' : `+${item.insertions}`}</span>
+              <span className="matter-diff-stat" data-diff-line="del">{item.deletions === undefined ? '' : `-${item.deletions}`}</span>
+              <PeerIcon name="chevronRight" size={12} />
+            </button>
+          ))}
+        </div>
+        <DiffBody file={file} isZh={isZh} />
       </div>
-      <DiffBody file={file} isZh={isZh} />
     </div>
-  </div>;
+  );
 }
 
 function DiffBody({ file, isZh }: { file?: DiffFileView; isZh: boolean }) {
   if (!file) return null;
   const lines = file.patch ? diffLines(file.patch) : [];
-  return <div className="matter-diff-view" data-matter-diff-view>
-    <header><code>{file.path}</code></header>
-    {lines.length ? <pre>{lines.map((line, index) => <span key={index} data-diff-line={line.kind}>{diffLinePrefix(line.kind)}{line.text}</span>)}</pre>
-      : <p className="matter-diff-note">{isZh ? '这份摘要记录了文件状态，没有逐行片段。' : 'This summary records file status without line excerpts.'}</p>}
-  </div>;
+  return (
+    <div className="matter-diff-view" data-matter-diff-view>
+      <header><code>{file.path}</code></header>
+      {lines.length ? (
+        <pre>
+          {lines.map((line, index) => (
+            <span key={index} data-diff-line={line.kind}>
+              {diffLinePrefix(line.kind)}{line.text}
+            </span>
+          ))}
+        </pre>
+      ) : (
+        <p className="matter-diff-note">
+          {isZh ? '当前为未提交文件变更摘要，点上方查看实时现场或提交后可查看完整逐行差异。' : 'Uncommitted file summary; inspect the worktree or commit for full line-by-line diff.'}
+        </p>
+      )}
+    </div>
+  );
 }
 
 function LiveProgressBanner({ progress, isZh, onRun }: {
@@ -396,57 +662,63 @@ function LiveProgressBanner({ progress, isZh, onRun }: {
   isZh: boolean;
   onRun?: (run: MatterRun) => void;
 }) {
-  const content = <>
-    <span className="matter-live-progress-head">
-      <span className="matter-live-progress-title">
-        <PeerIcon name="loader" size={12} className="motion-spin" />
-        <span>{isZh ? '当前执行进展' : 'Live execution progress'}</span>
+  const content = (
+    <>
+      <span className="matter-live-progress-head">
+        <span className="matter-live-progress-title">
+          <PeerIcon name="loader" size={12} className="motion-spin" />
+          <span>{isZh ? '当前执行进展' : 'Live execution progress'}</span>
+        </span>
+        <span className="matter-live-progress-meta">
+          {progress.runtimeLabel ? <span className="matter-live-progress-runtime">{progress.runtimeLabel}</span> : null}
+          {onRun ? (
+            <span className="matter-live-progress-cta">
+              <span>{isZh ? '查看执行' : 'View run'}</span>
+              <PeerIcon name="chevronRight" size={12} />
+            </span>
+          ) : null}
+        </span>
       </span>
-      <span className="matter-live-progress-meta">
-        {progress.runtimeLabel ? <span className="matter-live-progress-runtime">{progress.runtimeLabel}</span> : null}
-        {onRun ? (
-          <span className="matter-live-progress-cta">
-            <span>{isZh ? '查看执行' : 'View run'}</span>
-            <PeerIcon name="chevronRight" size={12} />
+      <span className="matter-live-progress-body">
+        {progress.approval ? (
+          <span className="matter-live-progress-event" data-event-kind="approval">
+            <PeerIcon name="shieldAlert" size={12} />
+            <span>{progress.approval.label}</span>
           </span>
         ) : null}
+        {progress.tool ? (
+          <span className="matter-live-progress-event" data-event-kind="tool" data-tool-state={progress.tool.state}>
+            <PeerIcon name="terminal" size={12} />
+            <span>{progress.tool.label}</span>
+          </span>
+        ) : null}
+        {progress.preview ? (
+          <span className="matter-live-progress-preview">{progress.preview}</span>
+        ) : (!progress.approval && !progress.tool) ? (
+          <span className="matter-live-progress-preview">{progress.summary}</span>
+        ) : null}
       </span>
-    </span>
-    <span className="matter-live-progress-body">
-      {progress.approval ? (
-        <span className="matter-live-progress-event" data-event-kind="approval">
-          <PeerIcon name="shieldAlert" size={12} />
-          <span>{progress.approval.label}</span>
-        </span>
-      ) : null}
-      {progress.tool ? (
-        <span className="matter-live-progress-event" data-event-kind="tool" data-tool-state={progress.tool.state}>
-          <PeerIcon name="terminal" size={12} />
-          <span>{progress.tool.label}</span>
-        </span>
-      ) : null}
-      {progress.preview ? (
-        <span className="matter-live-progress-preview">{progress.preview}</span>
-      ) : (!progress.approval && !progress.tool) ? (
-        <span className="matter-live-progress-preview">{progress.summary}</span>
-      ) : null}
-    </span>
-  </>;
+    </>
+  );
 
   if (onRun) {
-    return <button
-      type="button"
-      className="matter-live-progress is-interactive"
-      data-matter-live-progress
-      onClick={() => onRun(progress.run)}
-    >
-      {content}
-    </button>;
+    return (
+      <button
+        type="button"
+        className="matter-live-progress is-interactive"
+        data-matter-live-progress
+        onClick={() => onRun(progress.run)}
+      >
+        {content}
+      </button>
+    );
   }
 
-  return <div className="matter-live-progress" data-matter-live-progress role="status">
-    {content}
-  </div>;
+  return (
+    <div className="matter-live-progress" data-matter-live-progress role="status">
+      {content}
+    </div>
+  );
 }
 
 function TimelinePane({
@@ -457,6 +729,7 @@ function TimelinePane({
   entries,
   runs,
   error,
+  showLiveBanner,
   onOpenArtifact,
   onRun,
   onEvidence,
@@ -473,6 +746,7 @@ function TimelinePane({
   entries: readonly FoldedTimelineEntry[];
   runs: readonly MatterRun[];
   error: string;
+  showLiveBanner: boolean;
   onOpenArtifact: (path: string) => void;
   onRun?: (run: MatterRun) => void;
   onEvidence?: OpenMatterEvidence;
@@ -482,84 +756,104 @@ function TimelinePane({
   threadError?: string | null;
   hasPendingMessage: boolean;
 }) {
-  const liveProgress = useMemo(() => buildLiveRunProgress(runs, isZh), [runs, isZh]);
+  const liveProgress = useMemo(() => (showLiveBanner ? buildLiveRunProgress(runs, isZh) : null), [runs, isZh, showLiveBanner]);
 
-  return <div className="matter-dossier-pane" data-matter-timeline>
-    {liveProgress ? <LiveProgressBanner progress={liveProgress} isZh={isZh} onRun={onRun} /> : null}
-    {error ? <p className="matter-diff-note" role="status">{isZh ? '时间线暂时读不出来。' : 'The timeline could not be read.'} ({error})</p> : null}
-    {entries.length === 0 && !error && !liveProgress ? (
-      <div className="matter-doc-empty" role="status">
-        <div className="matter-doc-empty-badge" aria-hidden="true">
-          <PeerIcon name="clock" size={15} />
-        </div>
-        <p className="matter-doc-empty-title">{isZh ? '暂无动态记录' : 'No activity yet'}</p>
-        <p className="matter-doc-empty-sub">{isZh ? '任务书开始推进后，关键进展与状态同步会显示在这里。' : 'Milestones and status updates will appear here once work starts.'}</p>
-      </div>
-    ) : entries.length > 0 ? (
-      <ol className="matter-ledger-feed matter-timeline-list">
-        {entries.map(entry => {
-          const payload = entry.activity?.payload ?? entry.event?.payload ?? {};
-          const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
-          const run = runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
-          const task = run && typeof target.planId === 'string'
-            ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch }
-            : matterEvidenceTask(run);
-          const settledRun = entry.kind === 'run_settled' ? settledTraceRun(run, target) : undefined;
-          const foldNote = foldedStatusUpdatesLabel(entry.foldedCount, isZh);
+  return (
+    <div className="matter-dossier-pane" data-matter-timeline>
+      {liveProgress ? <LiveProgressBanner progress={liveProgress} isZh={isZh} onRun={onRun} /> : null}
+      {error ? (
+        <p className="matter-diff-note" role="status">
+          {isZh ? '时间线暂时读不出来。' : 'The timeline could not be read.'} ({error})
+        </p>
+      ) : null}
+      {entries.length === 0 && !error && !liveProgress ? (
+        <p className="matter-diff-note" role="status">
+          {isZh ? '暂无动态记录，任务推进后关键里程碑会显示在这里。' : 'No activity yet. Milestones will appear here as work progresses.'}
+        </p>
+      ) : entries.length > 0 ? (
+        <ol className="matter-ledger-feed matter-timeline-list">
+          {entries.map(entry => {
+            const payload = entry.activity?.payload ?? entry.event?.payload ?? {};
+            const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
+            const run = runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
+            const task = run && typeof target.planId === 'string'
+              ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch }
+              : matterEvidenceTask(run);
+            const settledRun = entry.kind === 'run_settled' ? settledTraceRun(run, target) : undefined;
+            const foldNote = foldedStatusUpdatesLabel(entry.foldedCount, isZh);
 
-          return <li key={entry.id} tabIndex={-1} data-matter-reply={typeof payload.messageId === 'string' ? payload.messageId : undefined} data-tone={entry.tone} data-matter-seq={entry.activity?.seq ?? entry.seq}>
-            <div className="matter-tl-head">
-              <span className="matter-tl-heading">
-                <span className="matter-tl-title">{entry.title}</span>
-                {entry.actor ? <span className="matter-tl-actor">· {entry.actor}</span> : null}
-              </span>
-              <span className="matter-tl-time"><MatterTime value={entry.createdAt} isZh={isZh} /></span>
-            </div>
-            {entry.body ? <p className="matter-tl-body">{entry.body}</p> : null}
-            {foldNote ? <span className="matter-tl-fold-note" data-folded-count={entry.foldedCount}>{foldNote}</span> : null}
-            {entry.mustFix.length > 0 ? <ul className="matter-tl-fixes">{entry.mustFix.map(item => <li key={item}>{item}</li>)}</ul> : null}
-            {entry.artifactPath ? <button type="button" className="matter-report-chip" onClick={() => onOpenArtifact(entry.artifactPath!)}>
-              <PeerIcon name="fileText" size={12} />
-              <span className="matter-report-chip-name">{entry.artifactPath.split('/').at(-1)}</span>
-            </button> : null}
-            {i18n && onEvidence ? (
-              entry.kind === 'run_settled' ? (
-                <MatterSettledEvidence
-                  i18n={i18n}
-                  owner={entry.title}
-                  refs={entry.evidenceRefs}
-                  traceLabel={i18n.t('projectAgent.matter.viewExecutionTrace')}
-                  onTrace={settledRun && onRun ? () => onRun(settledRun) : undefined}
-                  onOpen={ref => onEvidence(ref, entry.turnId, task)}
-                  context={{ workspaceId, matterId, turnId: entry.turnId, task }}
-                />
-              ) : entry.evidenceRefs.length > 0 ? (
-                <MatterEvidence
-                  i18n={i18n}
-                  owner={entry.title}
-                  refs={entry.evidenceRefs}
-                  onOpen={ref => onEvidence(ref, entry.turnId, task)}
-                  context={{ workspaceId, matterId, turnId: entry.turnId, task }}
-                />
-              ) : null
-            ) : null}
-            {entry.activity?.body && onQuote ? (
-              <button type="button" className="matter-text-button" onClick={() => onQuote(entry.activity!)}>
-                {isZh ? '引用' : 'Quote'}
-              </button>
-            ) : null}
-          </li>;
-        })}
-      </ol>
-    ) : null}
-    {hasMoreActivities && onLoadMoreActivities ? (
-      <button className="matter-text-button" type="button" onClick={onLoadMoreActivities}>
-        {isZh ? '加载更多进展' : 'Load more milestones'}
-      </button>
-    ) : null}
-    {threadError ? <p className="matter-diff-note" role="status">{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({threadError})</p> : null}
-    {hasPendingMessage && i18n ? <p className="matter-diff-note" role="status">{i18n.t('projectAgent.chat.receivedWaiting')}</p> : null}
-  </div>;
+            return (
+              <li
+                key={entry.id}
+                tabIndex={-1}
+                data-matter-reply={typeof payload.messageId === 'string' ? payload.messageId : undefined}
+                data-tone={entry.tone}
+                data-matter-seq={entry.activity?.seq ?? entry.seq}
+              >
+                <div className="matter-tl-head">
+                  <span className="matter-tl-heading">
+                    <span className="matter-tl-title">{entry.title}</span>
+                    {entry.actor ? <span className="matter-tl-actor">· {entry.actor}</span> : null}
+                  </span>
+                  <span className="matter-tl-time"><MatterTime value={entry.createdAt} isZh={isZh} /></span>
+                </div>
+                {entry.body ? <p className="matter-tl-body">{entry.body}</p> : null}
+                {foldNote ? <span className="matter-tl-fold-note" data-folded-count={entry.foldedCount}>{foldNote}</span> : null}
+                {entry.mustFix.length > 0 ? (
+                  <ul className="matter-tl-fixes">{entry.mustFix.map(item => <li key={item}>{item}</li>)}</ul>
+                ) : null}
+                {entry.artifactPath ? (
+                  <button type="button" className="matter-report-chip" onClick={() => onOpenArtifact(entry.artifactPath!)}>
+                    <PeerIcon name="fileText" size={12} />
+                    <span className="matter-report-chip-name">{entry.artifactPath.split('/').at(-1)}</span>
+                  </button>
+                ) : null}
+                {i18n && onEvidence ? (
+                  entry.kind === 'run_settled' ? (
+                    <MatterSettledEvidence
+                      i18n={i18n}
+                      owner={entry.title}
+                      refs={entry.evidenceRefs}
+                      traceLabel={i18n.t('projectAgent.matter.viewExecutionTrace')}
+                      onTrace={settledRun && onRun ? () => onRun(settledRun) : undefined}
+                      onOpen={ref => onEvidence(ref, entry.turnId, task)}
+                      context={{ workspaceId, matterId, turnId: entry.turnId, task }}
+                    />
+                  ) : entry.evidenceRefs.length > 0 ? (
+                    <MatterEvidence
+                      i18n={i18n}
+                      owner={entry.title}
+                      refs={entry.evidenceRefs}
+                      onOpen={ref => onEvidence(ref, entry.turnId, task)}
+                      context={{ workspaceId, matterId, turnId: entry.turnId, task }}
+                    />
+                  ) : null
+                ) : null}
+                {entry.activity?.body && onQuote ? (
+                  <button type="button" className="matter-text-button" onClick={() => onQuote(entry.activity!)}>
+                    {isZh ? '引用' : 'Quote'}
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+      {hasMoreActivities && onLoadMoreActivities ? (
+        <button className="matter-text-button" type="button" onClick={onLoadMoreActivities}>
+          {isZh ? '加载更多进展' : 'Load more milestones'}
+        </button>
+      ) : null}
+      {threadError ? (
+        <p className="matter-diff-note" role="status">
+          {isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({threadError})
+        </p>
+      ) : null}
+      {hasPendingMessage && i18n ? (
+        <p className="matter-diff-note" role="status">{i18n.t('projectAgent.chat.receivedWaiting')}</p>
+      ) : null}
+    </div>
+  );
 }
 
 export function MatterRevisionForm({ workspaceId, matterId, revision, active, isZh, onAccepted }: {
@@ -607,33 +901,53 @@ export function MatterRevisionForm({ workspaceId, matterId, revision, active, is
       setBusy(false);
     }
   }
-  return <form className="matter-revision" data-matter-native-actions onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <button type="button" className="matter-text-button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      {isZh ? '同帖追改' : 'Request a revision'}
-    </button>
-    {open ? <div className="matter-revision-drawer">
-      <textarea aria-label={isZh ? '追改说明' : 'Revision note'} value={body} maxLength={8000}
-        placeholder={isZh ? '说明要改什么' : 'Describe what should change'}
-        onChange={event => setBody(event.target.value)} />
-      <div className="matter-revision-fix">
-        <input aria-label={isZh ? '必须改的一项' : 'Required fix'} value={fix} maxLength={240}
-          onChange={event => setFix(event.target.value)} />
-        <button type="button" className="matter-text-button" onClick={() => {
-          const item = fix.trim();
-          if (!item) return;
-          setFixes(current => [...current, item]);
-          setFix('');
-        }}>{isZh ? '添加检查项' : 'Add a check'}</button>
-      </div>
-      {fixes.length ? <ul>{fixes.map(item => <li key={item}>{item}</li>)}</ul> : null}
-      <button type="submit" className="matter-solid" disabled={busy || !body.trim()}>{isZh ? '发送追改' : 'Send revision'}</button>
-    </div> : null}
-    {note ? <p role="status">{note}</p> : null}
-  </form>;
+  return (
+    <form className="matter-revision" data-matter-native-actions onSubmit={event => { event.preventDefault(); void submit(); }}>
+      <button type="button" className="matter-text-button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        {isZh ? '同帖追改' : 'Request a revision'}
+      </button>
+      {open ? (
+        <div className="matter-revision-drawer">
+          <textarea
+            aria-label={isZh ? '追改说明' : 'Revision note'}
+            value={body}
+            maxLength={8000}
+            placeholder={isZh ? '说明要改什么' : 'Describe what should change'}
+            onChange={event => setBody(event.target.value)}
+          />
+          <div className="matter-revision-fix">
+            <input
+              aria-label={isZh ? '必须改的一项' : 'Required fix'}
+              value={fix}
+              maxLength={240}
+              onChange={event => setFix(event.target.value)}
+            />
+            <button
+              type="button"
+              className="matter-text-button"
+              onClick={() => {
+                const item = fix.trim();
+                if (!item) return;
+                setFixes(current => [...current, item]);
+                setFix('');
+              }}
+            >
+              {isZh ? '添加检查项' : 'Add a check'}
+            </button>
+          </div>
+          {fixes.length ? <ul>{fixes.map(item => <li key={item}>{item}</li>)}</ul> : null}
+          <button type="submit" className="matter-solid" disabled={busy || !body.trim()}>
+            {isZh ? '发送追改' : 'Send revision'}
+          </button>
+        </div>
+      ) : null}
+      {note ? <p role="status">{note}</p> : null}
+    </form>
+  );
 }
 
 function useArtifact(workspaceId: string, matterId: string, relativePath: string, token: number | undefined, enabled: boolean) {
-  const [value, setValue] = useState<ArtifactText & { error?: string; more: () => void } | null>(null);
+  const [value, setValue] = useState<(ArtifactText & { error?: string; more: () => void }) | null>(null);
   const budget = useRef(256 * 1024);
   useEffect(() => {
     if (!enabled || !relativePath) {
@@ -648,8 +962,17 @@ function useArtifact(workspaceId: string, matterId: string, relativePath: string
       }), limit).then(text => {
         if (live) setValue({ ...text, more: () => { budget.current += 256 * 1024; load(budget.current); } });
       }).catch(error => {
-        if (live) setValue({ relativePath, text: '', totalBytes: 0, sha256: null, truncated: false,
-          error: error instanceof Error ? error.message : 'MATTER_UNAVAILABLE', more: () => {} });
+        if (live) {
+          setValue({
+            relativePath,
+            text: '',
+            totalBytes: 0,
+            sha256: null,
+            truncated: false,
+            error: error instanceof Error ? error.message : 'MATTER_UNAVAILABLE',
+            more: () => {},
+          });
+        }
       });
     };
     load(budget.current);
