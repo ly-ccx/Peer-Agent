@@ -1,4 +1,5 @@
-import { MEMORY_TOOL_SPECS, projectToolDescription } from '../host-runtime/index.mjs';
+import { MEMORY_TOOL_SPECS } from '../host-runtime/project-agent/tool-specs.mjs';
+import { projectToolDescription } from '../host-runtime/project-agent/tool-prompts.generated.mjs';
 
 const MEMORY_RUNTIME = Object.freeze({
   adapter: 'runtime-gateway.local-memory-provider',

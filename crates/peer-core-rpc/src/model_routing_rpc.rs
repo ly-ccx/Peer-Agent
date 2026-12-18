@@ -723,6 +723,7 @@ struct CatalogModel {
     vision: bool,
     structured: bool,
     context_tokens: u64,
+    local: bool,
     supports_worker: bool,
     supports_direct: bool,
     reasoning_effort: Option<String>,
@@ -789,6 +790,7 @@ fn build_catalog(providers: &[Value], runtimes: &[Value]) -> Vec<CatalogModel> {
             vision: p.get("supportsVision") == Some(&Value::Bool(true)),
             structured: p.get("supportsStructured") != Some(&Value::Bool(false)),
             context_tokens: context,
+            local: p.get("local") == Some(&Value::Bool(true)),
             supports_worker: true,
             supports_direct: true,
             reasoning_effort: default_eff,
@@ -822,6 +824,7 @@ fn build_catalog(providers: &[Value], runtimes: &[Value]) -> Vec<CatalogModel> {
                     vision: m.get("supportsVision") == Some(&Value::Bool(true)),
                     structured: false,
                     context_tokens: UNKNOWN_CONTEXT_TOKENS,
+                    local: false,
                     supports_worker,
                     supports_direct,
                     reasoning_effort: m
@@ -1941,4 +1944,492 @@ pub(crate) async fn handle_preview(ctx: &ServerContext) -> Result<Value, RpcErro
     }
     described["resolutions"] = Value::Array(resolutions);
     Ok(described)
+}
+
+// ---------------------------------------------------------------------------
+// Project-Bot model views & profile policy validation (ADR 165 Wave 2B)
+// Replaces apps/desktop/electron/main/project-agent/model-controls.mjs &
+// profile-policy.mjs provider checks.
+// ---------------------------------------------------------------------------
+
+const PROJECT_BOT_VIEW_ROLES: [&str; 8] = [
+    "project_agent",
+    "session_worker",
+    "verifier",
+    "explorer",
+    "visual_verifier",
+    "memory_curator",
+    "objective_probe",
+    "compactor",
+];
+
+fn in_project_scope(model: &CatalogModel, project_policy: Option<&Value>) -> bool {
+    let Some(scope) = project_policy
+        .and_then(|p| p.get("scope"))
+        .and_then(Value::as_object)
+    else {
+        return true;
+    };
+    if scope.get("localOnly") == Some(&Value::Bool(true)) && !model.local {
+        return false;
+    }
+    if let Some(ids) = scope.get("modelProviderIds").and_then(Value::as_array)
+        && !ids.is_empty()
+        && !ids
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|id| id == model.model_provider_id)
+    {
+        return false;
+    }
+    if let Some(families) = scope.get("families").and_then(Value::as_array)
+        && !families.is_empty()
+        && !families
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|fam| fam.eq_ignore_ascii_case(&model.family))
+    {
+        return false;
+    }
+    true
+}
+
+fn missing_text_for_project(
+    role: &str,
+    reason: &str,
+    project_policy: Option<&Value>,
+    providers: &[Value],
+) -> String {
+    if role == "visual_verifier" && reason != "auto_pool" {
+        let local_only = project_policy
+            .and_then(|p| p.get("scope"))
+            .and_then(|s| s.get("localOnly"))
+            == Some(&Value::Bool(true));
+        if reason == "scope" && !local_only {
+            return "本项目的模型范围里没有能看图的模型".to_owned();
+        }
+        let has_vision = providers.iter().any(|p| {
+            p.get("supportsVision") == Some(&Value::Bool(true))
+                && (!local_only || p.get("local") == Some(&Value::Bool(true)))
+        });
+        if !has_vision {
+            return if local_only {
+                "本项目只允许本地模型，但没有能看图的本地模型".to_owned()
+            } else {
+                "没有能看图的模型".to_owned()
+            };
+        }
+    }
+    missing_text(role, reason)
+}
+
+fn resolve_project_role_route(
+    role: &str,
+    providers: &[Value],
+    stored_routing: Option<&Value>,
+    project_policy: Option<&Value>,
+    worker_model: Option<&WorkerInfo>,
+) -> Value {
+    let routing = resolve_stored_model_routing(stored_routing, providers);
+    let catalog = build_catalog(providers, &[]);
+    let needs = role_needs(role);
+
+    let mut layers: Vec<(&str, &Value)> = Vec::new();
+    if let Some(override_setting) = project_policy
+        .and_then(|p| p.get("overrides"))
+        .and_then(|o| o.get(role))
+        .filter(|v| v.is_object())
+    {
+        layers.push(("project", override_setting));
+    }
+    if let Some(global_setting) = routing
+        .get("roles")
+        .and_then(|r| r.get(role))
+        .filter(|v| v.is_object())
+    {
+        layers.push(("global", global_setting));
+    }
+
+    let prefer_different = role == "verifier"
+        && routing.get("verifierPreferDifferentFamily") == Some(&Value::Bool(true));
+
+    for (layer_source, setting) in layers {
+        let mode = setting.get("mode").and_then(Value::as_str).unwrap_or("");
+        let tier_binding = if mode == "tier" {
+            setting
+                .get("tier")
+                .and_then(Value::as_str)
+                .and_then(|t| routing.get("tiers").and_then(|m| m.get(t)))
+        } else {
+            None
+        };
+        let ids: Vec<String> = match mode {
+            "fixed" => {
+                let id = text(setting.get("modelProviderId"));
+                if id.is_empty() { Vec::new() } else { vec![id] }
+            }
+            "auto" => setting
+                .get("pool")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| text(Some(v)))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "tier" => {
+                if let Some(b) = tier_binding {
+                    let mut v = Vec::new();
+                    let p = text(b.get("primary"));
+                    if !p.is_empty() {
+                        v.push(p);
+                    }
+                    if let Some(fbs) = b.get("fallbacks").and_then(Value::as_array) {
+                        for fb in fbs {
+                            let s = text(Some(fb));
+                            if !s.is_empty() {
+                                v.push(s);
+                            }
+                        }
+                    }
+                    v
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let mut eligible: Vec<&CatalogModel> = Vec::new();
+        let mut scope_reject = false;
+        let mut cap_reject = false;
+        for id in &ids {
+            if let Some(model) = catalog
+                .iter()
+                .find(|m| m.runtime_id == PEER_ROUTING_RUNTIME && m.model_provider_id == *id)
+            {
+                if !in_project_scope(model, project_policy) {
+                    scope_reject = true;
+                    continue;
+                }
+                if !meets_capability(model, needs) {
+                    cap_reject = true;
+                    continue;
+                }
+                eligible.push(model);
+            }
+        }
+        if eligible.is_empty() {
+            let reason = if scope_reject && !cap_reject {
+                "scope"
+            } else if cap_reject {
+                "capability"
+            } else {
+                "empty"
+            };
+            return json!({
+                "ok": false,
+                "reason": reason,
+                "missing": missing_text_for_project(role, reason, project_policy, providers),
+            });
+        }
+        if prefer_different {
+            eligible.sort_by_key(|m| {
+                if cross_source(m, worker_model) == Some("same") {
+                    1
+                } else {
+                    0
+                }
+            });
+        }
+        let chosen = eligible[0];
+        let tier_eff = tier_binding.and_then(|b| {
+            b.get("primaryTarget")
+                .and_then(|pt| pt.get("reasoningEffort"))
+                .or_else(|| b.get("reasoningEffort"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let req_eff = match setting.get("reasoningEffort") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => tier_eff,
+        };
+        let fast_mode = setting
+            .get("fastMode")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                tier_binding.and_then(|b| {
+                    b.get("primaryTarget")
+                        .and_then(|pt| pt.get("fastMode"))
+                        .or_else(|| b.get("fastMode"))
+                        .and_then(Value::as_bool)
+                })
+            })
+            .unwrap_or(false);
+        if let Some(ref eff) = req_eff
+            && !chosen.reasoning_effort_levels.iter().any(|l| l == eff)
+        {
+            return json!({
+                "ok": false,
+                "reason": "reasoning",
+                "missing": missing_text_for_project(role, "reasoning", project_policy, providers),
+            });
+        }
+        if fast_mode && !chosen.supports_fast_mode {
+            return json!({
+                "ok": false,
+                "reason": "fast_mode",
+                "missing": missing_text_for_project(role, "fast_mode", project_policy, providers),
+            });
+        }
+        let mut selection = json!({
+            "providerId": chosen.provider_id,
+            "runtimeId": chosen.runtime_id,
+            "modelId": chosen.model_id,
+            "modelProviderId": chosen.model_provider_id,
+            "family": chosen.family,
+            "fastMode": fast_mode,
+        });
+        if let Some(eff) = req_eff.or_else(|| chosen.reasoning_effort.clone()) {
+            selection["reasoningEffort"] = Value::String(eff);
+        }
+        let source = if mode == "auto" { "auto" } else { layer_source };
+        let mut res = json!({
+            "ok": true,
+            "selection": selection,
+            "source": source,
+        });
+        if role == "verifier" {
+            res["sameFamilyAsWorker"] = json!(same_family(chosen, worker_model));
+        }
+        return res;
+    }
+
+    json!({
+        "ok": false,
+        "reason": "empty",
+        "missing": missing_text_for_project(role, "empty", project_policy, providers),
+    })
+}
+
+/// Computes `modelOptions` and `modelViews` for `project.bot.get` in exact parity
+/// with `apps/desktop/electron/main/project-agent/model-controls.mjs`.
+pub(crate) fn project_bot_model_controls(
+    ctx: &ServerContext,
+    project_policy: Option<&Value>,
+) -> (Vec<Value>, Value) {
+    let raw_providers =
+        peer_runtime::model_config::crud::list_providers(&ctx.config.data_home).unwrap_or_default();
+    let providers: Vec<Value> = raw_providers
+        .into_iter()
+        .filter(|m| m.get("enabled") != Some(&Value::Bool(false)))
+        .collect();
+    let model_options: Vec<Value> = providers
+        .iter()
+        .filter_map(project_routing_menu_option)
+        .collect();
+    let settings = read_settings(&ctx.config.data_home).unwrap_or_else(|_| json!({}));
+    let stored_routing = settings.get("modelRouting");
+
+    let worker_res = resolve_project_role_route(
+        "session_worker",
+        &providers,
+        stored_routing,
+        project_policy,
+        None,
+    );
+    let worker_info = if worker_res["ok"] == true {
+        let mp = worker_res["selection"]["modelProviderId"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let prov = providers
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(mp.as_str()));
+        prov.map(|p| WorkerInfo {
+            runtime_id: PEER_ROUTING_RUNTIME.to_owned(),
+            family: provider_family(p),
+            provider_id: {
+                let g = text(p.get("groupId"));
+                if g.is_empty() { mp.clone() } else { g }
+            },
+            model_provider_id: mp,
+        })
+    } else {
+        None
+    };
+
+    let mut views = Map::new();
+    for role in PROJECT_BOT_VIEW_ROLES {
+        let resolution = resolve_project_role_route(
+            role,
+            &providers,
+            stored_routing,
+            project_policy,
+            worker_info.as_ref(),
+        );
+        let mut eligible_ids = Vec::new();
+        for p in &providers {
+            let pid = text(p.get("id"));
+            if pid.is_empty() {
+                continue;
+            }
+            let mut trial_policy = project_policy
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut trial_overrides = trial_policy
+                .get("overrides")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            trial_overrides.insert(
+                role.to_owned(),
+                json!({ "mode": "fixed", "modelProviderId": pid }),
+            );
+            trial_policy.insert("overrides".to_owned(), Value::Object(trial_overrides));
+            let trial = resolve_project_role_route(
+                role,
+                &providers,
+                stored_routing,
+                Some(&Value::Object(trial_policy)),
+                worker_info.as_ref(),
+            );
+            if trial["ok"] == true {
+                eligible_ids.push(Value::String(pid));
+            }
+        }
+        views.insert(
+            role.to_owned(),
+            json!({
+                "resolution": resolution,
+                "eligibleModelIds": eligible_ids,
+            }),
+        );
+    }
+    (model_options, Value::Object(views))
+}
+
+/// Validates a project `modelPolicy` patch against currently configured providers
+/// (matching `apps/desktop/electron/main/project-agent/profile-policy.mjs`).
+/// Unchanged slots retain tolerance for stale model IDs so users can edit other fields.
+pub(crate) fn validate_profile_model_policy_against_providers(
+    data_home: &Path,
+    policy: &Value,
+    current_policy: Option<&Value>,
+) -> Result<(), &'static str> {
+    if policy.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = policy.as_object() else {
+        return Err("INVALID_MODEL_POLICY");
+    };
+    let raw_providers =
+        peer_runtime::model_config::crud::list_providers(data_home).unwrap_or_default();
+    let enabled_providers: Vec<&Value> = raw_providers
+        .iter()
+        .filter(|m| m.get("enabled") != Some(&Value::Bool(false)))
+        .collect();
+    let allowed_ids: HashSet<String> = enabled_providers
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let same_json = |a: Option<&Value>, b: Option<&Value>| match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    };
+
+    if let Some(scope) = obj.get("scope").and_then(Value::as_object)
+        && let Some(ids_val) = scope.get("modelProviderIds")
+    {
+        let Some(arr) = ids_val.as_array() else {
+            return Err("INVALID_MODEL_POLICY");
+        };
+        let current_ids = current_policy
+            .and_then(|p| p.get("scope"))
+            .and_then(|s| s.get("modelProviderIds"));
+        let unchanged = same_json(Some(ids_val), current_ids);
+        if !unchanged
+            && !allowed_ids.is_empty()
+            && arr
+                .iter()
+                .any(|v| v.as_str().is_none_or(|id| !allowed_ids.contains(id)))
+        {
+            return Err("INVALID_MODEL_POLICY");
+        }
+    }
+
+    if let Some(overrides) = obj.get("overrides").and_then(Value::as_object) {
+        for (role, setting_val) in overrides {
+            let Some(setting) = setting_val.as_object() else {
+                return Err("INVALID_MODEL_POLICY");
+            };
+            let current_setting = current_policy
+                .and_then(|p| p.get("overrides"))
+                .and_then(|o| o.get(role));
+            let unchanged = same_json(Some(setting_val), current_setting);
+            let mode = setting.get("mode").and_then(Value::as_str).unwrap_or("");
+            if !unchanged && !allowed_ids.is_empty() {
+                match mode {
+                    "fixed" => {
+                        let pid = setting
+                            .get("modelProviderId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !allowed_ids.contains(pid) {
+                            return Err("INVALID_MODEL_POLICY");
+                        }
+                    }
+                    "auto" => {
+                        let valid_pool =
+                            setting
+                                .get("pool")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| {
+                                    !arr.is_empty()
+                                        && arr.iter().all(|v| {
+                                            v.as_str().is_some_and(|id| allowed_ids.contains(id))
+                                        })
+                                });
+                        if !valid_pool {
+                            return Err("INVALID_MODEL_POLICY");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !unchanged && mode == "fixed" {
+                let pid = setting
+                    .get("modelProviderId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let chosen = enabled_providers
+                    .iter()
+                    .copied()
+                    .find(|m| m.get("id").and_then(Value::as_str) == Some(pid));
+                if let Some(eff) = setting
+                    .get("reasoningEffort")
+                    .filter(|v| !v.is_null())
+                    .and_then(Value::as_str)
+                    && let Some(model) = chosen
+                {
+                    let levels = model_reasoning_levels(model);
+                    if !levels.iter().any(|l| l == eff) {
+                        return Err("INVALID_REASONING_EFFORT");
+                    }
+                }
+                if setting.get("fastMode") == Some(&Value::Bool(true))
+                    && let Some(model) = chosen
+                    && !model_supports_fast_mode(model)
+                {
+                    return Err("INVALID_FAST_MODE");
+                }
+            }
+        }
+    }
+    Ok(())
 }

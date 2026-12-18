@@ -25,10 +25,8 @@
  *     expiry fails closed (remote reads are refused) until the next reconnect.
  */
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as nodeSign } from 'node:crypto';
-import {
-  createRemoteBindingStore,
-  startRemoteDeviceConnector,
-} from '../host-runtime/index.mjs';
+import { createRemoteBindingStore } from '../host-runtime/remote-binding-store.mjs';
+import { startRemoteDeviceConnector } from '../host-runtime/remote-device-connector.mjs';
 
 const REMOTE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 function isRemoteWorkspaceId(value) {
@@ -38,7 +36,7 @@ import { createRemoteGoalReader } from './remote-goal-read.mjs';
 import { createRemoteIdentityStore } from './remote-identity-keychain.mjs';
 import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
-import {createRemoteReceiptStore} from '../host-runtime/index.mjs';
+import { createRemoteReceiptStore } from '../host-runtime/remote-receipt-store.mjs';
 import {createRemoteProjectAccess} from './remote-project-access.mjs';
 import {normalizeRemoteSettings} from './remote-access-controller.mjs';
 

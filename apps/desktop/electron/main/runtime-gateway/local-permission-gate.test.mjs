@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { createApprovalStore, digestApprovalArgs } from '../host-runtime/index.mjs';
+import { createApprovalStore, digestApprovalArgs } from '../host-runtime/project-agent/approval-store.mjs';
 
 import { createChatPermissionGate, createOneTimeApprovalBook } from './local-permission-gate.mjs';
 

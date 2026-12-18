@@ -2,7 +2,7 @@ import type { ModelRoutingPreview, ModelRoutingView } from '@peer-agent/protocol
 import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
 import type { RuntimeInstallProgress, RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
-import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
+import type { RuntimeSdkEvent } from '@peer-agent/protocol';
 import type {
   CapabilityManifest,
   CoordinationLogPage,

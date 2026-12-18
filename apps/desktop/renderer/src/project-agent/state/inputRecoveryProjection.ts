@@ -1,4 +1,4 @@
-import type { InputRecoveryView } from '@peer-agent/runtime-core';
+import type { InputRecoveryView } from './projectInputRecovery.ts';
 
 /** Stable snapshots let each surface react only to the input facts it displays. */
 export function createInputRecoveryProjection<Key extends keyof InputRecoveryView>(

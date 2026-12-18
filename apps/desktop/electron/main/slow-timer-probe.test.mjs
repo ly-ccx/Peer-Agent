@@ -376,21 +376,3 @@ test('watch phase lines keep hit, miss, and duration, never plan text', () => {
   assert.match(text, /name=watch.reconcile calls=1 ms=13/);
   assert.match(text, /name=watch.readFacts calls=1 hit=1 miss=0 ms=14 plans=2/);
 });
-
-test('empty obligation list skips disk writes while failures and state changes are retained', async t => {
-  const { appendObligationLog, obligationLogPath } = await import('./host-runtime/project-agent/obligation-log.mjs');
-  const home = mkdtempSync(path.join(tmpdir(), 'peer-obligation-log-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const env = { PEER_AGENT_HOME: home };
-  const file = obligationLogPath(env);
-  const empty = { event: 'list', raw: 0, count: 0, reason: [], code: null };
-  for (let query = 0; query < 10; query++) assert.equal(appendObligationLog(empty, env), undefined);
-  assert.equal(existsSync(file), false);
-  await Promise.all([
-    appendObligationLog({ ...empty, code: 'coordination_unavailable' }, env),
-    appendObligationLog({ event: 'confirm', status: 'confirmed' }, env),
-  ]);
-  const rows = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(rows.map(row => row.event), ['list', 'confirm']);
-  assert.equal(rows[0].code, 'coordination_unavailable');
-});

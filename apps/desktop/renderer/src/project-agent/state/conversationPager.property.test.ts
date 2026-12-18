@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fc from 'fast-check';
 import { emptyInputDraft, type ProjectInputRecoveryPort } from '@peer-agent/protocol';
-import { createProjectInputRecovery } from '@peer-agent/runtime-core';
+import { createProjectInputRecovery } from './projectInputRecovery.ts';
 import { propertyOptions } from '../../../../scripts/test-support/property-options.ts';
 import { createConversationPager } from './conversationPager.ts';
 

@@ -744,8 +744,17 @@ pub fn handle_bot_write_input_draft(
     else {
         return Ok(ok_fail("NOT_FOUND"));
     };
-    match input_draft_store(ctx, &params_val, workspace)
-        .and_then(|store| store.write_strict(&params_val))
+    let workspace_owned = workspace.to_owned();
+    let hydrated_params = match crate::project_attachments_rpc::hydrate_draft_write_uploads(
+        ctx,
+        &workspace_owned,
+        params_val,
+    ) {
+        Ok(p) => p,
+        Err(code) => return Ok(ok_fail(code)),
+    };
+    match input_draft_store(ctx, &hydrated_params, &workspace_owned)
+        .and_then(|store| store.write_strict(&hydrated_params))
     {
         Ok(revision) => Ok(json!({ "ok": true, "revision": revision })),
         Err(err) => Ok(ok_fail(err.code)),

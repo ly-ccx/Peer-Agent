@@ -1,10 +1,11 @@
 import { isUiSenderReady } from '../main-window-recovery.mjs';
 import { createPendingPermissionWait } from './pending-permission-wait.mjs';
-import { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
-export { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
+import { createOneTimeApprovalBook } from '../host-runtime/project-agent/one-time-approval.mjs';
+export { createOneTimeApprovalBook } from '../host-runtime/project-agent/one-time-approval.mjs';
 import { evaluateObjectiveProbeCall } from './objective-probe-gate.mjs';
 import { randomUUID } from 'node:crypto';
-import { digestApprovalArgs, createImageReadAuthority, permissionOperationKey } from '../host-runtime/index.mjs';
+import { digestApprovalArgs } from '../host-runtime/project-agent/approval-store.mjs';
+import { createImageReadAuthority, permissionOperationKey } from '../host-runtime/project-agent/permission-inheritance.mjs';
 import { SHARED_LOCAL_TOOL_CONTRACTS } from '@peer-agent/runtime-core';
 
 export const sharedOneTimeApprovals = createOneTimeApprovalBook();

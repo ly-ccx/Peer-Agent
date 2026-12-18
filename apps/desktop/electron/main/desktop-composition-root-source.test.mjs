@@ -51,7 +51,6 @@ test('stateful Desktop owners are admitted to deterministic cleanup', () => {
     "name: 'local-tool-host-events'",
     "name: 'desktop-ipc'",
     "name: 'desktop-affordances'",
-    "name: 'conversation-change-subscription'",
     "name: 'goal-plan-change-subscription'",
     "name: 'mcp-oauth-sessions'",
     "name: 'catalog-ipc-main'",

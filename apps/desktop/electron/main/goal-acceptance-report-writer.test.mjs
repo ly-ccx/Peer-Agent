@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createGoalPlanStore } from './host-runtime/index.mjs';
+import { createGoalPlanStore } from './host-runtime/goal-plan-store.mjs';
 import { createGoalAcceptanceReportWriter } from './goal-acceptance-report-writer.mjs';
 
 function tempDir(prefix) {

@@ -1,1 +1,1 @@
-export { inspectSourceCheckout, commitSourceCheckout, stashSourceCheckout, resolveHandoffConflicts, previewHandoffMerge, cleanupHandoffPreview, triageTaskLine, createGoalDeliveryHandoff } from './host-runtime/index.mjs';
+export { inspectSourceCheckout, commitSourceCheckout, stashSourceCheckout, resolveHandoffConflicts, previewHandoffMerge, cleanupHandoffPreview, triageTaskLine, createGoalDeliveryHandoff } from './host-runtime/project-agent/goal-delivery-handoff.mjs';

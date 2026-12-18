@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync, readdirSyn
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { createGoalPlanStore } from '../host-runtime/index.mjs';
+import { createGoalPlanStore } from '../host-runtime/goal-plan-store.mjs';
 import { evaluateUiDelivery } from '@peer-agent/protocol';
 import { createLocalDesktopPreviewProvider } from './local-desktop-preview-provider.mjs';
 import { createDesktopPreviewArtifactStore } from './desktop-preview-artifacts.mjs';

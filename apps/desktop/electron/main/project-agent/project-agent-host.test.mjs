@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createConversationStore } from '../../../../../packages/conversation-store/src/index.mjs';
-import { createGoalPlanStore } from '../host-runtime/index.mjs';
+import { createGoalPlanStore } from '../host-runtime/goal-plan-store.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from '../../../scripts/fixture-project-registry.mjs';
 import { registerDesktopProjectAgent } from './project-agent-host.mjs';
 

@@ -1,5 +1,6 @@
 import { bindPreviewImage } from './desktop-preview-service.mjs';
-import { isLocalImageObservation, LOCAL_IMAGE_CONTEXT_PREFIX, bindLocalImageContextBlock } from '../host-runtime/index.mjs';
+import { isLocalImageObservation } from '../host-runtime/local-image-provider.mjs';
+import { LOCAL_IMAGE_CONTEXT_PREFIX, bindLocalImageContextBlock } from '../host-runtime/local-image-checkpoint.mjs';
 
 export const INDEPENDENT_VISUAL_REVIEW_PURPOSE = 'independent-review';
 

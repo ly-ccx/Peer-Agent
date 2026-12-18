@@ -1,21 +1,13 @@
 import path from 'node:path';
-import { existsSync, readFileSync, statSync, watch } from 'node:fs';
-import {
-  createBotDirectory,
-  createBotProfileStore,
-  createBotAccessPolicyAuthority,
-  createProjectInputDraftStore,
-  readInputImageBlob,
-} from '../host-runtime/project-agent.mjs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createProjectInputDraftStore } from '../host-runtime/project-agent/input-draft-store.mjs';
 import { createInteractiveRuntime, createInteractiveTextReader } from '../host-runtime/interactive-results.mjs';
 import { readStoredWorkHistory } from '@peer-agent/conversation-store/persisted-history';
-import { flushObligationLog } from '../host-runtime/project-agent/obligation-log.mjs';
 import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 import { createEvidenceReader } from './evidence-reader.mjs';
 import { createEvidenceDeliveryProjection } from './evidence-deliveries.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
-import { createBotModelDirectory } from './model-controls.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
 import { createProjectObjectivesService } from './project-objectives-service.mjs';
@@ -25,7 +17,7 @@ import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { createDiagnosticsExport } from './diagnostics-export.mjs';
 import { installDesktopInteractiveRuntime } from '../interactive-results/runtime-port.mjs';
 
-/** Per-workspace serialization queue for desktop Git operations (replaces dormant executionScheduler). */
+/** Per-workspace serialization queue for desktop Git operations. */
 function createWorkspaceMutationQueue() {
   const tails = new Map();
   return function withUserDirectoryMutation(workspaceId, fn) {
@@ -38,9 +30,10 @@ function createWorkspaceMutationQueue() {
 }
 
 /**
- * Desktop Project Bot host (ADR 133: Rust Peer Core owns all Bot execution, turns, sessions,
- * objectives, approvals, and memory). Electron retains only lightweight read-only identity
- * metadata, UI-filtered config watchers, desktop Git/dialog/interactive hosts, and IPC routing.
+ * Desktop Project Bot host (ADR 133 & ADR 165 Wave 2B: Rust Peer Core owns all Bot
+ * execution, turns, sessions, objectives, approvals, profiles, drafts, access policies,
+ * model views, attention expiries, and change notifications — ZERO `fs.watch` and ZERO
+ * direct disk stores for Project Bot state in Electron Main).
  */
 export function registerDesktopProjectAgent({
   validateDesignFeedback,
@@ -52,11 +45,9 @@ export function registerDesktopProjectAgent({
   broadcast,
   holdsLease,
   getSettings,
-  readRuntimePolicy = getSettings,
   dialog,
   BrowserWindow,
   shell,
-  listModels = () => [],
   onReady = null,
   onAppendedMessage = null,
   onViewing = null,
@@ -64,43 +55,70 @@ export function registerDesktopProjectAgent({
   classicCoreBridge = null,
 } = {}) {
   const runtimeRoot = path.join(dataHome, 'project-runtime');
-  // Read-only workspace registry view backed by Rust Core's cached workspaces (no direct disk reads).
-  const registry = {
-    list() {
-      const items = classicCoreBridge?.getCachedWorkspaces?.() ?? getSettings?.()?.workspaces ?? [];
-      return (Array.isArray(items) ? items : [])
-        .filter((w) => w && typeof w.id === 'string' && typeof w.path === 'string')
-        .map((w) => ({ workspaceId: w.id, path: w.path, realPath: w.path }));
-    },
-    get(workspaceId) {
-      return this.list().find((row) => row.workspaceId === workspaceId) ?? null;
-    },
-    findByPath(folder) {
-      return this.list().find((row) => row.path === folder) ?? null;
-    },
-  };
-  const profileStore = createBotProfileStore({ rootDir: dataHome });
-  const accessAuthority = createBotAccessPolicyAuthority({
-    dataHome,
-    profileStore,
-    conversationStore,
-    goalPlanStore,
-    legacyAccessLevel: getSettings()?.localAccessLevel,
-  });
-  accessAuthority.initialize();
+  // Passive read-only views backed exclusively by Rust Core RPC snapshots & notifications.
+  let cachedBotItems = [];
+  let botListRefreshInFlight = null;
+  const cachedAccessPolicyRevisions = new Map();
 
+  const workspaceEntries = () => {
+    const items = classicCoreBridge?.getCachedWorkspaces?.() ?? getSettings?.()?.workspaces ?? [];
+    return (Array.isArray(items) ? items : [])
+      .filter((w) => w && typeof w.id === 'string' && typeof w.path === 'string')
+      .map((w) => ({ workspaceId: w.id, path: w.path, realPath: w.path }));
+  };
+
+  function updateCachedBotItems(items) {
+    if (Array.isArray(items)) {
+      cachedBotItems = items;
+    }
+    return cachedBotItems;
+  }
+
+  function refreshBotCache() {
+    if (!classicCoreBridge?.isAvailable?.()) return Promise.resolve(cachedBotItems);
+    return botListRefreshInFlight ??= classicCoreBridge.projectBotList({})
+      .then((res) => (res?.ok && Array.isArray(res.items) ? updateCachedBotItems(res.items) : cachedBotItems))
+      .catch(() => cachedBotItems)
+      .finally(() => { botListRefreshInFlight = null; });
+  }
+
+  const findBotItem = (workspaceId) => (
+    typeof workspaceId === 'string' && workspaceId
+      ? cachedBotItems.find((item) => item?.workspaceId === workspaceId) ?? null
+      : null
+  );
+  const getBotProfile = (workspaceId) => findBotItem(workspaceId)?.profile ?? null;
+  const resolveConversationId = (workspaceId) => {
+    const profile = getBotProfile(workspaceId);
+    return profile?.status === 'active' ? profile.agentConversationId : undefined;
+  };
+  const workspaceIdForConversation = (conversationId) => {
+    if (!conversationId) return '';
+    const match = cachedBotItems.find((item) => (
+      item?.profile?.status === 'active'
+      && (item.profile.agentConversationId === conversationId || item.logicalConversationId === conversationId)
+    ));
+    return match?.workspaceId ?? '';
+  };
+
+  const resolveBotWorkspaceRoot = (workspaceId) => {
+    const entry = workspaceEntries().find((row) => row.workspaceId === workspaceId);
+    if (!entry) return undefined;
+    const profile = getBotProfile(workspaceId);
+    if (profile && profile.status === 'archived') return undefined;
+    return entry.realPath;
+  };
+
+  // Wave 3 interactive-results host (dormant until Wave 3 retirement).
   const validateInteractiveFeedback = (row, workspaceId) => interactive.feedback.validate(row, workspaceId);
-  const inputDrafts = createProjectInputDraftStore({ rootDir: runtimeRoot, validateInteractiveFeedback });
+  const wave3InteractiveDrafts = createProjectInputDraftStore({ rootDir: runtimeRoot, validateInteractiveFeedback });
   const interactive = createInteractiveRuntime({
     rootDir: runtimeRoot,
     goalPlanStore,
     conversationStore,
     readPortableWorkHistory: (scope, readBudget) => readStoredWorkHistory(path.join(dataHome, 'conversations'), scope, readBudget),
-    retentionPorts: { drafts: inputDrafts, acquireCompatibility: acquireInteractiveRetentionCompatibility },
-    getBotConversationId(id) {
-      const profile = profileStore.read(id);
-      return profile?.status === 'active' ? profile.agentConversationId : undefined;
-    },
+    retentionPorts: { drafts: wave3InteractiveDrafts, acquireCompatibility: acquireInteractiveRetentionCompatibility },
+    getBotConversationId: (id) => resolveConversationId(id),
     holdsLease: () => false,
     enabled: () => false,
     classifyContext: () => 'D3_private',
@@ -111,12 +129,12 @@ export function registerDesktopProjectAgent({
   const readEvidenceBody = createEvidenceReader({
     resolveScopedRecord: (ref, context) => interactive.publications.resolveEvidence(ref, context),
     projectDeliveries: createEvidenceDeliveryProjection({
-      getConversationId: id => profileStore.read(id)?.agentConversationId,
-      getPlan: id => goalPlanStore.getPlan(id),
+      getConversationId: (id) => getBotProfile(id)?.agentConversationId,
+      getPlan: (id) => goalPlanStore.getPlan(id),
       getSession: () => null,
     }),
     findRecords: (refs, context) => {
-      const bot = context && profileStore.read(context.workspaceId);
+      const bot = context && getBotProfile(context.workspaceId);
       if (!bot?.agentConversationId) return [];
       if (context.task) {
         const plan = goalPlanStore.getPlan(context.task.planId);
@@ -129,15 +147,11 @@ export function registerDesktopProjectAgent({
       if (context.matterId) return [];
       return goalPlanStore.findConversationEvidenceRecords(refs, bot.agentConversationId);
     },
-    readMessages: id => conversationStore.getPersistedConversationHistory(id)?.messages ?? [],
+    readMessages: (id) => conversationStore.getPersistedConversationHistory(id)?.messages ?? [],
     readArtifact: (ref, record) => readRegisteredArtifact(dataHome, ref, record),
   });
 
-  let observedModelRevision = 0;
-  let observedSettingsRevision = 0;
-  // Only project-agent-relevant settings keys should trigger model/team invalidation
-  // and renderer-wide project-agent:changed reloads. UI-only workbench/sidebar writes
-  // (openByConversation, width, activeTab, documentSessions, etc.) must NOT cause a storm.
+  // Only project-agent-relevant settings keys should trigger renderer-wide reloads.
   const readRelevantSettingsFingerprint = () => {
     try {
       const s = getSettings?.();
@@ -159,83 +173,36 @@ export function registerDesktopProjectAgent({
     }
   };
   let observedSettingsFingerprint = readRelevantSettingsFingerprint();
+
   function notifyModelChange() {
-    observedModelRevision += 1;
-    modelDirectory.invalidate();
-    const workspaceIds = registry.list().map(row => row.workspaceId);
+    void refreshBotCache();
+    const workspaceIds = workspaceEntries().map((row) => row.workspaceId);
     if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
   }
+
   function notifySettingsChanged() {
-    observedSettingsRevision += 1;
     const nextFingerprint = readRelevantSettingsFingerprint();
     if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
       return;
     }
     observedSettingsFingerprint = nextFingerprint;
-    modelDirectory.invalidate();
+    void refreshBotCache();
     void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
     void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
-    const workspaceIds = registry.list().map(row => row.workspaceId);
+    const workspaceIds = workspaceEntries().map((row) => row.workspaceId);
     if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
   }
-  const modelDirectory = createBotModelDirectory({
-    listModels,
-    readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
-    revision: () => `${observedModelRevision}|${observedSettingsRevision}`,
-  });
 
-  // Settings change notifications arrive via Rust Core `settings.changed` RPC (no fs.watch on settings).
-  const policyWatchers = [
-    [path.join(dataHome, 'projects'), true, name => path.basename(name) === 'profile.json'],
-    [runtimeRoot, false, name => name === 'memory-format.json'],
-  ].flatMap(([directoryPath, recursive, matches]) => {
-    try {
-      const watcher = watch(directoryPath, { persistent: false, recursive }, (_event, filename) => {
-        if (typeof filename !== 'string' || !matches(filename)) return;
-        const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
-        if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
-      });
-      watcher.on('error', () => watcher.close());
-      return [watcher];
-    } catch {
-      return [];
-    }
-  });
-
-  const directory = createBotDirectory({
-    registry,
-    profileStore,
-    conversationStore,
-    listSessions: () => [],
-    listApprovals: () => [],
-    listPendingInputs: () => [],
-    readAttention: () => [],
-  });
-
-  const workspaceIdForConversation = conversationId => {
-    if (!conversationId) return '';
-    for (const row of registry.list()) {
-      const profile = profileStore.read(row.workspaceId);
-      if (profile?.status === 'active' && profile.agentConversationId === conversationId) return row.workspaceId;
-    }
-    return '';
-  };
-
-  const resolveConversationId = workspaceId => {
-    const profile = profileStore.read(workspaceId);
-    return profile?.status === 'active' ? profile.agentConversationId : undefined;
-  };
-
-  const memoryChanged = workspaceId => {
+  const memoryChanged = (workspaceId) => {
     if (typeof broadcast === 'function') broadcast('project-agent:changed', { workspaceIds: [workspaceId] });
   };
 
   const objectives = createProjectObjectivesService({
     classicCoreBridge,
     enabled,
-    holdsLease: workspaceId => classicCoreBridge?.isProjectBotHostActive?.() === true || holdsLease?.(workspaceId) === true,
+    holdsLease: (workspaceId) => classicCoreBridge?.isProjectBotHostActive?.() === true || holdsLease?.(workspaceId) === true,
     onAppendedMessage,
-    onChanged: workspaceId => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }),
+    onChanged: (workspaceId) => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }),
   });
 
   const diagnosticsExport = createDiagnosticsExport({
@@ -244,7 +211,7 @@ export function registerDesktopProjectAgent({
       if (!result?.ok || !result.report) throw new Error('DIAGNOSTICS_UNAVAILABLE');
       return result.report;
     },
-    chooseTarget: async sender => {
+    chooseTarget: async (sender) => {
       if (typeof dialog?.showSaveDialog !== 'function') return { canceled: true };
       const owner = (sender && BrowserWindow?.fromWebContents?.(sender)) ?? BrowserWindow?.getFocusedWindow?.();
       const options = { defaultPath: 'peer-agent-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] };
@@ -265,18 +232,15 @@ export function registerDesktopProjectAgent({
     validateDesignFeedback,
     validateInteractiveFeedback,
     resolveConversationId,
+    getBotProfile,
     enabled,
-    directory,
-    profileStore,
-    inputDrafts,
-    readInputImageBlob: (workspaceId, blobDigest, mimeType) => readInputImageBlob(runtimeRoot, workspaceId, blobDigest, mimeType),
-    bindWorkspace: sender => workspace?.selectWorkspace?.(sender),
+    bindWorkspace: (sender) => workspace?.selectWorkspace?.(sender),
     chooseFolder: (sender, defaultPath) => pickFile(sender, {
       properties: ['openDirectory'],
       ...(defaultPath && existsSync(defaultPath) ? { defaultPath } : {}),
     }),
-    chooseUploadFile: sender => pickFile(sender, { properties: ['openFile'] }),
-    chooseAvatar: sender => pickFile(sender, {
+    chooseUploadFile: (sender) => pickFile(sender, { properties: ['openFile'] }),
+    chooseAvatar: (sender) => pickFile(sender, {
       properties: ['openFile'],
       filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
     }),
@@ -291,44 +255,39 @@ export function registerDesktopProjectAgent({
     },
     removeWorkspace: workspace?.removeWorkspace,
     onViewing,
-    broadcast,
-    readAgentStatus: workspaceId => classicCoreBridge?.readProjectBotAgentStatus?.(workspaceId),
+    onAccessPolicyUpdated: (policy) => {
+      if (policy?.workspaceId) {
+        cachedAccessPolicyRevisions.set(
+          policy.workspaceId,
+          `${policy.conversationId}:${policy.revision}:${policy.accessLevel}`,
+        );
+      }
+    },
+    broadcast: (channel, payload) => {
+      if (channel === 'project-agent:changed') void refreshBotCache();
+      broadcast?.(channel, payload);
+    },
+    readAgentStatus: (workspaceId) => classicCoreBridge?.readProjectBotAgentStatus?.(workspaceId),
     readEvidenceBody,
-    listModels,
-    readModelRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
-    modelDirectory,
-    readActivity: workspaceId => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
-    readRecovery: workspaceId => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
-    obligationBinding: workspaceId => classicCoreBridge?.isProjectBotWorkspaceOnline?.(workspaceId) ? 'registered' : 'absent',
+    readActivity: (workspaceId) => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
+    readRecovery: (workspaceId) => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
     diagnostics: diagnosticsExport.execute,
-    accessAuthority,
     classicCoreBridge,
-    draftRootDir: runtimeRoot,
   });
 
-  const resolveBotWorkspaceRoot = workspaceId => {
-    const entry = registry.get(workspaceId);
-    if (!entry) return undefined;
-    const profile = profileStore.read(entry.workspaceId);
-    return profile && profile.status !== 'archived' ? entry.realPath : undefined;
-  };
   const withUserDirectoryMutation = createWorkspaceMutationQueue();
   const botGit = createBotGitService({
     dataHome,
     resolveWorkspaceRoot: resolveBotWorkspaceRoot,
     withUserDirectoryMutation,
-    scopeRevision: workspaceId => {
-      const result = accessAuthority.read(workspaceId);
-      const policy = result.ok ? result.policy : undefined;
-      return policy ? `${policy.conversationId}:${policy.revision}:${policy.accessLevel}` : null;
-    },
+    scopeRevision: (workspaceId) => cachedAccessPolicyRevisions.get(workspaceId) ?? '',
   });
 
   if (typeof onReady === 'function') {
     const readInteractiveResult = createInteractiveTextReader({
       resultStore: interactive.resultStore,
-      assertOwner: owner => {
-        const profile = profileStore.read(owner.workspaceId);
+      assertOwner: (owner) => {
+        const profile = getBotProfile(owner.workspaceId);
         return profile?.status === 'active' && profile.agentConversationId === owner.conversationId;
       },
     });
@@ -342,20 +301,28 @@ export function registerDesktopProjectAgent({
       })().finally(() => { needsYouRead = null; });
     }
     const remoteDirectory = {
-      get: (ws) => directory.get(ws),
-      readIdentity: (ws) => directory.readIdentity(ws),
+      get: (ws) => {
+        const item = findBotItem(ws);
+        if (!item) return { ok: false, code: 'NOT_FOUND' };
+        const entry = workspaceEntries().find((row) => row.workspaceId === ws);
+        return { ok: true, item, path: entry?.realPath ?? '', profile: item.profile };
+      },
+      readIdentity: (ws) => {
+        const profile = getBotProfile(ws);
+        return profile ? { workspaceId: ws, displayName: profile.displayName, conversationId: profile.agentConversationId } : null;
+      },
       getAsync: (ws) => classicCoreBridge?.isAvailable?.()
         ? classicCoreBridge.projectBotGet({ workspaceId: ws })
-        : directory.get(ws),
-      workspaceIds: () => directory.workspaceIds(),
-      workspacePaths: () => directory.workspacePaths(),
-      conversationId: (ws) => directory.conversationId(ws),
+        : remoteDirectory.get(ws),
+      workspaceIds: () => cachedBotItems.map((item) => item.workspaceId).filter(Boolean),
+      workspacePaths: () => workspaceEntries().map((row) => row.realPath).filter(Boolean),
+      conversationId: (ws) => resolveConversationId(ws),
       list: async () => {
         if (classicCoreBridge?.isAvailable?.()) {
           const res = await classicCoreBridge.projectBotList({});
-          if (res?.ok && Array.isArray(res.items)) return res.items;
+          if (res?.ok && Array.isArray(res.items)) return updateCachedBotItems(res.items);
         }
-        return directory.list();
+        return cachedBotItems;
       },
       readConversation: async (ws, opts = {}) => {
         if (classicCoreBridge?.isAvailable?.()) {
@@ -420,13 +387,14 @@ export function registerDesktopProjectAgent({
           }
         },
       },
-      listItems: () => directory.list(),
+      listItems: () => cachedBotItems,
+      refreshBotCache,
       listNeedsYouBots,
       listTrayBots: () => remoteDirectory.list(),
       readNeedsYouCount: async () => (await listNeedsYouBots()).reduce((count, bot) => count + (Number(bot.state?.needsYou) || 0), 0),
       submitInput: (input) => projectAgent.submitInput(input),
       botName: (workspaceId) => {
-        const profile = profileStore.read(workspaceId);
+        const profile = getBotProfile(workspaceId);
         return profile && profile.status !== 'archived' ? profile.displayName : '';
       },
       workspaceIdForConversation,
@@ -435,12 +403,9 @@ export function registerDesktopProjectAgent({
       notifyModelsChanged: () => notifyModelChange(),
       notifySettingsChanged: () => notifySettingsChanged(),
       dispose: () => {
-        for (const watcher of policyWatchers) watcher.close();
         uninstallInteractive();
         interactive.close();
-        accessAuthority.close();
         projectAgent.dispose();
-        return flushObligationLog();
       },
     });
   }

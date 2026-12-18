@@ -327,3 +327,210 @@ fn desktop_host_tolerates_desktop_settings_and_respects_config_override() {
         Err("context_settings_unavailable")
     ));
 }
+
+#[test]
+fn unicode_scalar_truncation_preserves_complete_scalars_and_actual_included_count() {
+    let (content, original, included, truncated) = trim_with_limit("aaa🙂tail", 4);
+    assert_eq!(content, "aaa");
+    assert_eq!(included, 3);
+    assert_eq!(original, 9);
+    assert!(truncated);
+
+    // Full 24,000 UTF-16 unit limit boundary with a 2-unit emoji straddling unit 23,999..24,001.
+    let root = tempfile::tempdir().unwrap();
+    let mut payload = "a".repeat(23_999);
+    payload.push_str("🙂tail");
+    let config = [ConfigInstruction {
+        id: "unicode-boundary".into(),
+        title: "Unicode Boundary".into(),
+        content: payload,
+        source: Some("a source".into()),
+        priority: 0,
+    }];
+    let observed = ProjectInstructions::observe_input(
+        &InstructionInput {
+            workspace: root.path(),
+            data_home: root.path(),
+            include_global: false,
+            config: &config,
+            target_paths: &[],
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let sections = observed.sections();
+    assert_eq!(sections.len(), 1);
+    let body = sections[0]["content"].as_str().unwrap();
+    assert!(body.contains("included 23999 of 24005 chars"));
+    assert!(!body.contains('🙂'));
+}
+
+#[test]
+fn host_prompt_settings_golden_contracts_and_unicode_targets_match_native() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Unicode path, nested discovery, escape rejection, and global/workspace deduplication.
+    for (rel, body) in [
+        ("AGENTS.md", "root guidance"),
+        ("CLAUDE.md", "other root guidance"),
+        ("src/AGENTS.md", "source guidance"),
+        ("src/deep/CLAUDE.md", "deep guidance"),
+        ("中文🙂/AGENTS.md", "Unicode path guidance"),
+        (
+            "..hidden/AGENTS.md",
+            "legacy prefix rule excludes this target",
+        ),
+    ] {
+        let target = workspace.join(rel);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, body).unwrap();
+    }
+    std::fs::write(home.join("AGENTS.md"), "global guidance").unwrap();
+
+    let targets = [
+        PathBuf::from("../escape/file"),
+        PathBuf::from("..hidden/file"),
+        PathBuf::from("src/deep/missing.rs"),
+        PathBuf::from("中文🙂/file"),
+    ];
+    let observed = ProjectInstructions::observe_input(
+        &InstructionInput {
+            workspace: &workspace,
+            data_home: &home,
+            include_global: true,
+            config: &[
+                ConfigInstruction {
+                    id: "empty".into(),
+                    title: "empty".into(),
+                    content: String::new(),
+                    source: None,
+                    priority: 1,
+                },
+                ConfigInstruction {
+                    id: "space".into(),
+                    title: "space".into(),
+                    content: "   ".into(),
+                    source: None,
+                    priority: 2,
+                },
+            ],
+            target_paths: &targets,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let rendered = serde_json::to_string(&observed.sections()).unwrap();
+    assert!(rendered.contains("global guidance"));
+    assert!(rendered.contains("Unicode path guidance"));
+    assert!(rendered.contains("deep guidance"));
+    assert!(!rendered.contains("legacy prefix rule excludes this target"));
+
+    // Global and workspace pointing to the same directory deduplicate cleanly.
+    let same = ProjectInstructions::observe_input(
+        &InstructionInput {
+            workspace: &workspace,
+            data_home: &workspace,
+            include_global: true,
+            config: &[],
+            target_paths: &[],
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let agents_count = same
+        .sections()
+        .iter()
+        .filter(|s| {
+            s["source"]["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("AGENTS.md"))
+        })
+        .count();
+    assert_eq!(agents_count, 1);
+
+    // Golden contract: packages/protocol/contracts/native-cli/host-prompt-settings.json
+    let settings_cases: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/protocol/contracts/native-cli/host-prompt-settings.json"
+    ))
+    .unwrap();
+    let settings_file = home.join("settings.json");
+    let empty_ws = root.path().join("empty-ws");
+    std::fs::create_dir_all(&empty_ws).unwrap();
+    for case in settings_cases.as_array().unwrap() {
+        let mut settings_val = case["settings"].clone();
+        let mut expected_val = case["expected"].clone();
+        if let Some(repeat) = case.get("repeat").and_then(Value::as_object) {
+            let input_n = repeat["input"].as_u64().unwrap() as usize;
+            let output_n = repeat["output"].as_u64().unwrap() as usize;
+            settings_val["systemInstructions"] = Value::String("x".repeat(input_n));
+            expected_val["systemInstructions"] = Value::String("x".repeat(output_n));
+        }
+        let original = if settings_val.is_null() {
+            let _ = std::fs::remove_file(&settings_file);
+            None
+        } else {
+            let text = serde_json::to_string(&settings_val).unwrap();
+            std::fs::write(&settings_file, &text).unwrap();
+            Some(text)
+        };
+        let observed_host =
+            ProjectInstructions::observe_host(&empty_ws, &home, &CancellationToken::new()).unwrap();
+        let sections = observed_host.sections();
+        let has_section = |id: &str| {
+            sections
+                .iter()
+                .any(|s| s["source"]["path"].as_str() == Some(id))
+        };
+        assert!(has_section("settings.gitBranchPrefix"));
+        let expected_sys = expected_val["systemInstructions"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        assert_eq!(
+            has_section("settings.systemInstructions"),
+            expected_sys.is_some()
+        );
+        if let Some(expected_prefix) = expected_val["gitBranchPrefix"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let prefix_body = sections
+                .iter()
+                .find(|s| s["source"]["path"].as_str() == Some("settings.gitBranchPrefix"))
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(prefix_body.contains(expected_prefix));
+        }
+        if let Some(orig) = original {
+            assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), orig);
+        }
+    }
+
+    // Golden contract: packages/protocol/contracts/native-cli/settings-v3-from-tui.json
+    let legacy_raw = include_str!(
+        "../../../../../packages/protocol/contracts/native-cli/settings-v3-from-tui.json"
+    );
+    std::fs::write(&settings_file, legacy_raw).unwrap();
+    let legacy_obs =
+        ProjectInstructions::observe_host(&empty_ws, &home, &CancellationToken::new()).unwrap();
+    assert_eq!(legacy_obs.sections().len(), 2);
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), legacy_raw);
+
+    let mut with_onboarding: Value = serde_json::from_str(legacy_raw).unwrap();
+    with_onboarding["projectAgent"]["shellIntroPending"] = Value::Bool(true);
+    with_onboarding["projectAgent"]["shellIntroDismissed"] = Value::Bool(false);
+    std::fs::write(
+        &settings_file,
+        serde_json::to_string(&with_onboarding).unwrap(),
+    )
+    .unwrap();
+    let onboarding_obs =
+        ProjectInstructions::observe_host(&empty_ws, &home, &CancellationToken::new()).unwrap();
+    assert_eq!(onboarding_obs.sections().len(), 2);
+}

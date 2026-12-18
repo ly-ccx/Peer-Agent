@@ -118,6 +118,8 @@ export function createClassicCoreBridge({
   onGoalPlanChanged = null,
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
+  onConversationsChanged = null,
+  onRoutineChanged = null,
   onLlmProvidersChanged = null,
   onSettingsChanged = null,
   onWorkspacesChanged = null,
@@ -449,6 +451,13 @@ export function createClassicCoreBridge({
     const workspaceChannel = workspaceNotificationChannels.get(method);
     if (workspaceChannel) {
       if (params && typeof params === 'object') broadcast?.(workspaceChannel, params);
+      if (method === 'routine.changed') {
+        onRoutineChanged?.(params ?? {});
+      }
+      return;
+    }
+    if (method === 'classic.conversations.changed') {
+      onConversationsChanged?.(params ?? {});
       return;
     }
     if (method === 'project.matter.changed') {
@@ -1366,6 +1375,114 @@ export function createClassicCoreBridge({
 
   async function addConversationUsage({ id, usage } = {}) {
     return requireClient().request('classic.conversations.addUsage', { id, usage: usage || {} });
+  }
+
+  async function markConversationRead(conversationId) {
+    if (!isAvailable() || typeof conversationId !== 'string' || !conversationId) return null;
+    return requireClient().request('classic.conversations.markRead', { id: conversationId });
+  }
+
+  async function chatContextRestored(params = {}) {
+    return requireClient().request('classic.chat.context_restored', params || {}, { timeoutMs: 30_000 });
+  }
+
+  async function conversationBrowserPartition(conversationId) {
+    return requireClient().request('conversation.browser_partition', { conversationId });
+  }
+
+  async function routineBootstrap() {
+    return requireClient().request('routine.bootstrap', {});
+  }
+
+  async function routineList(params = {}) {
+    const res = await requireClient().request('routine.list_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_list_failed');
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async function routineGet(params = {}) {
+    const res = await requireClient().request('routine.get_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_get_failed');
+    return res?.item ?? null;
+  }
+
+  async function routineCreate(params = {}) {
+    const req = params && typeof params === 'object' && params.definition && typeof params.definition === 'object'
+      ? params
+      : { definition: params || {} };
+    const res = await requireClient().request('routine.create_compatibility', req);
+    if (res && res.ok === false) throw new Error(res.code || 'automation_create_failed');
+    return res?.definition ?? res;
+  }
+
+  async function routineUpdate(params = {}) {
+    const res = await requireClient().request('routine.update_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_update_failed');
+    return res?.definition ?? res;
+  }
+
+  async function routineListRuns(params = {}) {
+    const res = await requireClient().request('routine.runs_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_runs_list_failed');
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async function routineGetRun(params = {}) {
+    const res = await requireClient().request('routine.get_run_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_get_failed');
+    return res?.item ?? null;
+  }
+
+  async function routineRunNow(params = {}) {
+    const res = await requireClient().request('routine.run_now_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_now_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineRetryRun(params = {}) {
+    const res = await requireClient().request('routine.retry_run_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_retry_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineCancelRun(params = {}) {
+    const res = await requireClient().request('routine.cancel_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_cancel_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineSetPaused(params = {}) {
+    const res = await requireClient().request('routine.set_runtime_paused', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_pause_failed');
+    return routineRuntimeState();
+  }
+
+  async function routineRuntimeState() {
+    return requireClient().request('routine.runtime_state', {});
+  }
+
+  async function routineProposalPropose(params = {}) {
+    return requireClient().request('routine.proposal.propose', params || {});
+  }
+
+  async function routineProposalAct(params = {}) {
+    return requireClient().request('routine.proposal.act', params || {});
+  }
+
+  async function projectInlineCanvasRead(params = {}) {
+    return requireClient().request('project.inline_canvas.read', params || {});
+  }
+
+  async function projectBotReadInputImage(params = {}) {
+    return requireClient().request('project.bot.read_input_image', params || {});
+  }
+
+  async function attachmentsIngestPath(params = {}) {
+    return requireClient().request('attachments.ingest_path', params || {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectMemoryExport(params = {}) {
+    return requireClient().request('project.memory.export', params || {});
   }
 
   async function getUsageStats(params = {}) {
@@ -2549,6 +2666,27 @@ export function createClassicCoreBridge({
     autoArchiveConversations,
     deleteConversation,
     addConversationUsage,
+    markConversationRead,
+    chatContextRestored,
+    conversationBrowserPartition,
+    routineBootstrap,
+    routineList,
+    routineGet,
+    routineCreate,
+    routineUpdate,
+    routineListRuns,
+    routineGetRun,
+    routineRunNow,
+    routineRetryRun,
+    routineCancelRun,
+    routineSetPaused,
+    routineRuntimeState,
+    routineProposalPropose,
+    routineProposalAct,
+    projectInlineCanvasRead,
+    projectBotReadInputImage,
+    attachmentsIngestPath,
+    projectMemoryExport,
     runtimeList: async () => isAvailable()
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },

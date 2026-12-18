@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createBotProfileStore } from '../host-runtime/index.mjs';
+import { createBotProfileStore } from '../host-runtime/project-agent/bot-profile-store.mjs';
 
 import { createProjectMemoryService } from '../project-agent/project-memory-service.mjs';
 import { createProjectMemoryIpcRegistrations } from './register-project-memory-ipc.mjs';
@@ -83,6 +83,12 @@ test('export rereads native admission after the user chooses the destination', a
     projectMemoryList: async () => ({
       ok: true, policy, items: policy.useMemory ? [{ id: 'one', text: 'Native item' }] : [],
     }),
+    projectMemoryExport: async ({ targetPath }) => {
+      if (!policy.useMemory) return { ok: false, code: 'memory_disabled' };
+      const content = JSON.stringify({ items: [{ id: 'one', text: 'Native item' }] });
+      if (targetPath) writeFileSync(targetPath, content, 'utf8');
+      return { ok: true, count: 1, content, path: targetPath ?? null };
+    },
   };
   const closed = createProjectMemoryService({ classicCoreBridge: bridge,
     showSaveDialog: async () => { policy = disabled; return { filePath }; },

@@ -14,9 +14,54 @@
  * 只在 Electron 主进程自动安装。node:timers 的具名导入不经过定时器包装。
  */
 
-import { createRotatingLineLog } from './host-runtime/project-agent/obligation-log.mjs';
+import { appendFile, mkdir, rename, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+async function ignoreMissing(operation) {
+  try { return await operation(); }
+  catch (error) { if (error?.code !== 'ENOENT') throw error; }
+}
+
+async function rotateLogFile(file, keep) {
+  await ignoreMissing(() => unlink(`${file}.${keep}`));
+  for (let index = keep - 1; index >= 1; index -= 1) {
+    await ignoreMissing(() => rename(`${file}.${index}`, `${file}.${index + 1}`));
+  }
+  await ignoreMissing(() => rename(file, `${file}.1`));
+}
+
+function createRotatingLineLog({ file, maxBytes = 256 * 1024, keep = 3, maxLineLength = 2000, deduplicate = false } = {}) {
+  const queue = [];
+  let draining = null;
+  async function drain() {
+    try {
+      await mkdir(path.dirname(file), { recursive: true });
+      let size = (await ignoreMissing(() => stat(file)))?.size ?? 0;
+      while (queue.length) {
+        const line = queue.shift();
+        const bytes = Buffer.byteLength(line);
+        if (size > 0 && size + bytes > maxBytes) {
+          await rotateLogFile(file, keep);
+          size = 0;
+        }
+        await appendFile(file, line, 'utf8');
+        size += bytes;
+      }
+    } catch {
+      queue.length = 0;
+    } finally {
+      draining = null;
+    }
+  }
+  function write(line) {
+    const safe = String(line).replace(/[\r\n]/g, ' ').slice(0, maxLineLength) + '\n';
+    if (queue.length < 256 && (!deduplicate || queue.at(-1) !== safe)) queue.push(safe);
+    return draining ??= drain();
+  }
+  write.flush = () => draining;
+  return write;
+}
 
 const DEFAULT_THRESHOLD_MS = 100;
 const RATE_LIMIT_MS = 10_000;

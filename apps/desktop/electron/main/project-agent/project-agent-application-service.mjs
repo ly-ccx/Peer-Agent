@@ -1,16 +1,8 @@
 import { validProjectionRequest, projectionError } from './projection-rpc.mjs';
 import { globalConciergeSteps, globalCreationCards } from './global-concierge-presentation.mjs';
-import { createAttentionExpiry } from './attention-expiry.mjs';
-import { createBotAccessPolicyService } from './bot-access-policy-service.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import path from 'node:path';
-import { createProjectInputDraftStore } from '../host-runtime/index.mjs';
+import { existsSync, statSync } from 'node:fs';
 import { encodeResourceFeedbackTransport, projectBotRecoveryStatus, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
-import { pathOf } from '../host-runtime/storage.mjs';
-import { appendObligationLog } from '../host-runtime/project-agent/obligation-log.mjs';
-import { createBotModelDirectory } from './model-controls.mjs';
-import { profilePolicyPatch } from './profile-policy.mjs';
 import { parseCoordinationDecision, parseCoordinationLogQuery } from './coordination-requests.mjs';
 import { evidenceRefAllowed, presentEvidence } from './evidence-presenter.mjs';
 
@@ -37,20 +29,17 @@ function defaultSchedule(fn, ms) {
 }
 
 /**
- * Project Bot desktop application service (ADR 133: Rust Peer Core authoritative).
- * All business state, execution, approvals, obligations, history and search route through
- * `classicCoreBridge`; Electron retains only desktop OS dialogs, interactive evidence
- * projection, model-policy UI decoration, and batched renderer notifications.
+ * Project Bot desktop application service (ADR 133 & ADR 165 Wave 2B: Rust Peer Core authoritative).
+ * All business state, execution, drafts, attachments, inline canvas, model views, attention expiry,
+ * access policy, approvals, obligations, history and search route 100% through `classicCoreBridge`.
+ * Electron retains only OS dialogs, Wave-3 interactive evidence projection, and batched notifications.
  */
 export function createProjectAgentApplicationService({
   validateDesignFeedback,
   validateInteractiveFeedback,
   resolveConversationId,
+  getBotProfile = null,
   enabled = () => false,
-  directory = null,
-  profileStore = null,
-  inputDrafts = createProjectInputDraftStore(),
-  readInputImageBlob = null,
   bindWorkspace = null,
   chooseFolder = null,
   chooseUploadFile = null,
@@ -62,40 +51,20 @@ export function createProjectAgentApplicationService({
   removeWorkspace = null,
   chooseAvatar = null,
   onViewing = null,
+  onAccessPolicyUpdated = null,
   broadcast = () => {},
   schedule = defaultSchedule,
-  now = () => new Date().toISOString(),
   debounceMs = 100,
   readAgentStatus = () => undefined,
   readEvidenceBody = null,
-  listModels = () => [],
-  readModelRouting = () => undefined,
-  modelDirectory = createBotModelDirectory({ listModels, readRouting: readModelRouting }),
   readActivity = () => null,
   readRecovery = () => null,
-  obligationBinding = () => 'unknown',
   diagnostics = null,
-  accessAuthority = null,
   classicCoreBridge = null,
-  draftRootDir = null,
 } = {}) {
   const retrying = new Map();
-  const expiry = createAttentionExpiry({
-    now,
-    schedule,
-    onExpired: workspaceId => {
-      queueChanged(workspaceId);
-      queueConversation(workspaceId);
-    },
-  });
   const pendingChanged = new Set();
   const pendingConversation = new Set();
-  const accessPolicy = createBotAccessPolicyService({
-    authority: accessAuthority,
-    enabled,
-    changed: queueChanged,
-    classicCoreBridge,
-  });
   let changedTimer = null;
   let conversationTimer = null;
 
@@ -135,20 +104,9 @@ export function createProjectAgentApplicationService({
 
   function withAgentStatus(item) {
     if (!item) return item;
-    expiry.observe(item.workspaceId, item.state?.attentionExpiresAt);
     const status = readAgentStatus(item.workspaceId);
     if (!['idle', 'thinking', 'waiting_provider', 'error'].includes(status)) return item;
     return { ...item, state: { ...item.state, agentStatus: status } };
-  }
-
-  function observeAttentionItems(items) {
-    const byWorkspace = new Map();
-    for (const item of items) {
-      if (item.expiresAt && (!byWorkspace.has(item.workspaceId) || Date.parse(item.expiresAt) < Date.parse(byWorkspace.get(item.workspaceId)))) {
-        byWorkspace.set(item.workspaceId, item.expiresAt);
-      }
-    }
-    for (const [id, at] of byWorkspace) expiry.observe(id, at);
   }
 
   function decorateBotDetail(result) {
@@ -160,7 +118,6 @@ export function createProjectAgentApplicationService({
       ...result,
       pathExists,
       item: withAgentStatus(result.item),
-      ...modelDirectory.project(result.item.profile?.modelPolicy),
     };
   }
 
@@ -177,7 +134,6 @@ export function createProjectAgentApplicationService({
     }).then((res) => {
       if (!res?.ok) return res;
       const items = Array.isArray(res.items) ? res.items : [];
-      if (!hasQuery && !needsYouOnly) expiry.retain(items.map(item => item.workspaceId));
       return { ok: true, items: items.map(withAgentStatus) };
     }, projectionError);
   }
@@ -189,9 +145,7 @@ export function createProjectAgentApplicationService({
       .projectBotListAttention(payload?.workspaceId !== undefined ? { workspaceId: payload.workspaceId } : {})
       .then((res) => {
         if (!res?.ok) return res;
-        const items = Array.isArray(res.items) ? res.items : [];
-        observeAttentionItems(items);
-        return { ok: true, items };
+        return { ok: true, items: Array.isArray(res.items) ? res.items : [] };
       });
   }
 
@@ -203,10 +157,40 @@ export function createProjectAgentApplicationService({
     return classicCoreBridge.projectBotGet({ workspaceId: payload?.workspaceId }).then(decorateBotDetail, projectionError);
   }
 
+  function readAccessPolicy(payload = {}) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || Object.keys(payload).some(key => !['workspaceId', 'conversationId'].includes(key))
+      || Boolean(payload.workspaceId) === Boolean(payload.conversationId)) {
+      return { ok: false, code: 'INVALID_INPUT' };
+    }
+    if (payload.conversationId && typeof payload.conversationId !== 'string') {
+      return { ok: false, code: 'INVALID_INPUT' };
+    }
+    if (!coreAvailable()) return { ok: false, code: 'POLICY_UNAVAILABLE' };
+    return classicCoreBridge.projectAccessRead(payload);
+  }
+
+  async function updateAccessPolicy(payload = {}) {
+    if (!open()) return disabled();
+    if (!coreAvailable()) return { ok: false, code: 'POLICY_UNAVAILABLE' };
+    const result = await classicCoreBridge.projectAccessUpdate(payload);
+    if (result?.ok && result.policy?.workspaceId) {
+      onAccessPolicyUpdated?.(result.policy);
+      queueChanged(result.policy.workspaceId);
+    }
+    return result;
+  }
+
   function readAvatar(payload = {}) {
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     return classicCoreBridge.projectProfileReadAvatar({ workspaceId: payload.workspaceId });
+  }
+
+  function readInlineCanvas(payload = {}) {
+    if (!open()) return disabled();
+    if (!coreAvailable()) return unavailable();
+    return classicCoreBridge.projectInlineCanvasRead(payload ?? {});
   }
 
   async function create(payload = {}, sender = null) {
@@ -251,21 +235,6 @@ export function createProjectAgentApplicationService({
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable('peer_core_not_ready');
     const workspaceId = payload?.workspaceId;
-    let currentModelPolicy = null;
-    if (profileStore) {
-      const current = profileStore.read?.(workspaceId);
-      if (!current || current.status === 'archived') return { ok: false, code: 'NOT_FOUND' };
-      currentModelPolicy = current.modelPolicy ?? null;
-    } else if (payload?.modelPolicy && typeof payload.modelPolicy === 'object') {
-      try {
-        const got = await classicCoreBridge.projectBotGet({ workspaceId });
-        if (got?.ok && got.item?.profile) currentModelPolicy = got.item.profile.modelPolicy ?? null;
-      } catch {
-        // Proceed with strict validation when current policy cannot be pre-read.
-      }
-    }
-    const policy = profilePolicyPatch(payload, listModels(), currentModelPolicy);
-    if (!policy.ok) return policy;
     let avatarSourcePath;
     if (payload.chooseAvatar === true) {
       if (typeof chooseAvatar !== 'function') return { ok: false, code: 'AVATAR_UNAVAILABLE' };
@@ -283,7 +252,11 @@ export function createProjectAgentApplicationService({
       ...(typeof payload.communicationStyle === 'string' ? { communicationStyle: payload.communicationStyle } : {}),
       ...(avatarSourcePath ? { avatarSourcePath } : {}),
       ...(payload.runtimeBinding !== undefined ? { runtimeBinding: payload.runtimeBinding } : {}),
-      ...policy.patch,
+      ...(payload.autoHandoffOnPolicyAccept !== undefined ? { autoHandoffOnPolicyAccept: payload.autoHandoffOnPolicyAccept } : {}),
+      ...(payload.planApproval !== undefined ? { planApproval: payload.planApproval } : {}),
+      ...(payload.acceptancePolicy !== undefined ? { acceptancePolicy: payload.acceptancePolicy } : {}),
+      ...(payload.modelPolicy !== undefined ? { modelPolicy: payload.modelPolicy } : {}),
+      ...(payload.capabilityPolicy !== undefined ? { capabilityPolicy: payload.capabilityPolicy } : {}),
     });
     if (result?.ok) queueChanged(workspaceId);
     return result;
@@ -294,7 +267,7 @@ export function createProjectAgentApplicationService({
     if (!coreAvailable()) return unavailable();
     const workspaceId = typeof payload?.workspaceId === 'string' ? payload.workspaceId.trim() : '';
     if (!workspaceId) return { ok: false, code: 'INVALID_WORKSPACE' };
-    if (profileStore?.read?.(workspaceId)?.kind === 'global') {
+    if (getBotProfile?.(workspaceId)?.kind === 'global') {
       return { ok: false, code: 'BUILTIN_GLOBAL_BOT_PROTECTED' };
     }
     let targetPath = typeof payload?.workspacePath === 'string' ? payload.workspacePath.trim() : '';
@@ -303,6 +276,9 @@ export function createProjectAgentApplicationService({
       let currentPath = '';
       try {
         const got = await classicCoreBridge.projectBotGet({ workspaceId });
+        if (got?.ok && got.item?.profile?.kind === 'global') {
+          return { ok: false, code: 'BUILTIN_GLOBAL_BOT_PROTECTED' };
+        }
         if (typeof got?.path === 'string') currentPath = got.path;
       } catch {
         // Ignore lookup error and still open the folder picker.
@@ -374,63 +350,13 @@ export function createProjectAgentApplicationService({
     }
   }
 
-  function compactDraftBackedAttachments(workspaceId, surface, attachments) {
-    if (!Array.isArray(attachments) || attachments.length === 0) return attachments;
-    if (
-      typeof workspaceId !== 'string'
-      || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(workspaceId)
-      || !['desktop', 'quick_chat', 'tui'].includes(surface)
-    ) {
-      return attachments;
-    }
-    let uploads = null;
-    let wsRoot = '';
-    try {
-      wsRoot = path.join(draftRootDir || pathOf('projectRuntime'), workspaceId);
-      const draftFile = path.join(wsRoot, 'input-drafts', `${surface}.json`);
-      if (!existsSync(draftFile)) return attachments;
-      const parsed = JSON.parse(readFileSync(draftFile, 'utf8'));
-      if (parsed && typeof parsed.uploads === 'object' && !Array.isArray(parsed.uploads)) {
-        uploads = parsed.uploads;
-      }
-    } catch {
-      return attachments;
-    }
-    if (!uploads) return attachments;
-    return attachments.map(att => {
-      if (!att || typeof att !== 'object' || att.kind !== 'image' || typeof att.id !== 'string' || typeof att.dataUrl !== 'string') {
-        return att;
-      }
-      const digest = uploads[att.id];
-      if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) return att;
-      const blobFile = path.join(wsRoot, 'input-draft-blobs', `${digest}.json`);
-      if (!existsSync(blobFile)) return att;
-      return {
-        id: att.id,
-        name: att.name,
-        mimeType: att.mimeType,
-        size: att.size,
-        ...(typeof att.sourceKind === 'string' ? { sourceKind: att.sourceKind } : {}),
-        kind: att.kind,
-        draftBlobDigest: digest,
-      };
-    });
-  }
-
   function draftRequest(payload, operation) {
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     if (!['desktop', 'quick_chat', 'tui'].includes(payload?.surface)) return { ok: false, code: 'NOT_FOUND' };
-    const rpc = operation === 'read'
+    return operation === 'read'
       ? classicCoreBridge.projectBotReadInputDraft(payload)
       : classicCoreBridge.projectBotWriteInputDraft(payload);
-    if (payload.conversationId !== undefined) return rpc;
-    return rpc.then(res => (
-      res?.code === 'RESOURCE_FEEDBACK_HOST_REQUIRED'
-        || (operation === 'read' && res?.code === 'DRAFT_TOO_LARGE_FOR_RPC')
-        ? ((!directory || directory.hasActiveBot(payload?.workspaceId)) ? inputDrafts[operation](payload) : { ok: false, code: 'NOT_FOUND' })
-        : res
-    ));
   }
 
   function matter(payload) {
@@ -470,9 +396,7 @@ export function createProjectAgentApplicationService({
         return { ok: false, code: 'INVALID_INPUT' };
       }
       const rpcSurface = payload.surface || 'desktop';
-      let rpcAttachments = payload.attachments
-        ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
-        : undefined;
+      let rpcAttachments = Array.isArray(payload.attachments) ? [...payload.attachments] : undefined;
       const feedback = restoreResourceFeedbackTransport(payload.resourceFeedback, payload.attachments);
       let conversationId = payload.conversationId;
       if (feedback.length) {
@@ -539,6 +463,8 @@ export function createProjectAgentApplicationService({
             'NOT_FOUND',
             'WORKSPACE_NOT_FOUND',
             'ATTACHMENT_LIMIT',
+            'ATTACHMENT_TOO_LARGE',
+            'PATH_DENIED',
             'INVALID_ATTACHMENT',
             'RUNTIME_ATTACHMENT_UNSUPPORTED',
             'INVALID_RESOURCE_FEEDBACK',
@@ -562,13 +488,12 @@ export function createProjectAgentApplicationService({
 
   function readInputImage(payload) {
     if (!open()) return disabled();
+    if (!coreAvailable()) return { ok: false, code: 'NOT_FOUND' };
     const { workspaceId, blobDigest, mimeType } = payload ?? {};
-    if (typeof workspaceId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(workspaceId)
-      || directory?.hasActiveBot?.(workspaceId) !== true) {
+    if (typeof workspaceId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(workspaceId)) {
       return { ok: false, code: 'NOT_FOUND' };
     }
-    const dataUrl = readInputImageBlob?.(workspaceId, blobDigest, mimeType);
-    return dataUrl ? { ok: true, dataUrl } : { ok: false, code: 'NOT_FOUND' };
+    return classicCoreBridge.projectBotReadInputImage({ workspaceId, blobDigest, mimeType });
   }
 
   function readQuietItemDetail(payload = {}) {
@@ -608,7 +533,7 @@ export function createProjectAgentApplicationService({
     }
     return classicCoreBridge.projectBotReadConversation(payload).then(page => {
       const recoveryAttention = classicCoreBridge.needsProjectBotRecoveryAttention?.(payload.workspaceId) === true;
-      const conciergeSteps = page.ok && payload.processFor && profileStore?.read?.(payload.workspaceId)?.kind === 'global'
+      const conciergeSteps = page.ok && payload.processFor && getBotProfile?.(payload.workspaceId)?.kind === 'global'
         ? globalConciergeSteps(page.messages, payload.processFor) : undefined;
       page = { ...page, recoveryAttention, ...(conciergeSteps ? { conciergeSteps } : {}) };
       if (Array.isArray(page.messages)) {
@@ -679,60 +604,23 @@ export function createProjectAgentApplicationService({
     return result;
   }
 
-  function parentHash(value) {
-    return typeof value === 'string' && value ? createHash('sha256').update(value).digest('hex').slice(0, 12) : null;
-  }
-
-  function recoveryFact(workspaceId) {
-    const status = readRecovery?.(workspaceId);
-    const code = status?.error || status?.code;
-    const safe = value => typeof value === 'string' && /^[a-z_]{1,40}$/.test(value) ? value : null;
-    const legacy = status?.legacy && typeof status.legacy === 'object' ? {
-      check: safe(status.legacy.check), seal: safe(status.legacy.seal), change: safe(status.legacy.change), file: safe(status.legacy.file),
-    } : null;
-    return {
-      code: typeof code === 'string' && /^[a-zA-Z0-9_:-]{1,120}$/.test(code) ? code : null,
-      phase: typeof status?.phase === 'string' ? status.phase : null,
-      ...(legacy?.check ? { check: legacy.check, seal: legacy.seal, change: legacy.change, file: legacy.file } : {}),
-    };
-  }
-
   async function listObligationGrants(payload = {}) {
     if (!open()) return disabled();
     if (!coreAvailable()) return { ok: false, code: 'obligation_store_unreadable' };
     const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : null;
     const parentConversationId = typeof payload.parentConversationId === 'string' ? payload.parentConversationId : undefined;
-    const recovery = recoveryFact(workspaceId);
-    const binding = obligationBinding(workspaceId);
-    const writer = recovery.code
-      ? { ok: false, code: recovery.code, check: recovery.check || null, seal: recovery.seal || null, change: recovery.change || null, file: recovery.file || null }
-      : { ok: true };
-    if (recovery.code) {
-      appendObligationLog({
-        event: 'recovery', workspaceId, code: recovery.code, phase: recovery.phase,
-        check: recovery.check || null, seal: recovery.seal || null, change: recovery.change || null, file: recovery.file || null,
-      });
-    }
     const res = await classicCoreBridge.projectBotListObligationGrants({
       ...(workspaceId !== null ? { workspaceId } : {}),
       ...(parentConversationId !== undefined ? { parentConversationId } : {}),
     });
     if (!res || res.ok === false) {
-      const code = res?.code || 'obligation_store_unreadable';
-      appendObligationLog({
-        event: 'list', workspaceId, runtime: recovery.code || 'ready', binding, raw: 0, count: 0,
-        parent: parentHash(parentConversationId), code, reason: [res?.cause || code],
-      });
-      return { ok: false, code };
+      return { ok: false, code: res?.code || 'obligation_store_unreadable' };
     }
-    const grants = Array.isArray(res.grants) ? res.grants : [];
-    const rawCount = typeof res.rawCount === 'number' ? res.rawCount : grants.length;
-    const reasons = Array.isArray(res.reasons) ? res.reasons : [];
-    appendObligationLog({
-      event: 'list', workspaceId, runtime: recovery.code || 'ready', binding, raw: rawCount, count: grants.length,
-      parent: parentHash(parentConversationId), reason: reasons, code: null,
-    });
-    return { ok: true, grants, writer };
+    return {
+      ok: true,
+      grants: Array.isArray(res.grants) ? res.grants : [],
+      writer: res.writer && typeof res.writer === 'object' ? res.writer : { ok: true },
+    };
   }
 
   function readUnknownOutcomePolicy(payload = {}) {
@@ -750,16 +638,11 @@ export function createProjectAgentApplicationService({
     if (!coreAvailable()) return unavailable();
     return classicCoreBridge
       .projectProfileSetUnknownOutcomePolicy({ workspaceId, tier: payload.tier })
-      .then((result) => {
-        appendObligationLog({
-          event: 'set_unknown_outcome_policy', workspaceId, tier: payload.tier, ok: result?.ok === true,
-          code: result?.ok === true ? null : result?.code || 'failed',
-          policyId: result?.policy?.policyId || null, revision: result?.policy?.revision ?? null,
-        });
-        return result?.ok === true
+      .then((result) => (
+        result?.ok === true
           ? { ok: true, policy: result.policy }
-          : { ok: false, code: result?.code || 'failed' };
-      });
+          : { ok: false, code: result?.code || 'failed' }
+      ));
   }
 
   async function requestClaimClosure(payload = {}) {
@@ -768,41 +651,20 @@ export function createProjectAgentApplicationService({
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
     const claimId = typeof payload.claimId === 'string' ? payload.claimId : null;
     if (!workspaceId || Boolean(sessionId) === Boolean(claimId)) return { ok: false, code: 'invalid_input' };
-    const logRequest = (requested) => {
-      appendObligationLog({
-        event: 'request_claim_closure', workspaceId, sessionId, ...(claimId ? { claimId } : {}),
-        ok: requested?.ok === true,
-        code: requested?.ok === true ? null : requested?.error || requested?.code || 'request_failed',
-        grantId: requested?.grantId || null,
-      });
-      return requested;
-    };
-    if (!rustBotHostActive()) return logRequest({ ok: false, code: 'obligation_unavailable' });
+    if (!rustBotHostActive()) return { ok: false, code: 'obligation_unavailable' };
     try {
-      return logRequest(await classicCoreBridge.projectBotRequestClaimClosure({
+      return await classicCoreBridge.projectBotRequestClaimClosure({
         workspaceId, ...(claimId ? { claimId } : { sessionId }),
-      }));
+      });
     } catch {
-      return logRequest({ ok: false, code: 'request_failed' });
+      return { ok: false, code: 'request_failed' };
     }
   }
 
   async function decideObligation(payload = {}) {
     if (!open()) return disabled();
-    const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : null;
-    const grantId = typeof payload.grantId === 'string' ? payload.grantId : null;
-    if (!rustBotHostActive()) {
-      appendObligationLog({ event: 'decide', workspaceId, grantId, ok: false, code: 'UNAVAILABLE' });
-      return { ok: false, code: 'UNAVAILABLE' };
-    }
-    const result = await classicCoreBridge.projectBotDecideObligation(payload);
-    const legacy = result?.legacy && typeof result.legacy === 'object' ? result.legacy : null;
-    appendObligationLog({
-      event: 'decide', workspaceId, grantId, ok: result?.ok === true,
-      code: result?.ok === false ? (result.error || result.code || 'failed') : null,
-      check: legacy?.check || null, seal: legacy?.seal || null, change: legacy?.change || null, file: legacy?.file || null,
-    });
-    return result;
+    if (!rustBotHostActive()) return { ok: false, code: 'UNAVAILABLE' };
+    return classicCoreBridge.projectBotDecideObligation(payload);
   }
 
   async function cancelSession(payload = {}) {
@@ -828,7 +690,7 @@ export function createProjectAgentApplicationService({
     if (!coreAvailable()) return { ok: false, code: 'HOST_OFFLINE' };
     const read = classicCoreBridge.projectBotListApprovals(payload);
     if (payload.directTurn !== true) return read;
-    const profile = profileStore?.read?.(payload.workspaceId);
+    const profile = getBotProfile?.(payload.workspaceId);
     if (profile?.kind !== 'global' || profile.agentConversationId !== payload.conversationId) return read;
     return read.then(result => result?.ok
       ? { ...result, directCards: globalCreationCards(result.directCards, [], payload.workspaceId, payload.conversationId) }
@@ -1017,13 +879,21 @@ export function createProjectAgentApplicationService({
     diagnostics: (...args) => typeof diagnostics === 'function' ? diagnostics(...args) : { ok: false, code: 'DIAGNOSTICS_UNAVAILABLE' },
     takeoverHost,
     controlRecovery,
-    dispose: () => expiry.dispose(),
+    dispose: () => {
+      if (changedTimer) clearTimeout(changedTimer);
+      if (conversationTimer) clearTimeout(conversationTimer);
+      changedTimer = null;
+      conversationTimer = null;
+      pendingChanged.clear();
+      pendingConversation.clear();
+    },
     list,
     listAttention,
     get,
-    readAccessPolicy: accessPolicy.read,
-    updateAccessPolicy: accessPolicy.update,
+    readAccessPolicy,
+    updateAccessPolicy,
     readAvatar,
+    readInlineCanvas,
     create,
     updateProfile,
     rebindFolder,

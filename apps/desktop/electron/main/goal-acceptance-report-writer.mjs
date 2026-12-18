@@ -7,7 +7,8 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { buildGoalAcceptanceReport, getDataHome } from './host-runtime/index.mjs';
+import { buildGoalAcceptanceReport } from './host-runtime/goal-acceptance-report.mjs';
+import { getDataHome } from './host-runtime/data-store.mjs';
 
 export function createGoalAcceptanceReportWriter({
   goalPlanStore,

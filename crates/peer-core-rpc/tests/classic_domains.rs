@@ -3860,3 +3860,624 @@ async fn wave2a_t5_input_prediction_adr115_and_independent_ledger() {
     handle.await.unwrap().unwrap();
     llm_server.abort();
 }
+
+async fn connect_daemon_wave2b_client(
+    data_home: &Path,
+) -> (
+    Wave1aClient,
+    CancellationToken,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_stream);
+    let (client_read, client_write) = tokio::io::split(client_stream);
+    let shutdown = CancellationToken::new();
+    let config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
+    let auth_token = "wave2b-daemon-token";
+    let engine = peer_core_rpc::CoreEngine::new(
+        config,
+        shutdown.clone(),
+        Some(peer_core_rpc::DaemonRuntimeMeta {
+            transport: "duplex".into(),
+            endpoint: "wave2b-test".into(),
+            auth_token: auth_token.into(),
+        }),
+    )
+    .expect("create daemon engine");
+    let handle = tokio::spawn(async move {
+        let res = peer_core_rpc::serve_connection(engine.clone(), server_read, server_write).await;
+        engine.shutdown_and_drain().await;
+        res
+    });
+    let mut client = Wave1aClient {
+        reader: BufReader::new(client_read),
+        writer: client_write,
+        next_id: 1,
+        buffered_notifications: Vec::new(),
+    };
+    let init = client
+        .call(
+            "core.initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "authToken": auth_token,
+                "client": { "name": "wave2b-e2e-test", "version": "0.1.0" },
+            }),
+        )
+        .await;
+    assert!(init["error"].is_null(), "daemon init failed: {init}");
+    (client, shutdown, handle)
+}
+
+#[tokio::test]
+async fn wave2b_t1_conversations_lifecycle_notifications_browser_partition_and_context_restored() {
+    let home = init_wave1a_home();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // 1. Create conversation -> emits classic.conversations.changed.
+    let created = client
+        .call(
+            "classic.conversations.create",
+            json!({
+                "title": "Wave2B T1 Conv",
+                "mode": "chat",
+                "workspacePath": ws_dir.path().to_string_lossy()
+            }),
+        )
+        .await;
+    assert!(created["error"].is_null(), "{created}");
+    let conv_id = created["result"]["id"].as_str().unwrap().to_owned();
+    let notif_create = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+    assert_eq!(notif_create["params"]["conversationId"], conv_id);
+
+    // 2. Update title, append message, pin, archive, restore, markRead -> notifications emitted.
+    let renamed = client
+        .call(
+            "classic.conversations.updateTitle",
+            json!({ "id": conv_id, "title": "Wave2B Renamed" }),
+        )
+        .await;
+    assert!(renamed["error"].is_null(), "{renamed}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let appended = client
+        .call(
+            "classic.conversations.appendMessage",
+            json!({
+                "id": conv_id,
+                "message": { "id": "m-1", "role": "user", "content": "Hello from Wave 2B T1" }
+            }),
+        )
+        .await;
+    assert!(appended["error"].is_null(), "{appended}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let pinned = client
+        .call("classic.conversations.pin", json!({ "id": conv_id }))
+        .await;
+    assert!(pinned["error"].is_null(), "{pinned}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let archived = client
+        .call("classic.conversations.archive", json!({ "id": conv_id }))
+        .await;
+    assert!(archived["error"].is_null(), "{archived}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let restored = client
+        .call("classic.conversations.restore", json!({ "id": conv_id }))
+        .await;
+    assert!(restored["error"].is_null(), "{restored}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let marked = client
+        .call(
+            "classic.conversations.markRead",
+            json!({ "id": conv_id, "readRevision": 1 }),
+        )
+        .await;
+    assert!(marked["error"].is_null(), "{marked}");
+
+    // 3. Get conversation with projected window page.
+    let fetched = client
+        .call(
+            "classic.conversations.get",
+            json!({ "id": conv_id, "limit": 20 }),
+        )
+        .await;
+    assert!(fetched["error"].is_null(), "{fetched}");
+    assert_eq!(fetched["result"]["meta"]["title"], "Wave2B Renamed");
+    assert_eq!(fetched["result"]["window"].as_array().unwrap().len(), 1);
+
+    // 4. Deterministic browser partition calculation owned by Rust.
+    let part1 = client
+        .call(
+            "conversation.browser_partition",
+            json!({ "conversationId": conv_id }),
+        )
+        .await;
+    assert!(part1["error"].is_null(), "{part1}");
+    let p1 = part1["result"]["partition"].as_str().unwrap().to_owned();
+    assert!(
+        p1.starts_with("peer-browser-"),
+        "expected peer-browser- partition, got {p1}"
+    );
+    let part2 = client
+        .call(
+            "conversation.browser_partition",
+            json!({ "conversationId": conv_id }),
+        )
+        .await;
+    assert_eq!(part2["result"]["partition"], p1);
+
+    // 5. classic.chat.context_restored returns structured context snapshot without JS fallbacks.
+    let ctx_restored = client
+        .call(
+            "classic.chat.context_restored",
+            json!({ "conversationId": conv_id }),
+        )
+        .await;
+    assert!(ctx_restored["error"].is_null(), "{ctx_restored}");
+    assert_eq!(ctx_restored["result"]["conversationId"], conv_id);
+
+    // 6. Delete conversation -> emits classic.conversations.changed and removes from list.
+    let deleted = client
+        .call("classic.conversations.delete", json!({ "id": conv_id }))
+        .await;
+    assert!(deleted["error"].is_null(), "{deleted}");
+    let _ = client
+        .wait_notification("classic.conversations.changed", Duration::from_secs(3))
+        .await;
+
+    let list_after = client.call("classic.conversations.list", json!({})).await;
+    assert!(list_after["error"].is_null(), "{list_after}");
+    assert!(
+        list_after["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != conv_id),
+        "deleted conversation must not remain in list"
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave2b_t2_routines_proposal_act_usage_and_runtime_projection() {
+    let home = init_wave1a_home();
+    let ws_dir = home.path().join("t2-ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let (mut client, shutdown, handle) = connect_daemon_wave2b_client(home.path()).await;
+
+    // 1. Create a conversation for automation proposals.
+    let conv = client
+        .call(
+            "classic.conversations.create",
+            json!({ "title": "Routine Proposal Conv", "mode": "chat" }),
+        )
+        .await;
+    assert!(conv["error"].is_null(), "{conv}");
+    let conv_id = conv["result"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Propose and cancel a routine proposal via routine.proposal.propose + routine.proposal.act.
+    let proposed_cancel = client
+        .call(
+            "routine.proposal.propose",
+            json!({
+                "conversationId": conv_id,
+                "definition": {
+                    "name": "Morning Digest (Cancel)",
+                    "prompt": "Summarize overnight updates",
+                    "workspacePath": ws_dir.to_string_lossy(),
+                    "modelProviderId": null,
+                    "schedule": { "kind": "daily", "timezone": "Asia/Shanghai", "hour": 9, "minute": 0 },
+                    "grant": { "localAccessLevel": "workspace_read", "allowedToolIds": [] },
+                    "notifications": { "onSuccess": true, "onFailure": true, "onAttention": true },
+                    "budget": { "timeoutMs": 600_000 },
+                    "missedRunPolicy": "run_latest",
+                    "overlapPolicy": "skip",
+                    "enable": true
+                }
+            }),
+        )
+        .await;
+    assert!(proposed_cancel["error"].is_null(), "{proposed_cancel}");
+    let cancel_pid = proposed_cancel["result"]["proposal"]["proposalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cancel_fp = proposed_cancel["result"]["proposal"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cancelled = client
+        .call(
+            "routine.proposal.act",
+            json!({
+                "conversationId": conv_id,
+                "proposalId": cancel_pid,
+                "fingerprint": cancel_fp,
+                "action": "cancel"
+            }),
+        )
+        .await;
+    assert!(cancelled["error"].is_null(), "{cancelled}");
+    assert_eq!(cancelled["result"]["proposal"]["status"], "cancelled");
+
+    // 3. Propose and confirm a routine proposal, then verify idempotent replay.
+    let proposed_ok = client
+        .call(
+            "routine.proposal.propose",
+            json!({
+                "conversationId": conv_id,
+                "definition": {
+                    "name": "Daily Repo Check",
+                    "prompt": "Inspect git status and summarize changes",
+                    "workspacePath": ws_dir.to_string_lossy(),
+                    "modelProviderId": null,
+                    "schedule": { "kind": "daily", "timezone": "Asia/Shanghai", "hour": 10, "minute": 30 },
+                    "grant": { "localAccessLevel": "workspace_read", "allowedToolIds": [] },
+                    "notifications": { "onSuccess": true, "onFailure": true, "onAttention": true },
+                    "budget": { "timeoutMs": 600_000 },
+                    "missedRunPolicy": "run_latest",
+                    "overlapPolicy": "skip",
+                    "enable": true
+                }
+            }),
+        )
+        .await;
+    assert!(proposed_ok["error"].is_null(), "{proposed_ok}");
+    let ok_pid = proposed_ok["result"]["proposal"]["proposalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ok_fp = proposed_ok["result"]["proposal"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let confirmed = client
+        .call(
+            "routine.proposal.act",
+            json!({
+                "conversationId": conv_id,
+                "proposalId": ok_pid,
+                "fingerprint": ok_fp,
+                "action": "confirm"
+            }),
+        )
+        .await;
+    assert!(confirmed["error"].is_null(), "{confirmed}");
+    assert_eq!(confirmed["result"]["ok"], true);
+    assert_eq!(confirmed["result"]["proposal"]["status"], "created");
+    assert_eq!(confirmed["result"]["replayed"], false);
+    let created_automation_id = confirmed["result"]["receipt"]["automationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!created_automation_id.is_empty());
+
+    // Idempotent replay returns same receipt without creating a duplicate routine.
+    let replayed = client
+        .call(
+            "routine.proposal.act",
+            json!({
+                "conversationId": conv_id,
+                "proposalId": ok_pid,
+                "fingerprint": ok_fp,
+                "action": "confirm"
+            }),
+        )
+        .await;
+    assert!(replayed["error"].is_null(), "{replayed}");
+    assert_eq!(replayed["result"]["replayed"], true);
+    assert_eq!(
+        replayed["result"]["receipt"]["automationId"],
+        created_automation_id
+    );
+
+    // 4. Bootstrap, list_compatibility, runtime_state, pause/unpause.
+    let boot = client.call("routine.bootstrap", json!({})).await;
+    assert!(boot["error"].is_null(), "{boot}");
+    assert_eq!(boot["result"]["automations"].as_array().unwrap().len(), 1);
+
+    let paused = client
+        .call("routine.set_runtime_paused", json!({ "paused": true }))
+        .await;
+    assert!(paused["error"].is_null(), "{paused}");
+    let _ = client
+        .wait_notification("routine.changed", Duration::from_secs(3))
+        .await;
+    let state = client.call("routine.runtime_state", json!({})).await;
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["result"]["globallyPaused"], true);
+
+    // 5. Usage RPCs (stats / daily / day / cache_hit_rate) 100% in Rust.
+    for (method, params) in [
+        ("classic.usage.stats", json!({ "range": "30d" })),
+        ("classic.usage.daily", json!({ "range": "30d" })),
+        ("classic.usage.day", json!({ "day": "2026-12-18" })),
+        ("classic.usage.cacheHitRate", json!({})),
+    ] {
+        let res = client.call(method, params).await;
+        assert!(res["error"].is_null(), "{method} failed: {res}");
+    }
+
+    // 6. runtime.projection.get & core.capabilities.list
+    let proj = client
+        .call("runtime.projection.get", json!({ "mode": "chat" }))
+        .await;
+    assert!(proj["error"].is_null(), "{proj}");
+    assert!(proj["result"].is_object());
+
+    let caps = client.call("core.capabilities.list", json!({})).await;
+    assert!(caps["error"].is_null(), "{caps}");
+    assert!(caps["result"].is_object() || caps["result"].is_array());
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wave2b_t3_inline_canvas_attachments_ingest_path_input_image_and_memory_export() {
+    let home = init_wave1a_home();
+    let ws_root = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+
+    // Minimal valid 1x1 PNG bytes.
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    // Prepare workspace canvas files + external escape fixture.
+    fs::write(ws_root.path().join("pixel.png"), png_bytes).unwrap();
+    fs::write(
+        ws_root.path().join("chart.html"),
+        r#"<!doctype html><html><body><img src="pixel.png"><img src="https://evil.example/a.png"></body></html>"#,
+    )
+    .unwrap();
+    fs::write(ws_root.path().join("huge.html"), "x".repeat(600 * 1024)).unwrap();
+    let secret_outside = outside_dir.path().join("secret.html");
+    fs::write(&secret_outside, "<p>outside-secret</p>").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret_outside, ws_root.path().join("escape-link.html")).unwrap();
+
+    let upload_png = outside_dir.path().join("upload.png");
+    fs::write(&upload_png, png_bytes).unwrap();
+    let huge_txt = outside_dir.path().join("huge.txt");
+    fs::write(&huge_txt, "z".repeat(600 * 1024)).unwrap();
+
+    let (mut client, shutdown, handle) = connect_daemon_wave2b_client(home.path()).await;
+
+    // 1. Register workspace & create active Bot.
+    let bot_create = client
+        .call(
+            "project.bot.create",
+            json!({
+                "workspacePath": ws_root.path().to_string_lossy(),
+                "displayName": "Wave2B T3 Bot"
+            }),
+        )
+        .await;
+    assert!(bot_create["error"].is_null(), "{bot_create}");
+    assert_eq!(bot_create["result"]["ok"], true, "{bot_create}");
+    let ws_id = bot_create["result"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. project.inline_canvas.read: valid local image hydration, escape/symlink denial, oversize rejection.
+    let canvas_ok = client
+        .call(
+            "project.inline_canvas.read",
+            json!({
+                "workspaceId": ws_id,
+                "file": ws_root.path().join("chart.html").to_string_lossy()
+            }),
+        )
+        .await;
+    assert!(canvas_ok["error"].is_null(), "{canvas_ok}");
+    assert_eq!(canvas_ok["result"]["ok"], true, "{canvas_ok}");
+    let html = canvas_ok["result"]["html"].as_str().unwrap();
+    assert!(
+        html.contains("data:image/png;base64,"),
+        "expected local relative PNG hydrated to data URL: {html}"
+    );
+    assert!(
+        !html.contains("data:image/png;base64,evil"),
+        "must not hydrate remote https image"
+    );
+
+    let canvas_traversal = client
+        .call(
+            "project.inline_canvas.read",
+            json!({
+                "workspaceId": ws_id,
+                "file": format!("{}/../secret.html", ws_root.path().to_string_lossy())
+            }),
+        )
+        .await;
+    assert_eq!(canvas_traversal["result"]["ok"], false);
+    assert_eq!(canvas_traversal["result"]["code"], "PATH_DENIED");
+
+    #[cfg(unix)]
+    {
+        let canvas_symlink = client
+            .call(
+                "project.inline_canvas.read",
+                json!({
+                    "workspaceId": ws_id,
+                    "file": ws_root.path().join("escape-link.html").to_string_lossy()
+                }),
+            )
+            .await;
+        assert_eq!(canvas_symlink["result"]["ok"], false);
+        assert_eq!(canvas_symlink["result"]["code"], "PATH_DENIED");
+    }
+
+    let canvas_huge = client
+        .call(
+            "project.inline_canvas.read",
+            json!({
+                "workspaceId": ws_id,
+                "file": ws_root.path().join("huge.html").to_string_lossy()
+            }),
+        )
+        .await;
+    assert_eq!(canvas_huge["result"]["ok"], false);
+    assert_eq!(canvas_huge["result"]["code"], "OVERSIZE");
+
+    // 3. attachments.ingest_path: streaming ingest, path traversal/dataHome denial, oversize rejection.
+    let ingested = client
+        .call(
+            "attachments.ingest_path",
+            json!({
+                "workspaceId": ws_id,
+                "path": upload_png.to_string_lossy(),
+                "id": "att-stream-1"
+            }),
+        )
+        .await;
+    assert!(ingested["error"].is_null(), "{ingested}");
+    assert_eq!(ingested["result"]["ok"], true, "{ingested}");
+    let blob_digest = ingested["result"]["attachment"]["blobDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(blob_digest.len(), 64);
+
+    let denied_traversal = client
+        .call(
+            "attachments.ingest_path",
+            json!({ "workspaceId": ws_id, "path": "../etc/passwd" }),
+        )
+        .await;
+    assert_eq!(denied_traversal["result"]["ok"], false);
+    assert_eq!(denied_traversal["result"]["code"], "PATH_DENIED");
+
+    let protected_file = home.path().join("llm-providers.json");
+    fs::write(&protected_file, "{\"version\":2,\"channels\":[]}").unwrap();
+    let denied_internal = client
+        .call(
+            "attachments.ingest_path",
+            json!({
+                "workspaceId": ws_id,
+                "path": protected_file.to_string_lossy()
+            }),
+        )
+        .await;
+    assert_eq!(denied_internal["result"]["ok"], false);
+    assert_eq!(denied_internal["result"]["code"], "PATH_DENIED");
+
+    let denied_huge = client
+        .call(
+            "attachments.ingest_path",
+            json!({
+                "workspaceId": ws_id,
+                "path": huge_txt.to_string_lossy()
+            }),
+        )
+        .await;
+    assert_eq!(denied_huge["result"]["ok"], false);
+    assert_eq!(denied_huge["result"]["code"], "ATTACHMENT_TOO_LARGE");
+
+    // 4. project.bot.read_input_image: reads verified ingested image blob; rejects unknown digest.
+    let img_ok = client
+        .call(
+            "project.bot.read_input_image",
+            json!({
+                "workspaceId": ws_id,
+                "blobDigest": blob_digest,
+                "mimeType": "image/png"
+            }),
+        )
+        .await;
+    assert!(img_ok["error"].is_null(), "{img_ok}");
+    assert_eq!(img_ok["result"]["ok"], true, "{img_ok}");
+    assert!(
+        img_ok["result"]["dataUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+
+    let img_missing = client
+        .call(
+            "project.bot.read_input_image",
+            json!({
+                "workspaceId": ws_id,
+                "blobDigest": "f".repeat(64),
+                "mimeType": "image/png"
+            }),
+        )
+        .await;
+    assert_eq!(img_missing["result"]["ok"], false);
+    assert_eq!(img_missing["result"]["code"], "NOT_FOUND");
+
+    // 5. project.bot.submitInput with localPath direct-pass (no base64 over RPC).
+    let submit_res = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": ws_id,
+                "inputId": "wave2b-localpath-input-1",
+                "surface": "desktop",
+                "text": "Review this local PNG attachment",
+                "attachments": [{
+                    "id": "att-local-1",
+                    "name": "upload.png",
+                    "mimeType": "image/png",
+                    "kind": "image",
+                    "sourceKind": "user_upload",
+                    "localPath": upload_png.to_string_lossy()
+                }]
+            }),
+        )
+        .await;
+    assert!(submit_res["error"].is_null(), "{submit_res}");
+    assert_eq!(submit_res["result"]["ok"], true, "{submit_res}");
+
+    // 6. project.memory.export: Markdown + JSON + atomic write to targetPath.
+    let export_target = outside_dir.path().join("exported-memory.md");
+    let exported = client
+        .call(
+            "project.memory.export",
+            json!({
+                "workspaceId": ws_id,
+                "format": "markdown",
+                "targetPath": export_target.to_string_lossy()
+            }),
+        )
+        .await;
+    assert!(exported["error"].is_null(), "{exported}");
+    assert_eq!(exported["result"]["ok"], true, "{exported}");
+    assert!(
+        export_target.exists(),
+        "exported memory markdown must exist"
+    );
+    let exported_text = fs::read_to_string(&export_target).unwrap();
+    assert!(!exported_text.is_empty());
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}

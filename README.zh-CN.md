@@ -147,6 +147,6 @@ pnpm dev
 
 在 Linux x64 上，用 `pnpm pack:linux` 构建解包形式的桌面应用，或用 `pnpm dist:linux` 构建 AppImage 和 `.deb`。打包需要 `fakeroot` 和 `dpkg`。
 
-阅读 [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#mcp)、[Skills](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#skill) 与 [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#plugin) 指南。在自定义 Node 宿主中集成可参考 [Runtime SDK](packages/runtime-sdk/README.md)。
+阅读 [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#mcp)、[Skills](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#skill) 与 [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#plugin) 指南。
 
 贡献前请阅读 [AGENTS.md](AGENTS.md)。架构决策维护于 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge)。Peer 采用 [MIT 许可证](LICENSE)。

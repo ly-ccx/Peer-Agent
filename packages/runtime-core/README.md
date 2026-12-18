@@ -28,4 +28,4 @@ registry.replace(nextProvider);
 
 ## Version policy
 
-Follows the repository root `VERSION` and the same release tag as protocol / runtime-sdk / CLI / Desktop during beta.
+Follows the repository root `VERSION` and the same release tag as protocol / CLI / Desktop during beta.

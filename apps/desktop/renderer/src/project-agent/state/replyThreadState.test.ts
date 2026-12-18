@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createProjectInputRecovery } from '@peer-agent/runtime-core';
+import { createProjectInputRecovery } from './projectInputRecovery.ts';
 import { applyOptimistic, normalizeBotMessage, type BotChatMessage } from './botConversationState.ts';
 import type { BotReplyRow } from './botReplyContinuity.ts';
 import {

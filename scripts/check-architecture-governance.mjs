@@ -204,45 +204,22 @@ function assertSystemContextProtocolContracts() {
     fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into classicCoreBridge.');
   }
 
-  const projectInstructionsSource = readText('packages/system-context/src/sources/project-instructions-source.mjs');
-  if (!projectInstructionsSource.includes('configInstructions')) {
-    fail('project-instructions-source.mjs must admit configured instructions through the project.instructions Context Source.');
-  }
-
-  const promptAssembler = readText('packages/system-context/src/prompt-assembler.mjs');
-  if (!promptAssembler.includes('createProviderPromptSource')) {
-    fail('Default System Context assembly must register runtime.provider for provider/model prompt selection.');
-  }
-  if (!promptAssembler.includes('createContextExtensionPromptSource')) {
-    fail('Default System Context assembly must register runtime.contextExtensions for controlled Plugin/Skill/MCP context contributions.');
-  }
-  const providerSourcePath = 'packages/system-context/src/sources/provider-source.mjs';
-  if (!existsSync(path.join(repoRoot, providerSourcePath))) {
-    fail(`Provider/model Context Source is missing: ${providerSourcePath}`);
-  } else {
-    const providerSource = readText(providerSourcePath);
-    for (const forbidden of ['fetch(', 'request body', 'messages.create', 'chat/completions']) {
-      if (providerSource.includes(forbidden)) {
-        fail(`${providerSourcePath} must not own provider wire-format encoding (${forbidden}); keep that in provider encoders/adapters.`);
-      }
+  // ADR 165 Wave 2B: System Context assembly lives in Rust `crates/peer-runtime/src/system_context/`.
+  // Legacy `@peer-agent/system-context` package is retired.
+  for (const rustSystemContextPath of [
+    'crates/peer-runtime/src/system_context/instructions.rs',
+    'crates/peer-runtime/src/system_context/ordinary.rs',
+    'crates/peer-runtime/src/system_context/continuity.rs',
+    'crates/peer-runtime/src/system_context/explorer.rs',
+    'crates/peer-runtime/src/system_context/delegated.rs',
+  ]) {
+    if (!existsSync(path.join(repoRoot, rustSystemContextPath))) {
+      fail(`Required Rust System Context module is missing: ${rustSystemContextPath}`);
     }
   }
-
-  const extensionSourcePath = 'packages/system-context/src/sources/context-extension-source.mjs';
-  if (!existsSync(path.join(repoRoot, extensionSourcePath))) {
-    fail(`Controlled context extension source is missing: ${extensionSourcePath}`);
-  } else {
-    const extensionSource = readText(extensionSourcePath);
-    for (const snippet of ['ALLOWED_EXTENSION_LAYERS', 'does not grant local execution permission', 'Tool Result or Evidence']) {
-      if (!extensionSource.includes(snippet)) {
-        fail(`${extensionSourcePath} must keep Plugin/Skill/MCP context contributions bounded (${snippet}).`);
-      }
-    }
-  }
-
   const desktopPromptAdapter = readText('apps/desktop/electron/main/prompt/index.mjs');
-  if (!desktopPromptAdapter.includes("from '@peer-agent/system-context'")) {
-    fail('Desktop System Context adapter must consume @peer-agent/system-context.');
+  if (/from\s+['"]@peer-agent\/system-context/.test(desktopPromptAdapter)) {
+    fail('Desktop prompt adapter must not import retired @peer-agent/system-context.');
   }
 
   const host = readText('crates/peer-runtime/src/conversation_host.rs');
@@ -396,19 +373,59 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/host-runtime/project-registry.mjs',
     'apps/desktop/electron/main/host-runtime/skill-store.mjs',
     'apps/desktop/electron/main/host-runtime/input-prediction',
+    // ADR 165 Wave 2B: retired host-runtime super-barrel, conversation/automation/usage/project-agent JS fallbacks,
+    // dead JS kernel modules, and retired TS workspace packages (@peer-agent/runtime-sdk, @peer-agent/system-context).
+    'apps/desktop/electron/main/host-runtime/index.mjs',
+    'apps/desktop/electron/main/host-runtime/storage.mjs',
+    'apps/desktop/electron/main/host-runtime/models.mjs',
+    'apps/desktop/electron/main/host-runtime/providers.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent.mjs',
+    'apps/desktop/electron/main/host-runtime/automation-store.mjs',
+    'apps/desktop/electron/main/host-runtime/tool-artifact-store.mjs',
+    'apps/desktop/electron/main/host-runtime/model-router.mjs',
+    'apps/desktop/electron/main/host-runtime/model-catalog.mjs',
+    'apps/desktop/electron/main/host-runtime/model-channel-wire.mjs',
+    'apps/desktop/electron/main/host-runtime/model-provider-contracts.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/obligation-log.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/execution-scheduler.mjs',
+    'apps/desktop/electron/main/conversation-application-service.mjs',
+    'apps/desktop/electron/main/conversation-load-handle.mjs',
+    'apps/desktop/electron/main/conversation-model-binding.mjs',
+    'apps/desktop/electron/main/conversation-read-projection.mjs',
+    'apps/desktop/electron/main/conversation-store.mjs',
+    'apps/desktop/electron/main/automation-runtime-owner.mjs',
+    'apps/desktop/electron/main/automation-chat-proposal-service.mjs',
+    'apps/desktop/electron/main/automation-store.mjs',
+    'apps/desktop/electron/main/usage-stats.mjs',
+    'apps/desktop/electron/main/usage-daily.mjs',
+    'apps/desktop/electron/main/usage-day.mjs',
+    'apps/desktop/electron/main/usage-pricing.mjs',
+    'apps/desktop/electron/main/usage-request-log.mjs',
+    'apps/desktop/electron/main/cache-hit-rate.mjs',
+    'apps/desktop/electron/main/inline-canvas-file.mjs',
+    'apps/desktop/electron/main/file-revision.mjs',
+    'apps/desktop/electron/main/project-agent/attention-expiry.mjs',
+    'apps/desktop/electron/main/project-agent/model-controls.mjs',
+    'apps/desktop/electron/main/project-agent/profile-policy.mjs',
+    'apps/desktop/electron/main/project-agent/bot-access-policy-service.mjs',
+    'packages/runtime-sdk',
+    'packages/system-context',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
   }
 
-  // ADR 165 Wave 2A: required Rust RPC modules owning Settings, Workspace, ModelRouting, Skills & InputPrediction.
+  // ADR 165 Wave 2A + 2B: required Rust RPC modules owning Settings, Workspace, ModelRouting,
+  // Skills, InputPrediction, Project Attachments/InlineCanvas, and Obligation Audit Log.
   for (const rustRpcModule of [
     'crates/peer-core-rpc/src/settings_rpc.rs',
     'crates/peer-core-rpc/src/workspace_rpc.rs',
     'crates/peer-core-rpc/src/model_routing_rpc.rs',
     'crates/peer-core-rpc/src/classic_skills.rs',
     'crates/peer-core-rpc/src/input_prediction_rpc.rs',
+    'crates/peer-core-rpc/src/project_attachments_rpc.rs',
+    'crates/peer-core-rpc/src/obligation_log.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustRpcModule))) {
       fail(`Required Rust Peer Core Wave 2A RPC module is missing: ${rustRpcModule}`);
@@ -454,8 +471,55 @@ function assertDesktopConvergedOnRustCore() {
     ...(desktopPkg.devDependencies || {}),
     ...(desktopPkg.optionalDependencies || {}),
   };
-  if ('@peer-agent/credential-helper' in desktopDeps) {
-    fail('apps/desktop/package.json must not depend on retired @peer-agent/credential-helper.');
+  for (const retiredDep of [
+    '@peer-agent/credential-helper',
+    '@peer-agent/runtime-sdk',
+    '@peer-agent/system-context',
+  ]) {
+    if (retiredDep in desktopDeps) {
+      fail(`apps/desktop/package.json must not depend on retired ${retiredDep}.`);
+    }
+  }
+
+  // ADR 165 Wave 2B: renderer must have zero imports from all 4 legacy TS packages.
+  const rendererFiles = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs']);
+  const legacyRendererPkgRe = /@peer-agent\/(?:conversation-store|runtime-core|runtime-sdk|system-context)(?:['"/]|$)/;
+  for (const filePath of rendererFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    if (legacyRendererPkgRe.test(content)) {
+      fail(`Renderer file ${relative(filePath)} must not import retired/legacy TS packages (ADR 165 Wave 2B).`);
+    }
+  }
+
+  // ADR 165 Wave 2B: zero fs.watch / watch( in Electron main project-agent production files,
+  // and main.mjs must not directly watch ~/.peer-agent business directories/files.
+  const projectAgentProdFiles = collectFiles('apps/desktop/electron/main/project-agent', ['.mjs', '.cjs', '.js'])
+    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  for (const filePath of projectAgentProdFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    if (/\b(?:fs\.watch|fsWatch|watch)\s*\(/.test(content)) {
+      fail(`${relative(filePath)} must not call fs.watch/watch() (ADR 165 Wave 2B — Rust Core emits change notifications).`);
+    }
+  }
+  const mainSourceForWatchCheck = readText('apps/desktop/electron/main/main.mjs');
+  const mainWatchCalls = [...mainSourceForWatchCheck.matchAll(/\b(?:fs\.watch|fsWatch)\s*\(/g)];
+  if (mainWatchCalls.length > 1) {
+    fail(`apps/desktop/electron/main/main.mjs has ${mainWatchCalls.length} fs.watch calls; only the Wave-3 workspace dir watcher (fileAccessApplicationService) may remain.`);
+  }
+  for (const forbiddenWave2bImport of [
+    'host-runtime/index.mjs',
+    'conversation-application-service.mjs',
+    'automation-runtime-owner.mjs',
+    'usage-stats.mjs',
+    'inline-canvas-file.mjs',
+    'obligation-log.mjs',
+  ]) {
+    for (const filePath of desktopMainProdFiles) {
+      const content = readFileSync(filePath, 'utf8');
+      if (content.includes(forbiddenWave2bImport)) {
+        fail(`${relative(filePath)} must not reference retired Wave 2B module ${forbiddenWave2bImport}.`);
+      }
+    }
   }
 
   for (const helperPath of [
@@ -644,13 +708,17 @@ function assertContextAccountingPolicyIsCentralized() {
   if (!normalCompletion || /persistMessages\(/.test(normalCompletion)) {
     fail('Renderer normal done handling must not replace messages after main persists context accounting.');
   }
+  const classicConversationsRpc = readText('crates/peer-core-rpc/src/classic_conversations.rs');
   for (const required of [
-    'conversationStore.getLatestContextObservation',
-    'createRestoredObservedContextAccountingSnapshot',
+    'handle_context_restored',
+    'read_context_snapshot',
   ]) {
-    if (!desktopMain.includes(required)) {
-      fail(`Desktop observed-only restore is missing durable provider evidence: ${required}.`);
+    if (!classicConversationsRpc.includes(required)) {
+      fail(`Rust Core classic.chat.context_restored is missing durable provider evidence seam: ${required}.`);
     }
+  }
+  if (!desktopMain.includes('classicCoreBridge.chatContextRestored')) {
+    fail('Desktop main.mjs must route chat:context:restored directly through classicCoreBridge.chatContextRestored.');
   }
   for (const forbidden of [
     'latestObservedUsageFromMessages',

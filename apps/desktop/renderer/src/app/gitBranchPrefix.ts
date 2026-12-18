@@ -13,7 +13,7 @@
 import {
   DEFAULT_GIT_BRANCH_PREFIX,
   resolveGitBranchPrefix,
-} from '@peer-agent/system-context/host-config-instructions';
+} from '@peer-agent/protocol';
 
 export {
   DEFAULT_GIT_BRANCH_PREFIX,

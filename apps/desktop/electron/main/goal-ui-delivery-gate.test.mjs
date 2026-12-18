@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { evaluateVerificationGate } from './host-runtime/project-agent.mjs';
+import { evaluateVerificationGate } from './host-runtime/goal-verification-policy.mjs';
 
 const plan = { tasks: [{ taskId: 'done', status: 'completed', evidenceRefs: ['mechanical'] }] };
 for (const host of ['web', 'desktop']) {

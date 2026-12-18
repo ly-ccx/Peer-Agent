@@ -369,6 +369,7 @@ pub struct ProjectHostRuntime {
     presence: presence::Presence,
     presence_observation: Mutex<()>,
     interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
+    attention_expiries: Mutex<HashMap<String, (String, CancellationToken)>>,
     #[cfg(test)]
     model_publish_notices: AtomicUsize,
     #[cfg(test)]
@@ -464,6 +465,7 @@ impl ProjectHostRuntime {
             presence: presence::Presence::new(),
             presence_observation: Mutex::new(()),
             interaction_models: Mutex::new(None),
+            attention_expiries: Mutex::new(HashMap::new()),
             #[cfg(test)]
             model_publish_notices: AtomicUsize::new(0),
             #[cfg(test)]
@@ -744,6 +746,111 @@ impl ProjectHostRuntime {
 
     pub fn emit_memory_policy_changed(&self, workspace_ids: Vec<String>) {
         self.emit_workspace_changes(workspace_ids, true);
+    }
+
+    pub(crate) fn read_recovery_status(&self, workspace_id: &str) -> Option<Value> {
+        self.recovery_status
+            .lock()
+            .ok()
+            .and_then(|g| g.get(workspace_id).cloned())
+    }
+
+    /// Schedule a lightweight push notification when a workspace's attention item
+    /// expires (replaces Electron `project-agent/attention-expiry.mjs`).
+    pub(crate) fn observe_attention_expiry(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        expires_at: Option<&str>,
+    ) {
+        if workspace_id.is_empty() {
+            return;
+        }
+        let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
+        let mut emit_now = false;
+        let next_cancel = {
+            let mut map = self
+                .attention_expiries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((prev_exp, _)) = map.get(workspace_id)
+                && expires_at == Some(prev_exp.as_str())
+            {
+                return;
+            }
+            if let Some((prev_exp, prev_tok)) = map.remove(workspace_id) {
+                prev_tok.cancel();
+                if peer_project_agent::parse_iso_ms(&prev_exp).is_some_and(|at| at <= now_ms) {
+                    emit_now = true;
+                }
+            }
+            if let Some(exp) = expires_at
+                && let Some(at_ms) = peer_project_agent::parse_iso_ms(exp)
+                && at_ms > now_ms
+            {
+                let delay_ms = (at_ms - now_ms).min(i32::MAX as i64) as u64;
+                let tok = self.peer.shutdown_child_token();
+                map.insert(workspace_id.to_owned(), (exp.to_owned(), tok.clone()));
+                Some((exp.to_owned(), delay_ms, tok))
+            } else {
+                None
+            }
+        };
+        if emit_now {
+            self.emit_changed(vec![workspace_id.to_owned()]);
+            self.emit_conversation_changed(workspace_id, None);
+        }
+        if let Some((expected_exp, delay_ms, tok)) = next_cancel {
+            let weak = Arc::downgrade(self);
+            let ws = workspace_id.to_owned();
+            self.spawner.spawn_send(async move {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let still_current = {
+                    let mut map = rt
+                        .attention_expiries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if map.get(&ws).is_some_and(|(cur, _)| cur == &expected_exp) {
+                        map.remove(&ws);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_current {
+                    let cur_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
+                    let target_ms = peer_project_agent::parse_iso_ms(&expected_exp).unwrap_or(0);
+                    if cur_ms < target_ms {
+                        rt.observe_attention_expiry(&ws, Some(&expected_exp));
+                    } else {
+                        rt.emit_changed(vec![ws.clone()]);
+                        rt.emit_conversation_changed(&ws, None);
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn retain_attention_expiries(&self, active_workspace_ids: &[String]) {
+        let keep: HashSet<&str> = active_workspace_ids.iter().map(String::as_str).collect();
+        let mut map = self
+            .attention_expiries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|ws, (_, tok)| {
+            if keep.contains(ws.as_str()) {
+                true
+            } else {
+                tok.cancel();
+                false
+            }
+        });
     }
 
     fn emit_workspace_changes(&self, workspace_ids: Vec<String>, memory_policy_changed: bool) {
@@ -2844,6 +2951,11 @@ impl ProjectHostRuntime {
         if let Ok(mut approvals) = self.live_approvals.lock() {
             for (_, waiter) in approvals.drain() {
                 let _ = waiter.tx.send(LocalPermissionDecision::Cancel);
+            }
+        }
+        if let Ok(mut expiries) = self.attention_expiries.lock() {
+            for (_, (_, tok)) in expiries.drain() {
+                tok.cancel();
             }
         }
     }

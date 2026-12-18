@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { interactiveArtifactRef } from '../../packages/protocol/dist/index.js';
-import { createBotProfileStore } from '../../apps/desktop/electron/main/host-runtime/project-agent.mjs';
+import { createBotProfileStore } from '../../apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs';
 import { createInteractiveResultStore, createInteractiveRetention, createInteractiveStateStore, INTERACTIVE_RETENTION_SOURCES,
   readLocalInteractiveText, runInteractiveValidation } from '../../apps/desktop/electron/main/host-runtime/interactive-results.mjs';
 
