@@ -57,11 +57,19 @@ impl HostTermination<'_> {
                      WHERE m.scope=?1 AND m.matter_id=?2 AND m.status='waiting' AND l.run_id=?3 AND l.follow_up_epoch=?4
                      AND l.state='released' AND l.fencing_token=?5 AND m.waiting_json->>'releasedToken'=?5
                      AND m.waiting_json->>'run'=?3 AND m.waiting_json->>'seq'=CAST(?6 AS TEXT) AND m.waiting_json->>'answerSeq' IS NULL
-                     AND q.kind='question' AND q.seq=?6 AND q.state='pending' AND c.version=?7 AND m.waiting_json->>'checkpointVersion'=?7
+                     AND q.kind='question' AND q.seq=?6
+                     AND (q.state='pending' OR (q.state='acked' AND EXISTS(
+                       SELECT 1 FROM worker_question_gates x
+                       WHERE x.scope=?1 AND x.matter_id=?2 AND x.run_id=?3 AND x.epoch=?4 AND x.question_seq=?6)))
+                     AND c.version=?7 AND m.waiting_json->>'checkpointVersion'=?7
                      AND c.progress_json->>'phase'='waiting_agent' AND c.progress_json->>'$.runner.blockedReason'='waiting_parent_agent'
                      AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?2 AND (b.state IN ('leased','unknown')
                        OR (b.run_id=?3 AND b.epoch=?4 AND b.kind='answer' AND b.reply_to_seq=?6)))
-                     AND NOT EXISTS(SELECT 1 FROM gate_continuation WHERE matter_id=?2 AND state IN ('leased','unknown'))
+                     AND NOT EXISTS(SELECT 1 FROM gate_continuation g WHERE g.matter_id=?2 AND (
+                       g.state='leased'
+                       OR (g.state='unknown' AND NOT EXISTS(
+                         SELECT 1 FROM worker_question_gates x
+                         WHERE x.gate_id=g.gate_id AND x.scope=?1 AND x.matter_id=?2 AND x.run_id=?3 AND x.epoch=?4 AND x.question_seq=?6))))
                      AND NOT EXISTS(SELECT 1 FROM worker_fences WHERE scope=?1 AND session_id=?8 AND follow_up_epoch=?4
                        AND (fenced=1 OR disposition!='stopped'))
                      AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id IN (?2,?3,?8) AND state IN ('pending','unknown'))"
@@ -137,9 +145,32 @@ impl MatterKernelV10 {
                 return Err(Error::Unknown)
             }
             if let ParkedCancelled{question_seq,..}=proof.kind {
-                one(db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=? AND run_id=? AND epoch=? AND seq=? AND kind='question' AND state='pending'",
-                    params![r.matter,r.run,r.epoch,question_seq])?)?;
-                one(db.execute("UPDATE matters SET status='in_progress',waiting_json=NULL,revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? AND status='waiting' AND waiting_json->>'run'=?",
+                let cancelled_pending = db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=? AND run_id=? AND epoch=? AND seq=? AND kind='question' AND state='pending'",
+                    params![r.matter,r.run,r.epoch,question_seq])?;
+                if cancelled_pending == 0 {
+                    let escalated = db.prepare(
+                        "SELECT 1 FROM worker_mailbox q JOIN worker_question_gates x
+                         ON x.scope=?1 AND x.matter_id=q.matter_id AND x.run_id=q.run_id AND x.epoch=q.epoch AND x.question_seq=q.seq
+                         WHERE q.matter_id=?2 AND q.run_id=?3 AND q.epoch=?4 AND q.seq=?5 AND q.kind='question' AND q.state='acked'",
+                    )?.exists(params![f.workspace,r.matter,r.run,r.epoch,question_seq])?;
+                    if !escalated {
+                        return Err(Error::Conflict);
+                    }
+                    let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+                    db.execute(
+                        "UPDATE decision_gates SET status='cancelled',updated_at=?,version=version+1
+                         WHERE scope=? AND matter_id=? AND status='open'
+                           AND gate_id IN (SELECT gate_id FROM worker_question_gates WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND question_seq=?)",
+                        params![at, f.workspace, r.matter, f.workspace, r.matter, r.run, r.epoch, question_seq],
+                    )?;
+                    db.execute(
+                        "UPDATE gate_continuation SET state='committed',lease_owner=NULL,lease_until=NULL,version=version+1
+                         WHERE matter_id=? AND run_id=? AND state IN ('pending','unknown')
+                           AND gate_id IN (SELECT gate_id FROM worker_question_gates WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND question_seq=?)",
+                        params![r.matter, r.run, f.workspace, r.matter, r.run, r.epoch, question_seq],
+                    )?;
+                }
+                one(db.execute("UPDATE matters SET status='in_progress',waiting_json=NULL,brief_json=json_remove(brief_json,'$.needsYou','$.openGateId'),revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? AND status='waiting' AND waiting_json->>'run'=?",
                     params![f.now,f.workspace,r.matter,r.run])?)?;
                 let evidence=hash(&serde_json::to_vec(&(receipt,digest,outcome))?);
                 return r.finish_released(db,op,&evidence,outcome,"skipped","waiting")

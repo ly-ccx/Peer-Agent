@@ -659,6 +659,7 @@ impl crate::NativeProjectHost {
             .filter(|a| {
                 !a.isolated
                     && (a.matter.is_none()
+                        || a.surface == "decision_gate"
                         || a.admission.binding.kind
                             == peer_protocol::runtime_harness::RuntimeKind::Peer)
             })

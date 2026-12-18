@@ -4376,3 +4376,339 @@ fn adr164_v10_schema_sql_zero_byte_change_guard() {
         "v10/schema.sql SHA-256 drifted from locked rc-55-train baseline"
     );
 }
+
+#[test]
+fn worker_question_gate_succeeds_across_writer_generation_restart() -> Result<()> {
+    let (_dir, mut k) = parked_fixture()?;
+    let r = Run { version: 2, ..R };
+    k.claim_due_mail(op("lease"), r, 200)?;
+    let q = json!([{"questionId":"perm","prompt":"Allow reading peer-knowledge?","options":[],"allowFreeText":true}]);
+    let gate = k.escalate_question(op("emit"), r, LEASE, "bot", &q)?;
+
+    // Simulate app upgrade/restart: writer generation advances from 1 -> 2.
+    let gen2 = k.acquire_or_renew_workspace_lease("w", "host-2", Some(1), 20_000, 10_000)?;
+    assert_eq!(gen2.generation, 2);
+    let f2 = Fence {
+        workspace: "w",
+        owner: "host-2",
+        generation: gen2.generation,
+        now: 20_000,
+    };
+    let op2 = |key| Operation { key, fence: f2 };
+
+    k.answer_decision_gate(
+        op2("owner-answer"),
+        &gate,
+        1,
+        &json!([{"questionId":"perm","text":"我现在给你放开权限了 你可以直接去读了"}]),
+    )?;
+    let claim = k.claim_gate(op2("claim"), "bot", &gate, 20_500)?.unwrap();
+    assert!(claim.worker_question);
+    k.finish_gate_turn(op2("finish"), &claim, Some("owner_decision"))?;
+
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='committed'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='answer' AND state='pending' AND reply_to_seq=1 AND payload_json->>'answer'='我现在给你放开权限了 你可以直接去读了'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn parked_cancelled_allows_escalated_question_gate_and_clears_unknown_continuation() -> Result<()> {
+    let (_dir, mut k) = parked_fixture()?;
+    let r = Run { version: 2, ..R };
+    k.claim_due_mail(op("lease"), r, 200)?;
+    let q = json!([{"questionId":"perm","prompt":"Allow?","options":[],"allowFreeText":true}]);
+    let gate = k.escalate_question(op("emit"), r, LEASE, "bot", &q)?;
+    k.answer_decision_gate(
+        op("answer"),
+        &gate,
+        1,
+        &json!([{"questionId":"perm","text":"yes"}]),
+    )?;
+    // Poison gate_continuation into 'unknown' (legacy #61 state) with no worker answer written.
+    k.db.execute(
+        "UPDATE gate_continuation SET state='unknown' WHERE gate_id=?",
+        [&gate],
+    )?;
+
+    let digest = hash(b"confirmed stop for escalated parked worker");
+    let proof = HostTermination {
+        session: "s",
+        attempt: 1,
+        failure_code: None,
+        checkout_failure: None,
+        receipt_digest: &digest,
+        kind: TerminationKind::ParkedCancelled {
+            released_token: 1,
+            question_seq: 1,
+            checkpoint_version: 2,
+        },
+    };
+    k.record_termination(op("proof"), r, proof)?;
+    k.terminate_without_report(op("cancel"), r, "proof", proof)?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='unknown'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_runs WHERE run_id='r' AND state='settled'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_answer_resets_retry_budget_and_settled_creator_avoids_unknown() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let mut gate = String::new();
+    for rev in 1..=4 {
+        gate = k.evaluate_and_record_autonomous_retry(
+            op(&format!("retry-{rev}")),
+            R,
+            rev,
+            Retry::HandoffRun,
+            false,
+            false,
+        )?;
+    }
+    assert_eq!(count(&k.db, "SELECT retry_idle FROM matters"), 3);
+    assert_eq!(count(&k.db, "SELECT retry_total FROM matters"), 3);
+
+    k.answer_decision_gate(op("owner-unblock"), &gate, 1, &json!([{"continue":true}]))?;
+    assert_eq!(count(&k.db, "SELECT retry_idle FROM matters"), 0);
+    assert_eq!(count(&k.db, "SELECT retry_total FROM matters"), 0);
+    assert_eq!(
+        k.evaluate_and_record_autonomous_retry(
+            op("retry-after-reset"),
+            R,
+            5,
+            Retry::HandoffRun,
+            false,
+            false,
+        )?,
+        "allowed"
+    );
+
+    // Settled current authorized run: answering gate must NOT poison gate_continuation='unknown'.
+    let (_dir2, mut k2, _) = fixture()?;
+    k2.db.execute(
+        "UPDATE matter_runs SET state='settled',ended_at=101,version=version+1 WHERE run_id='r'",
+        [],
+    )?;
+    k2.db.execute(
+        "UPDATE matters SET status='waiting',waiting_json='{\"kind\":\"decision\"}',revision=1 WHERE matter_id='m'",
+        [],
+    )?;
+    k2.db.execute(
+        "INSERT INTO decision_gates VALUES('g-settled','w','m',1,'','[{}]','open',NULL,'r','t','t',1)",
+        [],
+    )?;
+    k2.answer_decision_gate(
+        op("answer-settled"),
+        "g-settled",
+        1,
+        &json!([{"text":"continue"}]),
+    )?;
+    assert_eq!(
+        count(
+            &k2.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='unknown'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &k2.db,
+            "SELECT count(*) FROM timeline_outbox WHERE entity_kind='gate' AND purpose='answered/v2'"
+        ),
+        1
+    );
+    let wake = k2
+        .read_answered_gate_wake_target("w", "g-settled")?
+        .expect("settled creator gate should yield Main Bot wake target");
+    assert_eq!(wake.matter_id, "m");
+    Ok(())
+}
+
+#[test]
+fn startup_self_heal_heals_stranded_gate_once_and_preserves_effect_unknown_and_idle() -> Result<()>
+{
+    // 1. Stranded #61-shaped parked worker with poisoned gate_continuation='unknown'.
+    let (_dir, mut k) = parked_fixture()?;
+    let r = Run { version: 2, ..R };
+    k.claim_due_mail(op("lease"), r, 200)?;
+    let q = json!([{"questionId":"perm","prompt":"Allow?","options":[],"allowFreeText":true}]);
+    let gate = k.escalate_question(op("emit"), r, LEASE, "bot", &q)?;
+    k.answer_decision_gate(
+        op("owner"),
+        &gate,
+        1,
+        &json!([{"questionId":"perm","text":"allow now"}]),
+    )?;
+    k.db.execute(
+        "UPDATE gate_continuation SET state='unknown' WHERE gate_id=?",
+        [&gate],
+    )?;
+
+    let gen2 = k.acquire_or_renew_workspace_lease("w", "host-2", Some(1), 20_000, 10_000)?;
+    let f2 = Fence {
+        workspace: "w",
+        owner: "host-2",
+        generation: gen2.generation,
+        now: 20_000,
+    };
+    let first = k.heal_stranded_answered_gates(f2)?;
+    assert_eq!(first.worker_gates.len(), 1);
+    assert_eq!(first.worker_gates[0].gate_id, gate);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='pending'"
+        ),
+        1
+    );
+    // Second heal pass must be strictly idempotent (zero duplicate heals).
+    let second = k.heal_stranded_answered_gates(f2)?;
+    assert!(second.worker_gates.is_empty());
+    assert!(second.main_bot_gates.is_empty());
+
+    // 2. Negative T6: effect_unknown run MUST NEVER be auto-healed.
+    let (_dir2, mut k2) = parked_fixture()?;
+    k2.claim_due_mail(op("lease"), r, 200)?;
+    let g2 = k2.escalate_question(op("emit"), r, LEASE, "bot", &q)?;
+    k2.answer_decision_gate(
+        op("owner"),
+        &g2,
+        1,
+        &json!([{"questionId":"perm","text":"allow now"}]),
+    )?;
+    k2.db.execute(
+        "UPDATE gate_continuation SET state='unknown' WHERE gate_id=?",
+        [&g2],
+    )?;
+    k2.db.execute(
+        "UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE run_id='r'",
+        [],
+    )?;
+    let blocked = k2.heal_stranded_answered_gates(F)?;
+    assert!(blocked.worker_gates.is_empty());
+    assert!(blocked.main_bot_gates.is_empty());
+    assert_eq!(
+        count(
+            &k2.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='unknown'"
+        ),
+        1
+    );
+
+    // 3. Gate 6 idle check: after a workspace has no open work, renew_idle succeeds with 0 scans.
+    let dir3 = tempfile::tempdir()?;
+    let mut k3 = MatterKernelV10::open_live(dir3.path())?;
+    let _l3 = k3.initialize_workspace(F, 10_000, "bot")?;
+    let healed_empty = k3.heal_stranded_answered_gates(F)?;
+    assert!(healed_empty.worker_gates.is_empty());
+    assert!(healed_empty.main_bot_gates.is_empty());
+    let mut hb = WorkspaceHeartbeat::open(dir3.path())?;
+    assert!(hb.renew_idle(dir3.path(), "w", "bot", "host", 200)?);
+    assert!(!hb.needs_matter_maintenance("w", "bot")?);
+    Ok(())
+}
+
+#[test]
+fn fail_gate_turn_retries_bounded_before_unknown() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    k.db.execute(
+        "INSERT INTO decision_gates VALUES('g','w','m',1,'','[{}]','open',NULL,'r','t','t',1)",
+        [],
+    )?;
+    k.answer_decision_gate(op("ans"), "g", 1, &json!([{"continue":true}]))?;
+
+    // Attempt 1 fails definitely -> retries with backoff.
+    let c1 = k.claim_gate(op("c1"), "bot", "g", 500)?.unwrap();
+    assert_eq!(c1.generation, 1);
+    assert_eq!(k.fail_gate_turn(op("f1"), &c1, false)?, "retrying");
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='pending'"
+        ),
+        1
+    );
+
+    // Attempt 2 fails definitely -> retries with backoff.
+    let f2 = Fence { now: 3000, ..F };
+    let c2 = k
+        .claim_gate(
+            Operation {
+                key: "c2",
+                fence: f2,
+            },
+            "bot",
+            "g",
+            4000,
+        )?
+        .unwrap();
+    assert_eq!(c2.generation, 2);
+    assert_eq!(
+        k.fail_gate_turn(
+            Operation {
+                key: "f2",
+                fence: f2
+            },
+            &c2,
+            false
+        )?,
+        "retrying"
+    );
+
+    // Attempt 3 fails -> transitions to 'unknown'.
+    let f3 = Fence { now: 8000, ..F };
+    let c3 = k
+        .claim_gate(
+            Operation {
+                key: "c3",
+                fence: f3,
+            },
+            "bot",
+            "g",
+            9000,
+        )?
+        .unwrap();
+    assert_eq!(c3.generation, 3);
+    assert_eq!(
+        k.fail_gate_turn(
+            Operation {
+                key: "f3",
+                fence: f3
+            },
+            &c3,
+            false
+        )?,
+        "pending_reconciliation"
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM gate_continuation WHERE state='unknown'"
+        ),
+        1
+    );
+    Ok(())
+}

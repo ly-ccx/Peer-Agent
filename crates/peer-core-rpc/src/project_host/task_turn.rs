@@ -211,6 +211,36 @@ impl Claimed {
             .request(now, None)
             .and_then(|req| auth::authorize(k, req, audit));
         if let Subject::Gate(g) = &self.subject {
+            if g.worker_question {
+                if authorized.is_err() {
+                    let release_key = format!(
+                        "gate-release:{}:{}:{}:{}",
+                        g.gate,
+                        g.gate_version,
+                        g.generation,
+                        uuid::Uuid::new_v4()
+                    );
+                    let release_op = db::Operation {
+                        key: &release_key,
+                        fence: op.fence,
+                    };
+                    let _ = k.release_gate_claim(release_op, g, 30_000);
+                    rt.emit_changed(vec![scope.clone()]);
+                    return Ok(());
+                }
+                let result = outcome.ok().and_then(|o| match o {
+                    TaskOutput::Text(t) => Some(t),
+                    _ => None,
+                });
+                k.finish_gate_turn(op, g, result.as_deref())?;
+                rt.emit_changed(vec![scope.clone()]);
+                return Ok(());
+            }
+            if matches!(&outcome, Err(Some(_))) {
+                k.fail_gate_turn(op, g, false)?;
+                rt.emit_changed(vec![scope.clone()]);
+                return Ok(());
+            }
             let result = outcome
                 .ok()
                 .and_then(|o| match o {
@@ -285,9 +315,10 @@ pub(super) fn claim(
         bot: item.bot_id,
     };
     let (binding, _, _, _) = source.binding(&item.workspace_id)?;
+    let owner = writer.owner.clone();
     let f = db::Fence {
         workspace: &item.workspace_id,
-        owner: &writer.owner,
+        owner: &owner,
         generation: writer.generation,
         now,
     };
@@ -296,7 +327,7 @@ pub(super) fn claim(
         fence: f,
     };
     let until = now.checked_add(120000).ok_or(Error::Conflict)?;
-    let (run, subject) = if item.kind == db::DueKind::Gate {
+    let (run, subject, claimed_gate) = if item.kind == db::DueKind::Gate {
         let Some(g) = k.claim_gate(op, &source.bot, &item.key, until)? else {
             rt.emit_changed(vec![item.workspace_id]);
             return Ok(Box::pin(async {
@@ -304,13 +335,21 @@ pub(super) fn claim(
                 commit
             }));
         };
-        let snap = k.read_task_turn_context(f.workspace, &g.matter, &g.run, g.epoch, None, 0)?;
-        (snap.authority.run, Subject::Gate(g))
+        let snap = match k.read_task_turn_context(f.workspace, &g.matter, &g.run, g.epoch, None, 0)
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                release_claimed_gate(k, f, &g, 2_000);
+                return Err(err.into());
+            }
+        };
+        (snap.authority.run, Subject::Gate(g.clone()), Some(g))
     } else {
         let snap = k.claim_task_turn(op, &source.bot, &item.key, until)?;
         (
             snap.authority.run,
             Subject::Mail(snap.target.ok_or(Error::SourceMissing)?),
+            None,
         )
     };
     let task = Claimed {
@@ -324,30 +363,84 @@ pub(super) fn claim(
         Subject::Gate(_) => peer_project_agent::system_context::gate_turn_rules(),
         Subject::Mail(_) => peer_project_agent::system_context::task_turn_rules(task.question()),
     };
-    let turn = TaskTurn::freeze(
+    let freeze_req = match task.request(now, None) {
+        Ok(req) => req,
+        Err(err) => {
+            if let Some(g) = claimed_gate.as_ref() {
+                let backoff = if matches!(err, Error::PermissionDenied) {
+                    30_000
+                } else {
+                    2_000
+                };
+                release_claimed_gate(k, f, g, backoff);
+            }
+            return Err(err);
+        }
+    };
+    let turn = match TaskTurn::freeze(
         k,
-        task.request(now, None)?,
+        freeze_req,
         task.target(),
         &task.source,
         rules,
         32768,
         audit,
-    )?;
+    ) {
+        Ok(turn) => turn,
+        Err(err) => {
+            if let Some(g) = claimed_gate.as_ref() {
+                let backoff = if matches!(err, Error::PermissionDenied) {
+                    30_000
+                } else {
+                    2_000
+                };
+                release_claimed_gate(k, f, g, backoff);
+            }
+            return Err(err);
+        }
+    };
     if let Subject::Gate(g) = &task.subject {
-        let facts = turn
+        let facts = match turn
             .context()
             .untrusted_facts
             .first()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .ok_or(Error::SourceMissing)?;
+        {
+            Some(facts) => facts,
+            None => {
+                release_claimed_gate(k, f, g, 2_000);
+                return Err(Error::SourceMissing);
+            }
+        };
         if facts[0][0] != g.gate {
+            release_claimed_gate(k, f, g, 2_000);
             return Err(Error::StaleEpoch);
         }
+        // For worker_question_gates, finish_gate_turn deterministically delivers the
+        // owner's recorded answer directly into worker_mailbox without using model prose.
+        // Skipping the throwaway LLM call avoids transient model failures and revalidate races.
+        if g.worker_question {
+            return Ok(Box::pin(async move {
+                let commit: Commit = Box::new(move |k, now| {
+                    task.commit(k, &turn, now, Ok(TaskOutput::Text("owner_decision".into())))
+                });
+                commit
+            }));
+        }
     }
-    let permit = rt
-        .host
-        .try_claim_candidate_review(&task.run.scope, &task.run.matter_id, &cancel)
-        .ok_or(Error::Interrupted)?;
+    let permit =
+        match rt
+            .host
+            .try_claim_candidate_review(&task.run.scope, &task.run.matter_id, &cancel)
+        {
+            Some(permit) => permit,
+            None => {
+                if let Some(g) = claimed_gate.as_ref() {
+                    release_claimed_gate(k, f, g, 2_000);
+                }
+                return Err(Error::Interrupted);
+            }
+        };
     let cancel = permit.cancel_token().clone();
     let attempt = permit.turn_id().to_owned();
     let guard = TaskTurnGuard {
@@ -385,7 +478,8 @@ pub(super) fn claim(
         }),
     };
     let question = task.question();
-    rt.spawner
+    if rt
+        .spawner
         .spawn(move |guard| {
             tokio::task::spawn_local(async move {
                 let _guard = guard;
@@ -455,7 +549,13 @@ pub(super) fn claim(
                 let _ = send.send(result);
             });
         })
-        .map_err(|_| Error::Interrupted)?;
+        .is_err()
+    {
+        if let Some(g) = claimed_gate.as_ref() {
+            release_claimed_gate(k, f, g, 2_000);
+        }
+        return Err(Error::Interrupted);
+    }
     Ok(Box::pin(async move {
         let outcome = receive.await.unwrap_or(Err(None));
         let commit: Commit = Box::new(move |k, now| {
@@ -464,6 +564,22 @@ pub(super) fn claim(
         });
         commit
     }))
+}
+
+fn release_claimed_gate(
+    k: &mut db::MatterKernelV10,
+    fence: db::Fence<'_>,
+    g: &db::GateLease,
+    backoff_ms: i64,
+) {
+    let key = format!(
+        "gate-release:{}:{}:{}:{}",
+        g.gate,
+        g.gate_version,
+        g.generation,
+        uuid::Uuid::new_v4()
+    );
+    let _ = k.release_gate_claim(db::Operation { key: &key, fence }, g, backoff_ms);
 }
 impl ProjectHostRuntime {
     async fn generate_task_reply(

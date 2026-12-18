@@ -273,6 +273,12 @@ pub struct TaskTurnContextSnapshot {
     pub next_before_seq: Option<i64>,
     pub gates: Vec<GateRecord>,
 }
+record!(GateContinuationRecord {
+    matter_id: String,
+    gate_id: String,
+    gate_version: i64,
+    state: String
+});
 pub struct BotProjectionDbSnapshot {
     pub generation: i64,
     pub snapshot_seq: i64,
@@ -287,6 +293,7 @@ pub struct BotProjectionDbSnapshot {
     pub views: Vec<ViewRecord>,
     pub attempts: Vec<AttemptRecord>,
     pub gates: Vec<GateRecord>,
+    pub gate_continuations: Vec<GateContinuationRecord>,
     pub mailbox: Vec<MailRecord>,
     pub activities: Vec<ActivityRecord>,
     pub timeline: Vec<TimelineRecord>,
@@ -318,6 +325,8 @@ pub struct MatterPresentationRecords {
     pub open_gates: Vec<GateRecord>,
     pub mailbox_unknown: bool,
     pub waiting_question: bool,
+    pub gate_continuation_state: Option<String>,
+    pub resuming_after_decision: bool,
 }
 
 pub(crate) fn read_matter_presentation_records(
@@ -382,6 +391,41 @@ pub(crate) fn read_matter_presentation_records(
             .exists(params![&r.run_id])?,
         None => false,
     };
+    let gate_continuation_state: Option<String> = db
+        .query_row(
+            "SELECT state FROM gate_continuation WHERE matter_id=?1 ORDER BY gate_version DESC, rowid DESC LIMIT 1",
+            params![matter_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let waiting_has_answer = matter
+        .waiting_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|w| !w["answerSeq"].is_null());
+    let pending_worker_answer = match run.as_ref() {
+        Some(r) => db
+            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND kind='answer' AND state='pending' LIMIT 1")?
+            .exists(params![&r.run_id])?,
+        None => false,
+    };
+    let active_gate_wake = db
+        .prepare(
+            "SELECT 1 FROM turn_attempts ta
+             JOIN decision_gates g ON g.scope=?1 AND g.matter_id=?2 AND g.status='answered'
+             WHERE ta.logical_conversation_id=?3
+               AND ta.attempt_kind='foreground'
+               AND ta.state IN ('queued','preparing','running')
+               AND ta.input_id=('gate-resume:' || g.gate_id || ':v' || g.version)
+             LIMIT 1",
+        )?
+        .exists(params![scope, matter_id, &matter.logical_conversation_id])?;
+    let resuming_after_decision = matches!(
+        gate_continuation_state.as_deref(),
+        Some("pending" | "leased")
+    ) || waiting_has_answer
+        || pending_worker_answer
+        || active_gate_wake;
     Ok(Some(MatterPresentationRecords {
         matter,
         run,
@@ -389,6 +433,8 @@ pub(crate) fn read_matter_presentation_records(
         open_gates,
         mailbox_unknown,
         waiting_question,
+        gate_continuation_state,
+        resuming_after_decision,
     }))
 }
 fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
@@ -615,6 +661,7 @@ impl MatterKernelV10 {
             views: hydrated.views,
             attempts,
             gates: hydrated.gates,
+            gate_continuations: hydrated.gate_continuations,
             mailbox: hydrated.mailbox,
             activities: hydrated.activities,
             timeline,
@@ -686,6 +733,7 @@ struct HydratedMatters {
     resources: Vec<ResourceRecord>,
     views: Vec<ViewRecord>,
     gates: Vec<GateRecord>,
+    gate_continuations: Vec<GateContinuationRecord>,
     mailbox: Vec<MailRecord>,
     activities: Vec<ActivityRecord>,
 }
@@ -997,6 +1045,7 @@ fn hydrate_selected_matters(
             resources: Vec::new(),
             views: Vec::new(),
             gates: Vec::new(),
+            gate_continuations: Vec::new(),
             mailbox: Vec::new(),
             activities: Vec::new(),
         });
@@ -1011,7 +1060,8 @@ fn hydrate_selected_matters(
                          ELSE json_object('title', m.brief_json->>'title') END AS brief_json,
                     m.status, m.delivery_contract, m.retry_total, m.retry_idle, m.revision,
                     m.changed_at, m.created_at, m.activity_seq,
-                    NULL AS waiting_json, NULL AS delivery_json, NULL AS cancel_json, m.active_run_id
+                    CASE WHEN m.status='waiting' THEN m.waiting_json ELSE NULL END AS waiting_json,
+                    NULL AS delivery_json, NULL AS cancel_json, m.active_run_id
                FROM matters m
                LEFT JOIN matter_view_meta v ON v.matter_id=m.matter_id
               WHERE m.matter_id IN (SELECT value FROM json_each(?1))
@@ -1063,6 +1113,11 @@ fn hydrate_selected_matters(
         "SELECT * FROM decision_gates WHERE scope=?1 AND matter_id IN (SELECT value FROM json_each(?2)) AND status IN ('open','answered') ORDER BY status DESC, updated_at DESC, gate_id",
         params![w, &ids_json],
     )?;
+    let gate_continuations = rows(
+        tx,
+        "SELECT matter_id, gate_id, gate_version, state FROM gate_continuation WHERE matter_id IN (SELECT value FROM json_each(?1)) ORDER BY matter_id, gate_version DESC, rowid DESC",
+        [&ids_json],
+    )?;
     let mailbox = if mailbox_limit > 0 {
         rows(
             tx,
@@ -1092,6 +1147,7 @@ fn hydrate_selected_matters(
         resources,
         views,
         gates,
+        gate_continuations,
         mailbox,
         activities,
     })

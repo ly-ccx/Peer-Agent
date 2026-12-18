@@ -222,7 +222,7 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
     use peer_project_agent::vnext::actions;
     let q: actions::Command = serde_json::from_value(p)
         .map_err(|_| RpcError::invalid_params("Invalid projection action"))?;
-    authorized(
+    let result = authorized(
         ctx,
         &q.workspace_id,
         &q.bot_id,
@@ -242,13 +242,20 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
                     _ => RpcError::internal_error("Action unavailable"),
                 },
             )?;
-            if value["status"] == "committed" {
-                ctx.project_host
-                    .emit_conversation_changed(&q.workspace_id, Some(&q.logical_conversation_id));
-                // Both bound and ordinary retries are Input jobs on the due reactor.
-                ctx.project_host.emit_changed(vec![q.workspace_id.clone()]);
-            }
             Ok(value)
         },
-    )
+    )?;
+    if result["status"] == "committed" {
+        if kind == "decision_gate"
+            && let Some(gate_id) = result["receipt"].as_str()
+        {
+            ctx.project_host
+                .wake_after_answered_gate(&q.workspace_id, gate_id);
+        }
+        ctx.project_host
+            .emit_conversation_changed(&q.workspace_id, Some(&q.logical_conversation_id));
+        // Both bound and ordinary retries are Input jobs on the due reactor.
+        ctx.project_host.emit_changed(vec![q.workspace_id]);
+    }
+    Ok(result)
 }

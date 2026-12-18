@@ -13,6 +13,31 @@ pub struct GateLease {
     pub generation: i64,
     pub until: i64,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct HealedWorkerGate {
+    pub gate_id: String,
+    pub gate_version: i64,
+    pub matter_id: String,
+    pub run_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct StrandedMainBotGate {
+    pub gate_id: String,
+    pub gate_version: i64,
+    pub matter_id: String,
+    pub bot_id: String,
+    pub logical_conversation_id: String,
+    pub questions_json: String,
+    pub answers_json: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrandedGateHealReport {
+    pub worker_gates: Vec<HealedWorkerGate>,
+    pub main_bot_gates: Vec<StrandedMainBotGate>,
+}
+
 pub(super) fn answer(
     db: &Connection,
     f: Fence,
@@ -32,8 +57,21 @@ pub(super) fn answer(
     if let Some(q)=db.query_row("SELECT g.questions_json FROM worker_question_gates x JOIN decision_gates g USING(gate_id) WHERE x.gate_id=?",[gate],|r|r.get::<_,String>(0)).optional()?{
         owner_choice(&serde_json::from_str(&q)?,answers)?;
     }
+    db.execute(
+        "UPDATE matters SET retry_total=0,retry_idle=0 WHERE scope=? AND matter_id=? AND (retry_total>0 OR retry_idle>0)",
+        params![f.workspace, matter],
+    )?;
     let new_version = version + 1;
-    if let Some(run) = run {
+    let settled_current_run = match run.as_deref() {
+        Some(run_id) => {
+            !db.prepare("SELECT 1 FROM current_gate_run WHERE gate_id=?1 AND gate_version=?2 AND run_id=?3")?
+                .exists(params![gate, new_version, run_id])?
+                && db.prepare("SELECT 1 FROM authorized_run_slots WHERE scope=?1 AND matter_id=?2 AND run_id=?3 AND state='settled'")?
+                    .exists(params![f.workspace, matter, run_id])?
+        }
+        None => false,
+    };
+    if let Some(run) = run.filter(|_| !settled_current_run) {
         db.execute("INSERT INTO gate_continuation(gate_id,gate_version,matter_id,run_id,state,next_due_at)
             VALUES(?1,?2,?3,?4,CASE WHEN EXISTS(SELECT 1 FROM current_gate_run WHERE gate_id=?1 AND gate_version=?2 AND run_id=?4)
             THEN 'pending' ELSE 'unknown' END,?5)",params![gate,new_version,matter,run,f.now])?;
@@ -68,6 +106,18 @@ impl MatterWrite<'_> {
             Error::Conflict => E::OperationConflict,
             _ => E::Unavailable,
         })
+    }
+
+    pub fn reset_retry_budget(&self, matter: &str) -> Stored<()> {
+        self.fence
+            .ok_or(E::Unavailable)?
+            .check(self.db)
+            .map_err(|_| E::Unavailable)?;
+        self.db.execute(
+            "UPDATE matters SET retry_total=0,retry_idle=0 WHERE scope=? AND matter_id=? AND (retry_total>0 OR retry_idle>0)",
+            params![self.scope, matter],
+        )?;
+        Ok(())
     }
 }
 impl MatterKernelV10 {
@@ -113,6 +163,81 @@ impl MatterKernelV10 {
         })?;
         Ok(())
     }
+    pub fn release_gate_claim(
+        &mut self,
+        op: Operation,
+        claim: &GateLease,
+        backoff_ms: i64,
+    ) -> Result<()> {
+        let f = op.fence;
+        let due = f.now.saturating_add(backoff_ms.max(0));
+        self.write_tx(op, "release_gate_claim", None, (claim, backoff_ms), |db| {
+            one(db.execute(
+                "UPDATE gate_continuation SET state='pending',lease_owner=NULL,lease_until=NULL,
+                 lease_generation=CASE WHEN lease_generation>0 THEN lease_generation-1 ELSE 0 END,
+                 next_due_at=?,version=version+1
+                 WHERE gate_id=? AND gate_version=? AND matter_id=? AND run_id=? AND state='leased'
+                   AND lease_generation=? AND lease_owner=? AND lease_until=?
+                   AND matter_id IN (SELECT matter_id FROM matters WHERE scope=?)",
+                params![
+                    due,
+                    claim.gate,
+                    claim.gate_version,
+                    claim.matter,
+                    claim.run,
+                    claim.generation,
+                    f.owner,
+                    claim.until,
+                    f.workspace
+                ],
+            )?)?;
+            Ok("released".into())
+        })?;
+        Ok(())
+    }
+    pub fn fail_gate_turn(
+        &mut self,
+        op: Operation,
+        claim: &GateLease,
+        uncertain: bool,
+    ) -> Result<String> {
+        let f = op.fence;
+        self.write_tx(op, "fail_gate_turn", None, (claim, uncertain), |db| {
+            let retry = !uncertain && claim.generation < 3;
+            let state = if retry { "pending" } else { "unknown" };
+            let next_due = if retry {
+                f.now
+                    .saturating_add(2000_i64.saturating_mul(claim.generation.max(1)))
+            } else {
+                f.now
+            };
+            one(db.execute(
+                "UPDATE gate_continuation SET state=?,lease_owner=NULL,lease_until=NULL,
+                 next_due_at=?,version=version+1
+                 WHERE gate_id=? AND gate_version=? AND matter_id=? AND run_id=? AND state='leased'
+                   AND lease_generation=? AND lease_owner=? AND lease_until=? AND lease_until>?
+                   AND matter_id IN (SELECT matter_id FROM matters WHERE scope=?)",
+                params![
+                    state,
+                    next_due,
+                    claim.gate,
+                    claim.gate_version,
+                    claim.matter,
+                    claim.run,
+                    claim.generation,
+                    f.owner,
+                    claim.until,
+                    f.now,
+                    f.workspace
+                ],
+            )?)?;
+            Ok(if retry {
+                "retrying".into()
+            } else {
+                "pending_reconciliation".into()
+            })
+        })
+    }
     pub fn finish_gate_turn(
         &mut self,
         op: Operation,
@@ -130,7 +255,7 @@ impl MatterKernelV10 {
                     JOIN authorized_run_slots r USING(scope,matter_id,run_id,epoch,attempt_no,session_id,brief_revision)
                     JOIN matters m USING(scope,matter_id,brief_revision,logical_conversation_id)
                     JOIN worker_mailbox q ON q.run_id=x.run_id AND q.epoch=x.epoch AND q.seq=x.question_seq
-                    WHERE x.gate_id=? AND x.scope=? AND x.run_id=? AND x.epoch=? AND x.matter_id=? AND x.writer_generation=? AND x.bot_id=m.owner_bot_id
+                    WHERE x.gate_id=? AND x.scope=? AND x.run_id=? AND x.epoch=? AND x.matter_id=? AND x.writer_generation<=? AND x.bot_id=m.owner_bot_id
                     AND q.state='acked' AND q.kind='question' AND r.state='waiting' AND m.status='waiting'
                     AND m.waiting_json->>'run'=x.run_id AND CAST(m.waiting_json->>'seq' AS TEXT)=CAST(x.question_seq AS TEXT)
                     AND g.status='answered' AND g.version=? AND g.created_by_run_id=x.run_id
@@ -152,6 +277,235 @@ impl MatterKernelV10 {
             v10_timeline::enqueue(db,f,&l,"gate",&claim.gate,&format!("reply/v{}",claim.gate_version),
                 &json!({"gateId":claim.gate,"matterId":claim.matter,"text":text,"createdAt":at}))
         })
+    }
+
+    pub fn has_effect_unknown_for_matter(&self, workspace: &str, matter_id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM matter_runs r WHERE r.scope=?1 AND r.matter_id=?2 AND r.state='effect_unknown'
+                 ) OR EXISTS(
+                   SELECT 1 FROM turn_attempts ta JOIN matters m USING(logical_conversation_id)
+                   WHERE m.scope=?1 AND m.matter_id=?2 AND ta.state='effect_unknown'
+                 )",
+                params![workspace, matter_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn read_answered_gate_wake_target(
+        &self,
+        workspace: &str,
+        gate_id: &str,
+    ) -> Result<Option<StrandedMainBotGate>> {
+        self.db
+            .query_row(
+                "SELECT g.gate_id,g.version,g.matter_id,m.owner_bot_id,m.logical_conversation_id,
+                        g.questions_json,coalesce(g.answers_json,'[]')
+                 FROM decision_gates g
+                 JOIN matters m ON m.scope=g.scope AND m.matter_id=g.matter_id
+                 WHERE g.scope=?1 AND g.gate_id=?2 AND g.status='answered'
+                   AND m.status IN ('pending','in_progress','waiting')
+                   AND (g.created_by_run_id IS NULL OR EXISTS(
+                     SELECT 1 FROM authorized_run_slots r
+                     WHERE r.scope=g.scope AND r.matter_id=g.matter_id
+                       AND r.run_id=g.created_by_run_id AND r.state='settled'))
+                   AND NOT EXISTS(SELECT 1 FROM gate_continuation gc WHERE gc.gate_id=g.gate_id AND gc.gate_version=g.version AND gc.state IN ('pending','leased'))
+                   AND NOT EXISTS(SELECT 1 FROM matter_runs er WHERE er.scope=m.scope AND er.matter_id=m.matter_id AND er.state='effect_unknown')
+                   AND NOT EXISTS(SELECT 1 FROM turn_attempts ta WHERE ta.logical_conversation_id=m.logical_conversation_id AND ta.state='effect_unknown')",
+                params![workspace, gate_id],
+                |r| {
+                    Ok(StrandedMainBotGate {
+                        gate_id: r.get(0)?,
+                        gate_version: r.get(1)?,
+                        matter_id: r.get(2)?,
+                        bot_id: r.get(3)?,
+                        logical_conversation_id: r.get(4)?,
+                        questions_json: r.get(5)?,
+                        answers_json: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn record_gate_self_heal_receipt(
+        &mut self,
+        f: Fence,
+        matter_id: &str,
+        gate_id: &str,
+        gate_version: i64,
+        method: &str,
+        receipt: &Value,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let op_id = format!("gate-self-heal:{gate_id}:{gate_version}");
+        let exists = tx
+            .prepare("SELECT 1 FROM control_operations WHERE scope=? AND principal='gate-self-heal' AND operation_id=?")?
+            .exists(params![f.workspace, op_id])?;
+        if exists {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let body = receipt.to_string();
+        tx.execute(
+            "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+             VALUES(?,'gate-self-heal',?,?,?,'committed',?,?,?)",
+            params![
+                f.workspace,
+                op_id,
+                method,
+                hash(body.as_bytes()),
+                matter_id,
+                body,
+                f.now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Startup-only once-per-gate self-heal for previously answered Decision Gates
+    /// stranded in `waiting` (e.g. poisoned by an earlier `writer_generation`
+    /// mismatch across upgrade/restart, or answered after the worker settled).
+    /// Never runs on the 60s idle heartbeat and never touches `effect_unknown`.
+    pub fn heal_stranded_answered_gates(&mut self, f: Fence) -> Result<StrandedGateHealReport> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let mut report = StrandedGateHealReport::default();
+
+        // Branch 1D-Worker: parked worker whose escalated gate was answered,
+        // no answer mail was ever written, and gate_continuation is missing or 'unknown'.
+        let worker_rows: Vec<(String, i64, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT g.gate_id,g.version,g.matter_id,x.run_id
+                 FROM worker_question_gates x
+                 JOIN decision_gates g USING(gate_id,scope,matter_id)
+                 JOIN authorized_run_slots r USING(scope,matter_id,run_id,epoch,attempt_no,session_id,brief_revision)
+                 JOIN matters m USING(scope,matter_id,brief_revision,logical_conversation_id)
+                 JOIN worker_mailbox q ON q.run_id=x.run_id AND q.epoch=x.epoch AND q.seq=x.question_seq
+                 JOIN matter_run_leases l ON l.run_id=r.run_id AND l.follow_up_epoch=r.epoch
+                 JOIN worker_plan_heads h ON h.run_id=r.run_id
+                 JOIN worker_checkpoints c ON c.run_id=h.run_id AND c.plan_id=h.plan_id
+                 WHERE x.scope=?1 AND x.writer_generation<=?2 AND x.bot_id=m.owner_bot_id
+                   AND g.status='answered' AND g.created_by_run_id=x.run_id
+                   AND m.status='waiting' AND r.state='waiting'
+                   AND q.kind='question' AND q.state='acked'
+                   AND m.waiting_json->>'run'=x.run_id
+                   AND CAST(m.waiting_json->>'seq' AS TEXT)=CAST(x.question_seq AS TEXT)
+                   AND m.waiting_json->>'answerSeq' IS NULL
+                   AND l.state='released' AND l.fencing_token=m.waiting_json->>'releasedToken'
+                   AND c.version=m.waiting_json->>'checkpointVersion'
+                   AND c.progress_json->>'phase'='waiting_agent'
+                   AND NOT EXISTS(SELECT 1 FROM decision_gates og WHERE og.scope=m.scope AND og.matter_id=m.matter_id AND og.status='open')
+                   AND NOT EXISTS(SELECT 1 FROM matter_runs er WHERE er.scope=m.scope AND er.matter_id=m.matter_id AND er.state='effect_unknown')
+                   AND NOT EXISTS(SELECT 1 FROM turn_attempts ta WHERE ta.logical_conversation_id=m.logical_conversation_id AND ta.state='effect_unknown')
+                   AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=m.matter_id AND (
+                     b.state IN ('leased','unknown')
+                     OR (b.run_id=x.run_id AND b.epoch=x.epoch AND b.kind='answer' AND b.reply_to_seq=x.question_seq)))
+                   AND NOT EXISTS(SELECT 1 FROM worker_fences wf WHERE wf.scope=m.scope AND wf.session_id=r.session_id AND wf.follow_up_epoch=r.epoch AND (wf.fenced=1 OR wf.disposition!='stopped'))
+                   AND NOT EXISTS(SELECT 1 FROM control_operations co WHERE co.scope=m.scope AND co.subject_id IN (m.matter_id,r.run_id,r.session_id) AND co.state IN ('pending','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM dispatch_preparations dp WHERE dp.scope=m.scope AND dp.matter_id=m.matter_id AND dp.state='unknown')
+                   AND NOT EXISTS(SELECT 1 FROM gate_continuation gc WHERE gc.matter_id=m.matter_id AND gc.state IN ('pending','leased'))
+                   AND NOT EXISTS(SELECT 1 FROM control_operations h_op WHERE h_op.scope=m.scope AND h_op.principal='gate-self-heal' AND h_op.operation_id=('gate-self-heal:' || g.gate_id || ':' || g.version))",
+            )?;
+            stmt.query_map(params![f.workspace, f.generation], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for (gate_id, gate_version, matter_id, run_id) in worker_rows {
+            let op_id = format!("gate-self-heal:{gate_id}:{gate_version}");
+            let receipt = json!({
+                "kind": "worker_question_gate",
+                "gateId": gate_id,
+                "gateVersion": gate_version,
+                "matterId": matter_id,
+                "runId": run_id,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                 VALUES(?,'gate-self-heal',?,'heal_worker_gate',?,'committed',?,?,?)",
+                params![
+                    f.workspace,
+                    op_id,
+                    hash(receipt.as_bytes()),
+                    matter_id,
+                    receipt,
+                    f.now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO gate_continuation(gate_id,gate_version,matter_id,run_id,state,next_due_at)
+                 VALUES(?1,?2,?3,?4,'pending',?5)
+                 ON CONFLICT(gate_id,gate_version) DO UPDATE SET
+                   state='pending',next_due_at=excluded.next_due_at,
+                   lease_owner=NULL,lease_until=NULL,lease_generation=0,version=version+1
+                 WHERE state='unknown'",
+                params![gate_id, gate_version, matter_id, run_id, f.now],
+            )?;
+            report.worker_gates.push(HealedWorkerGate {
+                gate_id,
+                gate_version,
+                matter_id,
+                run_id,
+            });
+        }
+
+        // Branch 1D-MainBot: matter waiting with latest gate answered and no live run.
+        let main_bot_rows: Vec<StrandedMainBotGate> = {
+            let mut stmt = tx.prepare(
+                "SELECT g.gate_id,g.version,g.matter_id,m.owner_bot_id,m.logical_conversation_id,
+                        g.questions_json,coalesce(g.answers_json,'[]')
+                 FROM matters m
+                 JOIN decision_gates g ON g.scope=m.scope AND g.matter_id=m.matter_id
+                 WHERE m.scope=?1 AND m.status='waiting'
+                   AND g.status='answered'
+                   AND g.gate_id=(
+                     SELECT g2.gate_id FROM decision_gates g2
+                     WHERE g2.scope=m.scope AND g2.matter_id=m.matter_id
+                     ORDER BY g2.updated_at DESC, g2.version DESC, g2.gate_id DESC LIMIT 1)
+                   AND (
+                     (g.created_by_run_id IS NULL AND (m.active_run_id IS NULL OR EXISTS(
+                       SELECT 1 FROM matter_runs r WHERE r.run_id=m.active_run_id AND r.state='settled')))
+                     OR (g.created_by_run_id IS NOT NULL AND m.active_run_id=g.created_by_run_id AND EXISTS(
+                       SELECT 1 FROM authorized_run_slots r WHERE r.scope=m.scope AND r.matter_id=m.matter_id AND r.run_id=g.created_by_run_id AND r.state='settled'))
+                   )
+                   AND NOT EXISTS(SELECT 1 FROM decision_gates og WHERE og.scope=m.scope AND og.matter_id=m.matter_id AND og.status='open')
+                   AND NOT EXISTS(SELECT 1 FROM matter_runs ar WHERE ar.scope=m.scope AND ar.matter_id=m.matter_id AND ar.state IN ('reserved','running','waiting','stopping','effect_unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM turn_attempts ta WHERE ta.logical_conversation_id=m.logical_conversation_id AND ta.state='effect_unknown')
+                   AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=m.matter_id AND b.state IN ('leased','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM gate_continuation gc WHERE gc.matter_id=m.matter_id AND gc.state IN ('pending','leased'))
+                   AND NOT EXISTS(SELECT 1 FROM control_operations co WHERE co.scope=m.scope AND co.subject_id=m.matter_id AND co.state IN ('pending','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM dispatch_preparations dp WHERE dp.scope=m.scope AND dp.matter_id=m.matter_id AND dp.state='unknown')
+                   AND NOT EXISTS(SELECT 1 FROM turn_attempts prev WHERE prev.logical_conversation_id=m.logical_conversation_id AND prev.input_id=('gate-resume:' || g.gate_id || ':v' || g.version))
+                   AND NOT EXISTS(SELECT 1 FROM control_operations h_op WHERE h_op.scope=m.scope AND h_op.principal='gate-self-heal' AND h_op.operation_id=('gate-self-heal:' || g.gate_id || ':' || g.version))",
+            )?;
+            stmt.query_map(params![f.workspace], |r| {
+                Ok(StrandedMainBotGate {
+                    gate_id: r.get(0)?,
+                    gate_version: r.get(1)?,
+                    matter_id: r.get(2)?,
+                    bot_id: r.get(3)?,
+                    logical_conversation_id: r.get(4)?,
+                    questions_json: r.get(5)?,
+                    answers_json: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        report.main_bot_gates = main_bot_rows;
+        tx.commit()?;
+        Ok(report)
     }
 }
 
@@ -218,6 +572,6 @@ fn owner_choice(questions: &Value, answers: &Value) -> Result<String> {
     };
     choice
         .filter(|v| !v.trim().is_empty() && v.len() <= 2048)
-        .map(str::to_owned)
+        .map(|v| v.trim().to_owned())
         .ok_or(Error::Invalid)
 }

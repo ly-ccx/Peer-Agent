@@ -1226,6 +1226,7 @@ impl MatterService {
                 )?;
                 doc["latestSeq"] = json!(event.seq);
             }
+            tx.reset_retry_budget(id)?;
             let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
             tx.notify_task(
                 id,

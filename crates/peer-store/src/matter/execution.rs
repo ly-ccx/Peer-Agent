@@ -120,6 +120,10 @@ impl MatterWrite<'_> {
                 "DELETE FROM matter_successors WHERE scope=? AND previous=? AND operation=? AND phase='prepared'",
                 params![self.scope, previous, op],
             )?,
+            "abort_stopping_old" => self.db.execute(
+                "DELETE FROM matter_successors WHERE scope=? AND previous=? AND operation=? AND phase='stopping_old' AND successor IS NULL",
+                params![self.scope, previous, op],
+            )?,
             "stopping_old" | "activated" => {
                 let expected=if phase=="activated" {"stopping_old"} else {"prepared"};
                 if (phase=="activated")!=next.is_some() {return Err(MatterStoreError::Invalid)}

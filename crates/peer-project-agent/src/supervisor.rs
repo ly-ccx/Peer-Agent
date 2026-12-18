@@ -2940,13 +2940,30 @@ impl SessionSupervisor {
                     .and_then(|handoff| handoff.commit.as_deref())
             })
         {
+            let frozen_base = matter
+                .as_ref()
+                .and_then(|(binding, _)| {
+                    binding
+                        .requested_contract
+                        .as_ref()
+                        .and_then(|c| c.base_ref.as_deref())
+                })
+                .filter(|b| !b.is_empty());
+            let baseline = match frozen_base {
+                Some(base) => Baseline::HandoffFrom {
+                    base,
+                    head: commit,
+                    reference: req.base_ref.as_deref(),
+                },
+                None => Baseline::Handoff(commit),
+            };
             self.worktrees.bind(
                 &plan_id,
                 &req.workspace_path,
                 &req.title,
                 "worktree",
                 req.target_repo.as_deref(),
-                Baseline::Handoff(commit),
+                baseline,
             )
         } else if let Some(commit) = matter
             .as_ref()

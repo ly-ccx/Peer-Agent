@@ -2296,3 +2296,314 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         );
     }
 }
+
+#[test]
+fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dirty() {
+    use std::{path::PathBuf, process::Command};
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    let f = Fixture::new();
+    let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
+    peer_store::PolicyStore::new(f.home.path())
+        .update_existing(
+            &f.scope,
+            policy.snapshot().unwrap().1,
+            peer_protocol::LocalAccessLevel::FullLocal,
+            &now(),
+        )
+        .unwrap();
+
+    // 1. Initialize real Git repo with base commit C_old.
+    git(f.workspace.path(), &["init", "-q"]);
+    std::fs::write(f.workspace.path().join("base.txt"), "base-v1\n").unwrap();
+    git(f.workspace.path(), &["add", "base.txt"]);
+    git(
+        f.workspace.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "base commit",
+        ],
+    );
+    let c_old = git(f.workspace.path(), &["rev-parse", "HEAD"]);
+
+    // 2. Dispatch worktree write Run 1 (freezes ExecutionContract.base_ref = C_old).
+    let turn = f.retry_turn();
+    let opened = f
+        .service
+        .dispatch_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "operationId": "t3-dispatch-worktree",
+                "title": "T3 Worktree Handoff",
+                "goal": "Preserve prior worktree commits across main HEAD advance",
+                "doneMeans": "Worker commit survives handoff",
+                "deliveryContract": "code_patch",
+                "isolation": "worktree",
+                "targetRepo": ".",
+                "specBody": "Write worker_work.txt in isolated worktree."
+            }),
+        )
+        .unwrap();
+    let matter_id = opened["matterId"].as_str().unwrap().to_owned();
+    let run1 = opened["runId"].as_str().unwrap().to_owned();
+    let plan1 = f.plan(&run1);
+    let wt1 = PathBuf::from(
+        plan1["deliveryBinding"]["worktreePath"]
+            .as_str()
+            .expect("worktree prepared"),
+    );
+    assert_eq!(plan1["deliveryBinding"]["baselineCommit"], c_old);
+
+    // 3. Worker commits worker_work.txt in Run 1's worktree (C_1).
+    std::fs::write(wt1.join("worker_work.txt"), "preserved-from-run-1\n").unwrap();
+    git(&wt1, &["add", "worker_work.txt"]);
+    git(
+        &wt1,
+        &[
+            "-c",
+            "user.name=Worker",
+            "-c",
+            "user.email=worker@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "run 1 progress",
+        ],
+    );
+    let c_tip = git(&wt1, &["rev-parse", "HEAD"]);
+    assert_ne!(c_tip, c_old);
+
+    // 4. Advance main repo HEAD with a new commit C_new while task is waiting.
+    std::fs::write(
+        f.workspace.path().join("main_advanced.txt"),
+        "new-main-commit\n",
+    )
+    .unwrap();
+    git(f.workspace.path(), &["add", "main_advanced.txt"]);
+    git(
+        f.workspace.path(),
+        &[
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "main advanced during decision wait",
+        ],
+    );
+    let c_new = git(f.workspace.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(c_new, c_old);
+
+    // 5. Negative T6: uncommitted dirty file in Run 1 worktree MUST be rejected (never silently lost),
+    // and MUST NOT leave pendingHandoff wedged in handoff_conflict for the next retry.
+    std::fs::write(wt1.join("uncommitted.txt"), "dirty-unsaved-edit\n").unwrap();
+    let dirty_err = f.service.handoff_supervised(
+        f.supervisor(),
+        &turn,
+        &json!({
+            "matterId": matter_id,
+            "operationId": "t3-handoff-dirty",
+            "brief": "Must refuse dirty uncommitted worktree."
+        }),
+    );
+    assert!(
+        matches!(
+            dirty_err,
+            Err(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"))
+        ),
+        "expected HANDOFF_BLOCKED_WORKTREE_UNSETTLED, got {dirty_err:?}"
+    );
+    std::fs::remove_file(wt1.join("uncommitted.txt")).unwrap();
+
+    // 6. Clean handoff with a brand-new operationId MUST succeed despite main HEAD advancing to C_new!
+    let handed = f
+        .service
+        .handoff_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "matterId": matter_id,
+                "operationId": "t3-handoff-clean",
+                "brief": "Continue on top of prior worktree progress after main HEAD advanced."
+            }),
+        )
+        .expect("handoff must succeed without base_changed or handoff_conflict");
+    let run2 = handed["runId"].as_str().unwrap();
+    assert_ne!(run2, run1);
+
+    let plan2 = f.plan(run2);
+    let binding2 = &plan2["deliveryBinding"];
+    let wt2 = PathBuf::from(binding2["worktreePath"].as_str().expect("run 2 worktree"));
+    // Prior worktree committed file is preserved intact in Run 2's worktree!
+    assert_eq!(
+        std::fs::read_to_string(wt2.join("worker_work.txt")).unwrap(),
+        "preserved-from-run-1\n"
+    );
+    assert_eq!(git(&wt2, &["rev-parse", "HEAD"]), c_tip);
+    // Strict ADR 161 D4 compliance: frozen contract base_ref == binding.baselineCommit == C_old.
+    let contract2 = f
+        .service
+        .store
+        .read(&f.scope, |r| r.unwrap().execution_contract(run2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(contract2["base_ref"], c_old);
+    assert_eq!(binding2["baselineCommit"], c_old);
+    assert_eq!(binding2["baseSha"], c_old);
+    // Verification gate & full diff include Run 1's committed file relative to C_old!
+    assert_eq!(
+        crate::worktree::candidate_gate_head(binding2).as_deref(),
+        Ok(c_tip.as_str())
+    );
+    let rev2 = crate::worktree::candidate_worktree_revision(binding2).unwrap();
+    let diff2 = crate::worktree::matter_worktree_diff(binding2, &rev2).unwrap();
+    assert!(diff2.contains("worker_work.txt"), "{diff2}");
+
+    // 7. Read-only / in-place handoff also succeeds after main HEAD advances (no base_changed).
+    let ro_opened = f
+        .service
+        .dispatch_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "operationId": "t3-ro-dispatch",
+                "title": "T3 Read-Only Research",
+                "goal": "Read peer-knowledge after permission grant",
+                "doneMeans": "Report returned",
+                "deliveryContract": "research_report",
+                "isolation": "read_only",
+                "specBody": "Inspect docs."
+            }),
+        )
+        .unwrap();
+    let ro_matter = ro_opened["matterId"].as_str().unwrap().to_owned();
+    std::fs::write(f.workspace.path().join("main_advanced_2.txt"), "v2\n").unwrap();
+    git(f.workspace.path(), &["add", "main_advanced_2.txt"]);
+    git(
+        f.workspace.path(),
+        &[
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "main advanced again",
+        ],
+    );
+    let ro_handoff = f
+        .service
+        .handoff_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "matterId": ro_matter,
+                "operationId": "t3-ro-handoff",
+                "brief": "Continue research after main HEAD advanced."
+            }),
+        )
+        .expect("read-only handoff must not fail with base_changed");
+    assert_ne!(ro_handoff["runId"], ro_opened["runId"]);
+
+    // 8. Negative T6: illegal privilege escalation without approval is still rejected.
+    let policy_snap = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
+    peer_store::PolicyStore::new(f.home.path())
+        .update_existing(
+            &f.scope,
+            policy_snap.snapshot().unwrap().1,
+            peer_protocol::LocalAccessLevel::AskBeforeLocal,
+            &now(),
+        )
+        .unwrap();
+    let escal_err = f.service.handoff_supervised(
+        f.supervisor(),
+        &turn,
+        &json!({
+            "matterId": ro_matter,
+            "operationId": "t3-illegal-escalation",
+            "brief": "Escalate to write without owner approval.",
+            "upgradeToWrite": {"targetRepo": "."}
+        }),
+    );
+    assert!(
+        matches!(
+            escal_err,
+            Err(MatterError::Rejected("independent_approval_required"))
+        ),
+        "expected independent_approval_required, got {escal_err:?}"
+    );
+}
+
+#[test]
+fn presentation_reflects_resuming_and_blocked_gate_continuation() {
+    use crate::vnext::projection::{MatterPresentationInput, build_matter_presentation};
+    use peer_protocol::projection::{
+        MatterPresentationPhase as Phase, MatterPresentationTone as Tone,
+        PresentationActionKind as Kind,
+    };
+
+    let resuming = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-61".into(),
+        number: 61,
+        matter_status: "waiting".into(),
+        run_state: Some("waiting".into()),
+        gate_continuation_state: Some("pending".into()),
+        ..Default::default()
+    });
+    assert_eq!(resuming.phase, Phase::Running);
+    assert_eq!(resuming.tone, Tone::Active);
+    assert_eq!(resuming.badge_label.zh, "推进中");
+
+    let resuming_answer = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-61".into(),
+        number: 61,
+        matter_status: "waiting".into(),
+        run_state: Some("waiting".into()),
+        resuming_after_decision: true,
+        ..Default::default()
+    });
+    assert_eq!(resuming_answer.phase, Phase::Running);
+    assert_eq!(resuming_answer.tone, Tone::Active);
+    assert_eq!(resuming_answer.badge_label.zh, "推进中");
+
+    let blocked = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-61".into(),
+        number: 61,
+        matter_status: "waiting".into(),
+        run_state: Some("waiting".into()),
+        gate_continuation_state: Some("unknown".into()),
+        ..Default::default()
+    });
+    assert_eq!(blocked.phase, Phase::Failed);
+    assert_eq!(blocked.tone, Tone::Danger);
+    assert_eq!(blocked.badge_label.zh, "续跑受阻");
+    assert!(blocked.actions.iter().any(|a| a.kind == Kind::RerunMatter));
+    assert!(blocked.actions.iter().any(|a| a.kind == Kind::CloseMatter));
+}
