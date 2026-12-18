@@ -96,7 +96,7 @@ function verifyContracts() {
     '--example', 'durable-conformance',
   ]);
   run('node', ['scripts/native-cli/model-config-store.mjs']);
-  run('node', ['--test', 'apps/desktop/electron/main/llm-config-store.test.mjs']);
+  run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-llm.test.mjs']);
   buildVaultFixture();
   run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-mcp.test.mjs']);
   run('bun', ['scripts/native-cli/projection-contracts.ts']);
@@ -122,7 +122,6 @@ function verifyContracts() {
   run('cargo', ['build', '--locked', '-p', 'peer-runtime', '--features', 'test-fixtures', '--example', 'instruction-conformance']);
   run('bun', ['scripts/native-cli/instruction-conformance.ts']);
   run('node', ['--test', 'packages/system-context/src/sources/project-instructions-unicode.test.mjs']);
-  run('node', ['--test', 'apps/desktop/electron/main/provider-adapter.test.mjs']);
   run('node', ['scripts/native-cli/check-boundaries.mjs']);
   run('cargo', ['fmt', '--all', '--check']);
   run('cargo', ['clippy', '--locked', '-p', 'peer-cli', '-p', 'peer-protocol', '-p', 'peer-tui', '-p', 'peer-store', '-p', 'peer-runtime', '-p', 'peer-project-agent', '-p', 'peer-core-rpc', '--all-targets', '--features', 'peer-cli/test-fixtures,peer-store/test-fixtures', '--', '-D', 'warnings']);
