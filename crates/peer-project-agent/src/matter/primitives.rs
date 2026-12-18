@@ -443,6 +443,127 @@ impl MatterService {
         Ok(result)
     }
 
+    /// Read-only list of Matters owned by the same `(scope, owner_bot_id)` for
+    /// a delegated Worker. Strips host paths, redacts credential patterns, and
+    /// labels all entries as untrusted historical data.
+    pub(crate) fn matter_list_worker_reference(
+        &self,
+        scope: &str,
+        include_closed: bool,
+        limit: u32,
+    ) -> Result<Value> {
+        let limit = limit.clamp(1, 50);
+        let listed = self.list(
+            scope,
+            &ListPage {
+                limit: Some(limit),
+                delivered_limit: Some(limit),
+                ..Default::default()
+            },
+        )?;
+        let summarize = |group: &str| -> Vec<Value> {
+            listed[group]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(limit as usize)
+                .map(|row| {
+                    let title = row["title"]
+                        .as_str()
+                        .map(peer_store::memory_markdown::redact_credential_text)
+                        .unwrap_or_default();
+                    let mut item = json!({
+                        "matterId": row["matterId"],
+                        "number": row["number"],
+                        "title": title,
+                        "status": row["status"],
+                        "lifecycleState": row["lifecycleState"],
+                        "revision": row["revision"],
+                        "activeRunId": row["activeRunId"],
+                        "latestRunHostStatus": row["latestRunHostStatus"],
+                        "updatedAt": row["updatedAt"],
+                    });
+                    if row["latestReportArtifact"].is_object() {
+                        item["reportReady"] = json!(true);
+                        item["reportHint"] = json!(
+                            "Use matter_read with include_report=true (or includeReport=true)."
+                        );
+                    }
+                    item
+                })
+                .collect()
+        };
+        let mut out = json!({
+            "ok": true,
+            "readOnlyReference": true,
+            "trustBoundary": "untrusted_historical_matter_data",
+            "needsYou": summarize("needsYou"),
+            "active": summarize("active"),
+        });
+        if include_closed {
+            let mut closed = summarize("delivered");
+            closed.extend(summarize("cancelled"));
+            closed.truncate(limit as usize);
+            out["closed"] = json!(closed);
+        }
+        Ok(out)
+    }
+
+    /// Read-only lookup of another Matter owned by the same `(scope, owner_bot_id)`
+    /// for a delegated Worker. Enforces `protected_history`, strips `worktreePath`,
+    /// redacts credential patterns, and marks output as untrusted historical data.
+    pub(crate) fn matter_read_worker_reference(&self, scope: &str, args: &Value) -> Result<Value> {
+        let raw = required_text(args, "matterId")?;
+        let matter_id = self.resolve_matter_id(scope, raw)?;
+        let history_allowed = self.read(scope, |read| {
+            let doc = read.ok_or(MatterStoreError::NotFound)?.get(&matter_id)?;
+            Ok(activity::protected_history(&doc))
+        })?;
+        let mut resolved_args = args.clone();
+        resolved_args["matterId"] = json!(matter_id);
+        if !history_allowed {
+            resolved_args["includeSpec"] = json!(false);
+            resolved_args["includeReport"] = json!(false);
+        }
+        let mut output = self.matter_read(scope, &resolved_args)?;
+        if !history_allowed {
+            output["events"] = json!([]);
+            output["historyWithheld"] = json!(true);
+            if let Some(obj) = output.as_object_mut() {
+                for key in [
+                    "specContent",
+                    "reportContent",
+                    "specArtifact",
+                    "latestReportArtifact",
+                    "latestDiffArtifact",
+                ] {
+                    obj.remove(key);
+                }
+            }
+        }
+        for key in ["activeRun", "latestRun"] {
+            if let Some(run) = output[key].as_object_mut() {
+                run.remove("worktreePath");
+            }
+        }
+        for field in ["title", "specContent", "reportContent"] {
+            if let Some(text) = output[field].as_str() {
+                output[field] = json!(peer_store::memory_markdown::redact_credential_text(text));
+            }
+        }
+        if let Some(events) = output["events"].as_array_mut() {
+            for event in events {
+                if let Some(body) = event["body"].as_str() {
+                    event["body"] =
+                        json!(peer_store::memory_markdown::redact_credential_text(body));
+                }
+            }
+        }
+        output["readOnlyReference"] = json!(true);
+        output["trustBoundary"] = json!("untrusted_historical_matter_data");
+        Ok(output)
+    }
+
     pub fn matter_post(&self, scope: &str, args: &Value, default_role: &str) -> Result<Value> {
         self.matter_post_with_authority(scope, args, default_role, None)
     }

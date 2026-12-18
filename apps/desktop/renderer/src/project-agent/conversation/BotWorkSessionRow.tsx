@@ -50,6 +50,9 @@ function resolveRowDuration(
   now: number,
   locale: string,
 ): string | null {
+  if (presentation?.phase === 'queued') {
+    return null;
+  }
   const session = row.session ?? (row.target.kind === 'matter' ? row.target.workSessions?.[0] : undefined);
   if (active) {
     const startIso = session?.startedAt ?? session?.spawnedAt;

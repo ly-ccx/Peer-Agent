@@ -346,7 +346,24 @@ fn admit_acp_tool_scoped(
             | RuntimePermissionTranslator::FullAccess => AcpAdmission::Allow,
         };
     }
-    let in_workspace = match inspect_locations(workspace, tool, &class) {
+    let managed_bot_sandbox = workspace
+        .canonicalize()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|parent| {
+            parent.file_name().and_then(|n| n.to_str()) == Some("managed")
+                && parent
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    == Some("projects")
+        });
+    let allow_external_parent_read = matches!(class, AcpClass::Read | AcpClass::Search)
+        && permissions.translator() == RuntimePermissionTranslator::FullAccess
+        && !managed_bot_sandbox;
+    let in_workspace = match inspect_locations(workspace, tool, &class, allow_external_parent_read)
+    {
         LocationScope::Blocked => {
             let managed_write = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move)
                 && tool["locations"]
@@ -462,7 +479,9 @@ fn permission_denial(
         "protected_payload_denied" => CredentialPayload,
         "protected_command_denied" => CommandPolicy,
         _ if denied_target_summary.is_some() => WorkspaceFile,
-        _ if inspect_locations(workspace, tool, class) == LocationScope::OutsideWorkspace => {
+        _ if inspect_locations(workspace, tool, class, false)
+            == LocationScope::OutsideWorkspace =>
+        {
             OutsideWorkspace
         }
         _ => RuntimePolicy,
@@ -972,7 +991,12 @@ fn file_targets(tool: &Value, include_raw: bool) -> impl Iterator<Item = &Value>
         )
 }
 
-fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> LocationScope {
+fn inspect_locations(
+    workspace: &Path,
+    tool: &Value,
+    class: &AcpClass,
+    allow_external_parent_read: bool,
+) -> LocationScope {
     let target_kind = matches!(
         class,
         AcpClass::Read | AcpClass::Search | AcpClass::Edit | AcpClass::Delete | AcpClass::Move
@@ -985,7 +1009,12 @@ fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> Locati
         let Some(path) = value.as_str() else {
             return LocationScope::Blocked;
         };
-        match inspect_location(&canonical_workspace, path, class) {
+        match inspect_location(
+            &canonical_workspace,
+            path,
+            class,
+            allow_external_parent_read,
+        ) {
             LocationScope::Blocked => return LocationScope::Blocked,
             LocationScope::OutsideWorkspace => outside = true,
             LocationScope::InWorkspace => {}
@@ -998,21 +1027,32 @@ fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> Locati
     }
 }
 
-fn inspect_location(canonical_workspace: &Path, raw_str: &str, class: &AcpClass) -> LocationScope {
+fn inspect_location(
+    canonical_workspace: &Path,
+    raw_str: &str,
+    class: &AcpClass,
+    allow_external_parent_read: bool,
+) -> LocationScope {
     if raw_str.is_empty() || raw_str.contains(['\r', '\n', '\0']) {
         return LocationScope::Blocked;
     }
     let raw = Path::new(raw_str);
-    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+    let has_parent_dir = raw.components().any(|c| matches!(c, Component::ParentDir));
+    if has_parent_dir && !allow_external_parent_read {
+        return LocationScope::Blocked;
+    }
+    if has_parent_dir && protected_acp_path(raw) {
         return LocationScope::Blocked;
     }
     let joined = canonical_workspace.join(raw);
-    if let Ok(raw_rel) = joined.strip_prefix(canonical_workspace) {
-        if protected_acp_path(raw_rel) {
+    if !has_parent_dir {
+        if let Ok(raw_rel) = joined.strip_prefix(canonical_workspace) {
+            if protected_acp_path(raw_rel) {
+                return LocationScope::Blocked;
+            }
+        } else if protected_acp_path(&joined) {
             return LocationScope::Blocked;
         }
-    } else if protected_acp_path(&joined) {
-        return LocationScope::Blocked;
     }
     let write_mutation = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move);
     match joined.symlink_metadata() {
@@ -1053,6 +1093,9 @@ fn inspect_location(canonical_workspace: &Path, raw_str: &str, class: &AcpClass)
             classify_resolved_path(canonical_workspace, &canonical, write_mutation)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if has_parent_dir {
+                return LocationScope::Blocked;
+            }
             let mut cursor = joined.as_path();
             let mut tail = Vec::new();
             while !cursor.exists() {
@@ -2282,5 +2325,100 @@ mod tests {
             classify_peer_control_tool(&prefixed),
             Some(ControlTool::MatterList)
         );
+    }
+
+    #[test]
+    fn acp_full_access_allows_parent_dir_read_of_non_protected_sibling_but_blocks_secrets_and_writes()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("Peer-Agent");
+        let knowledge = base.join("Peer-Knowledge/knowledge/decisions");
+        let ssh_dir = base.join(".ssh");
+        let host_runtime = base.join(".peer-agent/project-runtime/matters/m-1");
+        let managed_ws = base.join("projects/managed/bot-1");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&knowledge).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&host_runtime).unwrap();
+        std::fs::create_dir_all(&managed_ws).unwrap();
+        std::fs::write(knowledge.join("00-adr-map.md"), "# ADR Map\n").unwrap();
+        std::fs::write(base.join("Peer-Knowledge/.env"), "TOKEN=x\n").unwrap();
+        std::fs::write(ssh_dir.join("id_rsa"), "PRIVATE\n").unwrap();
+        std::fs::write(host_runtime.join("spec.md"), "spec\n").unwrap();
+
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+
+        let mk = |kind: &str, path: &str| {
+            permission(
+                json!({"toolCallId":"t1","kind":kind,"locations":[{"path":path}]}),
+                &["allow_once", "reject_once"],
+            )
+        };
+
+        // FullAccess allows relative `..` Read & Search to non-protected sibling directory.
+        let read_adr = mk(
+            "read",
+            "../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
+        );
+        assert!(matches!(
+            admit_acp_tool_scoped(&ws, &read_adr, full, None, true),
+            AcpAdmission::Allow
+        ));
+        let search_adr = mk("search", "../Peer-Knowledge/knowledge/decisions");
+        assert!(matches!(
+            admit_acp_tool_scoped(&ws, &search_adr, full, None, true),
+            AcpAdmission::Allow
+        ));
+
+        // Non-FullAccess tiers still block `..` traversal.
+        for tier in [readonly, auto_ws, ask] {
+            assert!(matches!(
+                admit_acp_tool_scoped(&ws, &read_adr, tier, None, true),
+                AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
+            ));
+        }
+
+        // FullAccess still hard-blocks protected external paths and writes with `..`.
+        for protected in [
+            "../Peer-Knowledge/.env",
+            "../.ssh/id_rsa",
+            "../.peer-agent/project-runtime/matters/m-1/spec.md",
+        ] {
+            let req = mk("read", protected);
+            assert!(
+                matches!(
+                    admit_acp_tool_scoped(&ws, &req, full, None, true),
+                    AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
+                ),
+                "protected path must stay blocked: {protected}"
+            );
+        }
+        for write_kind in ["edit", "delete", "move"] {
+            let req = mk(
+                write_kind,
+                "../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
+            );
+            assert!(
+                matches!(
+                    admit_acp_tool_scoped(&ws, &req, full, None, true),
+                    AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
+                ),
+                "{write_kind} outside workspace must stay blocked"
+            );
+        }
+
+        // Managed Bot sandbox must never read sibling directories via `..` even in FullAccess.
+        let managed_escape = mk(
+            "read",
+            "../../../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
+        );
+        assert!(matches!(
+            admit_acp_tool_scoped(&managed_ws, &managed_escape, full, None, true),
+            AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
+        ));
     }
 }

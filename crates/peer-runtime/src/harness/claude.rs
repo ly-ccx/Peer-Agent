@@ -223,6 +223,7 @@ pub struct ClaudeStreamJsonDriver {
     hook: hook::Hook,
     _private: tempfile::TempDir,
     scope: PathBuf,
+    home: PathBuf,
     protected: Vec<PathBuf>,
     permissions: ClaudePermissions,
     shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
@@ -517,6 +518,7 @@ impl ClaudeStreamJsonDriver {
             hook,
             _private: private,
             scope,
+            home,
             protected,
             permissions,
             shell_denial,
@@ -922,30 +924,34 @@ impl ClaudeStreamJsonDriver {
                     return None;
                 }
                 let raw_path = Path::new(raw);
-                if raw_path
+                let has_parent_dir = raw_path
                     .components()
-                    .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    return None;
-                }
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
                 let candidate = if raw_path.is_absolute() {
                     raw_path.to_path_buf()
                 } else {
                     self.scope.join(raw_path)
                 };
-                if let Ok(rel) = candidate.strip_prefix(&self.scope)
-                    && protected_runtime_path(rel)
-                {
+                if let Ok(rel) = candidate.strip_prefix(&self.scope) {
+                    if !has_parent_dir && protected_runtime_path(rel) {
+                        return None;
+                    }
+                } else if !has_parent_dir && protected_runtime_path(raw_path) {
+                    return None;
+                }
+                if has_parent_dir && protected_runtime_path(raw_path) {
                     return None;
                 }
                 if candidate.exists() {
                     candidate.canonicalize().ok()?
+                } else if has_parent_dir {
+                    return None;
                 } else {
                     runtime_file_target(&self.scope, &candidate)?
                 }
             }
         };
-        if !self.safe_target(&target) {
+        if !self.safe_read_target(&target) {
             return None;
         }
         Some((tool, target))
@@ -956,24 +962,40 @@ impl ClaudeStreamJsonDriver {
         request: &hook::Request,
     ) -> Option<(&'static str, PathBuf, RuntimeToolAccess)> {
         let input = &request.tool_input;
-        let raw = Path::new(input["file_path"].as_str()?);
+        let raw_str = input["file_path"].as_str()?.trim();
+        if raw_str.is_empty() || raw_str.starts_with('~') || raw_str.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        let raw = Path::new(raw_str);
+        let args = input.as_object()?;
+        let only = |allowed: &[&str]| args.keys().all(|key| allowed.contains(&key.as_str()));
+        if request.tool_name == "Read" {
+            if !only(&["file_path", "offset", "limit", "pages"]) {
+                return None;
+            }
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                self.scope.join(raw)
+            };
+            let raw_check = raw.strip_prefix(&self.scope).unwrap_or(raw);
+            if protected_runtime_path(raw_check) {
+                return None;
+            }
+            let target = candidate.canonicalize().ok()?;
+            if !target.is_file() || !self.safe_read_target(&target) {
+                return None;
+            }
+            return Some(("Read", target, RuntimeToolAccess::Read));
+        }
         if !raw.is_absolute() {
             return None;
         }
         let target = runtime_file_target(&self.scope, raw)?;
-        if !self.safe_target(&target) {
+        if !self.safe_write_target(&target) {
             return None;
         }
-        let args = input.as_object()?;
-        let only = |allowed: &[&str]| args.keys().all(|key| allowed.contains(&key.as_str()));
         let tool = match request.tool_name.as_str() {
-            "Read"
-                if only(&["file_path", "offset", "limit", "pages"])
-                    && target.starts_with(&self.scope)
-                    && target.is_file() =>
-            {
-                ("Read", RuntimeToolAccess::Read)
-            }
             "Edit"
                 if only(&["file_path", "old_string", "new_string", "replace_all"])
                     && input["old_string"].is_string()
@@ -990,12 +1012,32 @@ impl ClaudeStreamJsonDriver {
         Some((tool.0, target, tool.1))
     }
 
-    fn safe_target(&self, target: &Path) -> bool {
+    fn safe_write_target(&self, target: &Path) -> bool {
         target.starts_with(&self.scope)
             && target
                 .strip_prefix(&self.scope)
                 .is_ok_and(|path| !protected_runtime_path(path))
             && !self.protected.iter().any(|root| target.starts_with(root))
+    }
+
+    fn safe_read_target(&self, target: &Path) -> bool {
+        if self.protected.iter().any(|root| target.starts_with(root)) {
+            return false;
+        }
+        if let Ok(rel) = target.strip_prefix(&self.scope) {
+            return !protected_runtime_path(rel);
+        }
+        // Managed Bot sandboxes never read outside their own directory.
+        if self.scope.parent() == Some(self.home.join("projects/managed").as_path()) {
+            return false;
+        }
+        // Host data home (including project-runtime, credentials, other worktrees)
+        // stays strictly closed outside `self.scope`.
+        if target.starts_with(&self.home) {
+            return false;
+        }
+        !protected_runtime_path(target)
+            && !crate::manifest::contains_high_confidence_secret(&target.to_string_lossy())
     }
 
     pub(super) async fn defer_approval(
@@ -1017,10 +1059,15 @@ impl ClaudeStreamJsonDriver {
     ) -> Result<bool, &'static str> {
         let allowed = match &request.kind {
             ClaudeToolTarget::File { target, stamp } => {
-                allowed
-                    && runtime_file_target(&self.scope, target).as_ref() == Some(target)
-                    && TargetStamp::read(target).as_ref() == Some(stamp)
-                    && self.safe_target(target)
+                let safe = if request.tool == "Read" {
+                    target.is_file()
+                        && target.canonicalize().ok().as_ref() == Some(target)
+                        && self.safe_read_target(target)
+                } else {
+                    runtime_file_target(&self.scope, target).as_ref() == Some(target)
+                        && self.safe_write_target(target)
+                };
+                allowed && safe && TargetStamp::read(target).as_ref() == Some(stamp)
             }
             ClaudeToolTarget::Shell { command, cwd } => {
                 allowed

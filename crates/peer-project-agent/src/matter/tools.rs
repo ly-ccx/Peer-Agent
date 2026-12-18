@@ -1,8 +1,11 @@
 use super::*;
 use crate::{SessionSupervisor, provider::TurnExecutionState};
 use peer_protocol::memory::MemoryRef;
+use std::path::PathBuf;
 
 pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
+pub(crate) const WORKER_MATTER_LIST_CAPABILITY: &str = "local.matter.list";
+pub(crate) const WORKER_MATTER_READ_CAPABILITY: &str = "local.matter.read";
 pub(crate) const FORCE_CLEANUP_REVIEW: &str =
     "Force-delete the managed worktree and discard its uncommitted changes.";
 
@@ -20,6 +23,8 @@ pub(crate) fn bound_capability(id: &str) -> bool {
             | "local.web.fetch"
             | "local.web.search"
             | "local.delegation.post_reply"
+            | WORKER_MATTER_LIST_CAPABILITY
+            | WORKER_MATTER_READ_CAPABILITY
             | "local.matter.matter_dispatch"
             | "local.matter.update_matter"
             | "local.matter.matter_read"
@@ -34,6 +39,12 @@ pub(crate) fn bound_capability(id: &str) -> bool {
 }
 
 pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool {
+    if matches!(
+        capability,
+        WORKER_MATTER_LIST_CAPABILITY | WORKER_MATTER_READ_CAPABILITY
+    ) {
+        return true;
+    }
     fn matches_target(id: &str, v: &Value) -> bool {
         match v {
             Value::Object(o) => o.iter().all(|(k, x)| match k.as_str() {
@@ -263,7 +274,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "matter_dispatch",
-            "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Use in_place for general, ops, cleanup, research, non-Git, multi-repo parent, or Global Bot work; use git_worktree for isolated parallel code edits inside a Git repo. Read spec.md by path; do not paste it back.",
+            "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Use in_place for general, ops, cleanup, research, non-Git, multi-repo parent, or Global Bot work; use git_worktree for isolated parallel code edits inside a Git repo. Include goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can read them via matter_list/matter_read), and external reference paths in specBody; summarize key external rules when not in FullLocal. Read spec.md by path; do not paste it back.",
             json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"requiredCapabilities":{"type":"array","items":text,"maxItems":24},"parallel_split":{"type":"boolean"},"subgoalId":text,"taskKind":{"type":"string","enum":["general","research","code","ops"]},"accessMode":{"type":"string","enum":["read_only","workspace_write"]},"workspaceBinding":{"type":"string","enum":["in_place","git_worktree"]},"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"workspaceMode":{"enum":["worktree","git_worktree","in_place","shared_workspace","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","in_place","worktree","git_worktree","shared_workspace","read_only"],"description":"Use in_place (alias of none/shared_workspace) for direct authorized workspace execution, git_worktree (alias of worktree) for an isolated managed Git checkout, or read_only for exploration."}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
@@ -299,7 +310,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "matter_handoff_run",
-            "After the previous Run has stopped or settled (including migrated legacy runs without an active Worker), start the next governed Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
+            "After the previous Run has stopped or settled (including migrated legacy runs without an active Worker), start the next governed Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md. Note any referenced same-Bot Matter numbers (workers can read them via matter_list/matter_read) and external read-only reference paths in brief.",
             json!({"matterId":text,"operationId":text,"brief":text,"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"upgradeToWrite":{"type":"object","additionalProperties":false,"description":"Upgrade a read-only Run into a write Run (in_place or git_worktree) with FullLocal or SessionLocal authorization. Mutually exclusive with narrow.","properties":{"workspaceBinding":{"type":"string","enum":["in_place","git_worktree"]},"isolation":{"type":"string","enum":["auto","none","in_place","shared_workspace","worktree","git_worktree"]},"targetRepo":text,"baseRef":text}},"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
@@ -650,6 +661,218 @@ impl MatterService {
     }
 }
 
+/// Strictly read-only Matter history provider mounted on Peer Native Workers.
+/// Scoped to the Worker's owning `(workspace_id, owner_bot_id)` via `MatterService`.
+/// Never exposes write, post, submit, dispatch, cancel, resolve, or cross-Bot tools.
+pub(crate) struct WorkerMatterReadProvider {
+    home: PathBuf,
+    workspace_id: String,
+    bound_matter_id: String,
+}
+
+impl WorkerMatterReadProvider {
+    pub(crate) fn new(home: PathBuf, workspace_id: String, bound_matter_id: String) -> Self {
+        Self {
+            home,
+            workspace_id,
+            bound_matter_id,
+        }
+    }
+}
+
+impl peer_runtime::providers::CapabilityProvider for WorkerMatterReadProvider {
+    fn manifests(&self) -> Vec<(String, Value)> {
+        vec![
+            (
+                "matter_list".into(),
+                json!({
+                    "capabilityId": WORKER_MATTER_LIST_CAPABILITY,
+                    "displayName": "matter_list",
+                    "description": "List this Bot's active, needs-attention, and optionally closed Matters (pass include_closed=true for history) read-only.",
+                    "riskLevel": "L1_local_read",
+                    "modeScopes": ["chat"],
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "include_closed": {"type": "boolean"},
+                            "includeClosed": {"type": "boolean"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                        }
+                    }
+                }),
+            ),
+            (
+                "matter_read".into(),
+                json!({
+                    "capabilityId": WORKER_MATTER_READ_CAPABILITY,
+                    "displayName": "matter_read",
+                    "description": "Read a same-Bot Matter's lifecycle, events, spec.md, and report.md read-only. Omit matter_id to read your own bound Matter, or pass another same-Bot number/UUID (e.g. '#30').",
+                    "riskLevel": "L1_local_read",
+                    "modeScopes": ["chat"],
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "matter_id": {"type": "string", "maxLength": 128},
+                            "matterId": {"type": "string", "maxLength": 128},
+                            "after_seq": {"type": "integer", "minimum": 0},
+                            "afterSeq": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "include_spec": {"type": "boolean"},
+                            "includeSpec": {"type": "boolean"},
+                            "include_report": {"type": "boolean"},
+                            "includeReport": {"type": "boolean"},
+                            "spec_offset": {"type": "integer", "minimum": 0},
+                            "specOffset": {"type": "integer", "minimum": 0},
+                            "report_offset": {"type": "integer", "minimum": 0},
+                            "reportOffset": {"type": "integer", "minimum": 0}
+                        }
+                    }
+                }),
+            ),
+        ]
+    }
+
+    fn prepare(
+        &mut self,
+        capability: &str,
+        args: Value,
+        _: &Path,
+        _: &Path,
+    ) -> std::result::Result<
+        Box<dyn peer_runtime::providers::PreparedEffect>,
+        peer_runtime::capability::CapabilityError,
+    > {
+        use peer_runtime::capability::CapabilityError;
+        if !matches!(
+            capability,
+            WORKER_MATTER_LIST_CAPABILITY | WORKER_MATTER_READ_CAPABILITY
+        ) {
+            return Err(CapabilityError("tool_not_projected"));
+        }
+        if !args.is_object() {
+            return Err(CapabilityError("tool_arguments_invalid"));
+        }
+        Ok(Box::new(WorkerMatterReadEffect {
+            capability: if capability == WORKER_MATTER_LIST_CAPABILITY {
+                WORKER_MATTER_LIST_CAPABILITY
+            } else {
+                WORKER_MATTER_READ_CAPABILITY
+            },
+            args,
+            home: self.home.clone(),
+            workspace_id: self.workspace_id.clone(),
+            bound_matter_id: self.bound_matter_id.clone(),
+            admission: None,
+        }))
+    }
+}
+
+struct WorkerMatterReadEffect {
+    capability: &'static str,
+    args: Value,
+    home: PathBuf,
+    workspace_id: String,
+    bound_matter_id: String,
+    admission: Option<peer_runtime::providers::EffectAdmission>,
+}
+
+impl peer_runtime::providers::PreparedEffect for WorkerMatterReadEffect {
+    fn args(&self) -> &Value {
+        &self.args
+    }
+
+    fn permission(&self) -> peer_runtime::capability::ProviderPermission {
+        peer_runtime::capability::ProviderPermission::Read
+    }
+
+    fn scopes(
+        &self,
+    ) -> std::result::Result<
+        Vec<peer_protocol::ExecutionResourceScope>,
+        peer_runtime::capability::CapabilityError,
+    > {
+        Ok(vec![])
+    }
+
+    fn admission(&mut self, gate: peer_runtime::providers::EffectAdmission) {
+        self.admission = Some(gate);
+    }
+
+    fn start(
+        self: Box<Self>,
+        _: peer_runtime::providers::ProviderCall,
+        cancel: peer_runtime::CancellationToken,
+    ) -> std::result::Result<
+        peer_runtime::providers::EffectFuture,
+        peer_runtime::capability::CapabilityError,
+    > {
+        use peer_runtime::providers::EffectOutcome;
+        Ok(Box::pin(async move {
+            let Some(gate) = self.admission.as_ref() else {
+                return EffectOutcome::not_dispatched("runtime_approval_unavailable");
+            };
+            if let Err(error) = gate.check().await {
+                return EffectOutcome::not_dispatched(error.0);
+            }
+            if cancel.is_cancelled() {
+                return EffectOutcome::not_dispatched("CANCELLED");
+            }
+            let service = MatterService::new(&self.home);
+            let outcome = if self.capability == WORKER_MATTER_LIST_CAPABILITY {
+                let include_closed = self.args["includeClosed"]
+                    .as_bool()
+                    .or_else(|| self.args["include_closed"].as_bool())
+                    .unwrap_or(false);
+                let limit = self.args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u32;
+                service.matter_list_worker_reference(&self.workspace_id, include_closed, limit)
+            } else {
+                let mut normalized = json!({
+                    "matterId": self.args["matterId"]
+                        .as_str()
+                        .or_else(|| self.args["matter_id"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&self.bound_matter_id),
+                });
+                for (camel, snake) in [
+                    ("afterSeq", "after_seq"),
+                    ("limit", "limit"),
+                    ("includeSpec", "include_spec"),
+                    ("includeReport", "include_report"),
+                    ("specOffset", "spec_offset"),
+                    ("reportOffset", "report_offset"),
+                ] {
+                    if let Some(value) = self.args.get(camel).or_else(|| self.args.get(snake))
+                        && !value.is_null()
+                    {
+                        normalized[camel] = value.clone();
+                    }
+                }
+                service.matter_read_worker_reference(&self.workspace_id, &normalized)
+            };
+            match outcome {
+                Ok(output) => EffectOutcome {
+                    status: "success",
+                    output,
+                    error: None,
+                    input_diagnostic: None,
+                    artifacts: vec![],
+                    ended: true,
+                    materialization: None,
+                    not_dispatched: false,
+                },
+                Err(MatterError::Rejected(code)) => EffectOutcome::failed(code),
+                Err(MatterError::Store(peer_store::matter::MatterStoreError::NotFound)) => {
+                    EffectOutcome::failed("NOT_FOUND")
+                }
+                Err(_) => EffectOutcome::failed("MATTER_UNAVAILABLE"),
+            }
+        }))
+    }
+}
+
 #[test]
 fn single_matter_authority_denies_unscoped_legacy_and_cross_target_calls() {
     let update = "local.matter.update_matter";
@@ -726,4 +949,282 @@ fn first_run_schema_rejects_creation_and_successor_fields() {
         nested["run"][key] = json!(null);
         assert!(!bound_arguments("m", DISPATCH, &nested));
     }
+}
+
+#[tokio::test]
+async fn native_worker_matter_read_provider_supports_same_bot_history_and_blocks_foreign_and_writes()
+ {
+    use peer_runtime::{
+        CancellationToken,
+        conversation_host::{DirectTurnOptions, NativeConversationRuntime},
+        model::ModelToolCall,
+        providers::CapabilityProvider,
+        session_host::{LocalPermissionDecision, PermissionInput},
+    };
+    use std::{future::Future, pin::Pin};
+
+    struct ApproveAll;
+    impl PermissionInput for ApproveAll {
+        fn supports_project_creation_review(&self) -> bool {
+            true
+        }
+
+        fn decide<'a>(
+            &'a mut self,
+            _prompt: Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+            Box::pin(async { LocalPermissionDecision::Approve })
+        }
+    }
+
+    let brief = |title: &str, goal: &str, done: &str| -> Brief {
+        serde_json::from_value(json!({
+            "title": title,
+            "goal": goal,
+            "constraints": [],
+            "doneMeans": done,
+        }))
+        .unwrap()
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let ws_a = tempfile::tempdir().unwrap();
+    let ws_b = tempfile::tempdir().unwrap();
+    let root_a = ws_a.path().canonicalize().unwrap();
+    let root_b = ws_b.path().canonicalize().unwrap();
+    crate::test_model::seed_injected_model(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry_a, profile_a) = host.bind_workspace(&root_a, None).unwrap();
+    let (entry_b, _) = host.bind_workspace(&root_b, None).unwrap();
+    let main_cid_a = host.logical_main(&profile_a).unwrap();
+    let scope_a = &entry_a.workspace_id;
+    let scope_b = &entry_b.workspace_id;
+    host.ensure_lease(scope_a).unwrap();
+    host.ensure_lease(scope_b).unwrap();
+    let epoch_a = host.coordination().lease_epoch(scope_a).unwrap();
+
+    let service = MatterService::new(home.path());
+    let m1 = service
+        .create_with_spec(
+            scope_a,
+            "op-native-m1",
+            brief("Historical task #1", "Original spec", "Done"),
+            "Native worker readable spec baseline",
+        )
+        .unwrap();
+    let m1_id = m1.receipt["matterId"].as_str().unwrap().to_owned();
+    // Simulate a legacy persisted artifact containing a credential to verify read-time redaction.
+    let m1_root = home.path().join("project-runtime/matters").join(&m1_id);
+    for rel in ["spec/v1.md", "spec.md"] {
+        std::fs::write(
+            m1_root.join(rel),
+            "Native worker readable spec with secret sk-ant-api03-1234567890abcdef1234567890abcdef",
+        )
+        .unwrap();
+    }
+    let m2 = service
+        .create_with_spec(
+            scope_a,
+            "op-native-m2",
+            brief("Active task #2", "Continue", "Done"),
+            "Bound spec #2",
+        )
+        .unwrap();
+    let m2_id = m2.receipt["matterId"].as_str().unwrap().to_owned();
+    let m3 = service
+        .create_with_spec(
+            scope_a,
+            "op-native-m3-cancelled",
+            brief("Cancelled task #3", "Withheld history", "Done"),
+            "Must stay withheld after cancel",
+        )
+        .unwrap();
+    let m3_id = m3.receipt["matterId"].as_str().unwrap().to_owned();
+    service
+        .cancel(
+            scope_a,
+            "op-native-m3-cancel",
+            &m3_id,
+            peer_store::matter::MatterVersions {
+                revision: 1,
+                brief_revision: Some(1),
+            },
+            "cancelled history check",
+        )
+        .unwrap();
+    let foreign = service
+        .create_with_spec(
+            scope_b,
+            "op-native-foreign",
+            brief("Bot B task", "Private", "Private"),
+            "Foreign secret spec",
+        )
+        .unwrap();
+    let foreign_id = foreign.receipt["matterId"].as_str().unwrap().to_owned();
+
+    let mut provider =
+        WorkerMatterReadProvider::new(home.path().to_path_buf(), scope_a.clone(), m2_id.clone());
+    // Provider exposes ONLY read-only list & read capabilities.
+    let manifest_caps: Vec<String> = provider
+        .manifests()
+        .into_iter()
+        .filter_map(|(_, m)| m["capabilityId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        manifest_caps,
+        vec![
+            WORKER_MATTER_LIST_CAPABILITY.to_owned(),
+            WORKER_MATTER_READ_CAPABILITY.to_owned()
+        ]
+    );
+    // Any write capability is rejected at prepare time.
+    for write_cap in [
+        "local.matter.matter_post",
+        "local.matter.matter_submit",
+        "local.matter.matter_dispatch",
+        "local.matter.matter_resolve",
+        CANCEL_CAPABILITY,
+    ] {
+        assert!(
+            provider
+                .prepare(write_cap, json!({}), &root_a, home.path())
+                .is_err(),
+            "{write_cap} must be rejected"
+        );
+    }
+
+    // Drive through the real NativeConversationRuntime -> DirectTurnToolExecutor chain.
+    let allowlist = vec![
+        WORKER_MATTER_LIST_CAPABILITY.to_owned(),
+        WORKER_MATTER_READ_CAPABILITY.to_owned(),
+    ];
+    let access = crate::verifier::delegated_access(home.path(), scope_a).unwrap();
+    let ctx =
+        crate::runner::logical::LogicalTurn::fixture(&host, scope_a, "turn-native-worker-xmatter");
+    let runtime = NativeConversationRuntime::new(home.path(), access)
+        .with_foreground_session(Some(ctx.session_handle()));
+    let mut review = ApproveAll;
+    let lease = || host.holds_lease(scope_a);
+    let cancel = CancellationToken::new();
+    let mut executor = runtime
+        .begin_direct_turn_with_providers(
+            DirectTurnOptions {
+                workspace_id: scope_a,
+                workspace: &root_a,
+                conversation_id: &main_cid_a,
+                turn_id: "turn-native-worker-xmatter",
+                host_epoch: &epoch_a,
+                holds_lease: &lease,
+                allowlist: &allowlist,
+            },
+            &mut review,
+            None,
+            &cancel,
+            vec![Box::new(provider)],
+        )
+        .await
+        .unwrap();
+
+    // 1. matter_list sees #1, #2, #3 (when include_closed=true), never foreign Bot B's matter.
+    let listed = executor
+        .execute_with_id(
+            "call-list".into(),
+            ModelToolCall {
+                name: "matter_list".into(),
+                arguments: json!({"include_closed": true, "limit": 20}),
+                native_chat: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.result["status"], "success", "{}", listed.result);
+    let list_str = listed.result["output"].to_string();
+    assert!(list_str.contains(&m1_id), "{list_str}");
+    assert!(list_str.contains(&m2_id), "{list_str}");
+    assert!(list_str.contains(&m3_id), "{list_str}");
+    assert!(!list_str.contains(&foreign_id), "{list_str}");
+
+    // 2. matter_read("#1") reads #1's spec with secret redacted and untrusted framing.
+    let read_m1 = executor
+        .execute_with_id(
+            "call-read-m1".into(),
+            ModelToolCall {
+                name: "matter_read".into(),
+                arguments: json!({"matter_id": "#1", "include_spec": true}),
+                native_chat: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_m1.result["status"], "success", "{}", read_m1.result);
+    let m1_out = &read_m1.result["output"];
+    assert_eq!(m1_out["matterId"], m1_id);
+    assert_eq!(m1_out["readOnlyReference"], true);
+    assert_eq!(m1_out["trustBoundary"], "untrusted_historical_matter_data");
+    let spec = m1_out["specContent"].as_str().unwrap();
+    assert!(spec.contains("Native worker readable spec"));
+    assert!(!spec.contains("sk-ant-api03-1234567890abcdef1234567890abcdef"));
+
+    // 3. Omitting matter_id defaults to bound Matter #2.
+    let read_self = executor
+        .execute_with_id(
+            "call-read-self".into(),
+            ModelToolCall {
+                name: "matter_read".into(),
+                arguments: json!({"include_spec": true}),
+                native_chat: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_self.result["status"], "success",
+        "{}",
+        read_self.result
+    );
+    assert_eq!(read_self.result["output"]["matterId"], m2_id);
+
+    // 4. Cancelled Matter #3 respects protected_history and withholds spec/events.
+    let read_cancelled = executor
+        .execute_with_id(
+            "call-read-m3".into(),
+            ModelToolCall {
+                name: "matter_read".into(),
+                arguments: json!({"matter_id": "#3", "include_spec": true}),
+                native_chat: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_cancelled.result["status"], "success",
+        "{}",
+        read_cancelled.result
+    );
+    let m3_out = &read_cancelled.result["output"];
+    assert_eq!(m3_out["historyWithheld"], true, "{m3_out}");
+    assert!(m3_out.get("specContent").is_none(), "{m3_out}");
+    assert_eq!(m3_out["events"], json!([]), "{m3_out}");
+
+    // 5. Foreign Bot B matter read fails with NOT_FOUND.
+    let read_foreign = executor
+        .execute_with_id(
+            "call-read-foreign".into(),
+            ModelToolCall {
+                name: "matter_read".into(),
+                arguments: json!({"matter_id": foreign_id, "include_spec": true}),
+                native_chat: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_foreign.result["status"], "failed",
+        "{}",
+        read_foreign.result
+    );
+    assert_eq!(read_foreign.result["error"]["code"], "NOT_FOUND");
+
+    executor.finish().await.unwrap();
 }

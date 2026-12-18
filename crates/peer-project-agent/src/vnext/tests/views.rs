@@ -1616,3 +1616,82 @@ fn adr164_wave_b_cross_read_endpoint_parity_and_stale_attempt_filter() {
     assert_eq!(from_projection["tone"], "neutral");
     assert_eq!(from_projection["badgeLabel"]["zh"], "已汇报 · 无新增提交");
 }
+
+#[test]
+fn item578_honest_unstarted_state_and_no_stale_duration_on_queued_or_pending() {
+    use peer_protocol::projection::{
+        MatterPresentationPhase as Phase, MatterPresentationTone as Tone,
+        PresentationActionKind as Kind,
+    };
+    use projection::{MatterPresentationInput, build_matter_presentation};
+
+    let stale_15h55m_ms: i64 = (15 * 60 + 55) * 60 * 1000;
+
+    // 1. Zero-Run pending draft -> Phase::Queued, honest "未启动"/"Not started", duration_ms=None, CloseMatter available.
+    let zero_run = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-draft".into(),
+        number: 55,
+        matter_status: "pending".into(),
+        run_state: None,
+        ..Default::default()
+    });
+    assert_eq!(zero_run.phase, Phase::Queued);
+    assert_eq!(zero_run.tone, Tone::Neutral);
+    assert_eq!(zero_run.badge_label.zh, "未启动");
+    assert_eq!(zero_run.badge_label.en, "Not started");
+    assert_eq!(zero_run.duration_ms, None);
+    assert!(
+        zero_run
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::CloseMatter && a.enabled && a.label.zh == "核对并关闭")
+    );
+
+    // 2. Migrated legacy pending matter with an old settled run (15h 55m) and no matter_results ->
+    //    honest "未启动", legacy detail_line, duration_ms=None (never 15h 55m!), CloseMatter available.
+    let legacy_pending = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-legacy-30".into(),
+        number: 30,
+        matter_status: "pending".into(),
+        run_state: Some("settled".into()),
+        legacy_compat: true,
+        started_at_ms: Some(1_700_000_000_000),
+        ended_at_ms: Some(1_700_000_000_000 + stale_15h55m_ms),
+        ..Default::default()
+    });
+    assert_eq!(legacy_pending.phase, Phase::Queued);
+    assert_eq!(legacy_pending.tone, Tone::Neutral);
+    assert_eq!(legacy_pending.badge_label.zh, "未启动");
+    assert_eq!(legacy_pending.badge_label.en, "Not started");
+    assert_eq!(legacy_pending.duration_ms, None);
+    assert!(
+        legacy_pending
+            .detail_line
+            .as_ref()
+            .is_some_and(|d| d.zh.contains("历史未关闭任务"))
+    );
+    assert!(
+        legacy_pending
+            .actions
+            .iter()
+            .any(|a| a.kind == Kind::CloseMatter && a.enabled && a.label.zh == "核对并关闭")
+    );
+
+    // 3. Genuinely queued/reserved run -> "排队中"/"Queued", no stale duration.
+    for state in ["reserved", "queued"] {
+        let queued = build_matter_presentation(&MatterPresentationInput {
+            matter_id: format!("m-{state}"),
+            number: 61,
+            matter_status: "in_progress".into(),
+            run_state: Some(state.into()),
+            started_at_ms: Some(1_700_000_000_000),
+            ended_at_ms: Some(1_700_000_000_000 + stale_15h55m_ms),
+            ..Default::default()
+        });
+        assert_eq!(queued.phase, Phase::Queued, "{state}");
+        assert_eq!(queued.badge_label.zh, "排队中", "{state}");
+        assert_eq!(queued.badge_label.en, "Queued", "{state}");
+        assert_eq!(queued.detail_line, None, "{state}");
+        assert_eq!(queued.duration_ms, None, "{state}");
+    }
+}

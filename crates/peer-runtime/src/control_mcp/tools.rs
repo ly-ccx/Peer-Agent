@@ -244,7 +244,6 @@ impl ControlTool {
                 | Self::WorktreeCleanupRun
                 | Self::MatterAsk
                 | Self::ProjectSearch
-                | Self::MatterList
                 | Self::MatterDispatch
                 | Self::MatterCancel
                 | Self::MatterResolve
@@ -315,13 +314,13 @@ impl ControlTool {
                 "Request one-time approval to bind a local folder or create a managed project Bot."
             }
             Self::MatterList => {
-                "List this Bot's active, needs-attention, and optionally closed Matters with their latest Run status."
+                "List this Bot's active, needs-attention, and optionally closed Matters (pass include_closed=true to inspect historical closed Matters) with their latest Run status."
             }
             Self::MatterRead => {
-                "Read Matter lifecycle, waiting owner, events and latest Run state. Request bounded report or spec text with include_report or include_spec."
+                "Read Matter lifecycle, waiting owner, events and latest Run state. Workers may omit matter_id for their bound Matter or pass another same-Bot matter_id (e.g. '#30') for read-only history lookup. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
-                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits."
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
             }
             Self::MatterPost => {
                 "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
@@ -1238,7 +1237,7 @@ pub(super) fn call(
             )?
         }
         ControlTool::MatterList => {
-            if !matches!(scope.role, HarnessRole::Direct) {
+            if !matches!(scope.role, HarnessRole::Direct) && scope.matter_id.is_none() {
                 return Err(ControlError::ToolNotAllowed);
             }
             check_allowed_keys(&input, &["include_closed", "limit"])?;
@@ -1298,6 +1297,13 @@ pub(super) fn call(
             };
             let (matter_id, run_id) = if matches!(scope.role, HarnessRole::Direct) {
                 (direct_matter_id(scope, &input)?, None)
+            } else if let Some(explicit) = optional_text(&input, "matter_id", 128)? {
+                let bound = bound_matter(scope)?;
+                if explicit == bound {
+                    (bound, Some(scope.run_id.clone()))
+                } else {
+                    (explicit, None)
+                }
             } else {
                 (bound_matter(scope)?, Some(scope.run_id.clone()))
             };
@@ -2323,7 +2329,6 @@ mod host_binding {
         let worker = scope();
         for lead_tool in [
             ControlTool::MatterAsk,
-            ControlTool::MatterList,
             ControlTool::MatterDispatch,
             ControlTool::MatterCancel,
             ControlTool::MatterResolve,
@@ -2337,6 +2342,35 @@ mod host_binding {
                 "worker must be denied {lead_tool:?}"
             );
         }
+        // Bound workers may list same-Bot Matters and read another Matter by id read-only,
+        // while omitting matter_id keeps reading their own bound Matter & run.
+        assert!(matches!(
+            call(
+                ControlTool::MatterList,
+                &worker,
+                json!({"include_closed": true, "limit": 10})
+            ),
+            Ok(ControlCall::MatterList {
+                include_closed: true,
+                limit: 10
+            })
+        ));
+        assert!(matches!(
+            call(ControlTool::MatterRead, &worker, json!({})),
+            Ok(ControlCall::MatterRead { matter_id, run_id: Some(ref r), .. })
+                if matter_id == "matter-host" && r == "run-host"
+        ));
+        assert!(matches!(
+            call(ControlTool::MatterRead, &worker, json!({"matter_id": "#30", "include_spec": true})),
+            Ok(ControlCall::MatterRead { matter_id, run_id: None, include_spec: true, .. })
+                if matter_id == "#30"
+        ));
+        let mut unbound_worker = scope();
+        unbound_worker.matter_id = None;
+        assert!(matches!(
+            call(ControlTool::MatterList, &unbound_worker, json!({})),
+            Err(ControlError::ToolNotAllowed)
+        ));
 
         let mut direct = scope();
         direct.role = crate::harness::HarnessRole::Direct;

@@ -173,7 +173,7 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
         let mut allowed =
             filter_worker_bridge_capabilities(&allowed, &capabilities.allowlist, read_only);
-        let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+        let mut runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
             .with_worker_launch(preflight.clone())
             .with_worker_runtime(frozen.clone(), workspace, origin["matterId"].as_str())
             .with_delegated_contract(DelegatedTaskContract {
@@ -185,6 +185,21 @@ impl SessionSupervisor {
                 ..Default::default()
             })
             .with_verified_delivery_scope(cwd, plan_id)?;
+        if let Some(origin_ws) = plan["originWorkspacePath"].as_str() {
+            runtime = runtime.with_verified_read_root(Path::new(origin_ws));
+        }
+        if !read_only
+            && permissions == RuntimePermissionTranslator::FullAccess
+            && !self.is_managed_bot_workspace(
+                workspace,
+                plan["originWorkspacePath"]
+                    .as_str()
+                    .map(Path::new)
+                    .or(Some(cwd)),
+            )
+        {
+            runtime = runtime.with_external_non_protected_reads(true);
+        }
         let authority =
             || !local_cancel.is_cancelled() && owns() && access.snapshot().ok() == Some(policy);
         let turn = crate::runner::external_launch::ExternalTurn {

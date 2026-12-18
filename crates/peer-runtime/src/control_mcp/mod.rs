@@ -259,8 +259,10 @@ impl PeerControlMcpServer {
         {
             return false;
         }
-        if matches!(tool, ControlTool::MatterRead | ControlTool::MatterPost)
-            && matches!(scope.role, HarnessRole::Worker)
+        if matches!(
+            tool,
+            ControlTool::MatterList | ControlTool::MatterRead | ControlTool::MatterPost
+        ) && matches!(scope.role, HarnessRole::Worker)
             && scope.matter_id.is_none()
         {
             return false;
@@ -517,6 +519,7 @@ mod visibility_tests {
                 Err(ControlError::Forbidden)
             );
         }
+        assert!(visible.contains(&ControlTool::MatterList));
         assert!(visible.contains(&ControlTool::MatterRead));
         assert!(visible.contains(&ControlTool::MatterPost));
         assert!(visible.contains(&ControlTool::MatterSubmit));
@@ -525,7 +528,6 @@ mod visibility_tests {
             ControlTool::WaitShow,
             ControlTool::WaitCreate,
             ControlTool::WaitCancel,
-            ControlTool::MatterList,
             ControlTool::MatterDispatch,
             ControlTool::MatterCancel,
             ControlTool::MatterResolve,

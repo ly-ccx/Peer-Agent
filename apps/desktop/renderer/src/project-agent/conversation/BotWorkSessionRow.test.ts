@@ -770,3 +770,94 @@ test('Work Panel matter row shows L1 dirty_worktree warn fact with warning dot C
   const css = readFileSync(new URL('../styles/bot-work-panel.css', import.meta.url), 'utf8');
   assert.match(css, /\.bot-work-status-dot\[data-tone="warn"\]\s*\{\s*--work-status-dot:\s*var\(--state-warning\);/);
 });
+
+test('Item #578: BotWorkSessionRow suppresses stale 15h 55m duration on queued/unstarted matters even with legacy workSessions', () => {
+  const staleSession = drawerState.readDrawerSession({
+    sessionId: 'sess-legacy-30',
+    matterId: 'matter-30',
+    status: 'paused',
+    title: '历史未关闭任务 #30',
+    startedAt: '2026-12-17T00:00:00.000Z',
+    endedAt: '2026-12-17T15:55:00.000Z',
+  })!;
+  const baseMatter: MatterSummary = {
+    matterId: 'matter-30',
+    number: 30,
+    title: '历史遗留任务书',
+    status: 'pending',
+    needsYou: false,
+    revision: 1,
+    briefRevision: 1,
+    waitReason: null,
+    cancelReason: null,
+    cancelSettling: false,
+    lastEffectiveChangeAt: '2026-12-17T15:55:00.000Z',
+  };
+  const unstartedPresentation = {
+    phase: 'queued' as const,
+    tone: 'neutral' as const,
+    badgeLabel: { zh: '未启动', en: 'Not started' },
+    detailLine: {
+      zh: '历史未关闭任务，可核对并关闭或重新派发',
+      en: 'Legacy unclosed task; reconcile & close or dispatch again',
+    },
+    attentionFlags: [],
+    durationMs: (15 * 60 + 55) * 60 * 1000,
+    actions: [
+      {
+        actionId: 'close_matter-matter-30',
+        kind: 'close_matter' as const,
+        label: { zh: '核对并关闭', en: 'Reconcile & close' },
+        enabled: true,
+        priority: 15,
+      },
+    ],
+  };
+  const row: WorkPanelRow = {
+    ...makeMatterRow({
+      matterId: 'matter-30',
+      number: 30,
+      title: '历史遗留任务书',
+      status: 'pending',
+      needsYou: false,
+    }),
+    status: 'idle',
+    lane: 'doing',
+    target: {
+      kind: 'matter',
+      matter: { ...baseMatter, presentation: unstartedPresentation },
+      workSessions: [staleSession],
+    },
+  };
+
+  const zhHtml = renderToStaticMarkup(mountRow({ row, locale: 'zh-CN' }).render().tree);
+  assert.ok(zhHtml.includes('未启动'), zhHtml);
+  assert.match(zhHtml, /class="bot-work-status-dot"[^>]*data-status="idle"/);
+  assert.doesNotMatch(zhHtml, /bot-work-matter-duration/);
+  assert.ok(!zhHtml.includes('15h 55m'), zhHtml);
+
+  const enHtml = renderToStaticMarkup(mountRow({ row, locale: 'en-US' }).render().tree);
+  assert.ok(enHtml.includes('Not started'), enHtml);
+  assert.doesNotMatch(enHtml, /bot-work-matter-duration/);
+  assert.ok(!enHtml.includes('15h 55m'), enHtml);
+
+  const queuedRow: WorkPanelRow = {
+    ...row,
+    target: {
+      kind: 'matter',
+      matter: {
+        ...baseMatter,
+        presentation: {
+          ...unstartedPresentation,
+          badgeLabel: { zh: '排队中', en: 'Queued' },
+          detailLine: undefined,
+        },
+      },
+      workSessions: [staleSession],
+    },
+  };
+  const queuedHtml = renderToStaticMarkup(mountRow({ row: queuedRow, locale: 'zh-CN' }).render().tree);
+  assert.ok(queuedHtml.includes('排队中'), queuedHtml);
+  assert.doesNotMatch(queuedHtml, /bot-work-matter-duration/);
+  assert.ok(!queuedHtml.includes('15h 55m'), queuedHtml);
+});

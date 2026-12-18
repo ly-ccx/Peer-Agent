@@ -1677,6 +1677,25 @@ impl SessionSupervisor {
         self.path_leases.release_run(run_id);
     }
 
+    pub(super) fn is_managed_bot_workspace(&self, workspace_id: &str, path: Option<&Path>) -> bool {
+        if self
+            .profiles
+            .read_strict(workspace_id)
+            .ok()
+            .flatten()
+            .is_some_and(|profile| profile.managed)
+        {
+            return true;
+        }
+        if let (Ok(home), Some(candidate)) = (
+            self.data_home.canonicalize(),
+            path.and_then(|p| p.canonicalize().ok()),
+        ) {
+            return candidate.starts_with(home.join("projects/managed"));
+        }
+        false
+    }
+
     pub fn surface(&self) -> HostSurface {
         self.surface
     }
@@ -4181,6 +4200,15 @@ impl SessionSupervisor {
                 .iter()
                 .any(|c| c == INTERACTIVE_INSPECT_CAPABILITY);
             let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = Vec::new();
+            if let Some(matter_id) = plan["delegationOrigin"]["matterId"].as_str() {
+                extra_providers.push(Box::new(
+                    crate::matter::tools::WorkerMatterReadProvider::new(
+                        self.data_home.clone(),
+                        workspace_id.to_owned(),
+                        matter_id.to_owned(),
+                    ),
+                ));
+            }
             if !session_profile.read_only
                 && plan["deliveryBinding"]["executionIsolation"] == "worktree"
                 && session_profile.allowlist.iter().any(|capability| {
@@ -4387,6 +4415,10 @@ impl SessionSupervisor {
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
+            let is_full_local = access
+                .snapshot()
+                .ok()
+                .is_some_and(|(level, _)| level == peer_protocol::LocalAccessLevel::FullLocal);
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
@@ -4466,6 +4498,17 @@ impl SessionSupervisor {
                 }
                 if let Some(origin) = plan["originWorkspacePath"].as_str() {
                     runtime = runtime.with_verified_read_root(Path::new(origin));
+                }
+                if is_full_local
+                    && !self.is_managed_bot_workspace(
+                        workspace_id,
+                        plan["originWorkspacePath"]
+                            .as_str()
+                            .map(Path::new)
+                            .or(Some(Path::new(root))),
+                    )
+                {
+                    runtime = runtime.with_external_non_protected_reads(true);
                 }
                 runtime = runtime.with_delegated_action_gate(move || {
                     use peer_runtime::capability::CapabilityError;
