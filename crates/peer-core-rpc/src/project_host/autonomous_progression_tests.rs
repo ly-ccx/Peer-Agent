@@ -460,33 +460,76 @@ async fn e2e_1_autonomous_multi_step_progression_dispatches_step2_quietly_and_re
         .as_deref()
         .expect("finalization_reply_message_id must point to the final chat bubble");
 
-    // Main chat window: exactly 1 user_input, exactly 2 assistant replies (initial ack + 1 final report),
-    // zero fake [Autonomous Progression Wake] bubbles, zero NO_REPLY bubbles, empty pendingInputs.
+    // Main chat window & read_interactions: exactly 1 user_input, exactly 2 assistant replies
+    // (initial ack + 1 final report), zero fake [Autonomous Progression Wake] bubbles,
+    // zero NO_REPLY bubbles, empty pendingInputs, and NO dangling replyTo pointing to the
+    // invisible auto-wake input (while preserving SQLite turn_attempts.input_ref audit lineage).
+    let wake2_id = peer_project_agent::vnext::input::autonomous_wake_input_id(&res2.result_id);
+    let wake2_attempt = snap
+        .attempts
+        .iter()
+        .find(|a| a.input_id == wake2_id)
+        .expect("step 2 autonomous_wake attempt");
+    assert!(!wake2_attempt.input_ref.is_empty());
+
     let window = read_chat_window(home.path(), &workspace, &bot_id, &logical);
-    let msgs = window["messages"].as_array().unwrap();
-    let user_msgs: Vec<&Value> = msgs.iter().filter(|m| m["kind"] == "user_input").collect();
-    let assistant_msgs: Vec<&Value> = msgs.iter().filter(|m| m["kind"] == "agent_reply").collect();
-    assert_eq!(user_msgs.len(), 1, "no fake user bubbles allowed: {msgs:?}");
-    assert!(
-        !msgs.iter().any(|m| {
-            m["content"].as_str().is_some_and(|c| {
-                c.contains("[Autonomous Progression Wake]") || c.contains("NO_REPLY")
-            })
-        }),
-        "internal wake text or NO_REPLY leaked into chat: {msgs:?}"
-    );
-    assert_eq!(
-        assistant_msgs.len(),
-        2,
-        "expected only initial ack + single final report: {assistant_msgs:?}"
-    );
-    assert_eq!(assistant_msgs[1]["id"].as_str(), Some(linked_msg_id));
-    assert!(
-        assistant_msgs[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("全部已完成并核实")
-    );
+    let interactions_page = rt
+        .host
+        .directory()
+        .read_interactions(&workspace, 100, None)
+        .unwrap();
+    let interactions = json!({"messages": interactions_page.messages});
+    for (surface_name, page) in [("window", &window), ("interactions", &interactions)] {
+        let msgs = page["messages"].as_array().unwrap();
+        let user_msgs: Vec<&Value> = msgs.iter().filter(|m| m["kind"] == "user_input").collect();
+        let assistant_msgs: Vec<&Value> =
+            msgs.iter().filter(|m| m["kind"] == "agent_reply").collect();
+        assert_eq!(
+            user_msgs.len(),
+            1,
+            "{surface_name}: no fake user bubbles allowed: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| {
+                m["content"].as_str().is_some_and(|c| {
+                    c.contains("[Autonomous Progression Wake]") || c.contains("NO_REPLY")
+                })
+            }),
+            "{surface_name}: internal wake text or NO_REPLY leaked into chat: {msgs:?}"
+        );
+        assert_eq!(
+            assistant_msgs.len(),
+            2,
+            "{surface_name}: expected only initial ack + single final report: {assistant_msgs:?}"
+        );
+        assert_eq!(assistant_msgs[1]["id"].as_str(), Some(linked_msg_id));
+        assert!(
+            assistant_msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("全部已完成并核实")
+        );
+        assert!(
+            assistant_msgs[1].get("replyTo").is_none(),
+            "{surface_name}: autonomous_wake final agent_reply must not carry dangling replyTo to invisible auto-wake input: {}",
+            assistant_msgs[1]
+        );
+        assert!(
+            assistant_msgs[1]
+                .get("meta")
+                .and_then(|meta| meta.get("replyTo"))
+                .is_none(),
+            "{surface_name}: autonomous_wake final agent_reply must not carry dangling meta.replyTo to invisible auto-wake input: {}",
+            assistant_msgs[1]
+        );
+        // Real user turn reply keeps its valid replyTo pointing to the visible user message.
+        assert_eq!(
+            assistant_msgs[0]["replyTo"],
+            json!([user_msgs[0]["id"]]),
+            "{surface_name}: real user turn reply must preserve replyTo: {}",
+            assistant_msgs[0]
+        );
+    }
     assert!(
         k.interaction_snapshot(&workspace, &bot_id, &logical, None)
             .unwrap()
@@ -852,17 +895,61 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
         .read_bot_projection_snapshot(&workspace, &bot_id, &logical, None, 32)
         .unwrap();
     assert_eq!(snap.results.len(), 3);
+    let breaker_gate = snap
+        .gates
+        .iter()
+        .find(|g| g.status == "open")
+        .expect("open breaker gate");
     assert!(
-        snap.gates
+        breaker_gate
+            .context_md
+            .contains("连续 3 轮后台任务未取得实质进展"),
+        "breaker gate must store clean Chinese context_md: {:?}",
+        breaker_gate
+    );
+    assert_ne!(breaker_gate.context_md, "autonomous_chain_limit");
+    assert!(!breaker_gate.context_md.contains("autonomous_chain_limit"));
+    assert!(
+        k.is_autonomous_chain_limit_gate(&workspace, &breaker_gate.gate_id)
+            .unwrap(),
+        "structural breaker detection must recognize gate with localized context_md"
+    );
+    // Settled Matter #3 with open breaker gate must project as NeedsUser (never Done) while retaining zero_tool_execution.
+    let halt_proj = rpc_call(
+        &engine,
+        "project.bot.readProjectionV1",
+        json!({
+            "workspaceId": workspace,
+            "botId": bot_id,
+            "logicalConversationId": logical,
+            "limit": 32,
+            "locale": "zh"
+        }),
+    )
+    .await;
+    let m3_proj = halt_proj["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["matterId"].as_str() == Some(breaker_gate.matter_id.as_str()))
+        .expect("breaker matter #3 in readProjectionV1");
+    assert_eq!(m3_proj["presentation"]["phase"], "needs_user", "{m3_proj}");
+    assert_eq!(
+        m3_proj["presentation"]["badgeLabel"]["zh"], "需要你",
+        "{m3_proj}"
+    );
+    assert!(
+        m3_proj["presentation"]["attentionFlags"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|g| g.status == "open" && g.context_md == "autonomous_chain_limit"),
-        "breaker gate must have context_md='autonomous_chain_limit': {:?}",
-        snap.gates
+            .any(|f| f == "zero_tool_execution"),
+        "zero_tool_execution attention flag must remain preserved on breaker Matter: {m3_proj}"
     );
     // Main Bot was called: 2 (initial turn) + 2 (hop 1) + 2 (hop 2) = 6 times, NEVER for hop 3!
     assert_eq!(main_bot_calls.load(Ordering::SeqCst), 6);
 
-    // Main chat must show an honest pause explanation disclosing both the 3-hop no-progress breaker and zero_tool_execution.
+    // Main chat must show an honest pause explanation in clean Chinese without raw internal enums.
     let window_at_halt = read_chat_window(home.path(), &workspace, &bot_id, &logical);
     let pause_msg = window_at_halt["messages"]
         .as_array()
@@ -873,8 +960,14 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
         .expect("honest pause summary message");
     let pause_text = pause_msg["content"].as_str().unwrap();
     assert!(
-        pause_text.contains("连续 3 轮无实质进展") && pause_text.contains("zero_tool_execution"),
-        "breaker pause summary must honestly disclose reason and attention flag: {pause_text}"
+        pause_text.contains("连续 3 轮无实质进展")
+            && pause_text.contains("未观测到有效本地工具执行"),
+        "breaker pause summary must honestly disclose reason and zero-tool evidence in Chinese: {pause_text}"
+    );
+    assert!(
+        !pause_text.contains("zero_tool_execution")
+            && !pause_text.contains("autonomous_chain_limit"),
+        "breaker pause summary must never leak raw internal enum codes: {pause_text}"
     );
 
     // Owner answers the Decision Gate selecting `continue_autonomous` -> resets budget & auto-wakes Main Bot!
@@ -1063,10 +1156,12 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
                 .read_bot_projection_snapshot(&workspace, &bot_id, &logical, None, 32)
                 .unwrap();
             if snap.results.len() == 7
-                && snap
-                    .gates
-                    .iter()
-                    .any(|g| g.status == "open" && g.context_md == "autonomous_chain_limit")
+                && snap.gates.iter().any(|g| {
+                    g.status == "open"
+                        && g.context_md != "autonomous_chain_limit"
+                        && k.is_autonomous_chain_limit_gate(&workspace, &g.gate_id)
+                            .unwrap_or(false)
+                })
             {
                 break;
             }

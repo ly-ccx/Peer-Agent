@@ -3735,7 +3735,15 @@ impl ProjectAgentRunner {
 
         let visible_activity = opts.kind == "user" || !unanswered_wake_anchors.is_empty();
         if visible_activity {
-            let activity_reply_to = if opts.kind == "user" {
+            let internal_wake_only = opts.kind == "user"
+                && !opts.user_inputs.is_empty()
+                && opts
+                    .user_inputs
+                    .iter()
+                    .all(|i| matches!(i.surface.as_str(), "decision_gate" | "autonomous_wake"));
+            let activity_reply_to = if internal_wake_only {
+                Vec::new()
+            } else if opts.kind == "user" {
                 current_input_anchors.clone()
             } else {
                 unanswered_wake_anchors.clone()

@@ -857,7 +857,7 @@ export function MatterDetailView({
         busy={busy || Boolean(projection?.busy)}
         rerunQueued={rerunQueued}
         finalizing={finalizing}
-        decisionEnabled={actions?.answer !== false}
+        decisionEnabled={actions?.answer !== false || (matter.openGate?.status === 'open' && matter.status !== 'cancelled' && matter.status !== 'delivered' && !matter.cancelSettling)}
         decisionCardRef={decisionCard}
         onAction={handlePresentationAction}
         onLegacyDecisionAnswer={answer => void send(answer)}

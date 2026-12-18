@@ -507,35 +507,18 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         };
     }
 
-    // 4. Active / not yet settled (execution_outcome is None)
-    if input.execution_outcome.is_none() {
-        if input.matter_status == "delivered" {
-            return MatterPresentationV1 {
-                phase: Phase::Done,
-                tone: Tone::Good,
-                badge_label: loc("已完成", "Done"),
-                detail_line: None,
-                attention_flags: flags,
-                duration_ms,
-                actions: vec![open_detail(), rerun_matter()],
-            };
-        }
-        if input.awaiting_approval || input.run_host_status.as_deref() == Some("awaiting_approval")
-        {
-            return MatterPresentationV1 {
-                phase: Phase::NeedsUser,
-                tone: Tone::Warn,
-                badge_label: loc("需要你审批", "Approval needed"),
-                detail_line: Some(loc(
-                    "等待你确认工具或计划审批",
-                    "Waiting for your tool or plan approval",
-                )),
-                attention_flags: flags,
-                duration_ms,
-                actions: vec![answer_gate(), open_detail()],
-            };
-        }
-        if input.has_open_gate {
+    // 3b. Open Decision Gate or post-decision continuation (applies to both active
+    // and already-settled Matters, e.g. autonomous progression circuit-breaker gates).
+    let active_awaiting_approval = input.execution_outcome.is_none()
+        && (input.awaiting_approval
+            || input.run_host_status.as_deref() == Some("awaiting_approval"));
+    let active_higher_wait_priority = active_awaiting_approval
+        || (input.execution_outcome.is_none()
+            && (input.waiting_question
+                || input.run_state.as_deref() == Some("blocked")
+                || input.run_host_status.as_deref() == Some("blocked")));
+    if input.matter_status != "cancelled" {
+        if input.has_open_gate && !active_awaiting_approval {
             return MatterPresentationV1 {
                 phase: Phase::NeedsUser,
                 tone: Tone::Warn,
@@ -546,31 +529,8 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 actions: vec![answer_gate(), open_detail()],
             };
         }
-        if input.waiting_question {
-            return MatterPresentationV1 {
-                phase: Phase::NeedsUser,
-                tone: Tone::Warn,
-                badge_label: loc("需要你回答", "Answer needed"),
-                detail_line: Some(loc("等待你回复任务提问", "Waiting for your answer")),
-                attention_flags: flags,
-                duration_ms,
-                actions: vec![answer_gate(), open_detail()],
-            };
-        }
-        if input.run_state.as_deref() == Some("blocked")
-            || input.run_host_status.as_deref() == Some("blocked")
-        {
-            return MatterPresentationV1 {
-                phase: Phase::Failed,
-                tone: Tone::Danger,
-                badge_label: loc("执行失败", "Failed"),
-                detail_line: sanitized_failure_detail(input),
-                attention_flags: flags,
-                duration_ms,
-                actions: vec![rerun_matter(), open_detail(), close_matter()],
-            };
-        }
-        if input.matter_status == "waiting"
+        if !active_higher_wait_priority
+            && input.matter_status == "waiting"
             && !matches!(
                 input.run_state.as_deref(),
                 Some("running" | "reserved" | "stopping")
@@ -609,6 +569,67 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                     actions: vec![rerun_matter(), reconcile_and_close_matter(), open_detail()],
                 };
             }
+        }
+    }
+
+    // 4. Active / not yet settled (execution_outcome is None)
+    if input.execution_outcome.is_none() {
+        if input.matter_status == "delivered" {
+            return MatterPresentationV1 {
+                phase: Phase::Done,
+                tone: Tone::Good,
+                badge_label: loc("已完成", "Done"),
+                detail_line: None,
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![open_detail(), rerun_matter()],
+            };
+        }
+        if input.awaiting_approval || input.run_host_status.as_deref() == Some("awaiting_approval")
+        {
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("需要你审批", "Approval needed"),
+                detail_line: Some(loc(
+                    "等待你确认工具或计划审批",
+                    "Waiting for your tool or plan approval",
+                )),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![answer_gate(), open_detail()],
+            };
+        }
+        if input.waiting_question {
+            return MatterPresentationV1 {
+                phase: Phase::NeedsUser,
+                tone: Tone::Warn,
+                badge_label: loc("需要你回答", "Answer needed"),
+                detail_line: Some(loc("等待你回复任务提问", "Waiting for your answer")),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![answer_gate(), open_detail()],
+            };
+        }
+        if input.run_state.as_deref() == Some("blocked")
+            || input.run_host_status.as_deref() == Some("blocked")
+        {
+            return MatterPresentationV1 {
+                phase: Phase::Failed,
+                tone: Tone::Danger,
+                badge_label: loc("执行失败", "Failed"),
+                detail_line: sanitized_failure_detail(input),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![rerun_matter(), open_detail(), close_matter()],
+            };
+        }
+        if input.matter_status == "waiting"
+            && !matches!(
+                input.run_state.as_deref(),
+                Some("running" | "reserved" | "stopping")
+            )
+        {
             let detail = if input.legacy_compat {
                 loc(
                     "迁移自旧版的遗留等待任务，可核对并关闭或重新执行",
@@ -1307,6 +1328,7 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
         }
         (_, _, _, T::DeadLetter) => ("delivery_failed", "回执入轴失败", "Receipt delivery failed"),
         _ if matter_status == "cancelled" => ("cancelled", "已取消", "Cancelled"),
+        _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
         (Some(O::Failed), ..) => ("run_failed", "执行失败", "Run failed"),
         (Some(O::Cancelled), ..) => ("cancelled", "已取消", "Cancelled"),
         (Some(O::Interrupted), ..) => ("interrupted", "执行中断", "Run interrupted"),
@@ -2145,4 +2167,119 @@ pub fn read_archived_matter(
             ArchiveError::Unauthorized => Error::PermissionDenied,
             _ => Error::SourceMissing,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_matter_with_open_gate_and_zero_tool_execution_projects_needs_user() {
+        let pres = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-breaker-3".into(),
+            number: 3,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: true,
+            open_gate_id: Some("gate-breaker-3".into()),
+            execution_outcome: Some(ProjectionOutcome::Completed),
+            verification_status: ProjectionStatus::Passed,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            attention_flags: vec![AttentionFlag::ZeroToolExecution],
+            ..Default::default()
+        });
+        assert_eq!(pres.phase, MatterPresentationPhase::NeedsUser);
+        assert_eq!(pres.tone, MatterPresentationTone::Warn);
+        assert_eq!(pres.badge_label.zh, "需要你");
+        assert_eq!(pres.badge_label.en, "Needs you");
+        assert_eq!(
+            pres.detail_line.as_ref().map(|d| d.zh.as_str()),
+            Some("等待你拍板确认")
+        );
+        assert_eq!(pres.attention_flags, vec![AttentionFlag::ZeroToolExecution]);
+        assert_eq!(pres.actions.len(), 2);
+        assert_eq!(pres.actions[0].kind, PresentationActionKind::AnswerGate);
+        assert_eq!(pres.actions[0].action_id, "decision_gate-gate-breaker-3");
+        assert_eq!(pres.actions[1].kind, PresentationActionKind::OpenDetail);
+
+        let (code, display) = semantic_for_matter(MatterSemanticInput {
+            number: 3,
+            title: Some("Idle Step 3"),
+            matter_status: "waiting",
+            has_open_gate: true,
+            outcome: Some(ProjectionOutcome::Completed),
+            verification: ProjectionStatus::Passed,
+            reason_codes: &[],
+            finalization: FinalizationState::Completed,
+            timeline: TimelineState::Acked,
+        });
+        assert_eq!(code, "needs_you");
+        assert!(display.zh.contains("需要拍板"));
+    }
+
+    #[test]
+    fn settled_matter_after_answering_gate_projects_resuming_and_unknown_projects_blocked() {
+        let resuming = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-breaker-3".into(),
+            number: 3,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            resuming_after_decision: true,
+            execution_outcome: Some(ProjectionOutcome::Completed),
+            verification_status: ProjectionStatus::Passed,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            attention_flags: vec![AttentionFlag::ZeroToolExecution],
+            ..Default::default()
+        });
+        assert_eq!(resuming.phase, MatterPresentationPhase::Running);
+        assert_eq!(resuming.tone, MatterPresentationTone::Active);
+        assert_eq!(resuming.badge_label.zh, "推进中");
+        assert_eq!(resuming.badge_label.en, "Resuming");
+        assert_eq!(
+            resuming.attention_flags,
+            vec![AttentionFlag::ZeroToolExecution]
+        );
+
+        let blocked = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-breaker-3".into(),
+            number: 3,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            gate_continuation_state: Some("unknown".into()),
+            execution_outcome: Some(ProjectionOutcome::Completed),
+            verification_status: ProjectionStatus::Passed,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        });
+        assert_eq!(blocked.phase, MatterPresentationPhase::Failed);
+        assert_eq!(blocked.tone, MatterPresentationTone::Danger);
+        assert_eq!(blocked.badge_label.zh, "续跑受阻");
+        assert_eq!(blocked.badge_label.en, "Resume blocked");
+
+        // Normal settled Matter without open gate and without waiting status is unchanged.
+        let normal_done = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-normal".into(),
+            number: 4,
+            matter_status: "delivered".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            execution_outcome: Some(ProjectionOutcome::Completed),
+            verification_status: ProjectionStatus::Passed,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            attention_flags: vec![AttentionFlag::ZeroToolExecution],
+            ..Default::default()
+        });
+        assert_eq!(normal_done.phase, MatterPresentationPhase::Done);
+        assert_eq!(normal_done.badge_label.zh, "已完成 · 未观测到工具执行");
+    }
 }

@@ -193,7 +193,14 @@ impl ProjectAgentRunner {
                 started_at: now_iso(),
                 prior_work_trace: None,
                 finished_at: None,
-                reply_to: prepared_input.reply_to.clone(),
+                reply_to: if matches!(
+                    prepared_input.input.surface.as_str(),
+                    "decision_gate" | "autonomous_wake"
+                ) {
+                    Vec::new()
+                } else {
+                    prepared_input.reply_to.clone()
+                },
                 phase: "thinking".into(),
                 reply_text: String::new(),
                 segments: vec![],

@@ -857,5 +857,15 @@ export function foldMatterTimelineMilestones(input: {
 }
 
 export function matterWaitReason(reason: string, zh: boolean): string {
-  return zh && reason === 'Waiting for the linked Worker to resume' ? '等待关联的协作助手恢复执行' : reason;
+  switch (reason.trim()) {
+    case 'Waiting for the linked Worker to resume':
+      return zh ? '等待关联的协作助手恢复执行' : reason;
+    case 'autonomous_chain_limit':
+      return zh ? '已暂停自动派发，等待你拍板确认' : 'Automatic dispatch paused; waiting for your decision';
+    case 'autonomous_retry_limit':
+    case 'autonomous_retry_limit_reached':
+      return zh ? '自动重试已达上限，等待你拍板确认' : 'Automatic retry limit reached; waiting for your decision';
+    default:
+      return reason;
+  }
 }

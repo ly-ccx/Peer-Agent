@@ -79,7 +79,7 @@ function makeBaseInput(overrides: Partial<focusSlot.MatterFocusSlotInput> = {}):
   };
 }
 
-const RAW_INTERNAL_ENUMS = /\b(effect_unknown|dirty_worktree|uncommitted_worktree_changes|conditional_fix|research_report|code_patch|git_worktree|reconcile_unknown|legacy_compat)\b/;
+const RAW_INTERNAL_ENUMS = /\b(effect_unknown|dirty_worktree|uncommitted_worktree_changes|conditional_fix|research_report|code_patch|git_worktree|reconcile_unknown|legacy_compat|autonomous_chain_limit|autonomous_retry_limit|zero_tool_execution|partial_execution_with_denials)\b/;
 
 function loadMatterComponent(file: string) {
   const cache = new Map<string, Record<string, unknown>>();
@@ -780,4 +780,125 @@ test('MatterDetailView SSR validates all 6 Frost v2 scenes: single primary CTA, 
   assert.match(s6Html, /class="matter-v2-wide-side"/);
   assert.doesNotMatch(s6Html, /data-dossier-tab="details"/, 'wide mode hides Details tab from left column to avoid duplication');
   assert.match(s6Html, /data-matter-details="true"/, 'wide mode renders Details panel in sticky right column');
+});
+
+test('settled Matter with open breaker gate + zero_tool_execution selects P1 decision_gate, renders clean copy, and transitions to P2 resuming after answer', () => {
+  const breakerGate: DecisionGate = {
+    gateId: 'gate-breaker-3',
+    matterId: 'matter-3',
+    workspaceId: 'ws-1',
+    expectedMatterVersion: 3,
+    version: 1,
+    status: 'open',
+    contextMd: '连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。',
+    questions: [{
+      questionId: 'autonomous_chain_continue',
+      prompt: '连续 3 轮自主推进未取得实质进展，已暂停自动派发，是否继续？',
+      options: [
+        { id: 'continue_autonomous', label: '继续自主推进（清零计数）', recommended: true },
+        { id: 'pause_for_review', label: '先停下，由我查看当前进展', recommended: false },
+      ],
+      allowFreeText: true,
+    }],
+    createdAt: '2026-12-18T02:00:00.000Z',
+    updatedAt: '2026-12-18T02:00:00.000Z',
+  };
+
+  const settledWithGatePres: MatterPresentationV1 = {
+    phase: 'needs_user',
+    tone: 'warn',
+    badgeLabel: { zh: '需要你', en: 'Needs you' },
+    detailLine: { zh: '等待你拍板确认', en: 'Waiting for your decision' },
+    attentionFlags: ['zero_tool_execution'],
+    actions: [
+      { actionId: 'decision_gate-gate-breaker-3', kind: 'answer_gate', label: { zh: '立即处理', en: 'Respond' }, enabled: true, priority: 1 },
+      { actionId: 'open_detail-matter-3', kind: 'open_detail', label: { zh: '查看详情', en: 'Details' }, enabled: true, priority: 50 },
+    ],
+  };
+
+  const matter = makeMatter({
+    matterId: 'matter-3',
+    number: 3,
+    status: 'waiting',
+    needsYou: true,
+    openGate: breakerGate,
+    waiting: { reason: 'autonomous_chain_limit', source: { kind: 'user_decision', ref: 'gate-breaker-3' } },
+    presentation: settledWithGatePres,
+  });
+  const settledRuns = [makeRun({ state: 'settled', hostStatus: 'result_ready' })];
+
+  const slot = focusSlot.selectMatterFocusSlot(makeBaseInput({
+    matter,
+    runs: settledRuns,
+    presentation: settledWithGatePres,
+  }));
+  assert.equal(slot.priority, 'P1');
+  assert.equal(slot.kind, 'pending_queue');
+  assert.equal(slot.items.length, 1);
+  assert.equal(slot.items[0]?.kind, 'decision_gate');
+  if (slot.items[0]?.kind === 'decision_gate') {
+    assert.equal(slot.items[0].gate.gateId, 'gate-breaker-3');
+  }
+
+  // After answering the breaker gate, presentation flips to phase='running' ("推进中") -> P2 running!
+  const resumingPres: MatterPresentationV1 = {
+    phase: 'running',
+    tone: 'active',
+    badgeLabel: { zh: '推进中', en: 'Resuming' },
+    detailLine: { zh: '已收到拍板回复，正在唤醒继续执行', en: 'Decision recorded; resuming execution' },
+    attentionFlags: ['zero_tool_execution'],
+    actions: [
+      { actionId: 'open_detail-matter-3', kind: 'open_detail', label: { zh: '查看详情', en: 'Details' }, enabled: true, priority: 50 },
+    ],
+  };
+  const resumingSlot = focusSlot.selectMatterFocusSlot(makeBaseInput({
+    matter: makeMatter({
+      matterId: 'matter-3',
+      number: 3,
+      status: 'waiting',
+      needsYou: false,
+      openGate: undefined,
+      lastGate: { ...breakerGate, status: 'answered' },
+      presentation: resumingPres,
+    }),
+    runs: settledRuns,
+    presentation: resumingPres,
+  }));
+  assert.equal(resumingSlot.priority, 'P2');
+  assert.equal(resumingSlot.kind, 'running');
+  assert.equal(resumingSlot.title, '推进中');
+
+  // Rendered MatterFocusSlot for legacy sentinel contextMd='autonomous_chain_limit' never leaks raw English enum!
+  const { createI18n } = require('@peer-agent/i18n');
+  const { MatterFocusSlot } = loadMatterComponent(join(rendererSrc, 'project-agent/matter/MatterFocusSlot.tsx')) as {
+    MatterFocusSlot: React.ComponentType<Record<string, unknown>>;
+  };
+  const legacyGateSlot = focusSlot.selectMatterFocusSlot(makeBaseInput({
+    matter: {
+      ...matter,
+      openGate: { ...breakerGate, contextMd: 'autonomous_chain_limit' },
+    },
+    runs: settledRuns,
+    presentation: settledWithGatePres,
+  }));
+  const html = renderToStaticMarkup(React.createElement(MatterFocusSlot, {
+    workspaceId: 'ws-1',
+    matter: { ...matter, openGate: { ...breakerGate, contextMd: 'autonomous_chain_limit' } },
+    slot: legacyGateSlot,
+    isZh: true,
+    i18n: createI18n('zh-CN'),
+    workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+    busy: false,
+    onAction: () => {},
+    onOpenRun: () => {},
+    onStop: () => {},
+    onCancel: () => {},
+    onConfirm: () => {},
+    onReopen: () => {},
+    onJumpMainChat: () => {},
+    onRevise: () => {},
+  }));
+  assert.match(html, /decision-gate-card/);
+  assert.match(html, /自主推进已达宿主安全上限/);
+  assert.doesNotMatch(html, RAW_INTERNAL_ENUMS);
 });

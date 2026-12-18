@@ -142,6 +142,68 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     }
 }
 
+fn collect_reply_to_refs(messages: &[Value]) -> Vec<String> {
+    let mut refs = std::collections::BTreeSet::new();
+    for m in messages {
+        for arr in [
+            m.get("replyTo").and_then(Value::as_array),
+            m.get("meta")
+                .and_then(|meta| meta.get("replyTo"))
+                .and_then(Value::as_array),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in arr {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    refs.insert(s.to_owned());
+                }
+            }
+        }
+    }
+    refs.into_iter().collect()
+}
+
+fn strip_reply_to_field(
+    obj: &mut serde_json::Map<String, Value>,
+    hidden: &std::collections::HashSet<String>,
+) {
+    let Some(arr) = obj.get("replyTo").and_then(Value::as_array) else {
+        return;
+    };
+    if !arr
+        .iter()
+        .any(|v| v.as_str().is_some_and(|s| hidden.contains(s)))
+    {
+        return;
+    }
+    let filtered: Vec<Value> = arr
+        .iter()
+        .filter(|v| !v.as_str().is_some_and(|s| hidden.contains(s)))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        obj.remove("replyTo");
+    } else {
+        obj.insert("replyTo".into(), Value::Array(filtered));
+    }
+}
+
+fn strip_hidden_reply_to(messages: &mut [Value], hidden: &std::collections::HashSet<String>) {
+    if hidden.is_empty() {
+        return;
+    }
+    for m in messages {
+        let Some(obj) = m.as_object_mut() else {
+            continue;
+        };
+        strip_reply_to_field(obj, hidden);
+        if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+            strip_reply_to_field(meta, hidden);
+        }
+    }
+}
+
 pub fn window(
     k: &db::MatterKernelV10,
     main: Main<'_>,
@@ -220,6 +282,13 @@ pub fn window(
             }
         }
         messages.push(m)
+    }
+    let reply_refs = collect_reply_to_refs(&messages);
+    if !reply_refs.is_empty() {
+        match k.hidden_internal_input_refs(main.logical, &reply_refs) {
+            Ok(hidden) => strip_hidden_reply_to(&mut messages, &hidden),
+            Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
+        }
     }
     quiet.first = messages
         .first()
@@ -304,6 +373,11 @@ pub(crate) fn interactions(
             selected.push(m);
         }
         selected.reverse();
+        let reply_refs = collect_reply_to_refs(&selected);
+        if !reply_refs.is_empty() {
+            let hidden = snapshot.hidden_internal_input_refs(&reply_refs)?;
+            strip_hidden_reply_to(&mut selected, &hidden);
+        }
         let cursor = selected
             .first()
             .filter(|_| more)
@@ -359,5 +433,304 @@ pub(crate) fn interactions(
         Ok(page) => page,
         Err(db::Error::Fenced) => json!({"ok":false,"code":"NOT_FOUND"}),
         Err(_) => json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use db::{Fence, InputAdmission, MatterKernelV10, Operation, Transition};
+    use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
+
+    #[test]
+    fn public_projections_strip_hidden_internal_wake_reply_to_while_preserving_real_user_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_isolated(dir.path()).unwrap();
+        let fence = Fence {
+            workspace: "w",
+            owner: "host-1",
+            generation: 1,
+            now: 100,
+        };
+        let logical = k.initialize_workspace(fence, 60_000, "bot").unwrap();
+        let admission = InputAdmission {
+            memory_epoch: None,
+            memory_admission: Value::Null,
+            bot: "bot".into(),
+            generation: 0,
+            policy_revision: 1,
+            provider_digest: "0".repeat(64),
+            locked: LockedConversationRuntime {
+                kind: RuntimeKind::Peer,
+                instance_id: "peer".into(),
+                manifest_id: "peer".into(),
+                account_scope_fingerprint: "peer-local".into(),
+                locked_at: "2026-12-18T00:00:00Z".into(),
+                handoff_origin: None,
+            },
+            binding: RuntimeBinding {
+                kind: RuntimeKind::Peer,
+                ..Default::default()
+            },
+        };
+
+        // 1. Real visible user input + assistant reply -> replyTo MUST be preserved.
+        let user_attempt = k
+            .enqueue_admitted_input(
+                Operation {
+                    key: "in-real",
+                    fence,
+                },
+                &logical,
+                "user-1",
+                "真实用户提问",
+                None,
+                Some(&admission),
+            )
+            .unwrap();
+        let mut claimed_user = k
+            .claim_next_due_input(
+                Operation {
+                    key: "claim-real",
+                    fence: Fence { now: 101, ..fence },
+                },
+                &logical,
+                60_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_user.attempt_id, user_attempt);
+        k.transition_attempt(
+            Operation {
+                key: "run-real",
+                fence: Fence { now: 102, ..fence },
+            },
+            &claimed_user.attempt_id,
+            claimed_user.version,
+            Transition::Running("turn-user-1"),
+        )
+        .unwrap();
+        claimed_user.version += 1;
+        let user_reply_id = k
+            .commit_turn_answer(
+                Operation {
+                    key: "ans-real",
+                    fence: Fence { now: 103, ..fence },
+                },
+                "bot",
+                &logical,
+                &claimed_user,
+                "收到你的真实问题。",
+            )
+            .unwrap();
+
+        // 2. Hidden internal `decision_gate` wake input + visible reply -> replyTo MUST be stripped.
+        k.initialize_run(
+            Operation {
+                key: "init-m1",
+                fence: Fence { now: 105, ..fence },
+            },
+            &logical,
+            db::Run {
+                matter: "m-1",
+                run: "r-1",
+                epoch: 0,
+                version: 1,
+            },
+            "sess-1",
+            &json!({
+                "deliveryContract": "research_report",
+                "executionMode": "read_only",
+                "isolation": "none",
+            }),
+            60_000,
+        )
+        .unwrap();
+        let gate_attempt = k
+            .enqueue_autonomous_gate_resume(
+                Operation {
+                    key: "in-gate-wake",
+                    fence: Fence { now: 110, ..fence },
+                },
+                "bot",
+                &logical,
+                "m-1",
+                "gate-resume:g1:v2",
+                "[Decision Gate Answered] continue",
+                &admission,
+            )
+            .unwrap();
+        let mut claimed_gate = k
+            .claim_next_due_input(
+                Operation {
+                    key: "claim-gate",
+                    fence: Fence { now: 111, ..fence },
+                },
+                &logical,
+                60_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_gate.attempt_id, gate_attempt);
+        k.transition_attempt(
+            Operation {
+                key: "run-gate",
+                fence: Fence { now: 112, ..fence },
+            },
+            &claimed_gate.attempt_id,
+            claimed_gate.version,
+            Transition::Running("turn-gate-1"),
+        )
+        .unwrap();
+        claimed_gate.version += 1;
+        let gate_reply_id = k
+            .commit_turn_answer(
+                Operation {
+                    key: "ans-gate",
+                    fence: Fence { now: 113, ..fence },
+                },
+                "bot",
+                &logical,
+                &claimed_gate,
+                "拍板后已恢复并完成汇报。",
+            )
+            .unwrap();
+
+        // 3. Hidden internal `autonomous_wake` input + visible final reply -> replyTo MUST be stripped.
+        let (auto_wake_input_ref, auto_reply_id) = {
+            use rusqlite::params;
+            use sha2::{Digest, Sha256};
+
+            let conn = rusqlite::Connection::open(dir.path().join("candidate.sqlite")).unwrap();
+            let next_seq: i64 = conn
+                .query_row(
+                    "SELECT next_seq FROM logical_conversations WHERE logical_conversation_id=?",
+                    [&logical],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let wake_in_id = "msg-auto-wake-input-1".to_owned();
+            let wake_in_body = json!({
+                "input": "auto-wake:res-1",
+                "text": "[Autonomous Progression Wake] step 2 settled",
+                "createdAt": "2026-12-18T00:00:01Z",
+                "surface": "autonomous_wake",
+            })
+            .to_string();
+            let wake_in_digest = format!("{:x}", Sha256::digest(wake_in_body.as_bytes()));
+            conn.execute(
+                "INSERT INTO timeline_outbox(deterministic_message_id,entity_kind,entity_id,purpose,target_logical_conversation_id,seq,payload_json,payload_digest,state,next_due_at)
+                 VALUES(?1,'input','ent-auto-1','input',?2,?3,?4,?5,'pending',0)",
+                params![wake_in_id, logical, next_seq, wake_in_body, wake_in_digest],
+            )
+            .unwrap();
+            let wake_ans_id = "msg-auto-wake-answer-1".to_owned();
+            let wake_ans_body = json!({
+                "text": "两步已全部完成并核实。",
+                "replyTo": [wake_in_id],
+                "attemptId": "att-auto-1",
+                "createdAt": "2026-12-18T00:00:02Z",
+                "message": {
+                    "id": wake_ans_id,
+                    "role": "assistant",
+                    "kind": "agent_reply",
+                    "content": "两步已全部完成并核实。",
+                    "replyTo": [wake_in_id],
+                    "meta": {
+                        "replyTo": [wake_in_id],
+                        "surfacing": "message"
+                    },
+                    "createdAt": "2026-12-18T00:00:02Z"
+                }
+            })
+            .to_string();
+            let wake_ans_digest = format!("{:x}", Sha256::digest(wake_ans_body.as_bytes()));
+            conn.execute(
+                "INSERT INTO timeline_outbox(deterministic_message_id,entity_kind,entity_id,purpose,target_logical_conversation_id,seq,payload_json,payload_digest,state,next_due_at)
+                 VALUES(?1,'attempt','att-auto-1','answer',?2,?3,?4,?5,'pending',0)",
+                params![wake_ans_id, logical, next_seq + 1, wake_ans_body, wake_ans_digest],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE logical_conversations SET next_seq=?1 WHERE logical_conversation_id=?2",
+                params![next_seq + 2, logical],
+            )
+            .unwrap();
+            (wake_in_id, wake_ans_id)
+        };
+
+        // Flush all timeline outbox rows to acked so both window() and interactions() read them.
+        let main = Main {
+            workspace: "w",
+            bot: "bot",
+            logical: &logical,
+        };
+        while k
+            .commit_next_timeline_item(Fence { now: 120, ..fence }, &logical)
+            .unwrap()
+            .is_some()
+        {}
+
+        // Verify SQLite audit lineage in turn_attempts.input_ref is untouched.
+        let snap = k
+            .read_bot_projection_snapshot("w", "bot", &logical, None, 32)
+            .unwrap();
+        let stored_gate_attempt = snap
+            .attempts
+            .iter()
+            .find(|a| a.attempt_id == gate_attempt)
+            .unwrap();
+        assert_eq!(stored_gate_attempt.input_ref, claimed_gate.input_ref);
+        assert!(
+            k.hidden_internal_input_refs(
+                &logical,
+                &[
+                    claimed_user.input_ref.clone(),
+                    claimed_gate.input_ref.clone(),
+                    auto_wake_input_ref.clone(),
+                ],
+            )
+            .unwrap()
+            .len()
+                == 2
+        );
+
+        let opts = ReadConversationOptions::default();
+        let win = window(&k, main, &opts, &mut QuietWindow::default());
+        let inter = interactions(dir.path(), &k, main, &opts, &mut QuietWindow::default());
+
+        for (label, page) in [("window", &win), ("interactions", &inter)] {
+            let msgs = page["messages"].as_array().unwrap();
+            let real_reply = msgs
+                .iter()
+                .find(|m| m["id"].as_str() == Some(user_reply_id.as_str()))
+                .expect("real user reply");
+            assert_eq!(
+                real_reply["replyTo"],
+                json!([claimed_user.input_ref]),
+                "{label}: real user replyTo must remain intact"
+            );
+
+            for (kind, reply_id) in [
+                ("decision_gate", gate_reply_id.as_str()),
+                ("autonomous_wake", auto_reply_id.as_str()),
+            ] {
+                let reply = msgs
+                    .iter()
+                    .find(|m| m["id"].as_str() == Some(reply_id))
+                    .unwrap_or_else(|| panic!("{label}: missing {kind} reply {reply_id}"));
+                assert!(
+                    reply.get("replyTo").is_none(),
+                    "{label}: hidden {kind} input_ref must be stripped from public replyTo: {reply}"
+                );
+                assert!(
+                    reply
+                        .get("meta")
+                        .and_then(|meta| meta.get("replyTo"))
+                        .is_none(),
+                    "{label}: hidden {kind} input_ref must also be stripped from meta.replyTo: {reply}"
+                );
+            }
+        }
     }
 }
