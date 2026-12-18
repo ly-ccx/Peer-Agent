@@ -9,8 +9,11 @@ pub struct WorkspaceHeartbeat {
     kernel: MatterKernelV10,
     identity: SqliteFile,
     version: i64,
+    detail_version: i64,
     idle: BTreeSet<(String, String)>,
     maintenance_detail: BTreeMap<(String, String), MaintenanceNeedDetail>,
+    #[cfg(test)]
+    detail_queries: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,9 +47,17 @@ impl WorkspaceHeartbeat {
             kernel,
             identity,
             version,
+            detail_version: version,
             idle: Default::default(),
             maintenance_detail: Default::default(),
+            #[cfg(test)]
+            detail_queries: 0,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_query_count(&self) -> usize {
+        self.detail_queries
     }
 
     /// Idle lease renewal alone does not prove that terminal worktrees are clean.
@@ -62,26 +73,33 @@ impl WorkspaceHeartbeat {
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         // Pin the same snapshot for data_version and the resource query. A
         // changed database or another logical owner still gets the full check.
+        // `detail_version` caches read-only maintenance details independently from
+        // `self.version`, which remains exclusively owned by `open`/`renew_idle_batch`
+        // to preserve ADR 163 lease-fencing guarantees.
         let tx = self.kernel.db.transaction()?;
         let current_version =
             tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))?;
         let key = (workspace.to_owned(), bot.to_owned());
-        let same_version = current_version == self.version;
-        if same_version && let Some(&cached) = self.maintenance_detail.get(&key) {
+        if current_version == self.detail_version
+            && let Some(&cached) = self.maintenance_detail.get(&key)
+        {
             self.identity.check_current().map_err(|_| Error::Fenced)?;
             tx.commit()?;
             return Ok(cached);
         }
-        if !same_version {
-            self.maintenance_detail.clear();
+        let proven = current_version == self.version && self.idle.contains(&key);
+        #[cfg(test)]
+        {
+            self.detail_queries += 1;
         }
-        let proven = same_version && self.idle.contains(&key);
         let detail = maintenance_need_detail_on_conn(&tx, workspace, proven.then_some(bot))?;
         self.identity.check_current().map_err(|_| Error::Fenced)?;
         tx.commit()?;
-        if same_version {
-            self.maintenance_detail.insert(key, detail);
+        if current_version != self.detail_version {
+            self.maintenance_detail.clear();
+            self.detail_version = current_version;
         }
+        self.maintenance_detail.insert(key, detail);
         Ok(detail)
     }
 
@@ -168,26 +186,29 @@ fn maintenance_need_detail_on_conn(
     workspace: &str,
     idle_bot: Option<&str>,
 ) -> Result<MaintenanceNeedDetail> {
-    let has_business_work = db
+    let (has_business_work, has_resource_work): (bool, bool) = db
         .prepare_cached(concat!(
-            "SELECT 1 FROM logical_conversations c WHERE workspace_id=?1 AND (
-                CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",
+            "SELECT
+                EXISTS (
+                    SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND (
+                        CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",
             include_str!("idle.sql"),
-            ") END)"
+            ") END)
+                ),
+                EXISTS (
+                    SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND EXISTS (
+                        SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id)
+                        WHERE r.scope=?1 AND (
+                            x.worktree_cleanup_state IN ('live','claimed','blocked')
+                            OR (x.worktree_cleanup_state='unknown'
+                                AND (r.isolation='worktree' OR (r.isolation='none' AND r.state='settled')))
+                        )
+                    )
+                )",
         ))?
-        .exists(params![workspace, idle_bot])?;
-    let has_resource_work = db
-        .prepare_cached(
-            "SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND EXISTS (
-                SELECT 1 FROM matter_runs r JOIN run_resources x USING(run_id)
-                WHERE r.scope=?1 AND (
-                    x.worktree_cleanup_state IN ('live','claimed','blocked')
-                    OR (x.worktree_cleanup_state='unknown'
-                        AND (r.isolation='worktree' OR (r.isolation='none' AND r.state='settled')))
-                )
-            )",
-        )?
-        .exists(params![workspace])?;
+        .query_row(params![workspace, idle_bot], |r| {
+            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0))
+        })?;
     let resource_signature = if !has_business_work && has_resource_work {
         db.prepare_cached(
             "SELECT
