@@ -30,6 +30,10 @@ pub(crate) fn local_only(method: &str) -> bool {
             | "bus.broadcast"
             | "project.matter.ask_gate"
             | "project.matter.answer_gate"
+            | "project.memory.export"
+            | "project.inline_canvas.read"
+            | "project.bot.read_input_image"
+            | "attachments.ingest_path"
     ) || ["project.worker.", "project.worktree.", "project.wait."]
         .iter()
         .any(|s| method.starts_with(s))

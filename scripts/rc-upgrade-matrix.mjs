@@ -10,7 +10,8 @@ import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from '../packages/protocol/node_modules/typescript/lib/typescript.js';
 import { createConversationStore } from '../packages/conversation-store/dist/index.mjs';
-import { createGoalPlanStore, createAutomationStore, createBotProfileStore } from '../apps/desktop/electron/main/host-runtime/index.mjs';
+import { createGoalPlanStore } from '../apps/desktop/electron/main/host-runtime/goal-plan-store.mjs';
+import { createBotProfileStore } from '../apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from '../apps/desktop/scripts/fixture-project-registry.mjs';
 import { createTaggedSource } from './rc-tagged-source.mjs';
 
@@ -179,7 +180,7 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const conversations = createConversationStore({ storeDir: path.join(f.home, 'conversations') });
       assert.equal(conversations.getPersistedConversationHistory(f.classic.id).messages[0].content, 'Preserve this legacy message');
       assert.equal(createGoalPlanStore({ storeDir: path.join(f.home, 'plans') }).getPlan(f.goal.planId).title, 'Legacy goal');
-      assert.equal(createAutomationStore({ storeDir: path.join(f.home, 'automations') }).getDefinition(f.automation.automationId).name, 'Legacy automation');
+      assert.equal(JSON.parse(readFileSync(path.join(f.home, 'automations', 'definitions', `${f.automation.automationId}.json`), 'utf8')).name, 'Legacy automation');
     }
     for (const ref of betas) await check(`0.0.18 -> ${ref}`, () => {
       const f = fixture(ref), original = readFileSync(f.settingsFile);

@@ -1,4 +1,5 @@
-import { DELEGATION_TOOL_SPECS, projectToolDescription } from '../host-runtime/index.mjs';
+import { DELEGATION_TOOL_SPECS } from '../host-runtime/project-agent/tool-specs.mjs';
+import { projectToolDescription } from '../host-runtime/project-agent/tool-prompts.generated.mjs';
 
 const DELEGATION_RUNTIME = Object.freeze({
   adapter: 'runtime-gateway.local-delegation-provider',

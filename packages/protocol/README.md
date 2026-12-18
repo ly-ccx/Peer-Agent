@@ -18,7 +18,7 @@ It does **not** execute local tools, access Electron, or install the `peer` CLI.
 - integrations that exchange runtime events or tool contracts
 - TypeScript libraries that need stable host-neutral types
 
-Most external hosts can install `@peer-agent/runtime-sdk`; it brings protocol transitively. Install protocol directly when you only need contracts/types.
+Install `@peer-agent/protocol` when you need Peer Agent's cross-layer contracts and shared types.
 
 ## Version policy
 

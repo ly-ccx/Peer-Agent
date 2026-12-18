@@ -16,7 +16,7 @@ import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-wind
 import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -27,9 +27,6 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
-import { resolveRoleRoute } from './host-runtime/models.mjs';
-import { createUsageRequestLog } from './usage-request-log.mjs';
-import { startOfLocalDayMs, sumRoleSpendUsd } from './usage-stats.mjs';
 import { loadLocalEnv } from './env-loader.mjs';
 import { createLocalDesktopPreviewProvider } from './runtime-gateway/local-desktop-preview-provider.mjs';
 import { createGoalAcceptanceReportWriter } from './goal-acceptance-report-writer.mjs';
@@ -61,10 +58,6 @@ import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from '
 import { createShellEnvSnapshot } from './runtime-gateway/shell-env-snapshot.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
-import { collectUsageStats } from './usage-stats.mjs';
-import { collectCacheHitRateMetrics } from './cache-hit-rate.mjs';
-import { collectUsageDaily } from './usage-daily.mjs';
-import { collectUsageDay } from './usage-day.mjs';
 import { createHostRestarter } from './host-restart.mjs';
 import { createHostRestartApplicationService } from './host-restart-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
@@ -72,68 +65,32 @@ import { createTrayController } from './tray-controller.mjs';
 import { createTrayPopoverController } from './tray-popover-window.mjs';
 import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
 import { createTrayIpcRegistrations } from './ipc/register-tray-ipc.mjs';
+import { createGoalPlanStore, goalPlanIsSelfDriven } from "./host-runtime/goal-plan-store.mjs";
+import { getDataHome, migrateFromLegacy } from "./host-runtime/data-store.mjs";
+import { applyStartupApprovalRecovery, createApprovalStore } from "./host-runtime/project-agent/approval-store.mjs";
+import { createHostLease, listBotWorkspaceIds } from "./host-runtime/project-agent/host-lease.mjs";
+import { resolveWorkspaceHead } from "./host-runtime/goal-delivery-binding.mjs";
+import { decideIntakeConvergence, isStalledAcceptedGoalRunner, serializeAcceptedGoalRunnerHandoff, shouldAutoStartAcceptedGoalRunner, shouldAutoStartAcceptedGoalRunnerFromChange, shouldRearmFailedGoalPlanFromChange, shouldResumeGoalRunnerAfterUserDecision, shouldRecoverAcceptedGoalRunnerOnConversationOpen } from "./host-runtime/goal-intake-convergence.mjs";
+import { createResourceEditStorage } from "./host-runtime/project-agent/resource-edit-storage.mjs";
+import { createBotProfileStore } from "./host-runtime/project-agent/bot-profile-store.mjs";
+import { createBotAccessPolicyAuthority } from "./host-runtime/project-agent/bot-access-policy.mjs";
 import {
-  buildAnthropicToolsFromModelProjection,
-  buildOpenAIToolsFromModelProjection,
-  createRuntimeToolProjection,
-} from './tools/index.mjs';
-import {
-  createAutomationStore,
-  createGoalPlanStore,
-  getDataHome,
-  goalPlanIsSelfDriven,
-  migrateFromLegacy,
-  applyStartupApprovalRecovery,
-  createApprovalStore,
-  createHostLease,
-  listBotWorkspaceIds
-} from "./host-runtime/storage.mjs";
-import {
-  resolveWorkspaceHead,
-  decideIntakeConvergence,
-  isStalledAcceptedGoalRunner,
-  serializeAcceptedGoalRunnerHandoff,
-  shouldAutoStartAcceptedGoalRunner,
-  shouldAutoStartAcceptedGoalRunnerFromChange,
-  shouldRearmFailedGoalPlanFromChange,
-  shouldResumeGoalRunnerAfterUserDecision,
-  shouldRecoverAcceptedGoalRunnerOnConversationOpen
-} from "./host-runtime/project-agent.mjs";
-import {
-  removeConversationToolArtifacts
-} from "./host-runtime/providers.mjs";
-import {
-  createResourceEditStorage,
-  createBotProfileStore,
-  createBotAccessPolicyAuthority
-} from "./host-runtime/project-agent.mjs";
-import {
-  createContextAccountingCompactionPipeline,
-  createRestoredObservedContextAccountingSnapshot,
-  createUnknownContextAccountingSnapshot,
-  microcompactMessagesForContext,
   projectConversationHistory,
-  projectConversationHistoryYielding,
-  reprojectContextAccountingWindow,
 } from '@peer-agent/runtime-core';
-import { contextAccountingModelKey } from '@peer-agent/protocol';
-import { buildSystemContext, renderSystemContext } from './llm-prompts.mjs';
+import { createConversationStore as createWave3ConversationStore } from '@peer-agent/conversation-store';
+import { buildSystemContext } from './llm-prompts.mjs';
 import { createContextBaselineRecorder } from './prompt/context-baseline-recorder.mjs';
 import { createPromptSnapshotStore } from './prompt/prompt-snapshot-store.mjs';
-import { createClassicJsonlAdapter, createConversationStore, createSessionService } from './conversation-store.mjs';
-import { createConversationLoadHandle, peekConversationLoad } from './conversation-load-handle.mjs';
-import { resolveConversationModelProviderId } from './conversation-model-binding.mjs';
 import { bindExternalGoalPlanChanges } from './goal-plan-change-bridge.mjs';
 import { createTaskNotificationBroker } from './task-notification-broker.mjs';
 import { createProjectAgentNotifier } from './project-agent/project-agent-notifier.mjs';
-import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
 import { createGoalWorktreeAdapter, resolveGoalSitePath } from './goal-worktree-adapter.mjs';
 import { buildPlanEvidenceExport, serializeEvidenceExportDocument } from './goal-evidence-export.mjs';
 import { resolveNewTaskWorkspacePath } from './chat-start-workspace.mjs';
 import { createGoalTaskBranchAdapter } from './goal-task-branch.mjs';
 import { createGoalDeliveryHandoff } from './goal-delivery-handoff.mjs';
 import { preparePlanExecutionWorkspace } from './goal-preferred-worktree.mjs';
-import { resolveGitBranchPrefix } from '@peer-agent/system-context';
+import { resolveGitBranchPrefix } from '@peer-agent/protocol';
 import {
   applyGoalMessageRoute,
   consumesRequestedUserInput,
@@ -174,7 +131,6 @@ import { createGoalIpcRegistrations } from './ipc/register-goal-ipc.mjs';
 import { createAutomationIpcRegistrations } from './ipc/register-automation-ipc.mjs';
 import { createTaskOverviewIpcRegistrations } from './ipc/register-task-overview-ipc.mjs';
 import { createTaskOverviewAggregator } from './task-overview-aggregator.mjs';
-import { createAutomationChatProposalService } from './automation-chat-proposal-service.mjs';
 import { createHostIpcRegistrations } from './ipc/register-host-ipc.mjs';
 import { createMcpIpcRegistrations } from './ipc/register-mcp-ipc.mjs';
 import { createFileAccessIpcRegistrations } from './ipc/register-file-access-ipc.mjs';
@@ -199,12 +155,6 @@ import { createTrustedWindowRegistry } from './ipc/trusted-window-registry.mjs';
 import { createBrowserCoreApplicationService } from './browser-core-application-service.mjs';
 import { createBrowserFdaDragApplicationService } from './browser-fda-drag-application-service.mjs';
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
-import { createConversationApplicationService } from './conversation-application-service.mjs';
-import {
-  createConversationNotificationReader,
-  createConversationReadProjection,
-  projectConversationWindowPage,
-} from './conversation-read-projection.mjs';
 import { createConversationSessionApplicationService } from './conversation-session-application-service.mjs';
 import { createFileAccessApplicationService, readBoundedDirectoryEntries } from './file-access-application-service.mjs';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
@@ -371,15 +321,10 @@ const builtinMarketplaceCatalogRoot = isPackaged
   ? path.join(process.resourcesPath, 'marketplace')
   : path.join(workspaceRoot, 'marketplace', 'dist');
 
-// Read-only mirror populated from Rust Peer Core (`classic.llm.providers.*` and
-// `llm.providers.changed`). Electron main never reads or locks the config file.
-const llmProviderViewCache = {
-  listProviders: () => classicCoreBridge.getCachedLlmProviders(),
-};
-const conversationStore = createConversationStore();
-const readNotificationMessages = createConversationNotificationReader(conversationStore);
-const classicAdapter = createClassicJsonlAdapter(conversationStore);
-const classicSessions = createSessionService(classicAdapter);
+// Wave-3-only local conversation store handle (used exclusively by Wave 3 selection,
+// taskOverview, document-preview, resource-edit, goalPlans, and interactive-results until
+// Wave 3 retires those surfaces; zero Wave 2B channels read or write through this handle).
+const conversationStore = createWave3ConversationStore();
 // taskOverview:changed 节流调度器：合并 conversations/automations/goalPlans 三类变更的
 // fan-out 广播（最小间隔 2s，payload 携带合并 scope）。治理 ~300ms 自激循环，详见
 // task-overview-broadcast.mjs 头注释与知识库 multi-task-ui-performance-remediation.md §12。
@@ -387,28 +332,29 @@ const taskOverviewBroadcast = createTaskOverviewBroadcastScheduler({
   hasUi: () => readyWindows().length > 0,
   broadcast: (channel, payload) => broadcastToAllWindows(channel, payload),
 });
-const stopConversationChangeSubscription = classicSessions.subscribeRevision({}, (event) => {
-  taskOverviewBroadcast.request({
-    reason: 'conversations:changed',
-    conversationId: event?.conversationId ?? null,
-  });
-  if (event.writerPid === process.pid) return;
-
-  trayController?.scheduleRefresh?.();
-  if (!readyWindows().length) return;
-  const workspacePath = typeof event.workspacePath === 'string' ? event.workspacePath : null;
-  if (workspacePath && existsSync(workspacePath)) {
-    broadcastToAllWindows('workspaces:changed', { workspacePath });
+let cachedRoutineOverview = { definitions: [], runs: [] };
+async function refreshRoutineOverviewCache() {
+  if (!classicCoreBridge.isAvailable()) return cachedRoutineOverview;
+  try {
+    const boot = await classicCoreBridge.routineBootstrap();
+    if (boot && typeof boot === 'object') {
+      cachedRoutineOverview = {
+        definitions: Array.isArray(boot.automations) ? boot.automations : [],
+        runs: Array.isArray(boot.runs) ? boot.runs : [],
+      };
+    }
+  } catch {
+    // Best-effort passive mirror for Wave-3 TaskOverview.
   }
-
-  broadcastToAllWindows('conversations:changed', event);
-});
-
-const automationStore = createAutomationStore({
-  onChange: (payload) => {
-    broadcastToAllWindows('automations:changed', payload);
-    taskOverviewBroadcast.request({ reason: 'automations:changed' });
-  },
+  return cachedRoutineOverview;
+}
+const routineOverviewMirror = Object.freeze({
+  listDefinitions: () => cachedRoutineOverview.definitions,
+  listRuns: ({ limit } = {}) => (
+    typeof limit === 'number' && limit > 0
+      ? cachedRoutineOverview.runs.slice(0, limit)
+      : cachedRoutineOverview.runs
+  ),
 });
 let peerCoreClient = null;
 let installingAppUpdate = false;
@@ -438,21 +384,23 @@ function syncProjectBotHostConfig() {
 }
 function notifyProjectBotConversationChanged({ workspaceId, conversationId } = {}) {
   const notifier = projectAgentNotifier;
-  if (!notifier) return;
+  if (!notifier || !classicCoreBridge.isAvailable()) return;
   const cid = (typeof conversationId === 'string' && conversationId)
     || (typeof workspaceId === 'string' && workspaceId
       ? projectAgentDirectory.projectAccess?.directory?.conversationId?.(workspaceId)
       : '')
     || '';
   if (!cid) return;
-  let messages;
-  try { messages = readNotificationMessages(cid); }
-  catch (error) { console.warn('[project-agent-notifier] committed tail unavailable:', error); return; }
-  for (const message of messages || []) {
-    if (!message?.meta?.surfacingFacts && !message?.meta?.surfacing) continue;
-    try { notifier.handleAppended({ conversationId: cid, message }); }
-    catch (error) { console.warn('[project-agent-notifier] rust push hook failed:', error); }
-  }
+  void classicCoreBridge.getConversation({ id: cid, limit: 3 }).then((page) => {
+    const messages = Array.isArray(page?.messages) ? page.messages : [];
+    for (const message of messages) {
+      if (!message?.meta?.surfacingFacts && !message?.meta?.surfacing) continue;
+      try { notifier.handleAppended({ conversationId: cid, message }); }
+      catch (error) { console.warn('[project-agent-notifier] rust push hook failed:', error); }
+    }
+  }).catch((error) => {
+    console.warn('[project-agent-notifier] committed tail unavailable:', error);
+  });
 }
 const computerUseHotkey = createComputerUseHotkey({ shortcuts: globalShortcut, stop: () => classicCoreBridge.computerUseEmergencyStop() });
 const classicCoreBridge = createClassicCoreBridge({
@@ -468,6 +416,29 @@ const classicCoreBridge = createClassicCoreBridge({
   broadcast: broadcastToAllWindows,
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
   onProjectBotConversationChanged: (payload) => notifyProjectBotConversationChanged(payload),
+  onConversationsChanged: (event) => {
+    taskOverviewBroadcast.request({
+      reason: 'conversations:changed',
+      conversationId: event?.conversationId ?? null,
+    });
+    trayController?.scheduleRefresh?.();
+    if (!readyWindows().length) return;
+    const workspacePath = typeof event?.workspacePath === 'string' ? event.workspacePath : null;
+    if (workspacePath && existsSync(workspacePath)) {
+      broadcastToAllWindows('workspaces:changed', { workspacePath });
+    }
+    broadcastToAllWindows('conversations:changed', event);
+  },
+  onRoutineChanged: (params) => {
+    void refreshRoutineOverviewCache().then(() => {
+      broadcastToAllWindows('automations:changed', {
+        type: params?.type || 'definition_changed',
+        ...(params?.routineId ? { automationId: params.routineId } : {}),
+      });
+      taskOverviewBroadcast.request({ reason: 'automations:changed' });
+      trayController?.scheduleRefresh?.();
+    });
+  },
   onLlmProvidersChanged: () => projectAgentDirectory?.notifyModelsChanged?.(),
   onSettingsChanged: ({ partial, settings }) => {
     if (partial && Object.prototype.hasOwnProperty.call(partial, 'appearance')) {
@@ -489,6 +460,7 @@ const classicCoreBridge = createClassicCoreBridge({
   },
   onProjectBotHostStateChanged: ({ active, reason }) => {
     if (active) {
+      void projectAgentDirectory?.refreshBotCache?.();
       broadcastToAllWindows('project-agent:obligation-grants', {});
       trayController?.refreshBadge();
     }
@@ -507,21 +479,31 @@ const classicCoreBridge = createClassicCoreBridge({
   },
   logger: console,
 });
-const automationRuntimeOwner = createAutomationRuntimeOwner({
-  request: (method, params) => method === 'routine.cutover_legacy'
-    ? classicCoreBridge.attestAutomationCutover(params)
-    : classicCoreBridge.persistentWorkspaceRequest(method, params),
-  legacyStore: automationStore,
+const automationApplicationService = Object.freeze({
+  bootstrap: async () => {
+    const boot = await classicCoreBridge.routineBootstrap();
+    if (boot && typeof boot === 'object') {
+      cachedRoutineOverview = {
+        definitions: Array.isArray(boot.automations) ? boot.automations : [],
+        runs: Array.isArray(boot.runs) ? boot.runs : [],
+      };
+    }
+    return boot;
+  },
+  list: (payload = {}) => classicCoreBridge.routineList(payload),
+  get: (payload) => classicCoreBridge.routineGet(payload),
+  create: (payload) => classicCoreBridge.routineCreate(payload),
+  update: (payload) => classicCoreBridge.routineUpdate(payload),
+  listRuns: (payload = {}) => classicCoreBridge.routineListRuns(payload),
+  getRun: (payload) => classicCoreBridge.routineGetRun(payload),
+  runNow: (payload) => classicCoreBridge.routineRunNow(payload),
+  retryRun: (payload) => classicCoreBridge.routineRetryRun(payload),
+  cancelRun: (payload) => classicCoreBridge.routineCancelRun(payload),
+  setRuntimePaused: (payload) => classicCoreBridge.routineSetPaused(payload),
 });
-const automationApplicationService = automationRuntimeOwner.applicationService;
-const automationProposalService = createAutomationChatProposalService({
-  getContext: (conversationId) => (
-    conversationStore.getConversation(conversationId)?.automationCreateContext ?? null
-  ),
-  saveContext: (conversationId, context) => (
-    conversationStore.updateAutomationCreateContext(conversationId, context)
-  ),
-  createAutomation: (definition) => automationApplicationService.create(definition),
+const automationProposalService = Object.freeze({
+  propose: (payload) => classicCoreBridge.routineProposalPropose(payload),
+  act: (payload) => classicCoreBridge.routineProposalAct(payload),
 });
 
 let goalWorktreeAdapter = null;
@@ -625,9 +607,9 @@ let remoteAccess = null;
 // 供 taskOverview:list IPC 使用（阶段 1，见 peer-2-0-gap-analysis §11）。
 const taskOverviewAggregator = createTaskOverviewAggregator({
   goalPlanStore,
-  automationStore: automationRuntimeOwner.overview,
+  automationStore: routineOverviewMirror,
   listConversations: (params) => conversationStore.listConversations(params),
-  markTaskRead: (conversationId) => conversationStore.markRead(conversationId),
+  markTaskRead: (conversationId) => { void classicCoreBridge.markConversationRead(conversationId).catch(() => {}); },
   // localToolHost 在 startLocalRuntime 后才赋值；list 时惰性读取，避免启动环依赖。
   listShellTasks: () => localToolHost?.listShellTasks?.() ?? [],
   // 把 modelProviderId（配置项 UUID）解析成可读提供商/模型名；勿直接展示 id。
@@ -845,9 +827,13 @@ async function readTrayPopoverSnapshot() {
   }
   let automationRuntime = { activeCount: 0, globallyPaused: false };
   try {
+    const [rtState, activeList] = await Promise.all([
+      classicCoreBridge.routineRuntimeState(),
+      automationApplicationService.list({ statuses: ['active'] }),
+    ]);
     automationRuntime = {
-      ...(await automationRuntimeOwner.runtimeState()),
-      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
+      ...(rtState || {}),
+      activeCount: Array.isArray(activeList) ? activeList.length : 0,
     };
   } catch (error) {
     console.warn('[tray] automation snapshot failed:', error);
@@ -925,19 +911,28 @@ function createAppTrayController() {
     isPackaged,
     workspaceRoot: workspaceRoot || path.join(__dirname, '../../..'),
     resourcesRoot: process.resourcesPath,
-    listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationRuntimeOwner.overview.listRuns({ limit })
-      .filter((run) => run.receipt?.summary || run.failureReason || run.blockedReason)
-      .map((run) => ({
-        automationId: run.automationId,
-        runId: run.runId,
-        automationName: run.snapshot?.name,
-        status: run.status,
-        summary: run.receipt?.summary || run.failureReason || run.blockedReason,
-      })),
-    getAutomationRuntime: async () => ({
-      ...(await automationRuntimeOwner.runtimeState()),
-      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
-    }),
+    listRecentAutomationRuns: async ({ limit = 3 } = {}) => {
+      const runs = await automationApplicationService.listRuns({ limit }).catch(() => []);
+      return (Array.isArray(runs) ? runs : [])
+        .filter((run) => run.receipt?.summary || run.failureReason || run.blockedReason)
+        .map((run) => ({
+          automationId: run.automationId,
+          runId: run.runId,
+          automationName: run.snapshot?.name,
+          status: run.status,
+          summary: run.receipt?.summary || run.failureReason || run.blockedReason,
+        }));
+    },
+    getAutomationRuntime: async () => {
+      const [rtState, activeList] = await Promise.all([
+        classicCoreBridge.routineRuntimeState().catch(() => ({ globallyPaused: false })),
+        automationApplicationService.list({ statuses: ['active'] }).catch(() => []),
+      ]);
+      return {
+        ...(rtState || {}),
+        activeCount: Array.isArray(activeList) ? activeList.length : 0,
+      };
+    },
     handlers: {
       onNewChat: () => openTrayNewChat(),
       onOpenApp: () => {
@@ -1047,9 +1042,9 @@ desktopPreviewProvider = !isPackaged && !isManagedPreview
         ...input,
         listProviders: () => classicCoreBridge.listLlmProviders(),
         inferLlm: (params) => classicCoreBridge.inferLlm(params),
-        modelProviderId: resolveConversationModelProviderId({
-          conversationStore, conversationId: input.plan?.conversationId,
-        }),
+        modelProviderId: (input.plan?.conversationId
+          ? conversationStore.getConversation(input.plan.conversationId)?.modelProviderId ?? null
+          : null),
       }),
     }),
   })
@@ -1171,32 +1166,24 @@ async function runClassicVisualVerification({
       report: { passed: false, summary: 'Goal plan unavailable for visual verification', evidenceRefs: [] },
     };
   }
-  const workerModelProviderId = resolveConversationModelProviderId({
-    conversationStore,
-    conversationId: plan.conversationId || conversationId,
-  });
-  const spentUsd = sumRoleSpendUsd(createUsageRequestLog().readAll({ limit: 20_000 }), {
-    role: 'visual_verifier',
-    sinceMs: startOfLocalDayMs(),
-  });
-  const visualProviders = classicCoreBridge.isAvailable()
-    ? await classicCoreBridge.listLlmProviders()
-    : classicCoreBridge.getCachedLlmProviders();
-  const routed = resolveRoleRoute({
-    role: 'visual_verifier',
-    providers: visualProviders,
-    routing: settingsStore.getAll()?.modelRouting,
-    workerModelProviderId,
-    spentUsd,
-  });
-  if (!routed?.ok) {
+  const workerConvId = plan.conversationId || conversationId;
+  const workerModelProviderId = workerConvId
+    ? (conversationStore.getConversation(workerConvId)?.modelProviderId ?? null)
+    : null;
+  const routingPreview = classicCoreBridge.isAvailable()
+    ? await classicCoreBridge.modelRoutingPreview().catch(() => null)
+    : null;
+  const visualResolution = Array.isArray(routingPreview?.resolutions)
+    ? routingPreview.resolutions.find((row) => row?.role === 'visual_verifier')
+    : null;
+  if (!visualResolution?.ok) {
     return {
       required: true,
       passed: false,
       report: {
         passed: false,
-        summary: routed?.missing || '没有能看图的模型',
-        reason: routed?.reason || 'capability',
+        summary: visualResolution?.missing || '没有能看图的模型',
+        reason: visualResolution?.reason || 'capability',
         evidenceRefs: [],
       },
     };
@@ -1218,7 +1205,7 @@ async function runClassicVisualVerification({
       workspacePath: resolvedWorkspace,
       listProviders: () => classicCoreBridge.listLlmProviders(),
       inferLlm: (params) => classicCoreBridge.inferLlm(params),
-      modelProviderId: routed.selection?.modelProviderId || workerModelProviderId,
+      modelProviderId: visualResolution.modelProviderId || workerModelProviderId,
     });
     return {
       required: true,
@@ -1511,50 +1498,6 @@ const providerAccessApplicationService = Object.freeze({
   dispose: () => { void classicCoreBridge.cancelLlmOAuth().catch(() => {}); },
 });
 
-const conversationApplicationService = createConversationApplicationService({
-  listConversations: (params) => classicAdapter.listMeta(params),
-  listConversationsByWorkspace: (workspacePath, params) =>
-    conversationStore.listConversationsByWorkspace(workspacePath, params),
-  searchConversations: (params) => conversationStore.searchConversations(params),
-  createConversation: (params) => conversationStore.createConversation(params),
-  getConversation: createConversationReadProjection({
-    conversationStore,
-    goalPlanStore,
-    llmConfigStore: llmProviderViewCache,
-    readWindow: (id, options = {}) => classicAdapter.getWindow({
-      conversationId: id,
-      ...(options.limit != null ? { limit: options.limit } : {}),
-      ...(options.before != null ? { before: options.before } : {}),
-    }),
-  }),
-  updateTitle: (id, title) => conversationStore.updateTitle(id, title),
-  updateMode: (id, mode) => conversationStore.updateMode(id, mode),
-  updateFastMode: (id, fastMode) => conversationStore.updateFastMode(id, fastMode),
-  updatePreferredExecutionIsolation: (id, preferredExecutionIsolation) =>
-    conversationStore.updatePreferredExecutionIsolation(id, preferredExecutionIsolation),
-  updateAutomationCreateContext: (id, context) =>
-    conversationStore.updateAutomationCreateContext(id, context),
-  updateModelEffort: (id, options) => conversationStore.updateModelEffort(id, options),
-  appendMessage: (id, message) => classicAdapter.append({ conversationId: id, message })?.meta ?? null,
-  updateLastMessage: (id, content) => conversationStore.updateLastMessage(id, content),
-  replaceMessages: (id, messages, options) =>
-    conversationStore.replaceMessages(id, messages, options),
-  archiveConversation: (id) => conversationStore.archiveConversation(id),
-  restoreConversation: (id) => conversationStore.restoreConversation(id),
-  pinConversation: (id) => conversationStore.pinConversation(id),
-  unpinConversation: (id) => conversationStore.unpinConversation(id),
-  reorderPinnedConversations: (ids) => conversationStore.reorderPinnedConversations(ids),
-  autoArchiveConversations: (params) => conversationStore.autoArchiveConversations(params),
-  deleteConversation: (id) => conversationStore.deleteConversation(id),
-  addUsage: (id, usage) => conversationStore.addUsage(id, usage),
-  listActiveConversationIds: () => chatStreamApplicationService.listActive().conversationIds,
-  deletePlanByConversation: (id) => goalPlanStore.deletePlanByConversation(id),
-  removeConversationToolArtifacts: (params) => removeConversationToolArtifacts(params),
-  reportCascadeFailure: (operation, error) => {
-    console.warn(`[main] cascade ${operation} failed:`, error);
-  },
-});
-
 const popupResourceFeedback = (window, item) => {
   Menu.buildFromTemplate([{ label: item.label, enabled: item.enabled, click: () => { void item.onClick(); } }, { type: 'separator' }, { role: 'copy' }])
     .popup({ window: window ?? undefined, ...(item.params?.frame ? { frame: item.params.frame } : {}) });
@@ -1571,17 +1514,26 @@ const resourceFeedbackPreparation = createResourceFeedbackPreparation({
   },
 });
 
+const browserPartitionCache = new Map();
+async function resolveBrowserPartitionFromCore(conversationId) {
+  if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200) return null;
+  if (!classicCoreBridge.isAvailable()) return null;
+  try {
+    const res = await classicCoreBridge.conversationBrowserPartition(conversationId);
+    if (res?.owner && res?.partition) {
+      const entry = { owner: res.owner, partition: res.partition };
+      browserPartitionCache.set(conversationId, entry);
+      return entry;
+    }
+    browserPartitionCache.delete(conversationId);
+    return null;
+  } catch {
+    return null;
+  }
+}
 function browserOwner(conversationId) {
   if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200) return null;
-  const conversation = conversationStore.getConversation(conversationId);
-  if (!conversation || conversation.archivedAt) return null;
-  const bot = projectAgentDirectory.workspaceIdForConversation(conversationId);
-  if (bot) return bot;
-  if (!conversation.workspacePath || !path.isAbsolute(conversation.workspacePath)) return null;
-  try {
-    const workspace = realpathSync(conversation.workspacePath);
-    return '@classic-' + createHash('sha256').update(JSON.stringify([workspace, conversationId])).digest('hex');
-  } catch { return null; }
+  return browserPartitionCache.get(conversationId)?.owner ?? null;
 }
 function isBrowserForeground(conversationId) {
   const win = getPeerAgentMainWindow();
@@ -1593,9 +1545,7 @@ function isBrowserForeground(conversationId) {
   return viewingBotWorkspaceId === owner;
 }
 function browserPartition(conversationId) {
-  const bot = browserOwner(conversationId);
-  if (!bot) return null;
-  return 'peer-browser-' + createHash('sha256').update(JSON.stringify([bot, conversationId])).digest('hex');
+  return browserPartitionCache.get(conversationId)?.partition ?? null;
 }
 function activeBrowserSession() {
   const wc = getOrdinaryBrowserContents(getActiveWebContentsId());
@@ -1654,7 +1604,11 @@ const embeddedBrowserHost = createEmbeddedBrowserHost({
   checkObservation: async request => (await peerCoreClient?.request('browser.host.checkObservation', request))?.current === true,
   isForeground: owner => browserOwner(owner.conversation) === owner.bot && isBrowserForeground(owner.conversation),
   ensureGuest: async (owner, signal) => {
-    if (browserOwner(owner.conversation) !== owner.bot) throw Error('BROWSER_OWNER_MISMATCH');
+    let resolvedOwner = browserOwner(owner.conversation);
+    if (!resolvedOwner) {
+      resolvedOwner = (await resolveBrowserPartitionFromCore(owner.conversation))?.owner ?? null;
+    }
+    if (resolvedOwner !== owner.bot) throw Error('BROWSER_OWNER_MISMATCH');
     const guest = await browserPanelRevealCoordinator.ensureBrowserReady({ conversationId: owner.conversation, requireVisible: true, signal });
     return { ...guest, bot: owner.bot };
   },
@@ -1702,7 +1656,7 @@ const conversationSessionApplicationService = createConversationSessionApplicati
   scheduleRecovery: (task) => queueMicrotask(task),
   startGoalRunner: (planId) => goalRunner?.start(planId) ?? null,
   markTaskRead: (planId) => taskNotificationBroker?.markTaskRead(planId),
-  markConversationRead: (conversationId) => conversationStore?.markRead?.(conversationId),
+  markConversationRead: (conversationId) => { void classicCoreBridge.markConversationRead(conversationId).catch(() => {}); },
   reportRecoveryFailure: (error) => {
     console.error('[main] recover active goal runner failed:', error?.message || error);
   },
@@ -2177,7 +2131,11 @@ function registerDesktopIpcHost() {
     ...createBrowserIpcRegistrations({
       browser: {
         ...browserCoreApplicationService,
-        preparePartition: (sender, { conversationId }) => ({ partition: trustedWindowRegistry.getRole(sender) === 'main' ? browserPartition(conversationId) : null }),
+        preparePartition: async (sender, { conversationId }) => {
+          if (trustedWindowRegistry.getRole(sender) !== 'main') return { partition: null };
+          const resolved = await resolveBrowserPartitionFromCore(conversationId);
+          return { partition: resolved?.partition ?? null };
+        },
         control: (sender, payload) => embeddedBrowserHost.control(sender, payload),
       },
       fdaDrag: browserFdaDragApplicationService,
@@ -2197,7 +2155,7 @@ function registerDesktopIpcHost() {
         listActive: () => chatStreamApplicationService.listActive(),
         compact: handleChatCompact,
         getCompaction: ({ conversationId } = {}) => getCompaction(conversationId),
-        contextRestored: handleChatContextRestored,
+        contextRestored: (payload) => classicCoreBridge.chatContextRestored(payload),
       },
     }),
     ...createConversationSessionIpcRegistrations({
@@ -2223,97 +2181,24 @@ function registerDesktopIpcHost() {
     }),
     ...createDataIpcRegistrations({
       conversations: {
-        list: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.listConversations(payload)
-            : conversationApplicationService.list(payload)
-        ),
-        search: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.searchConversations(payload)
-            : conversationApplicationService.search(payload)
-        ),
-        create: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.createConversation(payload)
-            : conversationApplicationService.create(payload)
-        ),
-        get: async (payload) => {
-          if (!classicCoreBridge.isAvailable()) {
-            return conversationApplicationService.get(payload);
-          }
-          const page = await classicCoreBridge.getConversation(payload);
-          return projectConversationWindowPage(page, { goalPlanStore, llmConfigStore: llmProviderViewCache });
-        },
-        updateTitle: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationTitle(payload)
-            : conversationApplicationService.updateTitle(payload)
-        ),
-        updateMode: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationMode(payload)
-            : conversationApplicationService.updateMode(payload)
-        ),
-        updateFastMode: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationFastMode(payload)
-            : conversationApplicationService.updateFastMode(payload)
-        ),
-        updatePreferredExecutionIsolation: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationPreferredExecutionIsolation(payload)
-            : conversationApplicationService.updatePreferredExecutionIsolation(payload)
-        ),
-        updateModelEffort: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationModelEffort(payload)
-            : conversationApplicationService.updateModelEffort(payload)
-        ),
-        appendMessage: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.appendConversationMessage(payload)
-            : conversationApplicationService.appendMessage(payload)
-        ),
-        updateLastMessage: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.updateConversationLastMessage(payload)
-            : conversationApplicationService.updateLastMessage(payload)
-        ),
-        replaceMessages: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.replaceConversationMessages(payload)
-            : conversationApplicationService.replaceMessages(payload)
-        ),
-        archive: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.archiveConversation(payload)
-            : conversationApplicationService.archive(payload)
-        ),
-        restore: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.restoreConversation(payload)
-            : conversationApplicationService.restore(payload)
-        ),
-        pin: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.pinConversation(payload)
-            : conversationApplicationService.pin(payload)
-        ),
-        unpin: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.unpinConversation(payload)
-            : conversationApplicationService.unpin(payload)
-        ),
-        reorderPinned: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.reorderPinnedConversations(payload)
-            : conversationApplicationService.reorderPinned(payload)
-        ),
+        list: (payload) => classicCoreBridge.listConversations(payload),
+        search: (payload) => classicCoreBridge.searchConversations(payload),
+        create: (payload) => classicCoreBridge.createConversation(payload),
+        get: (payload) => classicCoreBridge.getConversation(payload),
+        updateTitle: (payload) => classicCoreBridge.updateConversationTitle(payload),
+        updateMode: (payload) => classicCoreBridge.updateConversationMode(payload),
+        updateFastMode: (payload) => classicCoreBridge.updateConversationFastMode(payload),
+        updatePreferredExecutionIsolation: (payload) => classicCoreBridge.updateConversationPreferredExecutionIsolation(payload),
+        updateModelEffort: (payload) => classicCoreBridge.updateConversationModelEffort(payload),
+        appendMessage: (payload) => classicCoreBridge.appendConversationMessage(payload),
+        updateLastMessage: (payload) => classicCoreBridge.updateConversationLastMessage(payload),
+        replaceMessages: (payload) => classicCoreBridge.replaceConversationMessages(payload),
+        archive: (payload) => classicCoreBridge.archiveConversation(payload),
+        restore: (payload) => classicCoreBridge.restoreConversation(payload),
+        pin: (payload) => classicCoreBridge.pinConversation(payload),
+        unpin: (payload) => classicCoreBridge.unpinConversation(payload),
+        reorderPinned: (payload) => classicCoreBridge.reorderPinnedConversations(payload),
         autoArchive: (payload = {}) => {
-          if (!classicCoreBridge.isAvailable()) {
-            return conversationApplicationService.autoArchive(payload);
-          }
           const excludeIds = [
             ...new Set([
               ...(Array.isArray(payload?.excludeIds) ? payload.excludeIds : []),
@@ -2325,17 +2210,8 @@ function registerDesktopIpcHost() {
             excludeIds,
           });
         },
-        remove: async (payload = {}) => {
-          if (!classicCoreBridge.isAvailable()) {
-            return conversationApplicationService.remove(payload);
-          }
-          return classicCoreBridge.deleteConversation(payload);
-        },
-        addUsage: (payload) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.addConversationUsage(payload)
-            : conversationApplicationService.addUsage(payload)
-        ),
+        remove: (payload = {}) => classicCoreBridge.deleteConversation(payload),
+        addUsage: (payload) => classicCoreBridge.addConversationUsage(payload),
       },
       promptSnapshots: {
         list: (params) => promptSnapshotStore.list(params),
@@ -2349,26 +2225,10 @@ function registerDesktopIpcHost() {
       },
       usage: {
         snapshot: classicCoreBridge.usageGetSnapshot,
-        stats: () => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.getUsageStats()
-            : collectUsageStats({ conversationStore, llmConfigStore: llmProviderViewCache })
-        ),
-        daily: (params) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.getUsageDaily(params)
-            : collectUsageDaily(params)
-        ),
-        day: (params) => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.getUsageDay(params)
-            : collectUsageDay({ ...params, llmConfigStore: llmProviderViewCache })
-        ),
-        cacheHitRate: () => (
-          classicCoreBridge.isAvailable()
-            ? classicCoreBridge.getUsageCacheHitRate()
-            : collectCacheHitRateMetrics()
-        ),
+        stats: () => classicCoreBridge.getUsageStats(),
+        daily: (params) => classicCoreBridge.getUsageDaily(params),
+        day: (params) => classicCoreBridge.getUsageDay(params),
+        cacheHitRate: () => classicCoreBridge.getUsageCacheHitRate(),
       },
     }),
     ...createAutomationIpcRegistrations({
@@ -2958,20 +2818,20 @@ function scheduleGoalDeliveryHandoff(planId, { retry = false } = {}) {
 
 function maybeSyncConversationTitleFromPlan(payload = {}) {
   const planId = typeof payload?.planId === 'string' ? payload.planId : null;
-  if (!planId || typeof goalPlanStore.getPlan !== 'function') return;
+  if (!planId || typeof goalPlanStore.getPlan !== 'function' || !classicCoreBridge.isAvailable()) return;
   const plan = goalPlanStore.getPlan(planId);
   if (!plan) return;
   const conversationId = typeof plan.conversationId === 'string' ? plan.conversationId.trim() : '';
   const title = typeof plan.title === 'string' ? plan.title.trim() : '';
   if (!conversationId || !title || title === '未命名任务') return;
-  const conversation = conversationStore.getConversation?.(conversationId);
-  if (!conversation) return;
-  const titleSource = typeof conversation.titleSource === 'string' ? conversation.titleSource : '';
-  // 用户手改过的侧栏标题不覆盖；仅替换草稿/占位来源。
-  if (titleSource === 'manual') return;
-  if (titleSource && !['user_snippet', 'fallback', 'plan', ''].includes(titleSource)) return;
-  if (conversation.title === title && titleSource === 'plan') return;
-  conversationStore.updateTitle(conversationId, title, { source: 'plan' });
+  void classicCoreBridge.getConversation({ id: conversationId, limit: 1 }).then((conversation) => {
+    if (!conversation) return;
+    const titleSource = typeof conversation.titleSource === 'string' ? conversation.titleSource : '';
+    if (titleSource === 'manual') return;
+    if (titleSource && !['user_snippet', 'fallback', 'plan', ''].includes(titleSource)) return;
+    if (conversation.title === title && titleSource === 'plan') return;
+    return classicCoreBridge.updateConversationTitle({ id: conversationId, title, source: 'plan' });
+  }).catch(() => {});
 }
 
 function maybeAutoStartAcceptedGoalFromPlanChange(payload = {}) {
@@ -3085,36 +2945,19 @@ async function handleChatStartTask({
   if (!boundWorkspacePath) {
     throw new Error('workspace_required');
   }
-  let conversation;
-  if (classicCoreBridge.isAvailable()) {
-    conversation = await classicCoreBridge.createConversation({
-      title: String(title ?? normalizedText).slice(0, 48) || '新任务',
-      workspacePath: boundWorkspacePath,
-      mode,
-      fastMode,
-      preferredExecutionIsolation,
+  const conversation = await classicCoreBridge.createConversation({
+    title: String(title ?? normalizedText).slice(0, 48) || '新任务',
+    workspacePath: boundWorkspacePath,
+    mode,
+    fastMode,
+    preferredExecutionIsolation,
+  });
+  if (effort !== undefined || modelProviderId !== undefined) {
+    await classicCoreBridge.updateConversationModelEffort({
+      id: conversation.id,
+      effort,
+      modelProviderId,
     });
-    if (effort !== undefined || modelProviderId !== undefined) {
-      await classicCoreBridge.updateConversationModelEffort({
-        id: conversation.id,
-        effort,
-        modelProviderId,
-      });
-    }
-  } else {
-    conversation = conversationStore.createConversation({
-      title: String(title ?? normalizedText).slice(0, 48) || '新任务',
-      workspacePath: boundWorkspacePath,
-      mode,
-      fastMode,
-      preferredExecutionIsolation,
-    });
-    if (effort !== undefined || modelProviderId !== undefined) {
-      conversationStore.updateModelEffort(conversation.id, {
-        effort,
-        modelProviderId,
-      });
-    }
   }
   const now = new Date().toISOString();
   const userMessageId = randomUUID();
@@ -3134,21 +2977,16 @@ async function handleChatStartTask({
     timestamp: now,
     segments: [],
   };
-  if (classicCoreBridge.isAvailable()) {
-    await classicCoreBridge.appendConversationMessage({
-      id: conversation.id,
-      message: userMessagePayload,
-      returnMessages: false,
-    });
-    await classicCoreBridge.appendConversationMessage({
-      id: conversation.id,
-      message: assistantMessagePayload,
-      returnMessages: false,
-    });
-  } else {
-    conversationStore.appendMessage(conversation.id, userMessagePayload, { returnMessages: false });
-    conversationStore.appendMessage(conversation.id, assistantMessagePayload, { returnMessages: false });
-  }
+  await classicCoreBridge.appendConversationMessage({
+    id: conversation.id,
+    message: userMessagePayload,
+    returnMessages: false,
+  });
+  await classicCoreBridge.appendConversationMessage({
+    id: conversation.id,
+    message: assistantMessagePayload,
+    returnMessages: false,
+  });
   void Promise.resolve(handleChatSend({
     streamId,
     assistantMessageId,
@@ -3187,8 +3025,7 @@ function handleChatSend({
   configInstructions,
   contextExtensions,
 }, sender) {
-  const conversationLoad = createConversationLoadHandle(conversationStore, conversationId);
-  const persistedConversation = conversationId ? conversationLoad.load() : null;
+  const persistedConversation = conversationId ? conversationStore.getConversation(conversationId) : null;
   const persistedProjection = persistedConversation?.messages
     ? projectConversationHistory(persistedConversation.messages)
     : null;
@@ -3446,185 +3283,7 @@ async function handleChatCompact({ conversationId, streamId }) {
 // ── 压缩态查询（按 conversationId）──
 // 渲染层切会话时由 chat-ipc owner 查询主进程登记表，渲染层只负责表达。
 
-// ── restored 重投影(21 号文档 13.3 / 23 号治理文档 Phase 1.4)──
-// 会话打开时若持久化快照缺失/失效/来自其他宿主(source ≠ desktop),renderer 调此处
-// 按当前宿主的完整成分(全量 system context + 模式投影工具 schema + active 历史)重算投影,
-// 而不是用缺成分的本地估算兜底(那正是历史上 RC1 失准的根源)。
-// 重算成功后回写 contextSnapshot(source: desktop),下次打开直接命中。
-async function handleChatContextRestored(
-  { conversationId, modelProviderId = null } = {},
-) {
-  // Let the open-window IPC and the first paint run before any full-history work.
-  await new Promise((resolve) => { setImmediate(resolve); });
-  const cached = peekConversationLoad(conversationId);
-  const cachedRevision = Number(cached?.contentRevision);
-  const currentMeta = classicAdapter.getWindow({ conversationId, limit: 1 });
-  const revisionMatches = currentMeta
-    && Number.isSafeInteger(cachedRevision)
-    && cachedRevision === Number(currentMeta.meta?.contentRevision);
-  const conv = revisionMatches
-    ? cached
-    : typeof conversationStore.readConversationYielding === 'function'
-      ? await conversationStore.readConversationYielding(conversationId)
-      : null;
-  if (!conv || !conv.messages?.length) return null;
-
-  // 同一会话存在两条真实请求路径、组成不同(ADR 42 口径分离):
-  // - 用户直接发送(chat send):renderer 富口径——segments 历史事实 + 附件;
-  // - Goal Runner tick:瘦口径——裸文本历史 + tick 指令,连续性走 system 摘要。
-  // restored 必须按「下一次实际会走哪条路」选口径,否则 goal 会话打开值与 tick 运行值
-  // 互相跳变(曾现象:idle 4% → tick 运行 2%,两个数各自都真,但口径不连续)。
-  const canonicalHistory = await projectConversationHistoryYielding(conv.messages);
-  const activeMessages = canonicalHistory.messages;
-  if (activeMessages.length === 0) return null;
-  const continuityContext = desktopContinuityContextFromProjection(canonicalHistory);
-
-  const allProviders = classicCoreBridge.isAvailable()
-    ? await classicCoreBridge.listLlmProviders()
-    : classicCoreBridge.getCachedLlmProviders();
-  const providers = allProviders.filter((p) => p.apiKeyConfigured);
-  const provider = (modelProviderId && providers.find((p) => p.id === modelProviderId))
-    || (conv.modelProviderId && providers.find((p) => p.id === conv.modelProviderId))
-    || providers.find((p) => p.isDefault)
-    || providers[0]
-    || null;
-  const workspacePath = conv.workspacePath || settingsStore.getAll().activeWorkspace || null;
-  const mode = typeof conv.mode === 'string' && conv.mode ? conv.mode : 'chat';
-
-  const [installedMcp, mcpCapabilities] = classicCoreBridge.isAvailable()
-    ? await Promise.all([
-        classicCoreBridge.listInstalledMcp().catch(() => []),
-        classicCoreBridge.listMcpCapabilities().catch(() => []),
-      ])
-    : [[], []];
-  const mcpRegistrySnapshot = {
-    listInstalled: () => (Array.isArray(installedMcp) ? installedMcp : []),
-    listCapabilityManifests: () => (Array.isArray(mcpCapabilities) ? mcpCapabilities : []),
-  };
-  const systemContext = buildSystemContext(workspacePath, {
-    conversationId,
-    continuityContext,
-    mode,
-    provider: provider?.provider ?? null,
-    model: provider?.model ?? null,
-    // 与真实发送的 buildSystemContext 尽量同成分(goal-plan / mcp-host source 在
-    // goal 模式下占比最大);renderer 侧的 configInstructions/附件元数据为小头,缺失可接受。
-    goalPlanStore,
-    mcpRegistry: mcpRegistrySnapshot,
-  });
-  const systemPrompt = renderSystemContext(systemContext);
-  let tools = null;
-  try {
-    const { modelProjection } = createRuntimeToolProjection({
-      mcpRegistry: mcpRegistrySnapshot,
-      projectionOptions: { mode },
-    });
-    tools = provider?.provider === 'anthropic'
-      ? buildAnthropicToolsFromModelProjection(modelProjection)
-      : buildOpenAIToolsFromModelProjection(modelProjection);
-  } catch (error) {
-    // 工具投影失败时仍可给出 system+messages 投影,但降级为部分成分;记录以便排查。
-    console.warn('[main] restored projection tools unavailable:', error?.message || error);
-  }
-
-  const projectedMessages = microcompactMessagesForContext(
-    [{ role: 'system', content: systemPrompt }, ...activeMessages],
-  ).messages;
-  const identity = {
-    conversationId,
-    contentRevision: Number.isSafeInteger(conv.contentRevision)
-      ? conv.contentRevision
-      : 0,
-    modelKey: contextAccountingModelKey(provider?.id, provider?.model),
-  };
-  const exactAnthropic = provider?.resolvedWire === 'anthropic-messages'
-    && (provider?.authMethod || 'api_key') === 'api_key'
-    && Boolean(provider?.apiKeyConfigured);
-  const exactGemini = provider?.resolvedWire === 'gemini'
-    && (provider?.authMethod || 'api_key') === 'api_key'
-    && Boolean(provider?.apiKeyConfigured);
-  const countCapability = (exactAnthropic || exactGemini) && classicCoreBridge.isAvailable()
-    ? { kind: 'provider_count_api' }
-    : { kind: 'observed_usage_only' };
-  let snapshot;
-  if (countCapability.kind === 'provider_count_api') {
-    const nonSystemMessages = projectedMessages.filter((message) => message.role !== 'system');
-    const pipeline = createContextAccountingCompactionPipeline({
-      identity,
-      contextWindow: provider.contextWindow || null,
-      countCapability,
-      initialSnapshot: reprojectContextAccountingWindow(
-        conv.contextSnapshot?.version === 1
-        && conv.contextSnapshot.modelKey === identity.modelKey
-          ? conv.contextSnapshot
-          : null,
-        provider?.contextWindow,
-      ),
-      buildRequest: () => ({
-        id: provider.id,
-        system: systemPrompt,
-        messages: nonSystemMessages,
-        tools,
-        effort: conv.effort || 'default',
-      }),
-      countRequest: async (request) => {
-        const res = await classicCoreBridge.countLlmTokens(request);
-        if (!res || typeof res.inputTokens !== 'number') {
-          throw new Error(res?.error || 'context_count_unavailable');
-        }
-        return { inputTokens: res.inputTokens };
-      },
-      compact: ({ state }) => ({ compacted: false, state }),
-      send: async () => {
-        throw new Error('restored_count_only_must_not_send');
-      },
-    });
-    snapshot = (await pipeline.execute({
-      state: null,
-      command: 'count_only',
-    })).snapshot;
-  } else {
-    const restoredUsage = conversationStore.getLatestContextObservation?.(
-      conversationId,
-      { modelKey: identity.modelKey },
-    );
-    snapshot = restoredUsage
-      ? createRestoredObservedContextAccountingSnapshot({
-          identity,
-          contextWindow: provider?.contextWindow || null,
-          countCapability,
-          usage: restoredUsage,
-          revision: conv.contextSnapshot?.revision ?? 0,
-          compactionEpoch: restoredUsage.compactionEpoch,
-          pendingUncountedChanges: activeMessages.length > 0,
-        })
-      : createUnknownContextAccountingSnapshot({
-          identity,
-          contextWindow: provider?.contextWindow || null,
-          countCapability,
-          phase: 'restored',
-          revision: conv.contextSnapshot?.revision ?? 0,
-          compactionEpoch: conv.contextSnapshot?.compactionEpoch ?? 0,
-          pendingUncountedChanges: activeMessages.length > 0,
-        });
-  }
-  try {
-    // 守卫:unknown 快照不得覆盖 sidecar 里已有的 provider_usage 观测快照。
-    // 否则「重启 → restore 无 observation → unknown 落盘」会永久抹掉圆环基线。
-    const existing = conv.contextSnapshot;
-    const wouldClobberObserved =
-      snapshot?.pressureSource === 'unknown'
-      && existing?.version === 1
-      && existing.pressureSource === 'provider_usage'
-      && existing.modelKey === snapshot.modelKey;
-    if (!wouldClobberObserved) {
-      conversationStore.updateContextSnapshot(conversationId, snapshot);
-    }
-  } catch (error) {
-    console.warn('[main] failed to persist restored projection:', error?.message || error);
-  }
-  return snapshot;
-}
+// ── Context restore (`chat:context:restored`) is owned by Rust Peer Core (`classic.chat.context_restored`). ──
 
 // ── Local Tool Host ──
 const pendingRuntimeEvents = [];
@@ -3882,9 +3541,13 @@ async function startBackgroundWork() {
 }
 
 async function startAutomationRuntime() {
-  await automationRuntimeOwner.start({ ownsPackagedInstance: isPackaged && hasSingleInstanceLock });
-  await automationRuntimeOwner.refresh();
-  return { dispose: () => automationRuntimeOwner.dispose() };
+  if (classicCoreBridge.isAvailable()) {
+    if (isPackaged && hasSingleInstanceLock) {
+      await classicCoreBridge.attestAutomationCutover({ source: 'desktop' }).catch(() => {});
+    }
+    await refreshRoutineOverviewCache();
+  }
+  return { dispose: () => {} };
 }
 
 function notifyBotBus(notice) {
@@ -3925,13 +3588,6 @@ async function startPeerCoreBridge() {
           snapshot: method === 'lease.changed' || params.kind === 'mute_changed',
         });
       }
-      if (method === 'routine.changed') {
-        void automationRuntimeOwner.refresh().then(() => {
-          broadcastToAllWindows('automations:changed', { type: 'definition_changed', automationId: params.routineId });
-          taskOverviewBroadcast.request({ reason: 'automations:changed' });
-          trayController?.scheduleRefresh?.();
-        }).catch((error) => console.warn('[automation-runtime] projection refresh failed:', error.message));
-      }
     },
     hostHandlers: classicCoreBridge.createHostHandlers(),
     embeddedBrowserHost,
@@ -3958,6 +3614,8 @@ async function startPeerCoreBridge() {
     const botConfig = buildProjectBotHostConfig({ includeWorkspaces: true });
     const botHostStatus = await classicCoreBridge.configureProjectBotHost(botConfig);
     await classicCoreBridge.warmLlmProvidersCache().catch(() => {});
+    void projectAgentDirectory?.refreshBotCache?.();
+    void refreshRoutineOverviewCache();
     peerCoreStartupPending = false;
     const botSummary = botHostStatus?.enabled === true
       ? `active(owned=${botHostStatus.ownedWorkspaces?.length ?? 0})`
@@ -3989,7 +3647,6 @@ async function startPeerCoreBridge() {
 const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionRoot({
   logger: console,
   initialOwners: [
-    { name: 'conversation-change-subscription', dispose: stopConversationChangeSubscription },
     { name: 'task-overview-broadcast', dispose: () => taskOverviewBroadcast.dispose() },
     { name: 'goal-plan-change-subscription', dispose: stopGoalPlanChangeSubscription },
     { name: 'mcp-oauth-sessions', dispose: () => { void classicCoreBridge.cancelMcpOAuth().catch(() => {}); } },

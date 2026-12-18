@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createExecutionScheduler } from '../host-runtime/project-agent.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 
 function fixture(t) {
@@ -38,11 +37,18 @@ exec ${quote(binary)} "$@"
     process.env.PATH = `${bin}:${oldPath}`;
     t.after(() => { process.env.PATH = oldPath; });
   }
-  const scheduler = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
-  t.after(() => scheduler.close());
+  let directoryBusy = false;
+  let mutationChain = Promise.resolve();
+  const withUserDirectoryMutation = (_paths, fn) => {
+    if (directoryBusy) return Promise.resolve({ ok: false, code: 'repository_busy' });
+    const run = mutationChain.catch(() => {}).then(() => fn());
+    mutationChain = run.catch(() => {});
+    return run;
+  };
+  const setDirectoryBusy = (value) => { directoryBusy = value === true; };
   const dataHome = join(folder, 'data');
   const service = createBotGitService({ dataHome, resolveWorkspaceRoot: id => id === 'bot' ? root : null,
-    withUserDirectoryMutation: scheduler.withUserDirectoryMutation });
+    withUserDirectoryMutation });
   const request = { workspaceId: 'bot' };
   function repository(dir, initial = 'main') {
     mkdirSync(dir, { recursive: true });
@@ -61,7 +67,7 @@ exec ${quote(binary)} "$@"
     const base = commit();
     return { git, put, commit, base };
   }
-  return { folder, root, service, request, repository, scheduler, commands, dataHome };
+  return { folder, root, service, request, repository, withUserDirectoryMutation, setDirectoryBusy, commands, dataHome };
 }
 
 test('single repository reports local divergence, dirty counts and detached HEAD', async t => {
@@ -171,51 +177,25 @@ test('external checkout filters are blocked before touching the worktree', async
   assert.equal(existsSync(join(root, 'filter-ran')), false);
 });
 
-test('active and reconciling resource claims block changing the current checkout', async t => {
-  const { root, request, service, repository, scheduler } = fixture(t);
+test('busy directory mutation gate blocks changing the current checkout', async t => {
+  const { root, request, service, repository, setDirectoryBusy } = fixture(t);
   const { git } = repository(root);
   git('branch', 'destination');
-  const plan = { planId: 'plan', title: 'Writing task', targetWorkspacePath: root,
-    delegationOrigin: { workspaceId: 'bot', sessionId: 'session' } };
-  assert.equal(scheduler.reserveResources(plan).allowed, true);
-  assert.equal(scheduler.activateResources(plan), true);
+  setDirectoryBusy(true);
   const requestAtRoot = { ...request, repoKey: '.', branch: 'destination' };
   assert.deepEqual(await service.switchBranch(requestAtRoot), { ok: false, code: 'repository_busy' });
-  scheduler.protectResources(plan, { state: 'reconciling', evidenceCalls: ['unknown-call'] });
-  assert.deepEqual(await service.switchBranch(requestAtRoot), { ok: false, code: 'repository_busy' });
   assert.equal(git('branch', '--show-current'), 'main');
-});
-
-test('a second execution host can read existing claims but cannot reserve during user checkout', async t => {
-  const { folder, root, repository, scheduler } = fixture(t);
-  repository(root);
-  const otherHost = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
-  t.after(() => otherHost.close());
-  const plan = { planId: 'next', targetWorkspacePath: root,
-    delegationOrigin: { workspaceId: 'bot', sessionId: 'next' } };
-  otherHost.prepareResources();
-  const entered = Promise.withResolvers();
-  const complete = Promise.withResolvers();
-  const operation = scheduler.withUserDirectoryMutation([root], async () => {
-    entered.resolve();
-    await complete.promise;
-    return { ok: true };
-  });
-  await entered.promise;
-  try {
-    assert.deepEqual(otherHost.resourceSnapshot(), []);
-    assert.equal(otherHost.reserveResources(plan).allowed, false);
-  } finally { complete.resolve(); }
-  assert.deepEqual(await operation, { ok: true });
-  assert.equal(otherHost.reserveResources(plan).allowed, true);
+  setDirectoryBusy(false);
+  assert.equal((await service.switchBranch(requestAtRoot)).ok, true);
+  assert.equal(git('branch', '--show-current'), 'destination');
 });
 
 test('panel and pill share one observed worktree, with explicit refresh, TTL and policy invalidation', async t => {
-  const { root, request, repository, scheduler } = fixture(t);
+  const { root, request, repository, withUserDirectoryMutation } = fixture(t);
   const { put } = repository(root);
   let now = 0, revision = 'active';
   const service = createBotGitService({ resolveWorkspaceRoot: () => root,
-    withUserDirectoryMutation: scheduler.withUserDirectoryMutation,
+    withUserDirectoryMutation,
     scopeRevision: () => revision, clock: () => now });
   const [overview, panel] = await Promise.all([service.overview(request), service.readGitStatus(request)]);
   assert.equal(overview.repos[0].clean, true);

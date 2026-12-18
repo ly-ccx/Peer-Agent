@@ -1,6 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { DirectConversationRuntime, ProjectModelPolicy, RuntimeBinding } from '@peer-agent/protocol';
-import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
+import type { ProjectInputRecovery } from '../state/projectInputRecovery';
 import { useMemo, useState } from 'react';
 import { isEffortLevel, type EffortLevel } from '../../chat/state/preferences';
 import { engineState, engineStatus, runtimeReason } from '../../settings/runtimeCatalog';

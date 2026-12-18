@@ -1,4 +1,4 @@
-import { isDirectTurnApproval } from '../host-runtime/index.mjs';
+import { isDirectTurnApproval } from '../host-runtime/project-agent/approval-store.mjs';
 
 const CREATE = 'local.project.concierge.create';
 const EXTERNAL_CREATE = 'local.peer_control.global_bot_create';

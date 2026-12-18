@@ -26,6 +26,17 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
             .directory()
             .query_items(&sessions_by_ws, query, needs_you_only);
     crate::vnext_projection::live::attach(ctx, &mut items)?;
+    let has_query = query.is_some_and(|q| !q.trim().is_empty());
+    if !has_query && !needs_you_only {
+        let ids: Vec<String> = items.iter().map(|i| i.workspace_id.clone()).collect();
+        ctx.project_host.retain_attention_expiries(&ids);
+    }
+    for item in &items {
+        ctx.project_host.observe_attention_expiry(
+            &item.workspace_id,
+            item.state.attention_expires_at.as_deref(),
+        );
+    }
     Ok(json!({ "ok": true, "items": items }))
 }
 
@@ -47,7 +58,26 @@ pub fn handle_bot_list_attention(ctx: &ServerContext, params: Value) -> Result<V
         .directory()
         .list_attention(workspace_id, &sessions_by_ws)
     {
-        Ok(items) => Ok(json!({ "ok": true, "items": items })),
+        Ok(items) => {
+            let mut earliest: std::collections::HashMap<String, (i64, String)> =
+                std::collections::HashMap::new();
+            for item in &items {
+                if let Some(exp) = item.expires_at.as_deref()
+                    && let Some(ms) = peer_project_agent::parse_iso_ms(exp)
+                {
+                    let replace = earliest
+                        .get(&item.workspace_id)
+                        .is_none_or(|(prev_ms, _)| ms < *prev_ms);
+                    if replace {
+                        earliest.insert(item.workspace_id.clone(), (ms, exp.to_owned()));
+                    }
+                }
+            }
+            for (ws, (_, exp)) in earliest {
+                ctx.project_host.observe_attention_expiry(&ws, Some(&exp));
+            }
+            Ok(json!({ "ok": true, "items": items }))
+        }
         Err(err) => Ok(json!({ "ok": false, "code": err.code })),
     }
 }
@@ -68,14 +98,24 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
     {
         Ok(mut detail) => {
             crate::vnext_projection::live::attach(ctx, std::slice::from_mut(&mut detail.item))?;
+            ctx.project_host.observe_attention_expiry(
+                &detail.item.workspace_id,
+                detail.item.state.attention_expires_at.as_deref(),
+            );
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
+            let (model_options, model_views) = crate::model_routing_rpc::project_bot_model_controls(
+                ctx,
+                detail.item.profile.model_policy.as_ref(),
+            );
             Ok(json!({
                 "ok": true,
                 "item": detail.item,
                 "path": detail.path,
                 "pathExists": path_exists,
                 "profile": detail.profile,
+                "modelOptions": model_options,
+                "modelViews": model_views,
             }))
         }
         Err(err) => Ok(json!({ "ok": false, "code": err.code })),
@@ -91,11 +131,85 @@ pub fn handle_bot_list_obligation_grants(
         .and_then(Value::as_str)
         .unwrap_or("");
     let parent_conversation_id = params.get("parentConversationId").and_then(Value::as_str);
-    Ok(list_persisted_obligation_grants_enriched(
+    let parent_hash = parent_conversation_id
+        .filter(|s| !s.is_empty())
+        .map(|s| peer_project_agent::sha256_hex(s.as_bytes())[..12].to_owned());
+    let recovery = ctx.project_host.read_recovery_status(workspace_id);
+    let recovery_code = recovery
+        .as_ref()
+        .and_then(|r| r.get("error").or_else(|| r.get("code")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let recovery_phase = recovery
+        .as_ref()
+        .and_then(|r| r.get("phase"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let writer = if let Some(ref code) = recovery_code {
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "recovery",
+                "workspaceId": workspace_id,
+                "code": code,
+                "phase": recovery_phase,
+            }),
+        );
+        json!({ "ok": false, "code": code })
+    } else {
+        json!({ "ok": true })
+    };
+    let binding = if ctx.project_host.is_enabled() {
+        "registered"
+    } else {
+        "absent"
+    };
+    let mut res = list_persisted_obligation_grants_enriched(
         &ctx.config.data_home,
         workspace_id,
         parent_conversation_id,
-    ))
+    );
+    if res["ok"] == true {
+        let count = res["grants"].as_array().map(Vec::len).unwrap_or(0);
+        let raw_count = res["rawCount"].as_u64().unwrap_or(count as u64);
+        let reasons = res["reasons"].clone();
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "list",
+                "workspaceId": workspace_id,
+                "runtime": recovery_code.as_deref().unwrap_or("ready"),
+                "binding": binding,
+                "raw": raw_count,
+                "count": count,
+                "parent": parent_hash,
+                "reason": reasons,
+                "code": Value::Null,
+            }),
+        );
+        res["writer"] = writer;
+    } else {
+        let code = res["code"]
+            .as_str()
+            .unwrap_or("obligation_store_unreadable")
+            .to_owned();
+        let cause = res["cause"].as_str().unwrap_or(&code).to_owned();
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "list",
+                "workspaceId": workspace_id,
+                "runtime": recovery_code.as_deref().unwrap_or("ready"),
+                "binding": binding,
+                "raw": 0,
+                "count": 0,
+                "parent": parent_hash,
+                "code": code,
+                "reason": [cause],
+            }),
+        );
+    }
+    Ok(res)
 }
 
 fn remove_delivered_pending(page: &mut Value) {

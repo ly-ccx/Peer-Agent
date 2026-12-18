@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { digestApprovalArgs, createOneTimeApprovalBook } from './host-runtime/index.mjs';
+import { digestApprovalArgs } from './host-runtime/project-agent/approval-store.mjs';
+import { createOneTimeApprovalBook } from './host-runtime/project-agent/one-time-approval.mjs';
 import { RESOURCE_FILE_REPLACE_CAPABILITY, normalizeResourceEditHandle, resourceEditToken, resourceEditDigest } from '@peer-agent/protocol';
 import { createChatPermissionGate } from './runtime-gateway/local-permission-gate.mjs';
 import { createPermissionGrant } from './runtime-gateway/tool-result-factory.mjs';

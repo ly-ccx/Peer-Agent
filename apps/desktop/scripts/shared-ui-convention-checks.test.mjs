@@ -4,7 +4,6 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createAutomationStore } from '../electron/main/host-runtime/index.mjs';
 import { seedUiAutomation, seedSharedUiFixture, sharedUiShots } from './shared-ui-convention-checks.mjs';
 
 test('UI fixtures persist a paused receipt and an actual renamed Git file', t => {
@@ -12,9 +11,10 @@ test('UI fixtures persist a paused receipt and an actual renamed Git file', t =>
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const fixture = seedSharedUiFixture({ home });
   seedUiAutomation({ home, workspacePath: fixture.workspacePath });
-  const automations = createAutomationStore({ storeDir: path.join(home, 'automations') });
-  assert.equal(automations.getDefinition('rc-ui-conventions').status, 'paused');
-  assert.ok(automations.getRun('rc-ui-conventions-receipt').receipt.previousSummary);
+  const def = JSON.parse(readFileSync(path.join(home, 'automations', 'definitions', 'rc-ui-conventions.json'), 'utf8'));
+  const run = JSON.parse(readFileSync(path.join(home, 'automations', 'runs', 'rc-ui-conventions-receipt.json'), 'utf8'));
+  assert.equal(def.status, 'paused');
+  assert.ok(run.receipt.previousSummary);
   assert.match(execFileSync('git', ['-C', fixture.workspacePath, 'diff', '--find-renames', fixture.baseCommit, 'HEAD'], { encoding: 'utf8' }), /rename to new-name.ts/);
   const image = readFileSync(path.join(fixture.workspacePath, 'preview.png'));
   assert.equal(image.readUInt32BE(16), 320);

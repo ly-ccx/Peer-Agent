@@ -4,7 +4,7 @@
  *
  * electron-builder copies production node_modules, then drops
  * `node_modules/@peer-agent/<star>/src` (see apps/desktop/electron-builder.yml).
- * Positive patterns put system-context and interactive-content source back.
+ * Positive patterns put interactive-content source back.
  * A package export or relative import that still points at excluded source
  * launches as ERR_MODULE_NOT_FOUND. This simulates that file list and walks
  * static imports from the desktop `main` entry. The walk continues through

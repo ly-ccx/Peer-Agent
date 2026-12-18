@@ -1,8 +1,8 @@
 import { captureResourceEditExecution, captureResourceEditPostlude } from './resource-edit-execution-record.mjs';
 import { createHash } from 'node:crypto';
 import { resourceEditOperationPayload } from '@peer-agent/runtime-core';
-import { createRuntimeSdk } from '@peer-agent/runtime-sdk';
-import { createNodeRuntimeHostAdapter } from './host-runtime/index.mjs';
+import { createRuntimeSdk } from './runtime-gateway/local-runtime-sdk.mjs';
+import { createNodeRuntimeHostAdapter } from './host-runtime/host-adapter.mjs';
 import { normalizeResourceEditOperation, RESOURCE_FILE_REPLACE_CAPABILITY, RESOURCE_FILE_REPLACE_PROVIDER, RESOURCE_FILE_REPLACE_TOOL, validResourceEditText } from '@peer-agent/protocol';
 import { createCapabilityProviderRegistry } from './runtime-gateway/capability-provider-registry.mjs';
 import { createLocalConditionalFileProvider } from './runtime-gateway/local-conditional-file-provider.mjs';

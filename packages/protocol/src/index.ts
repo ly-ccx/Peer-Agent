@@ -1213,6 +1213,8 @@ export interface AuditEvent {
 }
 
 export * from './execution.ts';
+export * from './runtime-events.ts';
+export * from './host-config-instructions.ts';
 export * from './chat.ts';
 export * from './compaction.ts';
 export * from './context-accounting.ts';

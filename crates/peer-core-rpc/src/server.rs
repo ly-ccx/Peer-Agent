@@ -1603,17 +1603,19 @@ impl ServerContext {
         }
         if let Some(method) = method.strip_prefix("routine.") {
             let ctx = Arc::clone(self);
-            let method = method.to_owned();
-            let reply =
-                tokio::task::spawn_blocking(move || crate::routines::handle(&ctx, &method, params))
-                    .await
-                    .map_err(|_| RpcError::internal_error("ROUTINE_UNAVAILABLE"))?;
+            let method_owned = method.to_owned();
+            let reply = tokio::task::spawn_blocking(move || {
+                crate::routines::handle(&ctx, &method_owned, params)
+            })
+            .await
+            .map_err(|_| RpcError::internal_error("ROUTINE_UNAVAILABLE"))?;
             if let Ok(value) = &reply
                 && value["ok"] == true
             {
                 let id = value["routine"]["id"]
                     .as_str()
-                    .or_else(|| value["run"]["routineId"].as_str());
+                    .or_else(|| value["run"]["routineId"].as_str())
+                    .or_else(|| value["run"]["automationId"].as_str());
                 let revision = value["routine"]["revision"]
                     .as_u64()
                     .or_else(|| value["run"]["definitionRevision"].as_u64());
@@ -1625,6 +1627,28 @@ impl ServerContext {
                             json!({"routineId":id,"revision":revision}),
                         )
                         .await;
+                } else if method == "set_runtime_paused" {
+                    let _ = self
+                        .peer
+                        .notify(
+                            "routine.changed",
+                            json!({
+                                "type": "runtime_state_changed",
+                                "globallyPaused": value["globallyPaused"],
+                            }),
+                        )
+                        .await;
+                }
+                if (method == "proposal.propose" || method == "proposal.act")
+                    && let Some(cid) = value["conversationId"].as_str()
+                {
+                    classic_conversations::emit_conversation_changed(
+                        self,
+                        cid,
+                        None,
+                        "metadata-updated",
+                    )
+                    .await;
                 }
             }
             self.engine.routine_wake.notify_one();
@@ -1799,6 +1823,12 @@ impl ServerContext {
             "classic.chat.reattach" => classic::handle_reattach(self, params),
             "classic.chat.listActive" => classic::handle_list_active(self),
             "classic.chat.compact" => classic::handle_compact(self, params).await,
+            "classic.chat.context_restored" => {
+                classic_conversations::handle_context_restored(self, params).await
+            }
+            "conversation.browser_partition" => {
+                classic_conversations::handle_browser_partition(self, params)
+            }
             "classic.permission.decide" => classic::handle_permission_decide(self, params),
             "classic.access.set" => classic::handle_access_set(self, params),
             "classic.goal.start" => classic_goal::handle_start(self, params).await,
@@ -1808,45 +1838,59 @@ impl ServerContext {
             "classic.goal.getState" => classic_goal::handle_get_state(self, params),
             "classic.conversations.list" => classic_conversations::handle_list(self, params),
             "classic.conversations.search" => classic_conversations::handle_search(self, params),
-            "classic.conversations.create" => classic_conversations::handle_create(self, params),
+            "classic.conversations.create" => {
+                classic_conversations::handle_create(self, params).await
+            }
             "classic.conversations.get" => classic_conversations::handle_get(self, params),
             "classic.conversations.updateTitle" => {
-                classic_conversations::handle_update_title(self, params)
+                classic_conversations::handle_update_title(self, params).await
             }
             "classic.conversations.updateMode" => {
-                classic_conversations::handle_update_mode(self, params)
+                classic_conversations::handle_update_mode(self, params).await
             }
             "classic.conversations.updateFastMode" => {
-                classic_conversations::handle_update_fast_mode(self, params)
+                classic_conversations::handle_update_fast_mode(self, params).await
             }
             "classic.conversations.updatePreferredExecutionIsolation" => {
                 classic_conversations::handle_update_preferred_execution_isolation(self, params)
+                    .await
             }
             "classic.conversations.updateModelEffort" => {
-                classic_conversations::handle_update_model_effort(self, params)
+                classic_conversations::handle_update_model_effort(self, params).await
             }
             "classic.conversations.appendMessage" => {
-                classic_conversations::handle_append_message(self, params)
+                classic_conversations::handle_append_message(self, params).await
             }
             "classic.conversations.updateLastMessage" => {
-                classic_conversations::handle_update_last_message(self, params)
+                classic_conversations::handle_update_last_message(self, params).await
             }
             "classic.conversations.replaceMessages" => {
-                classic_conversations::handle_replace_messages(self, params)
+                classic_conversations::handle_replace_messages(self, params).await
             }
-            "classic.conversations.archive" => classic_conversations::handle_archive(self, params),
-            "classic.conversations.restore" => classic_conversations::handle_restore(self, params),
-            "classic.conversations.pin" => classic_conversations::handle_pin(self, params),
-            "classic.conversations.unpin" => classic_conversations::handle_unpin(self, params),
+            "classic.conversations.archive" => {
+                classic_conversations::handle_archive(self, params).await
+            }
+            "classic.conversations.restore" => {
+                classic_conversations::handle_restore(self, params).await
+            }
+            "classic.conversations.pin" => classic_conversations::handle_pin(self, params).await,
+            "classic.conversations.unpin" => {
+                classic_conversations::handle_unpin(self, params).await
+            }
             "classic.conversations.reorderPinned" => {
-                classic_conversations::handle_reorder_pinned(self, params)
+                classic_conversations::handle_reorder_pinned(self, params).await
             }
             "classic.conversations.autoArchive" => {
-                classic_conversations::handle_auto_archive(self, params)
+                classic_conversations::handle_auto_archive(self, params).await
             }
-            "classic.conversations.delete" => classic_conversations::handle_delete(self, params),
+            "classic.conversations.delete" => {
+                classic_conversations::handle_delete(self, params).await
+            }
             "classic.conversations.addUsage" => {
-                classic_conversations::handle_add_usage(self, params)
+                classic_conversations::handle_add_usage(self, params).await
+            }
+            "classic.conversations.markRead" => {
+                classic_conversations::handle_mark_read(self, params).await
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.manifests.list" => crate::runtime_rpc::manifests(params),

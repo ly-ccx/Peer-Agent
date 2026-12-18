@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createProjectInputRecovery } from '@peer-agent/runtime-core';
+import { createProjectInputRecovery } from './projectInputRecovery.ts';
 import { emptyInputDraft, type ProjectInputRecoveryPort, type ProjectInputAttachment } from '@peer-agent/protocol';
 import { composerInputKeys, conversationInputKeys, createInputRecoveryProjection } from './inputRecoveryProjection.ts';
 

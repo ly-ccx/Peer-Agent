@@ -38,12 +38,6 @@ importers:
       '@peer-agent/runtime-core':
         specifier: workspace:*
         version: link:../../packages/runtime-core
-      '@peer-agent/runtime-sdk':
-        specifier: workspace:*
-        version: link:../../packages/runtime-sdk
-      '@peer-agent/system-context':
-        specifier: workspace:*
-        version: link:../../packages/system-context
       adm-zip:
         specifier: ^0.5.17
         version: 0.5.17
@@ -199,31 +193,6 @@ importers:
       ajv:
         specifier: 8.20.0
         version: 8.20.0
-
-  packages/runtime-sdk:
-    dependencies:
-      '@peer-agent/protocol':
-        specifier: workspace:^
-        version: link:../protocol
-      '@peer-agent/runtime-core':
-        specifier: workspace:^
-        version: link:../runtime-core
-    devDependencies:
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-
-  packages/system-context:
-    dependencies:
-      '@peer-agent/interactive-content':
-        specifier: workspace:*
-        version: link:../interactive-content
-      '@peer-agent/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      '@peer-agent/runtime-core':
-        specifier: workspace:*
-        version: link:../runtime-core
 
   packages/ui:
     dependencies:

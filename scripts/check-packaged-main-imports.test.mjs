@@ -28,7 +28,6 @@ test('builder file patterns exclude runtime-node source and keep the re-included
   assert.equal(isPackaged('node_modules/@peer-agent/runtime-node/dist/project-agent/obligation-log.mjs'), true);
   assert.equal(isPackaged('node_modules/@peer-agent/runtime-node/src/project-agent/obligation-log.mjs'), false);
   assert.equal(isPackaged('node_modules/@peer-agent/runtime-node/package.json'), true);
-  assert.equal(isPackaged('node_modules/@peer-agent/system-context/src/index.mjs'), true);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.mjs'), true);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.test.mjs'), false);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/index.d.ts'), false);
@@ -39,8 +38,7 @@ test('builder file patterns exclude runtime-node source and keep the re-included
 
 test('host-runtime modules used by the main process are packaged inside electron/main', () => {
   for (const rel of [
-    'electron/main/host-runtime/index.mjs',
-    'electron/main/host-runtime/project-agent/obligation-log.mjs',
+    'electron/main/host-runtime/data-store.mjs',
     'electron/main/host-runtime/diagnostic-phase.mjs',
     'electron/main/host-runtime/goal-plan-files.mjs',
   ]) {

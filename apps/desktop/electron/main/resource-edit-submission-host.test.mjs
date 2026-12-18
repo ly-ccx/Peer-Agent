@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApprovalStore } from './host-runtime/index.mjs';
+import { createApprovalStore } from './host-runtime/project-agent/approval-store.mjs';
 import { RESOURCE_FILE_REPLACE_PROVIDER } from '@peer-agent/protocol';
 import { createResourceEditStorage } from './host-runtime/project-agent/resource-edit-storage.mjs';
 import { createResourceEditApplicationService } from './resource-edit-application-service.mjs';

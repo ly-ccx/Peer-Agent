@@ -6,26 +6,62 @@ import { mkdirSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeBotShellHistory } from './seed-bot-shell-home.mjs';
-import { createAutomationStore } from '../electron/main/automation-store.mjs';
 
 export const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'bot-chat', 'bot-image-lightbox', 'evidence-deliveries', 'resource-diff']
   .flatMap(scene => [`ui-${scene}-1280-dark.png`, `ui-${scene}-760-light.png`]);
 
 export function seedUiAutomation({ home, workspacePath }) {
-  const store = createAutomationStore({ storeDir: path.join(home, 'automations') });
+  const dir = path.join(home, 'automations');
+  const defDir = path.join(dir, 'definitions');
+  const runDir = path.join(dir, 'runs');
+  mkdirSync(defDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
   const now = '2026-10-01T01:00:00.000Z';
-  const definition = store.createDefinition({ name: 'UI 规范回归', prompt: '核对界面层级与键盘操作。', workspacePath,
-    status: 'paused', schedule: { kind: 'daily', timezone: 'Asia/Shanghai', hour: 9, minute: 0 },
-    grant: { preset: 'observe', workspacePath, allowedCapabilityIds: [], askCapabilityIds: [], blockedCapabilityIds: [], confirmedAt: now, version: 1 },
-    notifications: { needsAttention: 'badge', failed: false, succeeded: false }, budget: { timeoutMs: 60000 },
-    missedRunPolicy: 'skip', overlapPolicy: 'skip' }, { automationId: 'rc-ui-conventions', now });
-  store.createRun({ automationId: definition.automationId, idempotencyKey: 'rc-ui-conventions:receipt', triggerSource: 'manual',
-    status: 'succeeded', scheduledAt: now, startedAt: now, finishedAt: now,
-    snapshot: { definitionVersion: definition.version, name: definition.name, prompt: definition.prompt, workspacePath,
-      schedule: definition.schedule, grant: definition.grant, budget: definition.budget },
-    receipt: { summary: '已核对两种主题中的控件层级。', previousSummary: '上次已核对消息与来源引用的边界。',
-      comparisonSummary: '新增键盘披露与窄窗口检查。', resultChanged: true, verifications: [], evidenceRefs: [], durationMs: 1200 },
-  }, { runId: 'rc-ui-conventions-receipt', now });
+  const schedule = { kind: 'daily', timezone: 'Asia/Shanghai', hour: 9, minute: 0 };
+  const grant = { preset: 'observe', workspacePath, allowedCapabilityIds: [], askCapabilityIds: [], blockedCapabilityIds: [], confirmedAt: now, version: 1 };
+  const budget = { timeoutMs: 60000 };
+  const definition = {
+    schemaVersion: 1,
+    automationId: 'rc-ui-conventions',
+    version: 1,
+    name: 'UI 规范回归',
+    prompt: '核对界面层级与键盘操作。',
+    workspacePath,
+    status: 'paused',
+    schedule,
+    grant,
+    notifications: { needsAttention: 'badge', failed: false, succeeded: false },
+    budget,
+    missedRunPolicy: 'skip',
+    overlapPolicy: 'skip',
+    createdAt: now,
+    updatedAt: now,
+  };
+  writeFileSync(path.join(defDir, 'rc-ui-conventions.json'), `${JSON.stringify(definition, null, 2)}\n`);
+  const run = {
+    schemaVersion: 1,
+    runId: 'rc-ui-conventions-receipt',
+    automationId: 'rc-ui-conventions',
+    idempotencyKey: 'rc-ui-conventions:receipt',
+    triggerSource: 'manual',
+    status: 'succeeded',
+    scheduledAt: now,
+    startedAt: now,
+    finishedAt: now,
+    createdAt: now,
+    updatedAt: now,
+    snapshot: { definitionVersion: 1, name: definition.name, prompt: definition.prompt, workspacePath, schedule, grant, budget },
+    receipt: {
+      summary: '已核对两种主题中的控件层级。',
+      previousSummary: '上次已核对消息与来源引用的边界。',
+      comparisonSummary: '新增键盘披露与窄窗口检查。',
+      resultChanged: true,
+      verifications: [],
+      evidenceRefs: [],
+      durationMs: 1200,
+    },
+  };
+  writeFileSync(path.join(runDir, 'rc-ui-conventions-receipt.json'), `${JSON.stringify(run, null, 2)}\n`);
 }
 
 export function seedSharedUiFixture({ home, bot }) {

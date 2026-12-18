@@ -171,67 +171,58 @@ test('rebindFolder delegates folder selection and syncs workspace settings throu
   rustService.dispose();
 });
 
-test('rust bot host compacts draft-backed images to draftBlobDigest on submit and falls back on DRAFT_TOO_LARGE_FOR_RPC read', async t => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'draft-compact-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const workspaceId = 'ws-img-compact';
-  const digest = 'a'.repeat(64);
-  const wsRoot = path.join(root, workspaceId);
-  mkdirSync(path.join(wsRoot, 'input-drafts'), { recursive: true });
-  mkdirSync(path.join(wsRoot, 'input-draft-blobs'), { recursive: true });
-  writeFileSync(
-    path.join(wsRoot, 'input-drafts', 'desktop.json'),
-    JSON.stringify({ schemaVersion: 1, revision: 1, draft: { text: '', quote: null, attachmentIds: ['att-1'] }, pending: [], uploads: { 'att-1': digest } }),
-  );
-  writeFileSync(
-    path.join(wsRoot, 'input-draft-blobs', `${digest}.json`),
-    JSON.stringify({ id: 'att-1', name: '8k.png', mimeType: 'image/png', size: 123456, sourceKind: 'user_upload', kind: 'image', dataUrl: 'data:image/png;base64,AAAA' }),
-  );
-
+test('rust bot host delegates draft read, localPath attachment submit, inline canvas, and input image reads directly to Rust Core', async () => {
+  const workspaceId = 'ws-img-direct';
   const submittedCalls = [];
-  let localReadCalled = false;
+  const inlineCanvasCalls = [];
+  const inputImageCalls = [];
   const service = createProjectAgentApplicationService({
     enabled: () => true,
-    draftRootDir: root,
-    inputDrafts: {
-      read(payload) {
-        localReadCalled = true;
-        return { ok: true, snapshot: { revision: 1, draft: { text: 'huge-draft', quote: null, attachments: [] }, pending: [] }, fromLocal: payload.workspaceId };
-      },
-      write() { return { ok: true, revision: 2 }; },
-    },
     classicCoreBridge: {
       isAvailable: () => true,
       isProjectBotHostActive: () => true,
-      async projectBotReadInputDraft() { return { ok: false, code: 'DRAFT_TOO_LARGE_FOR_RPC' }; },
+      async projectBotReadInputDraft(params) {
+        return { ok: true, snapshot: { revision: 3, draft: { text: `draft-${params.workspaceId}`, quote: null, attachments: [] }, pending: [] } };
+      },
       async projectBotSubmitInput(params) {
         submittedCalls.push(params);
         return { ok: true, input: { inputId: params.inputId }, delivery: 'queued' };
       },
+      async projectInlineCanvasRead(params) {
+        inlineCanvasCalls.push(params);
+        return { ok: true, html: '<p>ok</p>', kind: 'html' };
+      },
+      async projectBotReadInputImage(params) {
+        inputImageCalls.push(params);
+        return { ok: true, dataUrl: 'data:image/png;base64,AAAA', mimeType: 'image/png', size: 4 };
+      },
     },
-    schedule: () => 1,
   });
 
   const draftRes = await service.readInputDraft({ workspaceId, surface: 'desktop' });
   assert.equal(draftRes.ok, true);
-  assert.equal(localReadCalled, true);
-  assert.equal(draftRes.snapshot.draft.text, 'huge-draft');
+  assert.equal(draftRes.snapshot.draft.text, `draft-${workspaceId}`);
 
   const submitRes = await service.submitInput({
     workspaceId,
-    inputId: 'in-big-1',
+    inputId: 'in-path-1',
     surface: 'desktop',
-    text: 'look at these',
+    text: 'analyze attached file',
     attachments: [
-      { id: 'att-1', name: '8k.png', mimeType: 'image/png', size: 123456, sourceKind: 'user_upload', kind: 'image', dataUrl: 'data:image/png;base64,AAAA' },
-      { id: 'att-inline', name: 'quick.png', mimeType: 'image/png', size: 100, sourceKind: 'user_upload', kind: 'image', dataUrl: 'data:image/png;base64,BBBB' },
+      { id: 'att-path', name: '8k.png', mimeType: 'image/png', size: 123456, sourceKind: 'user_upload', kind: 'image', localPath: '/tmp/8k.png' },
     ],
   });
   assert.equal(submitRes.ok, true);
   assert.equal(submittedCalls.length, 1);
-  assert.equal(submittedCalls[0].attachments[0].draftBlobDigest, digest);
-  assert.equal('dataUrl' in submittedCalls[0].attachments[0], false);
-  assert.equal(submittedCalls[0].attachments[1].dataUrl, 'data:image/png;base64,BBBB');
+  assert.equal(submittedCalls[0].attachments[0].localPath, '/tmp/8k.png');
+
+  const canvasRes = await service.readInlineCanvas({ workspaceId, file: 'demo.html' });
+  assert.equal(canvasRes.ok, true);
+  assert.deepEqual(inlineCanvasCalls, [{ workspaceId, file: 'demo.html' }]);
+
+  const imgRes = await service.readInputImage({ workspaceId, blobDigest: 'a'.repeat(64), mimeType: 'image/png' });
+  assert.equal(imgRes.ok, true);
+  assert.deepEqual(inputImageCalls, [{ workspaceId, blobDigest: 'a'.repeat(64), mimeType: 'image/png' }]);
   service.dispose();
 });
 

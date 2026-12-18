@@ -429,6 +429,97 @@ pub fn handle_memory_set_switches(ctx: &ServerContext, params: Value) -> Result<
     Ok(result)
 }
 
+pub fn handle_memory_export(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+    let params = if params_val.is_null() {
+        Value::Object(Map::new())
+    } else {
+        params_val
+    };
+    let Some(obj) = params.as_object() else {
+        return Ok(ok_fail("INVALID_WORKSPACE"));
+    };
+    let ws = match trimmed_workspace_id(obj) {
+        Ok(ws) => ws,
+        Err(resp) => return Ok(resp),
+    };
+    let format = match obj.get("format").and_then(Value::as_str) {
+        Some("markdown") => "markdown",
+        _ => "json",
+    };
+    let target_path = match obj.get("targetPath") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+                || !std::path::Path::new(trimmed).is_absolute()
+            {
+                return Ok(ok_fail("INVALID_INPUT"));
+            }
+            Some(trimmed.to_owned())
+        }
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
+
+    let listed = handle_memory_list(
+        ctx,
+        json!({
+            "workspaceId": ws,
+            "status": "active",
+        }),
+    )?;
+    if listed["ok"] != true {
+        return Ok(listed);
+    }
+    let use_memory = listed["policy"]["useMemory"].as_bool() == Some(true);
+    let read_only = listed["policy"]["rootStatus"]["readOnly"].as_bool() == Some(true);
+    if !use_memory || read_only {
+        return Ok(ok_fail("memory_disabled"));
+    }
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    let content = if format == "markdown" {
+        let mut lines = vec!["# 记忆".to_owned(), String::new()];
+        for item in &items {
+            let kind = item["kind"].as_str().unwrap_or("");
+            let trust = item["trust"].as_str().unwrap_or("");
+            let id = item["id"].as_str().unwrap_or("");
+            let text = item["text"].as_str().unwrap_or("");
+            lines.push(format!("## {kind} · {trust} · {id}"));
+            lines.push(String::new());
+            lines.push(text.to_owned());
+            lines.push(String::new());
+        }
+        format!("{}\n", lines.join("\n"))
+    } else {
+        let pretty = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned());
+        format!("{pretty}\n")
+    };
+
+    if let Some(path_str) = target_path {
+        if crate::project_attachments_rpc::atomic_write(
+            std::path::Path::new(&path_str),
+            content.as_bytes(),
+        )
+        .is_err()
+        {
+            return Ok(ok_fail("EXPORT_FAILED"));
+        }
+        Ok(json!({
+            "ok": true,
+            "format": format,
+            "path": path_str,
+            "content": content,
+        }))
+    } else {
+        Ok(json!({
+            "ok": true,
+            "format": format,
+            "content": content,
+        }))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // project.objectives.*
 // ---------------------------------------------------------------------------
@@ -1052,7 +1143,36 @@ pub fn handle_profile_set_unknown_outcome_policy(
         return Ok(ok_fail("invalid_input"));
     };
     match BotProfileStore::new(&ctx.config.data_home).set_unknown_outcome_policy(ws, tier) {
-        Ok(policy) => Ok(json!({ "ok": true, "policy": policy })),
-        Err(err) => Ok(ok_fail(err.code)),
+        Ok(policy) => {
+            crate::obligation_log::append_obligation_log(
+                &ctx.config.data_home,
+                &json!({
+                    "event": "set_unknown_outcome_policy",
+                    "workspaceId": ws,
+                    "tier": tier,
+                    "ok": true,
+                    "code": Value::Null,
+                    "policyId": policy.get("policyId").cloned().unwrap_or(Value::Null),
+                    "revision": policy.get("revision").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            ctx.project_host.emit_changed(vec![ws.to_owned()]);
+            Ok(json!({ "ok": true, "policy": policy }))
+        }
+        Err(err) => {
+            crate::obligation_log::append_obligation_log(
+                &ctx.config.data_home,
+                &json!({
+                    "event": "set_unknown_outcome_policy",
+                    "workspaceId": ws,
+                    "tier": tier,
+                    "ok": false,
+                    "code": err.code,
+                    "policyId": Value::Null,
+                    "revision": Value::Null,
+                }),
+            );
+            Ok(ok_fail(err.code))
+        }
     }
 }

@@ -1,5 +1,4 @@
 import { preparePageCanvas } from '../page-canvas-host.mjs';
-import { readInlineCanvasForWorkspace } from '../inline-canvas-file.mjs';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
@@ -102,7 +101,12 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       }
       ipc.handle('project-agent:read-inline-canvas', (event, payload) => {
         if (event.senderFrame !== event.sender.mainFrame) return { ok: false, code: 'SCOPE_DENIED' };
-        return readInlineCanvasForWorkspace(payload, (workspaceId) => ports.get({ workspaceId }));
+        if (typeof payload?.workspaceId !== 'string' || !payload.workspaceId.trim() || typeof payload?.file !== 'string' || !payload.file.trim()) {
+          return { ok: false, code: 'INVALID_INPUT' };
+        }
+        return typeof projectAgent?.readInlineCanvas === 'function'
+          ? projectAgent.readInlineCanvas(payload)
+          : { ok: false, code: 'RUNTIME_UNAVAILABLE' };
       });
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));

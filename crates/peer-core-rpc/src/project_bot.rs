@@ -279,6 +279,15 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
             if let Err(code) = validate_model_policy_shape(v) {
                 return Ok(ok_fail(code));
             }
+            if let Err(code) =
+                crate::model_routing_rpc::validate_profile_model_policy_against_providers(
+                    &ctx.config.data_home,
+                    v,
+                    existing.model_policy.as_ref(),
+                )
+            {
+                return Ok(ok_fail(code));
+            }
             Some(v.clone())
         }
     };
@@ -492,7 +501,11 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         ctx.project_host.resume_workspace(ws);
     }
     match store.read(ws) {
-        Some(profile) => Ok(json!({ "ok": true, "profile": profile })),
+        Some(profile) => {
+            ctx.project_host
+                .emit_memory_policy_changed(vec![ws.to_owned()]);
+            Ok(json!({ "ok": true, "profile": profile }))
+        }
         None => Ok(ok_fail("NOT_FOUND")),
     }
 }
@@ -812,12 +825,15 @@ pub fn handle_access_update(ctx: &ServerContext, params_val: Value) -> Result<Va
         }));
     }
     match store.update_existing(ws, expected_revision, level, &ts) {
-        Ok(policy) => Ok(json!({
-            "ok": true,
-            "policy": policy,
-            "inherited": false,
-            "botName": profile.display_name,
-        })),
+        Ok(policy) => {
+            ctx.project_host.emit_changed(vec![ws.to_owned()]);
+            Ok(json!({
+                "ok": true,
+                "policy": policy,
+                "inherited": false,
+                "botName": profile.display_name,
+            }))
+        }
         Err(PolicyUpdateError::Conflict(before)) => Ok(json!({
             "ok": false,
             "code": "POLICY_CONFLICT",

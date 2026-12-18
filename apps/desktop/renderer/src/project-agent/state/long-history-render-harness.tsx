@@ -6,7 +6,7 @@ import { memo, useMemo, useState, useSyncExternalStore, type ComponentProps } fr
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import { emptyInputDraft, type ProjectInputRecoveryPort } from '@peer-agent/protocol';
-import { createProjectInputRecovery } from '@peer-agent/runtime-core';
+import { createProjectInputRecovery } from './projectInputRecovery';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { advanceMarkdownOpenSlot, type MarkdownOpenSlot } from '../../chat/state/streamingMarkdownSlot';

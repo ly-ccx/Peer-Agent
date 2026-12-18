@@ -248,6 +248,19 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.memory.policy" => (Background, project::handle_memory_policy),
         "project.memory.governanceStatus" => (Background, project::handle_memory_governance_status),
         "project.memory.list" => (Background, project::handle_memory_list),
+        "project.memory.export" => (Background, project::handle_memory_export),
+        "project.inline_canvas.read" => (
+            Interactive,
+            crate::project_attachments_rpc::handle_inline_canvas_read,
+        ),
+        "project.bot.read_input_image" => (
+            Interactive,
+            crate::project_attachments_rpc::handle_read_input_image,
+        ),
+        "attachments.ingest_path" => (
+            Write,
+            crate::project_attachments_rpc::handle_attachments_ingest_path,
+        ),
         "project.matter.list" => (Background, |ctx, params| {
             project_matter::handle(ctx, "list", params)
         }),

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAutomationChatProposalService } from '../automation-chat-proposal-service.mjs';
 import { createAutomationIpcRegistrations } from './register-automation-ipc.mjs';
 
 test('Automation IPC has one owner and delegates every governed command', async () => {
@@ -32,41 +31,19 @@ test('Automation IPC has one owner and delegates every governed command', async 
   ]);
 });
 
-test('proposal confirmation crosses the Automation IPC owner and creates exactly once', async () => {
-  const contexts = new Map();
-  const created = [];
-  const proposals = createAutomationChatProposalService({
-    getContext: (conversationId) => contexts.get(conversationId) ?? null,
-    saveContext: (conversationId, context) => contexts.set(conversationId, context),
-    createAutomation: async (input) => {
-      created.push(input);
+test('proposal action crosses the Automation IPC owner verbatim to Rust Core port', async () => {
+  const received = [];
+  const proposals = {
+    async act(request) {
+      received.push(request);
       return {
-        ...input,
-        automationId: 'automation-through-ipc',
-        version: 1,
-        status: 'active',
-        createdAt: '2026-08-05T00:00:01.000Z',
+        ok: true,
+        proposal: { proposalId: request.proposalId, status: 'created' },
+        receipt: { automationId: 'automation-through-rust-core' },
+        replayed: received.length > 1,
       };
     },
-    now: () => '2026-08-05T00:00:00.000Z',
-    createId: () => 'proposal-through-ipc',
-  });
-  const proposal = proposals.propose({
-    conversationId: 'conversation-1',
-    definition: {
-      name: 'Daily review',
-      prompt: 'Review progress',
-      workspacePath: '/tmp/project',
-      modelProviderId: null,
-      schedule: { kind: 'daily', timezone: 'Asia/Shanghai', hour: 9, minute: 0 },
-      grant: { localAccessLevel: 'workspace_write', allowedToolIds: [] },
-      notifications: { onSuccess: true, onFailure: true, onAttention: true },
-      budget: { timeoutMs: 600_000 },
-      missedRunPolicy: 'run_latest',
-      overlapPolicy: 'skip',
-      enable: true,
-    },
-  }).proposal;
+  };
   const automations = {
     bootstrap() {}, list() {}, get() {}, create() {}, update() {}, listRuns() {}, getRun() {},
     runNow() {}, retryRun() {}, cancelRun() {}, setRuntimePaused() {},
@@ -76,17 +53,17 @@ test('proposal confirmation crosses the Automation IPC owner and creates exactly
   registration.register({ handle: (channel, handler) => handlers.set(channel, handler) });
   const request = {
     conversationId: 'conversation-1',
-    proposalId: proposal.proposalId,
-    fingerprint: proposal.fingerprint,
+    proposalId: 'proposal-through-ipc',
+    fingerprint: 'fp-1',
     action: 'confirm',
   };
   const first = await handlers.get('automations:proposal:act')({}, request);
   const replay = await handlers.get('automations:proposal:act')({}, request);
-  assert.equal(created.length, 1);
+  assert.equal(received.length, 2);
+  assert.deepEqual(received[0], request);
   assert.equal(first.proposal.status, 'created');
-  assert.equal(first.receipt.automationId, 'automation-through-ipc');
+  assert.equal(first.receipt.automationId, 'automation-through-rust-core');
   assert.equal(replay.replayed, true);
-  assert.deepEqual(replay.receipt, first.receipt);
 });
 
 test('Automation IPC rejects incomplete application ports', () => {

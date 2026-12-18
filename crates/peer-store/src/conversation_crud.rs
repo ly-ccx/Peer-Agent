@@ -1714,6 +1714,77 @@ impl ConversationStore {
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(next_usage))
     }
+
+    pub fn update_automation_create_context(
+        &self,
+        id: &str,
+        context: &Value,
+    ) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(None);
+        };
+        let mut row = selected.metadata;
+        if context.is_null() {
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("automationCreateContext");
+            }
+        } else {
+            row["automationCreateContext"] = context.clone();
+        }
+        row["updatedAt"] = json!(now_iso()?);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        self.write_change_event(&updated, "metadata-updated");
+        Ok(Some(updated))
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(None);
+        };
+        let mut row = selected.metadata;
+        let now = now_iso()?;
+        row["lastReadAt"] = json!(now);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        Ok(Some(updated))
+    }
 }
 
 #[cfg(test)]

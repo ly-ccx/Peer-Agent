@@ -1,4 +1,4 @@
-import { createLocalImageProvider } from '../host-runtime/index.mjs';
+import { createLocalImageProvider } from '../host-runtime/local-image-provider.mjs';
 import { decodeDesktopImage } from './local-image-decoder.mjs';
 
 export function createDesktopLocalImageProvider(options = {}) {

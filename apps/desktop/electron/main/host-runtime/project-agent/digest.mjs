@@ -4,9 +4,11 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { normalizeConcurrency } from './execution-scheduler.mjs';
-
 import { decideSurfacing } from '@peer-agent/protocol';
+
+function normalizeConcurrency(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 8 ? value : 4;
+}
 
 export const GLOBAL_LEVELS = Object.freeze(['quiet', 'low', 'standard', 'high']);
 export const BOT_LEVELS = Object.freeze(['inherit', 'quiet', 'low', 'standard', 'high', 'muted']);

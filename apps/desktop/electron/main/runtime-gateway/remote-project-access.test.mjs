@@ -4,7 +4,10 @@ import {mkdtempSync,mkdirSync,rmSync,readFileSync} from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {createConversationStore} from '@peer-agent/conversation-store';
-import {createBotDirectory,createBotLifecycle,createInputQueue,createRemoteReceiptStore} from '../host-runtime/index.mjs';
+import { createBotDirectory } from '../host-runtime/project-agent/bot-directory.mjs';
+import { createBotLifecycle } from '../host-runtime/project-agent/bot-lifecycle.mjs';
+import { createInputQueue } from '../host-runtime/project-agent/input-queue.mjs';
+import { createRemoteReceiptStore } from '../host-runtime/remote-receipt-store.mjs';
 import {createFixtureProjectRegistry as createProjectRegistry} from '../../../scripts/fixture-project-registry.mjs';
 import {createRemoteProjectAccess} from './remote-project-access.mjs';
 

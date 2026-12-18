@@ -147,6 +147,6 @@ Build the native CLI and credential helper with `cargo build --locked -p peer-cl
 
 On Linux x64, use `pnpm pack:linux` to build an unpacked Desktop app or `pnpm dist:linux` to build the AppImage and `.deb`. Packaging uses `fakeroot` and `dpkg`.
 
-See the guides for [MCP](docs/docs.html#mcp), [Skills](docs/docs.html#skill) and [Plugins](docs/docs.html#plugin). For embedding in a custom Node host, see the [Runtime SDK](packages/runtime-sdk/README.md).
+See the guides for [MCP](docs/docs.html#mcp), [Skills](docs/docs.html#skill) and [Plugins](docs/docs.html#plugin).
 
 Read [AGENTS.md](AGENTS.md) before contributing. Architecture decisions are maintained in [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge). Peer is licensed under the [MIT License](LICENSE).

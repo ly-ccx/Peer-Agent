@@ -772,6 +772,8 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
         | "NOT_FOUND"
         | "WORKSPACE_NOT_FOUND"
         | "ATTACHMENT_LIMIT"
+        | "ATTACHMENT_TOO_LARGE"
+        | "PATH_DENIED"
         | "INVALID_ATTACHMENT"
         | "INVALID_RESOURCE_FEEDBACK"
         | "INTERACTIVE_FEEDBACK_UNAVAILABLE" => code,
@@ -913,37 +915,20 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         .unwrap_or_default();
     let mut attachments = Vec::with_capacity(raw_attachments.len());
     for item in raw_attachments {
-        let missing_data_url = item
-            .get("dataUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_none_or(str::is_empty);
-        if missing_data_url
-            && let Some(digest) = item.get("draftBlobDigest").and_then(Value::as_str)
-        {
-            match host.drafts().read_blob_by_digest(workspace_id, digest) {
-                Ok(hydrated) => {
-                    if let Some(expected_id) = item.get("id").and_then(Value::as_str)
-                        && hydrated.get("id").and_then(Value::as_str) != Some(expected_id)
-                    {
-                        return Ok(json!({
-                            "ok": false,
-                            "code": "INVALID_ATTACHMENT",
-                            "message": "INVALID_ATTACHMENT",
-                        }));
-                    }
-                    attachments.push(hydrated);
-                }
-                Err(err) => {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": submit_input_error_code(err.code),
-                        "message": err.detail,
-                    }));
-                }
+        match crate::project_attachments_rpc::resolve_incoming_attachment(
+            ctx,
+            workspace_id,
+            Some(surface),
+            item,
+        ) {
+            Ok(hydrated) => attachments.push(hydrated),
+            Err(code) => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": submit_input_error_code(code),
+                    "message": code,
+                }));
             }
-        } else {
-            attachments.push(item);
         }
     }
 
@@ -1359,15 +1344,40 @@ pub async fn handle_decide_obligation(
         .and_then(Value::as_str)
         .unwrap_or("confirm");
     let svc = host.obligation_service();
+    let log_decide = |ok: bool, code: Option<&str>, result_opt: Option<&Value>| {
+        let legacy = result_opt
+            .and_then(|r| r.get("legacy"))
+            .filter(|v| v.is_object());
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "decide",
+                "workspaceId": workspace_id,
+                "grantId": grant_id,
+                "ok": ok,
+                "code": code,
+                "check": legacy.and_then(|l| l.get("check")),
+                "seal": legacy.and_then(|l| l.get("seal")),
+                "change": legacy.and_then(|l| l.get("change")),
+                "file": legacy.and_then(|l| l.get("file")),
+            }),
+        );
+    };
     let result = if decision == "revoke" {
         match svc.revoke_grant(workspace_id, grant_id) {
             Ok(res) => res,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                log_decide(false, Some(err.code), None);
+                return Ok(ok_fail(err.code));
+            }
         }
     } else {
         let confirmed = match svc.confirm_grant(workspace_id, Some(&parent_conv_id), grant_id) {
             Ok(c) => c,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                log_decide(false, Some(err.code), None);
+                return Ok(ok_fail(err.code));
+            }
         };
         let items = confirmed["grant"]["items"]
             .as_array()
@@ -1399,10 +1409,24 @@ pub async fn handle_decide_obligation(
                 .await
             {
                 Ok(resolved) => resolved,
-                Err(err) => return Ok(ok_fail(err.code)),
+                Err(err) => {
+                    log_decide(false, Some(err.code), None);
+                    return Ok(ok_fail(err.code));
+                }
             }
         }
     };
+
+    let ok = result["ok"] == true;
+    let err_code = if ok {
+        None
+    } else {
+        result["error"]
+            .as_str()
+            .or_else(|| result["code"].as_str())
+            .or(Some("failed"))
+    };
+    log_decide(ok, err_code, Some(&result));
 
     ctx.project_host.emit_obligation_grants(json!({
         "workspaceId": workspace_id,
@@ -1462,8 +1486,32 @@ pub async fn handle_request_claim_closure(
             .await
         {
             Ok(value) => value,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                crate::obligation_log::append_obligation_log(
+                    &ctx.config.data_home,
+                    &json!({
+                        "event": "request_claim_closure",
+                        "workspaceId": workspace_id,
+                        "claimId": claim_id,
+                        "ok": false,
+                        "code": err.code,
+                        "grantId": Value::Null,
+                    }),
+                );
+                return Ok(ok_fail(err.code));
+            }
         };
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "request_claim_closure",
+                "workspaceId": workspace_id,
+                "claimId": claim_id,
+                "ok": requested["ok"] == true,
+                "code": if requested["ok"] == true { Value::Null } else { requested.get("error").or_else(|| requested.get("code")).cloned().unwrap_or_else(|| json!("request_failed")) },
+                "grantId": requested.get("grantId").cloned().unwrap_or(Value::Null),
+            }),
+        );
         if requested["ok"] == true {
             ctx.project_host.emit_obligation_grants(json!({
                 "workspaceId": workspace_id,
@@ -1534,6 +1582,17 @@ pub async fn handle_request_claim_closure(
         Err(err) => return Ok(ok_fail(err.code)),
     };
 
+    crate::obligation_log::append_obligation_log(
+        &ctx.config.data_home,
+        &json!({
+            "event": "request_claim_closure",
+            "workspaceId": workspace_id,
+            "sessionId": session_id,
+            "ok": requested["ok"] == true,
+            "code": if requested["ok"] == true { Value::Null } else { requested.get("error").or_else(|| requested.get("code")).cloned().unwrap_or_else(|| json!("request_failed")) },
+            "grantId": requested.get("grantId").cloned().unwrap_or(Value::Null),
+        }),
+    );
     ctx.project_host.emit_obligation_grants(json!({
         "workspaceId": workspace_id,
         "grantId": requested["grantId"],

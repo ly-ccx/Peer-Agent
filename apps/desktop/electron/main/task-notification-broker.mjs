@@ -21,7 +21,7 @@ import {
   projectPlanToNotificationTask,
   DEFAULT_NOTIFICATION_SETTINGS,
 } from './task-notification-policy.mjs';
-import { isDelegatedWorkSession } from './host-runtime/index.mjs';
+import { isDelegatedWorkSession } from './host-runtime/project-agent/work-session-profile.mjs';
 import { createTaskNotificationReceiptStore } from './task-notification-receipt-store.mjs';
 
 /**

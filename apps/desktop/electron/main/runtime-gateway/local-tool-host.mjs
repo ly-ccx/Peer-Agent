@@ -1,5 +1,5 @@
-import { createNodeRuntimeHostAdapter } from '../host-runtime/providers.mjs';
-import { createRuntimeSdk } from '@peer-agent/runtime-sdk';
+import { createNodeRuntimeHostAdapter } from '../host-runtime/host-adapter.mjs';
+import { createRuntimeSdk } from './local-runtime-sdk.mjs';
 import { createCapabilityProviderRegistry } from './capability-provider-registry.mjs';
 import { createLocalAutomationProposalProvider } from './local-automation-proposal-provider.mjs';
 import { createDesktopLocalImageProvider } from './local-image-provider.mjs';

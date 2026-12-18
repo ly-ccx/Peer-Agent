@@ -3,10 +3,8 @@ import { AUTOMATION_TOOL_DEFINITIONS } from './automation-tool-definitions.mjs';
 import { GOAL_TOOL_DEFINITIONS } from './goal-tool-definitions.mjs';
 import { INTERACTION_TOOL_DEFINITIONS } from './interaction-tool-definitions.mjs';
 import { LEGACY_LOCAL_TOOL_DEFINITIONS } from './legacy-local-tool-definitions.mjs';
-import {
-  LOCAL_IMAGE_TOOL_DEFINITIONS,
-  LOCAL_GIT_TOOL_DEFINITIONS
-} from "../host-runtime/providers.mjs";
+import { LOCAL_IMAGE_TOOL_DEFINITIONS } from "../host-runtime/local-image-tools.mjs";
+import { LOCAL_GIT_TOOL_DEFINITIONS } from "../host-runtime/local-git-tools.mjs";
 import { createMcpToolDefinitionsFromRegistry } from './mcp-tool-definitions.mjs';
 import { createSkillToolDefinitionsFromStore } from './skill-tool-definitions.mjs';
 import { DELEGATION_TOOL_DEFINITIONS } from './delegation-tool-definitions.mjs';

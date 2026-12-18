@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type ChangeEvent, type KeyboardEvent, type RefObject } from 'react';
-import { createInputPredictionController, type PredictionInput, type PredictionView } from '@peer-agent/runtime-core';
+import { createInputPredictionController, type PredictionInput, type PredictionView } from '../state/inputPredictionController';
 import type { InputPredictionSurface } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { isImeKey } from '../state/compositionGuard';
