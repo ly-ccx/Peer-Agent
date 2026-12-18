@@ -26,6 +26,7 @@ mod group_chat;
 mod input_prediction_rpc;
 mod interactive_rpc;
 mod llm_coordinator;
+pub mod local_client;
 mod mcp_coordinator;
 mod model_routing_rpc;
 mod notifications_rpc;
@@ -62,12 +63,17 @@ pub use daemon::{
     DaemonDescriptor, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
     daemon_descriptor_path, read_daemon_descriptor, resolve_daemon_endpoint, serve_daemon,
 };
+pub use local_client::{
+    ConnectionState, DefaultReverseHostHandler, FilteredEventReceiver, HostNotificationEvent,
+    LocalCoreClient, LocalCoreClientConfig, LocalCoreError, LocalCoreEvent, OAuthPromptEvent,
+    ReverseHostFuture, ReverseHostHandler, TransportMode,
+};
 pub use project_matter::request_local_project_matter;
 pub use protocol::{
-    CODE_UNAUTHORIZED, ClientInfo, CoreCapabilitiesSummary, DEFAULT_REVERSE_TIMEOUT,
-    DaemonStatusResult, ExternalCapabilityManifest, InitializeParams, InitializeResult,
-    MAX_EXTERNAL_CAPABILITIES, MAX_FRAME_BYTES, PROTOCOL_VERSION, PingParams, PingResult, RpcError,
-    ServerInfo, ShutdownResult,
+    BundleIdentity, CODE_UNAUTHORIZED, ClientInfo, CoreCapabilitiesSummary,
+    DEFAULT_REVERSE_TIMEOUT, DaemonStatusResult, ExternalCapabilityManifest, InitializeParams,
+    InitializeResult, MAX_EXTERNAL_CAPABILITIES, MAX_FRAME_BYTES, PROTOCOL_VERSION, PingParams,
+    PingResult, RpcError, ServerInfo, ShutdownResult,
 };
 pub use server::{
     CoreEngine, CoreServerConfig, DaemonRuntimeMeta, RpcPeer, serve_connection, serve_io,
