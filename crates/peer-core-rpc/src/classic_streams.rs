@@ -99,11 +99,25 @@ struct StreamEntry {
     pending_permissions: HashMap<String, PendingPermission>,
 }
 
+#[derive(Debug, Clone)]
+struct CompactionEntry {
+    phase: &'static str,
+    stream_id: String,
+    percent: Option<f64>,
+    manual: bool,
+    started_at_ms: i64,
+    failed_at_ms: Option<i64>,
+    error_code: Option<String>,
+    message: Option<String>,
+    budget: Option<Value>,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     limits: StreamLimits,
     order: Vec<String>,
     streams: HashMap<String, StreamEntry>,
+    compactions: HashMap<String, CompactionEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -589,6 +603,107 @@ impl ClassicStreamRegistry {
                     }
                 }
             }
+        }
+    }
+
+    pub fn active_for_conversation(&self, conversation_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().ok()?;
+        inner.order.iter().rev().find_map(|id| {
+            let e = inner.streams.get(id)?;
+            (e.running && e.conversation_id == conversation_id)
+                .then(|| (e.stream_id.clone(), e.assistant_message_id.clone()))
+        })
+    }
+
+    pub fn begin_compaction(&self, conversation_id: &str, stream_id: &str, manual: bool) {
+        if conversation_id.is_empty() || stream_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.compactions.insert(
+                conversation_id.to_owned(),
+                CompactionEntry {
+                    phase: "running",
+                    stream_id: stream_id.to_owned(),
+                    percent: None,
+                    manual,
+                    started_at_ms: now_epoch_ms(),
+                    failed_at_ms: None,
+                    error_code: None,
+                    message: None,
+                    budget: None,
+                },
+            );
+        }
+    }
+
+    pub fn fail_compaction(
+        &self,
+        conversation_id: &str,
+        stream_id: &str,
+        error_code: &str,
+        message: &str,
+        budget: Option<Value>,
+    ) {
+        if conversation_id.is_empty() || stream_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.compactions.get_mut(conversation_id)
+            && entry.stream_id == stream_id
+        {
+            entry.phase = "failed";
+            entry.failed_at_ms = Some(now_epoch_ms());
+            entry.error_code = Some(error_code.to_owned());
+            entry.message = Some(message.to_owned());
+            entry.budget = budget;
+        }
+    }
+
+    pub fn end_compaction(&self, conversation_id: &str, stream_id: Option<&str>) {
+        if conversation_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            let should_remove = inner.compactions.get(conversation_id).is_some_and(|entry| {
+                stream_id.is_none_or(|sid| sid.is_empty() || entry.stream_id == sid)
+            });
+            if should_remove {
+                inner.compactions.remove(conversation_id);
+            }
+        }
+    }
+
+    pub fn get_compaction(&self, conversation_id: &str) -> Value {
+        if conversation_id.is_empty() {
+            return Value::Null;
+        }
+        let Ok(inner) = self.inner.lock() else {
+            return Value::Null;
+        };
+        let Some(entry) = inner.compactions.get(conversation_id) else {
+            return Value::Null;
+        };
+        if entry.phase == "failed" {
+            json!({
+                "compacting": false,
+                "phase": "failed",
+                "streamId": entry.stream_id,
+                "manual": entry.manual,
+                "startedAt": entry.started_at_ms,
+                "errorCode": entry.error_code,
+                "message": entry.message,
+                "failedAt": entry.failed_at_ms,
+                "budget": entry.budget.clone().unwrap_or(Value::Null),
+            })
+        } else {
+            json!({
+                "compacting": true,
+                "streamId": entry.stream_id,
+                "percent": entry.percent,
+                "manual": entry.manual,
+                "startedAt": entry.started_at_ms,
+            })
         }
     }
 

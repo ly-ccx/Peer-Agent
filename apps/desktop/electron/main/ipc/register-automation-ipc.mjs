@@ -7,7 +7,16 @@ function owner(name, register) {
   return Object.freeze({ owner: name, register });
 }
 
-export function createAutomationIpcRegistrations({ automations, proposals } = {}) {
+export function createAutomationIpcRegistrations({ automations, proposals, bridge } = {}) {
+  if (bridge) {
+    automations ||= {
+      bootstrap: bridge.routineBootstrap, list: bridge.routineList, get: bridge.routineGet,
+      create: bridge.routineCreate, update: bridge.routineUpdate, listRuns: bridge.routineListRuns,
+      getRun: bridge.routineGetRun, runNow: bridge.routineRunNow, retryRun: bridge.routineRetryRun,
+      cancelRun: bridge.routineCancelRun, setRuntimePaused: bridge.routineSetPaused,
+    };
+    proposals ||= { propose: bridge.routineProposalPropose, act: bridge.routineProposalAct };
+  }
   const api = Object.freeze({
     bootstrap: required(automations?.bootstrap, 'automations.bootstrap'),
     list: required(automations?.list, 'automations.list'),

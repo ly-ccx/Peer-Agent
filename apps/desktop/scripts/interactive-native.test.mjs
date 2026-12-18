@@ -33,7 +33,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
     import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveBridgeApplication}from${JSON.stringify(href('scripts/native-cli/interactive-result-test-fixture.mjs'))};
-    import{createBotProfileStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs'))};
+    import{createFixtureBotProfileStore as createBotProfileStore}from${JSON.stringify(href('apps/desktop/scripts/fixture-data-seeder.mjs'))};
     import{createPeerCoreClient}from${JSON.stringify(href('apps/desktop/electron/main/peer-core-client.mjs'))};
     import{createClassicCoreBridge}from${JSON.stringify(href('apps/desktop/electron/main/classic-core-bridge.mjs'))};
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};

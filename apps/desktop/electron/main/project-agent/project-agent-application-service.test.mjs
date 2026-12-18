@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { createInputQueue } from '../host-runtime/project-agent/input-queue.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 
 const METHODS = [
@@ -289,25 +288,14 @@ test('Core receives runtime binding patches, explicit clears and single-input ov
   service.dispose();
 });
 
-test('compatibility queue creates a private input log', { skip: process.platform === 'win32' }, t => {
-  const rootDir = mkdtempSync(path.join(os.tmpdir(), 'peer-private-queue-'));
-  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
-  createInputQueue({ rootDir }).submitInput({ workspaceId: 'ws', inputId: 'i', surface: 'desktop', text: 'Hello' });
-  assert.equal(statSync(path.join(rootDir, 'ws', 'input-queue.jsonl')).mode & 0o777, 0o600);
-});
-
-test('compatibility feedback enters the Core first-input lock with its original input ID and no JS queue write', async t => {
-  const rootDir = mkdtempSync(path.join(os.tmpdir(), 'peer-runtime-feedback-'));
-  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+test('compatibility feedback enters the Core first-input lock with its original input ID and no JS queue write', async () => {
   const calls = [];
-  const queue = () => createInputQueue({ rootDir, resolveConversationId: () => 'parent' });
   const service = () => createProjectAgentApplicationService({
     enabled: () => true, resolveConversationId: () => 'parent',
     classicCoreBridge: {
       isAvailable: () => true, isProjectBotHostActive: () => true,
       projectBotSubmitInput: async request => {
         calls.push(request);
-        assert.equal(queue().findSubmission(request.workspaceId, request.inputId), null);
         return request.runtimeOverride.kind === 'codex' ? { ok: true } : { ok: false, code: 'CONVERSATION_RUNTIME_LOCKED' };
       },
     },

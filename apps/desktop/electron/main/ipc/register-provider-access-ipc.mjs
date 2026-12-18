@@ -7,7 +7,17 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createProviderAccessIpcRegistrations({ providers } = {}) {
+export function createProviderAccessIpcRegistrations({ providers, bridge } = {}) {
+  if (!providers && bridge) {
+    providers = {
+      quota: (id, force = false) => bridge.fetchLlmAccountUsage(id, Boolean(force)),
+      startOAuth: bridge.startLlmOAuth, openPendingOAuth: bridge.openPendingLlmOAuth,
+      cancelOAuth: bridge.cancelLlmOAuth,
+      listModels: (id, force = false) => bridge.listLlmModels(id, Boolean(force)),
+      fetchModels: bridge.fetchLlmModels,
+      dispose: () => { void bridge.cancelLlmOAuth().catch(() => {}); },
+    };
+  }
   const ports = {
     quota: assertFunction(providers?.quota, 'providers.quota'),
     startOAuth: assertFunction(providers?.startOAuth, 'providers.startOAuth'),

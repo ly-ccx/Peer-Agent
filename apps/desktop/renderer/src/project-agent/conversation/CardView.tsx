@@ -3,7 +3,7 @@ import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
-import type { GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
+import type { GoalPlan, GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useContext, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -24,7 +24,6 @@ import { ApprovalCardFooter, allowOnceLabel, singleApprovalScope } from './Appro
 import { approvalPresentation } from './approvalPresentation';
 import { ApprovalReceipt } from './ApprovalReceipt';
 import type { BotWorkIndex } from '../state/botWorkState';
-import { useResourceRead } from '../../ui/resources/useResourceState';
 import { useTaskReport } from '../state/useTaskReport';
 
 /**
@@ -146,16 +145,11 @@ function CardItem({
   const session = planReport.detail ?? listedSession;
   const workingPlan = session?.workingPlan;
   const planId = previewPlan && session?.planId;
-  const planRead = useResourceRead(planId ? JSON.stringify([workspaceId, sessionId, planId, session.sourceRevision]) : null,
-    async () => {
-      if (!planId) return null;
-      const plan = await clientApi.goalPlansGet({ planId });
-      return plan?.planId === planId && plan.conversationId === sessionId ? plan : null;
-    }, Boolean(planId && !resolved));
-  const plan = planRead.value;
+  const rawTaskPlan = (session as { taskPlan?: GoalPlan } | undefined)?.taskPlan;
+  const plan = planId && !resolved && rawTaskPlan?.planId === planId && rawTaskPlan.conversationId === sessionId ? rawTaskPlan : null;
   const zh = i18n.locale.startsWith('zh');
   const summary = planApproval ? card.content.trim() : '';
-  const planTitle = plan?.title.trim() || session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
+  const planTitle = plan?.title?.trim() || session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
   const planLabel = i18n.t('projectAgent.chat.planApprovalPending');
   const goal = plan?.goal || workingPlan?.summary || session?.summary;
   const steps = plan?.tasks?.map(task => ({ title: task.title }))

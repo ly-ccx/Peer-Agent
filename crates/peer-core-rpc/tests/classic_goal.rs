@@ -8,15 +8,7 @@ use peer_runtime::{
 };
 use peer_store::{ConversationStore, NewConversation};
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
@@ -250,18 +242,6 @@ fn extract_last_evidence_ref(req_body: &Value) -> String {
         }
     }
     panic!("no evidenceRef found in tool messages: {req_body}");
-}
-
-fn extract_system_and_user_text(req_body: &Value) -> String {
-    req_body["messages"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m["content"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
 }
 
 fn make_test_loader(endpoint: String) -> peer_core_rpc::ModelLoader {
@@ -527,15 +507,10 @@ async fn classic_chat_send_goal_mode_promotes_intake_and_emits_plan_changed() {
         .drain_until(|ev| ev["method"] == "chat:stream:done")
         .await;
 
-    let plan_changed = events
-        .iter()
-        .find(|ev| {
-            ev["method"] == "goalPlans:changed"
-                && ev["params"]["changeKind"] == "goal-accepted"
-                && ev["params"]["planId"] == "plan-intake-rpc-1"
-        })
-        .expect("goalPlans:changed goal-accepted notification");
-    assert_eq!(plan_changed["params"]["conversationId"], conv_id);
+    assert!(
+        !events.iter().any(|ev| ev["method"] == "goalPlans:changed"),
+        "retired goalPlans:changed must not be emitted"
+    );
 
     let saved: Value = serde_json::from_slice(
         &std::fs::read(home.path().join("goal-plans/plan-intake-rpc-1.json")).unwrap(),
@@ -553,7 +528,7 @@ async fn classic_chat_send_goal_mode_promotes_intake_and_emits_plan_changed() {
 }
 
 #[tokio::test]
-async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
+async fn classic_goal_start_worktree_handoff_verifier_without_reverse_host_goal_callbacks() {
     let home = TempDir::new().unwrap();
     let origin = TempDir::new().unwrap();
     let worktree = TempDir::new().unwrap();
@@ -562,13 +537,20 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
 
     let now = peer_runtime::capability::now();
     let plan_id = "plan-worktree-visual-1";
+    let wt_str = worktree.path().to_str().unwrap().to_owned();
+    let origin_str = origin.path().to_str().unwrap().to_owned();
     let plan = json!({
         "planId": plan_id,
         "conversationId": conv_id,
         "originWorkspacePath": origin.path(),
         "targetWorkspacePath": origin.path(),
-        "title": "Worktree Visual Feature",
-        "goal": "Create output.txt in worktree and pass visual review",
+        "deliveryBinding": {
+            "executionIsolation": "worktree",
+            "worktreePath": wt_str,
+            "targetWorkspacePath": origin_str,
+        },
+        "title": "Worktree Feature",
+        "goal": "Create output.txt in worktree and pass text verifier",
         "tasks": [{
             "taskId": "task-1",
             "title": "Write output.txt",
@@ -590,23 +572,18 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
     });
     seed_plan(home.path(), &plan);
 
-    let repair_saw_visual_defect = Arc::new(AtomicUsize::new(0));
-    let defect_seen_flag = Arc::clone(&repair_saw_visual_defect);
     let plan_id_owned = plan_id.to_owned();
 
     let (endpoint, _bodies, server_task) = spawn_dynamic_mock_openai_sse(move |step, body| {
         let body = body.clone();
         let pid = plan_id_owned.clone();
-        let defect_flag = Arc::clone(&defect_seen_flag);
         Box::pin(async move {
             match step {
-                // Tick 1 (Orient): write v1 in worktree
                 0 => sse_tool_call_response(
                     "call-tick1-write",
                     "write_file",
-                    &json!({ "path": "output.txt", "content": "v1 draft\n" }).to_string(),
+                    &json!({ "path": "output.txt", "content": "v1 final\n" }).to_string(),
                 ),
-                // Tick 1: mark task completed with real write evidence
                 1 => {
                     let ev_ref = extract_last_evidence_ref(&body);
                     sse_tool_call_response(
@@ -617,81 +594,17 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
                             "taskId": "task-1",
                             "status": "completed",
                             "evidenceRefs": [ev_ref],
-                            "result": "Wrote output.txt v1",
+                            "result": "Wrote output.txt",
                         })
                         .to_string(),
                     )
                 }
-                // Tick 1: text reply
-                2 => sse_text_response("Completed v1 deliverable."),
-                // Text Verifier 1: read_file to acquire scoped verifier evidence
+                2 => sse_text_response("Completed deliverable."),
                 3 => sse_tool_call_response(
                     "call-ver1-read",
                     "read_file",
                     &json!({ "path": "output.txt" }).to_string(),
                 ),
-                // Text Verifier 1: pass
-                4 => {
-                    let ev_ref = extract_last_evidence_ref(&body);
-                    sse_text_response(
-                        &json!({
-                            "passed": true,
-                            "failedCriteria": [],
-                            "missingEvidence": [],
-                            "risks": [],
-                            "evidenceRefs": [ev_ref],
-                            "summary": "Text verifier 1 passed.",
-                            "recommendedNextAction": "complete",
-                        })
-                        .to_string(),
-                    )
-                }
-                // After Text Verifier 1 passes, host visual review fails -> Tick 2 (Repair)!
-                5 => {
-                    let full_prompt = extract_system_and_user_text(&body);
-                    if full_prompt.contains("Header overlaps navbar")
-                        || full_prompt.contains("Visual verification failed")
-                    {
-                        defect_flag.fetch_add(1, Ordering::SeqCst);
-                    }
-                    sse_tool_call_response(
-                        "call-tick2-read",
-                        "read_file",
-                        &json!({ "path": "output.txt" }).to_string(),
-                    )
-                }
-                // Tick 2: overwrite existing output.txt now that snapshot is read
-                6 => sse_tool_call_response(
-                    "call-tick2-write",
-                    "write_file",
-                    &json!({ "path": "output.txt", "content": "v2 fixed\n", "allow_overwrite": true })
-                        .to_string(),
-                ),
-                // Tick 2: update task evidence with new write evidence
-                7 => {
-                    let ev_ref = extract_last_evidence_ref(&body);
-                    sse_tool_call_response(
-                        "call-tick2-update",
-                        "goal_update_task",
-                        &json!({
-                            "planId": pid,
-                            "taskId": "task-1",
-                            "status": "completed",
-                            "evidenceRefs": [ev_ref],
-                            "result": "Fixed layout and updated output.txt v2",
-                        })
-                        .to_string(),
-                    )
-                }
-                // Tick 2: text reply
-                8 => sse_text_response("Fixed visual defect in v2."),
-                // Text Verifier 2: read_file to inspect fixed output.txt
-                9 => sse_tool_call_response(
-                    "call-ver2-read",
-                    "read_file",
-                    &json!({ "path": "output.txt" }).to_string(),
-                ),
-                // Text Verifier 2: pass
                 _ => {
                     let ev_ref = extract_last_evidence_ref(&body);
                     sse_text_response(
@@ -701,7 +614,7 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
                             "missingEvidence": [],
                             "risks": [],
                             "evidenceRefs": [ev_ref],
-                            "summary": "Text verifier 2 passed.",
+                            "summary": "Text verifier passed.",
                             "recommendedNextAction": "complete",
                         })
                         .to_string(),
@@ -716,12 +629,7 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
     let mut id = 0;
     init_client(&mut client, &mut id).await;
 
-    let mut prep_calls = 0usize;
-    let mut visual_calls = 0usize;
-    let plan_file = home.path().join(format!("goal-plans/{plan_id}.json"));
-    let wt_str = worktree.path().to_str().unwrap().to_owned();
-    let origin_str = origin.path().to_str().unwrap().to_owned();
-
+    let mut unexpected_host_calls = 0usize;
     id += 1;
     let start_reply = client
         .call_with_host(
@@ -731,66 +639,21 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
                 "planId": plan_id,
                 "options": { "awaitIdle": true },
             }),
-            |method, params| match method {
-                "host.goal.prepareWorkspace" => {
-                    prep_calls += 1;
-                    assert_eq!(params["planId"], plan_id);
-                    let mut p: Value =
-                        serde_json::from_slice(&std::fs::read(&plan_file).unwrap()).unwrap();
-                    p["deliveryBinding"] = json!({
-                        "executionIsolation": "worktree",
-                        "worktreePath": wt_str,
-                        "targetWorkspacePath": origin_str,
-                    });
-                    std::fs::write(&plan_file, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
-                    Ok(json!({ "workspacePath": wt_str }))
-                }
-                "host.goal.runVisualVerification" => {
-                    visual_calls += 1;
-                    let canonical_wt = std::fs::canonicalize(&wt_str).unwrap();
-                    assert_eq!(
-                        std::fs::canonicalize(params["workspacePath"].as_str().unwrap()).unwrap(),
-                        canonical_wt
-                    );
-                    if visual_calls == 1 {
-                        Ok(json!({
-                            "required": true,
-                            "passed": false,
-                            "report": {
-                                "passed": false,
-                                "summary": "Visual check detected overlap",
-                                "findings": [{ "summary": "Header overlaps navbar" }],
-                                "evidenceRefs": ["desktop-preview://shot-1"],
-                            }
-                        }))
-                    } else {
-                        Ok(json!({
-                            "required": true,
-                            "passed": true,
-                            "report": {
-                                "passed": true,
-                                "summary": "Visual verification passed",
-                                "evidenceRefs": ["desktop-preview://shot-2"],
-                            }
-                        }))
-                    }
-                }
-                other => Err((-32601, format!("Unexpected host method: {other}"))),
+            |method, _params| {
+                unexpected_host_calls += 1;
+                Err((-32601, format!("Unexpected host method: {method}")))
             },
         )
         .await;
 
-    assert_eq!(prep_calls, 1);
-    assert_eq!(visual_calls, 2);
-    assert_eq!(repair_saw_visual_defect.load(Ordering::SeqCst), 1);
+    assert_eq!(unexpected_host_calls, 0);
 
     let res = &start_reply["result"];
     assert_eq!(res["planStatus"], "completed");
     assert_eq!(res["runner"]["status"], "completed");
-    assert_eq!(res["runner"]["visualVerification"]["passed"], true);
     assert_eq!(
         std::fs::read_to_string(worktree.path().join("output.txt")).unwrap(),
-        "v2 fixed\n"
+        "v1 final\n"
     );
     assert!(!origin.path().join("output.txt").exists());
 
@@ -810,10 +673,6 @@ async fn classic_goal_start_worktree_handoff_verifier_and_visual_repair_loop() {
             && ev["params"]["assistantMessageId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
-    }));
-    assert!(events.iter().any(|ev| {
-        ev["method"] == "goalRunner:changed"
-            && ev["params"]["type"] == "goalRunner:visualRepairStarted"
     }));
     assert!(events.iter().any(|ev| {
         ev["method"] == "goalRunner:changed" && ev["params"]["type"] == "goalRunner:completed"

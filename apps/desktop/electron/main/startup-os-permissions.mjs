@@ -298,3 +298,25 @@ export async function openFullDiskAccessSettings(options = {}) {
   }
   return { ok: false, error: lastErr?.message || 'open_settings_failed' };
 }
+
+/** Build full startup OS permissions payload including resolved macOS FDA drag icon. */
+export async function buildStartupOsPermissionsPayload({
+  platform = process.platform, app, execPath = process.execPath, resourcesPath = process.resourcesPath,
+  resolveDragTarget, resolveDragIconDataUrl,
+}) {
+  try {
+    const snapshot = buildStartupOsPermissions({
+      platform, includeDragTarget: true, appGetPath: (n) => app.getPath(n), execPath, resourcesPath,
+    });
+    const dragTarget = snapshot.dragTarget || resolveDragTarget();
+    const iconDataUrl = dragTarget?.ok && dragTarget.appPath ? await resolveDragIconDataUrl(dragTarget.appPath) : null;
+    return {
+      ...snapshot,
+      dragTarget: dragTarget?.ok
+        ? { ok: true, appPath: dragTarget.appPath, displayName: dragTarget.displayName, kind: dragTarget.kind, isPackagedApp: dragTarget.isPackagedApp, iconDataUrl }
+        : { ok: false, error: dragTarget?.error || 'app_path_not_found' },
+    };
+  } catch (error) {
+    return { ok: false, blocked: true, checks: [], required: [], error: error?.message || 'startup_permissions_failed' };
+  }
+}

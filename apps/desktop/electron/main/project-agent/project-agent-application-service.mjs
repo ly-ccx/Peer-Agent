@@ -1,10 +1,8 @@
 import { validProjectionRequest, projectionError } from './projection-rpc.mjs';
-import { globalConciergeSteps, globalCreationCards } from './global-concierge-presentation.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { encodeResourceFeedbackTransport, projectBotRecoveryStatus, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
 import { parseCoordinationDecision, parseCoordinationLogQuery } from './coordination-requests.mjs';
-import { evidenceRefAllowed, presentEvidence } from './evidence-presenter.mjs';
 
 function isExistingDirectory(candidate) {
   try {
@@ -533,23 +531,7 @@ export function createProjectAgentApplicationService({
     }
     return classicCoreBridge.projectBotReadConversation(payload).then(page => {
       const recoveryAttention = classicCoreBridge.needsProjectBotRecoveryAttention?.(payload.workspaceId) === true;
-      const conciergeSteps = page.ok && payload.processFor && getBotProfile?.(payload.workspaceId)?.kind === 'global'
-        ? globalConciergeSteps(page.messages, payload.processFor) : undefined;
-      page = { ...page, recoveryAttention, ...(conciergeSteps ? { conciergeSteps } : {}) };
-      if (Array.isArray(page.messages)) {
-        page.messages = page.messages.map(message => {
-          if (!Array.isArray(message?.attachments)) return message;
-          let changed = false;
-          const attachments = message.attachments.map(item => {
-            if (item?.kind !== 'image' || typeof item.blobDigest !== 'string' || !/^[a-f0-9]{64}$/.test(item.blobDigest)
-              || (item.dataUrl === undefined && item.filePath === undefined)) return item;
-            const { dataUrl: _body, filePath: _path, ...reference } = item;
-            changed = true;
-            return reference;
-          });
-          return changed ? { ...message, attachments } : message;
-        });
-      }
+      page = { ...page, recoveryAttention };
       const status = readRecovery(payload.workspaceId);
       const recovery = status?.status === 'failed' ? projectBotRecoveryStatus(status.error, status.phase)
         : !page?.ok && page?.code?.startsWith('coordination_') ? projectBotRecoveryStatus(page.code) : null;
@@ -688,13 +670,7 @@ export function createProjectAgentApplicationService({
   function listApprovals(payload = {}) {
     if (!open()) return disabled();
     if (!coreAvailable()) return { ok: false, code: 'HOST_OFFLINE' };
-    const read = classicCoreBridge.projectBotListApprovals(payload);
-    if (payload.directTurn !== true) return read;
-    const profile = getBotProfile?.(payload.workspaceId);
-    if (profile?.kind !== 'global' || profile.agentConversationId !== payload.conversationId) return read;
-    return read.then(result => result?.ok
-      ? { ...result, directCards: globalCreationCards(result.directCards, [], payload.workspaceId, payload.conversationId) }
-      : result);
+    return classicCoreBridge.projectBotListApprovals(payload);
   }
 
   async function decideApproval(payload = {}, sender) {
@@ -792,48 +768,10 @@ export function createProjectAgentApplicationService({
     return promise;
   }
 
-  function readEvidenceLocal(payload = {}) {
-    if (Array.isArray(payload.evidenceRefs)) {
-      if (payload.evidenceRef !== undefined || payload.evidenceRefs.length > 100
-        || !payload.evidenceRefs.every(evidenceRefAllowed)) return { ok: false, code: 'INVALID_REF' };
-      const refs = [...new Set(payload.evidenceRefs.map(ref => ref.trim()))];
-      try {
-        return {
-          ok: true,
-          items: refs.map(evidenceRef => readEvidenceBody?.(evidenceRef, {
-            metadataOnly: true,
-            ...(payload.context !== undefined ? { context: payload.context } : {}),
-          })?.source ?? { evidenceRef }),
-        };
-      } catch {
-        return { ok: false, code: 'READ_FAILED' };
-      }
-    }
-    const evidenceRef = typeof payload?.evidenceRef === 'string' ? payload.evidenceRef.trim() : '';
-    if (!evidenceRefAllowed(evidenceRef)) return { ok: false, code: 'INVALID_REF' };
-    if (typeof readEvidenceBody !== 'function') return { ok: false, evidenceRef, availability: 'unavailable', code: 'READ_FAILED' };
-    try {
-      const body = readEvidenceBody(evidenceRef, payload.context !== undefined ? { context: payload.context } : undefined);
-      if (!body) return { ok: false, evidenceRef, availability: 'not_found', code: 'NOT_FOUND' };
-      return {
-        ...presentEvidence({ ...body, evidenceRef }),
-        ...(payload.context !== undefined ? {
-          deliveryStatus: body.deliveryStatus ?? 'unavailable',
-          ...(body.deliveries ? { deliveries: body.deliveries } : {}),
-          ...(body.code ? { code: body.code } : {}),
-        } : {}),
-      };
-    } catch {
-      return { ok: false, evidenceRef, availability: 'unavailable', code: 'READ_FAILED' };
-    }
-  }
-
   function readEvidence(payload = {}) {
     if (!open()) return disabled();
-    if (!coreAvailable()) return readEvidenceLocal(payload);
-    return classicCoreBridge
-      .projectBotReadEvidence(payload)
-      .then(res => (res?.code === 'INTERACTIVE_EVIDENCE_HOST_REQUIRED' ? readEvidenceLocal(payload) : res));
+    if (!coreAvailable()) return unavailable();
+    return classicCoreBridge.projectBotReadEvidence(payload);
   }
 
   async function takeoverHost(payload = {}) {

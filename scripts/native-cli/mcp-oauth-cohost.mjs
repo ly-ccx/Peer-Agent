@@ -1,6 +1,6 @@
 // Isolated interoperability peer, never part of the native product process tree.
 // Exercises cross-process lock fencing & stale-slot detection against peer-native
-// without importing retired Desktop JS MCP or `@peer-agent/credential-helper`.
+// without importing retired Desktop JS MCP or legacy JS credential helper packages.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';

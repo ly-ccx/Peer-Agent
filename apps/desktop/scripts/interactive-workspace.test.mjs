@@ -90,17 +90,12 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
     import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES,createInteractiveBridgeApplication}from${JSON.stringify(href('scripts/native-cli/interactive-result-test-fixture.mjs'))};
-    import{createBotProfileStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs'))};
+    import{createFixtureBotProfileStore as createBotProfileStore,createFixtureInputDraftStore as createProjectInputDraftStore,createFixtureInputQueue as createInputQueue,createFixtureConversationStore as createConversationStore,createFixtureEvidenceDeliveryProjection as createEvidenceDeliveryProjection,createFixtureEvidenceReader as createEvidenceReader}from${JSON.stringify(href('apps/desktop/scripts/fixture-data-seeder.mjs'))};
     import{createPeerCoreClient}from${JSON.stringify(href('apps/desktop/electron/main/peer-core-client.mjs'))};
     import{createClassicCoreBridge}from${JSON.stringify(href('apps/desktop/electron/main/classic-core-bridge.mjs'))};
     import{readFileSync,writeFileSync as fsWriteFileSync}from'node:fs';
-    import{createProjectInputDraftStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-draft-store.mjs'))};
-    import{createInputQueue}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-queue.mjs'))};
-    import{createConversationStore}from${JSON.stringify(href('packages/conversation-store/src/index.mjs'))};
     import{createResourceFeedbackPreparation}from${JSON.stringify(href('apps/desktop/electron/main/resource-feedback-preparation.mjs'))};
     import{createResourceFeedbackIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-feedback-ipc.mjs'))};
-    import{createEvidenceDeliveryProjection}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-deliveries.mjs'))};
-    import{createEvidenceReader}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-reader.mjs'))};
     import{createProjectAgentApplicationService}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/project-agent-application-service.mjs'))};
     import assert from "node:assert/strict";
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};
@@ -199,8 +194,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
     ipc.handle('bootstrap:get',()=>{const rows=conversations.getPersistedConversationHistory(owner.conversationId).messages;return {fixture:{
       owner:{...owner,path:'/isolated-project'},evidenceRef:rows.find(row=>row.id===composed.id).meta.evidenceRefs[0],
       textReply:rows.find(row=>row.id===textOnly.id),governanceCards}};});
-    const readEvidence=createEvidenceReader({resolveScopedRecord:publications.resolveEvidence,findRecords,projectDeliveries:createEvidenceDeliveryProjection(evidenceFacts),readMessages:()=>[],readArtifact:()=>{throw Error('unexpected artifact body read')}});
-    const projectApplication=createProjectAgentApplicationService({enabled:()=>true,readEvidenceBody:readEvidence});
+    const readEvidence=createEvidenceReader({resolveScopedRecord:publications.resolveEvidence,findRecords,projectDeliveries:createEvidenceDeliveryProjection(evidenceFacts)});
+    const projectApplication=createProjectAgentApplicationService({enabled:()=>true,classicCoreBridge:{isAvailable:()=>true,projectBotReadEvidence:readEvidence}});
     ipc.handle('project-agent:read-evidence',(_event,request)=>projectApplication.readEvidence(request));
     ipc.handle('resource-edit:list',()=>({ok:true,drafts:[],operations:[],staleCount:0}));
     globalThis.workspaceFixture={snapshot:(reference=receipt.reference)=>stateStore.read(reference,()=>true),

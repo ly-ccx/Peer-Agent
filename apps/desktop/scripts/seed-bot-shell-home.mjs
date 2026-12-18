@@ -5,8 +5,10 @@ import { mkdirSync, existsSync, readdirSync, readFileSync, writeFileSync, realpa
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotLifecycle } from '../electron/main/host-runtime/project-agent/bot-lifecycle.mjs';
+import {
+  createFixtureConversationStore as createConversationStore,
+  createFixtureBotLifecycle as createBotLifecycle,
+} from './fixture-data-seeder.mjs';
 import { createFixtureProjectRegistry as createProjectRegistry } from './fixture-project-registry.mjs';
 
 export const RC_SCALE = Object.freeze({ bots: 200, messages: 10_000, inboxEvents: 100_000, memories: 10_000 });

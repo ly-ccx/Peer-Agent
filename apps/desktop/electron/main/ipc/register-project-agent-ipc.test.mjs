@@ -204,13 +204,22 @@ test('Git status and botGit IPC channels forward payloads cleanly to Rust Core b
 });
 
 test('证据正文只经 read-evidence 通道从 main 读出', async () => {
-  const text = `${'命令输出\n'.repeat(400)}结尾`;
+  const calls = [];
   const service = createProjectAgentApplicationService({
     enabled: () => true,
-    directory: { list: () => [], search: () => [] },
-    readEvidenceBody(evidenceRef) {
-      if (evidenceRef === 'ev-1') return { evidenceRef, kind: 'command', text };
-      return { evidenceRef, kind: 'command', text: 'npm test' };
+    classicCoreBridge: {
+      isAvailable: () => true,
+      projectBotReadEvidence(payload) {
+        calls.push(payload);
+        if (payload.evidenceRef === '../secret') return { ok: false, code: 'INVALID_REF' };
+        return {
+          ok: true,
+          kind: 'command',
+          evidenceRef: payload.evidenceRef,
+          summary: payload.evidenceRef === 'ev-1' ? 'x'.repeat(2000) : 'npm test',
+          truncated: payload.evidenceRef === 'ev-1',
+        };
+      },
     },
     broadcast() {},
   });
@@ -227,7 +236,6 @@ test('证据正文只经 read-evidence 通道从 main 读出', async () => {
   assert.equal(opened.evidenceRef, 'ev-1');
   assert.equal(opened.truncated, true);
   assert.equal(Array.from(opened.summary).length, 2000);
-  assert.equal(opened.summary.includes('结尾'), false);
   const escaped = await handlers.get('project-agent:read-evidence')({}, { evidenceRef: '../secret' });
   assert.equal(escaped.ok, false);
   assert.equal(escaped.code, 'INVALID_REF');
@@ -237,6 +245,7 @@ test('证据正文只经 read-evidence 通道从 main 读出', async () => {
   const stdout = await handlers.get('project-agent:read-evidence')({}, { evidenceRef: 'local-shell-artifact://task/stdout' });
   assert.equal(stdout.ok, true);
   assert.equal(stdout.evidenceRef, 'local-shell-artifact://task/stdout');
+  assert.equal(calls.length, 4);
 });
 
 test('coordination IPC validates scope, pagination and action unions before forwarding to Core', async () => {

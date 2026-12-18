@@ -138,10 +138,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   initialSettings: readInitialSettings(),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (partial) => ipcRenderer.invoke('settings:update', partial),
-  // Remote access (ADR 75 M1). Each returns { ok, status } or { ok:false, error }.
-  getRemoteAccess: () => ipcRenderer.invoke('remote-access:status'),
-  updateRemoteAccess: (patch) => ipcRenderer.invoke('remote-access:update', patch),
-  applyRemoteAccess: () => ipcRenderer.invoke('remote-access:apply'),
   onAppearanceChanged: (listener) => {
     const handler = (_event, appearance) => listener(appearance);
     ipcRenderer.on('appearance:changed', handler);
@@ -179,7 +175,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   setLocale: (locale) => ipcRenderer.invoke('locale:set', { locale }),
   approveLocalAction: (toolCallId, options) => ipcRenderer.invoke('permission:approve', { toolCallId, ...(options || {}) }),
   denyLocalAction: (toolCallId) => ipcRenderer.invoke('permission:deny', { toolCallId }),
-  executeClientToolCall: (call, grant) => ipcRenderer.invoke('client-tool:execute', { call, grant }),
   openPath: (absPath, workspaceRoot, options) =>
     ipcRenderer.invoke('shell:open-path', { absPath, workspaceRoot, ...(options || {}) }),
   listEditors: () => ipcRenderer.invoke('shell:editors:list'),
@@ -255,11 +250,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   /** 关闭 FDA 拖拽浮窗（设置下方的 always-on-top LOGO 条）。 */
   hideFdaDragFloat: () => ipcRenderer.sendSync('browser:hide-fda-drag-float-sync'),
   setFdaDragFloatDragging: (dragging) => ipcRenderer.send('browser:fda-drag-float-dragging', { dragging: Boolean(dragging) }),
-  listShellTasks: () => ipcRenderer.invoke('shell:tasks:list'),
-  stopActiveShellTask: () => ipcRenderer.invoke('shell:tasks:stop-active'),
-  stopShellTask: (taskId) => ipcRenderer.invoke('shell:tasks:stop', { taskId }),
-  listShellPermissionRules: () => ipcRenderer.invoke('shell:permissions:list'),
-  addShellPermissionRule: (rule) => ipcRenderer.invoke('shell:permissions:add', rule),
   listSkillInstallTargets: () => ipcRenderer.invoke('skills:list-install-targets'),
   listSkills: (workspacePaths) => ipcRenderer.invoke('skills:list', { workspacePaths }),
   saveSkillFromPrompt: (request) => ipcRenderer.invoke('skills:save-from-prompt', request),
@@ -563,43 +553,13 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.on('automations:open-run', handler);
     return () => ipcRenderer.removeListener('automations:open-run', handler);
   },
-  goalPlansList: (params) => ipcRenderer.invoke('goalPlans:list', params),
   taskOverviewList: (params) => ipcRenderer.invoke('taskOverview:list', params),
   taskOverviewMarkRead: (params) => ipcRenderer.invoke('taskOverview:mark-read', params),
-  goalPlansAwaitingCounts: () => ipcRenderer.invoke('goalPlans:awaiting-counts'),
-  goalPlansGet: (params) => ipcRenderer.invoke('goalPlans:get', params),
-  goalPlansCreate: (params) => ipcRenderer.invoke('goalPlans:create', params),
-  goalPlansRevise: (params) => ipcRenderer.invoke('goalPlans:revise', params),
-  goalPlansRetryHandoff: (params) => ipcRenderer.invoke('goalPlans:retry-handoff', params),
-  goalPlansInspectSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:inspect-source-checkout', params),
-  goalPlansCommitSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:commit-source-checkout', params),
-  goalPlansStashSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:stash-source-checkout', params),
-  goalPlansRetrySourceHandoffs: (params) => ipcRenderer.invoke('goalPlans:retry-source-handoffs', params),
-  goalPlansDeclineSourceHandoffs: (params) => ipcRenderer.invoke('goalPlans:decline-source-handoffs', params),
-  goalPlansResolveHandoffConflicts: (params) => ipcRenderer.invoke('goalPlans:resolve-handoff-conflicts', params),
-  goalPlansPreviewHandoffMerge: (params) => ipcRenderer.invoke('goalPlans:preview-handoff-merge', params),
-  goalPlansCleanupHandoffPreview: (params) => ipcRenderer.invoke('goalPlans:cleanup-handoff-preview', params),
-  goalPlansIsolate: (params) => ipcRenderer.invoke('goalPlans:isolate', params),
-  goalPlansOpenSite: (params) => ipcRenderer.invoke('goalPlans:open-site', params),
-  goalPlansDiscardLine: (params) => ipcRenderer.invoke('goalPlans:discard-line', params),
-  goalPlansExportEvidence: (params) => ipcRenderer.invoke('goalPlans:export-evidence', params),
-  goalPlansApprove: (params) => ipcRenderer.invoke('goalPlans:approve', params),
-  goalPlansSetStatus: (params) => ipcRenderer.invoke('goalPlans:set-status', params),
-  goalPlansMarkRequestedUserInput: (params) =>
-    ipcRenderer.invoke('goalPlans:mark-requested-user-input', params),
-  goalPlansRecordManualConfirmation: (params) => ipcRenderer.invoke('goalPlans:record-manual-confirmation', params),
-  goalPlansRecordTaskEvidence: (params) => ipcRenderer.invoke('goalPlans:record-task-evidence', params),
-  goalPlansDelete: (params) => ipcRenderer.invoke('goalPlans:delete', params),
   goalRunnerGetState: (params) => ipcRenderer.invoke('goalRunner:get-state', params),
   goalRunnerStart: (params) => ipcRenderer.invoke('goalRunner:start', params),
   goalRunnerPause: (params) => ipcRenderer.invoke('goalRunner:pause', params),
   goalRunnerResume: (params) => ipcRenderer.invoke('goalRunner:resume', params),
   goalRunnerClear: (params) => ipcRenderer.invoke('goalRunner:clear', params),
-  onGoalPlansChanged: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('goalPlans:changed', handler);
-    return () => ipcRenderer.removeListener('goalPlans:changed', handler);
-  },
   onTaskOverviewChanged: (listener) => {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('taskOverview:changed', handler);

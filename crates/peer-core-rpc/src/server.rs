@@ -420,7 +420,7 @@ impl PeerHub {
             return matching_ids.first().and_then(|id| pick_slot(*id));
         }
 
-        // `host.goal.*` or other reverse host RPCs: prefer caller if initialized
+        // Other reverse host RPCs: prefer caller if initialized
         // and registered external capabilities (Desktop), else any client with
         // external capabilities, else preferred client or lowest initialized client.
         if let Some(id) = preferred_client_id
@@ -796,6 +796,8 @@ pub struct CoreEngine {
     pub(crate) fs_service: Arc<crate::fs_rpc::FsRpcState>,
     pub(crate) resource_edit: Arc<crate::resource_edit_rpc::ResourceEditService>,
     pub(crate) interactive_results: Arc<crate::interactive_rpc::InteractiveRpcService>,
+    pub(crate) task_overview: Arc<crate::task_overview_rpc::TaskOverviewState>,
+    pub(crate) notifications: Arc<crate::notifications_rpc::NotificationService>,
     pub project_host: Arc<ProjectHostRuntime>,
     routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
@@ -921,6 +923,12 @@ impl CoreEngine {
         let interactive_results = Arc::new(crate::interactive_rpc::InteractiveRpcService::new(
             config.data_home.clone(),
         ));
+        let task_overview = Arc::new(crate::task_overview_rpc::TaskOverviewState::new(
+            &config.data_home,
+        ));
+        let notifications = Arc::new(crate::notifications_rpc::NotificationService::new(
+            &config.data_home,
+        ));
         let engine = Arc::new(Self {
             config,
             started_at: Instant::now(),
@@ -946,6 +954,8 @@ impl CoreEngine {
             fs_service: Arc::new(crate::fs_rpc::FsRpcState::new()),
             resource_edit,
             interactive_results,
+            task_overview,
+            notifications,
             project_host,
             routine_wake,
             project_io: Arc::new(ProjectIo::default()),
@@ -1119,6 +1129,12 @@ impl ServerContext {
     }
     pub(crate) fn fs_service(&self) -> &Arc<crate::fs_rpc::FsRpcState> {
         &self.engine.fs_service
+    }
+    pub(crate) fn task_overview(&self) -> &Arc<crate::task_overview_rpc::TaskOverviewState> {
+        &self.engine.task_overview
+    }
+    pub(crate) fn notifications(&self) -> &Arc<crate::notifications_rpc::NotificationService> {
+        &self.engine.notifications
     }
     pub(crate) fn client_id(&self) -> u64 {
         self.client_id
@@ -1645,6 +1661,12 @@ impl ServerContext {
                             json!({"routineId":id,"revision":revision}),
                         )
                         .await;
+                    crate::task_overview_rpc::emit_changed(
+                        self,
+                        "routine_changed",
+                        json!({"routineId": id, "revision": revision}),
+                    )
+                    .await;
                 } else if method == "set_runtime_paused" {
                     let _ = self
                         .peer
@@ -1850,12 +1872,50 @@ impl ServerContext {
                 self.input_prediction().preempt();
                 classic::handle_send(self, params).await
             }
+            "classic.chat.start_task" => {
+                self.input_prediction().preempt();
+                classic::handle_start_task(self, params).await
+            }
             "classic.chat.abort" => classic::handle_abort(self, params),
             "classic.chat.reattach" => classic::handle_reattach(self, params),
             "classic.chat.listActive" => classic::handle_list_active(self),
             "classic.chat.compact" => classic::handle_compact(self, params).await,
+            "classic.chat.compaction.get" => classic::handle_compaction_get(self, params),
             "classic.chat.context_restored" => {
                 classic_conversations::handle_context_restored(self, params).await
+            }
+            "task_overview.list" => crate::task_overview_rpc::handle_list(self, params),
+            "task_overview.mark_read" => {
+                crate::task_overview_rpc::handle_mark_read(self, params).await
+            }
+            "diagnostics.prompt_snapshots.list" => {
+                crate::diagnostics_rpc::handle_snapshots_list(self, params)
+            }
+            "diagnostics.prompt_snapshots.get" => {
+                crate::diagnostics_rpc::handle_snapshots_get(self, params)
+            }
+            "diagnostics.prompt_context_epochs.list" => {
+                crate::diagnostics_rpc::handle_context_epochs_list(self, params)
+            }
+            "diagnostics.prompt_context_epochs.events" => {
+                crate::diagnostics_rpc::handle_context_epochs_events(self, params)
+            }
+            "diagnostics.prompt_context_epochs.chain" => {
+                crate::diagnostics_rpc::handle_context_epochs_chain(self, params)
+            }
+            "selection.quote" => crate::selection_rpc::handle_quote(self, params),
+            "selection.create_child" => {
+                crate::selection_rpc::handle_create_child(self, params).await
+            }
+            "selection.list_children" => crate::selection_rpc::handle_list_children(self, params),
+            "selection.read_child" => crate::selection_rpc::handle_read_child(self, params),
+            "selection.save_draft" => crate::selection_rpc::handle_save_draft(self, params),
+            "notifications.set_foreground" => {
+                crate::notifications_rpc::handle_set_foreground(self, params)
+            }
+            "notifications.mark_read" => crate::notifications_rpc::handle_mark_read(self, params),
+            "notifications.evaluate" => {
+                crate::notifications_rpc::handle_evaluate(self, params).await
             }
             "conversation.browser_partition" => {
                 classic_conversations::handle_browser_partition(self, params)
@@ -1922,6 +1982,9 @@ impl ServerContext {
             }
             "classic.conversations.markRead" => {
                 classic_conversations::handle_mark_read(self, params).await
+            }
+            "classic.conversations.set_active" => {
+                classic_conversations::handle_set_active(self, params).await
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.manifests.list" => crate::runtime_rpc::manifests(params),

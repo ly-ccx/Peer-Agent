@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
@@ -7,7 +9,37 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createSettingsIpcRegistrations({ settings, modelRouting, permissions } = {}) {
+export function createSettingsIpcRegistrations({
+  settings, modelRouting, permissions, bridge, hostMeta, chooseExportDir, chooseImportDir, onLocaleUpdated,
+} = {}) {
+  if (bridge) {
+    settings ||= {
+      get: bridge.getSettings, getSyncMirror: bridge.getSettingsSyncMirror,
+      update: bridge.updateSettings, getDeveloperSettings: bridge.getDeveloperSettings,
+      updateDeveloperSettings: bridge.updateDeveloperSettings, resetDeveloperSettings: bridge.resetDeveloperSettings,
+      diagnostics: () => bridge.getDeveloperDiagnostics(hostMeta || {}),
+      exportSettings: async () => { const d = await chooseExportDir?.(); return d ? bridge.exportSettings(d) : { canceled: true, exported: [] }; },
+      importSettings: async () => { const d = await chooseImportDir?.(); return d ? bridge.importSettings(d) : { canceled: true, imported: [] }; },
+      updateLocale: async (p) => {
+        const s = await bridge.setLocale({ locale: p?.locale, resourcesRoot: hostMeta?.resourcesRoot, workspaceRoot: hostMeta?.workspaceRoot });
+        onLocaleUpdated?.(s);
+        return s;
+      },
+    };
+    modelRouting ||= { get: bridge.modelRoutingGet, update: bridge.modelRoutingUpdate, preview: bridge.modelRoutingPreview };
+    if (!permissions) {
+      const grant = (payload, granted) => {
+        const g = {
+          grantId: randomUUID(), toolCallId: payload.toolCallId, granted,
+          duration: granted ? (payload.duration || 'once') : 'denied',
+          scope: payload.scope || 'client_session', decidedAt: new Date().toISOString(),
+        };
+        bridge.resolvePermissionGrant(payload.toolCallId, g);
+        return g;
+      };
+      permissions = { approve: (p) => grant(p, true), deny: (p) => grant(p, false) };
+    }
+  }
   const getSettings = assertFunction(settings?.get, 'settings.get');
   const getSyncMirror = assertFunction(settings?.getSyncMirror, 'settings.getSyncMirror');
   const updateSettings = assertFunction(settings?.update, 'settings.update');

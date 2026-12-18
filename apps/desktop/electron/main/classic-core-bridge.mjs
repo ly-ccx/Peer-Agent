@@ -1,64 +1,17 @@
 import { isUiSenderReady } from './main-window-recovery.mjs';
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
-import { randomUUID } from 'node:crypto';
-import {
-  createRuntimeProjectionFromToolRegistry,
-  createRuntimeToolRegistry,
-} from './tools/index.mjs';
 
 /**
- * Capability prefixes that remain owned by Desktop (Electron WebView / UI / Preview /
- * Image decoder / Automation scheduler) and are exposed to Rust Peer Core as reverse
- * `ExternalCapabilityManifest` descriptors (`host.capability.execute`).
- *
- * `local.search.aggregate` is intentionally excluded because Rust Core already embeds
- * `BatchSearchProvider`.
+ * ADR 165 Wave 3B: All non-L1-browser tools now execute natively inside Rust
+ * Peer Core. Embedded L1 browser control registers separately via
+ * `browser.host.register` / `host.browser.*`, so no legacy JS external
+ * capabilities are registered.
  */
-export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([
-  'local.web.control.',
-  'local.desktop_preview.',
-  'local.image.',
-  'local.automation.propose',
-]);
+export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([]);
 
-function matchesDesktopExternalPrefix(capabilityId) {
-  return typeof capabilityId === 'string'
-    && DESKTOP_EXTERNAL_CAPABILITY_PREFIXES.some((prefix) => capabilityId.startsWith(prefix));
-}
-
-export function collectDesktopExternalCapabilities({
-  createRegistry = createRuntimeToolRegistry,
-  projectRegistry = createRuntimeProjectionFromToolRegistry,
-} = {}) {
-  const registry = createRegistry();
-  const projection = projectRegistry(registry, { mode: 'chat' });
-  const toolsByName = new Map(registry.listTools().map((tool) => [tool.name, tool]));
-  const collected = [];
-  const seenAliases = new Set();
-
-  for (const manifest of projection.capabilities ?? []) {
-    const capabilityId = manifest?.capabilityId;
-    const alias = manifest?.name;
-    if (!matchesDesktopExternalPrefix(capabilityId) || !alias || seenAliases.has(alias)) {
-      continue;
-    }
-    seenAliases.add(alias);
-    const tool = toolsByName.get(alias);
-    const modeScopes = Array.isArray(tool?.availableInModes) && tool.availableInModes.length > 0
-      ? [...tool.availableInModes]
-      : ['chat', 'plan', 'goal'];
-    collected.push({
-      alias,
-      capabilityId,
-      manifest: {
-        ...manifest,
-        modeScopes,
-      },
-    });
-  }
-
-  return collected;
+export function collectDesktopExternalCapabilities() {
+  return [];
 }
 
 const STREAM_FORWARD_CHANNELS = new Set([
@@ -75,28 +28,6 @@ const STREAM_FORWARD_CHANNELS = new Set([
   'chat:stream:aborted',
 ]);
 
-function normalizeHostToolOutcome(executionResult) {
-  const rawResult = executionResult?.execution?.result ?? executionResult?.result ?? executionResult ?? {};
-  let status = 'success';
-  if (typeof rawResult?.status === 'string') {
-    status = rawResult.status;
-  } else if (executionResult?.ok === false || executionResult?.success === false) {
-    status = 'failed';
-  }
-
-  let output = rawResult?.output ?? rawResult?.modelContext ?? rawResult;
-  if (output === undefined) output = {};
-
-  const error = rawResult?.error ?? executionResult?.error ?? null;
-  const artifacts = Array.isArray(rawResult?.evidence?.artifactRefs)
-    ? rawResult.evidence.artifactRefs
-    : Array.isArray(rawResult?.artifacts)
-      ? rawResult.artifacts
-      : [];
-
-  return { status, output, error, artifacts };
-}
-
 async function writeRuntimeInstance(client, method, params) {
   try {
     return { ok: true, value: await client.request(method, params) };
@@ -110,11 +41,9 @@ export function createClassicCoreBridge({
   getClient,
   getStartupBlock = () => null,
   computerUseHotkeyStatus = () => false,
-  getLocalToolHost = () => null,
   broadcast: publish = null,
   hasUi = () => true,
   onBackgroundChange = null,
-  onGoalPlanChanged = null,
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
   onConversationsChanged = null,
@@ -124,12 +53,10 @@ export function createClassicCoreBridge({
   onWorkspacesChanged = null,
   onFsDirChanged = null,
   onResourceEditChanged = null,
+  onHostNotificationShow = null,
   openExternal = null,
   writeClipboard = null,
   sendOAuthEvent = null,
-  prepareGoalWorkspace = null,
-  runVisualVerification = null,
-  compactionRegistry = null,
   logger = console,
 } = {}) {
   const broadcast = (channel, payload) => {
@@ -712,11 +639,21 @@ export function createClassicCoreBridge({
       return;
     }
 
-    if (method === 'goalPlans:changed') {
-      if (typeof onGoalPlanChanged === 'function') {
-        onGoalPlanChanged(params);
-      } else {
-        broadcast?.(method, params);
+    if (method === 'task_overview.changed') {
+      broadcast?.('taskOverview:changed', params);
+      return;
+    }
+
+    if (method === 'runtime:event') {
+      broadcast?.('runtime:event', params);
+      return;
+    }
+
+    if (method === 'host.notification.show') {
+      try {
+        onHostNotificationShow?.(params);
+      } catch (error) {
+        logger?.warn?.('[classic-core-bridge] onHostNotificationShow failed:', error?.message || error);
       }
       return;
     }
@@ -775,25 +712,8 @@ export function createClassicCoreBridge({
       if (conversationId && streamId) {
         if (params?.stage === 'start') {
           activeCompactions.set(conversationId, streamId);
-          compactionRegistry?.beginCompaction?.({ conversationId, streamId, manual });
-        } else if (params?.stage === 'progress') {
-          compactionRegistry?.updateCompactionProgress?.({
-            conversationId,
-            streamId,
-            percent: params?.percent ?? null,
-          });
-        } else if (params?.stage === 'failed') {
+        } else if (params?.stage === 'failed' || params?.stage === 'done' || params?.stage === 'idle') {
           activeCompactions.delete(conversationId);
-          compactionRegistry?.failCompaction?.({
-            conversationId,
-            streamId,
-            errorCode: params?.errorCode,
-            message: params?.message,
-            budget: params?.budget ?? null,
-          });
-        } else if (params?.stage === 'done' || params?.stage === 'idle') {
-          activeCompactions.delete(conversationId);
-          compactionRegistry?.endCompaction?.({ conversationId, streamId });
         }
       }
       broadcast?.('chat:compaction', normalizedPayload);
@@ -897,9 +817,6 @@ export function createClassicCoreBridge({
         waiter.reject(new Error('peer_core_exited_unexpectedly'));
       }
     }
-    for (const [conversationId, streamId] of activeCompactions.entries()) {
-      compactionRegistry?.endCompaction?.({ conversationId, streamId });
-    }
     activeCompactions.clear();
     if (activeStreams.size === 0) return;
     const entries = [...activeStreams.entries()];
@@ -934,68 +851,7 @@ export function createClassicCoreBridge({
   }
 
   function createHostHandlers() {
-    return {
-      'host.capability.execute': async (params = {}) => {
-        const toolHost = typeof getLocalToolHost === 'function'
-          ? getLocalToolHost(params.workspacePath)
-          : null;
-        if (!toolHost || typeof toolHost.execute !== 'function') {
-          return {
-            status: 'failed',
-            output: { error: 'local_tool_host_not_ready' },
-            error: { code: 'local_tool_host_not_ready', message: 'Local tool host is not ready' },
-            artifacts: [],
-          };
-        }
-        const toolCallId = params.toolCallId || `ext-${randomUUID()}`;
-        const localApproval = {
-          grantId: `peer-core-${randomUUID()}`,
-          toolCallId,
-          granted: true,
-          duration: 'once',
-          scope: params.capabilityId || params.alias || 'external',
-          reason: 'peer_core_authorized',
-          decidedAt: new Date().toISOString(),
-        };
-        const executionResult = await toolHost.execute(
-          {
-            call: {
-              id: toolCallId,
-              toolCallId,
-              name: params.alias || params.capabilityId,
-              capabilityId: params.capabilityId,
-              arguments: params.arguments ?? {},
-            },
-          },
-          {
-            conversationId: params.conversationId,
-            workspaceRoot: params.workspacePath,
-            toolContext: {
-              conversationId: params.conversationId,
-              workspacePath: params.workspacePath,
-            },
-            localApproval,
-            requestPermission: async () => ({
-              granted: true,
-              grant: localApproval,
-              reason: 'peer_core_authorized',
-            }),
-            source: 'peer_core_external_provider',
-          },
-        );
-        return normalizeHostToolOutcome(executionResult);
-      },
-      'host.goal.prepareWorkspace': async (params = {}) => (
-        typeof prepareGoalWorkspace === 'function'
-          ? await prepareGoalWorkspace(params)
-          : { workspacePath: null }
-      ),
-      'host.goal.runVisualVerification': async (params = {}) => (
-        typeof runVisualVerification === 'function'
-          ? await runVisualVerification(params)
-          : { required: false, passed: true, report: null }
-      ),
-    };
+    return {};
   }
 
   async function send(params = {}, webContents = null) {
@@ -1261,9 +1117,40 @@ export function createClassicCoreBridge({
     return client;
   }
 
+  const cachedConversationMetas = new Map();
+  function rememberConversationMeta(row) {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id) return;
+    cachedConversationMetas.set(row.id, {
+      id: row.id,
+      parentConversationId: row.parentConversationId ?? null,
+      workspaceId: row.workspaceId ?? null,
+      workspacePath: row.workspacePath ?? null,
+      archivedAt: row.archivedAt ?? null,
+      status: row.status ?? null,
+    });
+  }
+  function getCachedConversationMetas() {
+    return Array.from(cachedConversationMetas.values());
+  }
+  function getCachedConversationMeta(id) {
+    return typeof id === 'string' && id ? (cachedConversationMetas.get(id) ?? null) : null;
+  }
+  async function warmConversationMetaCache() {
+    if (!isAvailable()) return [];
+    try {
+      const list = await listConversations({
+        roles: ['default', 'project_agent', 'work_session'],
+        includeMessageCount: false,
+      });
+      return Array.isArray(list) ? list : (Array.isArray(list?.items) ? list.items : []);
+    } catch {
+      return [];
+    }
+  }
+
   async function listConversations(params = {}) {
     const wantsPage = params?.paginated === true || params?.limit != null || params?.cursor != null;
-    return requireClient().request('classic.conversations.list', {
+    const result = await requireClient().request('classic.conversations.list', {
       ...(params?.workspacePath !== undefined ? { workspacePath: params.workspacePath } : {}),
       ...(params?.status !== undefined ? { status: params.status } : {}),
       ...(Array.isArray(params?.roles) ? { roles: params.roles } : {}),
@@ -1272,6 +1159,9 @@ export function createClassicCoreBridge({
       ...(params?.cursor != null ? { cursor: params.cursor } : {}),
       paginated: wantsPage,
     });
+    const rows = Array.isArray(result) ? result : (Array.isArray(result?.items) ? result.items : []);
+    for (const row of rows) rememberConversationMeta(row);
+    return result;
   }
 
   async function searchConversations(params = {}) {
@@ -1286,16 +1176,20 @@ export function createClassicCoreBridge({
   }
 
   async function createConversation(params = {}) {
-    return requireClient().request('classic.conversations.create', params || {});
+    const result = await requireClient().request('classic.conversations.create', params || {});
+    rememberConversationMeta(result);
+    return result;
   }
 
   async function getConversation({ id, limit, before, full } = {}) {
-    return requireClient().request('classic.conversations.get', {
+    const result = await requireClient().request('classic.conversations.get', {
       id,
       ...(limit != null ? { limit } : {}),
       ...(typeof before === 'string' && before ? { before } : {}),
       ...(full === true ? { full: true } : {}),
     });
+    rememberConversationMeta(result);
+    return result;
   }
 
   async function updateConversationTitle({ id, title, source } = {}) {
@@ -3001,6 +2895,52 @@ export function createClassicCoreBridge({
     interactiveResultsWindowHistoryRemove: (params = {}) => requireClient().request('interactive_results.window_history_remove', params),
     interactiveResultsReleaseSender: (params = {}) => requireClient().request('interactive_results.release_sender', params),
     interactiveResultsValidateDraft: (params = {}) => requireClient().request('interactive_results.validate_draft', params),
+    // Wave 3B Pillar 2: TaskOverview, Diagnostics, Selection Side-Chat, Chat/Session, Notifications
+    taskOverviewList: (params = {}) => requireClient().request('task_overview.list', params || {}),
+    taskOverviewMarkRead: (params = {}) => requireClient().request('task_overview.mark_read', params || {}),
+    promptSnapshotsList: (params = {}) => requireClient().request('diagnostics.prompt_snapshots.list', params || {}),
+    promptSnapshotsGet: (id) => requireClient().request('diagnostics.prompt_snapshots.get', { id: typeof id === 'string' ? id : id?.id }),
+    promptContextEpochsList: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.list', params || {}),
+    promptContextEpochEvents: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.events', params || {}),
+    promptContextEpochChain: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.chain', params || {}),
+    selectionQuote: (params = {}) => requireClient().request('selection.quote', params || {}),
+    selectionCreateChild: (params = {}) => requireClient().request('selection.create_child', params || {}),
+    selectionListChildren: (params = {}) => requireClient().request('selection.list_children', params || {}),
+    selectionReadChild: (params = {}) => requireClient().request('selection.read_child', params || {}),
+    selectionSaveDraft: (params = {}) => requireClient().request('selection.save_draft', params || {}),
+    getCachedConversationMetas,
+    getCachedConversationMeta,
+    warmConversationMetaCache,
+    chatStartTask: async (params = {}, webContents = null) => {
+      const payload = params && typeof params === 'object' ? params : {};
+      const result = await requireClient().request('classic.chat.start_task', {
+        ...payload,
+        prompt: typeof payload.prompt === 'string' ? payload.prompt : String(payload.text ?? ''),
+      });
+      if (result?.streamId && result?.conversationId && !activeStreams.has(result.streamId)) {
+        let resolveOutcome;
+        const outcomePromise = new Promise((resolve) => {
+          resolveOutcome = resolve;
+        });
+        activeStreams.set(result.streamId, {
+          streamId: result.streamId,
+          conversationId: result.conversationId,
+          assistantMessageId: result.assistantMessageId ?? null,
+          webContents,
+          startedAt: Date.now(),
+          accumulatedText: '',
+          evidenceRefs: [],
+          promise: outcomePromise,
+          resolve: resolveOutcome,
+        });
+      }
+      return result;
+    },
+    chatCompactionGet: (params = {}) => requireClient().request('classic.chat.compaction.get', typeof params === 'string' ? { conversationId: params } : (params || {})),
+    conversationSetActive: (params = {}) => requireClient().request('classic.conversations.set_active', typeof params === 'string' ? { conversationId: params } : (params || {})),
+    notificationsSetForeground: (params = {}) => requireClient().request('notifications.set_foreground', params || {}),
+    notificationsMarkRead: (params = {}) => requireClient().request('notifications.mark_read', params || {}),
+    notificationsEvaluate: (params = {}) => requireClient().request('notifications.evaluate', params || {}),
     handleNotification,
     handleUnexpectedExit,
     createHostHandlers,

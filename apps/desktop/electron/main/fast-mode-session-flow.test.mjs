@@ -12,7 +12,7 @@ test('request-scoped Fast mode flows through main, classicCoreBridge, and Rust C
     readSource('../../../../crates/peer-runtime/src/model/wire/runtime.rs'),
   ]);
 
-  assert.match(main, /handleChatStartTask\([\s\S]*fastMode = false[\s\S]*handleChatSend\(\{[\s\S]*fastMode/);
+  assert.match(main, /startTask:\s*\(payload,\s*sender\)\s*=>\s*classicCoreBridge\.chatStartTask\(payload,\s*sender\)/);
   assert.match(main, /handleChatSend\([\s\S]*fastMode = false[\s\S]*classicCoreBridge\.send\(\{[\s\S]*fastMode/);
   assert.match(bridge, /fastMode:\s*Boolean\(params\.fastMode\)/);
   assert.match(classicRs, /fast_mode/);

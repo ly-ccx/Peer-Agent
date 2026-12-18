@@ -7,7 +7,19 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createProviderConfigurationIpcRegistrations({ providers } = {}) {
+export function createProviderConfigurationIpcRegistrations({ providers, bridge } = {}) {
+  if (!providers && bridge) {
+    providers = {
+      listChannels: bridge.listLlmChannels, listServiceTemplates: bridge.listLlmServiceTemplates,
+      listGroups: bridge.listLlmGroups, listProviders: bridge.listLlmProviders,
+      listChatProviders: bridge.listLlmProviders, add: bridge.addLlmProvider,
+      update: bridge.updateLlmProvider, duplicate: bridge.duplicateLlmProvider,
+      duplicateModel: bridge.duplicateLlmModel, addModel: bridge.addLlmModel,
+      remove: bridge.removeLlmProvider, removeGroup: bridge.removeLlmGroup,
+      setDefault: bridge.setDefaultLlmProvider, test: bridge.testLlmProvider,
+      complete: bridge.completeLlmPrompt,
+    };
+  }
   const ports = {
     listChannels: assertFunction(providers?.listChannels, 'providers.listChannels'),
     listServiceTemplates: assertFunction(

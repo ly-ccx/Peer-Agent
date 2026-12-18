@@ -36,11 +36,11 @@ test('builder file patterns exclude runtime-node source and keep the re-included
   assert.equal(isPackaged('build/icon.icns'), false);
 });
 
-test('host-runtime modules used by the main process are packaged inside electron/main', () => {
+test('thin shell main modules are packaged inside electron/main', () => {
   for (const rel of [
-    'electron/main/host-runtime/data-store.mjs',
-    'electron/main/host-runtime/diagnostic-phase.mjs',
-    'electron/main/host-runtime/goal-plan-files.mjs',
+    'electron/main/peer-core-client.mjs',
+    'electron/main/classic-core-bridge.mjs',
+    'electron/main/ipc/register-host-ipc.mjs',
   ]) {
     assert.equal(isPackaged(rel), true, rel);
   }

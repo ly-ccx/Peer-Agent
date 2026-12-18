@@ -117,40 +117,6 @@ import type {
  */
 
 // ADR 75 M1 — remote access IPC types
-export type RemoteAccessSettings = import('@peer-agent/protocol').RemoteAccessSettings;
-export type RemoteAccessFailure = {
-  /** Supervisor category: transport_failure, local_failure, network_unavailable, … */
-  reason: string;
-  /** Raw transport code when the dialer had one, e.g. SELF_SIGNED_CERT_IN_CHAIN. */
-  code?: string;
-  message?: string;
-};
-/** What the user carries to the gateway page to bind this device. Issued by the
- * server, present only while the connection is parked in 'pairing'. */
-export type RemoteAccessPairing = {
-  challengeId: string;
-  pairingKey: string;
-  deviceId: string;
-  expiresAt: number;
-};
-export type RemoteAccessIpcResult = {
-  ok: boolean;
-  status?: {
-    settings: RemoteAccessSettings;
-    active: boolean;
-    online: boolean;
-    deviceId: string | null;
-    connectionEpoch: number;
-    /** Set once dialing has given up, so a failed connect is not shown as pending. */
-    lastFailure?: RemoteAccessFailure | null;
-    /** Set while the server waits for this device to be claimed. */
-    pairing?: RemoteAccessPairing | null;
-    lastAccess?: import('@peer-agent/protocol').RemoteAccessSummary | null;
-  };
-  error?: string;
-};
-export type RemoteAccessPatch = import('@peer-agent/protocol').RemoteAccessPatch;
-
 export interface PendingTask {
   readonly sessionId: string;
   readonly task: string;
@@ -467,14 +433,6 @@ export interface BootstrapPreloadApi {
     options?: { duration?: PermissionGrant['duration']; scope?: string }
   ) => Promise<PermissionGrant>;
   readonly denyLocalAction: (toolCallId: string) => Promise<PermissionGrant>;
-  readonly executeClientToolCall: (
-    call: ClientToolCall,
-    grant?: PermissionGrant
-  ) => Promise<{
-    readonly call: ClientToolCall;
-    readonly grant: PermissionGrant;
-    readonly result: ClientToolResult;
-  }>;
   /**
    * 用系统默认方式打开指定文件/目录（点击聊天消息中的文件路径时调用）。
    * - absPath 必须是绝对路径；相对路径需调用方先基于 workspacePath 解析。
@@ -902,11 +860,6 @@ export interface BootstrapPreloadApi {
    */
   readonly hideFdaDragFloat?: () => { readonly ok?: boolean; readonly error?: string };
   readonly startAppDrag: (payload?: { readonly appPath?: string }) => void;
-  readonly listShellTasks: () => Promise<readonly import('@peer-agent/protocol').ManagedShellTask[]>;
-  readonly stopActiveShellTask: () => Promise<Record<string, unknown>>;
-  readonly stopShellTask: (taskId: string) => Promise<Record<string, unknown>>;
-  readonly listShellPermissionRules: () => Promise<readonly Record<string, unknown>[]>;
-  readonly addShellPermissionRule: (rule: Record<string, unknown>) => Promise<readonly Record<string, unknown>[]>;
   readonly listSkillInstallTargets: () => Promise<readonly import('@peer-agent/protocol').SkillInstallTarget[]>;
   readonly listSkills: (workspacePaths?: readonly string[]) => Promise<readonly SkillSummary[]>;
   readonly saveSkillFromPrompt: (request: SavePromptSkill) => Promise<SavePromptSkillResult>;
@@ -1290,9 +1243,6 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   }) => Promise<AutomationProposalActionResult>;
   readonly onAutomationsChanged: (listener: (event: AutomationEvent) => void) => () => void;
   readonly onAutomationOpenRun: (listener: (event: { automationId: string; runId: string; conversationId?: number | null }) => void) => () => void;
-  // Goal 模式计划（见 Goal 模式设计）。
-  // 完成状态由 Evidence 自底向上聚合，渲染层只读展示 + 治理操作（批准/驳回/修订），不可手填进度。
-  readonly goalPlansList: (params?: { conversationId?: string }) => Promise<readonly GoalPlan[]>;
   readonly taskOverviewList: (params?: {
     workspacePath?: string | null;
     conversationId?: string;
@@ -1303,126 +1253,11 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly taskOverviewMarkRead: (params: {
     conversationIds: readonly string[];
   }) => Promise<{ markedCount: number }>;
-  readonly goalPlansAwaitingCounts: () => Promise<Record<string, number>>;
-  readonly goalPlansGet: (params: { planId: string }) => Promise<GoalPlan | null>;
-  readonly goalPlansCreate: (params: { draft: Partial<GoalPlan> }) => Promise<GoalPlan>;
-  readonly goalPlansRevise: (params: {
-    planId: string;
-    patch: Partial<GoalPlan>;
-    reason: string;
-    changedBy?: string;
-  }) => Promise<GoalPlan>;
-  readonly goalPlansRetryHandoff: (params: { planId: string }) => Promise<GoalPlan | null>;
-  readonly goalPlansInspectSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-  }) => Promise<{
-    ok: boolean;
-    branch?: string;
-    files?: ReadonlyArray<{ path: string; status: string }>;
-    reason?: string;
-  }>;
-  readonly goalPlansCommitSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-    message?: string;
-    permissionConfirmed?: boolean;
-  }) => Promise<{ ok: boolean; reason?: string; detail?: string }>;
-  readonly goalPlansStashSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-    permissionConfirmed?: boolean;
-  }) => Promise<{ ok: boolean; reason?: string; detail?: string }>;
-  readonly goalPlansRetrySourceHandoffs: (params: { planIds: readonly string[] }) => Promise<{
-    ok: boolean;
-    results?: ReadonlyArray<{ planId: string; ok: boolean; status?: string; verdict?: string; reason?: string }>;
-    reason?: string;
-  }>;
-  readonly goalPlansDeclineSourceHandoffs: (params: { planIds: readonly string[] }) => Promise<{
-    ok: boolean;
-    results?: ReadonlyArray<{ planId: string; ok: boolean; status?: string; reason?: string }>;
-    reason?: string;
-  }>;
-  /** ADR 69 P2：收口决断执行。keep_taskline 需渲染层先弹确认并回传 permissionConfirmed。 */
-  readonly goalPlansResolveHandoffConflicts: (params: {
-    planId: string;
-    resolutions: ReadonlyArray<{ path: string; choice: 'keep_taskline' | 'keep_worktree' | 'keep_both' }>;
-    permissionConfirmed?: boolean;
-  }) => Promise<{
-    ok: boolean;
-    reason?: string;
-    delivered?: boolean;
-    applied?: ReadonlyArray<{ path: string; choice: string }>;
-    plan?: GoalPlan | null;
-  }>;
-  /** ADR 69 P2：真机预览「合并后的目标线」，返回临时 worktree 路径。 */
-  readonly goalPlansPreviewHandoffMerge: (params: {
-    planId: string;
-    resolutions?: ReadonlyArray<{ path: string; choice: string }>;
-  }) => Promise<{ ok: boolean; previewPath?: string; targetBranch?: string; reason?: string }>;
-  readonly goalPlansCleanupHandoffPreview: (params: {
-    planId: string;
-    previewPath: string;
-  }) => Promise<{ ok: boolean; reason?: string }>;
-  readonly goalPlansIsolate: (params: { planId: string }) => Promise<{
-    ok: boolean;
-    plan: GoalPlan | null;
-    reason?: string;
-  }>;
-  readonly goalPlansOpenSite: (params: {
-    planId: string;
-    mode?: 'reveal' | 'editor';
-  }) => Promise<{ ok: boolean; path?: string; reason?: string }>;
-  readonly goalPlansDiscardLine: (params: {
-    planId: string;
-    deleteBranch?: boolean;
-  }) => Promise<{
-    ok: boolean;
-    plan: GoalPlan | null;
-    reason?: string;
-  }>;
-  readonly goalPlansExportEvidence: (params: { planId: string }) => Promise<{
-    ok: boolean;
-    path?: string;
-    reason?: string;
-  }>;
-  readonly goalPlansApprove: (params: { planId: string; approval: GoalApproval }) => Promise<GoalPlan>;
-  readonly goalPlansSetStatus: (params: { planId: string; status: GoalPlanStatus }) => Promise<GoalPlan>;
-  /**
-   * 待验收点「继续讨论」：验收未通过，重开同一 plan（completed → executing + waiting_user）。
-   */
-  readonly goalPlansMarkRequestedUserInput: (params: {
-    planId: string;
-    runnerPatch?: Record<string, unknown>;
-  }) => Promise<GoalPlan | null>;
-  readonly goalPlansRecordManualConfirmation: (params: {
-    planId: string;
-    confirmation: GoalManualConfirmation;
-  }) => Promise<GoalPlan>;
   readonly goalRunnerGetState: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerStart: (params: { planId: string; options?: Record<string, unknown> }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerPause: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerResume: (params: { planId: string; options?: Record<string, unknown> }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerClear: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
-  readonly goalPlansRecordTaskEvidence: (params: {
-    planId: string;
-    taskId: string;
-    change: { status?: ExecutionStatus; evidenceRefs?: string[]; result?: string; failureReason?: string; blockedReason?: string };
-  }) => Promise<GoalPlan>;
-  readonly goalPlansDelete: (params: { planId: string }) => Promise<readonly GoalPlan[]>;
-  // 任一写路径（IPC 或 AI 工具）改动计划后由 main 推送，renderer 据此实时重拉，
-  // 无需切换会话/重挂载。reason: 'persist'（创建/修订/审批/状态/证据）或 'delete'。
-  // conversationId / changeKind 用于会话域过滤与分级刷新（runner-progress 可本地 patch）。
-  readonly onGoalPlansChanged: (
-    listener: (payload: {
-      reason: string;
-      planId: string | null;
-      conversationId?: string | null;
-      changeKind?: string | null;
-      /** runner-progress 时附带最新 runner，便于 UI 本地 patch */
-      runner?: GoalPlan['runner'] | null;
-    }) => void,
-  ) => () => void;
   readonly onTaskOverviewChanged: (
     listener: (payload: { reason?: string }) => void,
   ) => () => void;
@@ -1654,10 +1489,6 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly initialSettings: Record<string, unknown>;
   readonly getSettings: () => Promise<Record<string, unknown>>;
   readonly updateSettings: (partial: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  /** ADR 75 M1 远程访问：状态查询、设置更新、按已保存设置重连。 */
-  readonly getRemoteAccess: () => Promise<RemoteAccessIpcResult>;
-  readonly updateRemoteAccess: (patch: RemoteAccessPatch) => Promise<RemoteAccessIpcResult>;
-  readonly applyRemoteAccess: () => Promise<RemoteAccessIpcResult>;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
   readonly getShortcutStatus: () => Promise<ShortcutSnapshot>;
   readonly updateShortcut: (...change: [WindowShortcut, string] | ['sendMessage', SendMessageShortcut]) => Promise<ShortcutSaveResult>;

@@ -1,6 +1,6 @@
 // Test-only fixture helper: seeds LLM provider configs through the real Rust
 // `peer-native core --stdio` RPC seam + isolated `vault-fixture`, with zero
-// dependency on retired TS stores or `@peer-agent/credential-helper`.
+// dependency on retired TS stores or legacy credential helpers.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';

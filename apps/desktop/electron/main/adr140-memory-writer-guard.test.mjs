@@ -7,8 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-import { DATA_STORE_ENTRIES, exportBundle, importBundle, readMemoryWriterGuard } from './host-runtime/data-store.mjs';
-import { createPeerCoreClient, isPeerCoreClassicEnabled } from './peer-core-client.mjs';
+import { createPeerCoreClient, isPeerCoreClassicEnabled, readMemoryWriterGuard } from './peer-core-client.mjs';
 
 function fixture(t, phase = 'published', writerFloor = 16) {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'adr140-desktop-'));
@@ -125,34 +124,4 @@ test('ADR 140 reports actual legacy drift and partial or future formats', (t) =>
   assert.equal(readMemoryWriterGuard(incomplete.home).code, 'memory_migration_incomplete');
   const future = fixture(t, 'published', 17);
   assert.equal(readMemoryWriterGuard(future.home).code, 'memory_writer_floor_unsupported');
-});
-
-test('ADR 140 portable copies omit device state, archive bytes and unguided memory imports', (t) => {
-  const { temp, home, workspaceId, write } = fixture(t);
-  const previous = process.env.PEER_AGENT_HOME;
-  process.env.PEER_AGENT_HOME = home;
-  t.after(() => {
-    if (previous === undefined) delete process.env.PEER_AGENT_HOME;
-    else process.env.PEER_AGENT_HOME = previous;
-  });
-  assert.equal(DATA_STORE_ENTRIES.projects.scope, 'portable');
-  assert.equal(DATA_STORE_ENTRIES.userMemory.scope, 'portable');
-  assert.equal(DATA_STORE_ENTRIES.projectRuntime.scope, 'device');
-  assert.equal(DATA_STORE_ENTRIES.memoryIndex.scope, 'cache');
-  write(home, 'project-runtime/memory-governance.sqlite', 'device record');
-  write(home, 'project-runtime/memory-purge.key', 'device key');
-  write(home, `projects/${workspaceId}/profile.json`, '{}');
-  write(home, `projects/${workspaceId}/memory/_legacy/rc46/items.jsonl`, 'sensitive original');
-  write(home, 'memory/_legacy/rc46/items.jsonl', 'sensitive global original');
-  const target = path.join(temp, 'bundle');
-  assert.ok(exportBundle(target).exported.includes('projects'));
-  assert.ok(existsSync(path.join(target, 'projects', workspaceId, 'profile.json')));
-  assert.equal(existsSync(path.join(target, 'project-runtime')), false);
-  assert.equal(existsSync(path.join(target, 'projects', workspaceId, 'memory')), false);
-  assert.equal(existsSync(path.join(target, 'memory')), false);
-  write(target, `projects/${workspaceId}/memory/items.jsonl`, 'stale candidate');
-  write(target, 'memory/topics/revived.md', 'revoked identity');
-  importBundle(target);
-  assert.equal(existsSync(path.join(home, 'projects', workspaceId, 'memory', 'items.jsonl')), false);
-  assert.equal(existsSync(path.join(home, 'memory', 'topics')), false);
 });

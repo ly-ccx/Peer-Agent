@@ -8,7 +8,7 @@ function createHarness(overrides = {}) {
     calls.push([name, ...args]);
     return `${name}-result`;
   };
-  const [registration] = createChatIpcRegistrations({
+  const [registration, runnerRegistration] = createChatIpcRegistrations({
     chat: {
       send: port('send'),
       startTask: port('start-task'),
@@ -20,6 +20,13 @@ function createHarness(overrides = {}) {
       contextRestored: port('context-restored'),
       ...overrides,
     },
+    goalRunner: {
+      getState: port('runner-get-state'),
+      start: port('runner-start'),
+      pause: port('runner-pause'),
+      resume: port('runner-resume'),
+      clear: port('runner-clear'),
+    },
   });
   const handlers = new Map();
   registration.register({
@@ -27,7 +34,13 @@ function createHarness(overrides = {}) {
       handlers.set(channel, handler);
     },
   });
-  return { calls, registration, handlers };
+  const runnerHandlers = new Map();
+  runnerRegistration.register({
+    handle(channel, handler) {
+      runnerHandlers.set(channel, handler);
+    },
+  });
+  return { calls, registration, runnerRegistration, handlers, runnerHandlers };
 }
 
 test('chat owner registers exactly the eight catalog channels', () => {

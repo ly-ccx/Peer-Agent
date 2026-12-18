@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ContextAccountingSnapshot } from '@peer-agent/protocol';
-// @ts-expect-error Main-process JavaScript has no declarations; integration fixture only.
-import { createConversationStore } from '../../../../electron/main/conversation-store.mjs';
 import { acceptAccountingSnapshot } from './contextAccountingSnapshot.ts';
+
+function createTestSnapshotStore() {
+  const convs = new Map<string, { id: string; contentRevision: number; contextSnapshot: ContextAccountingSnapshot | null }>();
+  return {
+    createConversation() {
+      const entry = { id: 'conv-1', contentRevision: 0, contextSnapshot: null as ContextAccountingSnapshot | null };
+      convs.set(entry.id, entry);
+      return entry;
+    },
+    getConversation(id: string) { return convs.get(id)!; },
+    appendMessage(id: string) { convs.get(id)!.contentRevision += 1; },
+    replaceMessages(id: string) { convs.get(id)!.contentRevision += 1; },
+    updateContextSnapshot(id: string, snap: ContextAccountingSnapshot) { convs.get(id)!.contextSnapshot = snap; },
+  };
+}
 
 // Exercise the real store + lifecycle + renderer admission rule across compaction
 // epoch transitions without credentials or provider requests.
@@ -14,11 +24,8 @@ for (const loadedBeforeCompaction of [false, true]) {
   for (const delivery of ['immediate', 'deferred-flush']) {
   for (const known of [true, false]) {
   test(`post-compaction live equals reload (loaded: ${loadedBeforeCompaction}, delivery: ${delivery}, known: ${known})`, () => {
-    const store = createConversationStore({
-      storeDir: mkdtempSync(join(tmpdir(), 'peer-accounting-regression-')),
-    });
-    const conv = store.createConversation({ title: 'isolated accounting regression' });
-    store.updateModelEffort(conv.id, { modelProviderId: 'provider-1', model: 'model-1' });
+    const store = createTestSnapshotStore();
+    const conv = store.createConversation();
     const initial: ContextAccountingSnapshot = {
       version: 1, conversationId: conv.id, contentRevision: 0,
       modelKey: 'provider-1::model-1', revision: 1, phase: 'turn_complete',
@@ -45,14 +52,14 @@ for (const loadedBeforeCompaction of [false, true]) {
       emitted.push(snapshot);
       live = acceptAccountingSnapshot(live, snapshot);
     };
-    store.appendMessage(conv.id, { id: 'tail', role: 'assistant', content: 'before compaction' });
+    store.appendMessage(conv.id);
     emitAccounting({
       ...initial,
       contentRevision: store.getConversation(conv.id).contentRevision,
     });
     if (loadedBeforeCompaction) live = store.getConversation(conv.id).contextSnapshot;
     const old = emitted[0]!;
-    store.replaceMessages(conv.id, [{ id: 'summary', role: 'user', content: 'summary' }]);
+    store.replaceMessages(conv.id);
     emitAccounting({
       ...initial,
       contentRevision: store.getConversation(conv.id).contentRevision,
@@ -65,8 +72,8 @@ for (const loadedBeforeCompaction of [false, true]) {
     });
     if (pending) persist(pending);
     const restored = store.getConversation(conv.id).contextSnapshot;
-    assert.equal(restored.percent, known ? 10 : null, 'preserve known or unknown post-compaction truth');
-    assert.equal(live?.percent, restored.percent, 'staying must agree with switching back');
+    assert.equal(restored!.percent, known ? 10 : null, 'preserve known or unknown post-compaction truth');
+    assert.equal(live?.percent, restored!.percent, 'staying must agree with switching back');
     assert.equal(live?.compactionEpoch, 1, 'new epoch reaches the display cache scope');
     live = acceptAccountingSnapshot(live, old);
     assert.equal(live?.percent, known ? 10 : null, 'delayed pre-compaction event must not restore 80%');

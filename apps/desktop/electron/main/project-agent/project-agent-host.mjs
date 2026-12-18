@@ -1,29 +1,21 @@
 import path from 'node:path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
-import { createEvidenceReader } from './evidence-reader.mjs';
-import { createEvidenceDeliveryProjection } from './evidence-deliveries.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
 import { createProjectObjectivesService } from './project-objectives-service.mjs';
 import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-memory-ipc.mjs';
 import { createProjectMemoryService } from './project-memory-service.mjs';
-import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { createDiagnosticsExport } from './diagnostics-export.mjs';
 
 /**
- * Desktop Project Bot host (ADR 133 & ADR 165 Wave 2B: Rust Peer Core owns all Bot
- * execution, turns, sessions, objectives, approvals, profiles, drafts, access policies,
- * model views, attention expiries, and change notifications — ZERO `fs.watch` and ZERO
- * direct disk stores for Project Bot state in Electron Main).
+ * Desktop Project Bot host (ADR 133 & ADR 165 Wave 3B: 100% Rust Peer Core authoritative).
  */
 export function registerDesktopProjectAgent({
   validateDesignFeedback,
   enabled,
   dataHome,
-  conversationStore,
-  goalPlanStore,
   workspace,
   broadcast,
   holdsLease,
@@ -34,7 +26,6 @@ export function registerDesktopProjectAgent({
   onReady = null,
   onAppendedMessage = null,
   onViewing = null,
-  acquireInteractiveRetentionCompatibility = null,
   classicCoreBridge = null,
 } = {}) {
   // Passive read-only views backed exclusively by Rust Core RPC snapshots & notifications.
@@ -82,31 +73,6 @@ export function registerDesktopProjectAgent({
     ));
     return match?.workspaceId ?? '';
   };
-
-  const readEvidenceBody = createEvidenceReader({
-    resolveScopedRecord: () => null,
-    projectDeliveries: createEvidenceDeliveryProjection({
-      getConversationId: (id) => getBotProfile(id)?.agentConversationId,
-      getPlan: (id) => goalPlanStore.getPlan(id),
-      getSession: () => null,
-    }),
-    findRecords: (refs, context) => {
-      const bot = context && getBotProfile(context.workspaceId);
-      if (!bot?.agentConversationId) return [];
-      if (context.task) {
-        const plan = goalPlanStore.getPlan(context.task.planId);
-        const origin = plan?.delegationOrigin;
-        return origin?.workspaceId === context.workspaceId && origin.sessionId === context.task.sessionId
-          && origin.matterId === context.matterId
-          ? goalPlanStore.findEvidenceIndexRecords(refs, plan)
-          : [];
-      }
-      if (context.matterId) return [];
-      return goalPlanStore.findConversationEvidenceRecords(refs, bot.agentConversationId);
-    },
-    readMessages: (id) => conversationStore.getPersistedConversationHistory(id)?.messages ?? [],
-    readArtifact: (ref, record) => readRegisteredArtifact(dataHome, ref, record),
-  });
 
   // Only project-agent-relevant settings keys should trigger renderer-wide reloads.
   const readRelevantSettingsFingerprint = () => {
@@ -225,7 +191,6 @@ export function registerDesktopProjectAgent({
       broadcast?.(channel, payload);
     },
     readAgentStatus: (workspaceId) => classicCoreBridge?.readProjectBotAgentStatus?.(workspaceId),
-    readEvidenceBody,
     readActivity: (workspaceId) => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
     readRecovery: (workspaceId) => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
     diagnostics: diagnosticsExport.execute,
@@ -376,19 +341,4 @@ export function registerDesktopProjectAgent({
     ...createProjectMemoryIpcRegistrations({ memory }),
     ...createProjectObjectivesIpcRegistrations({ objectives }),
   ];
-}
-
-function readRegisteredArtifact(dataHome, ref, record) {
-  if (typeof ref !== 'string' || !/^local-(?:shell|browser)-artifact:\/\//.test(ref)) return '';
-  const target = resolveArtifactOpenPath(ref, {
-    shell: path.join(dataHome, 'shell-artifacts'),
-    browser: path.join(dataHome, 'browser-artifacts'),
-  }, record?.createdAt);
-  if (!target) return '';
-  try {
-    if (statSync(target).isDirectory() || /\.(png|jpe?g|webp|gif)$/i.test(target)) return ref;
-    return readFileSync(target, 'utf8');
-  } catch {
-    return '';
-  }
 }

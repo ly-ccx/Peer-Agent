@@ -76,19 +76,12 @@ function verifyReleaseArtifacts() {
   writeFileSync(1, 'Using prebuilt Release binaries from desktop-prep\n');
 }
 
-function buildJavaScriptReferences() {
-  if (dryRun || !existsSync(join(root, 'packages/runtime-core/dist/index.js'))) {
-    run('pnpm', ['--filter', '@peer-agent/runtime-core', 'build']);
-  }
-}
-
 function buildVaultFixture() {
   run('cargo', ['build', '--locked', '-p', 'peer-credential-helper', '--features', 'test-fixtures', '--example', 'vault-fixture']);
 }
 
 function verifyContracts() {
   run('node', ['--test', 'scripts/native-cli/run-verification-command.test.mjs']);
-  buildJavaScriptReferences();
   run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures',
     '--example', 'model-config-conformance',
     '--example', 'terminal-conformance',
@@ -99,23 +92,11 @@ function verifyContracts() {
   run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-llm.test.mjs']);
   buildVaultFixture();
   run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-mcp.test.mjs']);
-  run('bun', ['scripts/native-cli/projection-contracts.ts']);
-  run('node', ['scripts/native-cli/terminal-store-conformance.mjs']);
   run('bun', ['scripts/native-cli/native-process-contracts.ts']);
   run('bun', ['scripts/native-cli/work-hook-contracts.ts']);
   run('bun', ['scripts/native-cli/conversation-execution-contracts.ts']);
   run('pnpm', ['--filter', '@peer-agent/protocol', 'build']);
-  run('cargo', ['build', '--locked', '-p', 'peer-store', '--example', 'conversation-execution-conformance']);
-  run('node', ['scripts/native-cli/conversation-execution-conformance.mjs', 'target/debug/examples/conversation-execution-conformance', join(output, 'conversation-execution-interop')]);
-  run('bun', ['scripts/native-cli/ordinary-exec-contracts.ts']);
-  run('bun', ['scripts/native-cli/compaction-contracts.ts']);
   run('bun', ['scripts/native-cli/network-contracts.ts']);
-  run('bun', ['scripts/native-cli/context-accounting-contracts.ts']);
-  run('bun', ['scripts/native-cli/usage-contracts.ts']);
-  run('node', ['scripts/native-cli/usage-ledger-contract.mjs']);
-  run('node', ['--test', 'packages/conversation-store/src/usage-ledger.test.mjs']);
-  run('node', ['scripts/native-cli/usage-ledger-conformance.mjs']);
-  run('bun', ['scripts/native-cli/usage-ledger-conformance.mjs']);
   run('node', ['scripts/native-cli/check-boundaries.mjs']);
   run('cargo', ['fmt', '--all', '--check']);
   run('cargo', ['clippy', '--locked', '-p', 'peer-cli', '-p', 'peer-protocol', '-p', 'peer-tui', '-p', 'peer-store', '-p', 'peer-runtime', '-p', 'peer-project-agent', '-p', 'peer-core-rpc', '--all-targets', '--features', 'peer-cli/test-fixtures,peer-store/test-fixtures', '--', '-D', 'warnings']);
@@ -161,10 +142,6 @@ function verifyReleaseAndPty() {
     run('cargo', ['build', '--release', '--locked', '-p', 'peer-credential-helper', '--bin', 'peer-credential-helper']);
   }
   run('bun', ['test', 'scripts/native-cli/cli-result.integration.test.ts'], { PEER_TEST_NATIVE_RESULT_BINARY: join(root, 'target/release/peer-native') });
-  run('cargo', ['build', '--locked', '-p', 'peer-store', '--example', 'transcript-conformance']);
-  run('bun', ['scripts/native-cli/transcript-conformance.ts', 'target/debug/examples/transcript-conformance']);
-  run('node', ['scripts/native-cli/context-store-conformance.mjs']);
-  run('bun', ['scripts/native-cli/context-store-conformance.mjs']);
   run('cargo', ['build', '--locked', '-p', 'peer-credential-helper', '--bin', 'peer-credential-helper']);
   run('cargo', ['build', '--locked', '-p', 'peer-runtime', '--example', 'helper-probe']);
   run(join(root, 'target/debug/examples/helper-probe'), [join(root, 'target/debug/peer-credential-helper')], { PATH: '/nonexistent' });

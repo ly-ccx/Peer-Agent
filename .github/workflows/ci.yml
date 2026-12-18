@@ -330,7 +330,7 @@ jobs:
         env:
           PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
         run: |
-          pnpm --filter '@peer-agent/conversation-store...' --filter '@peer-agent/protocol...' build
+          pnpm --filter '@peer-agent/protocol...' build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $daemonQa = Join-Path $env:RUNNER_TEMP ("daemon-upgrade-" + [guid]::NewGuid())
           New-Item -ItemType Directory -Path $daemonQa | Out-Null

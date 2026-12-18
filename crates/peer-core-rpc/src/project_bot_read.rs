@@ -212,6 +212,128 @@ pub fn handle_bot_list_obligation_grants(
     Ok(res)
 }
 
+fn is_hex_sha256(val: &str) -> bool {
+    val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_inline_image_blobs(page: &mut Value) {
+    let Some(messages) = page.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in messages {
+        let Some(attachments) = msg.get_mut("attachments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for att in attachments {
+            if let Some(obj) = att.as_object_mut()
+                && obj.get("kind").and_then(Value::as_str) == Some("image")
+                && obj
+                    .get("blobDigest")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hex_sha256)
+            {
+                obj.remove("dataUrl");
+                obj.remove("filePath");
+            }
+        }
+    }
+}
+
+fn is_uuid_v4(s: &str) -> bool {
+    uuid::Uuid::parse_str(s)
+        .ok()
+        .is_some_and(|u| u.get_version_num() == 4)
+}
+
+fn project_global_concierge_steps(messages: &[Value], message_id: &str) -> Option<Vec<Value>> {
+    let reply = messages.iter().find(|m| {
+        m["id"].as_str() == Some(message_id) && m["kind"].as_str() == Some("agent_reply")
+    })?;
+    let turn_id = reply["turnId"].as_str()?;
+    let turn = messages
+        .iter()
+        .find(|m| m["id"].as_str() == Some(turn_id) && m["kind"].as_str() == Some("agent_turn"))?;
+    let rounds = turn["rounds"].as_array()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut steps = Vec::new();
+    for round in rounds {
+        let Some(calls) = round["toolCalls"].as_array() else {
+            continue;
+        };
+        for call in calls {
+            let name = call["name"].as_str().unwrap_or("");
+            let expected_cap = match name {
+                "list_project_bots" => "local.project.concierge.list",
+                "inspect_project_bot" => "local.project.concierge.inspect",
+                "create_project_bot" => "local.project.concierge.create",
+                "peer_control_global_bot_create" => "local.peer_control.global_bot_create",
+                _ => continue,
+            };
+            if call["capabilityId"].as_str() != Some(expected_cap) {
+                continue;
+            }
+            let Some(tool_call_id) = call["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !seen.insert(tool_call_id.to_owned()) {
+                continue;
+            }
+            let output = &call["result"];
+            if output.is_null() {
+                continue;
+            }
+            let effect_status = call["effectStatus"].as_str().unwrap_or("");
+            let admitted = effect_status == "success";
+            let already_bound = admitted
+                && output["ok"] == false
+                && output["code"].as_str() == Some("ALREADY_BOUND");
+            let status = if matches!(effect_status, "denied" | "cancelled") {
+                "skipped"
+            } else if admitted && (output["ok"] == true || already_bound) {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            let mut step = json!({
+                "toolCallId": tool_call_id,
+                "tool": name,
+                "action": "run_tool",
+                "status": status,
+            });
+            if let (Some(start), Some(end)) =
+                (call["startedAtMs"].as_i64(), call["endedAtMs"].as_i64())
+                && end >= start
+            {
+                step["durationMs"] = json!(end - start);
+            }
+            let evidence_ref = call["evidenceRef"].as_str().filter(|s| !s.is_empty());
+            if let Some(ev) = evidence_ref {
+                step["evidenceRef"] = json!(ev);
+            }
+            let is_creation = matches!(
+                expected_cap,
+                "local.project.concierge.create" | "local.peer_control.global_bot_create"
+            );
+            if is_creation
+                && evidence_ref.is_some()
+                && status == "succeeded"
+                && let Some(dest_ws) = output["workspaceId"].as_str().filter(|s| is_uuid_v4(s))
+                && let Some(display_name) = output["displayName"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                step["destination"] = json!({
+                    "workspaceId": dest_ws,
+                    "displayName": display_name,
+                    "alreadyBound": already_bound,
+                });
+            }
+            steps.push(step);
+        }
+    }
+    Some(steps)
+}
+
 fn remove_delivered_pending(page: &mut Value) {
     let delivered: std::collections::HashSet<String> = page["messages"]
         .as_array()
@@ -466,6 +588,19 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
     if page["logicalConversationId"].is_null() {
         remove_delivered_pending(&mut page);
     }
+    if page["ok"] == true {
+        strip_inline_image_blobs(&mut page);
+        if let Some(ref msg_id) = opts.process_for
+            && host
+                .profiles()
+                .read(workspace_id)
+                .is_some_and(|p| p.is_global())
+            && let Some(messages) = page["messages"].as_array()
+            && let Some(steps) = project_global_concierge_steps(messages, msg_id)
+        {
+            page["conciergeSteps"] = Value::Array(steps);
+        }
+    }
     Ok(page)
 }
 
@@ -583,7 +718,30 @@ pub fn handle_bot_get_session(ctx: &ServerContext, params: Value) -> Result<Valu
         .unwrap_or("");
     let detail = params.get("detail").and_then(Value::as_str);
     match get_session_projected(&ctx.config.data_home, session_id, detail) {
-        Some(session) => Ok(json!({ "ok": true, "session": session })),
+        Some(mut session) => {
+            if let Some(plan_id) = session["report"]["planId"]
+                .as_str()
+                .or_else(|| session["planId"].as_str())
+                .filter(|s| !s.is_empty())
+                && let Ok(Some(plan)) =
+                    peer_store::GoalStore::new(&ctx.config.data_home).read_plan_snapshot(plan_id)
+            {
+                let task_plan = json!({
+                    "planId": plan["planId"],
+                    "conversationId": plan["conversationId"],
+                    "title": plan["title"],
+                    "goal": plan["goal"],
+                    "tasks": plan["tasks"],
+                    "boundaries": plan["boundaries"],
+                    "targetWorkspacePath": plan["targetWorkspacePath"],
+                    "delegationOrigin": plan["delegationOrigin"],
+                    "baseCommit": plan["baseCommit"],
+                    "deliveryBinding": plan["deliveryBinding"],
+                });
+                session["taskPlan"] = task_plan;
+            }
+            Ok(json!({ "ok": true, "session": session }))
+        }
         None => Ok(json!({ "ok": false, "code": "NOT_FOUND" })),
     }
 }

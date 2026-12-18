@@ -1395,6 +1395,87 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
             }
         }
     }
+    // Include durable terminal global bot creation approval receipts from the ledger
+    // (parity with retired global-concierge-presentation.mjs).
+    if BotProfileStore::new(home)
+        .read(workspace)
+        .is_some_and(|p| p.is_global())
+    {
+        let file = home
+            .join("project-runtime")
+            .join(workspace)
+            .join("approvals.jsonl");
+        if file.is_file() {
+            let mut folded: Vec<(String, Value)> = Vec::new();
+            let mut pos: HashMap<String, usize> = HashMap::new();
+            ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, |row| {
+                ApprovalStore::is_project_turn(row)
+                    && matches!(
+                        row["capabilityId"].as_str(),
+                        Some(
+                            "local.project.concierge.create"
+                                | "local.peer_control.global_bot_create"
+                        )
+                    )
+                    && matches!(
+                        row["state"].as_str(),
+                        Some("approved" | "denied" | "cancelled" | "expired")
+                    )
+                    && row["workspaceId"].as_str() == Some(workspace)
+                    && row["conversationId"].as_str() == Some(conversation)
+            });
+            let mut card_index: HashMap<String, usize> = cards
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, card)| Some((card["cardId"].as_str()?.to_owned(), idx)))
+                .collect();
+            for (_, row) in folded {
+                let (
+                    Some(approval_id),
+                    Some(cap_id),
+                    Some(turn_id),
+                    Some(tool_call_id),
+                    Some(state),
+                ) = (
+                    row["approvalId"].as_str().filter(|s| !s.is_empty()),
+                    row["capabilityId"].as_str(),
+                    row["turnId"].as_str().filter(|s| !s.is_empty()),
+                    row["toolCallId"].as_str().filter(|s| !s.is_empty()),
+                    row["state"].as_str(),
+                )
+                else {
+                    continue;
+                };
+                let card_id = format!("card:approval:{approval_id}");
+                let review_json =
+                    serde_json::to_string(&json!({ "approvalScope": row["approvalScope"] }))
+                        .unwrap_or_else(|_| "{}".to_owned());
+                let card = json!({
+                    "cardId": card_id,
+                    "kind": "approval",
+                    "content": cap_id,
+                    "resolvedState": "resolved",
+                    "resolution": { "state": state },
+                    "actions": [],
+                    "approvalReview": review_json,
+                    "refs": {
+                        "approvalId": approval_id,
+                        "capabilityId": cap_id,
+                        "conversationId": conversation,
+                        "turnId": turn_id,
+                        "toolCallId": tool_call_id,
+                        "decisionReason": row["decisionReason"],
+                    },
+                });
+                if let Some(&idx) = card_index.get(&card_id) {
+                    cards[idx] = card;
+                } else {
+                    card_index.insert(card_id, cards.len());
+                    cards.push(card);
+                }
+            }
+        }
+    }
     json!({"ok":true,"approvals":[],"directCards":cards})
 }
 

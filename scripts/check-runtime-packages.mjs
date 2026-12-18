@@ -10,7 +10,6 @@ const mode = process.argv[2] ?? '--smoke';
 const expectedVersion = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const packages = [
   { dir: 'packages/protocol', name: '@peer-agent/protocol' },
-  { dir: 'packages/runtime-core', name: '@peer-agent/runtime-core' },
 ];
 
 // Host adapters stay private and must not publish as open runtime.
@@ -136,11 +135,6 @@ try {
     const manifest = readTarJson(tarball, 'package/package.json');
     assertPackageManifest(manifest, pkg.name);
     assertTarballContents(tarball, pkg.name);
-
-    if (pkg.name === '@peer-agent/runtime-core') {
-      // runtime-core is host-neutral pure logic; may have no runtime deps.
-      assert.equal(manifest.dependencies?.['@peer-agent/runtime-node'], undefined);
-    }
   }
 
   if (mode === '--smoke') {
@@ -153,7 +147,6 @@ try {
           type: 'module',
           dependencies: {
             '@peer-agent/protocol': `file:${tarballs.get('@peer-agent/protocol')}`,
-            '@peer-agent/runtime-core': `file:${tarballs.get('@peer-agent/runtime-core')}`,
           },
         },
         null,
@@ -191,7 +184,6 @@ try {
           type: 'module',
           dependencies: {
             '@peer-agent/protocol': `file:${tarballs.get('@peer-agent/protocol')}`,
-            '@peer-agent/runtime-core': `file:${tarballs.get('@peer-agent/runtime-core')}`,
           },
         },
         null,
@@ -205,13 +197,8 @@ try {
       join(consumerDir, 'smoke.mjs'),
       `import assert from 'node:assert/strict';
 import { RUNTIME_EVENT_PROTOCOL_VERSION } from '@peer-agent/protocol';
-import { createCapabilityProviderRegistry } from '@peer-agent/runtime-core';
 
 assert.equal(typeof RUNTIME_EVENT_PROTOCOL_VERSION, 'number');
-assert.equal(typeof createCapabilityProviderRegistry, 'function');
-const registry = createCapabilityProviderRegistry();
-assert.equal(typeof registry.replace, 'function');
-assert.equal(typeof registry.unregister, 'function');
 
 console.log('external host smoke ok');
 `,

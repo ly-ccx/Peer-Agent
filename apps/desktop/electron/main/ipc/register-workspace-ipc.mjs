@@ -59,3 +59,24 @@ export function createWorkspaceIpcRegistrations({ workspace, searchFiles } = {})
     }),
   ]);
 }
+
+export function createCoreWorkspaceService({ bridge, defaultWorkspacePath, chooseDirectory }) {
+  return Object.freeze({
+    listWorkspaces: bridge.workspaceList,
+    ensureDefaultWorkspace: bridge.workspaceEnsureDefault,
+    previewDefaultWorkspace: () => bridge.workspacePreviewDefault(defaultWorkspacePath),
+    addWorkspace: async (sender, p = {}) => {
+      const dir = p?.path?.trim() || await chooseDirectory(sender);
+      return dir ? bridge.workspaceAdd(dir) : null;
+    },
+    setActiveWorkspace: bridge.workspaceSetActive,
+    removeWorkspace: bridge.workspaceRemove,
+    updateWorkspace: bridge.workspaceUpdate,
+    addLinkedFolder: async (sender, p = {}) =>
+      bridge.workspaceAddLinkedFolder({ ...p, folderPath: p?.folderPath?.trim() || await chooseDirectory(sender) }),
+    removeLinkedFolder: bridge.workspaceRemoveLinkedFolder,
+    setPrimaryFolder: bridge.workspaceSetPrimary,
+    getWorkspaceInfo: bridge.workspaceInfo,
+    searchFiles: bridge.workspaceSearchFiles,
+  });
+}

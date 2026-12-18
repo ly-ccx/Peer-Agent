@@ -5,7 +5,12 @@ const owner = (ownerName, register) => ({ owner: ownerName, register });
  * Preserves main-window sender authentication in Electron shell and forwards
  * all prediction logic to Rust Peer Core (`input_prediction.*`).
  */
-export function createInputPredictionIpcRegistrations({ prediction, trustedWindows } = {}) {
+export function createInputPredictionIpcRegistrations({ prediction, bridge, trustedWindows } = {}) {
+  prediction ||= bridge ? {
+    request: bridge.inputPredictionRequest, cancel: bridge.inputPredictionCancel,
+    cancelOwner: bridge.inputPredictionCancelOwner, validate: bridge.inputPredictionValidate,
+    status: bridge.inputPredictionStatus, dispose: () => {},
+  } : null;
   const senders = new Map();
 
   function resolveOwner(sender) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { createConversationStore } from '@peer-agent/conversation-store';
+import { createFixtureConversationStore as createConversationStore } from './fixture-data-seeder.mjs';
 import { setFixtureBotAccess } from './bot-access-policy-checks.mjs';
 import { openTaskInspector, taskEntry } from './bot-work-panel-checks.mjs';
 

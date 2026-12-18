@@ -79,8 +79,8 @@ function awaitImport() {
 await new Promise((resolve) => httpServer.listen(pagePort, '127.0.0.1', resolve));
 const pageUrl = `http://127.0.0.1:${pagePort}/`;
 
-const { createConversationStore } = await import(
-  pathToFileURL(path.resolve(process.cwd(), '../../packages/conversation-store/src/index.mjs')).href
+const { createFixtureConversationStore: createConversationStore } = await import(
+  pathToFileURL(path.resolve(process.cwd(), 'scripts/fixture-data-seeder.mjs')).href
 );
 mkdirSync(home, { recursive: true });
 writeFileSync(path.join(home, 'settings.json'), `${JSON.stringify({
