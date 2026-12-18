@@ -16,6 +16,7 @@ import * as drawerState from './state/drawerState.ts';
 import * as botWorkPanelState from './state/botWorkPanelState.ts';
 import * as taskExecutionDuration from './state/taskExecutionDuration.ts';
 import * as collaboration from './matter/collaboration.ts';
+import * as focusSlot from './matter/focusSlot.ts';
 import * as projectionAnchoring from './state/projectionAnchoring.ts';
 
 const require = createRequire(import.meta.url);
@@ -84,6 +85,8 @@ test('ADR 164 Wave D3.2: legacy no-spec & no-report MatterDossier defaults direc
       matterEvidenceTask: () => undefined,
     },
     './MatterPrimitives': { MatterTime: () => null },
+    './focusSlot': focusSlot,
+    './MatterDetailsPanel': { MatterDetailsPanel: () => null, ParallelRunsList: () => null },
     './collaboration': collaboration,
   }) as typeof import('./matter/MatterDossier');
 
@@ -391,5 +394,5 @@ test('ADR 164 Wave D review fix #2: Finalization omits duplicate detailLine and 
   assert.doesNotMatch(runningHtml, /执行状态未确认，需人工核对后决定后续/);
 
   const detailSrc = readFileSync(join(rootDir, 'matter/MatterDetailView.tsx'), 'utf8');
-  assert.match(detailSrc, /omitPresentationDetail=\{Boolean\(authoritativePresentation\)\}/);
+  assert.doesNotMatch(detailSrc, /<Finalization\b/);
 });

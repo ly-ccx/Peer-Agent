@@ -28,6 +28,7 @@ import * as verdictStripMod from './task-workspace/verdictStrip.ts';
 import * as failurePresMod from './state/matterFailurePresentation.ts';
 import * as attentionStore from './state/projectionAttentionStore.ts';
 import * as runtimeBrandCatalog from './runtimeBrandCatalog.ts';
+import * as focusSlot from './matter/focusSlot.ts';
 
 const require = createRequire(import.meta.url);
 const rootDir = resolve(dirname(new URL(import.meta.url).pathname));
@@ -182,7 +183,8 @@ test('E02-v2 static invariants: projectionStatusLabel deleted, zero bare <p>{sum
   const detailSrc = readFileSync(join(rootDir, 'matter/MatterDetailView.tsx'), 'utf8');
   assert.doesNotMatch(detailSrc, /projectionStatusLabel/);
   assert.doesNotMatch(detailSrc, /<Receipt\b/);
-  assert.match(detailSrc, /<MarkdownMessage\s+content=\{trimmedSummary\}/);
+  assert.doesNotMatch(detailSrc, /<Finalization\b/);
+  assert.doesNotMatch(detailSrc, /<p>\{[^}]*summary[^}]*\}<\/p>/);
 
   const finalizationSrc = readFileSync(join(rootDir, 'matter/Finalization.tsx'), 'utf8');
   assert.doesNotMatch(finalizationSrc, /Math\.floor\([^)]*\/\s*1000\)\}s/);
@@ -417,6 +419,8 @@ test('E02-v2 S5 MatterDossier & S7 TaskBranchLineage de-Git non-git_worktree (in
     '../state/matterDisplayState': matterDisplayState,
     './MatterEvidence': { MatterEvidence: () => null, MatterSettledEvidence: () => null, matterEvidenceTask: () => undefined },
     './MatterPrimitives': { MatterTime: () => null },
+    './focusSlot': focusSlot,
+    './MatterDetailsPanel': { MatterDetailsPanel: () => null, ParallelRunsList: () => null },
     './collaboration': {
       artifactEmptyCopy: () => '',
       artifactFailureCopy: () => null,
@@ -457,6 +461,7 @@ test('E02-v2 S5 MatterDossier & S7 TaskBranchLineage de-Git non-git_worktree (in
     deliveryHistory: [],
     workspaceBinding: 'in_place',
     specArtifact: { kind: 'spec', relativePath: 'spec.md', sha256: 'a', bytes: 10, version: 1, createdAt: '2026-12-17T06:00:00Z' },
+    latestReportArtifact: { kind: 'report', relativePath: 'report.md', sha256: 'b', bytes: 42, version: 1, createdAt: '2026-12-17T06:01:00Z' },
   };
   const inPlaceHtml = renderToStaticMarkup(createElement(MatterDossier, {
     workspaceId: 'w',
@@ -472,6 +477,7 @@ test('E02-v2 S5 MatterDossier & S7 TaskBranchLineage de-Git non-git_worktree (in
     matterId: 'm-legacy',
     workspaceBinding: undefined,
     specArtifact: undefined,
+    latestReportArtifact: undefined,
     legacyCompat: true,
   };
   const legacyHtml = renderToStaticMarkup(createElement(MatterDossier, {

@@ -18,7 +18,147 @@
   box-shadow: var(--gate-shadow);
   font: 13px/1.45 var(--font-sans, system-ui);
 }
-.decision-gate-card[data-surface="detail"] { border-radius: var(--ui-radius-control); padding: 12px 14px; }
+.decision-gate-card[data-surface="detail"] {
+  border: 0;
+  border-radius: var(--ui-radius-inset);
+  padding: 13px 14px;
+  gap: 10px;
+  box-shadow: none;
+  background: var(--paper-sunken);
+}
+.decision-gate-card[data-surface="detail"][data-status="open"] {
+  background: var(--gate-warm);
+}
+.decision-gate-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 630;
+  color: var(--gate-primary);
+  min-width: 0;
+}
+.decision-gate-kicker > svg {
+  flex: none;
+  color: var(--state-warning);
+}
+.decision-gate-tag {
+  margin-inline-start: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--gate-secondary);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.decision-gate-head-right {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.decision-gate-option-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.decision-gate-option-left > span:last-child {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.decision-gate-radio {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--control-fill);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.decision-gate-radio.is-accent {
+  background: var(--gate-solid);
+  color: var(--gate-on-solid);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option[aria-pressed="true"] .decision-gate-radio {
+  background: var(--gate-on-solid);
+  color: var(--gate-solid);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-question h3 {
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.5;
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-options {
+  gap: 5px;
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option {
+  border: 0;
+  min-height: 36px;
+  padding: 8px 11px;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-raised);
+  color: var(--gate-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option:enabled:hover {
+  background: var(--control-fill);
+}
+[data-theme="dark"] .decision-gate-card[data-surface="detail"][data-status="open"] .decision-gate-option {
+  background: var(--gate-fill);
+}
+[data-theme="dark"] .decision-gate-card[data-surface="detail"][data-status="open"] .decision-gate-option:enabled:hover {
+  background: var(--gate-hover);
+}
+[data-theme="dark"] .decision-gate-card[data-surface="detail"][data-status="open"] textarea {
+  background: var(--gate-fill);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option small {
+  border-radius: var(--ui-radius-sm);
+  background: var(--gate-tag);
+  color: var(--gate-tag-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option[aria-pressed="true"],
+.decision-gate-card[data-surface="detail"] .decision-gate-option[aria-pressed="true"]:enabled:hover,
+[data-theme="dark"] .decision-gate-card[data-surface="detail"][data-status="open"] .decision-gate-option[aria-pressed="true"],
+[data-theme="dark"] .decision-gate-card[data-surface="detail"][data-status="open"] .decision-gate-option[aria-pressed="true"]:enabled:hover {
+  background: var(--gate-solid);
+  color: var(--gate-on-solid);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-option[aria-pressed="true"] small {
+  background: var(--gate-solid);
+  color: var(--gate-on-solid);
+}
+.decision-gate-card[data-surface="detail"] textarea {
+  border: 0;
+  background: var(--paper-raised);
+  color: var(--gate-primary);
+  border-radius: var(--ui-radius-control-compact);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-link {
+  padding: 4px 6px;
+  border-radius: var(--ui-radius-sm);
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: transparent;
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-link:enabled:hover {
+  background: var(--gate-hover);
+  color: var(--gate-primary);
+}
+.decision-gate-card[data-surface="detail"] .decision-gate-submit {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 560;
+  border-radius: var(--ui-radius-control-compact);
+}
 .decision-gate-header, .matter-attention-strip, .decision-gate-conflict {
   display: flex;
   gap: 8px;

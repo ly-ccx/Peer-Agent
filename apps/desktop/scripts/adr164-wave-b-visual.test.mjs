@@ -615,8 +615,8 @@ function collectDomMetrics() {
   const s8Badge = document.querySelector('.bot-badge')?.textContent?.trim() || null;
   const s8FooterText = document.querySelector('.bot-sidebar-attention')?.textContent?.trim() || null;
   const s4ActiveHeading = document.querySelector('[data-work-matters] .bot-work-panel-section-head')?.textContent?.trim() || null;
-  const s5PrimaryButtons = document.querySelectorAll('.matter-presentation-actions .matter-role-go').length;
-  const s5OwnerWaitCards = document.querySelectorAll('.matter-callout-card.is-owner').length;
+  const s5PrimaryButtons = document.querySelectorAll('[data-matter-focus-slot] .matter-btn-primary').length;
+  const s5OwnerWaitCards = document.querySelectorAll('[data-slot-kind="owner_confirm"]').length;
   const projBar = document.querySelector('.needs-you-bar')?.textContent?.trim() || null;
 
   return {
@@ -764,7 +764,7 @@ test('ADR 164 Wave B dual-theme hidden Electron Retina visual evidence & E02-v2 
     await page.locator('.bot-work-panel[data-matter-phase="overview"]').waitFor();
     await page.locator('.bot-work-panel [data-matter-row="m60"]').first().click();
     await page.locator('.matter-ledger-bar nav').filter({ hasText: '#60' }).waitFor();
-    await page.locator('.matter-presentation-card[data-tone="warn"]').waitFor();
+    await page.locator('[data-matter-focus-slot][data-slot-kind="dirty_worktree"][data-tone="warn"]').waitFor();
     await page.waitForFunction(() => !document.getAnimations().some(a => a.effect?.getTiming().iterations !== Infinity && a.playState === 'running'));
 
     const parityMetrics = await page.evaluate(collectDomMetrics);
@@ -782,9 +782,8 @@ test('ADR 164 Wave B dual-theme hidden Electron Retina visual evidence & E02-v2 
     assert.ok(actionKinds.includes('inspect_dirty_worktree'));
     assert.ok(actionKinds.includes('ask_worker_commit'));
     assert.ok(actionKinds.includes('discard_worktree'));
-    const mergeBtn = parityMetrics.s5?.actions.find(a => a.kind === 'merge_worktree');
-    assert.equal(mergeBtn?.disabled, true, 'dirty worktree merge button must be disabled');
-    assert.equal(parityMetrics.s5?.primaryButtons, 1, 'Frost v2: at most one primary button on presentation card');
+    assert.equal(actionKinds.includes('merge_worktree'), false, 'dirty worktree hides disabled merge button (tag explains commit prerequisite)');
+    assert.equal(parityMetrics.s5?.primaryButtons, 1, 'Frost v2: at most one primary button on focus slot');
     assert.equal(parityMetrics.s5?.ownerWaitCards, 0, 'no duplicate ownerWait amber card when presentation owns dirty-worktree needs_user');
 
     if (SHOT_DIR) {

@@ -72,13 +72,12 @@ test('Matter decision Enter shares the submit lock and preserves IME, multiline 
     return question.locator('textarea');
   };
   await open('conflict', 'dark');
-  const fold = page.locator('.matter-card-fold summary').first();
+  const noteTrigger = page.locator('[data-matter-note-trigger]');
   await page.keyboard.press('Tab');
-  await fold.focus();
-  assert.deepEqual(await fold.evaluate(summary => [
-    summary.matches(':focus-visible'), getComputedStyle(summary).outlineStyle,
-    getComputedStyle(summary.querySelector('.matter-fold-label')).outlineStyle,
-  ]), [true, 'none', 'solid']);
+  await noteTrigger.focus();
+  assert.deepEqual(await noteTrigger.evaluate(el => [
+    el.matches(':focus-visible'), getComputedStyle(el).outlineStyle,
+  ]), [true, 'solid']);
   const input = await edit(0);
   await input.press('Enter');
   await input.fill('保留草稿');

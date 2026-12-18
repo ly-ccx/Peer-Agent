@@ -163,8 +163,8 @@ test('Decision Gate, hidden dual-theme Electron', {timeout:120000}, async t => {
     assert.deepEqual(state.resize,name==='answered-paper'?[]:['none','none']);
     if (name==='conflict-obsidian') assert.deepEqual([state.width,state.height],[960,720]);
     for (const [surface,,radius,padding] of state.geometry) {
-      assert.equal(radius,surface==='chat'?'12px':'10px');
-      assert.equal(padding,surface==='chat'?'14px 16px':'12px 14px');
+      assert.equal(radius,'12px');
+      assert.equal(padding,surface==='chat'?'14px 16px':'13px 14px');
     }
   }
   const draft='先发内测公告，明天汇总反馈。';

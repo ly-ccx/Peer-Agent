@@ -173,12 +173,9 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await capture('crafted-icons-real-' + theme + '.png');
     await resize(1200, theme === 'light' ? 760 : 880);
     await open('matter', theme);
-    const ledger = page.locator('details.matter-ledger-links');
-    const summary = ledger.locator(':scope > summary');
-    await summary.getByText('执行信息与外链', { exact: true }).waitFor();
-    assert.equal(await ledger.getAttribute('open'), null);
-    await summary.click();
-    assert.equal(await ledger.evaluate(node => node.open), true);
+    const detailsTab = page.locator('[data-dossier-tab="details"]');
+    if (await detailsTab.count()) await detailsTab.click();
+    await page.locator('[data-matter-details]').getByText('运行信息与外链', { exact: true }).waitFor();
     const gallery = page.locator('.matter-gallery');
     await gallery.getByRole('button').nth(3).waitFor();
     assert.equal(await gallery.locator('img').count(), 4);
