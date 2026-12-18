@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createProjectAgentApplicationService } from '../project-agent/project-agent-application-service.mjs';
-import { createWorkPanelGitStatus } from '../project-agent/work-panel-git-status.mjs';
-import { resolve } from 'node:path';
 import { createProjectAgentIpcRegistrations } from './register-project-agent-ipc.mjs';
 
 const CHANNELS = [
@@ -178,28 +176,31 @@ test('matter IPC forwards collaboration methods without rewriting them', async (
   assert.deepEqual(calls.map((row) => row[1].method), methods);
 });
 
-test('Git status IPC accepts only registered workspace IDs and never forwards renderer paths', async () => {
-  const path = resolve('registered-workspace');
-  const lookedUp = [];
-  const queried = [];
-  const readGitStatus = createWorkPanelGitStatus({
-    resolveWorkspacePath: id => { lookedUp.push(id); return id === 'known' ? path : undefined; },
-    read: async input => { queried.push(input); throw Object.assign(new Error(), { reason: 'git_not_repository' }); },
-  });
+test('Git status and botGit IPC channels forward payloads cleanly to Rust Core bridge ports', async () => {
+  const calls = [];
+  const readGitStatus = async (payload) => { calls.push(['read-git-status', payload]); return { kind: 'not-git' }; };
+  const botGit = {
+    overview: async (payload) => { calls.push(['overview', payload]); return { ok: true, isGitRepo: false }; },
+    branches: async (payload) => { calls.push(['branches', payload]); return { ok: true, branches: [] }; },
+    switchBranch: async (payload) => { calls.push(['switch-branch', payload]); return { ok: true }; },
+    createBranch: async (payload) => { calls.push(['create-branch', payload]); return { ok: true }; },
+    setDefaultBase: async (payload) => { calls.push(['set-default-base', payload]); return { ok: true }; },
+    invalidateWorkspace: (id) => { calls.push(['invalidate', id]); },
+  };
   const projectAgent = createProjectAgentApplicationService({ enabled: () => true });
   const handlers = new Map();
-  const [registration] = createProjectAgentIpcRegistrations({ projectAgent, readGitStatus });
+  const [registration] = createProjectAgentIpcRegistrations({ projectAgent, readGitStatus, botGit });
   registration.register({ handle: (channel, handler) => handlers.set(channel, handler) });
-  const invoke = handlers.get('project-agent:read-git-status');
-  assert.equal(typeof invoke, 'function');
-  for (const payload of [undefined, '/tmp', ['known'], { path }, { workspaceId: '../known' }, { workspaceId: '' },
-    { workspaceId: 'known', path }, { workspaceId: 'known', operation: 'log' }, { workspaceId: 'unknown' }]) {
-    assert.equal((await invoke({}, payload)).kind, 'invalid-workspace');
-  }
-  assert.deepEqual(lookedUp, ['unknown']);
-  assert.deepEqual(queried, []);
-  assert.equal((await invoke({}, { workspaceId: 'known' })).kind, 'not-git');
-  assert.deepEqual(queried, [{ path }]);
+
+  assert.deepEqual(await handlers.get('project-agent:read-git-status')({}, { workspaceId: 'known' }), { kind: 'not-git' });
+  assert.deepEqual(await handlers.get('project-agent:git-overview')({}, { workspaceId: 'known' }), { ok: true, isGitRepo: false });
+  assert.deepEqual(await handlers.get('project-agent:git-branches')({}, { workspaceId: 'known' }), { ok: true, branches: [] });
+  assert.deepEqual(await handlers.get('project-agent:git-switch-branch')({}, { workspaceId: 'known', branch: 'main' }), { ok: true });
+  assert.deepEqual(await handlers.get('project-agent:git-create-branch')({}, { workspaceId: 'known', name: 'feat/test' }), { ok: true });
+  assert.deepEqual(await handlers.get('project-agent:git-set-default-base')({}, { workspaceId: 'known', baseBranch: 'main' }), { ok: true });
+  assert.deepEqual(calls.map(([op]) => op), [
+    'read-git-status', 'overview', 'branches', 'switch-branch', 'create-branch', 'set-default-base',
+  ]);
 });
 
 test('证据正文只经 read-evidence 通道从 main 读出', async () => {

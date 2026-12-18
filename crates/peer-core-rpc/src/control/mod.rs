@@ -34,9 +34,21 @@ pub(crate) fn local_only(method: &str) -> bool {
             | "project.inline_canvas.read"
             | "project.bot.read_input_image"
             | "attachments.ingest_path"
-    ) || ["project.worker.", "project.worktree.", "project.wait."]
-        .iter()
-        .any(|s| method.starts_with(s))
+    ) || [
+        "project.worker.",
+        "project.worktree.",
+        "project.wait.",
+        "file.",
+        "fs.",
+        "git.",
+        "project.git.",
+        "resource_window.",
+        "resource_edit.",
+        "interactive_results.",
+        "resource_presentation.",
+    ]
+    .iter()
+    .any(|s| method.starts_with(s))
 }
 pub(crate) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Value, RpcError> {
     if !ctx.daemon_runtime() {

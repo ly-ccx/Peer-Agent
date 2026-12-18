@@ -1,7 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { normalizeResourceWindowOwner, normalizeResourceWindowRequest } from '@peer-agent/protocol';
-import { interactiveReadingSourceBinding } from './host-runtime/interactive-results.mjs';
+import {
+  normalizeInteractiveOwner,
+  normalizeInteractiveReference,
+  normalizeResourceWindowOwner,
+  normalizeResourceWindowRequest,
+} from '@peer-agent/protocol';
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+}
+function interactiveReadingSourceBinding(rawOwner, rawReference) {
+  const owner = normalizeInteractiveOwner(rawOwner);
+  const reference = normalizeInteractiveReference(rawReference);
+  if (!owner || !reference || canonicalJson(owner) !== canonicalJson(reference.owner)) {
+    throw Object.assign(new Error('interactive_scope_denied'), { code: 'interactive_scope_denied' });
+  }
+  return `sha256:${createHash('sha256').update(canonicalJson(['peer-interactive-reading-source-1', owner, reference])).digest('hex')}`;
+}
 
 const digest = value => `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 export const resourceWindowSourceBinding = scope => scope.resource?.kind === 'interactive'

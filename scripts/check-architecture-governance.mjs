@@ -410,14 +410,50 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/project-agent/bot-access-policy-service.mjs',
     'packages/runtime-sdk',
     'packages/system-context',
+    // ADR 165 Wave 3A: retired Electron main FileAccess / DocumentPreview / Git / Project-Git /
+    // ResourceEdit (and project-runtime SQLite) / InteractiveResults (OpenUI) JS services & stores.
+    'apps/desktop/electron/main/file-access-application-service.mjs',
+    'apps/desktop/electron/main/bot-document-reference.mjs',
+    'apps/desktop/electron/main/bot-document-sources.mjs',
+    'apps/desktop/electron/main/document-observation.mjs',
+    'apps/desktop/electron/main/document-preview-access.mjs',
+    'apps/desktop/electron/main/document-preview-diff.mjs',
+    'apps/desktop/electron/main/document-preview-path.mjs',
+    'apps/desktop/electron/main/document-preview-sources.mjs',
+    'apps/desktop/electron/main/git-document-reader.mjs',
+    'apps/desktop/electron/main/historical-document-path.mjs',
+    'apps/desktop/electron/main/project-agent/bot-git-service.mjs',
+    'apps/desktop/electron/main/project-agent/work-panel-git-status.mjs',
+    'apps/desktop/electron/main/host-runtime/git-read.mjs',
+    'apps/desktop/electron/main/resource-edit-application-service.mjs',
+    'apps/desktop/electron/main/resource-edit-execution-journal.mjs',
+    'apps/desktop/electron/main/resource-edit-execution-record.mjs',
+    'apps/desktop/electron/main/resource-edit-permission-bridge.mjs',
+    'apps/desktop/electron/main/resource-edit-runtime.mjs',
+    'apps/desktop/electron/main/resource-edit-sources.mjs',
+    'apps/desktop/electron/main/resource-edit-submission-host.mjs',
+    'apps/desktop/electron/main/resource-edit-submission-service.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-storage.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-execution-storage.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/bot-access-policy.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/input-queue-lock.mjs',
+    'apps/desktop/electron/main/host-runtime/sqlite',
+    'apps/desktop/electron/main/local-conditional-file-provider.mjs',
+    'apps/desktop/electron/main/resource-file-replace-projection.mjs',
+    'apps/desktop/electron/main/file-mutation-lock.mjs',
+    'apps/desktop/electron/main/versioned-file-diff.mjs',
+    'apps/desktop/electron/main/interactive-results',
+    'apps/desktop/electron/main/host-runtime/interactive-results.mjs',
+    'apps/desktop/electron/main/host-runtime/interactive-results',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
   }
 
-  // ADR 165 Wave 2A + 2B: required Rust RPC modules owning Settings, Workspace, ModelRouting,
-  // Skills, InputPrediction, Project Attachments/InlineCanvas, and Obligation Audit Log.
+  // ADR 165 Wave 2A + 2B + 3A: required Rust RPC modules owning Settings, Workspace, ModelRouting,
+  // Skills, InputPrediction, Project Attachments/InlineCanvas, Obligation Audit Log,
+  // FileAccess/FS/Git, ResourceEdit, and InteractiveResults/OpenUI.
   for (const rustRpcModule of [
     'crates/peer-core-rpc/src/settings_rpc.rs',
     'crates/peer-core-rpc/src/workspace_rpc.rs',
@@ -426,9 +462,12 @@ function assertDesktopConvergedOnRustCore() {
     'crates/peer-core-rpc/src/input_prediction_rpc.rs',
     'crates/peer-core-rpc/src/project_attachments_rpc.rs',
     'crates/peer-core-rpc/src/obligation_log.rs',
+    'crates/peer-core-rpc/src/fs_rpc.rs',
+    'crates/peer-core-rpc/src/resource_edit_rpc.rs',
+    'crates/peer-core-rpc/src/interactive_rpc.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustRpcModule))) {
-      fail(`Required Rust Peer Core Wave 2A RPC module is missing: ${rustRpcModule}`);
+      fail(`Required Rust Peer Core Wave 2A/3A RPC module is missing: ${rustRpcModule}`);
     }
   }
 
@@ -503,8 +542,35 @@ function assertDesktopConvergedOnRustCore() {
   }
   const mainSourceForWatchCheck = readText('apps/desktop/electron/main/main.mjs');
   const mainWatchCalls = [...mainSourceForWatchCheck.matchAll(/\b(?:fs\.watch|fsWatch)\s*\(/g)];
-  if (mainWatchCalls.length > 1) {
-    fail(`apps/desktop/electron/main/main.mjs has ${mainWatchCalls.length} fs.watch calls; only the Wave-3 workspace dir watcher (fileAccessApplicationService) may remain.`);
+  if (mainWatchCalls.length > 0) {
+    fail(`apps/desktop/electron/main/main.mjs has ${mainWatchCalls.length} fs.watch calls; Wave 3A moved workspace watching to Rust notify (fs.watch_dirs).`);
+  }
+
+  // ADR 165 Wave 3A: zero host.interactive.validate reverse callback across Electron main and Rust crates.
+  const rustProdFiles = collectFiles('crates', ['.rs'])
+    .filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
+  for (const filePath of [...desktopMainProdFiles, ...rustProdFiles]) {
+    const content = readFileSync(filePath, 'utf8');
+    if (content.includes('host.interactive.validate')) {
+      fail(`${relative(filePath)} must not reference abolished reverse callback host.interactive.validate (ADR 165 Wave 3A).`);
+    }
+  }
+
+  // ADR 165 Wave 3A: Electron main production code must not open SQLite directly (node:sqlite /
+  // DatabaseSync / better-sqlite3). Exact 2-file allowlist for legacy Gateway remote-access:* stores,
+  // scheduled for physical deletion together with this allowlist in Wave 3B.
+  const wave3bLegacyGatewaySqliteAllowlist = new Set([
+    'apps/desktop/electron/main/host-runtime/remote-binding-store.mjs',
+    'apps/desktop/electron/main/host-runtime/remote-receipt-store.mjs',
+  ]);
+  const forbiddenSqliteRe = /\b(?:DatabaseSync|better-sqlite3)\b|node:sqlite/;
+  for (const filePath of desktopMainProdFiles) {
+    const rel = relative(filePath);
+    if (wave3bLegacyGatewaySqliteAllowlist.has(rel)) continue;
+    const content = readFileSync(filePath, 'utf8');
+    if (forbiddenSqliteRe.test(content)) {
+      fail(`${rel} must not directly open SQLite (ADR 165 Wave 3A — only Wave 3B legacy Gateway allowlist may remain temporarily).`);
+    }
   }
   for (const forbiddenWave2bImport of [
     'host-runtime/index.mjs',

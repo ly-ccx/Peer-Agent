@@ -793,6 +793,9 @@ pub struct CoreEngine {
     pub(crate) routing_probes: Arc<crate::model_routing_rpc::RoutingProbeCache>,
     pub(crate) skills_market: Arc<crate::classic_skills::SkillsMarketState>,
     pub(crate) input_prediction: Arc<crate::input_prediction_rpc::InputPredictionCoordinator>,
+    pub(crate) fs_service: Arc<crate::fs_rpc::FsRpcState>,
+    pub(crate) resource_edit: Arc<crate::resource_edit_rpc::ResourceEditService>,
+    pub(crate) interactive_results: Arc<crate::interactive_rpc::InteractiveRpcService>,
     pub project_host: Arc<ProjectHostRuntime>,
     routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
@@ -912,6 +915,12 @@ impl CoreEngine {
         let remote_access = daemon_meta.as_ref().and_then(|_| {
             crate::remote_access_rpc::RemoteAccess::open(&config.data_home, shutdown.clone()).ok()
         });
+        let resource_edit = Arc::new(crate::resource_edit_rpc::ResourceEditService::new(
+            config.data_home.clone(),
+        ));
+        let interactive_results = Arc::new(crate::interactive_rpc::InteractiveRpcService::new(
+            config.data_home.clone(),
+        ));
         let engine = Arc::new(Self {
             config,
             started_at: Instant::now(),
@@ -934,6 +943,9 @@ impl CoreEngine {
             input_prediction: Arc::new(
                 crate::input_prediction_rpc::InputPredictionCoordinator::new(),
             ),
+            fs_service: Arc::new(crate::fs_rpc::FsRpcState::new()),
+            resource_edit,
+            interactive_results,
             project_host,
             routine_wake,
             project_io: Arc::new(ProjectIo::default()),
@@ -1039,6 +1051,9 @@ impl CoreEngine {
         self.llm.shutdown();
         self.mcp.shutdown();
         self.input_prediction.shutdown();
+        self.fs_service.shutdown();
+        self.resource_edit.shutdown();
+        self.interactive_results.shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
@@ -1101,6 +1116,9 @@ impl ServerContext {
         &self,
     ) -> &Arc<crate::input_prediction_rpc::InputPredictionCoordinator> {
         &self.engine.input_prediction
+    }
+    pub(crate) fn fs_service(&self) -> &Arc<crate::fs_rpc::FsRpcState> {
+        &self.engine.fs_service
     }
     pub(crate) fn client_id(&self) -> u64 {
         self.client_id
@@ -1695,6 +1713,19 @@ impl ServerContext {
                 .engine
                 .project_io
                 .run(Arc::clone(self), method.into(), lane, params, handle)
+                .await;
+        }
+        if crate::fs_rpc::handles(method) {
+            return crate::fs_rpc::handle(self, method, params).await;
+        }
+        if crate::resource_edit_rpc::ResourceEditService::handles(method) {
+            return self.engine.resource_edit.handle(self, method, params).await;
+        }
+        if crate::interactive_rpc::InteractiveRpcService::handles(method) {
+            return self
+                .engine
+                .interactive_results
+                .handle(self, method, params)
                 .await;
         }
         if let Some(operation) = method.strip_prefix("runtime.pool.") {
@@ -2378,6 +2409,9 @@ where
     context.computer_use_disconnect.cancel();
     let computer_use = Arc::clone(&engine.computer_use);
     let _ = tokio::task::spawn_blocking(move || computer_use.disconnect(client_id)).await;
+    engine.fs_service.remove_client(client_id);
+    engine.resource_edit.remove_client(client_id);
+    engine.interactive_results.remove_client(client_id);
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}

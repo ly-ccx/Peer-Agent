@@ -583,7 +583,7 @@ fn ensure_policy_db_exists(data_home: &Path) -> Result<(), &'static str> {
         .map_err(|_| "POLICY_UNAVAILABLE")
 }
 
-fn read_workspace_access_policy(data_home: &Path, workspace_id: &str) -> Value {
+pub(crate) fn read_workspace_access_policy(data_home: &Path, workspace_id: &str) -> Value {
     if !is_valid_workspace_id(workspace_id) {
         return ok_fail("NOT_FOUND");
     }

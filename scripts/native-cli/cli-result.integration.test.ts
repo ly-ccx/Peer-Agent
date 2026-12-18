@@ -5,7 +5,7 @@ import path from 'node:path';
 import { interactiveArtifactRef } from '../../packages/protocol/dist/index.js';
 import { createBotProfileStore } from '../../apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs';
 import { createInteractiveResultStore, createInteractiveRetention, createInteractiveStateStore, INTERACTIVE_RETENTION_SOURCES,
-  readLocalInteractiveText, runInteractiveValidation } from '../../apps/desktop/electron/main/host-runtime/interactive-results.mjs';
+  readLocalInteractiveText, runInteractiveValidation } from './interactive-result-test-fixture.mjs';
 
 const nativeResult = path.resolve(process.env.PEER_TEST_NATIVE_RESULT_BINARY ?? 'target/release/peer-native');
 async function withPublication(check: (fixture: Awaited<ReturnType<typeof publication>>) => void | Promise<void>, fallback?: string, program?: string) {

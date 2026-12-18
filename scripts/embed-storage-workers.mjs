@@ -6,9 +6,9 @@ import path from 'node:path';
 // A self-contained worker source also survives Bun's single-file CLI compiler.
 // Keep reducer implementations canonical; never maintain a second reducer here.
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const sqliteSource = readFileSync(path.join(root, 'apps/desktop/electron/main/host-runtime/sqlite/connection.mjs'), 'utf8').replace(/\r\n/g, '\n');
-writeFileSync(path.join(root, 'packages/conversation-store/src/sqlite-runtime.generated.mjs'),
-  '// Generated from apps/desktop/electron/main/host-runtime/sqlite/connection.mjs. Do not edit.\n' + sqliteSource);
+const sqliteSource = readFileSync(path.join(root, 'packages/conversation-store/src/sqlite-runtime.generated.mjs'), 'utf8')
+  .replace(/\r\n/g, '\n')
+  .replace(/^\/\/ Generated from .*?\n/, '');
 const builtins = `const {createHash,randomUUID}=require('node:crypto');
 const {createRequire}=require('node:module');
 const {Worker,isMainThread,parentPort,workerData}=require('node:worker_threads');

@@ -7,7 +7,6 @@ import { createLocalWebProvider } from './local-web-provider.mjs';
 import { createConfiguredHookRunner } from './hook-config.mjs';
 import { appendHookEvidence } from './hook-evidence.mjs';
 import { createFailedClientToolResult, createPermissionGrant } from './tool-result-factory.mjs';
-import { createDesktopInteractiveProvider } from '../interactive-results/runtime-port.mjs';
 
 /**
  * Desktop Host Capability Gateway (ADR 133):
@@ -36,7 +35,6 @@ export function createLocalToolHost({
   const providerRegistry = createCapabilityProviderRegistry({
     providers: providers ?? [
       imageProvider,
-      createDesktopInteractiveProvider(),
       automationProposalProvider,
       webProvider,
       ...extraProviders,

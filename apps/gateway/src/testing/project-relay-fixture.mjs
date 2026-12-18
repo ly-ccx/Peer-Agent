@@ -15,7 +15,7 @@ import {createDeviceStore} from '../device-store.mjs';
 import {createAccountHttp} from '../account-http.mjs';
 import {createGatewayHttpServer} from '../http-server.mjs';
 
-import {createInteractiveResultStore,createInteractiveTextReader,runInteractiveValidation} from '../../../desktop/electron/main/host-runtime/interactive-results.mjs';
+import {createInteractiveResultStore,createInteractiveTextReader,runInteractiveValidation} from '../../../../scripts/native-cli/interactive-result-test-fixture.mjs';
 
 /** Test-only loopback transport seam. Real identity proof, HTTP, stores and queue. */
 export async function createProjectRelayFixture({scriptedReply=false,interactiveResults=false}={}) {

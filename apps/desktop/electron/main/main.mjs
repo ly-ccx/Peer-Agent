@@ -3,9 +3,6 @@ import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
 import { createInputPredictionIpcRegistrations } from './ipc/register-input-prediction-ipc.mjs';
-import { createResourceEditApplicationService } from './resource-edit-application-service.mjs';
-import { createResourceEditSources } from './resource-edit-sources.mjs';
-import { createResourceEditSubmissionHost } from './resource-edit-submission-host.mjs';
 import { createResourceEditIpcRegistrations } from './ipc/register-resource-edit-ipc.mjs';
 import { bindBrowserSelectionFeedback } from './browser-selection-feedback.mjs';
 import { resolveResourceFeedbackRecipient } from './resource-feedback-recipient.mjs';
@@ -18,7 +15,7 @@ import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -71,9 +68,6 @@ import { applyStartupApprovalRecovery, createApprovalStore } from "./host-runtim
 import { createHostLease, listBotWorkspaceIds } from "./host-runtime/project-agent/host-lease.mjs";
 import { resolveWorkspaceHead } from "./host-runtime/goal-delivery-binding.mjs";
 import { decideIntakeConvergence, isStalledAcceptedGoalRunner, serializeAcceptedGoalRunnerHandoff, shouldAutoStartAcceptedGoalRunner, shouldAutoStartAcceptedGoalRunnerFromChange, shouldRearmFailedGoalPlanFromChange, shouldResumeGoalRunnerAfterUserDecision, shouldRecoverAcceptedGoalRunnerOnConversationOpen } from "./host-runtime/goal-intake-convergence.mjs";
-import { createResourceEditStorage } from "./host-runtime/project-agent/resource-edit-storage.mjs";
-import { createBotProfileStore } from "./host-runtime/project-agent/bot-profile-store.mjs";
-import { createBotAccessPolicyAuthority } from "./host-runtime/project-agent/bot-access-policy.mjs";
 import {
   projectConversationHistory,
 } from '@peer-agent/runtime-core';
@@ -136,9 +130,7 @@ import { createMcpIpcRegistrations } from './ipc/register-mcp-ipc.mjs';
 import { createFileAccessIpcRegistrations } from './ipc/register-file-access-ipc.mjs';
 import { createResourceWindowIpcRegistrations } from './ipc/register-resource-window-ipc.mjs';
 import { createResourceWindowController } from './resource-window-controller.mjs';
-import { createDesktopInteractiveApplication } from './interactive-results/application-service.mjs';
 import { createInteractiveResultsIpcRegistrations } from './ipc/register-interactive-results-ipc.mjs';
-import { INTERACTIVE_CONTEXT } from '@peer-agent/interactive-content/context';
 import { createPendingTaskIpcRegistrations } from './ipc/register-pending-task-ipc.mjs';
 import { createProviderConfigurationIpcRegistrations } from './ipc/register-provider-configuration-ipc.mjs';
 import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
@@ -156,12 +148,6 @@ import { createBrowserCoreApplicationService } from './browser-core-application-
 import { createBrowserFdaDragApplicationService } from './browser-fda-drag-application-service.mjs';
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
 import { createConversationSessionApplicationService } from './conversation-session-application-service.mjs';
-import { createFileAccessApplicationService, readBoundedDirectoryEntries } from './file-access-application-service.mjs';
-import { createBotDocumentResolver } from './bot-document-reference.mjs';
-import { createBotDocumentSources } from './bot-document-sources.mjs';
-import { createDocumentPreviewAccess } from './document-preview-access.mjs';
-import { createDocumentPreviewSources } from './document-preview-sources.mjs';
-import { createDocumentPathPolicy } from './document-preview-path.mjs';
 import { createGoalApplicationService } from './goal-application-service.mjs';
 import { createOpenPathApplicationService } from './open-path-application-service.mjs';
 import { createEditorLaunchService } from './editor-launch-service.mjs';
@@ -365,7 +351,6 @@ function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
     enabled: true,
     ...(typeof policy?.projectAgent?.proactivity === 'string' ? { proactivity: policy.projectAgent.proactivity } : {}),
     interactiveResults: policy?.projectAgent?.interactiveResults === true,
-    interactiveContext: INTERACTIVE_CONTEXT.content,
     ...(Number.isInteger(policy?.projectAgent?.concurrency) && policy.projectAgent.concurrency > 0
       ? { concurrency: policy.projectAgent.concurrency }
       : {}),
@@ -440,6 +425,31 @@ const classicCoreBridge = createClassicCoreBridge({
     });
   },
   onLlmProvidersChanged: () => projectAgentDirectory?.notifyModelsChanged?.(),
+  onFsDirChanged: (params) => {
+    const dirPath = typeof params?.dirPath === 'string' && params.dirPath
+      ? params.dirPath
+      : (typeof params?.dir === 'string' ? params.dir : '');
+    if (!dirPath) return;
+    const rawId = Number(params?.senderId);
+    if (Number.isInteger(rawId)) {
+      const target = webContents.fromId(rawId);
+      if (target && isUiSenderReady(target)) target.send('fs:dir-changed', { dirPath });
+      return;
+    }
+    broadcastToAllWindows('fs:dir-changed', { dirPath });
+  },
+  onResourceEditChanged: (params) => {
+    if (!params || typeof params !== 'object') return;
+    const { senderIds, ...notice } = params;
+    if (Array.isArray(senderIds) && senderIds.length > 0) {
+      for (const sid of senderIds) {
+        const target = webContents.fromId(Number(sid));
+        if (target && isUiSenderReady(target)) target.send('resource-edit:changed', notice);
+      }
+      return;
+    }
+    broadcastToAllWindows('resource-edit:changed', notice);
+  },
   onSettingsChanged: ({ partial, settings }) => {
     if (partial && Object.prototype.hasOwnProperty.call(partial, 'appearance')) {
       setDockIcon(settings?.appearance);
@@ -1765,60 +1775,168 @@ const workspaceApplicationService = Object.freeze({
   searchFiles: (payload) => classicCoreBridge.workspaceSearchFiles(payload),
 });
 
-const isProtectedDocumentPath = createDocumentPathPolicy({ dataHome });
-const resolveBotDocumentReference = createBotDocumentResolver({
-  isProtected: isProtectedDocumentPath,
-  ...createBotDocumentSources({ getSettings: () => settingsStore.getAll(), getProjectAccess: () => projectAgentDirectory.projectAccess }),
-  getTaskPlan: planId => goalPlanStore.getPlan(planId),
-  readGitOrigin: async root => {
-    const [location, remote] = await Promise.all([
-      execFileAsync('git', ['-C', root, 'rev-parse', '--show-toplevel']),
-      execFileAsync('git', ['-C', root, 'config', '--local', '--get', 'remote.origin.url']),
-    ]);
-    return realpathSync(location.stdout.trim()) === root ? remote.stdout : '';
-  },
-});
-const documentPreviewAccess = createDocumentPreviewAccess({
-  resolveScoped: resolveBotDocumentReference,
-  isProtected: isProtectedDocumentPath,
-  ...createDocumentPreviewSources({
-    getProjectAccess: () => projectAgentDirectory.projectAccess, goalPlans: goalPlanStore, conversations: conversationStore, dataHome,
-    getViewingWorkspace: () => viewingBotWorkspaceId,
+// Wave 3A: FileAccess, FS (`notify`), Document Preview, Git, ResourceEdit, and InteractiveResults
+// are owned 100% by Rust `peer-native`. Electron Main keeps ONLY thin RPC pass-throughs and
+// WebContents lifetime bindings (zero `fs.watch`, zero SQLite, zero business state).
+const trackedFsWatchSenders = new WeakSet();
+const trackedResourceEditSenders = new WeakSet();
+const trackedInteractiveSenders = new WeakSet();
+
+const senderIdOf = (sender) => (sender && typeof sender.id === 'number' ? String(sender.id) : 'main');
+const windowIdOf = (sender) => {
+  const win = sender ? BrowserWindow.fromWebContents(sender) : null;
+  return win && !win.isDestroyed() ? `window-${win.id}` : 'window-main';
+};
+
+const resolveBotDocumentReference = (reference) => classicCoreBridge.fileResolveDocument({ reference });
+const requestDocumentPreview = (sender, payload) => {
+  if (!sender || sender.isDestroyed?.()) return { ok: false, status: 'scope_denied' };
+  return classicCoreBridge.fileRequestPreview({
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    senderId: senderIdOf(sender),
+    ...(viewingBotWorkspaceId ? { viewingWorkspaceId: viewingBotWorkspaceId } : {}),
+  });
+};
+const fileAccessApplicationService = Object.freeze({
+  getGitDiff: (payload, previewCtx) => classicCoreBridge.gitDiff({
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    ...(previewCtx?.sender ? { senderId: senderIdOf(previewCtx.sender) } : {}),
   }),
-});
-const fileAccessApplicationService = createFileAccessApplicationService({
-  isProtected: isProtectedDocumentPath,
-  resolveDocumentPreview: documentPreviewAccess.resolve,
-  resolveBotDocument: resolveBotDocumentReference,
-  getSettings: () => settingsStore.getAll(),
-  pathExists: (candidate) => existsSync(candidate),
-  statPath: (candidate) => statSync(candidate),
-  readDirectory: (candidate) => readdirSync(candidate, { withFileTypes: true }),
-  readDirectoryBounded: readBoundedDirectoryEntries,
-  readFile: (candidate) => readFileSync(candidate),
-  writeFile: (candidate, content) => writeFileSync(candidate, content, 'utf8'),
-  createDirectory: (candidate) => mkdirSync(candidate, { recursive: false }),
-  watchDirectory: (candidate, options, onChange) => fsWatch(candidate, options, onChange),
-  executeGit: (cwd, args, options) =>
-    execFileAsync('git', ['-C', cwd, ...args], options),
-  searchWorkspaceFiles: (payload) => classicCoreBridge.workspaceSearchFiles(payload),
+  getGitRangeDiff: (payload) => classicCoreBridge.gitDiffRange(payload ?? {}),
+  listGitBranches: (payload) => classicCoreBridge.gitListBranches(payload ?? {}),
+  createGitBranch: (payload) => classicCoreBridge.gitCreateBranch(payload ?? {}),
+  exists: (payload) => classicCoreBridge.fsExists(payload ?? {}),
+  readDirectory: (payload) => classicCoreBridge.fsReadDir(payload ?? {}),
+  watchDirectories: (sender, payload) => {
+    const senderId = senderIdOf(sender);
+    if (sender && !trackedFsWatchSenders.has(sender) && typeof sender.once === 'function') {
+      trackedFsWatchSenders.add(sender);
+      sender.once('destroyed', () => {
+        if (classicCoreBridge.isAvailable()) {
+          void classicCoreBridge.fsWatchDirs({ senderId, dirs: [] }).catch(() => {});
+        }
+      });
+    }
+    return classicCoreBridge.fsWatchDirs({
+      ...(payload && typeof payload === 'object' ? payload : {}),
+      senderId,
+    });
+  },
+  readFile: (payload, _opts, previewCtx) => classicCoreBridge.fileRead({
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    ...(previewCtx?.sender ? { senderId: senderIdOf(previewCtx.sender) } : {}),
+  }),
+  readImageDataUrl: (payload, _opts, previewCtx) => classicCoreBridge.fileReadImageDataUrl({
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    ...(previewCtx?.sender ? { senderId: senderIdOf(previewCtx.sender) } : {}),
+  }),
+  writeFile: (payload) => classicCoreBridge.fileWrite(payload ?? {}),
+  mkdir: (payload) => classicCoreBridge.fsMkdir(payload ?? {}),
+  searchWorkspaceFiles: (payload) => classicCoreBridge.workspaceSearchFiles(payload ?? {}),
+  dispose: () => {},
 });
 
-const interactiveResultsApplication = createDesktopInteractiveApplication({ getRole: sender => trustedWindowRegistry.getRole(sender),
-  getOwner: workspaceId => resourceEditOwner(workspaceId),
-  getNativeBinding: sender => resourceWindowController.interactiveBinding(sender), openWindow: (sender, reference) => resourceWindowController.open(sender, { resource: { kind: 'interactive', reference } }),
-  prepareFeedback: resourceFeedbackPreparation.prepare, readDraft: request => projectAgentDirectory.readInputDraft?.(request),
-});
-const resourceEditProfiles = createBotProfileStore({ rootDir: dataHome });
-const resourceEditOwner = workspaceId => {
-  const profile = resourceEditProfiles.read(workspaceId);
-  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId ? { conversationId: profile.agentConversationId } : null;
+const resourceEditOwner = async (workspaceId) => {
+  const cached = projectAgentDirectory?.projectAccess?.directory?.readIdentity?.(workspaceId);
+  if (cached?.conversationId) return { conversationId: cached.conversationId };
+  if (!classicCoreBridge.isAvailable()) return null;
+  const res = await classicCoreBridge.projectBotGet({ workspaceId }).catch(() => null);
+  const profile = res?.bot?.profile ?? res?.item?.profile ?? res?.profile;
+  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId
+    ? { conversationId: profile.agentConversationId }
+    : null;
 };
+
+function bindInteractiveSenderLifetime(sender) {
+  if (!sender || trackedInteractiveSenders.has(sender)) return;
+  trackedInteractiveSenders.add(sender);
+  const sid = senderIdOf(sender);
+  const release = () => {
+    if (classicCoreBridge.isAvailable()) {
+      void classicCoreBridge.interactiveResultsReleaseSender({ senderId: sid }).catch(() => {});
+    }
+  };
+  sender.on?.('did-start-navigation', (_e, _u, inPlace, mainFrame) => { if (!inPlace && mainFrame === true) release(); });
+  sender.on?.('render-process-gone', release);
+  sender.once?.('destroyed', release);
+}
+
+function interactiveEnvelope(sender, request) {
+  bindInteractiveSenderLifetime(sender);
+  const role = trustedWindowRegistry.getRole(sender) || 'unknown';
+  const native = role === 'resource' ? resourceWindowController?.interactiveBinding?.(sender) : null;
+  const nativeReference = native?.ok && native.context?.resource?.kind === 'interactive'
+    ? native.context.resource.reference
+    : undefined;
+  return {
+    senderId: senderIdOf(sender),
+    senderRole: role,
+    ...(nativeReference ? { nativeReference } : {}),
+    request,
+  };
+}
+
+const interactiveResultsApplication = Object.freeze({
+  open: (sender, request) => classicCoreBridge.interactiveResultsOpen(interactiveEnvelope(sender, request)),
+  cancelOpen: (sender, request) => classicCoreBridge.interactiveResultsCancelOpen(interactiveEnvelope(sender, request)),
+  readState: (sender, request) => classicCoreBridge.interactiveResultsReadState(interactiveEnvelope(sender, request)),
+  readVersions: (sender, request) => classicCoreBridge.interactiveResultsReadVersions(interactiveEnvelope(sender, request)),
+  async openVersion(sender, request) {
+    if (trustedWindowRegistry.getRole(sender) !== 'resource') return { ok: false, code: 'interactive_navigation_unavailable' };
+    const resolved = await classicCoreBridge.interactiveResultsOpenVersion(interactiveEnvelope(sender, request));
+    if (!resolved?.ok || !resolved.reference) return resolved ?? { ok: false, code: 'interactive_version_open_failed' };
+    const native = resourceWindowController.interactiveBinding(sender);
+    const sourceSender = native?.sourceSender;
+    if (!sourceSender || trustedWindowRegistry.getRole(sourceSender) !== 'main' || sourceSender.isDestroyed?.() === true) {
+      return { ok: false, code: 'interactive_view_stale' };
+    }
+    const opened = await resourceWindowController.open(sourceSender, { resource: { kind: 'interactive', reference: resolved.reference } });
+    return opened?.ok ? { ok: true, reference: resolved.reference } : { ok: false, code: 'interactive_version_open_failed' };
+  },
+  acquire: (sender, request) => classicCoreBridge.interactiveResultsAcquire(interactiveEnvelope(sender, request)),
+  save: (sender, request) => classicCoreBridge.interactiveResultsSave(interactiveEnvelope(sender, request)),
+  release: (sender, request) => classicCoreBridge.interactiveResultsRelease(interactiveEnvelope(sender, request)),
+  prepareFollowup: (sender, request) => classicCoreBridge.interactiveResultsPrepareFollowup(interactiveEnvelope(sender, request)),
+  async prepareDraft(sender, request) {
+    const role = trustedWindowRegistry.getRole(sender);
+    if (!['main', 'resource'].includes(role)) return { ok: false, code: 'interactive_scope_denied' };
+    const resolved = await classicCoreBridge.interactiveResultsPrepareDraft(interactiveEnvelope(sender, request));
+    if (!resolved?.ok || !resolved.feedback) return resolved ?? { ok: false, code: 'interactive_draft_unconfirmed' };
+    const native = role === 'resource' ? resourceWindowController.interactiveBinding(sender) : null;
+    const sourceSender = role === 'main' ? sender : native?.sourceSender;
+    if (!sourceSender || trustedWindowRegistry.getRole(sourceSender) !== 'main' || sourceSender.isDestroyed?.() === true) {
+      return { ok: false, code: 'interactive_draft_source_unavailable' };
+    }
+    const prepared = await resourceFeedbackPreparation.prepare({
+      sourceSender,
+      identity: resolved.identity,
+      feedback: resolved.feedback,
+      isCurrent: () => trustedWindowRegistry.getRole(sourceSender) === 'main' && sourceSender.isDestroyed?.() !== true,
+    });
+    if (!prepared?.ok || prepared.id !== resolved.feedback.id) {
+      return { ok: false, code: 'interactive_draft_unconfirmed' };
+    }
+    return { ok: true, followupId: resolved.followupId };
+  },
+  readLayout: (sender, request) => classicCoreBridge.resourcePresentationReadLayout(interactiveEnvelope(sender, request)),
+  writeLayout: (sender, request) => classicCoreBridge.resourcePresentationWriteLayout(interactiveEnvelope(sender, request)),
+  prepareResource: (resource) => classicCoreBridge.interactiveResultsPrepareResource({ resource }),
+  listWindows: (owner) => classicCoreBridge.interactiveResultsWindowHistoryList({ owner }),
+  findWindow: async (id, owner) => (await classicCoreBridge.interactiveResultsWindowHistoryFind({ id, owner }))?.entry ?? null,
+  saveWindow: async (context, _scope, recoveryId) => {
+    const res = await classicCoreBridge.interactiveResultsWindowHistorySave({ context, recoveryId });
+    return res?.ownerReplaced ? { id: null, ownerReplaced: true } : (res?.id ?? null);
+  },
+  removeWindow: async (id, owner) => (await classicCoreBridge.interactiveResultsWindowHistoryRemove({ id, owner }))?.ok === true,
+  hasOwnerReplacement: () => false,
+  dispose: () => {},
+});
 
 const resourceWindowController = createResourceWindowController({
   BrowserWindow, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
   preloadPath: path.join(__dirname, '../preload/resource-window.cjs'),
   resolveDocument: resolveBotDocumentReference, fileAccess: fileAccessApplicationService,
+  readResourceWindow: (captured, request) => classicCoreBridge.resourceWindowRead({ captured, request }),
   interactiveResources: interactiveResultsApplication,
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request),
   getAppearance: () => settingsStore.getAll().appearance,
@@ -1826,22 +1944,66 @@ const resourceWindowController = createResourceWindowController({
   nativeTheme,
   readHistory: () => settingsStore.getAll().resourceWindowReadingHistory,
   writeHistory: value => settingsStore.merge({ resourceWindowReadingHistory: value }),
-  // O(1) single-profile read instead of scanning every bot's messages/sessions/approvals via listItems().
   getOwner: resourceEditOwner,
 });
-const resourceEditStorage = createResourceEditStorage({ rootDir: path.join(dataHome, 'project-runtime') });
-const resourceEditSources = createResourceEditSources({ fileAccess: fileAccessApplicationService, resourceWindows: resourceWindowController,
-  getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner });
-const resourceEdits = createResourceEditApplicationService({ storage: resourceEditStorage,
-  notify: (sender, notice) => isUiSenderReady(sender) && sender.send('resource-edit:changed', notice),
-  getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner,
-  getWindowId: sender => { const window = BrowserWindow.fromWebContents(sender); return window && !window.isDestroyed() ? `window-${window.id}` : null; },
-  readSource: resourceEditSources.read, isSourceCurrent: resourceEditSources.isCurrent, canReadRetained: resourceEditSources.canReadRetained,
+
+function resourceEditEnvelope(sender, request) {
+  if (sender && !trackedResourceEditSenders.has(sender) && typeof sender.once === 'function') {
+    trackedResourceEditSenders.add(sender);
+    const sid = senderIdOf(sender);
+    sender.once('destroyed', () => {
+      if (classicCoreBridge.isAvailable()) {
+        void classicCoreBridge.resourceEditReleaseSender({ senderId: sid }).catch(() => {});
+      }
+    });
+  }
+  const role = trustedWindowRegistry.getRole(sender) || 'unknown';
+  let nativeReference;
+  let nativeSourceCurrent;
+  if (role === 'resource' && request?.source?.kind === 'native') {
+    nativeSourceCurrent = resourceWindowController.isEditingSourceCurrent(sender, request.source);
+    const boot = resourceWindowController.bootstrap(sender);
+    if (boot?.ok && boot.context?.resource?.reference) {
+      nativeReference = boot.context.resource.reference;
+    }
+  }
+  return {
+    senderId: senderIdOf(sender),
+    senderRole: role,
+    windowId: windowIdOf(sender),
+    ...(nativeReference ? { nativeReference } : {}),
+    ...(nativeSourceCurrent !== undefined ? { nativeSourceCurrent } : {}),
+    request,
+  };
+}
+
+const resourceEdits = Object.freeze({
+  open: (sender, request) => classicCoreBridge.resourceEditOpen(resourceEditEnvelope(sender, request)),
+  resume: (sender, request) => classicCoreBridge.resourceEditResume(resourceEditEnvelope(sender, request)),
+  cancelOpen: (sender, requestId) => classicCoreBridge.resourceEditCancelOpen(resourceEditEnvelope(sender, requestId)),
+  read: (sender, handle) => classicCoreBridge.resourceEditRead(resourceEditEnvelope(sender, handle)),
+  acquire: (sender, request) => classicCoreBridge.resourceEditAcquire(resourceEditEnvelope(sender, request)),
+  save: (sender, request) => classicCoreBridge.resourceEditSave(resourceEditEnvelope(sender, request)),
+  discard: (sender, request) => classicCoreBridge.resourceEditDiscard(resourceEditEnvelope(sender, request)),
+  close: (sender, handle) => classicCoreBridge.resourceEditClose(resourceEditEnvelope(sender, handle)),
+  list: (sender, request) => classicCoreBridge.resourceEditList(resourceEditEnvelope(sender, request)),
+  history: (sender, request) => classicCoreBridge.resourceEditHistory(resourceEditEnvelope(sender, request)),
+  readSnapshot: (sender, request) => classicCoreBridge.resourceEditSnapshot(resourceEditEnvelope(sender, request)),
+  cleanup: (sender, request) => classicCoreBridge.resourceEditCleanup(resourceEditEnvelope(sender, request)),
+  archive: (sender, request) => classicCoreBridge.resourceEditArchive(resourceEditEnvelope(sender, request)),
+  clearDelivery: (sender, request) => classicCoreBridge.resourceEditClearDelivery(resourceEditEnvelope(sender, request)),
+  dispose: () => {},
 });
-const resourceEditAuthority = createBotAccessPolicyAuthority({ dataHome, profileStore: resourceEditProfiles, conversationStore, goalPlanStore,
-  legacyAccessLevel: sessionStore.getSession().accessLevel });
-const resourceEditSubmissionHost = createResourceEditSubmissionHost({ edits: resourceEdits, storage: resourceEditStorage, sources: resourceEditSources,
-  authority: resourceEditAuthority, approvalStore: createApprovalStore({ rootDir: path.join(dataHome, 'project-runtime') }), sessionStore, userDataPath: dataHome });
+const resourceEditSubmissions = Object.freeze({
+  submit: (sender, request) => classicCoreBridge.resourceEditSubmit(resourceEditEnvelope(sender, request)),
+  continueSubmission: (sender, request) => classicCoreBridge.resourceEditContinueSubmission(resourceEditEnvelope(sender, request)),
+  operationStatus: (sender, request) => classicCoreBridge.resourceEditOperationStatus(resourceEditEnvelope(sender, request)),
+  reconcileSubmission: (sender, request) => classicCoreBridge.resourceEditReconcileSubmission(resourceEditEnvelope(sender, request)),
+  cancelSubmission: (sender, request) => classicCoreBridge.resourceEditCancelSubmission(resourceEditEnvelope(sender, request)),
+  decideSubmissionPermission: (sender, request) => classicCoreBridge.resourceEditDecideSubmissionPermission(resourceEditEnvelope(sender, request)),
+  readExecution: (sender, request) => classicCoreBridge.resourceEditExecution(resourceEditEnvelope(sender, request)),
+  readSubmission: (sender, request) => classicCoreBridge.resourceEditSubmission(resourceEditEnvelope(sender, request)),
+});
 
 browserWindowController = createBrowserWindowController({
   restoreSource(sender, id, conversationId, tab) {
@@ -2380,10 +2542,10 @@ function registerDesktopIpcHost() {
       saveBudget: classicCoreBridge.saveChannelBudget,
     }),
     ...createWorkspaceIpcRegistrations({ workspace: workspaceApplicationService, searchFiles: fileAccessApplicationService.searchWorkspaceFiles }),
-    ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService, requestDocumentPreview: documentPreviewAccess.request }),
+    ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService, requestDocumentPreview }),
     ...createResourceWindowIpcRegistrations({ resourceWindows: resourceWindowController }),
     ...createInteractiveResultsIpcRegistrations({ interactiveResults: interactiveResultsApplication }),
-    ...createResourceEditIpcRegistrations({ edits: resourceEdits, submissions: resourceEditSubmissionHost.submissions }),
+    ...createResourceEditIpcRegistrations({ edits: resourceEdits, submissions: resourceEditSubmissions }),
     ...createResourceFeedbackIpcRegistrations({ preparation: resourceFeedbackPreparation }),
     ...createBrowserWindowIpcRegistrations({ browserWindows: browserWindowController }),
     ...registerDesktopProjectAgent({
@@ -2460,7 +2622,12 @@ function createWindow() {
   const recovery = createMainWindowRecovery({
     app, win: mainWindow, WebContentsView, loadRendererWindow, log: recoveryLog,
     invalidate: sender => {
-      documentPreviewAccess.revoke(sender);
+      if (classicCoreBridge.isAvailable()) {
+        const sid = senderIdOf(sender);
+        void classicCoreBridge.fileRevokePreview({ senderId: sid }).catch(() => {});
+        void classicCoreBridge.resourceEditReleaseSender({ senderId: sid }).catch(() => {});
+        void classicCoreBridge.interactiveResultsReleaseSender({ senderId: sid }).catch(() => {});
+      }
       if (!readyWindows().length) taskOverviewBroadcast.invalidate();
     },
     reveal: () => revealMainWindow(),
@@ -3653,8 +3820,6 @@ const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionR
     { name: 'browser-windows', dispose: () => browserWindowController?.dispose() },
     { name: 'resource-feedback-preparation', dispose: () => resourceFeedbackPreparation.dispose() },
     { name: 'resource-windows', dispose: () => resourceWindowController.dispose() },
-    { name: 'interactive-result-views', dispose: () => interactiveResultsApplication.dispose() },
-    { name: 'resource-edit-host', dispose: async () => { resourceEdits.dispose(); await resourceEditSubmissionHost.dispose(); resourceEditStorage.close(); resourceEditAuthority.close(); } },
     { name: 'catalog-ipc-main', dispose: () => ipcMain.dispose() },
     { name: 'project-agent', dispose: () => projectAgentDirectory?.dispose() },
     { name: 'trusted-window-registry', dispose: () => trustedWindowRegistry.dispose() },

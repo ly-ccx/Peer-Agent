@@ -89,13 +89,16 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import{app,BrowserWindow,ipcMain}from'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
-    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/interactive-results.mjs'))};
+    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES,createInteractiveBridgeApplication}from${JSON.stringify(href('scripts/native-cli/interactive-result-test-fixture.mjs'))};
+    import{createBotProfileStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/bot-profile-store.mjs'))};
+    import{createPeerCoreClient}from${JSON.stringify(href('apps/desktop/electron/main/peer-core-client.mjs'))};
+    import{createClassicCoreBridge}from${JSON.stringify(href('apps/desktop/electron/main/classic-core-bridge.mjs'))};
+    import{readFileSync,writeFileSync as fsWriteFileSync}from'node:fs';
     import{createProjectInputDraftStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-draft-store.mjs'))};
     import{createInputQueue}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-queue.mjs'))};
     import{createConversationStore}from${JSON.stringify(href('packages/conversation-store/src/index.mjs'))};
     import{createResourceFeedbackPreparation}from${JSON.stringify(href('apps/desktop/electron/main/resource-feedback-preparation.mjs'))};
     import{createResourceFeedbackIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-feedback-ipc.mjs'))};
-    import{createDesktopInteractiveApplication}from${JSON.stringify(href('apps/desktop/electron/main/interactive-results/application-service.mjs'))};
     import{createEvidenceDeliveryProjection}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-deliveries.mjs'))};
     import{createEvidenceReader}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-reader.mjs'))};
     import{createProjectAgentApplicationService}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/project-agent-application-service.mjs'))};
@@ -112,10 +115,17 @@ test('the main workspace opens canonical interactive deliveries, restores result
     app.on('window-all-closed',()=>{});
     await app.whenReady();
     const conversations=createConversationStore({storeDir:${JSON.stringify(path.join(root, 'conversations'))}}),parent=conversations.createConversation({role:'project_agent',workspaceId:'workspace-bot',title:'Trial Bot'});
-    const owner={workspaceId:'workspace-bot',conversationId:parent.id},resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'runtime'))},assertCompatibility:()=>true}),stateStore=createInteractiveStateStore({resultStore}),runtime={resultStore,stateStore};
-    const feedback=createInteractiveFeedbackAdmission({stateStore}),drafts=createProjectInputDraftStore({rootDir:${JSON.stringify(path.join(root, 'runtime'))},validateInteractiveFeedback:feedback.validate});
+    const owner={workspaceId:'workspace-bot',conversationId:parent.id},resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))}}),stateStore=createInteractiveStateStore({resultStore});
+    const profiles=createBotProfileStore({rootDir:${JSON.stringify(root)}});
+    profiles.create({...owner,displayName:'Trial Bot',agentConversationId:owner.conversationId});
+    const profilePath=${JSON.stringify(path.join(root, 'projects', 'workspace-bot', 'profile.json'))};
+    const setProfileConversationId=(conversationId)=>{const p=JSON.parse(readFileSync(profilePath,'utf8'));p.agentConversationId=conversationId;fsWriteFileSync(profilePath,JSON.stringify(p,null,2));};
+    const coreClient=createPeerCoreClient({dataHome:${JSON.stringify(root)},repositoryRoot:${JSON.stringify(repo)},useDaemon:false,env:{...process.env,PEER_AGENT_HOME:${JSON.stringify(root)},PEER_AGENT_DATA_DIR:${JSON.stringify(root)},NO_PROXY:'127.0.0.1,localhost'}});
+    const bridge=createClassicCoreBridge({getClient:()=>coreClient});
+    await coreClient.ensureStarted();
+    const feedback=createInteractiveFeedbackAdmission({stateStore}),drafts=createProjectInputDraftStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},validateInteractiveFeedback:feedback.validate});
     const draftAddress={workspaceId:owner.workspaceId,surface:'desktop'};drafts.write({...draftAddress,revision:0,draft:{text:'Keep this draft',quote:{messageId:'quoted-message',text:'Keep this quote'},attachmentIds:['original-file']},pending:[],uploads:[{id:'original-file',name:'original.txt',sourceKind:'user_upload',kind:'text',mimeType:'text/plain',size:4,text:'keep'}]});
-    const queue=createInputQueue({rootDir:${JSON.stringify(path.join(root, 'runtime'))},validateInteractiveFeedback:feedback.validate,holdsLease:()=>true,resolveConversationId:()=>owner.conversationId,hasMessage:(id,message)=>conversations.getConversation(id).messages.some(row=>row.id===message),appendMessage:(id,row)=>conversations.appendMessage(id,row)});
+    const queue=createInputQueue({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},validateInteractiveFeedback:feedback.validate,holdsLease:()=>true,resolveConversationId:()=>owner.conversationId,hasMessage:(id,message)=>conversations.getConversation(id).messages.some(row=>row.id===message),appendMessage:(id,row)=>conversations.appendMessage(id,row)});
     const program='$x=2\\n$name="Workspace trial"\\nroot=Col([Title($name),Input("name","Trial name",$name),NumberInput("x","Divisor",$x,0,10,1),Metric("Ratio",10/$x),'
       +'Button("Allow once",@Set($x,3)),Button("Use existing observations",@Set($x,4)),Button("Confirm result",@Set($x,5)),'
       +Array.from({length:32},(_,i)=>'Text("Saved model observation '+i+'. Fixed content preserves the reading position while changing local conditions.")').join(',')+'])';
@@ -129,25 +139,25 @@ test('the main workspace opens canonical interactive deliveries, restores result
     source.webContents.on('did-start-navigation',(_event,_url,_sameDocument,mainFrame)=>{if(mainFrame)navigations++});
     const initial={locale:'en-US',workbench:{activeTab:{[owner.conversationId]:'launcher'},documentSessions:{},browserSessions:{}}};
     const preparation=createResourceFeedbackPreparation({isMainSender:sender=>windows.getRole(sender)==='main',getRecipient:()=>owner});
-    const interactive=createDesktopInteractiveApplication({getRole:sender=>windows.getRole(sender),getOwner:workspaceId=>workspaceId===owner.workspaceId?activeOwner:null,getNativeBinding:sender=>host.interactiveBinding(sender),getRuntime:()=>runtime,prepareFeedback:preparation.prepare,readDraft:drafts.read,openWindow:(sender,reference)=>host.open(sender,{resource:{kind:"interactive",reference}})});
+    const interactive=createInteractiveBridgeApplication({bridge,getRole:sender=>windows.getRole(sender),getNativeBinding:sender=>host.interactiveBinding(sender),prepareFeedback:preparation.prepare,openWindow:(sender,reference)=>host.open(sender,{resource:{kind:"interactive",reference}})});
     const originalReadLayout=interactive.readLayout;let holdLayoutRead=false,releaseLayoutRead=null;
-    interactive.readLayout=(sender,request)=>{
-      const receipt=originalReadLayout(sender,request);
+    interactive.readLayout=async(sender,request)=>{
+      const receipt=await originalReadLayout(sender,request);
       if(sender!==source.webContents||!holdLayoutRead)return receipt;
       holdLayoutRead=false;
       return new Promise(resolve=>{releaseLayoutRead=()=>{releaseLayoutRead=null;resolve(receipt);};});
     };
     const originalWriteLayout=interactive.writeLayout;let rejectLayoutWrite=false;
-    interactive.writeLayout=(sender,request)=>rejectLayoutWrite&&sender===source.webContents
-      ?{ok:false,code:'fixture_layout_unconfirmed'}:originalWriteLayout(sender,request);
+    interactive.writeLayout=async(sender,request)=>rejectLayoutWrite&&sender===source.webContents
+      ?{ok:false,code:'fixture_layout_unconfirmed'}:await originalWriteLayout(sender,request);
     const originalSave=interactive.save;let saveFault=null, faultRole='main', withholdOwnerOutcome=false;
-    interactive.save=(sender,request)=>{
+    interactive.save=async(sender,request)=>{
       if(windows.getRole(sender)===faultRole&&saveFault){
         const fault=saveFault;saveFault=null;
         if(fault==='uncommitted')return{ok:false,code:'fixture_save_unconfirmed'};
-        const reply=originalSave(sender,request);return reply.ok?{ok:false,code:'fixture_save_unconfirmed'}:reply;
+        const reply=await originalSave(sender,request);return reply.ok?{ok:false,code:'fixture_save_unconfirmed'}:reply;
       }
-      const reply=originalSave(sender,request);
+      const reply=await originalSave(sender,request);
       return withholdOwnerOutcome&&reply.code==='interactive_owner_replaced'?{ok:false,code:reply.code}:reply;
     };
     const nativeWindows=[];
@@ -204,8 +214,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
         const retire=createInteractiveRetention({resultStore,stateStore,assertOwner:()=>true,acquireRoots:()=>({sources:Object.fromEntries(INTERACTIVE_RETENTION_SOURCES.map(source=>[source,'sha256:'+'0'.repeat(64)])),pins:[],followupIds:[],assertCurrent:()=>true,release(){}})});
         const preview=retire.preview(saved.reference);retire.cleanup({reference:saved.reference,requestId:'retire-fixture',expectedDigest:preview.cleanupDigest});return saved.reference;},
       failSave:(kind,role='main')=>{if(!['committed','uncommitted'].includes(kind))throw Error('invalid fault');saveFault=kind;faultRole=role},
-      replaceOwner(){activeOwner={...owner,conversationId:'replacement-conversation'};withholdOwnerOutcome=true},
-      restoreOwner(){activeOwner=owner;withholdOwnerOutcome=false},
+      replaceOwner(){activeOwner={...owner,conversationId:'replacement-conversation'};setProfileConversationId(activeOwner.conversationId);withholdOwnerOutcome=true},
+      restoreOwner(){activeOwner=owner;setProfileConversationId(owner.conversationId);withholdOwnerOutcome=false},
       rejectLayoutWrites(){rejectLayoutWrite=true},
       allowLayoutWrites(){rejectLayoutWrite=false},
       allowOutcome(){withholdOwnerOutcome=false},
@@ -216,10 +226,10 @@ test('the main workspace opens canonical interactive deliveries, restores result
       closeSource:()=>{closeAttempts++;source.close()},
       reloadSource:()=>source.webContents.reload(),
       facts:()=>({settingsWrites,fileReads,legacyHistoryWrites,blockedCloses,closeAttempts,navigations,sourceAlive:!source.isDestroyed(),versions:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM versions').get().n),operations:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM operations').get().n)}),
-      remoteReading(top){const current=interactive.readLayout(source.webContents,{owner});if(!current.ok||!current.snapshot)throw Error('missing layout');const {order,recent,interactive:session,revision}=current.snapshot;return interactive.writeLayout(source.webContents,{owner,expectedRevision:revision,order,recent,interactive:{...session,tabs:session.tabs.map(tab=>({...tab,navigation:{top,left:0}}))}})},
+      async remoteReading(top){const current=await interactive.readLayout(source.webContents,{owner});if(!current.ok||!current.snapshot)throw Error('missing layout');const {order,recent,interactive:session,revision}=current.snapshot;return interactive.writeLayout(source.webContents,{owner,expectedRevision:revision,order,recent,interactive:{...session,tabs:session.tabs.map(tab=>({...tab,navigation:{top,left:0}}))}})},
     };
     await source.loadURL(${JSON.stringify(location)});
-    app.on('before-quit',()=>{preparation.dispose();interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close()});
+    app.on('before-quit',()=>{preparation.dispose();interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close();void coreClient.dispose().catch(()=>{});});
   `);
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);
@@ -543,6 +553,10 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
     assert.equal(revised.isClosed(), false);
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).click();
+    await revised.waitForFunction(() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Check previous save');
+      return !!btn && !btn.disabled;
+    });
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
     await electron.evaluate(() => globalThis.workspaceFixture.allowOutcome());
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).click();
