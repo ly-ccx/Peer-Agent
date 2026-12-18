@@ -177,6 +177,24 @@ impl HelperClient {
             FailureFacts::new(FailureStage::HelperLookup, CauseCode::BindingInvalid)
         })?;
         let explicit = std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from);
+        #[cfg(any(test, feature = "test-fixtures"))]
+        let explicit = explicit.or_else(|| {
+            if home.join(".native-cli-fixture").is_file()
+                && home.join(".synthetic-vault-key").is_file()
+            {
+                let profile = exe
+                    .ancestors()
+                    .find(|p| p.ends_with("deps") || p.ends_with("build"))
+                    .and_then(Path::parent)?;
+                let fixture = profile
+                    .join("examples")
+                    .join(format!("vault-fixture{}", std::env::consts::EXE_SUFFIX));
+                if fixture.is_file() {
+                    return Some(fixture);
+                }
+            }
+            None
+        });
         let source = if explicit.is_some() {
             HelperLookupSource::VerifiedOverride
         } else if exe

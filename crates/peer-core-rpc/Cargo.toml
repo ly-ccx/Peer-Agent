@@ -38,6 +38,7 @@ socket2 = "0.6"
 
 [dev-dependencies]
 peer-store = { path = "../peer-store", features = ["test-fixtures"] }
+peer-runtime = { path = "../peer-runtime", features = ["test-fixtures"] }
 rusqlite = "=0.37.0"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

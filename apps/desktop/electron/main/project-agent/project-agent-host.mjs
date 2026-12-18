@@ -123,9 +123,8 @@ export function registerDesktopProjectAgent({
     readArtifact: (ref, record) => readRegisteredArtifact(dataHome, ref, record),
   });
 
-  const modelFile = path.join(dataHome, 'llm-providers.json');
   const settingsFile = path.join(dataHome, 'settings.json');
-  let observedModelRevision = readFileRevision(modelFile);
+  let observedModelRevision = 0;
   // Only project-agent-relevant settings keys should trigger model/team invalidation
   // and renderer-wide project-agent:changed reloads. UI-only workbench/sidebar writes
   // (openByConversation, width, activeTab, documentSessions, etc.) must NOT cause a storm.
@@ -150,9 +149,8 @@ export function registerDesktopProjectAgent({
     }
   };
   let observedSettingsFingerprint = readRelevantSettingsFingerprint();
-  function notifyModelChange(revision) {
-    if (revision !== undefined && revision === observedModelRevision) return;
-    observedModelRevision = revision;
+  function notifyModelChange() {
+    observedModelRevision += 1;
     modelDirectory.invalidate();
     const workspaceIds = registry.list().map(row => row.workspaceId);
     if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
@@ -161,28 +159,19 @@ export function registerDesktopProjectAgent({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
     revision: () => {
-      if (existsSync(`${modelFile}.lock`)) return undefined;
-      const models = readFileRevision(modelFile);
-      // A synchronous migration during the first list can precede delivery
-      // of directory events. Use the same revision fence on both paths.
-      if (models !== undefined) notifyModelChange(models);
       const routing = readFileRevision(settingsFile);
-      return models === undefined || routing === undefined ? undefined : `${models}|${routing}`;
+      return routing === undefined ? undefined : `${observedModelRevision}|${routing}`;
     },
   });
 
   const policyWatchers = [
-    [dataHome, false, name => name === 'settings.json' || name === 'llm-providers.json'],
+    [dataHome, false, name => name === 'settings.json'],
     [path.join(dataHome, 'projects'), true, name => path.basename(name) === 'profile.json'],
     [runtimeRoot, false, name => name === 'memory-format.json'],
   ].flatMap(([directoryPath, recursive, matches]) => {
     try {
       const watcher = watch(directoryPath, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
-        if (directoryPath === dataHome && filename === 'llm-providers.json') {
-          notifyModelChange(readFileRevision(modelFile));
-          return;
-        }
         if (directoryPath === dataHome && filename === 'settings.json') {
           const nextFingerprint = readRelevantSettingsFingerprint();
           if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
@@ -435,6 +424,7 @@ export function registerDesktopProjectAgent({
       workspaceIdForConversation,
       interactive,
       readInputDraft: projectAgent.readInputDraft,
+      notifyModelsChanged: () => notifyModelChange(),
       dispose: () => {
         for (const watcher of policyWatchers) watcher.close();
         uninstallInteractive();

@@ -163,6 +163,14 @@ pub(crate) async fn read_usage_windows(
     fetch_windows(home, provider_id, cancel, Some(stamp)).await
 }
 
+pub(crate) async fn fetch_observation(
+    home: &Path,
+    provider_id: &str,
+    cancel: &CancellationToken,
+) -> Result<SubscriptionObservation, &'static str> {
+    fetch_windows(home, provider_id, cancel, None).await
+}
+
 async fn fetch_windows(
     home: &Path,
     provider_id: &str,

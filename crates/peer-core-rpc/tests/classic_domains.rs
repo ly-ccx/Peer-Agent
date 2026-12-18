@@ -1033,3 +1033,839 @@ printf 'custom v2.4.5\n'
     shutdown.cancel();
     handle.await.unwrap().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Item #592 · ADR 165 Wave 1A: LLM CRUD / OAuth / Models / Connectivity / Usage
+// ---------------------------------------------------------------------------
+
+struct Wave1aClient {
+    reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
+    writer: tokio::io::WriteHalf<DuplexStream>,
+    next_id: u64,
+    buffered_notifications: Vec<Value>,
+}
+
+impl Wave1aClient {
+    async fn connect(
+        data_home: &Path,
+    ) -> (
+        Self,
+        CancellationToken,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let shutdown = CancellationToken::new();
+        let config = CoreServerConfig {
+            reverse_request_timeout: Duration::from_secs(5),
+            ..CoreServerConfig::new("0.1.0-test", data_home.to_path_buf())
+        };
+        let handle = tokio::spawn(serve_io(
+            server_read,
+            server_write,
+            config,
+            shutdown.clone(),
+        ));
+        let mut client = Self {
+            reader: BufReader::new(client_read),
+            writer: client_write,
+            next_id: 1,
+            buffered_notifications: Vec::new(),
+        };
+        let init = client
+            .call(
+                "core.initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "client": { "name": "wave1a-test", "version": "0.1.0" },
+                }),
+            )
+            .await;
+        assert!(init["error"].is_null(), "init failed: {init}");
+        (client, shutdown, handle)
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .expect("serialize request");
+        line.push(b'\n');
+        self.writer.write_all(&line).await.expect("write line");
+        self.writer.flush().await.expect("flush line");
+
+        loop {
+            let mut raw = String::new();
+            let n = self.reader.read_line(&mut raw).await.expect("read line");
+            assert!(n > 0, "unexpected EOF waiting for reply to {method}");
+            let msg: Value = serde_json::from_str(&raw).expect("parse rpc frame");
+            if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() {
+                return msg;
+            }
+            if msg.get("method").is_some() && msg.get("id").is_none() {
+                self.buffered_notifications.push(msg);
+            }
+        }
+    }
+
+    async fn wait_notification(&mut self, method: &str, timeout: Duration) -> Value {
+        if let Some(pos) = self
+            .buffered_notifications
+            .iter()
+            .position(|n| n["method"].as_str() == Some(method))
+        {
+            return self.buffered_notifications.remove(pos);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut raw = String::new();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let read = tokio::time::timeout(remaining, self.reader.read_line(&mut raw))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for notification {method}; buffered={:?}",
+                        self.buffered_notifications
+                    )
+                })
+                .expect("read notification line");
+            assert!(read > 0, "EOF waiting for notification {method}");
+            let msg: Value = serde_json::from_str(&raw).expect("parse notification");
+            if msg["method"].as_str() == Some(method) {
+                return msg;
+            }
+            if msg.get("method").is_some() && msg.get("id").is_none() {
+                self.buffered_notifications.push(msg);
+            }
+        }
+    }
+}
+
+fn init_wave1a_home() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(dir.path().join(".native-cli-fixture"), "isolated").unwrap();
+    fs::write(dir.path().join(".synthetic-vault-key"), [37u8; 32]).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn classic_llm_crud_never_writes_plaintext_secrets_and_enforces_adr136() {
+    let home = init_wave1a_home();
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    let channels = client.call("classic.llm.channels.list", json!({})).await;
+    assert!(channels["error"].is_null(), "{channels}");
+    let ch_arr = channels["result"].as_array().unwrap();
+    assert!(ch_arr.iter().any(|c| c["id"] == "openai"));
+    assert!(ch_arr.iter().all(|c| c["id"] != "qoder"));
+
+    let templates = client
+        .call("classic.llm.service_templates.list", json!({}))
+        .await;
+    assert!(templates["error"].is_null(), "{templates}");
+    assert!(templates["result"].as_array().unwrap().len() >= 15);
+
+    // ADR 136 negative checks: retired Gemini OAuth & Qoder must be refused.
+    for retired in [
+        json!({ "name": "Bad Qoder", "channelId": "qoder", "authMethod": "qoder_local_auth" }),
+        json!({ "name": "Bad Gemini OAuth", "channelId": "google-ai", "authMethod": "oauth_google" }),
+        json!({ "name": "Bad Cloudcode", "channelId": "openai-compatible", "baseUrl": "https://cloudcode-pa.googleapis.com/v1" }),
+    ] {
+        let resp = client.call("classic.llm.providers.add", retired).await;
+        assert!(resp["error"].is_object(), "ADR 136 should reject: {resp}");
+    }
+    let bad_oauth = client
+        .call(
+            "classic.llm.oauth.start",
+            json!({ "draft": { "channelId": "google-ai", "authMethod": "oauth_google" } }),
+        )
+        .await;
+    assert!(
+        bad_oauth["error"].is_object(),
+        "ADR 136 should reject oauth_google"
+    );
+
+    let secret = "sk-wave1a-vault-only-secret-00112233";
+    let added = client
+        .call(
+            "classic.llm.providers.add",
+            json!({
+                "name": "Primary Gateway",
+                "channelId": "openai-compatible",
+                "authMethod": "api_key",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "model": "gpt-demo-1",
+                "apiKey": secret,
+            }),
+        )
+        .await;
+    assert!(added["error"].is_null(), "{added}");
+    let id = added["result"]["id"].as_str().unwrap().to_owned();
+    let group_id = added["result"]["groupId"].as_str().unwrap().to_owned();
+    assert_eq!(added["result"]["apiKeyConfigured"], true);
+    assert!(added["result"].get("apiKey").is_none());
+
+    // Confirm raw llm-providers.json has 0 occurrences of the secret.
+    let raw = fs::read_to_string(home.path().join("llm-providers.json")).unwrap();
+    assert!(!raw.contains(secret), "secret leaked to llm-providers.json");
+
+    // Add model, duplicate model, update, set_default, duplicate, remove, remove_group.
+    let added_model = client
+        .call(
+            "classic.llm.providers.add_model",
+            json!({ "groupId": group_id, "patch": { "model": "gpt-demo-2" } }),
+        )
+        .await;
+    assert!(added_model["error"].is_null(), "{added_model}");
+    let list = added_model["result"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let second_id = list.iter().find(|p| p["model"] == "gpt-demo-2").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let updated = client
+        .call(
+            "classic.llm.providers.update",
+            json!({ "id": second_id, "patch": { "modelLabel": "Demo 2 Custom" } }),
+        )
+        .await;
+    assert!(updated["error"].is_null(), "{updated}");
+    assert_eq!(updated["result"]["modelLabel"], "Demo 2 Custom");
+
+    let defaulted = client
+        .call(
+            "classic.llm.providers.set_default",
+            json!({ "id": second_id }),
+        )
+        .await;
+    assert!(defaulted["error"].is_null(), "{defaulted}");
+    assert_eq!(
+        defaulted["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == second_id)
+            .unwrap()["isDefault"],
+        true
+    );
+
+    let dup_model = client
+        .call("classic.llm.providers.duplicate_model", json!({ "id": id }))
+        .await;
+    assert!(dup_model["error"].is_null(), "{dup_model}");
+    assert_eq!(dup_model["result"].as_array().unwrap().len(), 3);
+
+    let dup_group = client
+        .call("classic.llm.providers.duplicate", json!({ "id": id }))
+        .await;
+    assert!(dup_group["error"].is_null(), "{dup_group}");
+    assert_eq!(dup_group["result"].as_array().unwrap().len(), 4);
+
+    let groups = client.call("classic.llm.providers.groups", json!({})).await;
+    assert!(groups["error"].is_null(), "{groups}");
+    let group_rows = groups["result"].as_array().unwrap();
+    assert_eq!(group_rows.len(), 4);
+    let distinct_groups: std::collections::HashSet<&str> = group_rows
+        .iter()
+        .filter_map(|r| r["groupId"].as_str())
+        .collect();
+    assert_eq!(distinct_groups.len(), 2);
+
+    let after_rm = client
+        .call("classic.llm.providers.remove", json!({ "id": second_id }))
+        .await;
+    assert!(after_rm["error"].is_null(), "{after_rm}");
+    assert_eq!(after_rm["result"].as_array().unwrap().len(), 3);
+
+    let after_rm_group = client
+        .call(
+            "classic.llm.providers.remove_group",
+            json!({ "groupId": group_id }),
+        )
+        .await;
+    assert!(after_rm_group["error"].is_null(), "{after_rm_group}");
+    assert_eq!(after_rm_group["result"].as_array().unwrap().len(), 1);
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn classic_llm_concurrent_providers_list_never_hits_lock_busy_with_expired_oauth() {
+    let home = init_wave1a_home();
+    // Seed an expired ChatGPT OAuth channel to ensure read paths NEVER acquire the write lock.
+    let expired_doc = json!({
+        "version": 2,
+        "channels": [{
+            "id": "expired-oauth-ch",
+            "name": "Expired ChatGPT",
+            "channelId": "openai",
+            "authMethod": "oauth_chatgpt",
+            "baseUrl": "https://chatgpt.com/backend-api/codex",
+            "oauthConfigured": true,
+            "oauthAccountId": "acct_expired",
+            "oauthExpires": 1000
+        }],
+        "models": [{
+            "id": "expired-oauth-ch::gpt-6.2-astra",
+            "groupId": "expired-oauth-ch",
+            "model": "gpt-6.2-astra",
+            "enabled": true,
+            "isDefault": true
+        }]
+    });
+    fs::write(
+        home.path().join("llm-providers.json"),
+        serde_json::to_string(&expired_doc).unwrap(),
+    )
+    .unwrap();
+
+    // Point token refresh at a dead loopback port so background refresh won't hit the internet.
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    fs::write(
+        home.path().join(".native-model-oauth-fixture.json"),
+        json!({
+            "modelBaseUrl": format!("http://127.0.0.1:{dead_port}"),
+            "tokenUrl": format!("http://127.0.0.1:{dead_port}/token")
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_stream);
+    let (client_read, mut client_write) = tokio::io::split(client_stream);
+    let shutdown = CancellationToken::new();
+    let config = CoreServerConfig::new("0.1.0-test", home.path().to_path_buf());
+    let server_handle = tokio::spawn(serve_io(
+        server_read,
+        server_write,
+        config,
+        shutdown.clone(),
+    ));
+    let mut reader = BufReader::new(client_read);
+
+    // Initialize first.
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "core.initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "client": { "name": "storm-test", "version": "0.1.0" }
+        }
+    });
+    let mut line = serde_json::to_vec(&init_req).unwrap();
+    line.push(b'\n');
+    client_write.write_all(&line).await.unwrap();
+    client_write.flush().await.unwrap();
+    let mut raw = String::new();
+    reader.read_line(&mut raw).await.unwrap();
+    let init_resp: Value = serde_json::from_str(&raw).unwrap();
+    assert!(init_resp["error"].is_null(), "{init_resp}");
+
+    // Pipeline 20 concurrent classic.llm.providers.list calls without waiting between sends.
+    let mut batch = Vec::new();
+    for id in 2..=21u64 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "classic.llm.providers.list",
+            "params": {}
+        });
+        batch.extend_from_slice(&serde_json::to_vec(&req).unwrap());
+        batch.push(b'\n');
+    }
+    client_write.write_all(&batch).await.unwrap();
+    client_write.flush().await.unwrap();
+
+    let mut received = 0usize;
+    while received < 20 {
+        let mut frame = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut frame))
+            .await
+            .expect("concurrent list timed out")
+            .unwrap();
+        assert!(n > 0);
+        let msg: Value = serde_json::from_str(&frame).unwrap();
+        if msg.get("id").and_then(Value::as_u64).is_some() && msg.get("method").is_none() {
+            assert!(
+                msg["error"].is_null(),
+                "must never return model_config_lock_busy: {msg}"
+            );
+            let rows = msg["result"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["oauthStatus"]["status"], "expired");
+            received += 1;
+        }
+    }
+
+    shutdown.cancel();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn classic_llm_oauth_pkce_loopback_end_to_end_and_cancel_frees_port() {
+    let home = init_wave1a_home();
+
+    // Start mock OAuth token server on loopback.
+    let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_addr = token_listener.local_addr().unwrap();
+    let token_secret = "pkce_live_access_token_secret_98765";
+    let refresh_secret = "pkce_live_refresh_token_secret_54321";
+    let token_task = tokio::spawn(async move {
+        let (mut socket, _) = token_listener.accept().await.unwrap();
+        let req = read_http_request(&mut socket).await;
+        assert!(req.contains("grant_type=authorization_code"), "{req}");
+        assert!(req.contains("code=test_pkce_code_42"), "{req}");
+        let body = json!({
+            "access_token": token_secret,
+            "refresh_token": refresh_secret,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "account_id": "acct_pkce_e2e_1"
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    // Reserve an ephemeral callback port and release it for oauth_callback::listen.
+    let callback_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    fs::write(
+        home.path().join(".native-model-login-fixture.json"),
+        json!({
+            "authorizationUrl": format!("http://{token_addr}/oauth/authorize"),
+            "tokenUrl": format!("http://{token_addr}/oauth/token"),
+            "callbackPort": callback_port,
+            "waitMs": 15000
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    let started = client
+        .call(
+            "classic.llm.oauth.start",
+            json!({
+                "draft": {
+                    "name": "ChatGPT E2E",
+                    "channelId": "openai",
+                    "authMethod": "oauth_chatgpt"
+                }
+            }),
+        )
+        .await;
+    assert!(started["error"].is_null(), "oauth.start failed: {started}");
+    let session_id = started["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(started["result"]["flow"], "pkce");
+
+    let prompt_notif = client
+        .wait_notification("llm.oauth.prompt", Duration::from_secs(5))
+        .await;
+    assert_eq!(prompt_notif["params"]["sessionId"], session_id);
+    assert_eq!(prompt_notif["params"]["flow"], "pkce");
+    let auth_url = prompt_notif["params"]["authorizationUrl"].as_str().unwrap();
+    let parsed_auth = url::Url::parse(auth_url).unwrap();
+    let state = parsed_auth
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("PKCE state param");
+
+    // Simulate browser callback hitting loopback localhost:<callback_port>/auth/callback
+    let mut cb_stream = tokio::net::TcpStream::connect(("127.0.0.1", callback_port))
+        .await
+        .expect("connect to loopback callback listener");
+    let cb_req = format!(
+        "GET /auth/callback?code=test_pkce_code_42&state={state} HTTP/1.1\r\nHost: localhost:{callback_port}\r\nConnection: close\r\n\r\n"
+    );
+    cb_stream.write_all(cb_req.as_bytes()).await.unwrap();
+    let mut cb_resp = String::new();
+    cb_stream.read_to_string(&mut cb_resp).await.unwrap();
+    assert!(cb_resp.contains("HTTP/1.1 200 OK"), "{cb_resp}");
+    assert!(cb_resp.contains("text/html; charset=utf-8"), "{cb_resp}");
+    assert!(cb_resp.contains("<!doctype html>"), "{cb_resp}");
+    assert!(cb_resp.contains("Authorization Complete"), "{cb_resp}");
+
+    let completed = client
+        .wait_notification("llm.oauth.completed", Duration::from_secs(10))
+        .await;
+    assert_eq!(completed["params"]["sessionId"], session_id);
+    assert_eq!(completed["params"]["provider"]["apiKeyConfigured"], true);
+    assert_eq!(
+        completed["params"]["provider"]["oauthStatus"]["status"],
+        "connected"
+    );
+    assert_eq!(
+        completed["params"]["provider"]["oauthStatus"]["accountId"],
+        "acct_pkce_e2e_1"
+    );
+    let _changed = client
+        .wait_notification("llm.providers.changed", Duration::from_secs(5))
+        .await;
+    token_task.await.unwrap();
+
+    // Ensure ZERO OAuth tokens appear anywhere in llm-providers.json or notifications.
+    let raw_disk = fs::read_to_string(home.path().join("llm-providers.json")).unwrap();
+    assert!(!raw_disk.contains(token_secret));
+    assert!(!raw_disk.contains(refresh_secret));
+    let notif_str = completed.to_string();
+    assert!(!notif_str.contains(token_secret));
+    assert!(!notif_str.contains(refresh_secret));
+
+    // Verify classic.llm.oauth.cancel immediately frees the loopback listener port!
+    let started2 = client
+        .call(
+            "classic.llm.oauth.start",
+            json!({
+                "draft": {
+                    "name": "ChatGPT Cancel Test",
+                    "channelId": "openai",
+                    "authMethod": "oauth_chatgpt"
+                }
+            }),
+        )
+        .await;
+    assert!(started2["error"].is_null(), "{started2}");
+    let session_id2 = started2["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", callback_port)).is_err(),
+        "callback port should be actively bound while PKCE session is pending"
+    );
+
+    let cancelled = client
+        .call(
+            "classic.llm.oauth.cancel",
+            json!({ "sessionId": session_id2 }),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["success"], true);
+
+    // Port MUST be immediately bindable after cancel returns!
+    let rebound = std::net::TcpListener::bind(("127.0.0.1", callback_port));
+    assert!(
+        rebound.is_ok(),
+        "callback port must be released immediately on cancel: {:?}",
+        rebound.err()
+    );
+    drop(rebound);
+
+    let failed = client
+        .wait_notification("llm.oauth.failed", Duration::from_secs(5))
+        .await;
+    assert_eq!(failed["params"]["sessionId"], session_id2);
+    assert_eq!(failed["params"]["code"], "CANCELLED");
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn classic_llm_oauth_grok_device_flow_loopback_end_to_end() {
+    let home = init_wave1a_home();
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let base = format!("http://{server_addr}");
+    let base_for_server = base.clone();
+    let grok_access = "grok_device_access_token_secret_7777";
+    let grok_refresh = "grok_device_refresh_token_secret_8888";
+
+    let server_task = tokio::spawn(async move {
+        let mut poll_count = 0usize;
+        for _ in 0..5 {
+            let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(10), server_listener.accept()).await
+            else {
+                break;
+            };
+            let req = read_http_request(&mut socket).await;
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.starts_with("POST /device ") {
+                (
+                    "200 OK",
+                    json!({
+                        "device_code": "dev_code_opaque_123",
+                        "user_code": "GRK-9421",
+                        "verification_uri": format!("{base_for_server}/verify"),
+                        "verification_uri_complete": format!("{base_for_server}/verify?code=GRK-9421"),
+                        "expires_in": 300,
+                        "interval": 1
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("POST /token ") {
+                poll_count += 1;
+                if poll_count == 1 {
+                    (
+                        "400 Bad Request",
+                        json!({ "error": "authorization_pending" }).to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "access_token": grok_access,
+                            "refresh_token": grok_refresh,
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "api:access offline_access"
+                        })
+                        .to_string(),
+                    )
+                }
+            } else if first_line.starts_with("GET /userinfo ") {
+                (
+                    "200 OK",
+                    json!({ "sub": "grok_user_42", "email": "grok@example.test" }).to_string(),
+                )
+            } else if first_line.starts_with("GET /v1/models ") {
+                (
+                    "200 OK",
+                    json!({
+                        "data": [
+                            {
+                                "id": "grok-4.5",
+                                "display_name": "Grok 4.5 Dynamic",
+                                "context_window": 500000,
+                                "supports_vision": true,
+                                "supports_reasoning": true
+                            }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", json!({ "error": "not_found" }).to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    fs::write(
+        home.path().join(".native-model-login-fixture.json"),
+        json!({
+            "deviceUrl": format!("{base}/device"),
+            "tokenUrl": format!("{base}/token"),
+            "userinfoUrl": format!("{base}/userinfo"),
+            "waitMs": 20000
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    let started = client
+        .call(
+            "classic.llm.oauth.start",
+            json!({
+                "draft": {
+                    "name": "Grok E2E",
+                    "channelId": "grok",
+                    "authMethod": "oauth_grok",
+                    "baseUrl": format!("{base}/v1")
+                }
+            }),
+        )
+        .await;
+    assert!(
+        started["error"].is_null(),
+        "grok oauth.start failed: {started}"
+    );
+    assert_eq!(started["result"]["flow"], "device");
+    assert_eq!(started["result"]["userCode"], "GRK-9421");
+    assert!(started["result"]["expiresAt"].as_str().is_some());
+
+    let prompt = client
+        .wait_notification("llm.oauth.prompt", Duration::from_secs(5))
+        .await;
+    assert_eq!(prompt["params"]["userCode"], "GRK-9421");
+
+    let completed = client
+        .wait_notification("llm.oauth.completed", Duration::from_secs(15))
+        .await;
+    assert_eq!(completed["params"]["provider"]["apiKeyConfigured"], true);
+    assert_eq!(
+        completed["params"]["provider"]["oauthStatus"]["status"],
+        "connected"
+    );
+    assert_eq!(completed["params"]["provider"]["model"], "grok-4.5");
+    assert_eq!(
+        completed["params"]["models"].as_array().unwrap()[0]["label"],
+        "Grok 4.5 Dynamic"
+    );
+
+    let raw_disk = fs::read_to_string(home.path().join("llm-providers.json")).unwrap();
+    assert!(!raw_disk.contains(grok_access));
+    assert!(!raw_disk.contains(grok_refresh));
+    assert!(!completed.to_string().contains(grok_access));
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn classic_llm_models_fetch_connectivity_test_redaction_and_account_usage() {
+    let home = init_wave1a_home();
+    let secret = "sk-echoed-secret-must-redact-123456";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}/v1");
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+            else {
+                break;
+            };
+            let req = read_http_request(&mut socket).await;
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.starts_with("GET /v1/models") {
+                (
+                    "200 OK",
+                    json!({
+                        "data": [
+                            { "id": "custom-chat-v2", "created": 1735000000 },
+                            { "id": "text-embedding-3-small", "created": 1735000001 }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else if first_line.starts_with("POST /v1/chat/completions") {
+                (
+                    "401 Unauthorized",
+                    json!({
+                        "error": {
+                            "message": format!("Invalid API key provided: {secret}")
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
+
+    // 1. Dynamic model fetch via draft config (filters out embedding model).
+    let fetched = client
+        .call(
+            "classic.llm.models.fetch",
+            json!({
+                "channelId": "openai-compatible",
+                "baseUrl": base,
+                "apiKey": secret,
+            }),
+        )
+        .await;
+    assert!(fetched["error"].is_null(), "{fetched}");
+    assert_eq!(fetched["result"]["success"], true, "{fetched}");
+    assert_eq!(fetched["result"]["source"], "remote");
+    let models = fetched["result"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "custom-chat-v2");
+
+    // 2. Add provider, list models dynamically, run connectivity test & verify secret redaction.
+    let added = client
+        .call(
+            "classic.llm.providers.add",
+            json!({
+                "name": "Local Mock Gateway",
+                "channelId": "openai-compatible",
+                "authMethod": "api_key",
+                "baseUrl": base,
+                "model": "custom-chat-v2",
+                "apiKey": secret,
+            }),
+        )
+        .await;
+    let id = added["result"]["id"].as_str().unwrap().to_owned();
+
+    let listed = client
+        .call("classic.llm.models.list", json!({ "id": id }))
+        .await;
+    assert_eq!(listed["result"]["success"], true);
+    assert_eq!(listed["result"]["models"][0]["id"], "custom-chat-v2");
+
+    let tested = client
+        .call("classic.llm.providers.test", json!({ "id": id }))
+        .await;
+    assert!(tested["error"].is_null(), "{tested}");
+    assert_eq!(tested["result"]["success"], false);
+    assert_eq!(tested["result"]["errorCategory"], "credential_invalid");
+    assert!(
+        !tested.to_string().contains(secret),
+        "connectivity test diagnostic must redact echoed API key: {tested}"
+    );
+
+    // 3. Account usage aggregates local rows and preserves revision.
+    let usage_dir = home.path().join("usage");
+    fs::create_dir_all(&usage_dir).unwrap();
+    fs::write(
+        usage_dir.join("requests.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "at": "2026-12-18T11:00:00Z",
+                "modelProviderId": id,
+                "inputTokens": 420,
+                "outputTokens": 80,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "estimatedCostUsd": 0.005
+            })
+        ),
+    )
+    .unwrap();
+    let usage = client
+        .call(
+            "classic.llm.account_usage",
+            json!({ "id": id, "force": false }),
+        )
+        .await;
+    assert!(usage["error"].is_null(), "{usage}");
+    assert_eq!(usage["result"]["status"], "unsupported");
+    assert_eq!(usage["result"]["localUsage"]["inputTokens"], 420);
+    assert_eq!(usage["result"]["localUsage"]["outputTokens"], 80);
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    let _ = server_task.await;
+}

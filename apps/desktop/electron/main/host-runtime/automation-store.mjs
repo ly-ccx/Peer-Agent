@@ -9,7 +9,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { withRecoverableDirectoryLock } from './model-config-file.mjs';
+import { withRecoverableDirectoryLock } from './directory-lock.mjs';
 import { pathOf } from './data-store.mjs';
 
 const SCHEMA_VERSION = 1;

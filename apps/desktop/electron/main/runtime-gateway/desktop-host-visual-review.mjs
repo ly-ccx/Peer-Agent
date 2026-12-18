@@ -84,7 +84,7 @@ export function createDesktopHostVisualReview({ runVerifier = runPlanVisualVerif
       started = runVerifierWithIndexGrace(runVerifier, {
         plan, verifierRunId, signal: controller.signal,
         goalPlanStore: context.goalPlanStore, workspacePath: context.workspacePath,
-        llmConfigStore: context.llmConfigStore, resolveCredential: context.resolveCredential,
+        listProviders: context.listProviders, inferLlm: context.inferLlm,
         llmChatService: context.llmChatService, modelProviderId: context.modelProviderId,
       }, controller.signal);
     } catch (error) {

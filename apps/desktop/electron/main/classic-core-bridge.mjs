@@ -118,6 +118,10 @@ export function createClassicCoreBridge({
   onGoalPlanChanged = null,
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
+  onLlmProvidersChanged = null,
+  openExternal = null,
+  writeClipboard = null,
+  sendOAuthEvent = null,
   prepareGoalWorkspace = null,
   runVisualVerification = null,
   compactionRegistry = null,
@@ -131,6 +135,12 @@ export function createClassicCoreBridge({
   const pendingPermissions = new Map();
   const activeGoals = new Set();
   const activeCompactions = new Map();
+  let cachedLlmProviders = [];
+  let cachedLlmProvidersRefreshSeq = 0;
+  let activeOAuthCaller = null;
+  let activeOAuthPromptUrl = null;
+  const pendingOAuthWaiters = new Map();
+  const earlyOAuthResults = new Map();
   let projectBotHostActive = false;
   let projectBotHostDesiredEnabled = false;
   let botHostConfigureSeq = 0;
@@ -469,6 +479,98 @@ export function createClassicCoreBridge({
       return;
     }
 
+    if (method === 'llm.providers.changed') {
+      broadcast?.('llm:providers:changed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      onLlmProvidersChanged?.(params ?? {});
+      return;
+    }
+
+    if (method === 'llm.oauth.refreshed') {
+      broadcast?.('llm:oauth:refreshed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      return;
+    }
+
+    if (method === 'llm.oauth.prompt') {
+      const prompt = params && typeof params === 'object' ? params : null;
+      const authUrl = typeof prompt?.authorizationUrl === 'string' ? prompt.authorizationUrl : null;
+      if (authUrl && isAllowedExternalOAuthUrl(authUrl)) {
+        activeOAuthPromptUrl = authUrl;
+        void Promise.resolve(openExternal?.(authUrl)).catch(() => {});
+      }
+      if (prompt?.flow === 'device' && typeof prompt.userCode === 'string' && prompt.userCode) {
+        try { writeClipboard?.(prompt.userCode); } catch { /* best-effort */ }
+        const pendingPayload = {
+          userCode: prompt.userCode,
+          verificationUrl: authUrl,
+          expiresAt: prompt.expiresAt ?? null,
+        };
+        if (sendOAuthEvent && activeOAuthCaller) {
+          sendOAuthEvent(activeOAuthCaller, 'llm:oauth:pending', pendingPayload);
+        } else {
+          broadcast?.('llm:oauth:pending', pendingPayload);
+        }
+      }
+      broadcast?.('llm:oauth:prompt', prompt ?? {});
+      return;
+    }
+
+    if (method === 'llm.oauth.authorized') {
+      if (sendOAuthEvent && activeOAuthCaller) {
+        sendOAuthEvent(activeOAuthCaller, 'llm:oauth:authorized');
+      } else {
+        broadcast?.('llm:oauth:authorized');
+      }
+      return;
+    }
+
+    if (method === 'llm.oauth.completed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const result = {
+        success: true,
+        provider: params?.provider ?? null,
+        models: Array.isArray(params?.models) ? params.models : null,
+      };
+      activeOAuthPromptUrl = null;
+      broadcast?.('llm:oauth:completed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      if (sessionId) {
+        const waiter = pendingOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingOAuthWaiters.delete(sessionId);
+          if (waiter.caller === activeOAuthCaller) activeOAuthCaller = null;
+          waiter.resolve(result);
+        } else {
+          earlyOAuthResults.set(sessionId, result);
+        }
+      }
+      return;
+    }
+
+    if (method === 'llm.oauth.failed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const result = {
+        success: false,
+        error: typeof params?.message === 'string' && params.message
+          ? params.message
+          : (typeof params?.code === 'string' && params.code ? params.code : 'oauth_login_failed'),
+      };
+      activeOAuthPromptUrl = null;
+      broadcast?.('llm:oauth:failed', params ?? {});
+      if (sessionId) {
+        const waiter = pendingOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingOAuthWaiters.delete(sessionId);
+          if (waiter.caller === activeOAuthCaller) activeOAuthCaller = null;
+          waiter.resolve(result);
+        } else {
+          earlyOAuthResults.set(sessionId, result);
+        }
+      }
+      return;
+    }
+
     if (method === 'goalPlans:changed') {
       if (typeof onGoalPlanChanged === 'function') {
         onGoalPlanChanged(params);
@@ -636,6 +738,16 @@ export function createClassicCoreBridge({
   function handleUnexpectedExit() {
     clearProjectBotHostState('unexpected_exit');
     activeGoals.clear();
+    activeOAuthPromptUrl = null;
+    activeOAuthCaller = null;
+    if (pendingOAuthWaiters.size > 0) {
+      const waiters = [...pendingOAuthWaiters.values()];
+      pendingOAuthWaiters.clear();
+      earlyOAuthResults.clear();
+      for (const waiter of waiters) {
+        waiter.resolve({ success: false, error: 'peer_core_exited_unexpectedly' });
+      }
+    }
     for (const [conversationId, streamId] of activeCompactions.entries()) {
       compactionRegistry?.endCompaction?.({ conversationId, streamId });
     }
@@ -1261,6 +1373,189 @@ export function createClassicCoreBridge({
       toolName,
       visible: Boolean(visible),
     });
+  }
+
+  function isAllowedExternalOAuthUrl(raw) {
+    try {
+      const parsed = new URL(String(raw ?? ''));
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function updateCachedLlmProviders(list) {
+    if (Array.isArray(list)) {
+      cachedLlmProviders = list;
+    }
+    return cachedLlmProviders;
+  }
+
+  function getCachedLlmProviders() {
+    return [...cachedLlmProviders];
+  }
+
+  async function warmLlmProvidersCache() {
+    if (!isAvailable()) return cachedLlmProviders;
+    const seq = ++cachedLlmProvidersRefreshSeq;
+    const list = await requireClient().request('classic.llm.providers.list', {});
+    if (seq === cachedLlmProvidersRefreshSeq && Array.isArray(list)) {
+      cachedLlmProviders = list;
+    }
+    return cachedLlmProviders;
+  }
+
+  async function listLlmChannels() {
+    return requireClient().request('classic.llm.channels.list', {});
+  }
+
+  async function listLlmServiceTemplates() {
+    return requireClient().request('classic.llm.service_templates.list', {});
+  }
+
+  async function listLlmProviders() {
+    const seq = ++cachedLlmProvidersRefreshSeq;
+    const list = await requireClient().request('classic.llm.providers.list', {});
+    if (seq === cachedLlmProvidersRefreshSeq) {
+      updateCachedLlmProviders(list);
+    }
+    return list;
+  }
+
+  async function listLlmGroups() {
+    return requireClient().request('classic.llm.providers.groups', {});
+  }
+
+  async function addLlmProvider(config) {
+    const provider = await requireClient().request('classic.llm.providers.add', config || {});
+    void warmLlmProvidersCache().catch(() => {});
+    return provider;
+  }
+
+  async function updateLlmProvider(id, patch) {
+    const provider = await requireClient().request('classic.llm.providers.update', { id, patch: patch || {} });
+    void warmLlmProvidersCache().catch(() => {});
+    return provider;
+  }
+
+  async function duplicateLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.duplicate', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function addLlmModel(groupId, patch) {
+    const list = await requireClient().request('classic.llm.providers.add_model', { groupId, patch: patch || {} });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function duplicateLlmModel(id) {
+    const list = await requireClient().request('classic.llm.providers.duplicate_model', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function removeLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.remove', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function removeLlmGroup(groupId) {
+    const list = await requireClient().request('classic.llm.providers.remove_group', { groupId });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function setDefaultLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.set_default', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function testLlmProvider(id) {
+    const result = await requireClient().request('classic.llm.providers.test', { id }, { timeoutMs: 30_000 });
+    void warmLlmProvidersCache().catch(() => {});
+    return result;
+  }
+
+  async function listLlmModels(id, force = false) {
+    return requireClient().request('classic.llm.models.list', { id, force: Boolean(force) }, { timeoutMs: 45_000 });
+  }
+
+  async function fetchLlmModels(config) {
+    return requireClient().request('classic.llm.models.fetch', config || {}, { timeoutMs: 45_000 });
+  }
+
+  async function backfillLlmPricing() {
+    const result = await requireClient().request('classic.llm.pricing.backfill', {}, { timeoutMs: 30_000 });
+    if (result?.updated) void warmLlmProvidersCache().catch(() => {});
+    return result;
+  }
+
+  async function fetchLlmAccountUsage(id, force = false) {
+    return requireClient().request('classic.llm.account_usage', { id, force: Boolean(force) }, { timeoutMs: 30_000 });
+  }
+
+  async function startLlmOAuth(caller, params = {}) {
+    activeOAuthCaller = caller ?? null;
+    let started;
+    try {
+      started = await requireClient().request('classic.llm.oauth.start', params || {}, { timeoutMs: 30_000 });
+    } catch (error) {
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return { success: false, error: error?.message || 'oauth_login_failed' };
+    }
+    const sessionId = typeof started?.sessionId === 'string' ? started.sessionId : null;
+    if (!sessionId) {
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return { success: false, error: 'oauth_session_invalid' };
+    }
+    if (typeof started.authorizationUrl === 'string' && isAllowedExternalOAuthUrl(started.authorizationUrl)) {
+      activeOAuthPromptUrl = started.authorizationUrl;
+    }
+    if (earlyOAuthResults.has(sessionId)) {
+      const result = earlyOAuthResults.get(sessionId);
+      earlyOAuthResults.delete(sessionId);
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return result;
+    }
+    return new Promise((resolve) => {
+      pendingOAuthWaiters.set(sessionId, { caller: caller ?? null, resolve });
+    });
+  }
+
+  async function openPendingLlmOAuth() {
+    let url = activeOAuthPromptUrl;
+    if (!url && isAvailable()) {
+      try {
+        const pending = await requireClient().request('classic.llm.oauth.pending', {});
+        if (typeof pending?.authorizationUrl === 'string') url = pending.authorizationUrl;
+      } catch { /* ignore */ }
+    }
+    if (!url || !isAllowedExternalOAuthUrl(url)) {
+      return { success: false, error: 'oauth_pending_url_unavailable' };
+    }
+    try {
+      await openExternal?.(url);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error?.message || 'oauth_open_browser_failed' };
+    }
+  }
+
+  async function cancelLlmOAuth(sessionId = null) {
+    activeOAuthPromptUrl = null;
+    activeOAuthCaller = null;
+    if (!isAvailable()) return { success: true };
+    try {
+      return await requireClient().request('classic.llm.oauth.cancel', sessionId ? { sessionId } : {});
+    } catch {
+      return { success: true };
+    }
+  }
+
+  async function inferLlm(params = {}) {
+    return requireClient().request('classic.llm.infer', params || {}, { timeoutMs: 120_000 });
+  }
+
+  async function countLlmTokens(params = {}) {
+    return requireClient().request('classic.llm.countTokens', params || {}, { timeoutMs: 20_000 });
   }
 
   async function listLlmCatalog() {
@@ -1902,6 +2197,30 @@ export function createClassicCoreBridge({
     projectBotRecovery,
     projectBotWake,
     getDaemonStatus,
+    getCachedLlmProviders,
+    warmLlmProvidersCache,
+    listLlmChannels,
+    listLlmServiceTemplates,
+    listLlmProviders,
+    listLlmGroups,
+    addLlmProvider,
+    updateLlmProvider,
+    duplicateLlmProvider,
+    addLlmModel,
+    duplicateLlmModel,
+    removeLlmProvider,
+    removeLlmGroup,
+    setDefaultLlmProvider,
+    testLlmProvider,
+    listLlmModels,
+    fetchLlmModels,
+    backfillLlmPricing,
+    fetchLlmAccountUsage,
+    startLlmOAuth,
+    openPendingLlmOAuth,
+    cancelLlmOAuth,
+    inferLlm,
+    countLlmTokens,
     handleNotification,
     handleUnexpectedExit,
     createHostHandlers,

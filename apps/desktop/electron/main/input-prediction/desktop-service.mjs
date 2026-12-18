@@ -1,10 +1,8 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { assembleSystemContext, createPromptSourceRegistry, createInputPredictionPromptSource,
   createProjectInstructionsPromptSource } from '@peer-agent/system-context';
-import { createInputPredictionService, createProviderTextInference, resolveRoleRoute } from '../host-runtime/models.mjs';
+import { createInputPredictionService, resolveRoleRoute } from '../host-runtime/models.mjs';
 import { createUsageRequestLog } from '../usage-request-log.mjs';
-import { resolveProviderCredential } from '../provider-credential-resolver.mjs';
-import { resolveChannel } from '../provider-channels.mjs';
 import { createInputPredictionBudget } from './usage-budget.mjs';
 import { INPUT_PREDICTION_LIMITS, normalizeInputPredictionSettings } from '@peer-agent/protocol';
 
@@ -37,7 +35,7 @@ function publicHistory(history) {
 
 /** Desktop ports supply identity, public history and credentials; no renderer facts grant access. */
 export function createDesktopInputPrediction({ getSettings, listModels, conversationStore, getProjectAgent,
-  isBusy = () => false, trustedWindows, fetchImpl, llmConfigStore, usageLog = createUsageRequestLog(), now = Date.now }) {
+  isBusy = () => false, trustedWindows, inferLlm = null, usageLog = createUsageRequestLog(), now = Date.now }) {
   const secret = randomBytes(32), senders = new Map(), failures = new Map();
   const budget = createInputPredictionBudget({ log: usageLog, now });
   const registry = createPromptSourceRegistry({ sources: [createInputPredictionPromptSource(), createProjectInstructionsPromptSource()] });
@@ -111,9 +109,31 @@ export function createDesktopInputPrediction({ getSettings, listModels, conversa
   const service = createInputPredictionService({ readSnapshot, now,
     assemble: snapshot => snapshot.context,
     budget,
-    infer: createProviderTextInference({ resolveCredential: (provider, signal) => llmConfigStore.resolveCredentialAsync
-      ? llmConfigStore.resolveCredentialAsync(provider, signal) : resolveProviderCredential({ provider, llmConfigStore }),
-      resolveChannel, fetchImpl }),
+    infer: async ({ route, messages, signal, maxOutputTokens, onUsage }) => {
+      if (signal?.aborted) throw new Error('CANCELLED');
+      if (typeof inferLlm !== 'function') {
+        return { ok: false, content: '', toolCalls: [], usage: null };
+      }
+      const system = messages
+        .filter(row => row.role === 'system')
+        .map(row => row.content)
+        .join('\n\n');
+      const result = await inferLlm({
+        id: route?.provider?.id ?? route?.selection?.modelProviderId ?? null,
+        system,
+        messages: messages.filter(row => row.role !== 'system'),
+        effort: route?.selection?.reasoningEffort ?? 'off',
+        maxOutputTokens,
+      });
+      if (signal?.aborted) throw new Error('CANCELLED');
+      if (result?.usage) onUsage?.(result.usage);
+      return {
+        ok: result?.ok === true,
+        content: typeof result?.content === 'string' ? result.content : '',
+        toolCalls: Array.isArray(result?.toolCalls) ? result.toolCalls : [],
+        usage: result?.usage ?? null,
+      };
+    },
   });
   function owner(sender) {
     if (!sender || sender.isDestroyed?.() || trustedWindows.getRole(sender) !== 'main') throw new Error('UNTRUSTED_PREDICTION_SENDER');

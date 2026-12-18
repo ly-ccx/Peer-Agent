@@ -130,7 +130,7 @@ export function createProviderBillingSync({
 
   async function open(caller, groupId) {
     if (clearing) return fail('clearing_session');
-    const provider = getProvider(groupId);
+    const provider = await getProvider(groupId);
     if (provider?.channelId !== 'google-ai' || provider.authMethod !== 'api_key' ||
       secureUrl(provider.baseUrl)?.hostname !== 'generativelanguage.googleapis.com') return fail('unsupported_channel');
     discard();

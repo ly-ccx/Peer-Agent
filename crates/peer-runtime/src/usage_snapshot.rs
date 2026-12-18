@@ -5,7 +5,7 @@ mod classic;
 mod official;
 mod runtime_quotas;
 pub(crate) mod transport;
-mod vendor;
+pub(crate) mod vendor;
 use crate::CancellationToken;
 pub use classic::ClassicProjection;
 use peer_store::{

@@ -7,7 +7,6 @@ import {
   createOpenAIVisualObservationMessage,
   INDEPENDENT_VISUAL_REVIEW_PURPOSE,
 } from './visual-observation-projection.mjs';
-import { encodeOpenAIResponsesRequest } from '../provider-encoders/responses-encoder.mjs';
 
 const PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgo=';
 const OBSERVATION = {
@@ -25,21 +24,13 @@ function executionsWith(observations) {
 }
 
 describe('browser visual observation projection', () => {
-  it('projects a screenshot into OpenAI image content and Responses input_image', () => {
+  it('projects a screenshot into OpenAI image content', () => {
     const message = createOpenAIVisualObservationMessage(executionsWith([OBSERVATION]));
     assert.equal(message.role, 'user');
     assert.deepEqual(message.content[1], {
       type: 'image_url',
       image_url: { url: PNG_DATA_URL },
     });
-
-    const encoded = encodeOpenAIResponsesRequest({
-      model: 'gpt-5',
-      messages: [message],
-      tools: [],
-    });
-    const inputImage = encoded.input[0].content.find((part) => part.type === 'input_image');
-    assert.deepEqual(inputImage, { type: 'input_image', image_url: PNG_DATA_URL });
   });
 
   it('projects a screenshot into Anthropic base64 image content', () => {

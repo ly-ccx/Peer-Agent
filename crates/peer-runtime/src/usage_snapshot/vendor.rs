@@ -90,12 +90,16 @@ const ENDPOINTS: &[Endpoint] = &[
     },
 ];
 #[derive(Default)]
-pub(super) struct RemoteFacts {
+pub(crate) struct RemoteFacts {
     pub windows: Vec<Value>,
     pub balances: Vec<Value>,
     pub spend: Vec<Value>,
     pub plan_tier: Option<String>,
     pub channel_id: String,
+}
+
+pub(crate) fn supports_channel(channel_id: &str) -> bool {
+    ENDPOINTS.iter().any(|e| e.channel == channel_id)
 }
 fn reset_time(value: &Value) -> Option<String> {
     match value {
@@ -885,7 +889,7 @@ fn channel(home: &Path, group: &str) -> Result<(&'static Endpoint, String), &'st
     Ok((endpoint, group.into()))
 }
 
-pub(super) async fn fetch(
+pub(crate) async fn fetch(
     home: &Path,
     group: &str,
     stamp: &str,
