@@ -52,6 +52,7 @@ http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+ring = "=0.17.14"
 webpki-roots = "=1.0.12"
 
 [target.'cfg(unix)'.dependencies]

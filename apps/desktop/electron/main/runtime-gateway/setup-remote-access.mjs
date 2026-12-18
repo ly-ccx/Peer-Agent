@@ -27,11 +27,13 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as nodeSign } from 'node:crypto';
 import {
   createRemoteBindingStore,
-  defaultProjectRegistryFile,
-  isRemoteWorkspaceId,
-  readRemoteAliases,
   startRemoteDeviceConnector,
 } from '../host-runtime/index.mjs';
+
+const REMOTE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+function isRemoteWorkspaceId(value) {
+  return typeof value === 'string' && REMOTE_WORKSPACE_ID.test(value);
+}
 import { createRemoteGoalReader } from './remote-goal-read.mjs';
 import { createRemoteIdentityStore } from './remote-identity-keychain.mjs';
 import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
@@ -52,14 +54,9 @@ export function readRemoteAccessSummary(userDataPath) {
   try{return accessSummary(JSON.parse(readFileSync(path.join(userDataPath,'project-runtime','remote-access.json'),'utf8')));}catch{return null;}
 }
 
-/** 委托名单：稳定 id，再加上注册表里的旧远程别名。两者都准入。 */
-function resolveAcceptedWorkspaceIds(workspaceId, { registryFile, remoteAliases } = {}) {
-  const extras = Array.isArray(remoteAliases)
-    ? remoteAliases
-    : readRemoteAliases(
-      workspaceId,
-      registryFile === undefined ? defaultProjectRegistryFile() : registryFile,
-    );
+/** 委托名单：稳定 id，再加上调用方传入的远程别名。两者都准入。 */
+function resolveAcceptedWorkspaceIds(workspaceId, { remoteAliases } = {}) {
+  const extras = Array.isArray(remoteAliases) ? remoteAliases : [];
   const ids = [];
   for (const value of [workspaceId, ...extras]) {
     if (isRemoteWorkspaceId(value) && !ids.includes(value)) ids.push(value);

@@ -381,7 +381,17 @@ async fn probe_instances(
         let Some(result) = workers.join_next().await else {
             break;
         };
-        completed.push(result.map_err(|_| RpcError::internal_error("runtime probe task failed"))??);
+        match result {
+            Ok(Ok(item)) => completed.push(item),
+            Ok(Err(err)) => {
+                ctx.routing_probes().mark_failure(None, true);
+                return Err(err);
+            }
+            Err(_) => {
+                ctx.routing_probes().mark_failure(None, true);
+                return Err(RpcError::internal_error("runtime probe task failed"));
+            }
+        }
     }
     completed.sort_unstable_by_key(|(index, _)| *index);
     let probes: Vec<_> = completed
@@ -393,6 +403,7 @@ async fn probe_instances(
             result
         })
         .collect();
+    ctx.routing_probes().record(revision, &probes);
     Ok(json!({ "revision": revision, "probes": probes }))
 }
 

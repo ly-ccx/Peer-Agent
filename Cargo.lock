@@ -3277,6 +3277,7 @@ dependencies = [
  "proptest",
  "regex",
  "reqwest 0.12.24",
+ "ring",
  "rmcp",
  "rusqlite",
  "rustix",

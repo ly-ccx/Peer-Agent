@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createProjectRegistry } from '../host-runtime/index.mjs';
+import { createFixtureProjectRegistry as createProjectRegistry } from '../../../scripts/fixture-project-registry.mjs';
 import { setupRemoteAccess, readRemoteAccessSummary } from './setup-remote-access.mjs';
 
 /** Each case gets a real (empty) data dir so the binding SQLite can open. */
@@ -501,7 +501,7 @@ test('稳定 id 和远程别名都能通过准入', async () => {
   const { remote, options, host } = await withConnection({
     userDataPath: root,
     workspaceId: project.workspaceId,
-    registryFile,
+    remoteAliases: [registry.get(project.workspaceId)?.remoteAlias].filter(Boolean),
   });
   assert.deepEqual(options.delegation.workspaceIds, [project.workspaceId, 'legacy-box']);
   const { bindingVersion, epoch } = bind(remote, options);

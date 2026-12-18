@@ -1,5 +1,5 @@
 // Shared mkdir directory-lock protocol compatible with Rust `peer-store`.
-// Used by device-local stores (automation-store, project-registry).
+// Used by device-local stores (automation-store).
 import {
   constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync,
   readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,

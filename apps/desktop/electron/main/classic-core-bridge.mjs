@@ -119,6 +119,8 @@ export function createClassicCoreBridge({
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
   onLlmProvidersChanged = null,
+  onSettingsChanged = null,
+  onWorkspacesChanged = null,
   openExternal = null,
   writeClipboard = null,
   sendOAuthEvent = null,
@@ -137,6 +139,47 @@ export function createClassicCoreBridge({
   const activeCompactions = new Map();
   let cachedLlmProviders = [];
   let cachedLlmProvidersRefreshSeq = 0;
+  const DEFAULT_SETTINGS_SYNC_MIRROR = Object.freeze({
+    appearance: null,
+    locale: 'zh-CN',
+    shortcuts: Object.freeze({}),
+  });
+  let settingsSyncMirror = DEFAULT_SETTINGS_SYNC_MIRROR;
+  let cachedSettings = {};
+  let cachedWorkspaces = [];
+  let cachedActiveWorkspace = null;
+
+  function projectSettingsSyncMirror(settings, explicitMirror = null) {
+    const src = explicitMirror && typeof explicitMirror === 'object' && !Array.isArray(explicitMirror)
+      ? explicitMirror
+      : (settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {});
+    const appearance = src.appearance && typeof src.appearance === 'object' && !Array.isArray(src.appearance)
+      ? structuredClone(src.appearance)
+      : (typeof src.appearance === 'string' && src.appearance.trim() ? src.appearance.trim() : null);
+    return Object.freeze({
+      appearance,
+      locale: typeof src.locale === 'string' && src.locale.trim() ? src.locale.trim() : 'zh-CN',
+      shortcuts: src.shortcuts && typeof src.shortcuts === 'object' && !Array.isArray(src.shortcuts)
+        ? Object.freeze(structuredClone(src.shortcuts))
+        : Object.freeze({}),
+    });
+  }
+
+  function applySettingsSnapshot(settings, explicitMirror = null) {
+    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
+      cachedSettings = structuredClone(settings);
+      if (Array.isArray(settings.workspaces)) {
+        cachedWorkspaces = structuredClone(settings.workspaces);
+      }
+      if (typeof settings.activeWorkspace === 'string' && settings.activeWorkspace.trim()) {
+        cachedActiveWorkspace = settings.activeWorkspace.trim();
+      } else if (settings.activeWorkspace === null) {
+        cachedActiveWorkspace = null;
+      }
+    }
+    settingsSyncMirror = projectSettingsSyncMirror(cachedSettings, explicitMirror);
+    return settingsSyncMirror;
+  }
   let activeOAuthCaller = null;
   let activeOAuthPromptUrl = null;
   const pendingOAuthWaiters = new Map();
@@ -485,6 +528,31 @@ export function createClassicCoreBridge({
       broadcast?.('llm:providers:changed', params ?? {});
       void warmLlmProvidersCache().catch(() => {});
       onLlmProvidersChanged?.(params ?? {});
+      return;
+    }
+
+    if (method === 'settings.changed') {
+      const nextSettings = params?.settings && typeof params.settings === 'object' ? params.settings : null;
+      const mirror = applySettingsSnapshot(nextSettings, params?.mirror ?? null);
+      onSettingsChanged?.({
+        partial: params?.partial && typeof params.partial === 'object' ? params.partial : {},
+        settings: getCachedSettings(),
+        mirror,
+      });
+      return;
+    }
+
+    if (method === 'workspaces.changed') {
+      if (Array.isArray(params?.workspaces)) {
+        cachedWorkspaces = structuredClone(params.workspaces);
+      }
+      if (params && Object.prototype.hasOwnProperty.call(params, 'activeWorkspace')) {
+        cachedActiveWorkspace = typeof params.activeWorkspace === 'string' && params.activeWorkspace.trim()
+          ? params.activeWorkspace.trim()
+          : null;
+      }
+      broadcast?.('workspaces:changed', params ?? {});
+      onWorkspacesChanged?.(params ?? {});
       return;
     }
 
@@ -2133,6 +2201,305 @@ export function createClassicCoreBridge({
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Wave 2A: Settings / PendingTask / Workspace / ModelRouting / Skills / InputPrediction
+  // -------------------------------------------------------------------------
+
+  function getSettingsSyncMirror() {
+    return settingsSyncMirror;
+  }
+
+  function getCachedSettings() {
+    return structuredClone(cachedSettings);
+  }
+
+  function getCachedWorkspaces() {
+    return structuredClone(cachedWorkspaces);
+  }
+
+  function getCachedActiveWorkspace() {
+    return cachedActiveWorkspace;
+  }
+
+  async function warmSettingsCache() {
+    const client = activeClient();
+    if (!client) return settingsSyncMirror;
+    const [settings, wsList] = await Promise.all([
+      client.request('settings.get', {}).catch(() => null),
+      client.request('workspace.list', {}).catch(() => null),
+    ]);
+    if (settings && typeof settings === 'object') {
+      applySettingsSnapshot(settings);
+    }
+    if (wsList && typeof wsList === 'object') {
+      if (Array.isArray(wsList.workspaces)) cachedWorkspaces = structuredClone(wsList.workspaces);
+      cachedActiveWorkspace = typeof wsList.activeWorkspace === 'string' && wsList.activeWorkspace.trim()
+        ? wsList.activeWorkspace.trim()
+        : null;
+    }
+    return settingsSyncMirror;
+  }
+
+  async function getSettings() {
+    const settings = await requireClient().request('settings.get', {});
+    applySettingsSnapshot(settings);
+    return settings;
+  }
+
+  async function updateSettings(partial) {
+    const next = await requireClient().request('settings.update', { partial: partial ?? {} });
+    applySettingsSnapshot(next);
+    return next;
+  }
+
+  async function exportSettings(targetDirectory) {
+    return requireClient().request('settings.export', { targetDirectory }, { timeoutMs: 60_000 });
+  }
+
+  async function importSettings(sourceDirectory) {
+    const result = await requireClient().request('settings.import', { sourceDirectory }, { timeoutMs: 60_000 });
+    void warmSettingsCache().catch(() => {});
+    return result;
+  }
+
+  async function getDeveloperSettings() {
+    return requireClient().request('developer_settings.get', {});
+  }
+
+  async function updateDeveloperSettings(partial) {
+    return requireClient().request('developer_settings.update', { partial: partial ?? {} });
+  }
+
+  async function resetDeveloperSettings() {
+    return requireClient().request('developer_settings.reset', {});
+  }
+
+  async function getDeveloperDiagnostics(hostMeta = {}) {
+    return requireClient().request('developer_settings.diagnostics', hostMeta ?? {});
+  }
+
+  async function setLocale(payload = {}) {
+    const locale = typeof payload === 'string' ? payload : payload?.locale;
+    return requireClient().request('locale.set', {
+      locale,
+      ...(payload?.resourcesRoot ? { resourcesRoot: payload.resourcesRoot } : {}),
+      ...(payload?.workspaceRoot ? { workspaceRoot: payload.workspaceRoot } : {}),
+    });
+  }
+
+  async function getBootstrap(options = {}) {
+    const result = await requireClient().request('core.bootstrap', options ?? {});
+    if (result?.settings && typeof result.settings === 'object') {
+      applySettingsSnapshot(result.settings, result.settingsMirror ?? null);
+    }
+    if (Array.isArray(result?.llmProviders)) {
+      cachedLlmProviders = result.llmProviders;
+    }
+    return result;
+  }
+
+  async function getSession(options = {}) {
+    return requireClient().request('session.get', options ?? {});
+  }
+
+  async function listCapabilities(options = {}) {
+    return requireClient().request('capabilities.list', options ?? {});
+  }
+
+  async function getRuntimeProjection(options = {}) {
+    return requireClient().request('runtime.projection.get', options ?? {});
+  }
+
+  async function pendingTaskWrite(task = {}, workspaceRoot = undefined) {
+    return requireClient().request('pending_task.write', {
+      task,
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+    });
+  }
+
+  async function pendingTaskConsume(workspaceRoot = undefined) {
+    return requireClient().request('pending_task.consume', workspaceRoot ? { workspaceRoot } : {});
+  }
+
+  async function pendingTaskPeek(workspaceRoot = undefined) {
+    return requireClient().request('pending_task.peek', workspaceRoot ? { workspaceRoot } : {});
+  }
+
+  async function pendingTaskClear() {
+    return requireClient().request('pending_task.clear', {});
+  }
+
+  async function workspaceList() {
+    const result = await requireClient().request('workspace.list', {});
+    if (result && typeof result === 'object') {
+      if (Array.isArray(result.workspaces)) cachedWorkspaces = structuredClone(result.workspaces);
+      cachedActiveWorkspace = typeof result.activeWorkspace === 'string' && result.activeWorkspace.trim()
+        ? result.activeWorkspace.trim()
+        : null;
+    }
+    return result;
+  }
+
+  async function workspaceEnsureDefault() {
+    return requireClient().request('workspace.ensure_default', {});
+  }
+
+  async function workspacePreviewDefault(defaultPath = undefined) {
+    return requireClient().request('workspace.preview_default', defaultPath ? { defaultPath } : {});
+  }
+
+  async function workspaceAdd(dirPath) {
+    return requireClient().request('workspace.add', { path: dirPath });
+  }
+
+  async function workspaceSetActive(dirPath) {
+    return requireClient().request('workspace.set_active', { path: dirPath ?? null });
+  }
+
+  async function workspaceRemove(dirPath) {
+    return requireClient().request('workspace.remove', { path: dirPath });
+  }
+
+  async function workspaceUpdate(payload = {}) {
+    return requireClient().request('workspace.update', payload ?? {});
+  }
+
+  async function workspaceAddLinkedFolder(payload = {}) {
+    return requireClient().request('workspace.add_linked_folder', payload ?? {});
+  }
+
+  async function workspaceRemoveLinkedFolder(payload = {}) {
+    return requireClient().request('workspace.remove_linked_folder', payload ?? {});
+  }
+
+  async function workspaceSetPrimary(payload = {}) {
+    return requireClient().request('workspace.set_primary', payload ?? {});
+  }
+
+  async function workspaceInfo(dirPath) {
+    return requireClient().request('workspace.info', { path: dirPath ?? null });
+  }
+
+  async function workspaceSearchFiles(payload = {}) {
+    return requireClient().request('workspace.search_files', payload ?? {});
+  }
+
+  async function projectsList(options = {}) {
+    return requireClient().request('projects.list', options ?? {});
+  }
+
+  async function modelRoutingGet() {
+    return requireClient().request('model_routing.get', {});
+  }
+
+  async function modelRoutingUpdate(partial = {}) {
+    return requireClient().request('model_routing.update', { partial: partial ?? {} });
+  }
+
+  async function modelRoutingPreview() {
+    return requireClient().request('model_routing.preview', {});
+  }
+
+  async function refreshSkills(workspacePaths = undefined, options = {}) {
+    const params = {};
+    if (Array.isArray(workspacePaths)) params.workspacePaths = workspacePaths;
+    if (options?.activeWorkspace) params.activeWorkspace = options.activeWorkspace;
+    return requireClient().request('classic.skills.refresh', params);
+  }
+
+  async function listSkillInstallTargets(options = {}) {
+    return requireClient().request('classic.skills.install_targets', options ?? {});
+  }
+
+  async function uploadSkillZip(payload = {}) {
+    return requireClient().request('classic.skills.upload_zip', payload ?? {}, { timeoutMs: 60_000 });
+  }
+
+  async function marketplaceList(options = {}) {
+    return requireClient().request('classic.skills.marketplace_list', options ?? {});
+  }
+
+  async function marketplaceGetDetail(catalogId, options = {}) {
+    return requireClient().request('classic.skills.marketplace_detail', { ...(options ?? {}), catalogId });
+  }
+
+  async function marketplaceInstall(catalogId, options = {}) {
+    return requireClient().request('classic.skills.marketplace_install', { ...(options ?? {}), catalogId }, { timeoutMs: 60_000 });
+  }
+
+  async function skillHubQuery(query = {}) {
+    return requireClient().request('classic.skills.skillhub_query', query ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function skillHubGetDetail(identity = {}) {
+    return requireClient().request('classic.skills.skillhub_detail', identity ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function skillHubGetStatus() {
+    return requireClient().request('classic.skills.skillhub_status', {});
+  }
+
+  async function skillHubSync(options = {}) {
+    return requireClient().request('classic.skills.skillhub_sync', options ?? {});
+  }
+
+  async function skillHubInstall(identity = {}) {
+    return requireClient().request('classic.skills.skillhub_install', identity ?? {}, { timeoutMs: 90_000 });
+  }
+
+  async function skillHubListCategories() {
+    return requireClient().request('classic.skills.skillhub_categories', {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderQuery(query = {}) {
+    return requireClient().request('classic.skills.qoder_query', query ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderGetDetail(identity = {}) {
+    return requireClient().request('classic.skills.qoder_detail', identity ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderInstall(identity = {}) {
+    return requireClient().request('classic.skills.qoder_install', identity ?? {}, { timeoutMs: 90_000 });
+  }
+
+  async function qoderListTaxonomies() {
+    return requireClient().request('classic.skills.qoder_taxonomies', {}, { timeoutMs: 30_000 });
+  }
+
+  async function inputPredictionRequest(request, ownerId = undefined) {
+    return requireClient().request('input_prediction.request', {
+      request,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    }, { timeoutMs: 15_000 });
+  }
+
+  async function inputPredictionCancel(reference = {}, ownerId = undefined) {
+    return requireClient().request('input_prediction.cancel', {
+      reference,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    });
+  }
+
+  async function inputPredictionCancelOwner(ownerId) {
+    if (!isAvailable()) return { kind: 'cancelled' };
+    return requireClient().request('input_prediction.cancel', {
+      cancelOwner: true,
+      ownerId: String(ownerId),
+    });
+  }
+
+  async function inputPredictionValidate(reference = {}, ownerId = undefined) {
+    return requireClient().request('input_prediction.validate', {
+      reference,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    });
+  }
+
+  async function inputPredictionStatus(ownerId = undefined) {
+    return requireClient().request('input_prediction.status', ownerId !== undefined ? { ownerId: String(ownerId) } : {});
+  }
+
   return Object.freeze({
     isAvailable,
     getStartupBlock,
@@ -2339,6 +2706,65 @@ export function createClassicCoreBridge({
     projectBotRecovery,
     projectBotWake,
     getDaemonStatus,
+    getSettingsSyncMirror,
+    getCachedSettings,
+    getCachedWorkspaces,
+    getCachedActiveWorkspace,
+    warmSettingsCache,
+    getSettings,
+    updateSettings,
+    exportSettings,
+    importSettings,
+    getDeveloperSettings,
+    updateDeveloperSettings,
+    resetDeveloperSettings,
+    getDeveloperDiagnostics,
+    setLocale,
+    getBootstrap,
+    getSession,
+    listCapabilities,
+    getRuntimeProjection,
+    pendingTaskWrite,
+    pendingTaskConsume,
+    pendingTaskPeek,
+    pendingTaskClear,
+    workspaceList,
+    workspaceEnsureDefault,
+    workspacePreviewDefault,
+    workspaceAdd,
+    workspaceSetActive,
+    workspaceRemove,
+    workspaceUpdate,
+    workspaceAddLinkedFolder,
+    workspaceRemoveLinkedFolder,
+    workspaceSetPrimary,
+    workspaceInfo,
+    workspaceSearchFiles,
+    projectsList,
+    modelRoutingGet,
+    modelRoutingUpdate,
+    modelRoutingPreview,
+    refreshSkills,
+    listSkillInstallTargets,
+    uploadSkillZip,
+    marketplaceList,
+    marketplaceGetDetail,
+    marketplaceInstall,
+    skillHubQuery,
+    skillHubGetDetail,
+    skillHubGetStatus,
+    skillHubSync,
+    skillHubInstall,
+    skillHubListCategories,
+    qoderQuery,
+    qoderGetDetail,
+    qoderInstall,
+    qoderListTaxonomies,
+    inputPredictionRequest,
+    inputPredictionCancel,
+    inputPredictionCancelOwner,
+    inputPredictionValidate,
+    inputPredictionStatus,
     getCachedLlmProviders,
     warmLlmProvidersCache,
     listLlmChannels,

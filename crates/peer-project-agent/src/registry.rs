@@ -424,6 +424,150 @@ impl ProjectRegistry {
         }
         Ok(Some(out))
     }
+
+    pub fn is_protected_workspace(&self, workspace_id: &str) -> bool {
+        if !is_valid_workspace_id(workspace_id) {
+            return false;
+        }
+        if let Some(home) = self.data_home() {
+            if BotProfileStore::new(home)
+                .read_strict(workspace_id)
+                .ok()
+                .flatten()
+                .is_some_and(|profile| profile.is_global())
+            {
+                return true;
+            }
+            let bootstrap_path = home.join("projects").join("global-bot-bootstrap.json");
+            if let Ok(raw) = fs::read_to_string(&bootstrap_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && val["workspaceId"].as_str() == Some(workspace_id)
+            {
+                return true;
+            }
+        }
+        if let Ok(Some(entry)) = self.get(workspace_id)
+            && self.check_project_path(Path::new(&entry.path)).is_err()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Reconcile a list of `(cached_id, path, added_at)` entries against `projects/registry.json`.
+    /// Matches JS `createProjectRegistry().sync(workspaces)`: skips protected paths safely,
+    /// preserves existing IDs by id or path/realPath, adopts valid unused UUIDv4 cache IDs,
+    /// or allocates a fresh UUIDv4.
+    pub fn sync_workspaces(
+        &self,
+        workspaces: &[(Option<&str>, Option<&str>, Option<&str>)],
+    ) -> Result<Vec<Option<ProjectRegistryEntry>>, ProjectError> {
+        if workspaces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lock = self.lock()?;
+        let mut doc = self.strict_doc()?;
+        let mut dirty = false;
+        let mut out = Vec::with_capacity(workspaces.len());
+
+        for &(cached_id, raw_path, added_at) in workspaces {
+            let trimmed_id = cached_id.map(str::trim).filter(|s| !s.is_empty());
+            if let Some(id) = trimmed_id
+                && is_uuid_v4(id)
+                && let Some(existing) = doc.projects.iter().find(|e| e.workspace_id == id)
+            {
+                out.push(Some(existing.clone()));
+                continue;
+            }
+            let Some(norm) = raw_path.and_then(normalize_path) else {
+                out.push(None);
+                continue;
+            };
+            if self.check_project_path(Path::new(&norm)).is_err() {
+                out.push(None);
+                continue;
+            }
+            let real = resolve_real_path(&norm);
+            if let Some(existing) = doc.projects.iter().find(|e| {
+                e.real_path == real || e.path == norm || e.real_path == norm || e.path == real
+            }) {
+                out.push(Some(existing.clone()));
+                continue;
+            }
+            let workspace_id = match trimmed_id {
+                Some(id)
+                    if is_uuid_v4(id) && !doc.projects.iter().any(|e| e.workspace_id == id) =>
+                {
+                    id.to_owned()
+                }
+                _ => uuid::Uuid::new_v4().to_string(),
+            };
+            let created_at = added_at
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(now_iso);
+            let entry = ProjectRegistryEntry {
+                workspace_id,
+                path: norm,
+                real_path: real,
+                created_at,
+                previous_paths: Vec::new(),
+                remote_alias: None,
+            };
+            doc.projects.push(entry.clone());
+            dirty = true;
+            out.push(Some(entry));
+        }
+
+        if dirty {
+            self.write_doc(&lock, &doc)?;
+        }
+        Ok(out)
+    }
+
+    /// Set or clear `remote_alias` on an existing workspace entry.
+    pub fn set_remote_alias(
+        &self,
+        workspace_id: &str,
+        alias: Option<&str>,
+    ) -> Result<Option<ProjectRegistryEntry>, ProjectError> {
+        let cleaned = alias.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(a) = cleaned
+            && !is_valid_workspace_id(a)
+        {
+            return Err(ProjectError::code("INVALID_ALIAS"));
+        }
+        let lock = self.lock()?;
+        let mut doc = self.strict_doc()?;
+        let Some(pos) = doc
+            .projects
+            .iter()
+            .position(|e| e.workspace_id == workspace_id)
+        else {
+            return Ok(None);
+        };
+        if let Some(a) = cleaned
+            && doc.projects.iter().any(|item| {
+                item.workspace_id == a
+                    || (item.remote_alias.as_deref() == Some(a)
+                        && item.workspace_id != workspace_id)
+            })
+        {
+            return Err(ProjectError::code("ALIAS_TAKEN"));
+        }
+        let mut dirty = false;
+        let next_alias = cleaned.map(str::to_owned);
+        if doc.projects[pos].remote_alias != next_alias {
+            doc.projects[pos].remote_alias = next_alias;
+            dirty = true;
+        }
+        let out = doc.projects[pos].clone();
+        if dirty {
+            self.write_doc(&lock, &doc)?;
+        }
+        Ok(Some(out))
+    }
 }
 
 #[cfg(test)]

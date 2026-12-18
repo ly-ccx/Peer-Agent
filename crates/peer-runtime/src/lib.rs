@@ -51,6 +51,7 @@ pub mod recorder;
 pub mod sandbox_runtime;
 pub mod session_control;
 pub mod session_host;
+pub mod skills_marketplace;
 pub mod subscription_quota;
 pub mod system_context;
 pub mod tool_markup;

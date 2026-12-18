@@ -2,9 +2,6 @@ export { enforceConversationArtifactBudget, materializeToolResultContent, remove
 export { createNodeRuntimeHostAdapter } from './host-adapter.mjs';
 export { createNodeHookRunner, matchesNodeHook, mostRestrictiveNodeHookDecision } from './node-hook-runner.mjs';
 export { createConfiguredNodeHookRunner, getNodeHookConfigPaths, loadNodeHookConfig, mergeNodeHookConfigs } from './node-hook-config.mjs';
-export { loadMigratedSettings, runSettingsMigrations, SETTINGS_MIGRATIONS } from './settings-migrations.mjs';
-export { createProjectRegistry, defaultProjectRegistryFile, isRemoteWorkspaceId, readRemoteAliases } from './project-registry.mjs';
-export { createSkillToolDefinition, createSkillToolDefinitionsFromStore, SKILL_PREFIX } from './skill-tool-definitions.mjs';
 export { createFailedClientToolResult, createPermissionGrant, nowIso } from './tool-result-factory.mjs';
 export { emptyModelResponseCorrection, emptyModelResponseError, hasEmptyWriteNarration, hasIncompleteActionNarration, hasLiteralToolCallSyntax, hasUnsupportedToolClaim, shouldRetryNoToolResponse, thinkingOnlyResponseCorrection, thinkingOnlyResponseError, unsupportedToolResponseCorrection, unsupportedToolResponseError } from './chat-runtime/response-guard.mjs';
 export { startRemoteDeviceConnector } from './remote-device-connector.mjs';

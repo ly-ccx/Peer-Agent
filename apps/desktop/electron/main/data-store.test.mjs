@@ -45,7 +45,7 @@ test('getDataHome honours PEER_AGENT_HOME override and creates it', () => {
 
 test('pathOf resolves declared entries under the home', () => {
   assert.equal(pathOf('skills'), path.join(dataHome, 'skills'));
-  assert.equal(pathOf('developerSettings'), path.join(dataHome, 'developer-settings.json'));
+  assert.equal(pathOf('permissions'), path.join(dataHome, 'permissions'));
   assert.equal(pathOf('auth'), path.join(dataHome, 'auth'));
   assert.equal(pathOf('usageRequests'), path.join(dataHome, 'usage', 'requests.jsonl'));
 });
@@ -74,23 +74,24 @@ test('migrateFromLegacy copies declared entries, skips existing, keeps legacy in
   writeFileSync(path.join(legacy, 'auth', 'buc-token.bin'), 'tok');
   mkdirSync(path.join(legacy, 'skills', 'skill-x'), { recursive: true });
   writeFileSync(path.join(legacy, 'skills', 'skill-x', 'SKILL.md'), 'body');
-  writeFileSync(path.join(legacy, 'developer-settings.json'), '{"legacy":true}');
+  mkdirSync(path.join(legacy, 'permissions'), { recursive: true });
+  writeFileSync(path.join(legacy, 'permissions', 'rules.json'), '{"legacy":true}');
   // 目标已存在的项应被跳过（不覆盖）
-  mkdirSync(dataHome, { recursive: true });
-  writeFileSync(path.join(dataHome, 'developer-settings.json'), '{"existing":true}');
+  mkdirSync(path.join(dataHome, 'permissions'), { recursive: true });
+  writeFileSync(path.join(dataHome, 'permissions', 'rules.json'), '{"existing":true}');
 
   const { migrated } = migrateFromLegacy(legacy);
 
   assert.ok(migrated.includes('auth'));
   assert.ok(migrated.includes('skills'));
-  assert.ok(!migrated.includes('developerSettings'), 'existing target must be skipped');
+  assert.ok(!migrated.includes('permissions'), 'existing target must be skipped');
 
   // 迁移结果正确
   assert.equal(readFileSync(path.join(dataHome, 'auth', 'buc-token.bin'), 'utf8'), 'tok');
   assert.equal(readFileSync(path.join(dataHome, 'skills', 'skill-x', 'SKILL.md'), 'utf8'), 'body');
   // 已存在的没被覆盖
   assert.equal(
-    readFileSync(path.join(dataHome, 'developer-settings.json'), 'utf8'),
+    readFileSync(path.join(dataHome, 'permissions', 'rules.json'), 'utf8'),
     '{"existing":true}',
   );
   // 旧数据保留做回退
@@ -113,7 +114,8 @@ test('migrateFromLegacy no-ops on empty or self path', () => {
 test('exportBundle copies only portable entries (excludes device/cache)', () => {
   mkdirSync(path.join(dataHome, 'skills'), { recursive: true });
   writeFileSync(path.join(dataHome, 'skills', 's.md'), 'x');
-  writeFileSync(path.join(dataHome, 'settings.json'), '{"a":1}');
+  mkdirSync(path.join(dataHome, 'permissions'), { recursive: true });
+  writeFileSync(path.join(dataHome, 'permissions', 'p.json'), '{"a":1}');
   mkdirSync(path.join(dataHome, 'auth'), { recursive: true }); // device → 不导出
   writeFileSync(path.join(dataHome, 'auth', 'tok'), 't');
 
@@ -121,10 +123,10 @@ test('exportBundle copies only portable entries (excludes device/cache)', () => 
   const { exported } = exportBundle(target);
 
   assert.ok(exported.includes('skills'));
-  assert.ok(exported.includes('settings'));
+  assert.ok(exported.includes('permissions'));
   assert.ok(!exported.includes('auth'), 'device-scope entries must not be exported');
   assert.ok(existsSync(path.join(target, 'skills', 's.md')));
-  assert.ok(existsSync(path.join(target, 'settings.json')));
+  assert.ok(existsSync(path.join(target, 'permissions', 'p.json')));
   assert.ok(!existsSync(path.join(target, 'auth')));
 });
 
@@ -132,15 +134,16 @@ test('importBundle restores portable entries into home (overwrites)', () => {
   const src = path.join(tmpRoot, 'bundle');
   mkdirSync(path.join(src, 'skills'), { recursive: true });
   writeFileSync(path.join(src, 'skills', 'imported.md'), 'y');
-  writeFileSync(path.join(src, 'settings.json'), '{"imported":true}');
-  // home 已有旧 settings → 导入应覆盖
-  mkdirSync(dataHome, { recursive: true });
-  writeFileSync(path.join(dataHome, 'settings.json'), '{"old":true}');
+  mkdirSync(path.join(src, 'permissions'), { recursive: true });
+  writeFileSync(path.join(src, 'permissions', 'p.json'), '{"imported":true}');
+  // home 已有旧 permissions → 导入应覆盖
+  mkdirSync(path.join(dataHome, 'permissions'), { recursive: true });
+  writeFileSync(path.join(dataHome, 'permissions', 'p.json'), '{"old":true}');
 
   const { imported } = importBundle(src);
 
   assert.ok(imported.includes('skills'));
-  assert.ok(imported.includes('settings'));
-  assert.equal(readFileSync(path.join(dataHome, 'settings.json'), 'utf8'), '{"imported":true}');
+  assert.ok(imported.includes('permissions'));
+  assert.equal(readFileSync(path.join(dataHome, 'permissions', 'p.json'), 'utf8'), '{"imported":true}');
   assert.ok(existsSync(path.join(dataHome, 'skills', 'imported.md')));
 });

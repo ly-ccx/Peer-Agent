@@ -14,10 +14,18 @@ test('Bot filename search uses only the host-resolved directory and fails closed
   try {
     fs.writeFileSync(path.join(root, 'visible.md'), 'body is not returned');
     const seen = [];
-    const { service } = createHarness({ resolveBotDocument: async reference => {
-      seen.push(reference);
-      return reference.path === '.' ? { ok: true, target: root } : { ok: false, status: 'scope_denied' };
-    } });
+    const { service } = createHarness({
+      resolveBotDocument: async reference => {
+        seen.push(reference);
+        return reference.path === '.' ? { ok: true, target: root } : { ok: false, status: 'scope_denied' };
+      },
+      searchWorkspaceFiles: async ({ workspacePath, query }) => ({
+        workspacePath,
+        files: fs.readdirSync(workspacePath)
+          .filter((name) => !query || name.includes(query))
+          .map((name) => ({ relPath: name, name, kind: 'file' })),
+      }),
+    });
     const result = await service.searchWorkspaceFiles({ workspacePath: '/forged-root', query: 'visible', documentReference: { workspaceId: 'bot', path: '.' } });
     assert.equal(result.scoped, true);
     assert.equal(result.workspacePath, root);
@@ -91,6 +99,7 @@ function createHarness(overrides = {}) {
 
   const service = createFileAccessApplicationService({
     resolveBotDocument: overrides.resolveBotDocument,
+    searchWorkspaceFiles: overrides.searchWorkspaceFiles,
     getSettings: () => settings,
     pathExists: (candidate) => nodes.has(candidate),
     statPath: (candidate) => {

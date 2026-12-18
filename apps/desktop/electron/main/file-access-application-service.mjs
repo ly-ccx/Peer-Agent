@@ -4,7 +4,36 @@ import { realpathSync } from 'node:fs';
 import { documentIdentity, observeDocumentRead, validExpectedObservation } from './document-observation.mjs';
 import { readPreviewDiff } from './document-preview-diff.mjs';
 import { createGitDocumentReader } from './git-document-reader.mjs';
-import { isSkippedFileTreeDirName, isSkippedFileTreePath, searchWorkspaceFiles } from './workspace-file-search.mjs';
+import fs from 'node:fs';
+
+const SKIP_FILE_TREE_DIR_NAMES = new Set([
+  '.git', '.hg', '.svn', '.peer-agent', '.next', '.turbo', '.cache',
+  'node_modules', 'dist', 'build', 'out', 'coverage', 'target', 'vendor', '__pycache__',
+]);
+
+export function isSkippedFileTreeDirName(name) {
+  return Boolean(name) && SKIP_FILE_TREE_DIR_NAMES.has(name);
+}
+
+export function isSkippedFileTreePath(absPath) {
+  return String(absPath ?? '').split(/[/\\]/).some((part) => isSkippedFileTreeDirName(part));
+}
+
+export function readBoundedDirectoryEntries(root, limit = 1000, open = fs.opendirSync) {
+  const bound = Number.isFinite(limit) ? Math.max(1, Math.min(1000, Math.floor(limit))) : 1000;
+  const directory = open(root);
+  const entries = [];
+  let truncated = false;
+  try {
+    let entry;
+    while ((entry = directory.readSync())) {
+      if (isSkippedFileTreeDirName(entry.name)) continue;
+      if (entries.length === bound) { truncated = true; break; }
+      entries.push(entry);
+    }
+    return { entries, truncated };
+  } finally { directory.closeSync(); }
+}
 
 const DEFAULT_MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 /** Chat image preview: same ceiling as renderer attachment intake (32 MiB). */
@@ -1009,11 +1038,18 @@ export function createFileAccessApplicationService(options = {}) {
   }
 
   async function searchFiles({ workspacePath, query, limit, documentReference } = {}) {
-    if (documentReference === undefined) return searchWorkspaceFiles(workspacePath, { query, limit });
+    const runSearch = typeof options.searchWorkspaceFiles === 'function'
+      ? options.searchWorkspaceFiles
+      : null;
+    if (documentReference === undefined) {
+      if (!runSearch) return { ok: false, status: 'unavailable', files: [] };
+      return runSearch({ workspacePath, query, limit });
+    }
     try {
       const resolved = await options.resolveBotDocument?.({ ...documentReference, kind: 'directory' });
       if (!resolved?.ok) return { ok: false, status: resolved?.status ?? 'workspace_unavailable', scoped: true, files: [] };
-      const result = searchWorkspaceFiles(resolved.target, { query, limit });
+      if (!runSearch) return { ok: false, status: 'unavailable', scoped: true, files: [] };
+      const result = await runSearch({ workspacePath: resolved.target, query, limit });
       return { ...result, scoped: true };
     } catch { return { ok: false, status: 'error', scoped: true, files: [] }; }
   }

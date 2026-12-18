@@ -10,7 +10,7 @@ import path from 'node:path';
  * 且会跟 Chromium 运行时数据（Cache/Cookies/Local Storage/...）混在一起。
  *
  * `~/.peer-agent/` 是固定的、与 app 标识解耦的家目录。
- * 所有 Peer Agent 业务数据 + 后续配置（settings.json 等）+ 一键配置迁移都收口到这里，
+ * 所有 Peer Agent 业务数据 + 一键配置迁移都收口到这里，
  * 由本模块统一管理，不再让各 store 自己散拼路径。
  *
  * 本模块只依赖 os/fs/path（不 import electron），因此可被单测直接 import；
@@ -27,7 +27,7 @@ function resolveDataHome() {
 
 /**
  * 数据项注册中心 —— 持久化数据的唯一权威声明，也是迁移 / 一键导出的枚举依据。
- * 新增任何持久化数据（如后续的 settings.json）只在这里加一行。
+ * 新增任何持久化数据只在这里加一行。
  *
  * scope 语义（服务一键配置迁移/导出）：
  * - device   设备绑定，不应跨设备导出（token、设备身份）
@@ -45,15 +45,12 @@ export const DATA_STORE_ENTRIES = {
   remoteBinding:     { rel: 'remote-binding.sqlite',  kind: 'file', scope: 'device'   },
   skills:            { rel: 'skills',                  kind: 'dir',  scope: 'portable' },
   permissions:       { rel: 'permissions',             kind: 'dir',  scope: 'portable' },
-  developerSettings: { rel: 'developer-settings.json', kind: 'file', scope: 'portable' },
-  settings:          { rel: 'settings.json',           kind: 'file', scope: 'portable' },
   // Includes <conversationId>.tool-results/: immutable native tool-result content,
   // not cache or authorization; keep with its canonical conversation on export/recovery.
   conversations:     { rel: 'conversations',            kind: 'dir',  scope: 'portable' },
   usageRequests:     { rel: 'usage/requests.jsonl',    kind: 'file', scope: 'portable' },
   goalPlans:         { rel: 'goal-plans',               kind: 'dir',  scope: 'portable' },
   automations:       { rel: 'automations',              kind: 'dir',  scope: 'device'   },
-  pendingTask:       { rel: 'pending-task.json',       kind: 'file', scope: 'device'   },
   // 任务系统通知回执 / attentionVersion（设备本地，冷启动不回放）
   taskNotificationReceipts: { rel: 'task-notification-receipts.json', kind: 'file', scope: 'device' },
   shellArtifacts:    { rel: 'shell-artifacts',         kind: 'dir',  scope: 'cache'    },
@@ -61,7 +58,7 @@ export const DATA_STORE_ENTRIES = {
   promptSnapshots:   { rel: 'prompt-snapshots',        kind: 'dir',  scope: 'cache'    },
   memoryIndex:       { rel: 'cache/memory-index',     kind: 'dir',  scope: 'cache'    },
   readModels:        { rel: 'cache/read-models',      kind: 'dir',  scope: 'cache'    },
-  // 稳定项目身份。注册表文件是 projects/registry.json，随设置一起迁移。
+  // 稳定项目身份（真源已收敛至 peer-native Rust Core）。
   // 项目记忆在 projects/<workspaceId>/memory/，目标定义与观察在 objectives/，不另开根。
   projects:          { rel: 'projects',                kind: 'dir',  scope: 'portable' },
   // 跨项目用户偏好。受治理格式通过 Core 显式导出和再接纳。
