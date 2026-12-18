@@ -282,6 +282,12 @@ impl NativeProjectHost {
         Ok(report)
     }
 
+    pub(crate) fn clear_maintenance_resource_quiesce(&self, workspace_id: &str) {
+        if let Ok(mut guard) = self.maintenance_resource_quiesce.lock() {
+            guard.remove(workspace_id);
+        }
+    }
+
     pub(crate) fn update_maintenance_resource_quiesce(&self, workspace_id: &str, now_ms: i64) {
         let Ok(mut guard) = self.maintenance_resource_quiesce.lock() else {
             return;

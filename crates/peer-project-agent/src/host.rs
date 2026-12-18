@@ -3474,21 +3474,27 @@ impl NativeProjectHost {
         }
 
         // 2. Objective watches reconcile
-        let watch_rep = Box::pin(self.watches.reconcile_workspace(
-            workspace_id,
-            &ws_path,
-            at_iso,
-            60_000,
-            model_opt,
-            cancel,
-        ))
-        .await?;
-        report.watch_observations = watch_rep.observations_recorded;
-        report.watch_signals = watch_rep.signals_emitted;
+        let (watch_due, _) = self.watches.has_due_work(workspace_id, at_iso, 60_000);
+        if watch_due {
+            let watch_rep = Box::pin(self.watches.reconcile_workspace(
+                workspace_id,
+                &ws_path,
+                at_iso,
+                60_000,
+                model_opt,
+                cancel,
+            ))
+            .await?;
+            report.watch_observations = watch_rep.observations_recorded;
+            report.watch_signals = watch_rep.signals_emitted;
+        }
 
         // 3. Deterministic memory maintenance
-        if let Ok((_gate, policy)) =
-            crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
+        let has_memory_sources =
+            crate::memory::has_maintenance_sources(&self.data_home, workspace_id);
+        if has_memory_sources
+            && let Ok((_gate, policy)) =
+                crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
         {
             crate::memory::purge::resume(&self.data_home, &ws_path, &policy)?;
             if policy.allows_curation() {
@@ -3501,15 +3507,23 @@ impl NativeProjectHost {
                         )
                     })
                 {
-                    crate::memory::consolidate::run(
-                        &self.data_home,
-                        &ws_path,
-                        &policy,
-                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?,
-                        false,
-                    )?;
+                    let at_ms =
+                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?;
+                    if crate::memory::consolidate::has_due_work(&self.data_home, &policy, at_ms)? {
+                        crate::memory::consolidate::run(
+                            &self.data_home,
+                            &ws_path,
+                            &policy,
+                            at_ms,
+                            false,
+                        )?;
+                    }
                 }
-                if policy.allows_legacy_read() {
+                if policy.allows_legacy_read()
+                    && self
+                        .memory_maintenance
+                        .is_due(workspace_id, &ws_path, at_iso, digest_time)
+                {
                     let maint = self.memory_maintenance.run_due(
                         workspace_id,
                         &ws_path,
@@ -3522,8 +3536,8 @@ impl NativeProjectHost {
         }
 
         // 4. Optional model-backed episodic memory curation
-        if model_opt.is_some()
-            || self
+        if has_memory_sources
+            && self
                 .memory_curator
                 .has_due_work(workspace_id, &ws_path, at_iso)
         {
@@ -3602,10 +3616,14 @@ impl NativeProjectHost {
             }
         }
 
-        let quiesce_now_ms = parse_iso_ms(at_iso)
-            .or_else(|| parse_iso_ms(&now_iso()))
-            .unwrap_or_default();
-        self.update_maintenance_resource_quiesce(workspace_id, quiesce_now_ms);
+        if has_matters {
+            let quiesce_now_ms = parse_iso_ms(at_iso)
+                .or_else(|| parse_iso_ms(&now_iso()))
+                .unwrap_or_default();
+            self.update_maintenance_resource_quiesce(workspace_id, quiesce_now_ms);
+        } else {
+            self.clear_maintenance_resource_quiesce(workspace_id);
+        }
 
         Ok(report)
     }

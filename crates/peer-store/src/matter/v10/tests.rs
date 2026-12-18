@@ -4106,6 +4106,104 @@ fn idle_heartbeat_never_takes_over_or_hides_new_work() -> Result<()> {
 }
 
 #[test]
+fn heartbeat_maintenance_detail_rebuilds_cache_without_relaxing_lease_fence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut writer = MatterKernelV10::open_live(home)?;
+    let l1 = writer.initialize_workspace(
+        Fence {
+            workspace: "w1",
+            ..F
+        },
+        10000,
+        "bot1",
+    )?;
+    let l2 = writer.initialize_workspace(
+        Fence {
+            workspace: "w2",
+            ..F
+        },
+        10000,
+        "bot2",
+    )?;
+    for (ws, bot, logical, mid, sid, rid) in [
+        ("w1", "bot1", &l1, "m1", "s1", "r1"),
+        ("w2", "bot2", &l2, "m2", "s2", "r2"),
+    ] {
+        writer.db.execute(
+            "INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at,delivery_json,cancel_json)
+             VALUES(?1,?2,?3,?4,1,1,'{}','delivered','research_report',1,1,'{}','{}')",
+            params![mid, ws, bot, logical],
+        )?;
+        writer.db.execute(
+            "INSERT INTO matter_session_owners VALUES(?1,?2,?3)",
+            params![ws, sid, mid],
+        )?;
+        writer.db.execute(
+            "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state)
+             VALUES(?1,?2,?3,1,?4,0,1,'read_only','worktree','research_report','{}','d','settled')",
+            params![rid, ws, mid, sid],
+        )?;
+        writer.db.execute(
+            "INSERT INTO run_resources VALUES(?1,1,'unknown',NULL,'{}')",
+            params![rid],
+        )?;
+    }
+
+    let mut heartbeat = WorkspaceHeartbeat::open(home)?;
+    let candidates = [("w1", "bot1"), ("w2", "bot2")];
+    assert_eq!(
+        heartbeat.renew_idle_batch(home, &candidates, "host", 200)?,
+        std::collections::BTreeSet::from(["w1".to_owned(), "w2".to_owned()])
+    );
+
+    // Initial query caches under detail_version == version; repeat hits cache with 0 queries.
+    let d1 = heartbeat.maintenance_need_detail("w1", "bot1")?;
+    assert!(!d1.has_business_work && d1.has_resource_work);
+    assert_eq!(heartbeat.detail_query_count(), 1);
+    assert_eq!(heartbeat.maintenance_need_detail("w1", "bot1")?, d1);
+    assert_eq!(heartbeat.detail_query_count(), 1);
+
+    // External MaintenanceWriter commit advances PRAGMA data_version without touching self.version.
+    let mut maint = MaintenanceWriter::open_live(home)?;
+    maint.update_run_resource("r1", 1, "cleaned", "self-heal:worktree-absent", &json!({}))?;
+
+    // First post-commit read invalidates stale entries, rebuilds detail_version cache, and returns fresh detail.
+    let d1_after = heartbeat.maintenance_need_detail("w1", "bot1")?;
+    assert!(!d1_after.has_business_work && !d1_after.has_resource_work);
+    assert_eq!(heartbeat.detail_query_count(), 2);
+    // Subsequent reads for w1 hit the rebuilt detail_version cache (zero SQLite scans).
+    assert_eq!(heartbeat.maintenance_need_detail("w1", "bot1")?, d1_after);
+    assert_eq!(heartbeat.detail_query_count(), 2);
+
+    // Sibling workspace w2 populates its own entry at the same detail_version without evicting w1.
+    let d2 = heartbeat.maintenance_need_detail("w2", "bot2")?;
+    assert!(!d2.has_business_work && d2.has_resource_work);
+    assert_eq!(heartbeat.detail_query_count(), 3);
+    assert_eq!(heartbeat.maintenance_need_detail("w1", "bot1")?, d1_after);
+    assert_eq!(heartbeat.maintenance_need_detail("w2", "bot2")?, d2);
+    assert_eq!(heartbeat.detail_query_count(), 3);
+
+    // Another external business write invalidates detail_version and proves `proven` was never relaxed.
+    writer.db.execute(
+        "UPDATE matters SET status='pending' WHERE matter_id='m1'",
+        [],
+    )?;
+    let d1_busy = heartbeat.maintenance_need_detail("w1", "bot1")?;
+    assert!(d1_busy.has_business_work && !d1_busy.has_resource_work);
+    assert_eq!(heartbeat.detail_query_count(), 4);
+    assert_eq!(heartbeat.maintenance_need_detail("w1", "bot1")?, d1_busy);
+    assert_eq!(heartbeat.detail_query_count(), 4);
+
+    // ADR 163 fencing invariant: renew_idle_batch MUST still fail with Error::Fenced on original self.version!
+    assert!(matches!(
+        heartbeat.renew_idle_batch(home, &candidates, "host", 600),
+        Err(Error::Fenced)
+    ));
+    Ok(())
+}
+
+#[test]
 fn idle_terminal_history_excludes_each_pending_domain() -> Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();
