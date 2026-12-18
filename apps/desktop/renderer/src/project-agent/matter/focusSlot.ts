@@ -14,7 +14,7 @@ import type {
 } from '@peer-agent/protocol';
 import type { BotChatCard } from '../state/botConversationState';
 import type { MatterPresentation } from '../state/matterDisplayState';
-import type { LiveRunProgress } from './collaboration';
+import { matterWaitReason, type LiveRunProgress } from './collaboration.ts';
 
 export type MatterFocusPriority = 'P1' | 'P2' | 'P3' | 'P4';
 
@@ -398,8 +398,8 @@ export function selectMatterFocusSlot(input: MatterFocusSlotInput): MatterFocusS
     }
 
     if (pendingItems.length === 0 && !dirty && !mergeReady && (ownerWait || awaitingConfirmation)) {
-      const waitText = matter.waitingOn?.reason
-        || matter.waiting?.reason
+      const rawWait = matter.waitingOn?.reason || matter.waiting?.reason;
+      const waitText = (rawWait ? matterWaitReason(rawWait, isZh) : undefined)
         || presentation?.detailLine?.[locale]
         || (isZh ? '请确认当前结果是否满足交付要求并可以结案。' : 'Confirm whether the result is ready to close.');
       pendingItems.push({
@@ -603,7 +603,7 @@ export function selectMatterFocusSlot(input: MatterFocusSlotInput): MatterFocusS
             ? (failureReason || (isZh ? '执行未能完成，请查看执行记录。' : 'Execution did not finish. Check the execution run.'))
             : hasLegacyReviewWaiting
               ? (isZh ? `候选结果已提交，正在等待 ${botName} 自动审阅并汇报。` : `Candidate result submitted; waiting for ${botName} to review.`)
-              : (parentWait || matter.waiting?.reason || (isZh ? '当前等待外部条件就绪。' : 'Waiting for external readiness.')));
+              : (parentWait || (matter.waiting?.reason ? matterWaitReason(matter.waiting.reason, isZh) : undefined) || (isZh ? '当前等待外部条件就绪。' : 'Waiting for external readiness.')));
 
       const [primaryAction, secondaryAction] = actionable;
       const fallbackPrimaryKind: 'rerun' | 'retry_finalization' | 'close' | undefined = primaryAction

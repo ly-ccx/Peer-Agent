@@ -13,6 +13,20 @@ type GateProps = ReturnType<typeof useDecisionGate> & {
   reasonTag?: string; headerRight?: import('react').ReactNode;
 };
 
+const GATE_CONTEXT_SENTINELS = {
+  autonomous_chain_limit: 'projectAgent.gate.contextAutonomousChainLimit',
+  autonomous_retry_limit: 'projectAgent.gate.contextAutonomousRetryLimit',
+} as const;
+
+function resolveGateContextMd(raw: string | undefined, t: I18nRuntime['t']): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  if (trimmed === 'autonomous_chain_limit' || trimmed === 'autonomous_retry_limit') {
+    return t(GATE_CONTEXT_SENTINELS[trimmed]);
+  }
+  return raw ?? '';
+}
+
 // Deliberately static inline Markdown. URLs, HTML and media remain inert text.
 function context(text: string) {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g).map((part, i) => {
@@ -46,6 +60,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
   const locked = busy || conflict || error === 'loadFailed';
   const canSubmit = !locked && count === questions.length;
   const isDetailOpen = surface === 'detail' && status === 'open';
+  const resolvedContextMd = resolveGateContextMd(gate.contextMd, t);
   return <article className="decision-gate-card" data-surface={surface} data-status={status}
     data-gate-id={gate.gateId} aria-busy={busy}>
     <div className="decision-gate-header">
@@ -65,7 +80,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
         {t('projectAgent.gate.view')}<PeerIcon name="chevronRight" size={12} /></button>}
     </div>
     {status === 'open' && <>
-      {gate.contextMd && <div className="decision-gate-context">{context(gate.contextMd)}</div>}
+      {resolvedContextMd && <div className="decision-gate-context">{context(resolvedContextMd)}</div>}
       {(conflict || error) && <div className="decision-gate-conflict" role="alert">
         <span>{t(conflict ? 'projectAgent.gate.conflict' : error === 'loadFailed' ? 'projectAgent.gate.loadFailed' : 'projectAgent.gate.failed')}</span>
         {retry}</div>}

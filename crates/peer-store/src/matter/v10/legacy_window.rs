@@ -211,6 +211,13 @@ impl MatterKernelV10 {
     }
 }
 impl InteractionSnapshot<'_> {
+    pub fn hidden_internal_input_refs(
+        &self,
+        refs: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        super::autonomous::query_hidden_internal_input_refs(&self.tx, &self.logical, refs)
+    }
+
     /// Stable across cursors. The window validator remains query-specific.
     pub fn source_revision(&self) -> Result<String> {
         let revision:String=self.tx.query_row("SELECT json_array(l.logical_conversation_id,l.revision,l.next_seq,w.generation,w.projection_seq)

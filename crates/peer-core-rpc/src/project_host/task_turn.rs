@@ -779,22 +779,31 @@ fn build_breaker_summary(
     let (_, flags) = summarize_host_execution_evidence(result);
     let mut caveats = Vec::new();
     if result.execution_outcome != "completed" {
-        caveats.push(format!("本轮执行结果为 {}", result.execution_outcome));
+        let outcome_zh = match result.execution_outcome.as_str() {
+            "failed" => "执行失败",
+            "cancelled" => "已取消",
+            "interrupted" => "已中断",
+            "unknown" => "执行状态未确认",
+            _ => "未正常完成",
+        };
+        caveats.push(format!("本轮{outcome_zh}"));
     }
-    if matches!(
-        result.verification_status.as_str(),
-        "blocked" | "rejected" | "infra_unavailable"
-    ) {
-        caveats.push(format!("核验状态为 {}", result.verification_status));
+    if let Some(verification_zh) = match result.verification_status.as_str() {
+        "blocked" => Some("核验受阻"),
+        "rejected" => Some("核验未通过"),
+        "infra_unavailable" => Some("核验服务暂不可用"),
+        _ => None,
+    } {
+        caveats.push(verification_zh.into());
     }
     if flags.iter().any(|f| f == "zero_tool_execution") {
-        caveats.push("宿主未观测到有效本地工具执行（zero_tool_execution）".into());
+        caveats.push("宿主未观测到有效本地工具执行".into());
     }
     if flags.iter().any(|f| f == "partial_execution_with_denials") {
-        caveats.push("存在被拒绝或失败的局部工具执行（partial_execution_with_denials）".into());
+        caveats.push("存在被拒绝或失败的局部工具执行".into());
     }
     if flags.iter().any(|f| f == "uncommitted_worktree_changes") {
-        caveats.push("工作树存在未提交改动（uncommitted_worktree_changes）".into());
+        caveats.push("工作树存在未提交改动".into());
     }
     let caveat_line = if caveats.is_empty() {
         String::new()

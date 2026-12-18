@@ -113,6 +113,42 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+pub(super) fn query_hidden_internal_input_refs(
+    db: &Connection,
+    logical: &str,
+    refs: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    if refs.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.deterministic_message_id
+         FROM timeline_outbox t
+         JOIN json_each(?2) r ON r.value = t.deterministic_message_id
+         WHERE t.target_logical_conversation_id = ?1
+           AND t.entity_kind = 'input'
+           AND coalesce(t.payload_json->>'surface', '') IN ('decision_gate', 'autonomous_wake')",
+    )?;
+    for row in stmt.query_map(params![logical, json!(refs).to_string()], |r| {
+        r.get::<_, String>(0)
+    })? {
+        out.insert(row?);
+    }
+    Ok(out)
+}
+
+fn breaker_context_md(reason: AutonomousBreakerReason) -> &'static str {
+    match reason {
+        AutonomousBreakerReason::ConsecutiveNoProgress => {
+            "连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+        }
+        AutonomousBreakerReason::TotalChainLimit => {
+            "无人工介入下已连续自主推进 6 轮达到上限，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+        }
+    }
+}
+
 fn breaker_questions(reason: AutonomousBreakerReason) -> Value {
     let prompt = match reason {
         AutonomousBreakerReason::ConsecutiveNoProgress => {
@@ -657,17 +693,19 @@ impl MatterKernelV10 {
                             revision
                         ],
                     )?)?;
+                    let context_md = breaker_context_md(req.reason);
                     let questions = breaker_questions(req.reason);
                     db.execute(
                         "INSERT INTO decision_gates(
                            gate_id,scope,matter_id,expected_matter_version,context_md,questions_json,
                            status,answers_json,created_by_run_id,created_at,updated_at,version
-                         ) VALUES(?1,?2,?3,?4,'autonomous_chain_limit',?5,'open',NULL,NULL,?6,?6,1)",
+                         ) VALUES(?1,?2,?3,?4,?5,?6,'open',NULL,NULL,?7,?7,1)",
                         params![
                             gate,
                             f.workspace,
                             req.run.matter,
                             new_revision,
+                            context_md,
                             questions.to_string(),
                             at
                         ],
@@ -694,7 +732,7 @@ impl MatterKernelV10 {
                         "kind": "decision_gate",
                         "card": {
                             "gateId": gate,
-                            "contextMd": "autonomous_chain_limit",
+                            "contextMd": context_md,
                             "createdAt": at
                         },
                         "createdAt": at
@@ -813,14 +851,45 @@ impl MatterKernelV10 {
     }
 
     /// Check whether a gate was created by the host autonomous chain circuit breaker.
+    /// Identifies breaker gates structurally without schema changes while staying
+    /// compatible with historical rows that stored `'autonomous_chain_limit'` in `context_md`.
     pub fn is_autonomous_chain_limit_gate(&self, workspace: &str, gate_id: &str) -> Result<bool> {
-        Ok(self
-            .db
-            .prepare(
-                "SELECT 1 FROM decision_gates
-                 WHERE scope=?1 AND gate_id=?2 AND context_md='autonomous_chain_limit'",
-            )?
-            .exists(params![workspace, gate_id])?)
+        let matched: bool = self.db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM decision_gates
+               WHERE scope=?1 AND gate_id=?2
+                 AND (
+                   json_extract(questions_json, '$[0].questionId')='autonomous_chain_continue'
+                   OR context_md='autonomous_chain_limit'
+                 )
+             ) OR EXISTS(
+               SELECT 1 FROM matter_activities a
+               JOIN matters m ON m.matter_id=a.matter_id
+               WHERE m.scope=?1
+                 AND a.payload_json->>'gateId'=?2
+                 AND a.payload_json->>'reason'='autonomous_chain_limit'
+             ) OR EXISTS(
+               SELECT 1 FROM matters
+               WHERE scope=?1
+                 AND waiting_json->>'gateId'=?2
+                 AND waiting_json->>'reason'='autonomous_chain_limit'
+             )",
+            params![workspace, gate_id],
+            |r| r.get(0),
+        )?;
+        Ok(matched)
+    }
+
+    /// Return the subset of `refs` that resolve to hidden internal wake inputs
+    /// (`entity_kind = 'input'` with `surface IN ('decision_gate', 'autonomous_wake')`)
+    /// so public conversation projections can strip dangling reply anchors without
+    /// altering SQLite audit lineage.
+    pub fn hidden_internal_input_refs(
+        &self,
+        logical: &str,
+        refs: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        query_hidden_internal_input_refs(&self.db, logical, refs)
     }
 
     /// Idempotently enqueue an unscoped `surface = "decision_gate"` wake on `L`

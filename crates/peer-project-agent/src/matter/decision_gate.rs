@@ -239,6 +239,13 @@ pub(crate) fn project(
     if let Some(g) = read.open_gate(id)? {
         doc["openGate"] = g;
         doc["needsYou"] = true.into();
+        if detail
+            && !matches!(doc["status"].as_str(), Some("delivered" | "cancelled"))
+            && doc["cancelSettling"] != true
+            && doc["actions"].is_object()
+        {
+            doc["actions"]["answer"] = true.into();
+        }
     } else if detail && let Some(last) = read.latest_gate_id(id)? {
         doc["lastGate"] = json!(read.gate(id, Some(&last))?);
     }

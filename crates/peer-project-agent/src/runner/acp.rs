@@ -187,7 +187,14 @@ impl ProjectAgentRunner {
                 revision: 1,
                 started_at: super::external_model_trace::wall_time_iso(started_ms),
                 finished_at: None,
-                reply_to: prepared_input.reply_to.clone(),
+                reply_to: if matches!(
+                    prepared_input.input.surface.as_str(),
+                    "decision_gate" | "autonomous_wake"
+                ) {
+                    Vec::new()
+                } else {
+                    prepared_input.reply_to.clone()
+                },
                 phase: "thinking".into(),
                 reply_text: String::new(),
                 segments: Vec::new(),

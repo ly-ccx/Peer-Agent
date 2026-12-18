@@ -5150,13 +5150,27 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
             summary: "连续 3 轮无实质进展，已暂停并挂起拍板卡。",
         },
     )?;
-    assert_eq!(
-        count(
-            &k.db,
-            "SELECT count(*) FROM decision_gates WHERE context_md='autonomous_chain_limit' AND status='open'"
-        ),
-        1
+    let (stored_context, card_context): (String, String) = (
+        k.db.query_row(
+            "SELECT context_md FROM decision_gates WHERE gate_id=?1 AND status='open'",
+            [&gate_id],
+            |r| r.get(0),
+        )?,
+        k.db.query_row(
+            "SELECT payload_json->>'$.card.contextMd' FROM timeline_outbox
+             WHERE entity_kind='decision_gate' AND purpose='card'
+               AND payload_json->>'$.card.gateId'=?1",
+            [&gate_id],
+            |r| r.get(0),
+        )?,
     );
+    assert_eq!(
+        stored_context,
+        "连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+    );
+    assert_eq!(card_context, stored_context);
+    assert_ne!(stored_context, "autonomous_chain_limit");
+    assert!(k.is_autonomous_chain_limit_gate("w", &gate_id)?);
 
     // Answering the gate resets the watermark to 0!
     k.answer_decision_gate(
@@ -5236,5 +5250,61 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
     let elig_unk = k.autonomous_wake_eligibility("w", "bot", &l, "m", "missing")?;
     assert!(elig_unk.has_effect_unknown);
     assert!(!elig_unk.eligible());
+
+    // Structural detection covers all 4 branches without schema changes:
+    // (1) questionId='autonomous_chain_continue' (verified above),
+    // (2) matter_activities payload reason='autonomous_chain_limit',
+    // (3) matters.waiting_json reason='autonomous_chain_limit',
+    // (4) legacy context_md='autonomous_chain_limit',
+    // and returns false for ordinary non-breaker gates.
+    {
+        let normal_gate = "gate-normal-non-breaker";
+        k.db.execute(
+            "INSERT INTO decision_gates(
+               gate_id,scope,matter_id,expected_matter_version,context_md,questions_json,
+               status,answers_json,created_by_run_id,created_at,updated_at,version
+             ) VALUES(?1,'w',?2,1,'普通人工确认','[{\"questionId\":\"normal_q\",\"prompt\":\"确认？\",\"options\":[]}]','answered','[]',NULL,'1970-01-01T00:00:00.100Z','1970-01-01T00:00:00.100Z',2)",
+            params![normal_gate, &res3.matter_id],
+        )?;
+        assert!(!k.is_autonomous_chain_limit_gate("w", normal_gate)?);
+
+        let legacy_gate = "gate-legacy-context-md";
+        k.db.execute(
+            "INSERT INTO decision_gates(
+               gate_id,scope,matter_id,expected_matter_version,context_md,questions_json,
+               status,answers_json,created_by_run_id,created_at,updated_at,version
+             ) VALUES(?1,'w',?2,1,'autonomous_chain_limit','[{\"questionId\":\"legacy_q\",\"prompt\":\"Continue?\",\"options\":[]}]','answered','[]',NULL,'1970-01-01T00:00:00.100Z','1970-01-01T00:00:00.100Z',2)",
+            params![legacy_gate, &res3.matter_id],
+        )?;
+        assert!(k.is_autonomous_chain_limit_gate("w", legacy_gate)?);
+
+        let activity_gate = "gate-activity-reason-only";
+        k.db.execute(
+            "INSERT INTO decision_gates(
+               gate_id,scope,matter_id,expected_matter_version,context_md,questions_json,
+               status,answers_json,created_by_run_id,created_at,updated_at,version
+             ) VALUES(?1,'w',?2,1,'自定义中文提示','[{\"questionId\":\"custom_q\",\"prompt\":\"继续？\",\"options\":[]}]','answered','[]',NULL,'1970-01-01T00:00:00.100Z','1970-01-01T00:00:00.100Z',2)",
+            params![activity_gate, &res3.matter_id],
+        )?;
+        k.db.execute(
+            "INSERT INTO matter_activities(
+               activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind
+             ) VALUES('act-breaker-only',?1,99,'decision_asked','host','暂停','{\"gateId\":\"gate-activity-reason-only\",\"reason\":\"autonomous_chain_limit\"}','op-act-only','1970-01-01T00:00:00.100Z',NULL)",
+            [&res3.matter_id],
+        )?;
+        assert!(k.is_autonomous_chain_limit_gate("w", activity_gate)?);
+
+        let waiting_gate = "gate-waiting-json-only";
+        let sibling_matter_id: String = k.db.query_row(
+            "SELECT matter_id FROM matters WHERE scope='w' AND matter_id<>?1 LIMIT 1",
+            [&res3.matter_id],
+            |r| r.get(0),
+        )?;
+        k.db.execute(
+            "UPDATE matters SET status='waiting', waiting_json='{\"gateId\":\"gate-waiting-json-only\",\"reason\":\"autonomous_chain_limit\"}' WHERE matter_id=?1",
+            [&sibling_matter_id],
+        )?;
+        assert!(k.is_autonomous_chain_limit_gate("w", waiting_gate)?);
+    }
     Ok(())
 }

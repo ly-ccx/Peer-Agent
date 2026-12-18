@@ -327,6 +327,26 @@ test('Decision Gate renders inert Markdown and never exposes options for retired
     assert.doesNotMatch(render(state), /<button|<textarea|Release\?/);
   }
   assert.equal(renderToStaticMarkup(React.createElement(ChatGate!, { workspaceId: 'other', payload: gate, i18n })), '');
+
+  // Legacy sentinel contextMd values localize cleanly in both zh-CN and en-US and never leak raw enums.
+  const { createI18n } = require('@peer-agent/i18n');
+  const zhI18n = createI18n('zh-CN');
+  const enI18n = createI18n('en-US');
+  for (const [sentinel, zhExpected, enExpected] of [
+    ['autonomous_chain_limit', /自主推进已达宿主安全上限/, /Autonomous progression reached the host safety limit/],
+    ['autonomous_retry_limit', /自动重试已达上限/, /Automatic retries reached the limit/],
+  ] as const) {
+    const zhHtml = renderToStaticMarkup(React.createElement(DecisionGateCard!, {
+      surface: 'chat', i18n: zhI18n, draft: new Map(), gate: { ...gate, status: 'open', contextMd: sentinel },
+    }));
+    const enHtml = renderToStaticMarkup(React.createElement(DecisionGateCard!, {
+      surface: 'detail', i18n: enI18n, draft: new Map(), gate: { ...gate, status: 'open', contextMd: sentinel },
+    }));
+    assert.match(zhHtml, zhExpected);
+    assert.doesNotMatch(zhHtml, new RegExp(sentinel));
+    assert.match(enHtml, enExpected);
+    assert.doesNotMatch(enHtml, new RegExp(sentinel));
+  }
 });
 
 test('Decision Gate free text is nonempty and scoped to 2048 UTF-8 bytes per answer', () => {
@@ -1038,4 +1058,77 @@ test('ProjectionRail returns null and renders no empty container when snapshot h
     ),
     '',
   );
+});
+
+test('MatterDetailView renders interactive P1 DecisionGateCard for settled breaker Matter without leaking internal enums', () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+  const html = renderToStaticMarkup(React.createElement(MatterDetailView, {
+    workspaceId: 'ws-1',
+    matterId: 'matter-breaker-3',
+    botName: '大皮',
+    hidden: false,
+    isZh: true,
+    i18n: createI18n('zh-CN'),
+    workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+    read: {
+      value: {
+        matter: {
+          ...baseMatter,
+          matterId: 'matter-breaker-3',
+          number: 3,
+          status: 'waiting',
+          needsYou: true,
+          actions: { send: true, comment: true, answer: false, export: true, cancel: true, reopen: false },
+          waiting: { reason: 'autonomous_chain_limit', source: { kind: 'user_decision', ref: 'gate-breaker-3' } },
+          openGate: {
+            gateId: 'gate-breaker-3',
+            matterId: 'matter-breaker-3',
+            workspaceId: 'ws-1',
+            expectedMatterVersion: 3,
+            version: 1,
+            status: 'open',
+            contextMd: '连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。',
+            questions: [{
+              questionId: 'autonomous_chain_continue',
+              prompt: '连续 3 轮自主推进未取得实质进展，已暂停自动派发，是否继续？',
+              options: [
+                { id: 'continue_autonomous', label: '继续自主推进（清零计数）', recommended: true },
+                { id: 'pause_for_review', label: '先停下，由我查看当前进展', recommended: false },
+              ],
+              allowFreeText: true,
+            }],
+            createdAt: '2026-12-18T02:00:00.000Z',
+            updatedAt: '2026-12-18T02:00:00.000Z',
+          },
+          presentation: {
+            phase: 'needs_user',
+            tone: 'warn',
+            badgeLabel: { zh: '需要你', en: 'Needs you' },
+            detailLine: { zh: '等待你拍板确认', en: 'Waiting for your decision' },
+            attentionFlags: ['zero_tool_execution'],
+            actions: [
+              { actionId: 'decision_gate-gate-breaker-3', kind: 'answer_gate', label: { zh: '立即处理', en: 'Respond' }, enabled: true, priority: 1 },
+              { actionId: 'open_detail-matter-breaker-3', kind: 'open_detail', label: { zh: '查看详情', en: 'Details' }, enabled: true, priority: 50 },
+            ],
+          },
+        },
+        activities: [],
+        runs: [{ sessionId: 'run-3', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready' }],
+        nextActivitySeq: null,
+        nextRunOffset: null,
+      },
+      messages: [],
+      threadError: null,
+      error: null,
+    },
+  }));
+  assert.match(html, /data-matter-focus-slot="true"[^>]*data-priority="P1"/);
+  assert.match(html, /decision-gate-card/);
+  assert.match(html, /连续 3 轮后台任务未取得实质进展/);
+  assert.match(html, /继续自主推进（清零计数）/);
+  assert.doesNotMatch(html, /<button[^>]*disabled[^>]*class="decision-gate-option"|<button[^>]*class="decision-gate-option"[^>]*disabled/);
+  assert.doesNotMatch(html, /autonomous_chain_limit|autonomous_retry_limit|zero_tool_execution/);
 });
