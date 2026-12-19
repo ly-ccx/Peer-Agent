@@ -340,7 +340,17 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
             history.messages
         );
     }
-    drop(lines);
+    // Leave the read half alive and draining so queued notifications flush cleanly on EOF.
+    let mut client = lines.into_inner();
+    client.get_mut().shutdown().await.unwrap();
+    timeout(DEADLINE, async {
+        let mut drain = String::new();
+        while client.read_line(&mut drain).await.unwrap() != 0 {
+            drain.clear();
+        }
+    })
+    .await
+    .expect("connection should close output after client write shutdown");
     connection.await.unwrap().unwrap();
     engine.shutdown_and_drain().await;
 }

@@ -150,6 +150,9 @@ pub(crate) fn init(repo: &Path) -> String {
     git(repo, &["init", "-b", "main"]);
     git(repo, &["config", "user.name", "Isolation Test"]);
     git(repo, &["config", "user.email", "isolation@example.test"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    git(repo, &["config", "core.fsmonitor", "false"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
     fs::write(repo.join("file"), "initial").unwrap();
     git(repo, &["add", "file"]);
     commit(repo, "initial")
