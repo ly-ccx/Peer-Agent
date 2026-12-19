@@ -29,10 +29,88 @@ fn reviewed(f: &Fixture, plan: &mut Value) {
         .expect("review evidence");
     refs.insert(diff_ref);
     SessionSupervisor::complete_worker_plan(plan, refs);
+    // Ensure host wall clock strictly advances past `deliveryReview.recordedAt`
+    // so immediate `handoff_worktree` calls satisfy strict `recordedAt < approval_at`
+    // even on coarse Windows system timers or same-millisecond runs.
+    let recorded_at = plan["deliveryReview"]["recordedAt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    for _ in 0..500 {
+        if now_iso().as_str() > recorded_at.as_str() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     plan["resultAcceptance"] = json!({
         "acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user",
     });
     supervisor.save_plan_json(plan).unwrap();
+}
+
+fn is_transient_windows_fs_error(error: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::DirectoryNotEmpty
+        ) || matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)))
+}
+
+fn wait_path_removed(path: &Path) {
+    let parent = path.parent();
+    let name = path.file_name();
+    for attempt in 0..80 {
+        let meta_gone = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) if is_transient_windows_fs_error(&error) => false,
+            Err(error) => {
+                panic!("unexpected metadata error waiting for removal of {path:?}: {error}")
+            }
+            Ok(_) => false,
+        };
+        let entry_gone = match (parent, name) {
+            (Some(dir), Some(target)) if meta_gone => fs::read_dir(dir)
+                .map(|entries| entries.flatten().all(|entry| entry.file_name() != target))
+                .unwrap_or(true),
+            _ => meta_gone,
+        };
+        if meta_gone && entry_gone {
+            return;
+        }
+        assert!(
+            attempt < 79,
+            "path did not finish disappearing after removal: {path:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn remove_dir_all_settled(path: &Path) {
+    for attempt in 0..40 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if attempt < 39 && is_transient_windows_fs_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("failed to remove directory {path:?}: {error}"),
+        }
+    }
+    wait_path_removed(path);
+}
+
+fn remove_file_settled(path: &Path) {
+    for attempt in 0..40 {
+        match fs::remove_file(path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if attempt < 39 && is_transient_windows_fs_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("failed to remove file {path:?}: {error}"),
+        }
+    }
+    wait_path_removed(path);
 }
 
 fn worker_commit(plan: &Value) -> String {
@@ -1589,7 +1667,7 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
         };
         let head = git(path, &["rev-parse", "HEAD"]);
         if scenario == "missing" {
-            std::fs::remove_dir_all(path).unwrap();
+            remove_dir_all_settled(path);
         }
         let binding = sup.index_binding(&plan).unwrap().unwrap();
         let call = |method, p: Value| {
@@ -1636,11 +1714,12 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
             &json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":preview["previewId"],"operationId":"stale-439"})).unwrap_err();
         assert_eq!(stale["code"], "VERSION_CONFLICT");
         assert!(changed.exists());
-        fs::remove_file(&changed).unwrap();
+        remove_file_settled(&changed);
         let fresh = call(
             "project.worktree.cleanup_preview",
             json!({"worktreeId":binding.id}),
         );
+        assert_eq!(fresh["targets"][0]["ignoredFilesCount"], 2, "{fresh}");
         let result = call(
             "project.worktree.cleanup_run",
             json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":fresh["previewId"],"operationId":"apply-439"}),

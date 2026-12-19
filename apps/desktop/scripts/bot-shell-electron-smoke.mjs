@@ -1193,7 +1193,21 @@ async function runL1Smoke() {
 }
 
 try {
-  app = await launchElectronTest({ args: [...(offscreen ? ['--disable-dev-shm-usage'] : []), entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
+  // Linux L2 runs offscreen under Xvfb with no physical GPU. Force CPU
+  // software compositing and disable the GPU sandbox/watchdog strictly in this
+  // Linux offscreen test harness so repeated viewport resizes and screenshots
+  // never hit Chromium's `GPU process exited unexpectedly: exit_code=133` ->
+  // `GPU process isn't usable. Goodbye.` fatal abort.
+  const offscreenArgs = offscreen
+    ? [
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-gpu-compositing',
+      '--disable-gpu-sandbox',
+      '--disable-gpu-watchdog',
+    ]
+    : [];
+  app = await launchElectronTest({ args: [...offscreenArgs, entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: async () => {
     // A dirty draft's beforeunload can leave Electron's close handshake pending.

@@ -75,6 +75,33 @@ fn absent(path: &Path) -> Result<bool, ProjectError> {
     }
 }
 
+fn wait_absent_after_remove(path: &Path) -> Result<bool, ProjectError> {
+    if !cfg!(windows) {
+        return absent(path);
+    }
+    // On Windows NTFS, a just-removed worktree directory can briefly stay in
+    // DELETE_PENDING (PermissionDenied / sharing error) until antivirus or a
+    // recently exited git subprocess closes its last handle.
+    for attempt in 0..40 {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error)
+                if attempt < 39
+                    && (error.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return Err(ProjectError::code("worktree_state_unavailable")),
+            Ok(_) if attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(_) => return Ok(false),
+        }
+    }
+    absent(path)
+}
+
 fn unfinished_operation(path: &Path) -> Result<Option<&'static str>, ProjectError> {
     let git_dir = git_path(path, "--absolute-git-dir")
         .ok_or_else(|| ProjectError::code("worktree_state_unavailable"))?;
@@ -853,13 +880,14 @@ impl GoalWorktreeAdapter {
         }
         let path = git_path_arg(&handle.worktree_path)
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+        let expected_ignored_digest = intent
+            .matter_target
+            .as_ref()
+            .or(intent.force_target.as_ref())
+            .and_then(|target| target.ignored_digest.as_deref());
         if !missing
-            && let Some(target) = intent
-                .matter_target
-                .as_ref()
-                .or(intent.force_target.as_ref())
-            && let Some(expected) = &target.ignored_digest
-            && workbench::ignored_output(&handle.worktree_path)?.1 != *expected
+            && let Some(expected) = expected_ignored_digest
+            && workbench::ignored_output(&handle.worktree_path)?.1 != expected
         {
             return Ok(false);
         }
@@ -870,8 +898,50 @@ impl GoalWorktreeAdapter {
             args.push("--force");
         }
         args.extend(["--", &path]);
-        safe_git(&handle.repository_root, &args)?;
-        Ok(absent(&handle.worktree_path)? && !registered_tree(handle, require_exclusive)?)
+        let max_attempts = if cfg!(windows) { 6 } else { 1 };
+        let mut remove_err = None;
+        for attempt in 0..max_attempts {
+            match safe_git(&handle.repository_root, &args) {
+                Ok(_) => {
+                    remove_err = None;
+                    break;
+                }
+                Err(err) => {
+                    remove_err = Some(err);
+                    if attempt + 1 >= max_attempts {
+                        break;
+                    }
+                    // On Windows, antivirus or recently exited git subprocesses can
+                    // transiently lock a worktree entry. Re-verify identity, cleanliness,
+                    // and ignored-file digest before retrying the exact same command.
+                    let still_registered =
+                        registered_tree(handle, require_exclusive).unwrap_or(false);
+                    if !still_registered {
+                        remove_err = None;
+                        break;
+                    }
+                    let still_missing = absent(&handle.worktree_path).unwrap_or(false);
+                    if !still_missing {
+                        let still_clean = verify_handle_for_cleanup(handle, &common)
+                            && (force
+                                || clean(&handle.worktree_path, !intent.allow_ignored) == Ok(true))
+                            && expected_ignored_digest.is_none_or(|expected| {
+                                workbench::ignored_output(&handle.worktree_path)
+                                    .is_ok_and(|(_, digest)| digest == expected)
+                            });
+                        if !still_clean {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if let Some(err) = remove_err {
+            return Err(err);
+        }
+        Ok(wait_absent_after_remove(&handle.worktree_path)?
+            && !registered_tree(handle, require_exclusive)?)
     }
 
     /// Atomically stages a git-ignored top-level `target/` build directory out of a
