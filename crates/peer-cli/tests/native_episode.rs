@@ -43,6 +43,44 @@ fn native_test_binary() -> std::path::PathBuf {
     );
     path
 }
+#[cfg(feature = "test-fixtures")]
+fn vault_fixture_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join("debug")
+        .join("examples")
+        .join(format!("vault-fixture{}", std::env::consts::EXE_SUFFIX))
+}
+#[cfg(feature = "test-fixtures")]
+fn staged_helper_fixture(dir: &Path) -> std::path::PathBuf {
+    let bin_dir = dir.join(".fixture-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let dest = bin_dir.join(format!(
+        "helper-test-fixture{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !dest.exists() {
+        let src = Path::new(env!("CARGO_BIN_EXE_mcp-helper-test-fixture"));
+        if std::fs::hard_link(src, &dest).is_err() {
+            std::fs::copy(src, &dest).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    dest
+}
 fn ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

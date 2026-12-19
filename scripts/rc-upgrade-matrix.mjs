@@ -182,7 +182,12 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const conversations = createConversationStore({ storeDir: path.join(f.home, 'conversations') });
       assert.equal(conversations.getPersistedConversationHistory(f.classic.id).messages[0].content, 'Preserve this legacy message');
       assert.equal(createGoalPlanStore({ storeDir: path.join(f.home, 'plans') }).getPlan(f.goal.planId).title, 'Legacy goal');
-      assert.equal(JSON.parse(readFileSync(path.join(f.home, 'automations', 'definitions', `${f.automation.automationId}.json`), 'utf8')).name, 'Legacy automation');
+      const definitionsEnvelope = JSON.parse(readFileSync(path.join(f.home, 'automations', 'definitions.json'), 'utf8'));
+      assert.equal(definitionsEnvelope.schemaVersion, 1);
+      assert.equal(
+        definitionsEnvelope.definitions.find(item => item.automationId === f.automation.automationId)?.name,
+        'Legacy automation',
+      );
     }
     for (const ref of betas) await check(`0.0.18 -> ${ref}`, () => {
       const f = fixture(ref), original = readFileSync(f.settingsFile);

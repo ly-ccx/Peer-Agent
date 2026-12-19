@@ -243,6 +243,20 @@ pub(crate) fn project(row: Value) -> Value {
         plan["reviewRevision"] = row["reviewRevision"].clone();
         plan["resultId"] = row["resultId"].clone();
         plan["delegationOrigin"]["independentVerifier"] = run["verificationStatus"].clone();
+        if let Some(delivery_review) = check
+            .as_object_mut()
+            .and_then(|o| o.remove("deliveryReview"))
+            .filter(Value::is_object)
+        {
+            plan["deliveryReview"] = delivery_review;
+        }
+        if let Some(criterion_results) = check
+            .as_object_mut()
+            .and_then(|o| o.remove("criterionResults"))
+            .filter(Value::is_array)
+        {
+            plan["criterionResults"] = criterion_results;
+        }
         if let Some(receipt) = check
             .as_object_mut()
             .and_then(|o| o.remove("verifierReceipt"))

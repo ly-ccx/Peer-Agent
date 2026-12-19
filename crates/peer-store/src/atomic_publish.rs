@@ -103,7 +103,7 @@ fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
     {
         // The temporary name is already gone. Flush the destination here so a
         // sharing violation does not retry `MoveFileEx` against a missing source.
-        fs::File::open(to)?.sync_all()?;
+        fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
     }
     Ok(())
 }

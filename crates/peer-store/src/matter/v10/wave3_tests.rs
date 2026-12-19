@@ -126,6 +126,19 @@ fn r08_migration_and_perf() -> Result<()> {
     }
     Ok(())
 }
+fn remove_readonly_archived(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = fs::metadata(path)?.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+    }
+    fs::remove_file(path)
+}
+
 #[test]
 fn r08_deterministic_siblings_and_legacy_archive() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -199,7 +212,7 @@ fn r08_deterministic_siblings_and_legacy_archive() -> Result<()> {
         let entry = a
             .locate_archived_artifact(&scope, ArchiveRecordKind::MatterThread, "m")
             .unwrap();
-        fs::remove_file(dir.join(&entry.digest))?;
+        remove_readonly_archived(&dir.join(&entry.digest))?;
         assert!(matches!(
             a.read_legacy_matter_thread(&scope, "m", None, None, 1),
             Err(ArchiveError::HistoricalSourceUnavailable { .. })
@@ -852,7 +865,7 @@ fn real_rotated_history_preserves_ordinals_and_archive_paging() -> Result<()> {
         .unwrap();
     assert_eq!(tail.messages[0]["id"], "last");
     assert_eq!(tail.next_cursor, None);
-    fs::remove_file(archive.join(file_digest(&dir.join("M/active.jsonl"))?))?;
+    remove_readonly_archived(&archive.join(file_digest(&dir.join("M/active.jsonl"))?))?;
     assert!(matches!(
         reader.read_legacy_matter_thread(&r.scope, "m", None, None, 1),
         Err(ArchiveError::HistoricalSourceUnavailable { .. })

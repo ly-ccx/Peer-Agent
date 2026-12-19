@@ -108,12 +108,21 @@ export async function checkNativeBotRetry({ page, model, until, report, bot, bot
   await until(() => wireRequests(model, RETRY_INPUT).some(request => request.finished), Boolean);
   const original = await until(latestFailure, row => Boolean(row && row.id !== previousFailureId));
   assert.ok(original.turnId);
-  assert.equal(original.meta?.httpStatus, 400);
-  assert.equal(original.meta?.errorCode, 'model_http_rejected');
-  assert.match(original.content, /\bHTTP 400 \(model_http_rejected\)/);
-  assert.match(original.content, /\bprovider_code=invalid_request_error\b/);
-  assert.match(original.content, /\battempts_used=1\b/);
-  assert.ok(!JSON.stringify(original).includes(RETRY_PROVIDER_MESSAGE), 'provider free text must stay out of history');
+  assert.ok(!JSON.stringify(original).includes(RETRY_PROVIDER_MESSAGE), 'provider free text must stay out of public history');
+  const privateFailure = history(home, bot).findLast(
+    row => row.kind === 'execution_progress' && row.id === `provider-failure-${original.turnId}`,
+  );
+  const failureMeta = privateFailure?.diagnostic ?? original.meta;
+  const failureSummary = privateFailure?.summary ?? original.content;
+  assert.equal(failureMeta?.httpStatus, 400);
+  assert.equal(failureMeta?.errorCode, 'model_http_rejected');
+  assert.match(failureSummary, /\bHTTP 400 \(model_http_rejected\)/);
+  assert.match(failureSummary, /\bprovider_code=invalid_request_error\b/);
+  assert.match(failureSummary, /\battempts_used=1\b/);
+  assert.ok(
+    !JSON.stringify(privateFailure ?? original).includes(RETRY_PROVIDER_MESSAGE),
+    'provider free text must stay out of history',
+  );
   assert.equal(wireRequests(model, RETRY_INPUT).length, 1, 'HTTP 400 must not be replayed automatically');
   const attemptId = original.meta?.attemptId;
   const failure = attemptId

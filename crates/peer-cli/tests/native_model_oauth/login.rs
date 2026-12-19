@@ -647,21 +647,21 @@ fn old_helper_requires_upgrade_before_login_url_but_can_report_fresh_credential_
     let model = Server::new(vec![]);
     let f = Fixture::new(&model);
     setup(&f, "oauth_chatgpt", &idp, &model);
-    let old = Path::new(env!("CARGO_BIN_EXE_mcp-helper-test-fixture"));
+    let old = staged_helper_fixture(f.root.path());
     std::fs::write(
         f.root.path().join("synthetic-secret.txt"),
         json!({"access":"legacy","expires":ms()+3600000,"accountId":"account"}).to_string(),
     )
     .unwrap();
     let out = cli(&f, "auth")
-        .env("PEER_CREDENTIAL_HELPER_PATH", old)
+        .env("PEER_CREDENTIAL_HELPER_PATH", &old)
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("model_oauth_helper_upgrade_required"));
     let out = cli(&f, "status")
-        .env("PEER_CREDENTIAL_HELPER_PATH", old)
+        .env("PEER_CREDENTIAL_HELPER_PATH", &old)
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -679,7 +679,7 @@ fn cancellation_during_helper_negotiation_reports_cancel_and_reaps_the_owned_hel
     let f = Fixture::new(&model);
     setup(&f, "oauth_chatgpt", &idp, &model);
     std::fs::write(f.root.path().join("mode"), "sleep").unwrap();
-    let old = Path::new(env!("CARGO_BIN_EXE_mcp-helper-test-fixture"));
+    let old = staged_helper_fixture(f.root.path());
     let mut child = OwnedChild(Some(
         cli(&f, "auth")
             .env("PEER_CREDENTIAL_HELPER_PATH", old)

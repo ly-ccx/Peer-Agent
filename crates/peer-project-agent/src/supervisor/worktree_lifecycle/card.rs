@@ -199,6 +199,7 @@ impl SessionSupervisor {
             }
         };
         receipt["operationId"] = json!(op);
+        let mut already_committed = false;
         if receipt["status"] == "failed" {
             let intent = plan["handoffOperations"][op].clone();
             plan = self.read_plan(
@@ -207,11 +208,21 @@ impl SessionSupervisor {
                     .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?,
             )?;
             self.load_worktree_state(&mut plan)?;
-            plan["handoffOperations"][op] = intent;
+            if plan["handoffOperations"][op]["receipt"].is_object() {
+                // `finish_worktree_operation` already durably settled this card
+                // operation and its receipt in `control_operations`. Preserve
+                // that authoritative receipt instead of overwriting it.
+                receipt = plan["handoffOperations"][op]["receipt"].clone();
+                already_committed = true;
+            } else {
+                plan["handoffOperations"][op] = intent;
+            }
         }
-        plan["handoffOperations"][op]["receipt"] = receipt.clone();
-        if !bound_repair {
-            self.persist_worktree_state(&mut plan, Some(op))?;
+        if !already_committed {
+            plan["handoffOperations"][op]["receipt"] = receipt.clone();
+            if !bound_repair {
+                self.persist_worktree_state(&mut plan, Some(op))?;
+            }
         }
         drop(transition);
         if receipt["status"] == "repairing" {

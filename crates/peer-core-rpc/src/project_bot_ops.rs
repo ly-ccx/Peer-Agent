@@ -510,7 +510,9 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             .get(&ws)
             .map(|(conv, reg)| (conv.as_deref().unwrap_or(""), reg.as_deref()))
             .unwrap_or(("", None));
-        let turns: Vec<Value> = if let Some(bot_id) = registration_id {
+        let mut turns: Vec<Value> = Vec::new();
+        let mut turns_failed = false;
+        if let Some(bot_id) = registration_id {
             let kernel = v10_kernel.get_or_insert_with(|| {
                 peer_store::matter::v10::MatterKernelV10::open_live(data_home).map_err(|_| ())
             });
@@ -518,40 +520,39 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
                 Ok(k) => match k.logical_for_bot(&ws, bot_id) {
                     Ok(Some(logical)) => match k.recent_diagnostic_turns(&ws, bot_id, &logical, 20)
                     {
-                        Ok(turns) => turns.iter().map(turn_timing).collect(),
+                        Ok(v10_turns) => turns = v10_turns.iter().map(turn_timing).collect(),
                         Err(_) => {
                             push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
-                            Vec::new()
+                            turns_failed = true;
                         }
                     },
-                    Ok(None) => Vec::new(),
+                    Ok(None) => {}
                     Err(_) => {
                         push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
-                        Vec::new()
+                        turns_failed = true;
                     }
                 },
                 Err(()) => {
                     push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
-                    Vec::new()
+                    turns_failed = true;
                 }
             }
-        } else if conv_id.is_empty() {
-            Vec::new()
-        } else {
+        }
+        if turns.is_empty() && !turns_failed && !conv_id.is_empty() {
             match conv_store.read_recent_committed_by_kind(
                 conv_id,
                 "agent_turn",
                 20,
                 8 * 1024 * 1024,
             ) {
-                Ok(turns) => turns.iter().map(turn_timing).collect(),
-                Err(StoreError::NotFound) => Vec::new(),
-                Err(_) => {
+                Ok(legacy_turns) => turns = legacy_turns.iter().map(turn_timing).collect(),
+                Err(StoreError::NotFound) => {}
+                Err(_) if registration_id.is_none() => {
                     push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
-                    Vec::new()
                 }
+                Err(_) => {}
             }
-        };
+        }
 
         bots.push(json!({
             "identity": diagnostic_text(Some(&ws)),

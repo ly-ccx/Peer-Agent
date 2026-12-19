@@ -175,6 +175,10 @@ async fn submit_input_preserves_attachment_reasons_and_public_runtime_code() {
         .unwrap();
 
     let (mut client, server) = spawn(&home).await;
+    let configured = client
+        .call("project.bot.hostConfigure", json!({ "enabled": true }))
+        .await;
+    assert_eq!(configured["result"]["enabled"], true, "{configured}");
     let created = client
         .call(
             "project.bot.create",

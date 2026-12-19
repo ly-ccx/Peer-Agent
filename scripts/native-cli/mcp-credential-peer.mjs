@@ -158,6 +158,7 @@ if (action.startsWith('read')) {
         kind: 'oauth2',
         oauth: {
           ...oauth,
+          scopes: Array.isArray(oauth.scopes) ? oauth.scopes : [],
           ...(oauth.clientId ? { clientInformation: { client_id: oauth.clientId } } : {}),
         },
       })

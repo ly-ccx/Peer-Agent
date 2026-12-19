@@ -119,8 +119,10 @@ pub(super) fn locked(root: &Path, l: &str) -> Result<(File, PathBuf)> {
     let dir = root.join(hash(l.as_bytes()));
     fs::create_dir_all(&dir)?;
     let file = OpenOptions::new()
-        .append(true)
+        .read(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .open(dir.join("lock"))?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok((file, dir))
@@ -544,5 +546,27 @@ impl MatterKernelV10 {
               finalization_reply_message_id=? AND timeline_delivery_status='dead_letter'", [message])?;
             Ok(message.into())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_lock_uses_read_write_handle_for_cross_platform_exclusive_locking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, scoped_dir) = locked(dir.path(), "logical-conv-lock-test").unwrap();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(scoped_dir.join("lock"))
+            .unwrap();
+        assert!(
+            fs2::FileExt::try_lock_exclusive(&probe).is_err(),
+            "active timeline lock must exclude concurrent lockers"
+        );
+        drop(guard);
+        fs2::FileExt::try_lock_exclusive(&probe).expect("lock must release when guard drops");
     }
 }

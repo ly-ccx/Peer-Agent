@@ -60,7 +60,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "vault.rules.revoke" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.revoke", params)
         }),
-        "presence.snapshot" => (Interactive, crate::project_host::presence::snapshot),
+        "presence.snapshot" => (Background, crate::project_host::presence::snapshot),
         "presence.markRead" => (Write, crate::project_host::presence::mark_read),
         "page.list" => (Background, |ctx, params| pages::handle(ctx, "list", params)),
         "page.get" => (Interactive, |ctx, params| pages::handle(ctx, "get", params)),
@@ -104,15 +104,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             let interactive_view =
                 matches!(params["view"].as_str(), Some("interactions" | "cards"));
             let latest = interactive_view
-                && [
-                    "before",
-                    "processFor",
-                    "fragmentFor",
-                    "matterId",
-                    "conversationId",
-                ]
-                .into_iter()
-                .all(|field| params[field].is_null());
+                && ["before", "processFor", "fragmentFor", "matterId"]
+                    .into_iter()
+                    .all(|field| params[field].is_null());
             (
                 if latest { Interactive } else { Background },
                 project_bot_read::handle_bot_read_conversation,
@@ -386,6 +380,7 @@ pub(crate) struct ProjectIo {
     queued: [Arc<Semaphore>; 3],
     write_keys: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     reads: Mutex<HashMap<ReadKey, Flight>>,
+    presence_flights: Mutex<HashMap<String, Flight>>,
 }
 
 impl Default for ProjectIo {
@@ -397,6 +392,7 @@ impl Default for ProjectIo {
             queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
             write_keys: Mutex::default(),
             reads: Mutex::default(),
+            presence_flights: Mutex::default(),
         }
     }
 }
@@ -465,6 +461,57 @@ impl ProjectIo {
         })
     }
 
+    fn presence_flight(&self, key: &str) -> PresenceAdmission<'_> {
+        let mut flights = self
+            .presence_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = flights.get(key) {
+            return PresenceAdmission::Follow(active.subscribe());
+        }
+        let (send, _) = watch::channel(None);
+        flights.insert(key.to_owned(), send.clone());
+        PresenceAdmission::Lead(PresenceFlightGuard {
+            pool: self,
+            key: key.to_owned(),
+            send,
+        })
+    }
+
+    async fn run_coalesced_presence(
+        self: &Arc<Self>,
+        context: Arc<ServerContext>,
+        lane: Lane,
+        params: Value,
+        handle: Handler,
+    ) -> Reply {
+        let key = params.to_string();
+        loop {
+            match self.presence_flight(&key) {
+                PresenceAdmission::Follow(mut receive) => {
+                    if receive.borrow().is_none() {
+                        let _ = receive.changed().await;
+                    }
+                    if let Some(answer) = receive.borrow().clone() {
+                        return answer.as_ref().clone();
+                    }
+                }
+                PresenceAdmission::Lead(guard) => {
+                    let _admission = self.admit(lane)?;
+                    let permit = self.permit(lane).await?;
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        handle(&context, params)
+                    })
+                    .await
+                    .map_err(|e| RpcError::internal_error(e.to_string()))?;
+                    guard.send.send_replace(Some(Arc::new(result.clone())));
+                    return result;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run(
         self: &Arc<Self>,
         context: Arc<ServerContext>,
@@ -473,6 +520,11 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
+        if method.as_ref() == "presence.snapshot" {
+            return self
+                .run_coalesced_presence(context, lane, params, handle)
+                .await;
+        }
         let admission = Arc::new(self.admit(lane)?);
         let worker_admission = Arc::clone(&admission);
         let write = if matches!(lane, Lane::Write) {
@@ -538,6 +590,27 @@ impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
         self.pool
             .reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+enum PresenceAdmission<'a> {
+    Lead(PresenceFlightGuard<'a>),
+    Follow(watch::Receiver<Option<Arc<Reply>>>),
+}
+
+struct PresenceFlightGuard<'a> {
+    pool: &'a ProjectIo,
+    key: String,
+    send: Flight,
+}
+
+impl Drop for PresenceFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .presence_flights
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
@@ -687,5 +760,83 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn presence_snapshot_runs_in_background_coalesces_bursts_and_never_starves_interactive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (lane, _) = operation("presence.snapshot", &json!({})).expect("presence.snapshot");
+        assert!(matches!(lane, Lane::Background));
+        let (conv_lane, _) = operation(
+            "project.bot.readConversation",
+            &json!({"workspaceId": "ws-1", "conversationId": "conv-1", "view": "interactions"}),
+        )
+        .expect("readConversation interactive");
+        assert!(matches!(conv_lane, Lane::Interactive));
+        let (older_lane, _) = operation(
+            "project.bot.readConversation",
+            &json!({"workspaceId": "ws-1", "conversationId": "conv-1", "view": "interactions", "before": "msg-1"}),
+        )
+        .expect("readConversation pagination");
+        assert!(matches!(older_lane, Lane::Background));
+
+        let io = Arc::new(ProjectIo::default());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = watch::channel(false);
+
+        let leader_io = Arc::clone(&io);
+        let leader_exec = Arc::clone(&executed);
+        let leader = tokio::spawn(async move {
+            let PresenceAdmission::Lead(guard) = leader_io.presence_flight("{}") else {
+                panic!("first caller must lead");
+            };
+            let _admission = leader_io.admit(Lane::Background).unwrap();
+            let _permit = leader_io.permit(Lane::Background).await.unwrap();
+            leader_exec.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let mut rx = release_rx;
+            while !*rx.borrow() {
+                rx.changed().await.unwrap();
+            }
+            let reply: Reply = Ok(json!({"ok": true, "snapshots": []}));
+            guard.send.send_replace(Some(Arc::new(reply.clone())));
+            reply
+        });
+
+        started_rx.await.unwrap();
+
+        // 64 concurrent followers exceed the 32-slot queue limit yet must join the
+        // single in-flight leader without consuming any queue slots or returning busy.
+        let mut followers = Vec::new();
+        for _ in 0..64 {
+            let follower_io = Arc::clone(&io);
+            followers.push(tokio::spawn(async move {
+                let PresenceAdmission::Follow(mut rx) = follower_io.presence_flight("{}") else {
+                    panic!("concurrent callers must coalesce onto active presence flight");
+                };
+                if rx.borrow().is_none() {
+                    let _ = rx.changed().await;
+                }
+                rx.borrow().clone().expect("leader reply").as_ref().clone()
+            }));
+        }
+
+        // Interactive foreground reads remain completely uncontested during the burst.
+        assert!(io.admit(Lane::Interactive).is_ok());
+        assert!(
+            timeout(Duration::from_millis(50), io.permit(Lane::Interactive))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        release_tx.send_replace(true);
+        assert!(leader.await.unwrap().is_ok());
+        for task in followers {
+            let reply = task.await.unwrap().unwrap();
+            assert_eq!(reply["ok"], true);
+        }
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
     }
 }

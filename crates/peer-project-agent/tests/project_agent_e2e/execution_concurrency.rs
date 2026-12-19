@@ -286,6 +286,21 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Mailbox")).unwrap();
     let workspace = entry.workspace_id;
     let parent = profile.agent_conversation_id.unwrap();
+    let concurrent_conv = host
+        .conversations()
+        .create(
+            &peer_store::NewConversation {
+                title: "Concurrent Mailbox Reader",
+                workspace_path: None,
+                mode: "chat",
+                created_at: "2026-12-03T00:00:00Z",
+            },
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     host.ensure_lease(&workspace).unwrap();
     let cancel = CancellationToken::new();
     host.recover_workspace_barrier(&workspace, &cancel)
@@ -297,7 +312,7 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     let gate = Rc::new(Cell::new(0));
     let stage = Rc::clone(&gate);
     let path = home.path().to_owned();
-    let parent_id = parent.clone();
+    let parent_id = concurrent_conv.clone();
     let (view, opened) = mpsc::channel();
     let (started, reading) = mpsc::channel();
     let _probe = ConversationStore::fixture_sample_hook(move |id, phase| {
@@ -419,10 +434,11 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
         gate.set(1);
         release.send(()).unwrap();
     };
-    let (done, ()) =
-        tokio::time::timeout(Duration::from_secs(19), async { tokio::join!(work, steer) })
-            .await
-            .expect("six calls and the parent steer must settle within the fixture deadline");
+    let (done, ()) = tokio::time::timeout(Duration::from_secs(19), async {
+        tokio::join!(Box::pin(work), Box::pin(steer))
+    })
+    .await
+    .expect("six calls and the parent steer must settle within the fixture deadline");
     assert_eq!(done.unwrap().status, "completed");
     assert_eq!(gate.get(), 3);
     reader.join().unwrap();
@@ -474,7 +490,7 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     }
     let parent_rows = host
         .conversations()
-        .read_execution_history(&parent)
+        .read_execution_history(&concurrent_conv)
         .unwrap()
         .history
         .messages;

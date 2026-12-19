@@ -75,7 +75,7 @@ test('phase union matches the default contract and PTY command inventory', () =>
     .map(step => JSON.stringify(step)).sort();
   const shards = Object.values(planByPhase).flat();
   assert.deepEqual(nonTestCommands(shards), nonTestCommands(all));
-  assert.equal(shards.filter(vaultExample).length, 3, 'Contracts, Runtime, and CLI each need a local vault fixture');
+  assert.equal(shards.filter(vaultExample).length, 4, 'Contracts, Runtime, CLI, and RPC each need a local vault fixture');
   assert.equal(shards.filter(evidenceReader).length, 1, 'CLI receipts must be read on the producing shard');
   const contracts = planByPhase['contracts-and-pty'];
   assert.deepEqual(contracts.filter(({ command }) => command === 'python3').map(({ args }) => args[0]), [
@@ -117,6 +117,8 @@ test('CLI fixture, Rust evidence producers, and native receipt checks run in dep
   }
   const unit = planByPhase['rust-unit'];
   assert.ok(unit.some(vaultExample) && unit.findIndex(vaultExample) < unit.indexOf(cargoTests(unit)[0]));
+  const rpc = planByPhase['rust-integration-rpc'];
+  assert.ok(rpc.some(vaultExample) && rpc.findIndex(vaultExample) < rpc.indexOf(cargoTests(rpc)[0]));
 });
 
 test('Release reuse suppresses both Release builds while retaining all consumers', () => {

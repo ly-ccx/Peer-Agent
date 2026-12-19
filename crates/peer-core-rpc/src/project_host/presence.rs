@@ -61,7 +61,7 @@ impl Presence {
         self.wake.notify_one();
     }
 
-    fn apply(&self, workspace: &str, projected: Option<Projection>) {
+    fn apply(&self, workspace: &str, projected: Option<Projection>, mark_observed_if_unsent: bool) {
         let Ok(mut queue) = self.queue.lock() else {
             return;
         };
@@ -80,7 +80,13 @@ impl Presence {
         };
         queue.next_revision = queue.next_revision.saturating_add(1);
         projection.snapshot.revision = queue.next_revision;
-        let sent = queue.entries.remove(workspace).and_then(|entry| entry.sent);
+        let sent = queue
+            .entries
+            .remove(workspace)
+            .and_then(|entry| entry.sent)
+            .or_else(|| {
+                mark_observed_if_unsent.then(|| (Instant::now(), projection.snapshot.clone()))
+            });
         queue
             .entries
             .insert(workspace.to_owned(), Entry { projection, sent });
@@ -166,6 +172,79 @@ fn equivalent(a: &PresenceSnapshot, b: &PresenceSnapshot) -> bool {
         && a.completion_id == b.completion_id
 }
 
+struct BatchPresenceContext<'a> {
+    at: String,
+    now: i64,
+    global_visible: bool,
+    registry_ids: HashSet<String>,
+    profiles: HashMap<String, BotProfile>,
+    sessions_by_workspace: HashMap<String, Vec<peer_project_agent::WorkSessionSummary>>,
+    matter_store: MatterStore,
+    approvals: ApprovalStore,
+    reads: PresenceReads<'a>,
+}
+
+impl<'a> BatchPresenceContext<'a> {
+    fn new(runtime: &'a ProjectHostRuntime) -> Self {
+        let at = now_iso();
+        let now = parse_iso_ms(&at).unwrap_or_default();
+        let global_visible = peer_project_agent::global_bot_preferences(&runtime.data_home)
+            .is_ok_and(|preferences| preferences.visible);
+        let registry_ids: HashSet<String> = runtime
+            .host
+            .registry()
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.workspace_id)
+            .collect();
+        let profiles: HashMap<String, BotProfile> = runtime
+            .active_profiles()
+            .into_iter()
+            .map(|profile| (profile.workspace_id.clone(), profile))
+            .collect();
+        let mut sessions_by_workspace: HashMap<
+            String,
+            Vec<peer_project_agent::WorkSessionSummary>,
+        > = HashMap::new();
+        for session in runtime
+            .host
+            .supervisor()
+            .projected_delegated_summaries()
+            .iter()
+        {
+            sessions_by_workspace
+                .entry(session.workspace_id.clone())
+                .or_default()
+                .push(session.clone());
+        }
+        let mut matter_store = MatterStore::new(&runtime.data_home);
+        let _ = matter_store.begin_read_request();
+        Self {
+            at,
+            now,
+            global_visible,
+            registry_ids,
+            profiles,
+            sessions_by_workspace,
+            matter_store,
+            approvals: ApprovalStore::new(&runtime.data_home),
+            reads: PresenceReads::new(&runtime.data_home),
+        }
+    }
+
+    fn visible_bot(&self, workspace: &str) -> Option<BotProfile> {
+        let profile = self.profiles.get(workspace)?;
+        if !profile.is_active() || !self.registry_ids.contains(workspace) {
+            return None;
+        }
+        if profile.is_global() && !self.global_visible {
+            return None;
+        }
+        Some(profile.clone())
+    }
+}
+
 impl ProjectHostRuntime {
     pub(crate) fn start_presence(self: &Arc<Self>) {
         let runtime = Arc::clone(self);
@@ -188,7 +267,9 @@ impl ProjectHostRuntime {
                 if !dirty.is_empty() {
                     let reader = Arc::clone(&runtime);
                     let _ = tokio::task::spawn_blocking(move || {
-                        for workspace in dirty {
+                        if dirty.len() > 1 {
+                            reader.sync_presence_batch(dirty, false);
+                        } else if let Some(workspace) = dirty.into_iter().next() {
                             reader.sync_presence(&workspace);
                         }
                     }).await;
@@ -216,14 +297,14 @@ impl ProjectHostRuntime {
                 .presence
                 .invalidate(params["groupChatId"].as_str().map(str::to_owned)),
             "project.bot.changed" | "project.bot.conversationChanged" => {
-                self.presence.invalidate(
-                    params["workspaceIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned),
-                );
+                let ids = params["workspaceIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .chain(params["workspaceId"].as_str())
+                    .map(str::to_owned);
+                self.presence.invalidate(ids);
             }
             "project.bot.activity" => {
                 self.presence
@@ -284,7 +365,26 @@ impl ProjectHostRuntime {
             .visible_bot(workspace)
             .map(|profile| self.project_presence(profile))
             .or_else(|| self.project_group_presence(workspace));
-        self.presence.apply(workspace, projection);
+        self.presence.apply(workspace, projection, false);
+    }
+
+    fn sync_presence_batch(
+        &self,
+        ids: impl IntoIterator<Item = String>,
+        mark_observed_if_unsent: bool,
+    ) {
+        let Ok(_read) = self.presence_observation.lock() else {
+            return;
+        };
+        let batch = BatchPresenceContext::new(self);
+        for workspace in ids {
+            let projection = batch
+                .visible_bot(&workspace)
+                .map(|profile| self.project_presence_with_batch(profile, &batch))
+                .or_else(|| self.project_group_presence(&workspace));
+            self.presence
+                .apply(&workspace, projection, mark_observed_if_unsent);
+        }
     }
 
     fn project_group_presence(&self, id: &str) -> Option<Projection> {
@@ -371,18 +471,64 @@ impl ProjectHostRuntime {
     }
 
     fn project_presence(&self, profile: BotProfile) -> Projection {
-        let workspace = profile.workspace_id;
         let at = now_iso();
         let now = parse_iso_ms(&at).unwrap_or_default();
+        let catalog = self.host.supervisor().projected_delegated_summaries();
+        let sessions: Vec<_> = catalog
+            .iter()
+            .filter(|session| session.workspace_id == profile.workspace_id)
+            .collect();
+        let approvals = ApprovalStore::new(&self.data_home);
+        let matter_store = MatterStore::new(&self.data_home);
+        let reads = PresenceReads::new(&self.data_home);
+        self.project_presence_from_parts(
+            profile,
+            &at,
+            now,
+            &sessions,
+            &approvals,
+            &matter_store,
+            &reads,
+        )
+    }
+
+    fn project_presence_with_batch(
+        &self,
+        profile: BotProfile,
+        batch: &BatchPresenceContext<'_>,
+    ) -> Projection {
+        let sessions: Vec<_> = batch
+            .sessions_by_workspace
+            .get(&profile.workspace_id)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default();
+        self.project_presence_from_parts(
+            profile,
+            &batch.at,
+            batch.now,
+            &sessions,
+            &batch.approvals,
+            &batch.matter_store,
+            &batch.reads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_presence_from_parts(
+        &self,
+        profile: BotProfile,
+        at: &str,
+        now: i64,
+        sessions: &[&peer_project_agent::WorkSessionSummary],
+        approvals: &ApprovalStore,
+        matter_store: &MatterStore,
+        reads: &PresenceReads<'_>,
+    ) -> Projection {
+        let workspace = profile.workspace_id;
         let active_turn = self
             .active_turns
             .lock()
             .is_ok_and(|turns| turns.contains_key(&workspace));
-        let catalog = self.host.supervisor().projected_delegated_summaries();
-        let sessions: Vec<_> = catalog
-            .iter()
-            .filter(|session| session.workspace_id == workspace)
-            .collect();
         let mut runs = HashSet::new();
         let mut pending = HashSet::new();
         let mut blocked = self.host.failure_hold(&workspace).is_some()
@@ -392,7 +538,7 @@ impl ProjectHostRuntime {
                     &peer_project_agent::matter::ConversationThreadTarget::MainChat,
                 )
                 .is_some();
-        for session in &sessions {
+        for session in sessions {
             if matches!(
                 session.status.as_str(),
                 "queued"
@@ -411,7 +557,7 @@ impl ProjectHostRuntime {
             ) || session.phase == "blocked";
         }
         pending.extend(
-            ApprovalStore::new(&self.data_home)
+            approvals
                 .pending_presence_ids(&workspace, |deadline| {
                     deadline
                         .and_then(parse_iso_ms)
@@ -419,7 +565,7 @@ impl ProjectHostRuntime {
                 })
                 .unwrap_or_default(),
         );
-        let (matters, (running, failed, turn_completion)) = MatterStore::new(&self.data_home)
+        let (matters, (running, failed, turn_completion)) = matter_store
             .read::<_, MatterStoreError>(&workspace, |read| {
                 let Some(read) = read else {
                     return Ok(Default::default());
@@ -485,9 +631,7 @@ impl ProjectHostRuntime {
                 .max_by_key(|(_, at)| *at)
                 .filter(|(id, at)| {
                     (0..TTL_MS).contains(&now.saturating_sub(*at))
-                        && PresenceReads::new(&self.data_home)
-                            .is_read(&workspace, id)
-                            .is_ok_and(|read| !read)
+                        && reads.is_read(&workspace, id).is_ok_and(|read| !read)
                 })
         } else {
             None
@@ -519,7 +663,7 @@ impl ProjectHostRuntime {
                 active_run_count: runs.len() as u64,
                 source_label: None,
                 completion_id: completion.map(|(id, _)| id),
-                updated_at: at,
+                updated_at: at.to_owned(),
                 revision: 0,
             },
         }
@@ -556,8 +700,8 @@ pub(crate) fn snapshot(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     });
     ids.sort();
     ids.dedup();
+    runtime.sync_presence_batch(ids.iter().cloned(), true);
     for id in ids {
-        runtime.sync_presence(&id);
         if let Some(snapshot) = runtime.presence.snapshot_for(&id)
             && query
                 .entity_kind
@@ -679,39 +823,64 @@ mod tests {
         let at = Instant::now();
         let offset = |millis| at + Duration::from_millis(millis);
 
-        presence.apply("bot", Some(observation(PresenceState::Working, 1)));
+        presence.apply("bot", Some(observation(PresenceState::Working, 1)), false);
         assert_eq!(
             presence.notifications(at).0[0].state,
             PresenceState::Working
         );
 
-        presence.apply("bot", Some(observation(PresenceState::Working, 2)));
+        presence.apply("bot", Some(observation(PresenceState::Working, 2)), false);
         let (pending, next) = presence.notifications(offset(20));
         assert!(pending.is_empty());
         assert_eq!(next, Some(offset(250)));
 
-        presence.apply("bot", Some(observation(PresenceState::NeedsYou, 2)));
+        presence.apply("bot", Some(observation(PresenceState::NeedsYou, 2)), false);
         let (urgent, _) = presence.notifications(offset(21));
         assert_eq!(urgent[0].state, PresenceState::NeedsYou);
 
-        presence.apply("bot", Some(observation(PresenceState::Blocked, 2)));
+        presence.apply("bot", Some(observation(PresenceState::Blocked, 2)), false);
         assert_eq!(
             presence.notifications(offset(22)).0[0].state,
             PresenceState::Blocked
         );
 
-        presence.apply("bot", Some(observation(PresenceState::Working, 3)));
+        presence.apply("bot", Some(observation(PresenceState::Working, 3)), false);
         assert!(presence.notifications(offset(271)).0.is_empty());
         let (ordinary, _) = presence.notifications(offset(272));
         assert_eq!(ordinary[0].state, PresenceState::Working);
-        presence.apply("bot", Some(observation(PresenceState::Working, 3)));
+        presence.apply("bot", Some(observation(PresenceState::Working, 3)), false);
         assert!(presence.notifications(offset(600)).0.is_empty());
 
-        presence.apply("bot", None);
+        presence.apply("bot", None, false);
         assert!(presence.snapshot_for("bot").is_none());
         assert_eq!(
             presence.notifications(offset(601)).0[0].state,
             PresenceState::Idle
         );
+    }
+
+    #[test]
+    fn explicit_snapshot_hydration_suppresses_redundant_initial_notifications_but_emits_transitions()
+     {
+        let presence = Presence::new();
+        let at = Instant::now();
+        for i in 0..200 {
+            let mut proj = observation(PresenceState::Idle, 0);
+            proj.snapshot.entity_id = format!("bot-{i}");
+            presence.apply(&format!("bot-{i}"), Some(proj), true);
+        }
+        let (initial, _) = presence.notifications(at);
+        assert!(
+            initial.is_empty(),
+            "hydrating 200 idle bots during presence.snapshot must emit 0 redundant notifications, got {}",
+            initial.len()
+        );
+        let mut working = observation(PresenceState::Working, 1);
+        working.snapshot.entity_id = "bot-42".into();
+        presence.apply("bot-42", Some(working), false);
+        let (changes, _) = presence.notifications(at + Duration::from_millis(300));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].entity_id, "bot-42");
+        assert_eq!(changes[0].state, PresenceState::Working);
     }
 }

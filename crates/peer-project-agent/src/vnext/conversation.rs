@@ -48,34 +48,12 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
             let Some(anchor) = row["inputAnchor"].as_str() else {
                 return Decoded::Unsupported;
             };
-            let mut meta = json!({
+            let meta = json!({
                 "attemptId": row["entityId"],
                 "errorCode": p["causeCode"],
                 "diagnostic": p,
             });
-            if let Some(diag) = row["providerFailure"]["diagnostic"].as_object() {
-                for key in [
-                    "errorCode",
-                    "httpStatus",
-                    "httpDetail",
-                    "providerCode",
-                    "providerParam",
-                    "circuitOpenUntil",
-                    "usageInterruption",
-                    "inputAutoRetryHeld",
-                ] {
-                    if let Some(val) = diag.get(key)
-                        && !val.is_null()
-                    {
-                        meta[key] = val.clone();
-                    }
-                }
-            }
-            let content = row["providerFailure"]["summary"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or_else(|| p["userSafeMessage"].clone());
+            let content = p["userSafeMessage"].clone();
             let turn_id = row["turnId"].as_str().unwrap_or("");
             let card_id = if turn_id.is_empty() {
                 format!(
