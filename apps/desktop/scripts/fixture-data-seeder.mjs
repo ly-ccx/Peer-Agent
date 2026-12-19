@@ -103,7 +103,9 @@ export function createFixtureConversationStore({ storeDir, now = () => new Date(
       id,
       title: typeof options.title === 'string' && options.title.trim() ? options.title.trim() : 'New Conversation',
       mode: typeof options.mode === 'string' && options.mode.trim() ? options.mode.trim() : 'chat',
-      role: typeof options.role === 'string' && options.role.trim() ? options.role.trim() : 'default',
+      ...(typeof options.role === 'string' && options.role.trim() && options.role.trim() !== 'default'
+        ? { role: options.role.trim() }
+        : {}),
       workspaceId: typeof options.workspaceId === 'string' && options.workspaceId.trim() ? options.workspaceId.trim() : null,
       workspacePath: typeof options.workspacePath === 'string' && options.workspacePath.trim() ? options.workspacePath.trim() : null,
       parentConversationId: typeof options.parentConversationId === 'string' && options.parentConversationId.trim()
@@ -123,11 +125,32 @@ export function createFixtureConversationStore({ storeDir, now = () => new Date(
     if (options.delegation && typeof options.delegation === 'object') {
       meta.delegation = options.delegation;
     }
+    if (typeof options.backgroundSnapshotId === 'string' && options.backgroundSnapshotId.trim()) {
+      meta.backgroundSnapshotId = options.backgroundSnapshotId.trim();
+    }
     const index = loadIndex();
     index.set(id, meta);
     saveIndex(index);
     if (!existsSync(messageFile(id))) writeFileSync(messageFile(id), '', 'utf8');
     return { ...meta, messages: [] };
+  }
+
+  function createChildConversation(input = {}) {
+    const parentConversationId = typeof input.parentConversationId === 'string' ? input.parentConversationId.trim() : '';
+    if (!parentConversationId) throw Object.assign(new Error('CHILD_PARENT_MISSING'), { code: 'CHILD_PARENT_MISSING' });
+    const index = loadIndex();
+    const parent = index.get(parentConversationId);
+    if (!parent) throw Object.assign(new Error('CHILD_PARENT_MISSING'), { code: 'CHILD_PARENT_MISSING' });
+    return createConversation({
+      title: typeof input.title === 'string' ? input.title : '',
+      mode: input.mode || 'chat',
+      role: input.role || 'work_session',
+      workspaceId: input.workspaceId ?? parent.workspaceId ?? null,
+      workspacePath: input.workspacePath ?? parent.workspacePath ?? null,
+      parentConversationId,
+      delegation: input.delegation,
+      backgroundSnapshotId: input.backgroundSnapshotId,
+    });
   }
 
   function getPersistedConversationHistory(conversationId) {
@@ -248,6 +271,7 @@ export function createFixtureConversationStore({ storeDir, now = () => new Date(
 
   return {
     createConversation,
+    createChildConversation,
     getConversation,
     getPersistedConversationHistory,
     listConversations,

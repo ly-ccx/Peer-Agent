@@ -319,19 +319,47 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
             Err(e) => Err(e.into()),
         }
     };
-    let shared = sidecar("-wal")? && sidecar("-shm")?;
-    let mut uri = url::Url::from_file_path(path).map_err(|_| Error::Invalid)?;
-    uri.set_query(Some(if shared {
-        "mode=ro&readonly_shm=1"
-    } else {
-        "mode=ro&immutable=1"
-    }));
+    let is_transient = |err: &Error| {
+        matches!(
+            err,
+            Error::Sql(rusqlite::Error::SqliteFailure(inner, _))
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::CannotOpen
+                        | rusqlite::ErrorCode::ReadOnly
+                )
+        )
+    };
     use rusqlite::OpenFlags as Flags;
-    let db = Connection::open_with_flags(
-        uri.as_str(),
-        Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_URI | Flags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    version(&db)
+    let mut attempt = 0;
+    loop {
+        let shared = sidecar("-wal")? && sidecar("-shm")?;
+        let mut uri = url::Url::from_file_path(&path).map_err(|_| Error::Invalid)?;
+        uri.set_query(Some(if shared {
+            "mode=ro&readonly_shm=1"
+        } else {
+            "mode=ro&immutable=1"
+        }));
+        let check = Connection::open_with_flags(
+            uri.as_str(),
+            Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_URI | Flags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(Error::from)
+        .and_then(|db| {
+            db.busy_timeout(std::time::Duration::from_millis(5000))?;
+            version(&db)
+        });
+        match check {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 6 && is_transient(&err) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Local installer attestation. The installer must keep legacy launchers
@@ -739,6 +767,49 @@ mod inspection_tests {
         assert!(guard.inspect()?.unwrap().backup.is_some());
         assert_eq!(c.manifest()?.phase, Phase::Installed);
         assert!(guard.inspect()?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_open_live_survives_wal_teardown_and_checkpoint_races() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().to_path_buf();
+        {
+            let mut k = MatterKernelV10::open_live(&home)?;
+            let w = k.acquire_or_renew_workspace_lease("ws-race", "host-a", None, 100, 15_000)?;
+            k.set_workspace_mode(
+                "ws-race",
+                "host-a",
+                w.generation,
+                100,
+                WorkspaceMode::Active,
+            )?;
+        }
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let home = home.clone();
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for step in 0..25 {
+                    let mut k = MatterKernelV10::open_live(&home)?;
+                    if (tid + step) % 2 == 0
+                        && let Some(state) = k.workspace_writer_state("ws-race")?
+                    {
+                        let _ = k.acquire_or_renew_workspace_lease(
+                            "ws-race",
+                            "host-a",
+                            Some(state.generation),
+                            100 + step,
+                            15_000,
+                        );
+                    }
+                    drop(k);
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
         Ok(())
     }
 }

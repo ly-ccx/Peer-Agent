@@ -225,6 +225,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
 
   await page.locator('.bot-settings-button').click();
   const quiet = page.getByRole('switch', { name: '安静时段', exact: true }); await quiet.waitFor();
+  await until(() => quiet.isEnabled(), Boolean);
   const previous = await quiet.getAttribute('aria-checked'); await quiet.focus(); await quiet.press('Space');
   await until(() => quiet.getAttribute('aria-checked'), value => value !== previous);
   const choose = async (label, name) => { await page.getByRole('button', { name: label, exact: true }).click(); await page.getByRole('option', { name, exact: true }).click(); };

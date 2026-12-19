@@ -3123,6 +3123,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "getrandom 0.3.4",
+ "kqueue",
  "mdns-sd",
  "notify",
  "peer-browser",

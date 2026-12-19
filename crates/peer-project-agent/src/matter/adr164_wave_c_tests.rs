@@ -27,19 +27,24 @@ use crate::vnext::projection::{MatterPresentationInput, build_matter_presentatio
 use peer_protocol::{
     LocalAccessLevel,
     projection::{
-        AttentionFlag, EvidenceCommandOutcome, ExecutionEvidenceFact, MatterPresentationPhase,
-        MatterPresentationTone, PresentationActionKind, ProjectionOutcome, ProjectionStatus,
-        ProjectionValidity, ReadProjectionV1Request,
+        AttentionFlag, ExecutionEvidenceFact, MatterPresentationTone, ProjectionOutcome,
+        ProjectionStatus, ProjectionValidity,
     },
-    verification::{DeliveryValidity, DeterministicGate},
 };
 use peer_runtime::harness::RuntimePermissionTranslator;
-use peer_store::{MAX_MATTER_ARTIFACT_BYTES, PolicyStore, ToolProvenance};
+use peer_store::{MAX_MATTER_ARTIFACT_BYTES, PolicyStore};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 #[cfg(unix)]
-use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
+use peer_protocol::{
+    projection::{
+        EvidenceCommandOutcome, MatterPresentationPhase, PresentationActionKind,
+        ReadProjectionV1Request,
+    },
+    runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind},
+    verification::{DeliveryValidity, DeterministicGate},
+};
 #[cfg(unix)]
 use peer_runtime::{
     CancellationToken,
@@ -54,6 +59,8 @@ use peer_runtime::{
     manifest::RuntimeInstanceStore,
     session_host::{LocalPermissionDecision, PermissionInput},
 };
+#[cfg(unix)]
+use peer_store::ToolProvenance;
 
 fn set_access(home: &Path, scope: &str, level: LocalAccessLevel) {
     let policy = PolicyStore::new(home);

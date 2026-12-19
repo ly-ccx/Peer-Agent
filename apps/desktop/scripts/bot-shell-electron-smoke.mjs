@@ -57,6 +57,7 @@ import { launchElectronTest } from './electron-test-launch.mjs';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
+import { migrateBotShellHomeV10 } from './bot-logical-history.mjs';
 import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import { seedNativeLlmProviders } from './seed-native-llm-provider.mjs';
 
@@ -361,9 +362,12 @@ assert.equal(isolatedMain.split(throttleSeam).length, 2, 'exact main window webP
 isolatedMain = isolatedMain.replace(throttleSeam,
   `${throttleSeam}\n      backgroundThrottling: false,${offscreen ? '\n      offscreen: true,' : ''}`);
 if (botModelFixtures.length) {
-  const catalogueSeam = 'listModels: () => llmConfigStore.listProviders(),';
-  assert.equal(isolatedMain.split(catalogueSeam).length, 2, 'exact production catalogue assembly seam required');
-  isolatedMain = isolatedMain.replace(catalogueSeam, 'listModels: () => globalThis.rcBotModelFixtures,');
+  // ADR 165 Wave 3B retired JS llmConfigStore; Rust Core now serves the seeded
+  // native provider catalogue directly via classicCoreBridge.
+  const catalogueWarmSeam = 'await classicCoreBridge.warmLlmProvidersCache().catch(() => {});';
+  assert.equal(isolatedMain.split(catalogueWarmSeam).length, 2, 'exact production native catalogue warm seam required');
+  const projectAgentSeam = '...registerDesktopProjectAgent({';
+  assert.equal(isolatedMain.split(projectAgentSeam).length, 2, 'exact production project agent assembly seam required');
 }
 writeFileSync(main, isolatedMain);
 // Observe production pagination without changing its results or admitting a new IPC.
@@ -417,7 +421,7 @@ if (args.includes('--streaming')) {
     if (payload.text === 'RC_DETAIL_FAIL_ANSWER' && !globalThis.rcDetailFailedOnce) { globalThis.rcDetailFailedOnce = true; return {ok:false,code:'CONTROLLED_SUBMIT_FAILURE'}; }`);
 }
 if (args.includes('--effort-stability') || workSurfaces) {
-  const fsImport = 'import { existsSync, readFileSync, statSync } from \'node:fs\';';
+  const fsImport = 'import { existsSync, statSync } from \'node:fs\';';
   assert.equal(observedService.split(fsImport).length, 2, 'exact production fs import required');
   observedService = observedService.replace(fsImport,
     "import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';");
@@ -523,7 +527,6 @@ dialog.showSaveDialog = async (...args) => {
   return { canceled: false, filePath: ${JSON.stringify(diagnosticsFile)} };
 };
 ` : ''}
-globalThis.rcBotModelFixtures=${JSON.stringify(botModelFixtures)};
 const observations={reads:[],list:[],search:[],turns:[]};
 const publishObservations=()=>{
   const file=${JSON.stringify(observedFile)};
@@ -594,6 +597,11 @@ app.whenReady().then(()=>{
 const taskSurfaces = l1Smoke ? false : l2Shard ? mode.suites.includes('task-surfaces') : workSurfaces;
 const taskFixture = taskSurfaces && seedTaskWorkspace(home, fixture.bots[0]);
 const accessChild = taskSurfaces && seedAccessChild(home, fixture.bots);
+// Focused live-turn scenarios have no literal legacy `rc-message-*` ID checks
+// and exercise real v10 Core writes/queues/delegation directly on seeded Bots.
+if (focusedInterruptedQueue || longHistoryRender || chatDetailsOnly || focusedStreaming || focusedNativeWork) {
+  migrateBotShellHomeV10(home);
+}
 
 const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DATA_DIR: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
   PEER_CORE_ENGINE: 'rust', PEER_CORE_CLASSIC: '1', PEER_CORE_DAEMON: '0',
@@ -734,24 +742,44 @@ function warnPerfAdvisory(name, measurement) {
 // Historical JSONL fixture rows are read-only. All new sends and quote writes
 // must target a real registration and its single v10 logical conversation.
 let liveBot;
-async function openLiveBot() {
-  if (liveBot) {
-    await selectBotByName(page, 'Wave Five');
-    return liveBot;
+const liveBots = new Map();
+async function openLiveBot(name = 'Wave Five', { withReadme = false } = {}) {
+  const existing = liveBots.get(name);
+  if (existing) {
+    if (withReadme && existing.path) {
+      writeFileSync(path.join(existing.path, 'README.md'), `RC synthetic live bot ${name}. Marker RC_FIXTURE_OK.\n`);
+    }
+    await selectBotByName(page, name);
+    return existing;
   }
-  const streamBot = await page.evaluate(() => window.peerAgent.projectAgentCreate({ kind: 'managed', name: 'Wave Five' }));
+  const streamBot = await page.evaluate(botName => window.peerAgent.projectAgentCreate({ kind: 'managed', name: botName }), name);
   assert.ok(streamBot.ok, JSON.stringify(streamBot));
-  await selectBotByName(page, 'Wave Five');
+  if (withReadme && streamBot.path) {
+    writeFileSync(path.join(streamBot.path, 'README.md'), `RC synthetic live bot ${name}. Marker RC_FIXTURE_OK.\n`);
+  }
+  await selectBotByName(page, name);
   const composer = page.locator('.bot-composer textarea');
   await composer.waitFor();
-  const selected = await page.evaluate(async workspaceId => {
+  const { bot, selected } = await page.evaluate(async workspaceId => {
     const { items } = await window.peerAgent.projectAgentList();
     const bot = items.find(row => row.workspaceId === workspaceId);
-    return window.peerAgent.projectAgentSetConversationRuntime({workspaceId, conversationId:bot.logicalConversationId, runtimeBinding:{kind:'peer',instanceId:'peer-builtin'}});
+    const selected = await window.peerAgent.projectAgentSetConversationRuntime({
+      workspaceId,
+      conversationId: bot.logicalConversationId,
+      runtimeBinding: { kind: 'peer', instanceId: 'peer-builtin' },
+    });
+    return { bot, selected };
   }, streamBot.workspaceId);
   assert.ok(selected.ok, JSON.stringify(selected));
-  liveBot = streamBot;
-  return streamBot;
+  const created = {
+    ...streamBot,
+    name,
+    conversationId: streamBot.profile?.agentConversationId ?? streamBot.workspaceId,
+    logicalConversationId: bot?.logicalConversationId ?? null,
+  };
+  liveBots.set(name, created);
+  if (name === 'Wave Five') liveBot = created;
+  return created;
 }
 
 let ranFullSuites = false;
@@ -954,20 +982,22 @@ const fullSuites = [
     await selectBotByName(page, 'project-000');
     await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId, openLiveBot });
     if (args.includes('--streaming')) {
+      const streamBot = await openLiveBot();
       await checkNativeBotStreaming({ page, model, until, report, captureDirectory: root });
-      await checkNativeBotRetry({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
-      await checkNativeBotStop({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
+      await checkNativeBotRetry({ page, model, until, report, bot: streamBot, botName: streamBot.name, home, captureDirectory: root });
+      await checkNativeBotStop({ page, model, until, report, bot: streamBot, botName: streamBot.name, home, captureDirectory: root });
     }
   }},
   { id: 'native-work-panel', enabled: workSurfaces, run: async () => {
-    await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
+    const workBot = await openLiveBot('Wave Five Work', { withReadme: true });
+    await checkNativeBotWork({ page, model, until, report, bot: workBot, botName: workBot.name, home, captureDirectory: root });
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
     report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
   }},
   { id: 'task-surfaces', enabled: workSurfaces, run: async () => {
     if (l2Shard) await selectBotByName(page, 'project-000');
     await checkBotWindowMaterial({ page, until, report, captureDirectory: root });
-    await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
+    await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand, openLiveBot });
     await checkBotTaskWorkspace({ page, until, report, captureDirectory: root, taskFixture,
       bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
     await checkBotTaskDetails({ page, until, report, captureDirectory: root, commandFile: workCommand, readTurns: () => readObserved('turns').length });
@@ -984,7 +1014,7 @@ const fullSuites = [
   }},
   { id: 'history-motion', enabled: workSurfaces, run: async () => {
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
-      fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
+      fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home, openLiveBot });
   }},
   { id: 'shell-settings', run: async () => {
     if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
@@ -1044,7 +1074,7 @@ const fullSuites = [
     if (await search.isVisible()) {
       await search.fill('');
     }
-    const expectedBots = fixture.scale.bots + Number(Boolean(liveBot));
+    const expectedBots = fixture.scale.bots + liveBots.size;
     await until(() => page.locator('.bot-row').count(), count => count === expectedBots);
     assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, expectedBots + 1);
     report.checks.push('bot shell returns with all persisted identities');
@@ -1055,10 +1085,10 @@ const fullSuites = [
     await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
   }},
   { id: 'attention', enabled: workSurfaces, run: async () => {
-    await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+    await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots, openLiveBot });
   }},
   { id: 'diagnostics', enabled: args.includes('--diagnostics'), run: async () => {
-    await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
+    await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, liveBot, artifactDirectory });
   }},
 ];
 
@@ -1175,7 +1205,7 @@ try {
   // Keep action snapshots for diagnostics without recording a continuous
   // screencast during UI latency measurements. Checks take their own screenshots.
   await app.context().tracing.start({ snapshots: true }); tracing = true;
-  for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
+  for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => { logs.push(String(data)); });
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 120000);
   report.nativeDisplay = await until(() => readObserved('nativeDisplay'), Boolean);
   report.oversizedCiWindow = oversizedCiWindow;
@@ -1370,16 +1400,16 @@ try {
   } else if (args.includes('--reply-receipt-only')) {
     await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
   } else if (focusedAttention) {
-    await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+    await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots, openLiveBot });
   } else if (focusedCancellation) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('#bot-msg-rc-message-9999').waitFor();
-    await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
+    await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand, openLiveBot });
   } else if (historyMotionOnly) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
-      fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
+      fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home, openLiveBot });
   } else if (focusedReplyQuote) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId, openLiveBot });
@@ -1429,7 +1459,7 @@ try {
   // Legacy focused calls historically ran these optional follow-up checks too.
   if (mode.kind === 'legacy' && !ranFullSuites) {
     if (args.includes('--work-surfaces')) await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
-    if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+    if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && !args.includes('--agent-activity-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots, openLiveBot });
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   if (inspectNativeWindow) {

@@ -282,6 +282,18 @@ impl RoutineTransaction<'_> {
         read_one(self.connection, "SELECT data FROM run WHERE id=?1", [id])
     }
 
+    pub fn run_legacy(&self, id: &str) -> Result<Option<Value>> {
+        self.connection
+            .query_row("SELECT legacy FROM run WHERE id=?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map_err(store_error)?
+            .flatten()
+            .map(decode)
+            .transpose()
+    }
+
     pub fn run_by_key(&self, key: &str) -> Result<Option<RoutineRun>> {
         read_one(
             self.connection,

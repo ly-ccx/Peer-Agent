@@ -825,7 +825,9 @@ impl InputQueue {
         let Some(profile) = crate::profile::BotProfileStore::new(home).read_strict(w)? else {
             return Ok(None);
         };
-        let bot = profile.registration_id.as_deref().ok_or_else(unavailable)?;
+        let Some(bot) = profile.registration_id.as_deref() else {
+            return Ok(None);
+        };
         let k =
             peer_store::matter::v10::MatterKernelV10::open_live(home).map_err(|_| unavailable())?;
         let l = k

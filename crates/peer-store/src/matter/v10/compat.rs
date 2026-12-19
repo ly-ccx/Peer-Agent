@@ -85,7 +85,19 @@ impl MatterStore {
         scope: &str,
         query: impl FnOnce(Option<&MatterRead<'_>>) -> std::result::Result<T, X>,
     ) -> std::result::Result<T, X> {
-        k.admit(self.bot(scope)?.as_deref())?;
+        let bot = match self.registration {
+            Some(lookup) => match lookup(self.home()?, scope) {
+                Some(id) => Some(id),
+                None => {
+                    let tx = k.db.transaction().map_err(E::from)?;
+                    erasure::check_pending(&tx)?;
+                    drop(tx);
+                    return query(None);
+                }
+            },
+            None => None,
+        };
+        k.admit(bot.as_deref())?;
         let tx = k.db.transaction().map_err(E::from)?;
         erasure::check_pending(&tx)?;
         query(Some(&MatterRead {

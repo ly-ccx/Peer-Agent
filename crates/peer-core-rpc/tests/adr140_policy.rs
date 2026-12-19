@@ -594,7 +594,10 @@ async fn adr140_g02_inflight_curator_cannot_commit_and_blocked_sources_do_not_ba
             .record_task_events(&ws, &queued, &now_iso())
             .is_none()
     );
-    let response = start_mock_server(vec![Box::new(|_| sse_text("Reply to the user normally."))]);
+    let response = start_mock_server(vec![
+        Box::new(|_| sse_text("Reply to the user normally.")),
+        Box::new(|_| sse_text("Blocked event wake acknowledged.")),
+    ]);
     f.drive(&new_host, &mock_model(&response.endpoint), false)
         .await;
     assert_eq!(

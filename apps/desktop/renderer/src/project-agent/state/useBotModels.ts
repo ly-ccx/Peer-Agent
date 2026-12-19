@@ -64,6 +64,13 @@ export function useBotModels(workspaceId: string | null, profile: BotProfile | n
       window.removeEventListener('focus', focused);
     };
   }, [workspaceId, slot, generation]);
+  const profilePolicyKey = botModelPolicyKey(profile?.modelPolicy);
+  const currentPolicyKey = current?.profile ? botModelPolicyKey(current.profile.modelPolicy) : null;
+  useEffect(() => {
+    if (!workspaceId || busy || !currentPolicyKey || profilePolicyKey === currentPolicyKey) return;
+    readBotDetails.invalidate(workspaceId);
+    void stateRef.current?.refresh();
+  }, [workspaceId, busy, profilePolicyKey, currentPolicyKey]);
   useEffect(() => {
     if (!workspaceId || !current?.profile) return;
     const draft = pendingPolicies.get(workspaceId);

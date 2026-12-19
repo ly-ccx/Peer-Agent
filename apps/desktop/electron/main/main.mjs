@@ -683,12 +683,13 @@ async function startPeerCoreBridge() {
     if (warmedSession && typeof warmedSession === 'object') cachedSession = warmedSession;
     setDockIcon(classicCoreBridge.getSettingsSyncMirror().appearance);
     await classicCoreBridge.setLocalAccessLevel(resolveLocalAccessLevel(classicCoreBridge.getCachedSettings()?.localAccessLevel));
-    await syncProjectBotHostConfig(true);
+    const botHostStatus = await syncProjectBotHostConfig(true);
     await classicCoreBridge.warmLlmProvidersCache().catch(() => {});
     void classicCoreBridge.warmConversationMetaCache();
     void projectAgentDirectory?.refreshBotCache?.();
     if (isPackaged && hasSingleInstanceLock) void classicCoreBridge.attestAutomationCutover({ source: 'desktop' }).catch(() => {});
-    console.info(`[peer-core] ready (transport=${client.status().transport}, pid=${initialized.pid}, version=${initialized.server?.version ?? 'unknown'})`);
+    const botSummary = botHostStatus?.enabled === true ? `active(owned=${botHostStatus.ownedWorkspaces?.length ?? 0})` : 'dormant';
+    console.info(`[peer-core] bridge ready (transport=${client.status().transport}, pid=${initialized.pid}, version=${initialized.server?.version ?? 'unknown'}, botHost=${botSummary})`);
     return {
       name: 'peer-core-bridge',
       dispose: async () => {

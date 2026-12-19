@@ -229,6 +229,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await archive.locator(`[data-session-id=${JSON.stringify(initial.sessions[0].sessionId)}]`).waitFor({ state: 'attached' });
   await archive.locator(':scope > summary').click();
   await closeCompactWorkPanel(page);
+  await openReplyDetails(page, reply);
   change([]);
   await until(() => work.getAttribute('data-status'), value => value === 'unavailable');
   assert.match(await work.innerText(), /状态暂不可用/);

@@ -38,6 +38,9 @@ uuid = { version = "=1.18.1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 socket2 = "0.6"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue = "1.2"
+
 [dev-dependencies]
 peer-store = { path = "../peer-store", features = ["test-fixtures"] }
 peer-runtime = { path = "../peer-runtime", features = ["test-fixtures"] }

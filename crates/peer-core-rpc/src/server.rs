@@ -899,6 +899,7 @@ impl CoreEngine {
             *runtime = Arc::downgrade(&project_host);
         }
         project_host.watch_published_interaction_models();
+        project_host.watch_memory_policy_files(shutdown.clone());
         project_host.start_presence();
         let routine_wake = Arc::new(Notify::new());
         if let Some(clock) = config.routine_clock.clone() {

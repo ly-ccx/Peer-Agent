@@ -1219,7 +1219,18 @@ export function BotListShell({
                   matterDetailFull={matterHosted && full}
                   coverWorkPanel={currentDrawerMemory.open && (!inspect || !!resourceDetailsVisible)}
                   onRevealWorkPanel={() => {
-                    if (currentDrawerMemory.open && !inspect) setDrawerMemory(closeDrawer);
+                    if (!currentDrawerMemory.open) return;
+                    if (inspect) {
+                      if (resourceDetailsVisible) {
+                        actions?.close();
+                        actions?.clearDetail();
+                        revealPrimary?.();
+                        setInspect(null);
+                        setDrawerMemory(closeDrawer);
+                      }
+                    } else {
+                      setDrawerMemory(closeDrawer);
+                    }
                   }}
                   onCloseMatterPane={split && !splitRun ? closeMatterPanel : undefined}
                   workPanelTarget={workPanelTarget}

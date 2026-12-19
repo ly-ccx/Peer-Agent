@@ -177,8 +177,22 @@ pub mod mac {
 
     #[test]
     fn live_image_tracks_move_and_refuses_untrusted_siblings() {
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Stdio;
+
+        const HOLD_ENV: &str = "PEER_TEST_SIBLING_HOLD";
+        const READY_MARKER: &str = "PEER_SIBLING_READY";
+        if std::env::var_os(HOLD_ENV).is_some() {
+            println!("{READY_MARKER}");
+            let _ = std::io::stdout().flush();
+            let mut buf = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut buf);
+            return;
+        }
+
         let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let old = root.join("old/Peer Agent.app");
         let moved = root.join("moved/Renamed App.app");
@@ -186,8 +200,14 @@ pub mod mac {
         let native = old.join(suffix);
         fs::create_dir_all(native.parent().unwrap()).unwrap();
         fs::create_dir_all(moved.parent().unwrap()).unwrap();
-        fs::copy("/bin/sleep", &native).unwrap();
-        // A relocated Apple platform binary can be terminated before lsof sees it.
+        fs::set_permissions(native.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(moved.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Copy our own native test executable (plain arm64/x86_64) instead of an
+        // Apple platform arm64e binary like `/bin/sleep`, which AMFI on macOS 15
+        // terminates with SIGKILL once re-signed ad-hoc.
+        let current_exe = std::env::current_exe().unwrap();
+        fs::copy(&current_exe, &native).unwrap();
+        fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             Command::new("/usr/bin/codesign")
                 .args(["--force", "--sign", "-"])
@@ -196,11 +216,39 @@ pub mod mac {
                 .unwrap()
                 .success()
         );
-        let mut process = Command::new(&native).arg("10").spawn().unwrap();
+        let mut process = Command::new(&native)
+            .args([
+                "--exact",
+                "credentials::sibling::mac::live_image_tracks_move_and_refuses_untrusted_siblings",
+                "--nocapture",
+            ])
+            .env(HOLD_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = process.stdin.take().unwrap();
+        let stdout = process.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut ready = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line.trim() == READY_MARKER {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(
+            ready,
+            "relocated helper child exited before signaling ready"
+        );
         let first = image(process.id(), suffix);
         fs::rename(&old, &moved).unwrap();
         fs::remove_dir(root.join("old")).unwrap();
         let second = image(process.id(), suffix);
+        drop(stdin);
         let _ = process.kill();
         process.wait().unwrap();
         assert_eq!(first.unwrap(), native);
@@ -208,6 +256,7 @@ pub mod mac {
         assert_eq!(current, moved.join(suffix));
         let helper = current.with_file_name("peer-credential-helper");
         fs::copy(&current, &helper).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
         regular(&helper).unwrap();
         assert_eq!(verify(&helper), Err(Denied)); // wrong signing identity
         fs::write(&helper, b"tampered").unwrap();

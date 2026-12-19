@@ -468,6 +468,10 @@ impl RoutineService {
         })
     }
 
+    pub fn run_legacy(&self, id: &str) -> Result<Option<Value>> {
+        Ok(self.store.read(|tx| tx.run_legacy(id))?.flatten())
+    }
+
     pub fn request_cancel(&self, request: &Value) -> Result<Value> {
         let id = string(request, "runId")?;
         let operation = Operation::new("cancel", id, string(request, "operationId")?, request)?;

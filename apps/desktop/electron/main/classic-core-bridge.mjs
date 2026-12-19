@@ -2912,10 +2912,10 @@ export function createClassicCoreBridge({
     getCachedConversationMeta,
     warmConversationMetaCache,
     chatStartTask: async (params = {}, webContents = null) => {
-      const payload = params && typeof params === 'object' ? params : {};
+      const { text, ...rest } = params && typeof params === 'object' ? params : {};
       const result = await requireClient().request('classic.chat.start_task', {
-        ...payload,
-        prompt: typeof payload.prompt === 'string' ? payload.prompt : String(payload.text ?? ''),
+        ...rest,
+        prompt: typeof rest.prompt === 'string' ? rest.prompt : String(text ?? ''),
       });
       if (result?.streamId && result?.conversationId && !activeStreams.has(result.streamId)) {
         let resolveOutcome;

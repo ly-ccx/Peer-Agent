@@ -1,5 +1,5 @@
 import { openWorkPanel, recordPanelMotion } from './bot-work-panel-checks.mjs';
-import { openReplyDetails, closeReplyDetails, scrollToBotMessage } from './bot-reply-details-checks.mjs';
+import { openReplyDetails, closeReplyDetails, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
@@ -88,7 +88,7 @@ async function historyFixture(page, workspaceId) {
   };
 }
 
-export async function checkBotHistoryMotion({ page, until, report, captureDirectory, commandFile, fixtureRows, workspaceId, home }) {
+export async function checkBotHistoryMotion({ page, until, report, captureDirectory, commandFile, fixtureRows, workspaceId, home, openLiveBot }) {
   const checks = report.historyMotion = [];
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   if (await page.locator(BOT_DETAIL_SURFACE).count()) await page.locator(BOT_DETAIL_CLOSE).click();
@@ -219,26 +219,38 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   checks.push('work panel translates and fades with the scoped scrim, with real intermediate frames and interruptible reversal; task disclosure has intermediate height, SVG and closed Tab behavior; reduced motion switches directly');
   await closeReplyDetails(page);
 
+  // ADR 163/164 history continuation writes to a registered v10 Bot workspace.
+  const targetBot = openLiveBot ? await openLiveBot('Wave Five') : null;
+  const targetWorkspaceId = targetBot?.workspaceId ?? workspaceId;
+  const targetName = targetBot?.name ?? 'project-000';
   await openHistory(); await search.fill('引用'); await sheet.locator('.bot-history-row').click();
   await until(() => sheet.locator('.bot-history-line').count(), count => count === 2);
   const picker = sheet.getByRole('button', { name: '选择机器人', exact: true });
-  await picker.click(); await page.getByRole('option', { name: 'project-000', exact: true }).click();
+  await picker.click(); await page.getByRole('option', { name: targetName, exact: true }).click();
   const historyId = fixtureRows[0].id;
-  const inputFile = path.join(home, 'project-runtime', workspaceId, 'input-queue.jsonl');
-  const readInputs = () => existsSync(inputFile)
-    ? readFileSync(inputFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
-  const beforeInputs = readInputs().filter(input => input.historyRef === historyId).length;
+  const beforeCount = await page.evaluate(async ({ targetWorkspaceId, historyId }) => {
+    const pageData = await window.peerAgent.projectAgentReadConversation({ workspaceId: targetWorkspaceId, latest: true });
+    return (pageData.messages ?? []).filter(message => message.kind === 'user_input' && message.historyRef === historyId).length;
+  }, { targetWorkspaceId, historyId });
   const original = await page.evaluate(id => window.peerAgent.conversationsGet({ id, full: true }), historyId);
   await sheet.getByRole('button', { name: '交给这个机器人继续', exact: true }).click();
   await until(async () => ({ confirmation: await sheet.locator('.bot-history-confirm').count(), shown: await sheet.count() }), state => state.confirmation === 1 || state.shown === 0);
   if (await sheet.count()) await sheet.getByRole('button', { name: '仍然继续', exact: true }).click();
   await sheet.waitFor({ state: 'detached' });
-  const inputs = await until(() => readInputs().filter(input => input.historyRef === historyId), rows => rows.length === beforeInputs + 1);
-  const input = inputs.at(-1); assert.equal(input.workspaceId, workspaceId); assert.ok(input.historySnapshotId);
-  await until(() => page.evaluate(workspaceId => window.peerAgent.projectAgentReadConversation({ workspaceId, latest: true }), workspaceId), result => result.messages.some(message => message.id === `input-${input.inputId}`));
+  const persisted = await until(
+    () => page.evaluate(async ({ targetWorkspaceId, historyId }) => {
+      const pageData = await window.peerAgent.projectAgentReadConversation({ workspaceId: targetWorkspaceId, latest: true });
+      return (pageData.messages ?? []).filter(message => message.kind === 'user_input' && message.historyRef === historyId);
+    }, { targetWorkspaceId, historyId }),
+    rows => rows.length === beforeCount + 1,
+  );
+  const continued = persisted.at(-1);
+  assert.equal(continued.historyRef, historyId);
+  assert.ok(continued.historySnapshotId);
   const retained = await page.evaluate(id => window.peerAgent.conversationsGet({ id, full: true }), historyId);
   assert.deepEqual(retained.window, original.window);
   assert.equal(retained.meta.contentRevision, original.meta.contentRevision);
+  if (targetBot) await selectBotByName(page, 'project-000');
   checks.push('preview bot picker uses SVG and the existing continuation IPC persists a canonical historical input in the selected bot; background confirmation remains governed');
   report.historyRegression = { grouping: true, search: true, preview: true, keyboard: true,
     errorRecovery: true, continuation: true, animations: true, reducedMotion: true };
