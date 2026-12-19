@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><title>Peer local dashboard</title>
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'nonce-CSP_NONCE'; style-src 'nonce-CSP_NONCE'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+  />
+  <style nonce="CSP_NONCE">
+    :root {
+      color-scheme: THEME;
+      font: 16px system-ui;
+      background: light-dark(#fafafb, #19191c);
+      color: light-dark(#1a1b1e, #f2f3f5);
+    }
+    body {
+      padding: 30px;
+    }
+    section {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    button {
+      color: inherit;
+      background: none;
+      border: 1px solid currentColor;
+      padding: 10px;
+      border-radius: 12px;
+    }
+    svg {
+      width: 100%;
+      height: 310px;
+    }
+    h1 {
+      font-size: 34px;
+    }
+    td {
+      padding: 10px 0;
+    }
+    table {
+      width: 100%;
+    }
+    td:last-child {
+      text-align: right;
+    }
+  </style>
+  <section>
+    <b>Peer Offline Canvas / SVG</b><button id="toggle">Toggle dataset</button>
+  </section>
+  <h1 id="metric">Turns</h1>
+  <svg viewBox="0 0 800 260"></svg>
+  <table>
+    <tr>
+      <td>Window</td>
+      <td>Last 14 days</td>
+    </tr>
+    <tr>
+      <td>Source</td>
+      <td>Isolated offline HTML</td>
+    </tr>
+  </table>
+  <script nonce="CSP_NONCE">
+    const report = (kind) => window.nsh.postMessage(JSON.stringify({ kind }));
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (event.target.closest("a[download]")) {
+          event.preventDefault();
+          if (event.defaultPrevented) report("downloadDenied");
+        }
+      },
+      true,
+    );
+    const render = () => {
+      let data = [31, 43, 22, 72, 61, 84, 39, 49, 88, 51, 57, 74, 102, 87];
+      if (metric.textContent === "Deliverables") data.reverse();
+      document.querySelector("svg").innerHTML = data
+        .map(
+          (v, i) =>
+            `<rect x="${i * 57}" y="${225 - v * 2}" width="38" height="${2 * v}" fill="#3e7a6b" rx="6"/><text x="${i * 57}" y="250" fill="currentColor">${i + 1}</text>`,
+        )
+        .join("");
+    };
+    toggle.onclick = () => {
+      metric.textContent =
+        metric.textContent === "Deliverables" ? "Turns" : "Deliverables";
+      render();
+      report("toggle");
+    };
+    render();
+    report("ready");
+  </script>
+</html>

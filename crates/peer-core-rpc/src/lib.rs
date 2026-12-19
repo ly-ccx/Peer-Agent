@@ -64,9 +64,12 @@ pub use daemon::{
     daemon_descriptor_path, read_daemon_descriptor, resolve_daemon_endpoint, serve_daemon,
 };
 pub use local_client::{
-    ConnectionState, DefaultReverseHostHandler, FilteredEventReceiver, HostNotificationEvent,
-    LocalCoreClient, LocalCoreClientConfig, LocalCoreError, LocalCoreEvent, OAuthPromptEvent,
-    ReverseHostFuture, ReverseHostHandler, TransportMode,
+    BundleFingerprint, BundleRebindOutcome, ConnectionState, DefaultReverseHostHandler,
+    DesktopExternalCapabilities, FileFingerprint, FilteredEventReceiver,
+    HostCapabilityExecuteRequest, HostCapabilityExecuteResult, HostLeaseEvent,
+    HostNotificationEvent, LocalCoreClient, LocalCoreClientConfig, LocalCoreError, LocalCoreEvent,
+    OAuthPromptEvent, ReverseHostFuture, ReverseHostHandler, TransportMode, VerifiedBundleRecord,
+    is_priority_control_method,
 };
 pub use project_matter::request_local_project_matter;
 pub use protocol::{

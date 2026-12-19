@@ -42,6 +42,102 @@ pub struct BundlePaths {
     pub info_plist: PathBuf,
 }
 
+/// Filesystem identity fingerprint `(dev, ino, ctime_ns)` for a single bundle binary,
+/// matching `apps/desktop/electron/main/signed-bundle.cjs:56-61`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_ns: i128,
+}
+
+/// Cached O(1) stat fingerprint across the three P01 bundle binaries
+/// (`Contents/MacOS/<host>`, `Contents/Resources/bin/peer-native`, and
+/// `Contents/Resources/bin/peer-credential-helper`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleFingerprint {
+    pub executable: FileFingerprint,
+    pub native: FileFingerprint,
+    pub helper: FileFingerprint,
+}
+
+/// Verified macOS `.app` bundle identity together with its verified CDHashes
+/// and filesystem fingerprint for runtime relocation/rename detection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedBundleRecord {
+    pub identity: BundleIdentity,
+    pub host_cdhash: Option<String>,
+    pub helper_cdhash: Option<String>,
+    pub fingerprint: BundleFingerprint,
+}
+
+/// Outcome returned by [`super::LocalCoreClient::verify_or_rebind_bundle`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BundleRebindOutcome {
+    /// Process is not running inside a signed macOS `.app` bundle (dev/CLI/non-macOS).
+    NotBundled,
+    /// Cached `(dev, ino, ctime_ns)` fingerprint matched via O(1) `lstat`; no rebind needed.
+    Unchanged { executable: PathBuf },
+    /// Runtime `.app` move/rename detected, new location strictly re-verified with matching
+    /// CDHashes, and `core.rebindBundle` succeeded.
+    Rebound {
+        previous_executable: PathBuf,
+        identity: BundleIdentity,
+    },
+}
+
+/// Computes the `(dev, ino, ctime_ns)` filesystem fingerprint of a regular executable
+/// after verifying non-symlink/ownership/permission invariants.
+pub fn compute_file_fingerprint(path: &Path) -> Result<FileFingerprint, LocalCoreError> {
+    check_regular_executable(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        binding_invalid(format!(
+            "cannot stat bundle binary {}: {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns =
+            i128::from(meta.ctime()).saturating_mul(1_000_000_000) + i128::from(meta.ctime_nsec());
+        Ok(FileFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime_ns,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX))
+            .unwrap_or(0);
+        Ok(FileFingerprint {
+            dev: 0,
+            ino: meta.len(),
+            ctime_ns: modified_ns,
+        })
+    }
+}
+
+/// Computes the combined `(dev, ino, ctime_ns)` fingerprint for `executable`,
+/// `resources/bin/peer-native`, and `resources/bin/peer-credential-helper`.
+pub fn compute_bundle_fingerprint(
+    identity: &BundleIdentity,
+) -> Result<BundleFingerprint, LocalCoreError> {
+    let bin_dir = identity.resources.join("bin");
+    let native = bin_dir.join(NATIVE_BINARY_IDENTIFIER);
+    let helper = bin_dir.join(HELPER_BINARY_IDENTIFIER);
+    Ok(BundleFingerprint {
+        executable: compute_file_fingerprint(&identity.executable)?,
+        native: compute_file_fingerprint(&native)?,
+        helper: compute_file_fingerprint(&helper)?,
+    })
+}
+
 /// Structured fields parsed from `codesign -dv --verbose=4`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedCodesignInfo {
@@ -308,6 +404,44 @@ pub fn check_regular_executable(path: &Path) -> Result<(), LocalCoreError> {
     Ok(())
 }
 
+/// Collects, strictly verifies, and fingerprints the macOS P01 bundle for the
+/// current process executable, returning a [`VerifiedBundleRecord`] suitable for
+/// runtime `.app` relocation/rename detection.
+pub fn collect_current_bundle_verified(
+    expected_team_ou: &str,
+    expected_version: Option<&str>,
+) -> Result<Option<VerifiedBundleRecord>, LocalCoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        let current_exe = std::env::current_exe().map_err(|err| {
+            binding_invalid(format!("cannot determine current executable path: {err}"))
+        })?;
+        if validate_bundle_layout_paths(&current_exe)?.is_none() {
+            return Ok(None);
+        }
+        let live_exe = mac::resolve_live_host_executable(&current_exe)?;
+        let Some((identity, host_cdhash, helper_cdhash)) =
+            mac::verify_bundle_at_executable(&live_exe, expected_team_ou, expected_version)?
+        else {
+            return Ok(None);
+        };
+        verify_loaded_process_cdhash(std::process::id(), &host_cdhash)?;
+        let fingerprint = compute_bundle_fingerprint(&identity)?;
+        Ok(Some(VerifiedBundleRecord {
+            identity,
+            host_cdhash: Some(host_cdhash),
+            helper_cdhash: Some(helper_cdhash),
+            fingerprint,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (expected_team_ou, expected_version);
+        Ok(None)
+    }
+}
+
 /// Collects and strictly verifies the macOS P01 [`BundleIdentity`] for the
 /// current process executable.
 ///
@@ -321,29 +455,10 @@ pub fn collect_current_bundle_identity(
     expected_team_ou: &str,
     expected_version: Option<&str>,
 ) -> Result<Option<BundleIdentity>, LocalCoreError> {
-    #[cfg(target_os = "macos")]
-    {
-        let current_exe = std::env::current_exe().map_err(|err| {
-            binding_invalid(format!("cannot determine current executable path: {err}"))
-        })?;
-        if validate_bundle_layout_paths(&current_exe)?.is_none() {
-            return Ok(None);
-        }
-        let live_exe = mac::resolve_live_host_executable(&current_exe)?;
-        let Some((identity, host_cdhash)) =
-            mac::verify_bundle_at_executable(&live_exe, expected_team_ou, expected_version)?
-        else {
-            return Ok(None);
-        };
-        verify_loaded_process_cdhash(std::process::id(), &host_cdhash)?;
-        Ok(Some(identity))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (expected_team_ou, expected_version);
-        Ok(None)
-    }
+    Ok(
+        collect_current_bundle_verified(expected_team_ou, expected_version)?
+            .map(|record| record.identity),
+    )
 }
 
 /// Collects and verifies the P01 [`BundleIdentity`] for an explicit executable path.
@@ -356,7 +471,7 @@ pub fn collect_bundle_identity_for_executable(
 ) -> Result<Option<BundleIdentity>, LocalCoreError> {
     #[cfg(target_os = "macos")]
     {
-        let Some((identity, _host_cdhash)) =
+        let Some((identity, _host_cdhash, _helper_cdhash)) =
             mac::verify_bundle_at_executable(executable, expected_team_ou, expected_version)?
         else {
             return Ok(None);
@@ -512,7 +627,7 @@ mod mac {
         executable: &Path,
         expected_team_ou: &str,
         expected_version: Option<&str>,
-    ) -> Result<Option<(BundleIdentity, String)>, LocalCoreError> {
+    ) -> Result<Option<(BundleIdentity, String, String)>, LocalCoreError> {
         let Some(paths) = validate_bundle_layout_paths(executable)? else {
             return Ok(None);
         };
@@ -556,7 +671,7 @@ mod mac {
             inspect_signed_binary(&paths.executable, expected_team_ou, HOST_BUNDLE_IDENTIFIER)?;
         let native_cdhash =
             inspect_signed_binary(&paths.native, expected_team_ou, NATIVE_BINARY_IDENTIFIER)?;
-        let _helper_cdhash =
+        let helper_cdhash =
             inspect_signed_binary(&paths.helper, expected_team_ou, HELPER_BINARY_IDENTIFIER)?;
 
         let helper_bytes = fs::read(&paths.helper).map_err(|err| {
@@ -573,6 +688,7 @@ mod mac {
                 native_cdhash,
             },
             host_cdhash,
+            helper_cdhash,
         )))
     }
 }

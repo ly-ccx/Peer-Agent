@@ -1,0 +1,201 @@
+name: NSH Native Desktop CI
+
+on:
+  push:
+    branches:
+      - 'PeerAgent/v0.2.0-rc1-train'
+    paths:
+      - 'apps/desktop-nsh/**'
+      - 'crates/peer-core-rpc/src/local_client/**'
+      - 'crates/peer-core-rpc/src/transport.rs'
+      - 'crates/peer-core-rpc/tests/local_core_client_e2e.rs'
+      - '.github/workflows/nsh-desktop-ci.yml'
+      - 'scripts/check-nsh-ui-conventions.py'
+  pull_request:
+    branches:
+      - 'PeerAgent/v0.2.0-rc1-train'
+    paths:
+      - 'apps/desktop-nsh/**'
+      - 'crates/peer-core-rpc/src/local_client/**'
+      - 'crates/peer-core-rpc/src/transport.rs'
+      - 'crates/peer-core-rpc/tests/local_core_client_e2e.rs'
+      - '.github/workflows/nsh-desktop-ci.yml'
+      - 'scripts/check-nsh-ui-conventions.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  nsh-native:
+    name: nsh-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+          - name: windows-x64
+            os: windows-latest
+          - name: linux-x64
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop-nsh -> apps/desktop-nsh/target
+          shared-key: nsh-desktop-${{ matrix.name }}
+          cache-on-failure: false
+
+      - name: Install Linux GTK4 + X11/Wayland build & headless dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev \
+            libdbus-1-dev pkg-config \
+            xvfb xauth x11-utils dbus-x11 openbox weston fonts-noto-cjk
+          pkg-config --modversion gtk4 pango
+
+      - name: Verify zero QuickJS / Electron dependencies & Rust Frost v2 conventions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -iE 'quickjs|rquickjs|nsh-js' apps/desktop-nsh/Cargo.lock; then
+            echo "ERROR: Forbidden QuickJS dependency detected in apps/desktop-nsh/Cargo.lock"
+            exit 1
+          fi
+          python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py
+          python3 apps/desktop-nsh/lab/sbom_audit.py --out apps/desktop-nsh/artifacts/sbom
+
+      - name: Check LocalCoreClient enhancements (peer-core-rpc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo test --locked -p peer-core-rpc --lib local_client
+          cargo test --locked -p peer-core-rpc --lib transport
+
+      - name: Format, Clippy, and Headless unit tests (apps/desktop-nsh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path apps/desktop-nsh/Cargo.toml --all -- --check
+          cargo clippy --manifest-path apps/desktop-nsh/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/desktop-nsh/Cargo.toml --locked
+
+      - name: Build peer-native, run LocalCoreClient E2E, and build peer-desktop-nsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p peer-cli --bin peer-native
+          cargo test --locked -p peer-core-rpc --test local_core_client_e2e
+          cargo build --manifest-path apps/desktop-nsh/Cargo.toml --locked --bin peer-desktop-nsh
+
+      - name: macOS silent offscreen 2x Retina capture & private API audit
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop-nsh/artifacts/shots
+          BIN="apps/desktop-nsh/target/debug/peer-desktop-nsh"
+          CORE_BIN="$PWD/target/debug/peer-native"
+          python3 apps/desktop-nsh/lab/private_api.py "$BIN" --report apps/desktop-nsh/artifacts/private-api.json
+          ISO_HOME="$(mktemp -d)"
+          SHOT_DIR="$PWD/apps/desktop-nsh/artifacts/shots"
+          trap 'rm -rf "$ISO_HOME"' EXIT
+          PEER_AGENT_HOME="$ISO_HOME" \
+            PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            PEER_NSH_CAPTURE_DIR="$SHOT_DIR" \
+            "$BIN"
+          python3 -c '
+          import json, pathlib
+          r = json.loads(pathlib.Path("apps/desktop-nsh/artifacts/shots/capture-report.json").read_text())
+          assert r["windowVisible"] is False, r
+          assert r["windowFocused"] is False, r
+          assert r["appActive"] is False, r
+          assert r["connected"] is True, r
+          assert pathlib.Path(r["shots"]["paper"]["path"]).is_file(), r
+          assert pathlib.Path(r["shots"]["obsidian"]["path"]).is_file(), r
+          print("macOS silent capture verified:", r)
+          '
+
+      - name: Windows silent smoke against isolated peer-native
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop-nsh/artifacts
+          BIN="apps/desktop-nsh/target/debug/peer-desktop-nsh.exe"
+          CORE_BIN="$PWD/target/debug/peer-native.exe"
+          ISO_HOME="$(mktemp -d)"
+          trap 'rm -rf "$ISO_HOME"' EXIT
+          PEER_AGENT_HOME="$ISO_HOME" \
+            PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            "$BIN" --smoke | tee apps/desktop-nsh/artifacts/windows-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/windows-smoke.log
+
+      - name: Linux X11 + Wayland silent smoke against isolated peer-native
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/apps/desktop-nsh/target/debug/peer-desktop-nsh"
+          CORE_BIN="$PWD/target/debug/peer-native"
+          mkdir -p apps/desktop-nsh/artifacts
+          ISO_X11="$(mktemp -d)"
+          ISO_WL="$(mktemp -d)"
+          trap 'rm -rf "$ISO_X11" "$ISO_WL"' EXIT
+
+          # X11 headless smoke
+          GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=x11 \
+            PEER_AGENT_HOME="$ISO_X11" PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            xvfb-run -a -s '-screen 0 1600x1100x24' dbus-run-session -- \
+            "$BIN" --smoke | tee apps/desktop-nsh/artifacts/linux-x11-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/linux-x11-smoke.log
+
+          # Wayland headless smoke (weston)
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export WAYLAND_DISPLAY="wayland-nsh-ci"
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 \
+            --log="$PWD/apps/desktop-nsh/artifacts/weston.log" &
+          WESTON_PID=$!
+          trap 'kill "$WESTON_PID" 2>/dev/null || true; rm -rf "$ISO_X11" "$ISO_WL" "$XDG_RUNTIME_DIR"' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=wayland \
+            PEER_AGENT_HOME="$ISO_WL" PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            dbus-run-session -- "$BIN" --smoke | tee apps/desktop-nsh/artifacts/linux-wayland-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/linux-wayland-smoke.log
+
+      - name: Upload NSH Wave 0 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsh-desktop-${{ matrix.name }}
+          path: apps/desktop-nsh/artifacts/
+          if-no-files-found: ignore
