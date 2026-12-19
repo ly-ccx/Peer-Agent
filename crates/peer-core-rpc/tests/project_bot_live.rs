@@ -6048,7 +6048,6 @@ fn anchor_main(home: &Path, w: &str) -> String {
         .unwrap()
         .unwrap()
 }
-#[cfg(unix)]
 fn anchor(home: &Path, w: &str, input: &str) -> String {
     let logical = anchor_main(home, w);
     logical_fixture::admitted_anchor(home, &logical, input)
