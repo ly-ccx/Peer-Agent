@@ -537,6 +537,7 @@ fn search_workspace_files_sync(
     if root_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
+        || raw_root.split(['/', '\\']).any(|seg| seg == "..")
     {
         return json!({
             "ok": false,

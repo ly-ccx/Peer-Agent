@@ -952,6 +952,9 @@ for raw in sys.stdin:
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let store = RuntimeInstanceStore::new(home.path());
     let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+    let config_dir = home.path().join("fixture-opencode-config");
+    fs::create_dir_all(&config_dir).unwrap();
+    settings.config_dir = Some(config_dir.to_string_lossy().into_owned());
     settings.binary_path = Some(binary.to_str().unwrap().into());
     let instance_id = settings.instance_id.clone();
     store
@@ -1156,6 +1159,9 @@ for raw in sys.stdin:
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let store = RuntimeInstanceStore::new(home.path());
     let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+    let config_dir = home.path().join("fixture-opencode-config");
+    fs::create_dir_all(&config_dir).unwrap();
+    settings.config_dir = Some(config_dir.to_string_lossy().into_owned());
     settings.binary_path = Some(binary.to_str().unwrap().into());
     let instance_id = settings.instance_id.clone();
     store

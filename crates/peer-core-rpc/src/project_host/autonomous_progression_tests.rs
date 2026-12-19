@@ -1,9 +1,10 @@
 use super::*;
-use crate::{CoreEngine, CoreServerConfig, RpcError};
-use peer_protocol::{
-    LocalAccessLevel,
-    runtime_harness::{RuntimeBinding, RuntimeKind},
-};
+#[cfg(unix)]
+use crate::RpcError;
+use crate::{CoreEngine, CoreServerConfig};
+use peer_protocol::LocalAccessLevel;
+#[cfg(unix)]
+use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
 use peer_store::matter::v10::{self as db, MatterKernelV10};
 use std::{
     fs,
@@ -39,7 +40,7 @@ fn tool_names_from_request(req: &Value) -> Vec<String> {
         .collect()
 }
 
-const E2E_DEADLINE: Duration = Duration::from_secs(30);
+const E2E_DEADLINE: Duration = Duration::from_secs(60);
 
 struct DynamicMockServer {
     endpoint: String,
@@ -132,6 +133,28 @@ fn start_engine_for_e2e(home: &Path, model_loader: Option<ModelLoader>) -> Arc<C
     *engine.project_host.loop_cancel.lock().unwrap() = Some(engine.shutdown.child_token());
     engine.project_host.enabled.store(true, Ordering::SeqCst);
     engine
+}
+
+fn start_due_work_with_lease(engine: &Arc<CoreEngine>, workspace: &str) {
+    let rt = &engine.project_host;
+    rt.host.ensure_lease(workspace).unwrap();
+    rt.set_recovery_ready(workspace);
+    let cancel = engine.shutdown.child_token();
+    rt.start_due_work(cancel.clone());
+    // Mirror the production heartbeat loop so the 15s workspace writer lease
+    // never expires mid-chain under heavy parallel CI test load.
+    let rt_bg = Arc::clone(&engine.project_host);
+    let ws = workspace.to_owned();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    let _ = rt_bg.host.ensure_lease(&ws);
+                }
+            }
+        }
+    });
 }
 
 fn set_access_level(home: &Path, workspace: &str, level: LocalAccessLevel) {
@@ -274,7 +297,7 @@ fn init_git_repo(dir: &Path) {
 }
 
 /// E2E-1: Multi-step autonomous progression (`#1 -> #2 -> single final report`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_1_autonomous_multi_step_progression_dispatches_step2_quietly_and_reports_once() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -391,9 +414,7 @@ async fn e2e_1_autonomous_multi_step_progression_dispatches_step2_quietly_and_re
     let bot_id = profile.registration_id.clone().unwrap();
     let logical = rt.host.logical_main(&profile).unwrap();
     set_access_level(home.path(), &workspace, LocalAccessLevel::FullLocal);
-    rt.host.ensure_lease(&workspace).unwrap();
-    rt.set_recovery_ready(&workspace);
-    rt.start_due_work(engine.shutdown.child_token());
+    start_due_work_with_lease(&engine, &workspace);
 
     rt.host
         .submit_user_input(
@@ -545,7 +566,7 @@ async fn e2e_1_autonomous_multi_step_progression_dispatches_step2_quietly_and_re
 
 /// E2E-2: Same-Matter read-only research automatically upgrades via
 /// `matter_handoff_run(upgradeToWrite: { workspaceBinding: "git_worktree" })` under `FullLocal`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_2_same_matter_research_auto_upgrades_to_isolated_git_worktree_write_and_reports_once()
 {
     let home = tempfile::tempdir().unwrap();
@@ -642,9 +663,7 @@ async fn e2e_2_same_matter_research_auto_upgrades_to_isolated_git_worktree_write
     let bot_id = profile.registration_id.clone().unwrap();
     let logical = rt.host.logical_main(&profile).unwrap();
     set_access_level(home.path(), &workspace, LocalAccessLevel::FullLocal);
-    rt.host.ensure_lease(&workspace).unwrap();
-    rt.set_recovery_ready(&workspace);
-    rt.start_due_work(engine.shutdown.child_token());
+    start_due_work_with_lease(&engine, &workspace);
 
     rt.host
         .submit_user_input(
@@ -726,7 +745,7 @@ async fn e2e_2_same_matter_research_auto_upgrades_to_isolated_git_worktree_write
 /// host circuit breaker without invoking a 4th Main Bot turn, open an
 /// `autonomous_chain_limit` Decision Gate + honest pause explanation, and
 /// answering the gate resets counters and automatically wakes Main Bot to resume.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and_resumes() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -854,9 +873,7 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
     let bot_id = profile.registration_id.clone().unwrap();
     let logical = rt.host.logical_main(&profile).unwrap();
     set_access_level(home.path(), &workspace, LocalAccessLevel::FullLocal);
-    rt.host.ensure_lease(&workspace).unwrap();
-    rt.set_recovery_ready(&workspace);
-    rt.start_due_work(engine.shutdown.child_token());
+    start_due_work_with_lease(&engine, &workspace);
 
     rt.host
         .submit_user_input(&workspace, "owner-e2e3a", "全权处理三步任务", None)
@@ -1035,7 +1052,7 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
 /// E2E-3b: 6 consecutive successful autonomous hops reach the absolute 6-hop cap;
 /// the 7th settlement trips `TotalChainLimit` without waking Main Bot; then a new
 /// real owner message resets the counter to `0/6` and resumes autonomous progression.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1139,9 +1156,7 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
     let bot_id = profile.registration_id.clone().unwrap();
     let logical = rt.host.logical_main(&profile).unwrap();
     set_access_level(home.path(), &workspace, LocalAccessLevel::FullLocal);
-    rt.host.ensure_lease(&workspace).unwrap();
-    rt.set_recovery_ready(&workspace);
-    rt.start_due_work(engine.shutdown.child_token());
+    start_due_work_with_lease(&engine, &workspace);
 
     rt.host
         .submit_user_input(&workspace, "owner-e2e3b-1", "连续自主推进所有步骤", None)
@@ -1231,7 +1246,7 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
 /// parity for `surface == "autonomous_wake"`: `NO_REPLY` cleanly settles as `answered`
 /// (NEVER `effect_unknown`), and visible final reply commits once and back-links `matter_results`.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_4_external_engine_autonomous_wake_quiet_settle_and_final_reply_parity() {
     use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
     use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
@@ -1291,6 +1306,9 @@ for raw in sys.stdin:
 
     let store = RuntimeInstanceStore::new(home.path());
     let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+    let config_dir = home.path().join("fixture-opencode-config");
+    fs::create_dir_all(&config_dir).unwrap();
+    settings.config_dir = Some(config_dir.to_string_lossy().into_owned());
     settings.binary_path = Some(binary.to_str().unwrap().into());
     let instance_id = settings.instance_id.clone();
     store
@@ -1327,9 +1345,7 @@ for raw in sys.stdin:
             }),
         )
         .unwrap();
-    rt.host.ensure_lease(&workspace).unwrap();
-    rt.set_recovery_ready(&workspace);
-    rt.start_due_work(engine.shutdown.child_token());
+    start_due_work_with_lease(&engine, &workspace);
 
     // 1. Real owner foreground turn establishes L conversation history on the external engine.
     rt.host
@@ -1462,7 +1478,7 @@ for raw in sys.stdin:
 /// E2E-5: Negative security matrix — `effect_unknown` hard fences, `RestrictedLocal`
 /// fallback, `AskBeforeLocal` write-upgrade denial, zero UI/pending leakage for
 /// `autonomous_wake` & `decision_gate`, and atomic handoff idempotency.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idempotency() {
     // --- 5a & 5d & 5e: effect_unknown fences (run & attempt), zero pending_inputs/UI leak, atomic idempotency ---
     {
@@ -1717,8 +1733,7 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
             json!({"role":"assistant","kind":"agent_reply","content":"收到。"}),
         );
         let res_id = super::wake_tests::scoped_settlement(rt, &workspace, &bot_id, "restricted-m1");
-        rt.set_recovery_ready(&workspace);
-        rt.start_due_work(engine.shutdown.child_token());
+        start_due_work_with_lease(&engine, &workspace);
         rt.emit_changed(vec![workspace.clone()]);
 
         timeout(E2E_DEADLINE, async {
@@ -1827,9 +1842,7 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
         let bot_id = profile.registration_id.clone().unwrap();
         let logical = rt.host.logical_main(&profile).unwrap();
         set_access_level(home.path(), &workspace, LocalAccessLevel::AskBeforeLocal);
-        rt.host.ensure_lease(&workspace).unwrap();
-        rt.set_recovery_ready(&workspace);
-        rt.start_due_work(engine.shutdown.child_token());
+        start_due_work_with_lease(&engine, &workspace);
 
         rt.host
             .submit_user_input(&workspace, "owner-5c", "先调研再尝试改代码", None)

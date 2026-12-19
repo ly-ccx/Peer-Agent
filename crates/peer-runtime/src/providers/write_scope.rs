@@ -176,11 +176,8 @@ impl WriteScope {
             return None;
         }
         let input = Path::new(&expanded);
-        // Join rejects drive-relative and root-relative Windows paths through the
-        // is_absolute check below instead of silently adopting the active drive.
-        if cfg!(windows) && input.components().any(|c| c == Component::ParentDir) {
-            return None;
-        }
+        // Reject drive-relative and root-relative Windows paths instead of
+        // silently adopting the active drive.
         if !input.is_absolute()
             && input
                 .components()
@@ -188,7 +185,7 @@ impl WriteScope {
         {
             return None;
         }
-        let absolute = base.join(input);
+        let absolute = join_resolving_parent_dirs(base, input)?;
         if has_git_component(&absolute) {
             return None;
         }
@@ -243,7 +240,10 @@ fn expand_user(input: &str) -> String {
 }
 
 pub(super) fn sensitive_path(path: &Path) -> bool {
-    let text = path.to_string_lossy().to_ascii_lowercase();
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     if text.contains(".peer-agent/credential") {
         return true;
     }
@@ -327,4 +327,139 @@ pub(super) fn resolve_prefix(path: &Path, allow_missing: bool) -> Option<PathBuf
     };
     canonical.extend(suffix.into_iter().rev());
     Some(canonical)
+}
+
+fn has_verbatim_parent_or_slash(path: &Path) -> bool {
+    let is_verbatim = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    ) || path.to_string_lossy().starts_with(r"\\?\");
+    if !is_verbatim {
+        return false;
+    }
+    path.components().any(|component| match component {
+        Component::ParentDir => true,
+        Component::Normal(part) => {
+            let text = part.to_string_lossy();
+            text.contains('/') || text.split(['/', '\\']).any(|segment| segment == "..")
+        }
+        _ => false,
+    })
+}
+
+/// Join `input` onto canonical `base`, stepping through `..` against real
+/// canonicalized directories instead of appending raw `..` or `/` onto a
+/// Windows verbatim (`\\?\`) prefix. Missing directories or symlinks before
+/// `..` are never flattened lexically.
+fn join_resolving_parent_dirs(base: &Path, input: &Path) -> Option<PathBuf> {
+    if has_verbatim_parent_or_slash(input) {
+        return None;
+    }
+    if matches!(
+        input.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    ) {
+        return Some(input.to_path_buf());
+    }
+    let has_parent = input.components().any(|c| c == Component::ParentDir);
+    if input.is_absolute() && !has_parent {
+        return Some(input.to_path_buf());
+    }
+    let mut current = if input.is_absolute() {
+        input
+            .components()
+            .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+            .collect::<PathBuf>()
+    } else {
+        base.to_path_buf()
+    };
+    for component in input.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                if !input.is_absolute() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if has_git_component(&current) || sensitive_path(&current) {
+                    return None;
+                }
+                current = fs::canonicalize(&current).ok()?;
+                if has_git_component(&current) || sensitive_path(&current) {
+                    return None;
+                }
+                if !current.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => {
+                if part == ".."
+                    || part
+                        .to_string_lossy()
+                        .split(['/', '\\'])
+                        .any(|segment| segment == "..")
+                {
+                    return None;
+                }
+                current.push(part);
+            }
+        }
+    }
+    Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_resolving_parent_dirs_blocks_missing_git_sensitive_and_verbatim_traversal() {
+        assert!(has_verbatim_parent_or_slash(Path::new(
+            r"\\?\C:\Users\runner\Peer-Agent\..\Peer-Knowledge\file.md"
+        )));
+        assert!(has_verbatim_parent_or_slash(Path::new(
+            r"\\?\C:\Users\runner\Peer-Agent\../Peer-Knowledge/file.md"
+        )));
+        assert!(!has_verbatim_parent_or_slash(Path::new(
+            r"\\?\C:\Users\runner\Peer-Knowledge\file.md"
+        )));
+        assert!(sensitive_path(Path::new(
+            r"C:\Users\alice\.peer-agent\credential-cache"
+        )));
+
+        let base = tempfile::tempdir().unwrap();
+        let base_canon = fs::canonicalize(base.path()).unwrap();
+        let home = base_canon.join("peer-home");
+        let work = base_canon.join("Peer-Agent");
+        let sibling = base_canon.join("Peer-Knowledge");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(work.join("sub")).unwrap();
+        fs::create_dir_all(work.join(".git")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(work.join("inside.txt"), "ok").unwrap();
+        fs::write(sibling.join("ref.md"), "ref").unwrap();
+
+        let mut scope = WriteScope::open(&home, &work, "ws-parent-dir-test").unwrap();
+        // Default: sibling read is denied.
+        assert!(scope.file_read(&work, "../Peer-Knowledge/ref.md").is_err());
+
+        // FullLocal external read: sibling read resolves cleanly, writes stay blocked.
+        scope.set_external_non_protected_reads(true);
+        assert_eq!(
+            scope.file_read(&work, "../Peer-Knowledge/ref.md").unwrap(),
+            sibling.join("ref.md")
+        );
+        assert!(scope.file(&work, "../Peer-Knowledge/ref.md").is_err());
+
+        // Missing dir before `..` and `.git/..` are always rejected.
+        assert!(scope.file_read(&work, "missing/../inside.txt").is_err());
+        assert!(scope.file_read(&work, ".git/../inside.txt").is_err());
+
+        // Existing subdirectory followed by `..` staying inside execution root resolves cleanly.
+        assert_eq!(
+            scope.file_read(&work, "sub/../inside.txt").unwrap(),
+            work.join("inside.txt")
+        );
+    }
 }

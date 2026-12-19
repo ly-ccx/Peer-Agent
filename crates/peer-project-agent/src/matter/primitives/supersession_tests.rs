@@ -2461,7 +2461,9 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     let wt2 = PathBuf::from(binding2["worktreePath"].as_str().expect("run 2 worktree"));
     // Prior worktree committed file is preserved intact in Run 2's worktree!
     assert_eq!(
-        std::fs::read_to_string(wt2.join("worker_work.txt")).unwrap(),
+        std::fs::read_to_string(wt2.join("worker_work.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "preserved-from-run-1\n"
     );
     assert_eq!(git(&wt2, &["rev-parse", "HEAD"]), c_tip);

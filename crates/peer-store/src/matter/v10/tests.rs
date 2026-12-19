@@ -4361,16 +4361,23 @@ fn segment_time_inheritance_requires_known_rows_and_local_anchor() -> Result<()>
 #[test]
 fn adr164_v10_schema_sql_zero_byte_change_guard() {
     use sha2::{Digest, Sha256};
-    const SCHEMA_SQL: &[u8] = include_bytes!("schema.sql");
     const EXPECTED_BYTES: usize = 39_384;
     const EXPECTED_SHA256: &str =
         "d912dcbac357cc65299373f199b20a5e0838ff04e9a87c1ed2c83a486d1c7025";
+    #[cfg(windows)]
+    let schema_owned = include_str!("schema.sql")
+        .replace("\r\n", "\n")
+        .into_bytes();
+    #[cfg(windows)]
+    let schema_sql: &[u8] = &schema_owned;
+    #[cfg(not(windows))]
+    let schema_sql: &[u8] = include_bytes!("schema.sql");
     assert_eq!(
-        SCHEMA_SQL.len(),
+        schema_sql.len(),
         EXPECTED_BYTES,
         "ADR 164 Wave A forbids modifying crates/peer-store/src/matter/v10/schema.sql by even 1 byte"
     );
-    let actual = format!("{:x}", Sha256::digest(SCHEMA_SQL));
+    let actual = format!("{:x}", Sha256::digest(schema_sql));
     assert_eq!(
         actual, EXPECTED_SHA256,
         "v10/schema.sql SHA-256 drifted from locked rc-55-train baseline"

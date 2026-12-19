@@ -117,20 +117,21 @@ fn install_executable(dir: &Path, name: &str, body: &str) -> std::path::PathBuf 
 
 #[cfg(unix)]
 fn register_runtime(home: &Path, id: &str, manifest: &str, name: &str, binary: &Path) {
+    let mut instance = json!({
+        "instanceId": id,
+        "manifestId": manifest,
+        "displayName": name,
+        "enabled": true,
+        "authMode": "byos",
+        "binaryPath": binary,
+    });
+    if matches!(manifest, "codex" | "claude_code" | "opencode") {
+        let config_dir = home.join("test-runtime-configs").join(id);
+        fs::create_dir_all(&config_dir).unwrap();
+        instance["configDir"] = json!(config_dir);
+    }
     RuntimeInstanceStore::new(home)
-        .upsert(
-            serde_json::from_value(json!({
-                "instance": {
-                    "instanceId": id,
-                    "manifestId": manifest,
-                    "displayName": name,
-                    "enabled": true,
-                    "authMode": "byos",
-                    "binaryPath": binary,
-                }
-            }))
-            .unwrap(),
-        )
+        .upsert(serde_json::from_value(json!({ "instance": instance })).unwrap())
         .unwrap();
 }
 
@@ -866,6 +867,9 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             "eyJ_ACP_SECRET_333",
         ),
     ] {
+        // Renew the 15s workspace writer lease between multi-engine subprocess runs
+        // (unit tests do not run the background heartbeat loop).
+        host.ensure_lease(scope).unwrap();
         let opened = service
             .dispatch_supervised(
                 sup,
@@ -1519,6 +1523,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
 
     // 2. SessionLocal: Bash still goes through real-time approval card!
     set_access(&home, scope, LocalAccessLevel::SessionLocal);
+    host.ensure_lease(scope).unwrap();
     {
         let opened = service
             .dispatch_supervised(
@@ -1573,6 +1578,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
 
     // 3. RestrictedLocal (read_only): Bash is 100% hard-denied with 0 prompts!
     set_access(&home, scope, LocalAccessLevel::RestrictedLocal);
+    host.ensure_lease(scope).unwrap();
     {
         let opened = service
             .dispatch_supervised(
@@ -1850,6 +1856,7 @@ async fn r07e_6_external_oversize_output_head_tail_truncation_and_overflow_artif
     }
 
     // 2. Oversize pure error shell with 0 tools MUST STILL be rejected as error_stub_rejected!
+    host.ensure_lease(scope).unwrap();
     {
         let opened = service
             .dispatch_supervised(
@@ -1910,7 +1917,14 @@ async fn r07e_6_external_oversize_output_head_tail_truncation_and_overflow_artif
 fn r07e_7_v10_schema_sql_zero_byte_change_guard() {
     let schema_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../peer-store/src/matter/v10/schema.sql");
-    let bytes = fs::read(&schema_path).expect("read v10/schema.sql");
+    let raw = fs::read(&schema_path).expect("read v10/schema.sql");
+    #[cfg(windows)]
+    let bytes = String::from_utf8(raw)
+        .expect("v10/schema.sql must be UTF-8")
+        .replace("\r\n", "\n")
+        .into_bytes();
+    #[cfg(not(windows))]
+    let bytes = raw;
     assert_eq!(bytes.len(), 39_384, "v10/schema.sql size changed!");
     let sha = format!("{:x}", Sha256::digest(&bytes));
     assert_eq!(
