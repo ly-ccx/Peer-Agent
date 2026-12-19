@@ -46,6 +46,7 @@ fn reviewed(f: &Fixture, plan: &mut Value) {
         "acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user",
     });
     supervisor.save_plan_json(plan).unwrap();
+    f.renew_lease();
 }
 
 fn is_transient_windows_fs_error(error: &std::io::Error) -> bool {
@@ -1505,6 +1506,7 @@ fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
         let branch = plan["deliveryBinding"]["branch"].as_str().unwrap();
         sup.control_session(ws, &summary.session_id, "cancel", "fixture", true)
             .unwrap();
+        f.renew_lease();
         let mut managed = Tree {
             plan: sup.read_plan(&summary.plan_id).unwrap(),
             binding: sup.index_binding(&plan).unwrap().unwrap(),
@@ -1544,6 +1546,7 @@ fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
             );
         }
         let request = preview(&managed);
+        f.renew_lease();
         managed.edit_ref(&sup.data_home,ws,&json!({"expectedVersion":managed.binding.version,"kind":"url","url":"https://example.org"}),true).unwrap();
         managed.binding = sup.index_binding(&plan).unwrap().unwrap();
         assert_eq!(
@@ -1669,10 +1672,14 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
         if scenario == "missing" {
             remove_dir_all_settled(path);
         }
+        f.renew_lease();
         let binding = sup.index_binding(&plan).unwrap().unwrap();
         let call = |method, p: Value| {
-            sup.owner_workbench(&sup.data_home, ws, revision, method, &p)
-                .unwrap()
+            f.host
+                .owner_workbench(ws, revision, method, &p)
+                .unwrap_or_else(|err| {
+                    panic!("scenario={scenario} method={method} params={p} failed: {err}")
+                })
         };
         let args = json!({"worktreeId":binding.id});
         let preview = call("project.worktree.cleanup_preview", args.clone());
@@ -1710,9 +1717,19 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
         assert_eq!(strict["targets"][0]["decision"], "blocked");
         let changed = path.join("dist/changed.js");
         fs::write(&changed, "added after preview").unwrap();
-        let stale = sup.owner_workbench(&sup.data_home,ws,revision,"project.worktree.cleanup_run",
-            &json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":preview["previewId"],"operationId":"stale-439"})).unwrap_err();
-        assert_eq!(stale["code"], "VERSION_CONFLICT");
+        let stale = f
+            .host
+            .owner_workbench(
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":preview["previewId"],"operationId":"stale-439"}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            stale["code"], "VERSION_CONFLICT",
+            "scenario={scenario}: {stale}"
+        );
         assert!(changed.exists());
         remove_file_settled(&changed);
         let fresh = call(
@@ -1726,6 +1743,180 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
         );
         assert_eq!(result["targets"][0]["status"], "removed");
         assert!(!path.exists());
+    }
+}
+
+#[test]
+fn adr160_owner_workbench_refreshes_expired_own_writer_lease_and_rejects_other_owner() {
+    let seed_delivered_build = |f: &Fixture| {
+        let repo = f.workspace.path();
+        init(repo);
+        fs::write(repo.join(".gitignore"), "target/\ndist/\n").unwrap();
+        git(repo, &["add", ".gitignore"]);
+        commit(repo, "ignore build output");
+        let (summary, mut plan) = f.spawn("worktree", None, None);
+        worker_commit(&plan);
+        let sup = f.host.supervisor();
+        let ws = f.scope.as_str();
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        reviewed(f, &mut plan);
+        assert!(matches!(
+            sup.handoff_worktree(ws, &summary.session_id, true).unwrap(),
+            HandoffOutcome::Merged { .. }
+        ));
+        let path = tree(&plan["deliveryBinding"]).to_owned();
+        for file in ["target/debug/build.out", "dist/bundle.js"] {
+            let file = path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "built").unwrap();
+        }
+        let binding = sup.index_binding(&plan).unwrap().unwrap();
+        let preview = f
+            .host
+            .owner_workbench(
+                ws,
+                revision,
+                "project.worktree.cleanup_preview",
+                &json!({"worktreeId": binding.id}),
+            )
+            .unwrap();
+        assert_eq!(preview["targets"][0]["decision"], "remove", "{preview}");
+        (revision, path, binding, preview)
+    };
+
+    // 1. Simulate the 15s `workspace_writer.lease_until` window expiring on our own
+    //    held lease (as happened under heavy Windows CI load in `adr160_delivered_preview`):
+    //    - Raw `SessionSupervisor::owner_workbench` MUST stay fail-closed (`OUTCOME_UNKNOWN`),
+    //      proving the ADR 160/163 fence is intact.
+    //    - `NativeProjectHost::owner_workbench` MUST revalidate the held lease, refresh
+    //      `workspace_writer.lease_until`, and cleanly remove the worktree.
+    {
+        let f = Fixture::new();
+        let (revision, path, binding, preview) = seed_delivered_build(&f);
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        let db =
+            rusqlite::Connection::open(sup.data_home.join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        db.execute(
+            "UPDATE workspace_writer SET lease_until = 1 WHERE workspace_id = ?",
+            [ws],
+        )
+        .unwrap();
+        drop(db);
+
+        let params = json!({
+            "worktreeId": binding.id,
+            "expectedVersion": binding.version,
+            "previewId": preview["previewId"],
+            "operationId": "apply-expired-raw",
+        });
+        let raw_err = sup
+            .owner_workbench(
+                &sup.data_home,
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &params,
+            )
+            .unwrap_err();
+        assert_eq!(raw_err["code"], "OUTCOME_UNKNOWN", "{raw_err}");
+        assert_eq!(
+            raw_err["message"], "Verify the original operation before continuing.",
+            "{raw_err}"
+        );
+        assert_eq!(
+            raw_err["details"]["causeCode"], "OUTCOME_UNKNOWN",
+            "{raw_err}"
+        );
+        assert!(path.exists(), "raw fenced call must leave worktree intact");
+
+        let refreshed = f
+            .host
+            .owner_workbench(
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &json!({
+                    "worktreeId": binding.id,
+                    "expectedVersion": binding.version,
+                    "previewId": preview["previewId"],
+                    "operationId": "apply-refreshed",
+                }),
+            )
+            .unwrap_or_else(|err| panic!("host owner_workbench should refresh own lease: {err}"));
+        assert_eq!(refreshed["targets"][0]["status"], "removed", "{refreshed}");
+        assert!(!path.exists());
+    }
+
+    // 2. If a different active writer holds `workspace_writer`, `NativeProjectHost::owner_workbench`
+    //    MUST fail closed with `PERMISSION_DENIED` (`LEASE_REQUIRED`) and preserve the worktree.
+    {
+        let f = Fixture::new();
+        let (revision, path, binding, preview) = seed_delivered_build(&f);
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        let far_future = chrono::Utc::now().timestamp_millis() + 60_000;
+        let db =
+            rusqlite::Connection::open(sup.data_home.join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        db.execute(
+            "UPDATE workspace_writer SET owner = 'other-host', lease_until = ?1 WHERE workspace_id = ?2",
+            rusqlite::params![far_future, ws],
+        )
+        .unwrap();
+        drop(db);
+
+        let denied = f
+            .host
+            .owner_workbench(
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &json!({
+                    "worktreeId": binding.id,
+                    "expectedVersion": binding.version,
+                    "previewId": preview["previewId"],
+                    "operationId": "apply-other-owner",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied["code"], "PERMISSION_DENIED", "{denied}");
+        assert_eq!(denied["details"]["causeCode"], "LEASE_REQUIRED", "{denied}");
+        assert!(path.exists(), "other-owner fence must preserve worktree");
+    }
+
+    // 3. If the host does not hold the workspace lease at all, `NativeProjectHost::owner_workbench`
+    //    MUST fail closed without silently acquiring it.
+    {
+        let f = Fixture::new();
+        let (revision, path, binding, preview) = seed_delivered_build(&f);
+        let ws = &f.scope;
+        f.host.release_lease(ws).unwrap();
+        assert!(!f.host.holds_lease(ws));
+
+        let denied = f
+            .host
+            .owner_workbench(
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &json!({
+                    "worktreeId": binding.id,
+                    "expectedVersion": binding.version,
+                    "previewId": preview["previewId"],
+                    "operationId": "apply-unheld",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(denied["code"], "PERMISSION_DENIED", "{denied}");
+        assert_eq!(denied["details"]["causeCode"], "LEASE_REQUIRED", "{denied}");
+        assert!(!f.host.holds_lease(ws), "must not silently acquire lease");
+        assert!(path.exists(), "unheld lease must preserve worktree");
     }
 }
 
@@ -1758,6 +1949,7 @@ fn seed_bound_worktree(
     let session = opened["runId"].as_str().unwrap();
     let plan = supervisor.find_plan_by_session(&f.scope, session).unwrap();
     let commit_id = worker_commit(&plan);
+    f.renew_lease();
     let store = super::super::checkpoint::worker_store(&supervisor.data_home);
     let now = chrono::Utc::now().timestamp_millis();
     let lease = store
@@ -2183,10 +2375,11 @@ fn cleanup_preview_accepts_base_ref_merged_worktree_while_main_is_on_other_branc
             .read_existing(ws)
             .unwrap()
             .revision;
+        f.renew_lease();
         let binding = sup.index_binding(&plan).unwrap().unwrap();
-        let preview = sup
+        let preview = f
+            .host
             .owner_workbench(
-                &sup.data_home,
                 ws,
                 revision,
                 "project.worktree.cleanup_preview",
@@ -2199,9 +2392,9 @@ fn cleanup_preview_accepts_base_ref_merged_worktree_while_main_is_on_other_branc
         assert_eq!(target["willRemoveIgnoredFiles"], true);
         assert_eq!(target["branchWillBeRetained"], true);
 
-        let result = sup
+        let result = f
+            .host
             .owner_workbench(
-                &sup.data_home,
                 ws,
                 revision,
                 "project.worktree.cleanup_run",
@@ -2284,9 +2477,9 @@ fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
             git(repo, &["checkout", "feature/other"]);
         }
 
-        let resolved = sup
+        let resolved = f
+            .host
             .owner_workbench(
-                &sup.data_home,
                 ws,
                 revision,
                 "project.worktree.handoff_resolve",
@@ -2305,10 +2498,11 @@ fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
         assert_eq!(updated["deliveryHandoff"]["alreadyLanded"], true);
         assert!(updated["deliveryHandoff"]["landedCommit"].is_string());
 
+        f.renew_lease();
         let binding = sup.index_binding(&updated).unwrap().unwrap();
-        let preview = sup
+        let preview = f
+            .host
             .owner_workbench(
-                &sup.data_home,
                 ws,
                 revision,
                 "project.worktree.cleanup_preview",
@@ -2474,10 +2668,11 @@ fn cleanup_preview_unblocks_terminal_failed_while_preserving_unknown_dirty_and_a
     assert_eq!(view["executionState"], "failed");
     assert_eq!(view["disposition"], "settled");
 
+    f.renew_lease();
     let binding = sup.index_binding(&failed_plan).unwrap().unwrap();
-    let preview = sup
+    let preview = f
+        .host
         .owner_workbench(
-            &sup.data_home,
             ws,
             revision,
             "project.worktree.cleanup_preview",

@@ -38,9 +38,7 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
     if write && !host.holds_lease(ws) {
         return Err(failure("PERMISSION_DENIED"));
     }
-    let result = host
-        .supervisor()
-        .owner_workbench(host.data_home(), ws, revision, method, &p)?;
+    let result = host.owner_workbench(ws, revision, method, &p)?;
     if write && result["replayed"] != true {
         if let Some((matter, revision)) =
             result["matterId"].as_str().zip(result["revision"].as_u64())
