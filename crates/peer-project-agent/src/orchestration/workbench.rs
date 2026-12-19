@@ -518,6 +518,41 @@ impl SessionSupervisor {
     }
 }
 
+impl crate::NativeProjectHost {
+    /// Owner workbench entrypoint that revalidates and refreshes the held
+    /// workspace writer lease before mutating control operations. Never acquires
+    /// a lease that this host does not already hold.
+    pub fn owner_workbench(
+        &self,
+        ws: &str,
+        revision: u64,
+        method: &str,
+        p: &Value,
+    ) -> Result<Value, Value> {
+        let d = CONTROL
+            .iter()
+            .find(|d| {
+                d.rpc == Some(method)
+                    && d.availability == peer_protocol::orchestration::Availability::Available
+            })
+            .ok_or_else(|| failure("UNSUPPORTED_METHOD"))?;
+        if d.mutating {
+            if !self.holds_lease(ws) {
+                return Err(failure("LEASE_REQUIRED"));
+            }
+            match self.ensure_lease(ws) {
+                Ok(crate::LeaseStatus::Acquired { .. }) => {}
+                Ok(crate::LeaseStatus::HeldByOther(_)) => {
+                    return Err(failure("LEASE_HELD_BY_OTHER"));
+                }
+                Err(err) => return Err(failure(err.code)),
+            }
+        }
+        self.supervisor()
+            .owner_workbench(self.data_home(), ws, revision, method, p)
+    }
+}
+
 pub(super) fn execute(
     home: &Path,
     supervisor: &SessionSupervisor,

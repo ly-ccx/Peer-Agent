@@ -70,12 +70,17 @@ impl Fixture {
         }
     }
 
+    pub(super) fn renew_lease(&self) {
+        self.host.ensure_lease(&self.scope).unwrap();
+    }
+
     pub(super) fn spawn(
         &self,
         isolation: &str,
         target: Option<&str>,
         base: Option<&str>,
     ) -> (WorkSessionSummary, Value) {
+        self.renew_lease();
         let supervisor = self.host.supervisor();
         let summary = supervisor
             .spawn_session(self.request(isolation, target, base), true)
