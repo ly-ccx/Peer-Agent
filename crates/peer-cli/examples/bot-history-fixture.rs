@@ -147,6 +147,16 @@ fn read_history(home: &Path, id: &str, max_pages: usize) {
                 messages.push(turn);
             }
         }
+        if let Ok(failures) =
+            kernel.recent_provider_failures(&profile.workspace_id, &bot_id, &logical, 50)
+        {
+            for failure in failures {
+                let fid = failure["id"].as_str();
+                if !messages.iter().any(|m| m["id"].as_str() == fid) {
+                    messages.push(failure);
+                }
+            }
+        }
     }
     println!("{}", Value::Array(messages));
 }

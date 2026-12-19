@@ -55,7 +55,7 @@ fn unknown_refresh_intent_is_preserved_and_blocks_before_any_remote_request() {
     assert_eq!(raw_token(&f), token);
 }
 fn helper() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/vault-fixture")
+    vault_fixture_path()
 }
 fn vault(f: &Fixture, action: &str, value: Option<&Value>) -> Value {
     let mut request = json!({"version":1,"action":action,"key":"model/provider/oauth-tokens"});
@@ -602,7 +602,7 @@ fn legacy_helper_can_read_fresh_tokens_but_expired_tokens_require_upgrade_before
         let mut command = f.command("exec", "p");
         command.env(
             "PEER_CREDENTIAL_HELPER_PATH",
-            env!("CARGO_BIN_EXE_mcp-helper-test-fixture"),
+            staged_helper_fixture(f.root.path()),
         );
         let output = command.output().unwrap();
         assert_eq!(

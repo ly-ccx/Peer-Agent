@@ -1,7 +1,7 @@
 //! Native automatic refresh, original grant continuation and foreign revision fences.
 use super::*;
-fn fixture_helper() -> std::path::PathBuf {
-    env!("CARGO_BIN_EXE_mcp-helper-test-fixture").into()
+fn fixture_helper(f: &Fixture) -> std::path::PathBuf {
+    staged_helper_fixture(f.root.path())
 }
 fn configure(f: &Fixture, oauth: &OAuth, expired: bool, helper: &Path) {
     put(
@@ -45,7 +45,7 @@ fn expired_oauth_is_refreshed_once_under_the_original_grant_and_context_continue
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("");
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let output = credentials::run(&f).output().unwrap();
     assert!(
         output.status.success(),
@@ -102,7 +102,7 @@ fn natural_expiry_stops_the_old_connection_then_refreshes_before_the_second_call
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("short-lived");
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let output = credentials::run(&f).output().unwrap();
     assert!(
         output.status.success(),
@@ -142,7 +142,7 @@ fn denied_expired_oauth_never_reads_helper_or_contacts_the_identity_provider() {
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("");
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let helper = std::fs::read(f.root.path().join("last-request.json")).unwrap();
     let metadata = std::fs::read(f.root.path().join("mcp-credentials.json")).unwrap();
     PolicyStore::new(f.root.path())
@@ -175,7 +175,7 @@ fn policy_registry_or_foreign_credential_change_during_refresh_cannot_continue_t
         ]);
         let f = Fixture::new(&server);
         let oauth = OAuth::new("stall-token");
-        configure(&f, &oauth, true, &fixture_helper());
+        configure(&f, &oauth, true, &fixture_helper(&f));
         let child = OwnedChild(Some(credentials::run(&f).spawn().unwrap()));
         let deadline = Instant::now() + Duration::from_secs(8);
         while oauth.tokens().is_empty() {
@@ -248,7 +248,7 @@ fn changed_refresh_scope_keeps_the_intent_and_never_initializes_or_replays_a_too
         ]);
         let f = Fixture::new(&server);
         let oauth = OAuth::new(mode);
-        configure(&f, &oauth, true, &fixture_helper());
+        configure(&f, &oauth, true, &fixture_helper(&f));
         let before = std::fs::read(f.root.path().join("mcp-credentials.json")).unwrap();
         let output = credentials::run(&f).output().unwrap();
         assert!(output.status.success());
@@ -275,8 +275,7 @@ fn automatic_refresh_uses_the_real_encrypted_vault_and_keeps_tool_evidence_and_c
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("");
-    let helper =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/vault-fixture");
+    let helper = vault_fixture_path();
     std::fs::write(f.root.path().join(".synthetic-vault-key"), [29u8; 32]).unwrap();
     configure(&f, &oauth, true, &helper);
     let mut command = credentials::run(&f);
@@ -321,7 +320,7 @@ fn cancellation_preserves_the_refresh_intent_then_explicit_auth_admits_a_later_n
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("stall-token");
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let before = std::fs::read(f.root.path().join("mcp-credentials.json")).unwrap();
     let mut child = OwnedChild(Some(credentials::run(&f).spawn().unwrap()));
     wait_token(&oauth);
@@ -359,7 +358,7 @@ fn cancellation_preserves_the_refresh_intent_then_explicit_auth_admits_a_later_n
     assert!(pending.output().status.success());
     f.seed("p2", "c2", "s2", "work2", "epoch2");
     let mut next = f.command("exec", "p2");
-    next.env("PEER_CREDENTIAL_HELPER_PATH", fixture_helper());
+    next.env("PEER_CREDENTIAL_HELPER_PATH", fixture_helper(&f));
     let output = next.output().unwrap();
     assert!(
         output.status.success(),
@@ -387,7 +386,7 @@ fn hard_exit_does_not_turn_credential_pending_into_a_proof_that_the_tool_was_not
     let server = Server::new(vec![reply_tool("mcp__s__read_fact", json!({}))]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("stall-token");
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let before = std::fs::read(f.root.path().join("mcp-credentials.json")).unwrap();
     let mut child = OwnedChild(Some(credentials::run(&f).spawn().unwrap()));
     wait_token(&oauth);
@@ -446,7 +445,7 @@ fn runtime_refresh_through_strict_tls_numeric_connect_keeps_the_model_and_tool_e
     let front = tls::TlsFront::for_url(&oauth.base, false);
     let proxy = tls::ConnectProxy::new(front.address);
     oauth.public_base(&format!("https://localhost:{}", front.address.port()));
-    configure(&f, &oauth, true, &fixture_helper());
+    configure(&f, &oauth, true, &fixture_helper(&f));
     let ca = f.root.path().join("ca.pem");
     std::fs::write(&ca, tls::CA).unwrap();
     let mut run = credentials::run(&f);
@@ -541,8 +540,7 @@ fn legacy_sdk_cache_and_actual_granted_scope_continue_through_the_encrypted_nati
         } else {
             ""
         });
-        let helper =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/vault-fixture");
+        let helper = vault_fixture_path();
         std::fs::write(f.root.path().join(".synthetic-vault-key"), [41u8; 32]).unwrap();
         configure(&f, &oauth, true, &helper);
         let peer = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -620,8 +618,7 @@ fn current_ts_cached_sender_and_native_owner_are_fenced_before_remote_refresh_in
         ]);
         let f = Fixture::new(&server);
         let oauth = OAuth::new(if ts_first { "stall-token" } else { "" });
-        let helper =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/vault-fixture");
+        let helper = vault_fixture_path();
         std::fs::write(f.root.path().join(".synthetic-vault-key"), [43u8; 32]).unwrap();
         configure(&f, &oauth, true, &helper);
         let peer = Path::new(env!("CARGO_MANIFEST_DIR"))

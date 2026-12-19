@@ -327,6 +327,12 @@ impl SessionSupervisor {
             {
                 verified["verifierReceipt"] = receipt.clone();
             }
+            if plan["deliveryReview"].is_object() {
+                verified["deliveryReview"] = plan["deliveryReview"].clone();
+            }
+            if plan["criterionResults"].is_array() {
+                verified["criterionResults"] = plan["criterionResults"].clone();
+            }
             if let Some(details) = inspection.as_deref() {
                 verified["evidenceFacts"] = json!(details.evidence_facts);
                 if let Some(wf) = &details.worktree_facts {

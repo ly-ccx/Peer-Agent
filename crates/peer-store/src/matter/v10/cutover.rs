@@ -80,7 +80,11 @@ fn checkpoint(path: &Path, v10: bool) -> Result<()> {
     }
     db.close().map_err(|(_, e)| Error::Sql(e))?;
     clean(path)?;
-    File::open(path)?.sync_all()?;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
     Ok(())
 }
 const MANIFEST: &str = "cutover-manifest.json";
@@ -164,11 +168,23 @@ impl Cutover {
         if !self.backup().try_exists()? {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
             std::io::copy(&mut File::open(self.live())?, &mut tmp)?;
-            let mut perms = tmp.as_file().metadata()?.permissions();
-            perms.set_readonly(true);
-            tmp.as_file().set_permissions(perms)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(self.backup()).map_err(|e| e.error)?;
+            #[cfg(unix)]
+            {
+                let mut perms = tmp.as_file().metadata()?.permissions();
+                perms.set_readonly(true);
+                tmp.as_file().set_permissions(perms)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist_noclobber(self.backup()).map_err(|e| e.error)?;
+            }
+            #[cfg(not(unix))]
+            {
+                tmp.as_file().sync_all()?;
+                let persisted = tmp.persist_noclobber(self.backup()).map_err(|e| e.error)?;
+                persisted.sync_all()?;
+                let mut perms = persisted.metadata()?.permissions();
+                perms.set_readonly(true);
+                persisted.set_permissions(perms)?;
+            }
         }
         if file_digest(&self.backup())? != source {
             return Err(Error::DigestConflict);
@@ -455,12 +471,13 @@ impl OfflineIsolation {
             if !entry.file_type()?.is_file() {
                 return Err(Error::Invalid);
             }
-            let file = File::open(entry.path())?;
-            let mut perms = file.metadata()?.permissions();
+            let path = entry.path();
+            let mut perms = fs::metadata(&path)?.permissions();
             if !perms.readonly() {
+                let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+                file.sync_all()?;
                 perms.set_readonly(true);
                 file.set_permissions(perms)?;
-                file.sync_all()?;
             }
         }
         c.prepare(now)?;

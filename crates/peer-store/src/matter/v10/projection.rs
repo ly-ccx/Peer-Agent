@@ -1604,22 +1604,6 @@ pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -
             params![l, id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if let Some(turn_id) = turn.as_deref()
-            && let Some((Some(raw), digest)) = tx
-                .query_row(
-                    "SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND attempt_id=? AND turn_id=? AND record_id=?",
-                    params![l, id, turn_id, format!("provider-failure-{turn_id}")],
-                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?
-            && hash(raw.as_bytes()) == digest
-            && let Ok(rec) = serde_json::from_str::<Value>(&raw)
-        {
-            row["providerFailure"] = json!({
-                "diagnostic": rec["diagnostic"],
-                "summary": rec["summary"],
-            });
-        }
         row["turnId"] = json!(turn);
         row["inputAnchor"] = json!(anchor);
         row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);

@@ -88,10 +88,21 @@ fn copy_blob(root: &Path, f: &SourceFile, authorized: bool) -> Result<ArchiveEnt
     let path = root.join(&digest);
     if !path.try_exists()? {
         tmp.as_file().sync_all()?;
-        let mut p = tmp.as_file().metadata()?.permissions();
-        p.set_readonly(true);
-        tmp.as_file().set_permissions(p)?;
-        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        {
+            let mut p = tmp.as_file().metadata()?.permissions();
+            p.set_readonly(true);
+            tmp.as_file().set_permissions(p)?;
+            tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let persisted = tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+            persisted.sync_all()?;
+            let mut p = persisted.metadata()?.permissions();
+            p.set_readonly(true);
+            persisted.set_permissions(p)?;
+        }
     } else if file_digest(&path)? != digest {
         return Err(Error::DigestConflict);
     }

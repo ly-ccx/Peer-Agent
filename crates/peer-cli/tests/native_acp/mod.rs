@@ -1003,8 +1003,11 @@ fn native_acp_model_effort_and_window_are_session_local_in_wire_and_store() {
                      "wireOverride":"openai-chat","authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
         "models":models})).unwrap();
     std::fs::write(&config, &original).unwrap();
-    let helper = root.path().join("isolated-helper");
+    let helper_dir = root.path().join(".fixture-bin");
+    std::fs::create_dir_all(&helper_dir).unwrap();
     use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&helper_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = helper_dir.join("helper-test-fixture");
     std::fs::write(
         &helper,
         "#!/bin/sh\nread request\nprintf '%s\\n' '{\"version\":1,\"ok\":true,\"data\":{\"secret\":\"controlled-only\"}}'\n",

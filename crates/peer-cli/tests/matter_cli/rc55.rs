@@ -280,23 +280,38 @@ fn adr160_dirty_handoff_uses_only_the_reviewed_task_tree() {
         git(&root, &["switch", "-c", "old"]);
         git(&root, &["commit", "--allow-empty", "-m", "unrelated"]);
         let host = NativeProjectHost::new(&home, "test", Some(2)).unwrap();
-        let (ws, plan_id, _) = seed_worktree(&host, &root, Some("main"));
+        let (entry, profile) = host.bind_workspace(&root, Some("Handoff")).unwrap();
+        let ws = entry.workspace_id;
+        host.ensure_lease(&ws).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
+        let sup = host.supervisor();
         let service = MatterService::new(&home);
         let opened = service
-            .create_user(
-                &ws,
-                "create",
-                serde_json::from_value(
-                    json!({"title":"Handoff","goal":"Verify branch","doneMeans":"Deliver"}),
-                )
-                .unwrap(),
+            .dispatch_supervised(
+                sup,
+                &peer_project_agent::matter::LiveDispatch {
+                    scope: &ws,
+                    workspace: &root,
+                    conversation_id: &parent,
+                    anchors: &["anchor".to_owned()],
+                    holds_lease: true,
+                },
+                &json!({
+                    "operationId": "dispatch-dirty-handoff",
+                    "title": "Handoff",
+                    "goal": "Verify branch",
+                    "doneMeans": ["Deliver"],
+                    "specBody": "Verify branch delivery.",
+                    "deliveryContract": "code_patch",
+                    "workspaceMode": "worktree",
+                    "isolation": "worktree",
+                    "baseRef": "origin/main",
+                }),
             )
             .unwrap();
-        let id = opened.receipt["matterId"].as_str().unwrap();
-        let sup = host.supervisor();
-        let mut plan = sup.read_plan(&plan_id).unwrap();
-        plan["delegationOrigin"]["matterId"] = json!(id);
-        plan["deliveryBinding"]["baseRef"] = json!("origin/main");
+        let id = opened["matterId"].as_str().unwrap();
+        let session_id = opened["runId"].as_str().unwrap();
+        let mut plan = sup.find_plan_by_session(&ws, session_id).unwrap();
         let tree =
             std::path::PathBuf::from(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
         let branch = plan["deliveryBinding"]["branch"]

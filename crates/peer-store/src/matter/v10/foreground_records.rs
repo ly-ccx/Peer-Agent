@@ -540,4 +540,39 @@ impl MatterKernelV10 {
         out.reverse();
         Ok(out)
     }
+
+    pub fn recent_provider_failures(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        let cap = i64::try_from(limit.clamp(1, 100)).map_err(|_| Error::Invalid)?;
+        let mut q = tx.prepare(
+            "SELECT r.record_json, r.digest
+             FROM foreground_execution_records r
+             JOIN logical_conversations l USING(logical_conversation_id)
+             WHERE l.workspace_id=?1 AND l.bot_id=?2 AND l.logical_conversation_id=?3
+               AND r.record_id LIKE 'provider-failure-%'
+               AND r.record_json IS NOT NULL
+               AND r.record_json->>'kind'='execution_progress'
+             ORDER BY r.rowid DESC
+             LIMIT ?4",
+        )?;
+        let mut rows = q.query(params![w, bot, l, cap])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let digest: String = row.get(1)?;
+            if hash(raw.as_bytes()) != digest {
+                return Err(Error::Corrupt);
+            }
+            out.push(serde_json::from_str(&raw)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
 }

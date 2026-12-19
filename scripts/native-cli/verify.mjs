@@ -192,6 +192,8 @@ switch (phase) {
     break;
   }
   case 'rust-integration-rpc': {
+    // Classic LLM/MCP domain RPC tests launch vault-fixture via test-fixtures discovery.
+    buildVaultFixture();
     // Measure durable broadcast latency in its own test process before the
     // rest of the RPC shard starts its disk and CPU workloads.
     const broadcastBenchmark = 'bot_bus::tests::adr151_p01_p02';

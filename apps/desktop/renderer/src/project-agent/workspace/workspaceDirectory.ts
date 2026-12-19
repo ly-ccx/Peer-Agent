@@ -1,23 +1,41 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { BotTeam } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
+import { DIRECTORY_COALESCE_MS, startPresenceSync, type PresenceSyncState } from './presenceSync';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
+
 const groups = () =>
-  collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('group.chat.list', { archived:false,cursor, limit: 100 }));
-const presence = async () => {
-  const result = await clientApi.projectAgentWorkspaceRequest('presence.snapshot', {});
-  if (!result.ok) throw new Error(result.code);
-  return new Map(result.snapshots.map((item) => [item.entityKind + ':' + item.entityId, item]));
-};
+  collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('group.chat.list', { archived: false, cursor, limit: 100 }));
+
 const teams = async () => {
   const result = await clientApi.projectAgentBotTeamsGet();
   if (!result.ok) throw new Error(result.code);
   return result;
 };
+
+function usePresenceDirectory(): PresenceSyncState {
+  const [state, setState] = useState<PresenceSyncState>({});
+  useEffect(
+    () =>
+      startPresenceSync({
+        fetchSnapshot: (params) =>
+          clientApi.projectAgentWorkspaceRequest('presence.snapshot', params),
+        subscribe: clientApi.onProjectAgentPresenceChanged,
+        onState: setState,
+      }),
+    [],
+  );
+  return state;
+}
+
 export function useWorkspaceDirectory() {
-  const chats = useWorkspaceRead('groups', groups, clientApi.onProjectAgentGroupChatChanged);
-  const states = useWorkspaceRead('presence', presence, clientApi.onProjectAgentPresenceChanged);
-  const team = useWorkspaceRead('teams', teams, clientApi.onProjectAgentBotTeamsChanged);
+  const chats = useWorkspaceRead('groups', groups, clientApi.onProjectAgentGroupChatChanged, {
+    coalesceMs: DIRECTORY_COALESCE_MS,
+  });
+  const states = usePresenceDirectory();
+  const team = useWorkspaceRead('teams', teams, clientApi.onProjectAgentBotTeamsChanged, {
+    coalesceMs: DIRECTORY_COALESCE_MS,
+  });
   const toggle = useCallback(
     async (group: BotTeam) => {
       if (!team.data) return;
