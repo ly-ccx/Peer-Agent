@@ -614,6 +614,9 @@ impl MatterKernelV10 {
             rounds: m["rounds"].as_array().cloned().unwrap_or_default(),
             spans,
             summary: serde_json::from_value(m["meta"]["traceSummary"].clone()).ok(),
+            started_at: m["meta"]["diagnosticTiming"]["startedAt"]
+                .as_str()
+                .map(str::to_owned),
         }))
     }
 }
@@ -624,6 +627,7 @@ pub struct SettledForegroundProcess {
     pub rounds: Vec<Value>,
     pub spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,
     pub summary: Option<peer_protocol::reply_trace::ReplyTraceSummary>,
+    pub started_at: Option<String>,
 }
 
 /// Presence observes the last terminal record for the registered Bot. Never

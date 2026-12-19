@@ -76,8 +76,10 @@ export function subscribeProjectionAttention(listener: () => void): () => void {
 
 /**
  * Single authoritative pending count for S8 `BotAttentionBadge` (ADR 164 §5.3):
- * when `read_projection_v1` is active for this workspace, use the exact same
- * `snapshot.actions` source as `<ProjectionBar>`.
+ * when `read_projection_v1` has active Matter actions, use that exact count
+ * (matching `<ProjectionBar>`). When `snapshot.actions` is empty, preserve
+ * non-Matter foreground attention (e.g. open chat reply questions or direct
+ * tool approvals) computed by `directory.rs` so foreground prompts stay visible.
  */
 export function resolveAttentionBadgeCount(
   workspaceId: string,
@@ -85,7 +87,7 @@ export function resolveAttentionBadgeCount(
 ): number {
   const entry = byWorkspace.get(workspaceId);
   if (!entry) return fallbackNeedsYou;
-  return entry.actions.length;
+  return entry.actions.length > 0 ? entry.actions.length : fallbackNeedsYou;
 }
 
 export interface ProjectedAttentionRow {

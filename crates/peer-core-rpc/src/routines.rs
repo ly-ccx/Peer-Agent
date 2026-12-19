@@ -170,14 +170,35 @@ fn project_compat_definition(row: &Value) -> Value {
     Value::Object(out)
 }
 
-fn project_compat_run(row: &Value) -> Value {
-    let mut out = row.as_object().cloned().unwrap_or_default();
-    let scheduled = row.get("scheduledFor").cloned().unwrap_or(Value::Null);
+fn project_compat_run(service: &RoutineService, row: &Value) -> Value {
+    let legacy = row["id"]
+        .as_str()
+        .and_then(|id| service.run_legacy(id).ok().flatten());
+    let mut out = legacy
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(obj) = row.as_object() {
+        for (k, v) in obj {
+            if !v.is_null() || !out.contains_key(k) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let scheduled = row
+        .get("scheduledFor")
+        .filter(|v| !v.is_null())
+        .or_else(|| out.get("scheduledAt"))
+        .cloned()
+        .unwrap_or(Value::Null);
     out.insert("runId".into(), row["id"].clone());
     out.insert("automationId".into(), row["routineId"].clone());
     out.insert("scheduledAt".into(), scheduled.clone());
-    out.insert("createdAt".into(), scheduled);
-    if row.get("snapshot").is_none_or(Value::is_null) {
+    if out.get("createdAt").is_none_or(Value::is_null) {
+        out.insert("createdAt".into(), scheduled);
+    }
+    if out.get("snapshot").is_none_or(Value::is_null) {
         out.insert(
             "snapshot".into(),
             json!({
@@ -186,25 +207,37 @@ fn project_compat_run(row: &Value) -> Value {
             }),
         );
     }
-    let mut receipt = out
-        .get("receipt")
+    let mut receipt = legacy
+        .as_ref()
+        .and_then(|v| v.get("receipt"))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if let Some(row_receipt) = row.get("receipt").and_then(Value::as_object) {
+        for (k, v) in row_receipt {
+            receipt.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(summary) = row.get("summary").filter(|v| !v.is_null()) {
         receipt.insert("summary".into(), summary.clone());
     }
+    if !receipt.get("verifications").is_some_and(Value::is_array) {
+        receipt.insert("verifications".into(), json!([]));
+    }
+    if !receipt.get("evidenceRefs").is_some_and(Value::is_array) {
+        receipt.insert("evidenceRefs".into(), json!([]));
+    }
     out.insert("receipt".into(), Value::Object(receipt));
-    if let Some(reason) = row.get("reason") {
+    if let Some(reason) = row.get("reason").filter(|v| !v.is_null()) {
         out.insert("failureReason".into(), reason.clone());
     }
-    if let Some(retry_of) = row.get("retryOf") {
+    if let Some(retry_of) = row.get("retryOf").filter(|v| !v.is_null()) {
         out.insert("sourceRunId".into(), retry_of.clone());
     }
     Value::Object(out)
 }
 
-fn project_list_items(rows: &[Value], params: &Value) -> Vec<Value> {
+fn project_list_items(service: &RoutineService, rows: &[Value], params: &Value) -> Vec<Value> {
     let query = params["query"]
         .as_str()
         .map(str::to_lowercase)
@@ -235,11 +268,11 @@ fn project_list_items(rows: &[Value], params: &Value) -> Vec<Value> {
             let latest_run = row
                 .get("latestRun")
                 .filter(|v| !v.is_null())
-                .map(project_compat_run);
+                .map(|r| project_compat_run(service, r));
             let active_run = row
                 .get("activeRun")
                 .filter(|v| !v.is_null())
-                .map(project_compat_run);
+                .map(|r| project_compat_run(service, r));
             let latest_attention = latest_run
                 .as_ref()
                 .and_then(|r| r["status"].as_str())
@@ -265,7 +298,11 @@ fn project_list_items(rows: &[Value], params: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn runtime_state_from_rows(rows: &[Value], globally_paused: bool) -> Value {
+fn runtime_state_from_rows(
+    service: &RoutineService,
+    rows: &[Value],
+    globally_paused: bool,
+) -> Value {
     let active_run_ids: Vec<Value> = rows
         .iter()
         .filter_map(|row| row.get("activeRun").and_then(|r| r.get("id")).cloned())
@@ -278,7 +315,7 @@ fn runtime_state_from_rows(rows: &[Value], globally_paused: bool) -> Value {
     let mut recent_runs: Vec<Value> = rows
         .iter()
         .filter_map(|row| row.get("latestRun").filter(|v| !v.is_null()))
-        .map(project_compat_run)
+        .map(|r| project_compat_run(service, r))
         .collect();
     recent_runs.sort_by(|a, b| {
         let sa = a["scheduledAt"].as_str().unwrap_or("");
@@ -642,7 +679,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             service.list(&params, &page)
         }
         "bootstrap" => list_all_non_watch_rows(&service).map(|(rows, globally_paused)| {
-            let automations = project_list_items(&rows, &json!({}));
+            let automations = project_list_items(&service, &rows, &json!({}));
             let active_run_ids: Vec<Value> = rows
                 .iter()
                 .filter_map(|row| row.get("activeRun").and_then(|r| r.get("id")).cloned())
@@ -658,7 +695,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             })
         }),
         "list_compatibility" => list_all_non_watch_rows(&service).map(|(rows, globally_paused)| {
-            let items = project_list_items(&rows, &params);
+            let items = project_list_items(&service, &rows, &params);
             json!({ "items": items, "globallyPaused": globally_paused })
         }),
         "get_compatibility" => {
@@ -697,7 +734,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                     Ok(page_val) => {
                         if let Some(items) = page_val["items"].as_array() {
                             for item in items {
-                                let run = project_compat_run(item);
+                                let run = project_compat_run(&service, item);
                                 if let Some(b) = before
                                     && run["scheduledAt"].as_str().unwrap_or("") >= b
                                 {
@@ -733,12 +770,13 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             }
         }
         "get_run_compatibility" => match service.get_run(&params) {
-            Ok(res) => Ok(json!({ "item": project_compat_run(&res["item"]) })),
+            Ok(res) => Ok(json!({ "item": project_compat_run(&service, &res["item"]) })),
             Err(err) if err.code == "NOT_FOUND" => Ok(json!({ "item": Value::Null })),
             Err(err) => Err(err),
         },
-        "runtime_state" => list_all_non_watch_rows(&service)
-            .map(|(rows, globally_paused)| runtime_state_from_rows(&rows, globally_paused)),
+        "runtime_state" => list_all_non_watch_rows(&service).map(|(rows, globally_paused)| {
+            runtime_state_from_rows(&service, &rows, globally_paused)
+        }),
         "get_run" => service.get_run(&params),
         "runs" => {
             let id = params["routineId"]
@@ -805,13 +843,16 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                 }
                 let receipt = service.run_now(&req, now)?;
                 let run_val = if receipt.get("run").is_some_and(Value::is_object) {
-                    project_compat_run(&receipt["run"])
+                    project_compat_run(&service, &receipt["run"])
                 } else {
-                    project_compat_run(&json!({
-                        "id": receipt["runId"],
-                        "routineId": automation_id,
-                        "status": receipt["status"],
-                    }))
+                    project_compat_run(
+                        &service,
+                        &json!({
+                            "id": receipt["runId"],
+                            "routineId": automation_id,
+                            "status": receipt["status"],
+                        }),
+                    )
                 };
                 Ok(json!({ "run": run_val }))
             })
@@ -842,13 +883,16 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                     });
                     let receipt = service.run_now(&req, now)?;
                     let run_val = if receipt.get("run").is_some_and(Value::is_object) {
-                        project_compat_run(&receipt["run"])
+                        project_compat_run(&service, &receipt["run"])
                     } else {
-                        project_compat_run(&json!({
-                            "id": receipt["runId"],
-                            "routineId": automation_id,
-                            "status": receipt["status"],
-                        }))
+                        project_compat_run(
+                            &service,
+                            &json!({
+                                "id": receipt["runId"],
+                                "routineId": automation_id,
+                                "status": receipt["status"],
+                            }),
+                        )
                     };
                     Ok(json!({ "run": run_val }))
                 })
@@ -871,7 +915,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                 if method == "cancel_compatibility"
                     && let Some(run_val) = object.get("run").cloned()
                 {
-                    object.insert("run".into(), project_compat_run(&run_val));
+                    object.insert("run".into(), project_compat_run(&service, &run_val));
                 }
             }
             result

@@ -6,7 +6,7 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { MatterGit, MatterPresentationV1, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import type { GoalPlan, MatterGit, MatterPresentationV1, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
 import { isMatterPresentationV1, isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding, worktreeGateReason } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
@@ -64,6 +64,7 @@ export interface DrawerSession {
   readonly resultRevision?: string;
   readonly matterId?: string | null;
   readonly workingPlan?: WorkingPlanView;
+  readonly taskPlan?: GoalPlan;
   readonly parentSessionId?: string;
   readonly followUp?: import('@peer-agent/protocol').FollowUpProjection;
   readonly planId?: string;
@@ -482,6 +483,12 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
   const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
+  const rawTaskPlan = record.taskPlan && typeof record.taskPlan === 'object'
+    ? record.taskPlan as Record<string, unknown>
+    : null;
+  const taskPlan = rawTaskPlan && readString(rawTaskPlan.planId) && readString(rawTaskPlan.conversationId)
+    ? rawTaskPlan as unknown as GoalPlan
+    : undefined;
   const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
   const presentation = isMatterPresentationV1(record.presentation) ? record.presentation : undefined;
   const workspaceBinding = record.workspaceBinding === 'git_worktree' || record.workspaceBinding === 'in_place'
@@ -494,6 +501,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),
+    ...(taskPlan ? { taskPlan } : {}),
     workerPhase: record.status === 'running' ? readPhase(record.workerPhase) : undefined,
     ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),

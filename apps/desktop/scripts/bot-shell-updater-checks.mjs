@@ -109,14 +109,14 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
 
   await settingsTrigger.click();
   await botThemeOption(page, 'light').press('Space');
-  await until(() => readSettings().appearance.mode, mode => mode === 'light');
+  await until(() => readSettings().appearance?.mode, mode => mode === 'light');
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await page.keyboard.press('ArrowRight');
-  await until(() => readSettings().appearance.mode, mode => mode === 'dark');
+  await until(() => readSettings().appearance?.mode, mode => mode === 'dark');
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
   assert.equal(await botThemeOption(page, 'dark').evaluate(node => node === document.activeElement), true);
   await page.keyboard.press('End');
-  await until(() => readSettings().appearance.mode, mode => mode === 'system');
+  await until(() => readSettings().appearance?.mode, mode => mode === 'system');
   assert.equal(await botThemeOption(page, 'system').getAttribute('aria-checked'), 'true');
   for (const colorScheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme });

@@ -6,15 +6,14 @@ import { mkdirSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeBotShellHistory } from './seed-bot-shell-home.mjs';
+import { cutoverLegacyAutomations } from './bot-logical-history.mjs';
 
 export const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'bot-chat', 'bot-image-lightbox', 'evidence-deliveries', 'resource-diff']
   .flatMap(scene => [`ui-${scene}-1280-dark.png`, `ui-${scene}-760-light.png`]);
 
 export function seedUiAutomation({ home, workspacePath }) {
   const dir = path.join(home, 'automations');
-  const defDir = path.join(dir, 'definitions');
   const runDir = path.join(dir, 'runs');
-  mkdirSync(defDir, { recursive: true });
   mkdirSync(runDir, { recursive: true });
   const now = '2026-10-01T01:00:00.000Z';
   const schedule = { kind: 'daily', timezone: 'Asia/Shanghai', hour: 9, minute: 0 };
@@ -30,14 +29,15 @@ export function seedUiAutomation({ home, workspacePath }) {
     status: 'paused',
     schedule,
     grant,
-    notifications: { needsAttention: 'badge', failed: false, succeeded: false },
+    notifications: { needsAttention: 'badge_only', failed: false, succeeded: false },
     budget,
     missedRunPolicy: 'skip',
     overlapPolicy: 'skip',
+    consecutiveFailures: 0,
     createdAt: now,
     updatedAt: now,
   };
-  writeFileSync(path.join(defDir, 'rc-ui-conventions.json'), `${JSON.stringify(definition, null, 2)}\n`);
+  writeFileSync(path.join(dir, 'definitions.json'), `${JSON.stringify({ schemaVersion: 1, definitions: [definition] }, null, 2)}\n`);
   const run = {
     schemaVersion: 1,
     runId: 'rc-ui-conventions-receipt',
@@ -62,6 +62,7 @@ export function seedUiAutomation({ home, workspacePath }) {
     },
   };
   writeFileSync(path.join(runDir, 'rc-ui-conventions-receipt.json'), `${JSON.stringify(run, null, 2)}\n`);
+  cutoverLegacyAutomations(home);
 }
 
 export function seedSharedUiFixture({ home, bot }) {

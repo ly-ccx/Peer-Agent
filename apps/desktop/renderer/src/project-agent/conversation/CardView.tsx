@@ -3,7 +3,7 @@ import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
-import type { GoalPlan, GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
+import type { GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useContext, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -145,7 +145,7 @@ function CardItem({
   const session = planReport.detail ?? listedSession;
   const workingPlan = session?.workingPlan;
   const planId = previewPlan && session?.planId;
-  const rawTaskPlan = (session as { taskPlan?: GoalPlan } | undefined)?.taskPlan;
+  const rawTaskPlan = session?.taskPlan;
   const plan = planId && !resolved && rawTaskPlan?.planId === planId && rawTaskPlan.conversationId === sessionId ? rawTaskPlan : null;
   const zh = i18n.locale.startsWith('zh');
   const summary = planApproval ? card.content.trim() : '';

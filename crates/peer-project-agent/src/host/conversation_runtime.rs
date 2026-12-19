@@ -1764,7 +1764,6 @@ mod tests {
             .account_fingerprint(Path::new("/"))
     }
 
-    #[cfg(unix)]
     fn finish_input(host: &NativeProjectHost, profile: &BotProfile, answer: Option<&str>) {
         let w = &profile.workspace_id;
         let mut fg = Foreground::open(host, profile).unwrap();

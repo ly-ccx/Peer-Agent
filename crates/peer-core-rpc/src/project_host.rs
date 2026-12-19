@@ -404,6 +404,10 @@ impl ProjectHostRuntime {
             .unwrap_or_else(|error| error.into_inner()) = Some(subscription);
     }
 
+    pub(crate) fn watch_memory_policy_files(self: &Arc<Self>, shutdown: CancellationToken) {
+        store_wake::spawn_memory_policy_watcher(Arc::clone(self), shutdown);
+    }
+
     pub(crate) fn is_yield_cooled_down(&self, workspace_id: &str) -> bool {
         let now = tokio::time::Instant::now();
         let Ok(mut guard) = self.yielded_until.lock() else {

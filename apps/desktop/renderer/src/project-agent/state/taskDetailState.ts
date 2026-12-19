@@ -36,6 +36,7 @@ export function mergeTaskDetail(selected: DrawerSession | null, detail: DrawerSe
     verificationProgress: selected.verificationProgress ?? (current && isActivelyVerifying(selected) ? detail.verificationProgress : undefined),
     workerOutput: detail.workerOutput ?? selected.workerOutput,
     workingPlan: detail.workingPlan ?? selected.workingPlan,
+    taskPlan: detail.taskPlan ?? selected.taskPlan,
     failure: detail.failure ?? selected.failure,
     evidenceRefs: detail.evidenceRefs,
     verification: current ? detail.verification : undefined };

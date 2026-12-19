@@ -292,12 +292,13 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
     let mut errors: Vec<&'static str> = Vec::new();
 
     let profile_store = BotProfileStore::new(data_home);
-    let active_map: HashMap<String, Option<String>> = profile_store
+    let active_map: HashMap<String, (Option<String>, Option<String>)> = profile_store
         .list_workspace_ids()
         .into_iter()
         .filter_map(|ws_id| {
             let p = profile_store.read(&ws_id)?;
-            (p.status != "archived").then_some((p.workspace_id, p.agent_conversation_id))
+            (p.status != "archived")
+                .then_some((p.workspace_id, (p.agent_conversation_id, p.registration_id)))
         })
         .collect();
 
@@ -337,6 +338,7 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
     let objective_store = ObjectiveStore::new(data_home);
     let conv_store = ConversationStore::new(data_home);
     let runtime_root = data_home.join("project-runtime");
+    let mut v10_kernel: Option<Result<peer_store::matter::v10::MatterKernelV10, ()>> = None;
 
     let mut bots = Vec::with_capacity(projects.len());
     for ws in projects {
@@ -504,11 +506,36 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             }
         };
 
-        let conv_id = active_map
+        let (conv_id, registration_id) = active_map
             .get(&ws)
-            .and_then(|opt| opt.as_deref())
-            .unwrap_or("");
-        let turns: Vec<Value> = if conv_id.is_empty() {
+            .map(|(conv, reg)| (conv.as_deref().unwrap_or(""), reg.as_deref()))
+            .unwrap_or(("", None));
+        let turns: Vec<Value> = if let Some(bot_id) = registration_id {
+            let kernel = v10_kernel.get_or_insert_with(|| {
+                peer_store::matter::v10::MatterKernelV10::open_live(data_home).map_err(|_| ())
+            });
+            match kernel {
+                Ok(k) => match k.logical_for_bot(&ws, bot_id) {
+                    Ok(Some(logical)) => match k.recent_diagnostic_turns(&ws, bot_id, &logical, 20)
+                    {
+                        Ok(turns) => turns.iter().map(turn_timing).collect(),
+                        Err(_) => {
+                            push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                            Vec::new()
+                        }
+                    },
+                    Ok(None) => Vec::new(),
+                    Err(_) => {
+                        push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                        Vec::new()
+                    }
+                },
+                Err(()) => {
+                    push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                    Vec::new()
+                }
+            }
+        } else if conv_id.is_empty() {
             Vec::new()
         } else {
             match conv_store.read_recent_committed_by_kind(
@@ -594,7 +621,8 @@ pub fn handle_bot_continue_history(
     if meta
         .get("role")
         .and_then(Value::as_str)
-        .is_some_and(|r| !r.trim().is_empty())
+        .map(str::trim)
+        .is_some_and(|r| !r.is_empty() && r != "default")
     {
         return Ok(ok_fail("NOT_HISTORY"));
     }

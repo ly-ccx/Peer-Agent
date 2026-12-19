@@ -28,7 +28,11 @@ def assert_no_user_state(home):
         assert entry.name in allowed and not entry.is_symlink() and entry.is_file(), entry
     index = home / 'store-index.sqlite'
     if index.exists():
-        with sqlite3.connect(index.as_uri() + '?mode=ro', uri=True) as db:
+        # Match peer-store's SqliteReadSnapshot::Checkpointed rule: cleanly closed WAL databases
+        # have no -wal/-shm sidecars and require immutable=1 under mode=ro on SQLite 3.54+.
+        has_sidecars = (home / 'store-index.sqlite-wal').exists() or (home / 'store-index.sqlite-shm').exists()
+        query = '?mode=ro' if has_sidecars else '?mode=ro&immutable=1'
+        with sqlite3.connect(index.as_uri() + query, uri=True) as db:
             for table in ('conversations_index', 'goals_index', 'approvals_index', 'input_settlement',
                           'conversation_usage_totals', 'usage_dedup', 'conversation_segments', 'conversation_tail_index'):
                 assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone(), table

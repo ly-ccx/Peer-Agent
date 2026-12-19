@@ -38,7 +38,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const hidden = useRef(false);
   const lastTop = useRef(initial.current?.top ?? 0);
   const pendingRestore = useRef<ReadingAnchor | null>(!pinned.current ? reading.current : null);
-  const located = useRef<string | null>(null), restoration = useRef(0), navigationEpoch = useRef(0);
+  const located = useRef<string | null>(null), locatedEstimated = useRef<string | null>(null), restoration = useRef(0), navigationEpoch = useRef(0);
   const gesture = useRef<{ active: boolean; direction: Direction }>({ active: false, direction: 'unknown' });
   const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), touchY = useRef<number | null>(null);
   const [revision, setRevision] = useState(0);
@@ -157,6 +157,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     navigationEpoch.current++;
     referenceRequest.current++; setReferenceStatus('none');
     located.current = highlightedId ? `${highlightRequestId}:${highlightedId}` : null;
+    locatedEstimated.current = null;
     cancelRestore(); gesture.current.active = false; clearTimeout(gestureTimer.current);
     pinned.current = true; reading.current = null; setFollowing(true);
     latest.current.onFollowLatest?.();
@@ -202,14 +203,17 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     });
   };
   const locateHighlighted = (node: HTMLDivElement, currentOffsets = offsets) => {
-    if (!highlightedId) { located.current = null; return false; }
+    if (!highlightedId) { located.current = null; locatedEstimated.current = null; return false; }
     const request = `${highlightRequestId}:${highlightedId}`;
     if (located.current === request) return false;
     const index = rows.findIndex(row => replyRowContains(row, highlightedId));
     cancelRestore(); pinned.current = false; setFollowing(false);
     if (index < 0) return false;
     located.current = request;
-    reading.current = { key: keys[index]!, messageId: sourceId(rows[index]), delta: Math.max(0, (node.clientHeight - (heights.current.get(keys[index]!) ?? 72)) / 2) };
+    const key = keys[index]!;
+    const measured = heights.current.get(key);
+    locatedEstimated.current = measured === undefined ? request : null;
+    reading.current = { key, messageId: sourceId(rows[index]), delta: Math.max(0, (node.clientHeight - (measured ?? 72)) / 2) };
     node.scrollTop = restoreConversationOffset(keys, currentOffsets, reading.current, origin())!;
     updateTop(node.scrollTop); persist();
     return true;
@@ -283,6 +287,15 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const wasHidden = hidden.current;
     hidden.current = false;
     if (wasHidden && locateHighlighted(node)) return;
+    if (highlightedId && !gesture.current.active && locatedEstimated.current === `${highlightRequestId}:${highlightedId}`) {
+      const index = rows.findIndex(row => replyRowContains(row, highlightedId));
+      const key = index >= 0 ? keys[index] : undefined;
+      const measured = key ? heights.current.get(key) : undefined;
+      if (key && measured !== undefined) {
+        locatedEstimated.current = null;
+        reading.current = { key, messageId: sourceId(rows[index]), delta: Math.max(0, (node.clientHeight - measured) / 2) };
+      }
+    }
     reconcilePosition(node, offsets, wasHidden);
   }, [keys, offsets, height, options.historyRevision, options.preserveMessageId, rows]);
 
@@ -433,6 +446,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     if (!highlightedId || !latest.current.ready) return;
     const ticket = ++referenceRequest.current, intent = navigationEpoch.current;
     located.current = null;
+    locatedEstimated.current = null;
     setReferenceStatus('loading');
     const active = () => ticket === referenceRequest.current && intent === navigationEpoch.current;
     try {
@@ -446,7 +460,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     return () => { referenceRequest.current++; };
   }, [highlightedId, highlightRequestId, options.ready]);
   useLayoutEffect(() => {
-    if (!highlightedId) { located.current = null; return; }
+    if (!highlightedId) { located.current = null; locatedEstimated.current = null; return; }
     const request = `${highlightRequestId}:${highlightedId}`;
     if (located.current === request) return;
     const node = scrollerRef.current;
@@ -469,6 +483,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     navigationEpoch.current++;
     referenceRequest.current++; setReferenceStatus('none');
     located.current = highlightedId ? `${highlightRequestId}:${highlightedId}` : null;
+    locatedEstimated.current = null;
     cancelRestore(); gesture.current = { active: true, direction };
     clearTimeout(gestureTimer.current);
     gestureTimer.current = setTimeout(() => { gesture.current.active = false; }, 120);
@@ -505,7 +520,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         userInitiated: gesture.current.active, direction: gesture.current.direction });
       pinned.current = decision.nextFollowing; setFollowing(decision.nextFollowing);
       if (decision.shouldReaffirmBottom) requestFollow();
-      else { if (!pinned.current) remember(); scheduler.current?.scheduleRefresh(); }
+      else { if (!pinned.current && !locatedEstimated.current) remember(); scheduler.current?.scheduleRefresh(); }
       persist();
     } };
 }

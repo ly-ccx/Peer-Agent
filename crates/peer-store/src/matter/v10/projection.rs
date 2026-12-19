@@ -767,16 +767,12 @@ fn verification_requires_active_partition(raw: &str) -> bool {
             return true;
         }
     }
-    if v.pointer("/deterministic_gate/state")
+    v.pointer("/deterministic_gate/state")
         .and_then(Value::as_str)
         == Some("blocked")
         && v.pointer("/deterministic_gate/codes")
             .and_then(Value::as_array)
             .is_some_and(|codes| codes.iter().any(|c| c.as_str() == Some("dirty_worktree")))
-    {
-        return true;
-    }
-    false
 }
 
 fn collect_active_matter_ids(
@@ -1603,7 +1599,27 @@ pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -
         if row["payload"]["subject"]["attemptId"] != id {
             return Err(Error::Corrupt);
         }
-        let (anchor,updated,turn):(String,i64,Option<String>)=tx.query_row("SELECT input_ref,updated_at,model_turn_id FROM turn_attempts WHERE logical_conversation_id=? AND attempt_id=? AND attempt_kind='foreground'",params![l,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (anchor, updated, turn): (String, i64, Option<String>) = tx.query_row(
+            "SELECT input_ref,updated_at,model_turn_id FROM turn_attempts WHERE logical_conversation_id=? AND attempt_id=? AND attempt_kind='foreground'",
+            params![l, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some(turn_id) = turn.as_deref()
+            && let Some((Some(raw), digest)) = tx
+                .query_row(
+                    "SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND attempt_id=? AND turn_id=? AND record_id=?",
+                    params![l, id, turn_id, format!("provider-failure-{turn_id}")],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            && hash(raw.as_bytes()) == digest
+            && let Ok(rec) = serde_json::from_str::<Value>(&raw)
+        {
+            row["providerFailure"] = json!({
+                "diagnostic": rec["diagnostic"],
+                "summary": rec["summary"],
+            });
+        }
         row["turnId"] = json!(turn);
         row["inputAnchor"] = json!(anchor);
         row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);

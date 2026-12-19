@@ -48,8 +48,71 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
             let Some(anchor) = row["inputAnchor"].as_str() else {
                 return Decoded::Unsupported;
             };
-            json!({"kind":"system_card","role":"assistant","card":"agent_unavailable",
-            "turnId":row["turnId"],"createdAt":row["failedAt"],"replyTo":[anchor],"meta":{"attemptId":row["entityId"],"errorCode":p["causeCode"],"diagnostic":p},"content":p["userSafeMessage"]})
+            let mut meta = json!({
+                "attemptId": row["entityId"],
+                "errorCode": p["causeCode"],
+                "diagnostic": p,
+            });
+            if let Some(diag) = row["providerFailure"]["diagnostic"].as_object() {
+                for key in [
+                    "errorCode",
+                    "httpStatus",
+                    "httpDetail",
+                    "providerCode",
+                    "providerParam",
+                    "circuitOpenUntil",
+                    "usageInterruption",
+                    "inputAutoRetryHeld",
+                ] {
+                    if let Some(val) = diag.get(key)
+                        && !val.is_null()
+                    {
+                        meta[key] = val.clone();
+                    }
+                }
+            }
+            let content = row["providerFailure"]["summary"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| json!(s))
+                .unwrap_or_else(|| p["userSafeMessage"].clone());
+            let turn_id = row["turnId"].as_str().unwrap_or("");
+            let card_id = if turn_id.is_empty() {
+                format!(
+                    "card:agent_unavailable:{}",
+                    row["id"].as_str().unwrap_or("")
+                )
+            } else {
+                format!("card:agent_unavailable:{turn_id}")
+            };
+            let actions = if turn_id.is_empty() {
+                json!([])
+            } else {
+                json!([{
+                    "id": "retry",
+                    "channel": "project-agent:retry",
+                    "payload": {
+                        "workspaceId": workspace,
+                        "turnId": turn_id,
+                    }
+                }])
+            };
+            json!({
+                "kind": "system_card",
+                "role": "assistant",
+                "card": "agent_unavailable",
+                "turnId": row["turnId"],
+                "createdAt": row["failedAt"],
+                "replyTo": [anchor],
+                "meta": meta,
+                "content": content,
+                "cards": [{
+                    "cardId": card_id,
+                    "kind": "agent_unavailable",
+                    "content": content,
+                    "actions": actions,
+                }],
+            })
         }
         ("boundary", "admission" | "reset" | "handoff") => {
             json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","content":"","nativeSessionGeneration":p["generation"]})
@@ -226,11 +289,73 @@ pub fn window(
             }
             return json!({"ok":false,"code":"NOT_FOUND"});
         };
-        let safe:Vec<_>=process.rounds.iter().map(|r|{
-            let calls:Vec<_>=r["toolCalls"].as_array().into_iter().flatten().map(|c|json!({"toolCallId":c["toolCallId"],"name":c["name"],"evidenceRef":c["evidenceRef"],"status":c["status"]})).collect();
-            json!({"toolCalls":calls})
-        }).collect();
-        return json!({"ok":true,"conversationId":main.logical,"messages":[{"kind":"agent_turn","id":process.turn,"turnId":process.turn,"rounds":safe,"traceModelSpans":process.spans,"meta":{"traceSummary":process.summary}}]});
+        let safe: Vec<_> = process
+            .rounds
+            .iter()
+            .map(|r| {
+                let calls: Vec<_> = r["toolCalls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        let mut call = serde_json::Map::new();
+                        for key in [
+                            "toolCallId",
+                            "name",
+                            "input",
+                            "result",
+                            "evidenceRef",
+                            "status",
+                            "startedAtMs",
+                            "endedAtMs",
+                            "durationMs",
+                            "trace",
+                            "capabilityId",
+                            "effectStatus",
+                            "dispatchOutcome",
+                        ] {
+                            if let Some(value) = c.get(key)
+                                && !value.is_null()
+                            {
+                                call.insert(key.to_owned(), value.clone());
+                            }
+                        }
+                        Value::Object(call)
+                    })
+                    .collect();
+                json!({ "toolCalls": calls })
+            })
+            .collect();
+        let mut meta = serde_json::Map::new();
+        meta.insert("traceSummary".to_owned(), json!(process.summary));
+        if let Some(started_at) = process.started_at {
+            meta.insert(
+                "diagnosticTiming".to_owned(),
+                json!({ "startedAt": started_at }),
+            );
+        }
+        let turn = json!({
+            "kind": "agent_turn",
+            "id": process.turn,
+            "turnId": process.turn,
+            "rounds": safe,
+            "traceModelSpans": process.spans,
+            "meta": Value::Object(meta),
+        });
+        let mut messages = vec![turn];
+        if let Ok(snap) = k.interaction_snapshot(main.workspace, main.bot, main.logical, None)
+            && let Ok(row) = snap.message(id)
+            && let Some(mut reply) = message(main.workspace, row)
+        {
+            reply["turnId"] = json!(process.turn);
+            messages.push(reply);
+        }
+        return json!({
+            "ok": true,
+            "conversationId": main.logical,
+            "processMessageId": id,
+            "messages": messages,
+        });
     }
     let before = opts.before.as_deref().filter(|id| !id.is_empty());
     let limit = opts.limit.unwrap_or(50).clamp(1, 100);

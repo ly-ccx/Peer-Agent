@@ -795,30 +795,36 @@ impl NativeProjectHost {
     fn renew_writer(&self, workspace: &str, now: i64) -> Result<(), ProjectError> {
         use peer_store::matter::{
             MATTER_DATABASE,
-            v10::{MatterKernelV10, WorkspaceMode},
+            v10::{Error as V10Error, MatterKernelV10, WorkspaceMode},
         };
         if !self.data_home.join(MATTER_DATABASE).exists() {
             return Ok(());
         }
         let unavailable = |_| ProjectError::code("MATTER_STORE_UNAVAILABLE");
         let mut k = MatterKernelV10::open_live(&self.data_home).map_err(unavailable)?;
-        let Some(state) = k.workspace_writer_state(workspace).map_err(unavailable)? else {
-            return Ok(());
-        };
-        if state.mode == WorkspaceMode::Paused {
-            return Ok(());
+        for attempt in 0..2 {
+            let Some(state) = k.workspace_writer_state(workspace).map_err(unavailable)? else {
+                return Ok(());
+            };
+            if state.mode == WorkspaceMode::Paused {
+                return Ok(());
+            }
+            if state.lease_until > now && state.owner != self.host_id() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            match k.acquire_or_renew_workspace_lease(
+                workspace,
+                self.host_id(),
+                Some(state.generation),
+                now,
+                15000,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(V10Error::Fenced) if attempt == 0 => continue,
+                Err(V10Error::Fenced) => return Err(ProjectError::code("LEASE_REQUIRED")),
+                Err(_) => return Err(ProjectError::code("MATTER_STORE_UNAVAILABLE")),
+            }
         }
-        if state.lease_until > now && state.owner != self.host_id() {
-            return Err(ProjectError::code("LEASE_REQUIRED"));
-        }
-        k.acquire_or_renew_workspace_lease(
-            workspace,
-            self.host_id(),
-            Some(state.generation),
-            now,
-            15000,
-        )
-        .map_err(unavailable)?;
         Ok(())
     }
 

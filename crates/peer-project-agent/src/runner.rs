@@ -980,7 +980,13 @@ impl ProjectAgentRunner {
         let at = now_iso();
         if let Some(t) = logical::current(ctx.conversation_id) {
             if http_status.is_some() {
-                let _=t.private(&json!({"kind":"execution_progress","id":format!("provider-failure-{}",ctx.turn_id),"turnId":ctx.turn_id,"diagnostic":meta}));
+                let _ = t.private(&json!({
+                    "kind": "execution_progress",
+                    "id": format!("provider-failure-{}", ctx.turn_id),
+                    "turnId": ctx.turn_id,
+                    "diagnostic": meta,
+                    "summary": content,
+                }));
             }
             t.model_rejected.store(
                 code == "model_http_rejected"
