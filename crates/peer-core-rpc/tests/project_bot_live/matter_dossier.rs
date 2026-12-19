@@ -244,9 +244,9 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             "instanceId":instance,"manifestId":manifest,"displayName":instance,
             "enabled":true,"authMode":"byos","binaryPath":binary,
         });
-        if manifest == "claude_code" {
-            let account = home.path().join("fixture-claude-config");
-            fs::create_dir(&account).unwrap();
+        if matches!(manifest, "codex" | "claude_code" | "opencode") {
+            let account = home.path().join(format!("fixture-{instance}-config"));
+            fs::create_dir_all(&account).unwrap();
             settings["configDir"] = json!(account);
         }
         let saved = client
@@ -2250,9 +2250,11 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
     let binary = binaries.path().join("fixture-matter-acp");
     fs::write(&binary, include_bytes!("../fixtures/matter-handoff-acp.py")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let opencode_config = home.path().join("fixture-matter-acp-config");
+    fs::create_dir_all(&opencode_config).unwrap();
     let runtime = client.call("runtime.instances.upsert", json!({"instance":{
         "instanceId":"fixture-matter-acp","manifestId":"opencode","displayName":"Matter ACP fixture",
-        "enabled":true,"authMode":"byos","binaryPath":binary
+        "enabled":true,"authMode":"byos","binaryPath":binary,"configDir":opencode_config
     }})).await;
     assert_eq!(
         runtime["instance"]["instanceId"], "fixture-matter-acp",

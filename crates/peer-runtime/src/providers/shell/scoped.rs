@@ -1581,6 +1581,11 @@ mod tests {
         assert!(prepare(&scope, "rg 'ADR 156' ../Peer-Knowledge/knowledge/decisions").is_ok());
         assert!(prepare(&scope, "git -C ../Peer-Knowledge status").is_ok());
 
+        let forward_path = |path: &Path| {
+            let text = path.to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            text.replace('\\', "/")
+        };
         // Writes outside executionRoot and all protected/host paths stay hard-denied.
         for denied in [
             "echo bad > ../Peer-Knowledge/evil.md".to_owned(),
@@ -1588,7 +1593,12 @@ mod tests {
             "cat ../Peer-Knowledge/.git/config".to_owned(),
             "cat ../.ssh/id_rsa".to_owned(),
             format!("cat '{}'", host_runtime.join("spec.md").display()),
+            format!("cat '{}'", forward_path(&host_runtime.join("spec.md"))),
             format!("cat '{}'", home.join("credentials.vault.json").display()),
+            format!(
+                "cat '{}'",
+                forward_path(&home.join("credentials.vault.json"))
+            ),
             "git -C ../Peer-Knowledge commit -m nope".to_owned(),
         ] {
             let err = match prepare(&scope, &denied) {

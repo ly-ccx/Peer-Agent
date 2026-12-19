@@ -43,18 +43,11 @@ use tokio::{
 fn init_committed_task_repo(workspace: &Path) {
     for args in [
         &["init", "-b", "main"][..],
-        &[
-            "-c",
-            "user.name=Peer Test",
-            "-c",
-            "user.email=peer-test@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "Initial task baseline",
-        ],
+        &["config", "user.name", "Peer Test"][..],
+        &["config", "user.email", "peer-test@example.test"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["config", "core.autocrlf", "false"][..],
+        &["commit", "--allow-empty", "-m", "Initial task baseline"],
     ] {
         let git = Command::new("git")
             .args(args)
@@ -5580,6 +5573,8 @@ async fn acp_fixture(case: &str) {
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
+    let acp_config_dir = home.join("fixture-acp-config");
+    fs::create_dir_all(&acp_config_dir).unwrap();
     let (mut client, handle) = spawn_live_server(&home, None).await;
     let saved = client
         .call(
@@ -5587,6 +5582,7 @@ async fn acp_fixture(case: &str) {
             json!({"instance": {
                 "instanceId":"acp-test","manifestId":"opencode","displayName":"Fixture ACP",
                 "enabled":true,"authMode":"byos","binaryPath":executable,
+                "configDir":acp_config_dir,
             }}),
         )
         .await;

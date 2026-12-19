@@ -217,11 +217,23 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
 
 // Both conversation turns and plan episodes enter here before preparation.
 // Mounts apply to a single read, never to a directory scan or a write.
+/// Rejects any `..` parent-directory traversal segment, including when a
+/// Windows verbatim prefix (`\\?\`) causes `Path::components()` to emit
+/// `".."` (or a forward-slash segment containing `".."`) as
+/// `Component::Normal` instead of `Component::ParentDir`.
+fn has_parent_dir_segment(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::ParentDir => true,
+        std::path::Component::Normal(part) => part
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|segment| segment == ".."),
+        _ => false,
+    })
+}
+
 pub(super) fn mounted_read(root: &Path, raw: &Path, capability: &str) -> Option<PathBuf> {
-    if raw
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
+    if has_parent_dir_segment(raw) {
         return None;
     }
     let path = if raw.is_absolute() {
@@ -730,6 +742,7 @@ fn existing_real(root: &Path, path: &Path) -> Result<Option<PathBuf>, HostError>
 
 fn existing_matter_relative(matter: &Path, raw: &Path) -> Result<Option<PathBuf>, HostError> {
     if raw.is_absolute()
+        || has_parent_dir_segment(raw)
         || raw.components().any(|component| {
             matches!(
                 component,
@@ -843,6 +856,23 @@ mod tests {
             std::os::unix::fs::symlink(&image, &link).unwrap();
             assert!(read_image(&link).is_none());
         }
+    }
+
+    #[test]
+    fn verbatim_parent_dir_segments_are_rejected_cross_platform() {
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\../bound/shot.png"
+        )));
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\..\bound\shot.png"
+        )));
+        assert!(has_parent_dir_segment(Path::new("../bound/shot.png")));
+        assert!(!has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\shot..png"
+        )));
+        assert!(!has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\shot.png"
+        )));
     }
 
     #[test]

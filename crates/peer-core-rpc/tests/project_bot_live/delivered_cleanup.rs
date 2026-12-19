@@ -125,7 +125,9 @@ async fn check(restart: bool, workbench: bool) {
     let (endpoint, observed, stop) = dossier_model(respond).await;
     let start = || WorkspaceDaemon::start(home, Some(make_test_loader(endpoint.clone())));
     let mut daemon = start().await;
-    let registered = daemon.rpc("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-matter-acp","manifestId":"opencode","displayName":"Matter ACP fixture","enabled":true,"authMode":"byos","binaryPath":binary}})).await;
+    let opencode_config = home.join("fixture-matter-acp-config");
+    fs::create_dir_all(&opencode_config).unwrap();
+    let registered = daemon.rpc("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-matter-acp","manifestId":"opencode","displayName":"Matter ACP fixture","enabled":true,"authMode":"byos","binaryPath":binary,"configDir":opencode_config}})).await;
     assert_eq!(
         registered["instance"]["instanceId"], "fixture-matter-acp",
         "{registered}"

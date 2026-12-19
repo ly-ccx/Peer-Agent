@@ -247,7 +247,9 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
     let (endpoint, observed, stop) = spawn_mock_sse_queue(vec![], "qa-reply").await;
     let (mut client, handle) =
         spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
-    let saved=client.call("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-codex","manifestId":"codex","displayName":"Fixture","enabled":true,"authMode":"byos","binaryPath":binary}})).await;
+    let codex_config = home.path().join("fixture-codex-config");
+    fs::create_dir_all(&codex_config).unwrap();
+    let saved=client.call("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-codex","manifestId":"codex","displayName":"Fixture","enabled":true,"authMode":"byos","binaryPath":binary,"configDir":codex_config}})).await;
     assert_eq!(saved["instance"]["instanceId"], "fixture-codex", "{saved}");
     let created = client
         .call(

@@ -133,27 +133,33 @@ print(json.dumps({
     ];
     let store = RuntimeInstanceStore::new(home);
     for (id, manifest, name, bin, script) in specs {
-        let exe = bin_dir.join(bin);
+        let exe_name = if cfg!(windows) {
+            format!("{bin}.exe")
+        } else {
+            bin.to_owned()
+        };
+        let exe = bin_dir.join(exe_name);
         fs::write(&exe, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let mut instance = json!({
+            "instanceId": id,
+            "manifestId": manifest,
+            "displayName": name,
+            "enabled": true,
+            "authMode": "byos",
+            "binaryPath": exe,
+        });
+        if matches!(manifest, "codex" | "claude_code" | "opencode") {
+            let config_dir = home.join("test-runtime-configs").join(id);
+            fs::create_dir_all(&config_dir).unwrap();
+            instance["configDir"] = json!(config_dir);
+        }
         store
-            .upsert(
-                serde_json::from_value(json!({
-                    "instance": {
-                        "instanceId": id,
-                        "manifestId": manifest,
-                        "displayName": name,
-                        "enabled": true,
-                        "authMode": "byos",
-                        "binaryPath": exe,
-                    }
-                }))
-                .unwrap(),
-            )
+            .upsert(serde_json::from_value(json!({ "instance": instance })).unwrap())
             .unwrap();
     }
     vec![
