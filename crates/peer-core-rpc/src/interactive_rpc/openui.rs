@@ -282,13 +282,9 @@ fn is_native_payload(obj: &Map<String, Value>) -> bool {
     {
         return true;
     }
-    if obj.get("viewId").and_then(Value::as_str).is_some()
+    obj.get("viewId").and_then(Value::as_str).is_some()
         && obj.get("generation").and_then(Value::as_str).is_some()
         && obj.get("token").and_then(Value::as_str).is_some()
-    {
-        return true;
-    }
-    false
 }
 
 pub(crate) fn assert_state_material(value: &Value) -> Result<(), InteractiveValidationError> {

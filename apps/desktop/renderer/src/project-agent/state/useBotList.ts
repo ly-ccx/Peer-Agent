@@ -74,6 +74,8 @@ export function useBotList(active = true, startupFocus = true) {
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
   const catalogRef = useRef<readonly BotListItem[]>([]);
+  const searchHitsRef = useRef<{ query: string; items: readonly BotListItem[] } | null>(null);
+  searchHitsRef.current = searchHits;
   const openedRef = useRef(openedId);
   openedRef.current = openedId;
 
@@ -164,6 +166,12 @@ export function useBotList(active = true, startupFocus = true) {
       else if (result?.code === 'ARCHIVED' || result?.code === 'NOT_FOUND') updates.push({ workspaceId, item: null });
     }
     if (generation !== reloadGeneration.current || updates.length === 0) return;
+    const removed = new Set(updates.filter(update => !update.item).map(update => update.workspaceId));
+    if (removed.size > 0) {
+      setSearchHits(current => current
+        ? { ...current, items: current.items.filter(item => !removed.has(item.workspaceId)) }
+        : null);
+    }
     replaceCatalog(applyBotRefresh(catalogRef.current, updates), beforeRead);
   }, [reload, replaceCatalog]);
 
@@ -275,14 +283,24 @@ export function useBotList(active = true, startupFocus = true) {
       void clientApi.projectAgentSearch({ query: text }).then((result) => {
         if (cancelled) return;
         if (!result?.ok) return;
-        setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
+        const serverItems = result.items ?? [];
+        const missing = serverItems.filter(
+          item => !catalogRef.current.some(existing => existing.workspaceId === item.workspaceId),
+        );
+        if (missing.length > 0) {
+          replaceCatalog(applyBotRefresh(
+            catalogRef.current,
+            missing.map(item => ({ workspaceId: item.workspaceId, item })),
+          ));
+        }
+        setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, serverItems, result.hits ?? []) });
       }).catch(() => {});
     }, BOT_SEARCH_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, catalog, active]);
+  }, [query, catalog, active, replaceCatalog]);
 
   const trimmedQuery = query.trim();
   const searched = trimmedQuery
@@ -305,9 +323,16 @@ export function useBotList(active = true, startupFocus = true) {
   const openBot = useCallback((workspaceId: string) => {
     navigated.current = true;
     try { localStorage.setItem(LAST_BOT_KEY, workspaceId); } catch { /* Selection still works in memory. */ }
+    if (!catalogRef.current.some(item => item.workspaceId === workspaceId)) {
+      const matched = searchHitsRef.current?.items.find(item => item.workspaceId === workspaceId);
+      if (matched) {
+        replaceCatalog(applyBotRefresh(catalogRef.current, [{ workspaceId, item: matched }]));
+      }
+      void refreshIds([workspaceId]);
+    }
     setOpenedId(workspaceId);
     setHighlightedId(workspaceId);
-  }, []);
+  }, [refreshIds, replaceCatalog]);
 
   const finishCreate = useCallback(async (result: { ok?: boolean; code?: string; workspaceId?: string }): Promise<BotCreateResult> => {
     if (result?.code === 'CANCELLED') return { ok: false, code: 'CANCELLED' };

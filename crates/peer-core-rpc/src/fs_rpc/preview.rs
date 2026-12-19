@@ -2249,10 +2249,13 @@ fn valid_preview_reference(value: &Value) -> bool {
         return false;
     }
     #[cfg(not(windows))]
-    if path_str.starts_with("//") {
-        return false;
+    {
+        !path_str.starts_with("//")
     }
-    true
+    #[cfg(windows)]
+    {
+        true
+    }
 }
 
 fn inspect_preview_file(

@@ -179,12 +179,25 @@ pub mod mac {
     fn live_image_tracks_move_and_refuses_untrusted_siblings() {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::os::unix::fs::{PermissionsExt, symlink};
-        use std::process::Stdio;
+        use std::process::{Child, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
 
         const HOLD_ENV: &str = "PEER_TEST_SIBLING_HOLD";
         const READY_MARKER: &str = "PEER_SIBLING_READY";
         if std::env::var_os(HOLD_ENV).is_some() {
-            println!("{READY_MARKER}");
+            // Under RUST_TEST_THREADS=1 libtest writes `test <name> ... ` without a
+            // trailing newline before running the test body. Emit a leading newline so
+            // the marker always lands on its own line regardless of test-thread mode.
+            println!("\n{READY_MARKER}");
             let _ = std::io::stdout().flush();
             let mut buf = Vec::new();
             let _ = std::io::stdin().read_to_end(&mut buf);
@@ -216,41 +229,49 @@ pub mod mac {
                 .unwrap()
                 .success()
         );
-        let mut process = Command::new(&native)
-            .args([
-                "--exact",
-                "credentials::sibling::mac::live_image_tracks_move_and_refuses_untrusted_siblings",
-                "--nocapture",
-            ])
-            .env(HOLD_ENV, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = process.stdin.take().unwrap();
-        let stdout = process.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut ready = false;
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap() > 0 {
-            if line.trim() == READY_MARKER {
-                ready = true;
-                break;
+        let mut guard = ChildGuard(
+            Command::new(&native)
+                .args([
+                    "--exact",
+                    "credentials::sibling::mac::live_image_tracks_move_and_refuses_untrusted_siblings",
+                    "--nocapture",
+                ])
+                .env(HOLD_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdin = guard.0.stdin.take().unwrap();
+        let stdout = guard.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut ready = false;
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains(READY_MARKER) {
+                    ready = true;
+                    break;
+                }
+                line.clear();
             }
-            line.clear();
-        }
+            let _ = tx.send(ready);
+        });
+        let ready = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for relocated helper child to signal ready");
         assert!(
             ready,
             "relocated helper child exited before signaling ready"
         );
-        let first = image(process.id(), suffix);
+        let first = image(guard.0.id(), suffix);
         fs::rename(&old, &moved).unwrap();
         fs::remove_dir(root.join("old")).unwrap();
-        let second = image(process.id(), suffix);
+        let second = image(guard.0.id(), suffix);
         drop(stdin);
-        let _ = process.kill();
-        process.wait().unwrap();
+        drop(guard);
         assert_eq!(first.unwrap(), native);
         let current = second.unwrap();
         assert_eq!(current, moved.join(suffix));

@@ -2609,6 +2609,7 @@ mod tests {
         assert!(!page.messages.iter().any(|m| m["purpose"] == "answer"));
     }
 
+    #[cfg(unix)]
     async fn fail_frozen_input(host: &NativeProjectHost, w: &str) {
         let cancel = CancellationToken::new();
         host.recover_workspace_barrier(w, &cancel).await.unwrap();

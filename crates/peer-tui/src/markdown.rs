@@ -422,13 +422,9 @@ fn is_likely_file_path(raw: &str, allow_spaces_in_abs: bool) -> bool {
     }
 
     if let Some(rest) = base.strip_prefix("~/") {
-        if rest.is_empty()
+        return !(rest.is_empty()
             || !rest.chars().any(|c| c.is_alphanumeric())
-            || (has_spaces && !rest.rsplit('/').next().is_some_and(has_file_extension))
-        {
-            return false;
-        }
-        return true;
+            || (has_spaces && !rest.rsplit('/').next().is_some_and(has_file_extension)));
     }
 
     if base.starts_with('/') {

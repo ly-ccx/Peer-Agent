@@ -308,7 +308,9 @@ export function BotListShell({
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
   useEffect(() => { drawerEntered.current = drawerMemory.open; }, [drawerMemory.open]);
   const pageOverride = activePage === 'automations' || activePage === 'tools';
-  const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
+  const opened = list.catalog.find((item) => item.workspaceId === list.openedId)
+    ?? list.visible.find((item) => item.workspaceId === list.openedId)
+    ?? null;
   const visibleUtility = !splitRun && utility?.workspaceId === opened?.workspaceId ? utility : null;
   const openDirectory = (view: WorkDirectory, trigger?: HTMLElement, automationId?: string, pageId?: string) => {
     if (!opened) return;

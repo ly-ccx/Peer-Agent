@@ -16,16 +16,20 @@ use std::{
 
 fn assert_isolated_smoke_home(raw: &str) -> PathBuf {
     let home = Path::new(raw).canonicalize().unwrap();
-    assert!(home.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    assert!(home.starts_with(&temp));
+    let is_smoke_home = home.ends_with("data")
+        && home
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().starts_with("peer-bot-shell-smoke-"));
+    let is_ui_fixture_home = home
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("peer-ui-fixture-test-"));
     assert!(
-        home.ends_with("data")
-            && home
-                .parent()
-                .unwrap()
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("peer-bot-shell-smoke-")
+        is_smoke_home || is_ui_fixture_home,
+        "refusing non-isolated fixture home: {}",
+        home.display()
     );
     home
 }

@@ -52,3 +52,72 @@ for (const failure of ['timeout', 'rejected']) {
     assert.equal(states.at(-1), 'ready');
   });
 }
+
+test('useBotList merges authoritative search hits into catalog so clicking a newly created bot before project-agent:changed opens cleanly', async () => {
+  const created = { workspaceId: 'wave-5', profile: { workspaceId: 'wave-5', displayName: 'Wave Five' } };
+  const initial = [{ workspaceId: 'main', profile: { workspaceId: 'main', displayName: 'Main' } }];
+  let currentCatalog = initial;
+  let openedId: string | null = null;
+  const searchEffects: (() => void)[] = [];
+  const api = {
+    projectAgentList: async () => ({ ok: true, items: initial }),
+    projectAgentSearch: async () => ({ ok: true, items: [created], hits: [] }),
+    projectAgentGet: async ({ workspaceId }: { workspaceId: string }) => ({ ok: true, item: workspaceId === 'wave-5' ? created : initial[0] }),
+    onProjectAgentChanged: () => {},
+    onProjectAgentConversationChanged: () => {},
+    workspaceList: async () => ({ workspaces: [] }),
+  };
+  const identity = (x: unknown) => x;
+  let stateIndex = 0;
+  const dependencies = {
+    useEffect: (fn: () => void) => {
+      if (fn.toString().includes('projectAgentSearch')) searchEffects.push(fn);
+    },
+    useCallback: identity,
+    useMemo: (fn: () => unknown) => fn(),
+    useRef: (current: unknown) => ({ current }),
+    useState: (value: unknown) => {
+      const slot = stateIndex++;
+      // slot 1 = catalog, slot 3 = query, slot 5 = openedId
+      if (slot === 1) return [currentCatalog, (v: typeof initial) => { currentCatalog = v; }];
+      if (slot === 3) return ['Wave Five', () => {}];
+      if (slot === 5) return [openedId, (v: string | null | ((cur: string | null) => string | null)) => {
+        openedId = typeof v === 'function' ? v(openedId) : v;
+      }];
+      return [value, () => {}];
+    },
+    useGlobalBotPreferences: () => ({}),
+    clientApi: api,
+    visibleBotList: identity,
+    filterBotList: (items: unknown[]) => items,
+    mergeBotSearch: (_cat: unknown[], items: unknown[]) => items,
+    applyBotRefresh: (items: typeof initial, updates: { workspaceId: string; item: typeof created | null }[]) => {
+      const next = [...items];
+      for (const u of updates) {
+        if (u.item && !next.some(row => row.workspaceId === u.workspaceId)) next.push(u.item);
+      }
+      return next;
+    },
+    retainSelectedId: (selected: string | null, items: typeof initial) =>
+      selected && items.some(row => row.workspaceId === selected) ? selected : null,
+    retainProfileReceipts: (_a: unknown, _b: unknown, next: unknown) => next,
+    reconcileFacts: (_old: unknown, next: unknown) => next,
+    isGlobalBotProfile: () => false,
+    isBotDisplayInvalidation: () => false,
+    botSwitchViewCache: { retained: () => [] },
+    readBotDetails: Object.assign((workspaceId: string) => api.projectAgentGet({ workspaceId }), { invalidate() {} }),
+    createConversationRefresh: (read: () => Promise<void>) => createConversationRefresh(read, { active: false }),
+  };
+  const source = readFileSync(new URL('useBotList.ts', import.meta.url), 'utf8');
+  const exports = {} as { useBotList: () => { openBot: (id: string) => void } };
+  runInNewContext(ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } }).outputText, { exports, require: () => dependencies, setTimeout, clearTimeout });
+  const result = exports.useBotList();
+  assert.equal(searchEffects.length, 1, 'search effect must register');
+  searchEffects[0]!();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(currentCatalog.some(item => item.workspaceId === 'wave-5'), 'search-discovered bot must enter catalog');
+  result.openBot('wave-5');
+  assert.equal(openedId, 'wave-5');
+});

@@ -2818,6 +2818,19 @@ pub fn get_session_projected(
         session["report"] = report;
     }
 
+    session["taskPlan"] = json!({
+        "planId": plan["planId"],
+        "conversationId": plan["conversationId"],
+        "title": plan["title"],
+        "goal": plan["goal"],
+        "tasks": plan["tasks"],
+        "boundaries": plan["boundaries"],
+        "targetWorkspacePath": plan["targetWorkspacePath"],
+        "delegationOrigin": plan["delegationOrigin"],
+        "baseCommit": plan["baseCommit"],
+        "deliveryBinding": plan["deliveryBinding"],
+    });
+
     Some(session)
 }
 

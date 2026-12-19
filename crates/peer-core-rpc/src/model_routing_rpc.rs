@@ -866,10 +866,7 @@ fn meets_capability(
     if structured && !model.structured {
         return false;
     }
-    if min_ctx > 0 && model.context_tokens < min_ctx {
-        return false;
-    }
-    true
+    min_ctx == 0 || model.context_tokens >= min_ctx
 }
 
 fn missing_text(role: &str, reason: &str) -> String {

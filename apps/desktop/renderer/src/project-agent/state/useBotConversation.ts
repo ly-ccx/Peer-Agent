@@ -584,7 +584,6 @@ export function useBotConversation(
   }, [recovery.session, decorated, pending, received, conversationId, slot]);
   const answer = useCallback(async (text: string, answerTo?: string) => {
     const ticket = generationRef.current;
-    setFollowRequestId(value => value + 1);
     return received(await recovery.session.send({ text, answerTo, useDraft: false }), ticket);
   }, [recovery.session, received]);
   const sendQuotedReply = useCallback(async (text: string, quoteRefs: readonly string[]) => {
