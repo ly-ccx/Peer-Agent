@@ -15,7 +15,7 @@ export async function checkBotChoiceMotion({ page, ask, canonical, until, report
       const { card, replyId } = await ask();
       // The scroll assertion measures a person reading the card, including
       // while a new reply arrives below. Enter that mode through a real gesture.
-      await wheelBotConversation(page, -1);
+      await wheelBotConversation(page, -48);
       await page.getByRole('button', { name: '回到最新消息', exact: true }).waitFor();
       await card.scrollIntoViewIfNeeded();
       await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });

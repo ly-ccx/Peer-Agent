@@ -3,12 +3,16 @@ mod bot_direct_step;
 pub mod browser;
 pub mod design_selection;
 pub mod group_chat;
+pub mod handoff;
+pub mod model_routing;
+pub mod orchestration;
 pub mod pages;
 pub mod presence;
 pub mod prompt_skill;
 pub mod routine;
 pub mod runtime_harness;
 pub mod runtime_manifest;
+pub mod subscription_catalog;
 pub mod vault;
 pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
@@ -206,3 +210,8 @@ pub mod memory;
 pub mod project_matter;
 
 pub mod reply_trace;
+
+pub mod quiet_feed;
+pub mod verification;
+pub use quiet_feed::*;
+pub mod projection;

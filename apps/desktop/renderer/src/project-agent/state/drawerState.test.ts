@@ -141,9 +141,16 @@ test('legacy Bot tabs map to the matching four-tab destination', () => {
 });
 
 test('宽窗口推开对话，窄窗口覆盖', () => {
-  assert.equal(drawerLayout(960), 'push');
-  assert.equal(drawerLayout(1200), 'push');
-  assert.equal(drawerLayout(959), 'cover');
+  for (const sidebar of [240, 360]) {
+    for (const viewport of [960, 1040]) {
+      assert.equal(drawerLayout(viewport, sidebar, 412), 'cover');
+      assert.equal(drawerLayout(viewport, sidebar), 'cover');
+    }
+    assert.equal(drawerLayout(1280, sidebar), 'push');
+  }
+  assert.equal(drawerLayout(960, 0), 'push');
+  assert.equal(drawerLayout(1280, 360, 461), 'cover');
+  assert.equal(drawerLayout(1280, 360, 460), 'push');
 });
 
 test('任务按需要你、进行中、排队、已完成分组', () => {
@@ -321,7 +328,7 @@ test('task status distinguishes live verification, pending reports, failures and
     [{ status: 'verifying' }, '正在核对结果'],
     [{ status: 'result_ready', verificationActive: true, followUp: awaitingReport }, '正在核对结果'],
     [{ status: 'result_ready', followUp: awaitingReport }, '等待主机器人汇报结果'],
-    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '结果未通过检查'],
+    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '核对未通过'],
     [{ status: 'waiting_user', statusLabel: '等待你', followUp: { ...awaitingReport, owner: 'user', reason: 'human_request' } }, '等待你'],
     [{ status: 'accepted', statusLabel: '已完成' }, '已完成'],
     [{ status: 'cancelled', statusLabel: '已取消' }, '已取消'],
@@ -331,6 +338,37 @@ test('task status distinguishes live verification, pending reports, failures and
     assert.ok(session);
     assert.equal(formatDrawerSessionStatus(session, i18n), label);
   }
+
+  const dirtyBlocked = readDrawerSession({
+    sessionId: 'dirty',
+    status: 'result_ready',
+    followUp: { ...awaitingReport, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'r1',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['dirty_worktree'] },
+      semantic_verification: null,
+    },
+  });
+  assert.ok(dirtyBlocked);
+  assert.equal(formatDrawerSessionStatus(dirtyBlocked, i18n), '工作树有未提交改动');
+  assert.equal(formatDrawerSessionStatus(dirtyBlocked, createI18n('en-US')), 'Worktree has uncommitted changes');
+
+  const noCommitBlocked = readDrawerSession({
+    sessionId: 'empty',
+    status: 'result_ready',
+    followUp: { ...awaitingReport, reason: 'verification_failed' },
+    verificationV2: {
+      revision: 'r2',
+      execution_status: 'completed',
+      delivery_validity: 'valid',
+      deterministic_gate: { state: 'blocked', codes: ['no_code_changes'] },
+      semantic_verification: null,
+    },
+  });
+  assert.ok(noCommitBlocked);
+  assert.equal(formatDrawerSessionStatus(noCommitBlocked, i18n), '本次未产生代码提交');
 });
 
 test('working plan accepts bounded host facts and normalizes nullable optional fields', () => {
@@ -410,10 +448,47 @@ test('frozen worker selection carries only the recorded and recognized effort', 
   assert.equal(recorded.modelProviderId, 'worker-id');
   assert.equal(recorded.modelEffort, 'xhigh');
   assert.equal(read({ ...worker, reasoningEffort: 'off' }).modelEffort, 'off');
-  for (const legacy of [worker, { ...worker, reasoningEffort: 'unknown' }, { ...worker, reasoningEffort: null }]) {
+  assert.equal(read({ ...worker, reasoningEffort: 'ultra' }).modelEffort, 'ultra');
+  assert.equal(read({ ...worker, reasoningEffort: 'minimal' }).modelEffort, 'minimal');
+  for (const legacy of [worker, { ...worker, reasoningEffort: 'bad effort' }, { ...worker, reasoningEffort: null }]) {
     assert.equal(read(legacy).modelLabel, 'worker-model');
     assert.equal('modelEffort' in read(legacy), false);
   }
   assert.equal(read('legacy-model').modelLabel, 'legacy-model');
   assert.equal(read('legacy-model').modelEffort, undefined);
+  assert.equal(read('default').modelLabel, '');
+  assert.equal(read('Default').modelId, undefined);
+  const placeholder = read({ modelId: 'default', modelProviderId: 'native', reasoningEffort: 'default' });
+  assert.equal(placeholder.modelLabel, '');
+  assert.equal(placeholder.modelId, undefined);
+  assert.equal(placeholder.modelProviderId, undefined);
+  assert.equal(placeholder.modelEffort, 'default');
+  const glm = read({ modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn', reasoningEffort: 'high' });
+  assert.equal(glm.modelLabel, 'glm-5.4');
+  assert.equal(glm.modelId, 'glm-5.4');
+  assert.equal(glm.modelProviderId, 'glm-coding-plan-cn');
+});
+
+test('active running session never displays misleading stalled interruption copy from legacy projection', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const running = readDrawerSession({
+    sessionId: 'run-stalled-label',
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  })!;
+  assert.equal(formatDrawerSessionStatus(running, zh), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en), 'Still running · awaiting output');
+  assert.equal(formatDrawerSessionStatus(running, zh, '推进中断'), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en, '推进中断'), 'Still running · awaiting output');
+
+  const starting = readDrawerSession({ sessionId: 'start-stalled-label', status: 'starting', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(starting, zh), '仍在执行，暂无新输出');
+
+  // True paused or failed states keep their actual stopped/interrupted labels.
+  const paused = readDrawerSession({ sessionId: 'paused-real', status: 'paused', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(paused, zh), '推进中断');
+  const failed = readDrawerSession({ sessionId: 'failed-real', status: 'failed', statusLabel: '已失败' })!;
+  assert.equal(formatDrawerSessionStatus(failed, zh), '已失败');
 });

@@ -1,8 +1,8 @@
 /**
  * 「默认打开程序」的记忆与解析。
  *
- * 存储落在 settings.json 的 `preferredEditor` 命名空间（{ editorId }），走既有
- * settings-store 的浅合并写，不新开存储文件。
+ * 存储落在统一设置的 `preferredEditor` 命名空间（{ editorId }），走 Rust Core
+ * `settings.update` 的浅合并写，不新开存储文件。
  *
  * 该模块存在的意义不是包一层 get/set，而是收口一个真实问题：**记住的编辑器可能已经
  * 被卸载**。resolve() 保证「返回的 editorId 一定是本机当前可用的」，否则回退到候选表
@@ -67,13 +67,19 @@ export function createEditorPreferenceService({ getSettings, mergeSettings, dete
       if (!detect().some((editor) => editor.id === editorId)) {
         return { ok: false, reason: 'editor_not_found' };
       }
-      merge({ [PREFERRED_EDITOR_SETTINGS_KEY]: { editorId } });
+      const saved = merge({ [PREFERRED_EDITOR_SETTINGS_KEY]: { editorId } });
+      if (saved && typeof saved.then === 'function') {
+        return saved.then(() => ({ ok: true, editorId }));
+      }
       return { ok: true, editorId };
     },
 
     /** 忘记选择，回到「候选首项」。 */
     clearDefault() {
-      merge({ [PREFERRED_EDITOR_SETTINGS_KEY]: {} });
+      const saved = merge({ [PREFERRED_EDITOR_SETTINGS_KEY]: {} });
+      if (saved && typeof saved.then === 'function') {
+        return saved.then(() => ({ ok: true }));
+      }
       return { ok: true };
     },
   });

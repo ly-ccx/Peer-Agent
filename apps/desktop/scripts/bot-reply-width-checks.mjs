@@ -88,7 +88,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
         const thread = get('.bot-thread');
         const style = getComputedStyle(tinyBody);
         return {
-          column: rect(tinyBody.closest('.bot-thread-row')), composer: rect(get('.bot-composer-unit')),
+          column: rect(tinyBody.closest('.bot-thread-row')), composer: rect(get('.bot-composer')),
           card: rect(get('[data-card-id="fit-card"]')), thread: { ...rect(thread), ...scroll(thread) },
           user: rect(get('#bot-msg-fit-user .bot-user-content')),
           tiny: rect(tinyBody), tinyText: rangeRect(tinyBody.querySelector('p')),

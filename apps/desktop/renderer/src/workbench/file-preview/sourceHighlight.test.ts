@@ -28,6 +28,13 @@ for (const extension of ['ts', 'tsx']) {
   }
 }
 
+test('html source highlights through the registered xml id', () => {
+  const result = highlightSourceLines('<h1 class="title">设置界面</h1>\n', 'html');
+  assert.equal(result.language, 'xml');
+  assert.match(result.lines.join('\n'), /hljs-/);
+  assert.equal(result.lines.map(decodeHighlightedLine).join('\n'), '<h1 class="title">设置界面</h1>\n');
+});
+
 test('source limit includes boundary; oversized fallback keeps original text and does not poison chat cache', () => {
   const boundary = '// ' + 'x'.repeat(MAX_SOURCE_HIGHLIGHT_CHARS - 3);
   assert.equal(highlightSourceCode(boundary, 'ts').language, 'typescript');

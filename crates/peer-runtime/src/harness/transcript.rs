@@ -5,8 +5,14 @@ use peer_store::ConversationStore;
 use serde_json::{Value, json};
 use std::path::Path;
 
+type ForegroundReceipt = dyn Fn(&Value) -> Result<bool, &'static str> + Send + Sync;
 pub struct HarnessTranscript {
+    foreground: Option<Box<ForegroundReceipt>>,
     store: ConversationStore,
+    task: Option<(
+        peer_store::matter::MatterStore,
+        peer_store::matter::v10::TransportClaim,
+    )>,
     conversation: String,
     bot: String,
     matter: Option<String>,
@@ -22,11 +28,38 @@ impl HarnessTranscript {
     ) -> Self {
         Self {
             store: ConversationStore::new(home),
+            task: None,
+            foreground: None,
             conversation: conversation.into(),
             bot: bot.into(),
             matter: matter.map(str::to_owned),
             role,
         }
+    }
+    pub fn with_foreground(
+        mut self,
+        handler: impl Fn(&Value) -> Result<bool, &'static str> + Send + Sync + 'static,
+    ) -> Self {
+        self.foreground = Some(Box::new(handler));
+        self
+    }
+    pub(super) fn task(
+        home: &Path,
+        logical: &str,
+        t: peer_store::matter::v10::TransportClaim,
+    ) -> Self {
+        let mut out = Self::new(
+            home,
+            logical,
+            t.workspace(),
+            t.matter(),
+            super::HarnessRole::Direct,
+        );
+        out.task = Some((peer_store::matter::MatterStore::new(home), t));
+        out
+    }
+    pub(super) fn is_task(&self) -> bool {
+        self.task.is_some()
     }
     fn id(f: &RuntimeFrozenIdentity, phase: &str) -> Result<String, &'static str> {
         let key = peer_protocol::javascript_json_digest(&json!([
@@ -44,11 +77,37 @@ impl HarnessTranscript {
         state: &str,
         session: &str,
     ) -> Result<bool, &'static str> {
+        if let Some((store, t)) = &self.task {
+            if f.attempt_id != t.attempt() || f.run_id != t.run() {
+                return Err("runtime_receipt_identity_conflict");
+            }
+            store
+                .write(t.workspace(), |tx| {
+                    use peer_store::matter::v10::TransportClaim;
+                    let terminal = (phase == "terminal").then_some(state);
+                    match t {
+                        TransportClaim::Gate(g) => {
+                            tx.record_gate_transport(g, session, &f.runtime_instance_id, terminal)
+                        }
+                        TransportClaim::Mail(m) => {
+                            tx.record_task_transport(m, session, &f.runtime_instance_id, terminal)
+                        }
+                        TransportClaim::Input(i) => {
+                            tx.record_input_transport(i, session, &f.runtime_instance_id, terminal)
+                        }
+                    }
+                })
+                .map_err(|_| "runtime_receipt_unconfirmed")?;
+            return Ok(true);
+        }
         let at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| "runtime_clock_unavailable")?;
         let message = json!({"id":Self::id(f,phase)?,"kind":"direct_tool_step","role":"assistant","content":"",
             "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{"phase":phase,"status":state,"sessionId":session}});
+        if let Some(handler) = &self.foreground {
+            return handler(&message);
+        }
         self.store
             .append_message_idempotent(&self.conversation, &message, &at, None)
             .map(|commit| !commit.already_committed)
@@ -74,6 +133,9 @@ impl HarnessTranscript {
         self.write(f, "terminal", state, session).map(|_| ())
     }
     pub fn receipt(&self, f: &RuntimeFrozenIdentity) -> Result<Option<Value>, &'static str> {
+        if self.is_task() || self.foreground.is_some() {
+            return Err("runtime_receipt_unavailable");
+        }
         for phase in ["terminal", "dispatch"] {
             let name = Self::id(f, phase)?;
             let entries = self
@@ -98,6 +160,9 @@ impl HarnessTranscript {
         &self,
         f: &RuntimeFrozenIdentity,
     ) -> Result<crate::progress::StallDetector, &'static str> {
+        if self.is_task() || self.foreground.is_some() {
+            return Ok(Default::default());
+        }
         self.store
             .fold_committed(
                 &self.conversation,
@@ -123,15 +188,21 @@ impl HarnessTranscript {
         state: &crate::progress::StallDetector,
         decision: crate::progress::ProgressDecision,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Ok(());
+        }
         let at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| "runtime_clock_unavailable")?;
         let mut row = json!({"id":format!("harness-progress-{}",uuid::Uuid::new_v4()),
             "role":"assistant","kind":"execution_progress","content":"","createdAt":at,
-            "workspaceId":self.bot,"runtimeIdentity":f,"hostProgress":state,
+            "turnId":f.turn_id,"workspaceId":self.bot,"runtimeIdentity":f,"hostProgress":state,
         });
         if decision != crate::progress::ProgressDecision::Continue {
             row["diagnostic"] = state.diagnostic();
+        }
+        if let Some(handler) = &self.foreground {
+            return handler(&row).map(drop);
         }
         self.store
             .append_message_idempotent(&self.conversation, &row, &at, None)
@@ -146,7 +217,11 @@ impl HarnessTranscript {
         tool: &str,
         allowed: bool,
         shell_denial: Option<(&str, Option<&str>)>,
+        summary: Option<&str>,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Err("task_turn_tools_denied");
+        }
         let at = crate::capability::now();
         let receipt = Self::id(f, "claude-hook")?;
         let mut message = json!({
@@ -158,6 +233,19 @@ impl HarnessTranscript {
         if let Some((reason, param_hash)) = shell_denial {
             message["runtimeProtocol"]["denialReason"] = json!(reason);
             message["runtimeProtocol"]["paramHash"] = json!(param_hash);
+        }
+        if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+            let redacted = peer_store::memory_markdown::redact_credential_text(summary);
+            let mut end = redacted.len().min(240);
+            while end > 0 && !redacted.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                message["runtimeProtocol"]["summary"] = json!(&redacted[..end]);
+            }
+        }
+        if let Some(handler) = &self.foreground {
+            return handler(&message).map(drop);
         }
         self.store
             .append_message_idempotent(&self.conversation, &message, &at, None)
@@ -176,15 +264,15 @@ impl HarnessTranscript {
         reference: Option<f64>,
         model: Option<&str>,
     ) -> Result<(), &'static str> {
-        if let Some(result) = super::launch_resources::gateway_accounting() {
-            result?;
-            return self.gateway_driver_diagnostic(
+        if super::launch_resources::gateway_accounting() {
+            let _ = self.gateway_driver_diagnostic(
                 f,
                 session,
                 Some(event),
                 &amounts,
                 provider_request_count,
             );
+            return Ok(());
         }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
@@ -203,11 +291,10 @@ impl HarnessTranscript {
             amounts,
             request_breakdown: vec![],
         };
-        self.store
-            .record_runtime_turn_usage(&self.conversation, &usage, &attrs, None)
-            .map_err(|_| "runtime_usage_unsettled")?
-            .ok_or("runtime_usage_unsettled")
-            .map(|_| ())
+        let _ = self
+            .store
+            .finish_runtime_usage(&self.conversation, &usage, &attrs);
+        Ok(())
     }
 
     fn gateway_driver_diagnostic(
@@ -218,6 +305,9 @@ impl HarnessTranscript {
         amounts: &peer_protocol::UsageAmounts,
         count: u64,
     ) -> Result<(), &'static str> {
+        if self.is_task() {
+            return Ok(());
+        }
         let at = crate::capability::now();
         let row = json!({
             "id": Self::id(f,"driver-usage")?, "kind":"direct_tool_step", "role":"assistant", "content":"",
@@ -226,6 +316,9 @@ impl HarnessTranscript {
                 "amounts":amounts,"providerRequestCount":count,"billingSource":"peer_gateway",
             },
         });
+        if let Some(handler) = &self.foreground {
+            return handler(&row).map(drop);
+        }
         self.store
             .append_message_idempotent(&self.conversation, &row, &at, None)
             .map(|_| ())
@@ -244,15 +337,15 @@ impl HarnessTranscript {
             model_pricing::{CostBasis, PricingContext, catalog_quote},
             runtime_harness::RuntimeKind,
         };
-        if let Some(result) = super::launch_resources::gateway_accounting() {
-            result?;
-            return self.gateway_driver_diagnostic(
+        if super::launch_resources::gateway_accounting() {
+            let _ = self.gateway_driver_diagnostic(
                 f,
                 session,
                 event,
                 &usage.amounts,
                 usage.provider_request_count,
             );
+            return Ok(());
         }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
@@ -297,10 +390,9 @@ impl HarnessTranscript {
                 });
             }
         }
-        self.store
-            .record_runtime_turn_usage(&self.conversation, &priced, &attrs, None)
-            .map_err(|_| "runtime_usage_unsettled")?
-            .ok_or("runtime_usage_unsettled")
-            .map(|_| ())
+        let _ = self
+            .store
+            .finish_runtime_usage(&self.conversation, &priced, &attrs);
+        Ok(())
     }
 }

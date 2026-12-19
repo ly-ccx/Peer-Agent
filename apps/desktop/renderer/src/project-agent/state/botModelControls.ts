@@ -4,7 +4,7 @@ import { buildModelMenuGroups, modelMenuChannelName, type BotRoleModelView, type
 export function botConfiguredModelSelection(policy: ProjectModelPolicy | null | undefined, role: ModelRole,
   models: readonly ModelRoutingMenuOption[], view: BotRoleModelView | undefined) {
   const setting = policy?.overrides?.[role];
-  if (setting?.mode !== 'fixed' || !view?.eligibleModelIds.includes(setting.modelProviderId)) return undefined;
+  if (setting?.mode !== 'fixed' || !setting.modelProviderId || !view?.eligibleModelIds.includes(setting.modelProviderId)) return undefined;
   const model = models.find(item => item.id === setting.modelProviderId && item.available === true);
   if (!model) return undefined;
   const effort = setting.reasoningEffort ?? model.defaultReasoningEffort;

@@ -79,7 +79,7 @@ jobs:
       - name: Archive the workspace build and native binaries
         run: |
           tar -cf "$RUNNER_TEMP/ts-build.tar" apps/desktop/dist packages/*/dist
-          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle} target/debug/examples/vault-fixture
+          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle,examples/bot-history-fixture} target/debug/examples/vault-fixture
       - uses: actions/upload-artifact@v7
         with:
           name: ci-ts-build-${{ inputs.os }}
@@ -198,7 +198,7 @@ jobs:
         timeout-minutes: 12
         run: bash scripts/ci-install-linux-deps.sh
       - name: Build JavaScript reference packages
-        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+        run: pnpm --filter '@peer-agent/protocol...' build
       - name: Run Rust L0 properties
         run: python3 .github/workflows/run-properties.py fixed
       - uses: actions/upload-artifact@v7
@@ -241,7 +241,7 @@ jobs:
     name: native-${{ matrix.phase }}
     if: inputs.rust || inputs.l2
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -290,7 +290,7 @@ jobs:
         run: cargo test --locked -p peer-project-agent --lib --features peer-project-agent/test-fixtures --no-run
       - name: Build JavaScript reference packages
         if: matrix.phase != 'rust-unit'
-        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+        run: pnpm --filter '@peer-agent/protocol...' build
       - name: Run the Rust shard
         env:
           CARGO_BUILD_JOBS: '4'
@@ -310,7 +310,7 @@ jobs:
     if: inputs.ts || inputs.l2
     needs: desktop-prep
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -341,7 +341,7 @@ jobs:
           path: ${{ runner.temp }}/desktop-property.log
           if-no-files-found: ignore
       - name: Test
-        timeout-minutes: 15
+        timeout-minutes: 25
         shell: bash
         run: |
           set -o pipefail

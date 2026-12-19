@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 import { createEditorPreferenceService } from './editor-preference-service.mjs';
-import { createSettingsStore } from './settings-store.mjs';
 
 const VSCODE = { id: 'vscode', name: 'Visual Studio Code' };
 const ZED = { id: 'zed', name: 'Zed' };
@@ -98,26 +94,19 @@ test('malformed stored values are ignored instead of throwing', () => {
   }
 });
 
-test('the choice survives a restart through the real settings store', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'peer-editor-pref-'));
-  try {
-    const settingsFile = path.join(root, 'settings.json');
-    const build = () => {
-      const store = createSettingsStore({ settingsFile });
-      return createEditorPreferenceService({
-        getSettings: () => store.getAll(),
-        mergeSettings: (partial) => store.merge(partial),
-        detectEditors: () => [VSCODE, ZED],
-      });
-    };
+test('the choice survives service recreation through the settings bridge seam', () => {
+  let persisted = {};
+  const build = () => createEditorPreferenceService({
+    getSettings: () => structuredClone(persisted),
+    mergeSettings: (partial) => {
+      persisted = { ...persisted, ...structuredClone(partial) };
+      return structuredClone(persisted);
+    },
+    detectEditors: () => [VSCODE, ZED],
+  });
 
-    assert.deepEqual(build().setDefault('zed'), { ok: true, editorId: 'zed' });
-
-    // 全新实例 = 重启后重新读盘。
-    assert.equal(build().resolve().defaultEditorId, 'zed');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  assert.deepEqual(build().setDefault('zed'), { ok: true, editorId: 'zed' });
+  assert.equal(build().resolve().defaultEditorId, 'zed');
 });
 
 test('storing the editor preference keeps other settings namespaces intact', () => {

@@ -224,7 +224,7 @@ pub(super) async fn capture(
         };
         let block = block.map_err(|_| "shell_output_failed")?;
         if block.is_empty() {
-            output.append(&pending).await?;
+            output.append(&pending);
             return Err("shell_session_frame_missing");
         }
         let count = block.len();
@@ -234,12 +234,12 @@ pub(super) async fn capture(
             .windows(marker.len())
             .position(|bytes| bytes == marker)
         {
-            output.append(&pending[..at]).await?;
+            output.append(&pending[..at]);
             stream.consume(at + marker.len() - carried);
             return Ok(());
         }
         let emit = pending.len().saturating_sub(marker.len() - 1);
-        output.append(&pending[..emit]).await?;
+        output.append(&pending[..emit]);
         pending.copy_within(emit.., 0);
         pending.truncate(pending.len() - emit);
         stream.consume(count);

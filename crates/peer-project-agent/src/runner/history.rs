@@ -20,6 +20,7 @@ pub(super) struct TurnHistory {
     pub report_keys: HashSet<String>,
     pub reported_revisions: HashSet<String>,
     pub model_rows: Vec<Value>,
+    pub foreign_runtime: bool,
     pub retry_rows: Vec<Value>,
     pub yield_row: Option<Value>,
     pub yielded_trace: Option<WorkReplyTrace>,
@@ -63,6 +64,27 @@ pub(super) fn model_row(message: &Value) -> bool {
                     .is_some_and(|items| !items.is_empty())))
 }
 
+fn foreign_identity(kind: &Value, instance: &Value) -> bool {
+    kind.as_str().is_some_and(|kind| kind != "peer")
+        || instance
+            .as_str()
+            .is_some_and(|id| !matches!(id, "local:peer" | "peer-builtin"))
+}
+
+pub(super) fn bridge_peer_history(
+    workspace: &std::path::Path,
+    rows: &[Value],
+    anchors: &[String],
+) -> Option<String> {
+    let mut facts = crate::host::conversation_runtime::HandoffFacts::default();
+    for row in rows {
+        if !anchors.iter().any(|id| row["id"] == *id) {
+            facts.observe(row);
+        }
+    }
+    crate::runtime_binding::build_silent_bridge_prompt(workspace, facts, None, "")
+}
+
 impl TurnHistory {
     pub(super) fn new(inputs: &[ProjectInput]) -> Self {
         Self {
@@ -71,7 +93,7 @@ impl TurnHistory {
         }
     }
 
-    fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
+    pub(super) fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
         let meta = &row["meta"];
         if let Ok(trace) = serde_json::from_value(meta["workTrace"].clone()) {
             return Some(trace);
@@ -178,6 +200,7 @@ impl TurnHistory {
                 user.text.clear();
             }
             self.segment_user_start = self.users.len();
+            self.foreign_runtime = false;
             self.segment_start = ordinal + 1;
             self.boundary = None;
             self.live.clear();
@@ -186,6 +209,20 @@ impl TurnHistory {
             self.yield_row = None;
             self.yielded_trace = None;
             return;
+        }
+        // A later Peer turn or a compaction marker does not make earlier
+        // foreign text safe to replay. Only a context boundary resets this bit.
+        if !anchors.iter().any(|anchor| anchor == id) {
+            let lock = &row["lockedRuntime"];
+            self.foreign_runtime |= foreign_identity(&lock["kind"], &lock["instanceId"])
+                || [&row["runtimeIdentity"], &row["meta"]["runtimeIdentity"]]
+                    .iter()
+                    .any(|identity| {
+                        foreign_identity(
+                            &identity["runRuntimeKind"],
+                            &identity["runtimeInstanceId"],
+                        )
+                    });
         }
         if compaction_marker(&row).is_some() {
             self.boundary = Some((ordinal, row));
@@ -279,6 +316,48 @@ impl TurnHistory {
     }
 }
 
+pub(super) fn logical_history(
+    t: &super::logical::LogicalTurn,
+    anchors: &[String],
+    inputs: &[ProjectInput],
+    progress: &str,
+    allow_public_observation_replies: bool,
+) -> Result<TurnHistory, crate::ProjectError> {
+    let mut history = TurnHistory {
+        progress_key: progress.to_owned(),
+        allow_public_observation_replies,
+        ..TurnHistory::new(inputs)
+    };
+    let deferred = HashSet::new();
+    let rows = t.history(inputs.first())?;
+    // Resolve only the quoted fact outside the model window, never its surrounding history.
+    if let Some(id) = inputs.first().and_then(|i| i.quote_refs.first())
+        && !rows.iter().any(|m| m["id"] == *id)
+        && let Some(m) = t.quoted_fact(id)?
+    {
+        history.quoted_messages.observe(&m, || {
+            m["meta"]["crossProjectObservation"] != true && !anchors.contains(id)
+        });
+    }
+    for m in rows {
+        let bytes = m.to_string().len();
+        history.observe(m, bytes, anchors, &deferred);
+    }
+    history
+        .model_rows
+        .extend(history.boundary.take().map(|(_, marker)| marker));
+    history
+        .model_rows
+        .extend(history.live.drain(..).map(|(row, _)| row));
+    if history.foreign_runtime {
+        for user in &mut history.users {
+            if !anchors.contains(&user.message_id) {
+                user.text.clear()
+            }
+        }
+    }
+    Ok(history)
+}
 pub(super) fn read_turn_history(
     store: &ConversationStore,
     id: &str,
@@ -377,6 +456,13 @@ pub(super) fn read_turn_history(
     history
         .model_rows
         .extend(history.live.drain(..).map(|(row, _)| row));
+    if history.foreign_runtime {
+        for user in &mut history.users {
+            if !anchors.contains(&user.message_id) {
+                user.text.clear();
+            }
+        }
+    }
     Ok(history)
 }
 

@@ -180,7 +180,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '正在合进 0.0.4',
+    '正在合回至PeerAgent/0.0.4',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -216,7 +216,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '0.0.4 已更新',
+    'PeerAgent/0.0.4：目标分支或提交已变化。',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -228,7 +228,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '你正在 0.0.4 上改别的东西，还没提交。没法把这条任务合进去。',
+    'PeerAgent/0.0.4：目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
   );
   assert.equal(
     formatGoalDeliveryHandoffLamp({
@@ -240,7 +240,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '合不进 0.0.4',
+    'PeerAgent/0.0.4：目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
   );
   assert.equal(
     formatGoalDeliveryHandoffLamp({
@@ -252,7 +252,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '还没进 0.0.4',
+    '尚未合回至PeerAgent/0.0.4',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -341,7 +341,7 @@ test('ADR 68：direct 交付的灯条与标签用交付语义，不出现「还�
       status: 'completed',
       deliveryBinding: { ...binding, executionIsolation: 'worktree' },
     }),
-    '还没进 0.0.9',
+    '尚未合回至0.0.9',
   );
 
   // merge 模式 delivered（缺省 deliveryMode）：灯条说「已归档到」。
@@ -354,7 +354,7 @@ test('ADR 68：direct 交付的灯条与标签用交付语义，不出现「还�
         updatedAt: '2026-08-26T07:00:00.000Z',
       },
     }),
-    '已归档到 0.0.9',
+    '已归档到0.0.9',
   );
 });
 
@@ -403,6 +403,100 @@ test('isQualityReviewBlockingMerge ignores stale quality_review_pending after re
       qualityReview: { status: 'passed' },
       deliveryHandoff: pendingHandoff,
     }),
-    '还没进 0.0.4',
+    '尚未合回至PeerAgent/0.0.4',
+  );
+});
+
+test('handoff reasons, legacy target fallback and actions agree with native and desktop projection', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { handoffReason, handoffActions } = await import('./handoff-card.ts');
+  const fixtures = JSON.parse(readFileSync(new URL('../test-fixtures/handoff-reasons.json', import.meta.url), 'utf8'));
+  for (const [stoppedReason, category, label, action] of fixtures) {
+    const deliveryBinding: GoalDeliveryBinding = { executionIsolation: 'worktree', repoId: 'r',
+      targetBranch: 'PeerAgent/settings', targetBranchSource: 'workspace_head', boundAt: 't' };
+    const deliveryHandoff = { status: 'stopped' as const, stoppedReason, updatedAt: 't' };
+    assert.equal(handoffReason(stoppedReason), category);
+    assert.equal(handoffActions('stopped', stoppedReason)[0], action);
+    for (const format of [formatGoalDeliveryHandoff, formatGoalDeliveryHandoffLamp]) {
+      const result = format({ deliveryBinding, deliveryHandoff })!;
+      assert.ok(result.includes(label) && result.includes('PeerAgent/settings'), result);
+      assert.match(format({ deliveryBinding, deliveryHandoff: { ...deliveryHandoff, targetBranch: 'attempt' } })!, /attempt/);
+      const unknown = { deliveryBinding: { ...deliveryBinding, targetBranch: '' }, deliveryHandoff };
+      assert.match(format(unknown)!, /未确认目标分支/);
+      assert.match(format(unknown, { locale: 'en' })!, /unconfirmed target branch/);
+    }
+  }
+});
+
+test('handoff terminal receipts and stopped reasons never format internal codes', async () => {
+  const { handoffActions, handoffReason } = await import('./handoff-card.ts');
+  const deliveryBinding: GoalDeliveryBinding = { executionIsolation: 'worktree', repoId: 'r',
+    targetBranch: 'settings', targetBranchSource: 'workspace_head', boundAt: 't' };
+  assert.equal(handoffReason('lifecycle_hook_denied'), 'securityCheck');
+  for (const stoppedReason of ['target_branch_mismatch', 'base_branch_checked_out_dirty', 'base_branch_missing',
+    'publish_remote_missing', 'publish_push_failed', 'worktree_has_uncommitted_changes',
+    'lifecycle_hook_denied', 'unexpected_code']) {
+    for (const locale of ['zh', 'en'] as const) {
+      const deliveryHandoff = { status: 'stopped' as const, stoppedReason, updatedAt: 't' };
+      assert.doesNotMatch(formatGoalDeliveryHandoff({ deliveryBinding, deliveryHandoff }, { locale })!, /_/);
+    }
+  }
+  assert.match(
+    formatGoalDeliveryHandoff({ deliveryBinding, deliveryHandoff: { status: 'stopped', stoppedReason: 'lifecycle_hook_denied', updatedAt: 't' } }, { locale: 'en' })!,
+    /Pre-handoff security scan failed/,
+  );
+  assert.deepEqual(handoffActions('closed_external'), []);
+  assert.deepEqual(handoffActions('published_branch'), ['mark_already_landed']);
+  assert.deepEqual(handoffActions('already_landed'), ['mark_already_landed']);
+  assert.equal(handoffActions('stopped', 'target_branch_mismatch', true).includes('merge_now'), false);
+});
+
+test('handoffReason normalizes and maps all backend error codes and preserves conflict priority over branchMismatch', async () => {
+  const { handoffReason, handoffActions } = await import('./handoff-card.ts');
+  const expected: ReadonlyArray<readonly [string, string]> = [
+    ['HANDOFF_TARGET_MISMATCH', 'changed'],
+    ['handoff_target_mismatch', 'changed'],
+    ['target_tip_changed', 'changed'],
+    ['target_branch_changed', 'changed'],
+    ['target_branch_moved', 'changed'],
+    ['STALE_HANDOFF_CARD', 'stale'],
+    ['HANDOFF_ACTION_NOT_ALLOWED', 'stale'],
+    ['operation_mismatch', 'stale'],
+    ['worktree_already_cleaned', 'stale'],
+    ['MATTER_NOT_ACTIVE', 'matterClosed'],
+    ['RUN_CLOSED', 'matterClosed'],
+    ['HANDOFF_RECONCILIATION_REQUIRED', 'reconciling'],
+    ['handoff_reconciliation_required', 'reconciling'],
+    ['execution_stop_unconfirmed', 'running'],
+    ['worktree_identity_mismatch', 'worktreeMismatch'],
+    ['ISOLATION_BLOCKED', 'worktreeMismatch'],
+    ['UNSAFE_WORKTREE_PATH', 'worktreeMismatch'],
+    ['cleanup_failed', 'cleanupFailed'],
+    ['worktree_cleanup_dirty', 'cleanupFailed'],
+    ['worktree_cleanup_reconciliation_required', 'cleanupFailed'],
+    ['LEASE_REQUIRED', 'leaseRequired'],
+    [' MERGE_CONFLICT ', 'conflict'],
+  ];
+  const deliveryBinding: GoalDeliveryBinding = {
+    executionIsolation: 'worktree', repoId: 'r',
+    targetBranch: 'PeerAgent/rc-55-train', targetBranchSource: 'workspace_head', boundAt: 't',
+  };
+  for (const [code, category] of expected) {
+    assert.equal(handoffReason(code), category, code);
+    for (const locale of ['zh', 'en'] as const) {
+      const formatted = formatGoalDeliveryHandoff(
+        { deliveryBinding, deliveryHandoff: { status: 'stopped', stoppedReason: code, updatedAt: 't' } },
+        { locale },
+      )!;
+      assert.doesNotMatch(formatted, /_/, `${code} (${locale}): ${formatted}`);
+    }
+  }
+  assert.deepEqual(
+    handoffActions('stopped', 'merge_conflict', true),
+    ['resolve_conflict_in_task', 'handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed'],
+  );
+  assert.deepEqual(
+    handoffActions('stopped', 'MERGE_CONFLICT', true),
+    ['resolve_conflict_in_task', 'handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed'],
   );
 });

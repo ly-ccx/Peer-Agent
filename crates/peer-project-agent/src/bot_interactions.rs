@@ -21,6 +21,8 @@ pub(crate) fn empty_source_version(root: &Path, profile: &BotProfile, query: &st
 
 pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRecord {
     let kind = message_kind(&row);
+    let window_group = host_failure_window_key(&row);
+    let window_break = breaks_host_failure_run(&row);
     let turn = (kind == "agent_turn").then(|| {
         let mut turn = json!({
             "id": row["id"], "kind": "agent_turn", "turnId": row["turnId"],
@@ -32,6 +34,19 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
                 "diagnosticTiming": { "startedAt": row["meta"]["diagnosticTiming"]["startedAt"] }
             }
         });
+        for key in ["quietSummary", "causalMailId"] {
+            if let Some(value) = row.get(key) {
+                turn[key] = value.clone();
+            }
+        }
+        for key in ["replyCommittedId", "wakeEventIds", "busDeliveryIds", "matterWakeEventIds"] {
+            if let Some(value) = row["meta"].get(key) {
+                turn["meta"][key] = value.clone();
+            }
+        }
+        for key in ["durationMs", "outcome"] {
+            turn["meta"]["diagnosticTiming"][key] = row["meta"]["diagnosticTiming"][key].clone();
+        }
         if let Ok(summary) = serde_json::from_value::<peer_protocol::reply_trace::ReplyTraceSummary>(
             row["meta"]["traceSummary"].clone(),
         ) {
@@ -45,10 +60,8 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
-    let summary = !matches!(
-        kind,
-        "agent_activity" | peer_protocol::CONTEXT_BOUNDARY_KIND
-    );
+    let summary = crate::directory::is_directory_summary(&row);
+    let directory_preview = summary && crate::directory::has_directory_preview(&row);
     let card_fact = card_fact(&row);
     let visible = is_visible_bot_message(&row).then(|| {
         let mut row = row;
@@ -92,8 +105,15 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         turn,
         card_fact,
         summary,
+        directory_preview,
+        window_group,
+        window_break,
     }
 }
+
+pub(crate) use peer_store::matter::v10::legacy_window::{
+    breaks_host_failure_run, host_failure_window_key,
+};
 
 fn card_fact(row: &Value) -> Option<Value> {
     let kind = message_kind(row);
@@ -221,5 +241,51 @@ pub(crate) fn attach_direct_steps(reply: &mut Value, turn: &Value) {
         && turn["directSteps"].is_array()
     {
         reply["directSteps"] = turn["directSteps"].clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_single_unambiguous_host_failure_cards_share_a_window_key() {
+        let original = json!({
+            "kind": "system_card", "card": "agent_unavailable", "replyTo": ["input-1"],
+            "meta": {"errorCode": "BACKGROUND_VERSION_CHANGED"},
+            "cards": [{"kind": "agent_unavailable"}]
+        });
+        let key = host_failure_window_key(&original).unwrap();
+        for (field, value) in [
+            ("turnKind", json!("user")),
+            ("turnKind", json!("wake")),
+            ("kind", json!("agent_reply")),
+            ("card", json!("agent_stopped")),
+            (
+                "cards",
+                json!([{"kind": "approval"}, {"kind":"agent_unavailable"}]),
+            ),
+            ("cards", json!([{"kind": "question"}])),
+            ("replyTo", json!(["input-1", "input-2"])),
+            ("replyTo", json!([""])),
+            ("meta", json!({"errorCode": " "})),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            assert!(host_failure_window_key(&changed).is_none(), "{changed}");
+        }
+        for (field, value) in [
+            ("replyTo", json!(["input-2"])),
+            ("meta", json!({"errorCode": "MODEL_UNAVAILABLE"})),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            assert_ne!(host_failure_window_key(&changed).unwrap(), key);
+        }
+        let mut turn = json!({"kind":"agent_turn","turnKind":"user",
+            "meta":{"diagnosticTiming":{"durationMs":0,"outcome":"error"}}});
+        assert!(!breaks_host_failure_run(&turn));
+        turn["runtimeIdentity"] = json!({});
+        assert!(breaks_host_failure_run(&turn));
     }
 }

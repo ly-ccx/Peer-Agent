@@ -138,29 +138,36 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut rows = log::read(&file, None)?;
-        let positions = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r["id"] == id)
-            .map(|(i, _)| i)
-            .collect::<Vec<_>>();
-        if positions.len() != 1 {
+        let mut found = false;
+        let mut changed = false;
+        let staged = log::stage_edit(&file, None, |row| {
+            if row["id"] != id {
+                return Ok(true);
+            }
+            if found {
+                return Err(StoreError::ContextConflict);
+            }
+            found = true;
+            if context_model_key(row) == format!("{provider}::{model}") {
+                return Ok(true);
+            }
+            if text(&row["modelProviderId"]).is_some_and(|p| p != provider)
+                || text(&row["model"]).is_some_and(|m| m != model)
+            {
+                return Err(StoreError::ContextConflict);
+            }
+            row["modelProviderId"] = json!(provider);
+            row["model"] = json!(model);
+            changed = true;
+            Ok(true)
+        })?;
+        if !found {
             return Err(StoreError::ContextConflict);
         }
-        let row = &mut rows[positions[0]];
-        let expected = format!("{provider}::{model}");
-        if context_model_key(row) == expected {
-            return Ok(());
+        if changed {
+            staged.publish(None)?;
         }
-        if text(&row["modelProviderId"]).is_some_and(|p| p != provider)
-            || text(&row["model"]).is_some_and(|m| m != model)
-        {
-            return Err(StoreError::ContextConflict);
-        }
-        row["modelProviderId"] = json!(provider);
-        row["model"] = json!(model);
-        log::replace(&file, &log::encode(&rows)?, None)
+        Ok(())
     }
     pub fn read_context_snapshot(
         &self,
@@ -340,9 +347,13 @@ impl ConversationStore {
         records.check()?;
         log::replace(&file, &bytes, None)?;
         before_index()?;
-        log::publish_replacement(&records.index, index, &records.row.version, None, || {
-            records.check()
-        })
+        crate::conversation_records::publish_index(
+            &records.index,
+            index,
+            &records.row.version,
+            None,
+            || records.check(),
+        )
         .map_err(|_| StoreError::ContextCommitUncertain)?;
         records
             .published_snapshot(

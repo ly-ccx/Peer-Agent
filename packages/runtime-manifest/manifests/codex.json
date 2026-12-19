@@ -49,7 +49,7 @@
     "defaultAcpArgs": [],
     "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
     "installHint": "Install Codex from its official distribution.",
-    "loginHint": "Use the agent’s native sign-in flow.",
+    "loginHint": "Sign in with Codex, then save the BYOS instance to verify its account models.",
     "windowsNpmEntry": "node_modules/@openai/codex/bin/codex.js"
   },
   "authModes": [

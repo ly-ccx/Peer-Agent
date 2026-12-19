@@ -15,23 +15,53 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
 mod activity;
+#[cfg(test)]
+mod adr164_wave_a_tests;
+#[cfg(test)]
+mod adr164_wave_c_tests;
+#[cfg(test)]
+mod adr164_wave_d_tests;
+#[cfg(test)]
+pub(crate) mod cancel_cleanup_tests;
+mod candidate_review;
+pub(crate) mod decision_gate;
+pub(crate) mod finalization;
 mod ledger;
+pub mod orphan;
 pub use ledger::CloseInput;
 mod deliverables;
 mod execution;
 mod file_resources;
+#[cfg(test)]
+pub(crate) use primitives::auto_submit_external;
+pub(crate) mod spec_files;
+pub(crate) use spec_files::{
+    ensure_matter_delivery, hydrate_worker_output, page_report, record_worker_delivery,
+};
 mod runtime_handoff;
 pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
 pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
+
 pub(crate) mod memory;
 mod projection;
+pub(crate) use projection::matter_run_engine;
 mod pull_requests;
 mod review;
 pub(crate) use review::result_evidence;
+pub(crate) mod contract;
+pub(crate) mod path_lease;
+mod primitives;
 mod thread;
+pub use primitives::LiveDispatch;
+pub(crate) use primitives::{
+    ExternalDelivery, ResumeChoice, admit_external_run, auto_submit_external_bound,
+    beat_external_lease, cancel_cleanup_flags, external_resume, normalize_matter_read_offsets,
+    release_external_lease, remember_external_session,
+};
 pub(crate) mod tools;
+pub(crate) use projection::summarize_run;
 pub use projection::{DetailPage, ListPage};
 pub use tools::GroupMatterOrigin;
 
@@ -42,6 +72,11 @@ const MAX_TEXT: usize = 4096;
 pub enum MatterError {
     Store(MatterStoreError),
     Rejected(&'static str),
+    ArtifactTooLarge {
+        field: &'static str,
+        bytes: u64,
+        limit: u64,
+    },
     ClosingBlocked(Vec<MatterClosingBlocker>),
     RuntimeRejected(crate::ProjectError),
 }
@@ -321,6 +356,9 @@ pub(super) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| invalid())
 }
 
+const USER_CANCEL_REASON: &str = "用户手动取消";
+const USER_REOPEN_REASON: &str = "用户手动重开";
+
 fn validate_text(text: &str, limit: usize) -> Result<()> {
     if text.trim().is_empty()
         || text.len() > limit
@@ -449,6 +487,76 @@ fn matter_id(doc: &Value) -> Result<&str> {
     doc["matterId"].as_str().ok_or_else(invalid)
 }
 
+fn normalize_matter_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn matter_anchor(doc: &Value) -> Option<&str> {
+    doc["originMessageId"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let origin = &doc["origin"];
+            (origin["kind"] == "message")
+                .then(|| origin["ref"].as_str())
+                .flatten()
+        })
+}
+
+/// Oldest active Matter whose normalized title and goal match, or whose source anchor and title match.
+fn find_duplicate(
+    tx: &MatterRead<'_>,
+    brief: &Brief,
+    source: &str,
+    group: Option<&GroupMatterOrigin>,
+) -> Result<Option<Value>> {
+    let title = normalize_matter_text(&brief.title);
+    let goal = normalize_matter_text(&brief.goal);
+    let anchor = group.map(|item| item.message_id.as_str()).unwrap_or(source);
+    for doc in tx.open_matters()? {
+        let same_title = doc["title"]
+            .as_str()
+            .is_some_and(|value| normalize_matter_text(value) == title);
+        let same_goal = doc["goal"]
+            .as_str()
+            .is_some_and(|value| normalize_matter_text(value) == goal);
+        if (same_title && same_goal) || (same_title && matter_anchor(&doc) == Some(anchor)) {
+            return Ok(Some(doc));
+        }
+    }
+    Ok(None)
+}
+
+fn duplicate_receipt(doc: &Value) -> Value {
+    json!({
+        "ok": true, "version": VERSION, "workspaceId": doc["workspaceId"],
+        "matterId": doc["matterId"], "number": doc["number"], "revision": doc["revision"],
+        "briefRevision": doc["briefRevision"], "status": doc["status"],
+        "deduplicated": true,
+        "message": "Reused the active Matter with the same title and goal.",
+    })
+}
+
+fn empty_draft(tx: &MatterRead<'_>, doc: &Value) -> Result<bool> {
+    let id = matter_id(doc)?;
+    let (count, _) = tx.run_summary_signal(id)?;
+    let links = doc
+        .get("externalLinks")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    Ok(doc["status"] == "pending"
+        && count == 0
+        && doc["needsYou"] != true
+        && !unresolved_decision(doc)
+        && !links
+        && !tx.has_matter_claim(id)?
+        && !tx.has_unsettled_execution(id)?)
+}
+
 fn checked(tx: &MatterRead<'_>, id: &str, versions: MatterVersions) -> Result<Value> {
     let doc = tx.get(id)?;
     MatterWrite::verify(&doc, versions)?;
@@ -462,6 +570,28 @@ fn require_active(doc: &Value) -> Result<()> {
         return Err(MatterError::Rejected("MATTER_CLOSED"));
     }
     Ok(())
+}
+
+pub(crate) fn is_doc_active(doc: &Value) -> bool {
+    require_active(doc).is_ok()
+}
+
+/// Returns `(matter_id, brief_revision)` when a plan is bound to a Matter run
+/// under the same criteria used by `MatterService::execution_admitted`.
+pub(crate) fn bound_matter_ref(plan: &Value) -> Option<(&str, u64)> {
+    let origin = &plan["delegationOrigin"];
+    let brief_revision = origin["matterBriefRevision"].as_u64()?;
+    let matter_id = origin["matterId"].as_str()?;
+    Some((matter_id, brief_revision))
+}
+
+/// Returns true when a plan belongs to a Matter-managed Run (either bound via
+/// `bound_matter_ref` or carrying a non-empty `delegationOrigin.matterId`).
+pub(crate) fn is_matter_owned_plan(plan: &Value) -> bool {
+    bound_matter_ref(plan).is_some()
+        || plan["delegationOrigin"]["matterId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
 }
 
 fn unresolved_decision(doc: &Value) -> bool {
@@ -490,6 +620,21 @@ fn set_state(doc: &mut Value, state: Status, waiting: Option<&Waiting>) -> Resul
     Ok(())
 }
 
+fn worker_wait_run(doc: &Value) -> Option<&str> {
+    let source = &doc["waiting"]["source"];
+    (source["kind"] == "worker_coordination")
+        .then(|| source["ref"].as_str())
+        .flatten()
+}
+
+fn activate_run(doc: &mut Value, run: &str) -> Result<()> {
+    if doc["status"] != "waiting" || worker_wait_run(doc).is_some_and(|waiting| waiting != run) {
+        set_state(doc, Status::InProgress, None)?;
+    }
+    doc["activeRunId"] = json!(run);
+    Ok(())
+}
+
 fn current_versions(doc: &Value) -> MatterVersions {
     MatterVersions {
         revision: doc["revision"].as_u64().unwrap_or_default(),
@@ -498,9 +643,48 @@ fn current_versions(doc: &Value) -> MatterVersions {
 }
 
 impl MatterService {
+    #[cfg(test)]
+    pub(crate) fn fixture(home: &Path, ws: &str) -> Self {
+        use peer_store::{HostIdentity, HostLeaseStore, HostSurface, matter::v10::MatterKernelV10};
+        let (profile, _) = crate::BotProfileStore::new(home)
+            .create(&crate::profile::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "Matter fixture",
+                managed: false,
+                agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
+                avatar_salt: "fixture",
+            })
+            .unwrap();
+        let mut k = MatterKernelV10::open_live(home).unwrap();
+        k.register_bot(ws, profile.registration_id.as_deref().unwrap())
+            .unwrap();
+        let lease = HostLeaseStore::new(home);
+        let now = chrono::Utc::now().timestamp_millis();
+        let host =
+            HostIdentity::new("fixture", HostSurface::Tui, std::process::id(), "test").unwrap();
+        lease.acquire(ws, &host, now).unwrap();
+        let owner = lease.inspect(ws).unwrap().unwrap();
+        let state = k.workspace_writer_state(ws).unwrap().unwrap();
+        k.acquire_or_renew_workspace_lease(
+            ws,
+            &owner.host_id,
+            Some(state.generation),
+            now,
+            600_000,
+        )
+        .unwrap();
+        Self::new(home)
+    }
     pub fn new(home: &Path) -> Self {
         Self {
-            store: MatterStore::new(home),
+            store: MatterStore::new(home)
+                .with_registration(|home, w| {
+                    crate::BotProfileStore::new(home)
+                        .read(w)
+                        .filter(|p| p.is_active() && p.workspace_id == w)
+                        .and_then(|p| p.registration_id)
+                })
+                .with_revision_hook(crate::orchestration::revision),
             home: home.to_owned(),
         }
     }
@@ -554,7 +738,23 @@ impl MatterService {
     }
 
     fn create_with_operation(&self, op: &Operation<'_>, brief: Brief) -> Result<MatterCommit> {
-        self.create_with_origin(op, brief, None, None)
+        self.create_with_origin(op, brief, None, None, None)
+    }
+
+    pub fn create_with_spec(
+        &self,
+        scope: &str,
+        operation: &str,
+        brief: Brief,
+        body: &str,
+    ) -> Result<MatterCommit> {
+        let op = Operation {
+            scope,
+            id: operation,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.create_with_origin(&op, brief, None, None, Some(body))
     }
 
     fn create_with_origin(
@@ -563,7 +763,11 @@ impl MatterService {
         brief: Brief,
         origin_chat: Option<String>,
         group_origin: Option<&GroupMatterOrigin>,
+        body: Option<&str>,
     ) -> Result<MatterCommit> {
+        if let Some(text) = body {
+            spec_files::validate_control_spec(text)?;
+        }
         let origin = match op.actor {
             Actor::MainBot(source) => {
                 validate_key(source)?;
@@ -571,23 +775,35 @@ impl MatterService {
             }
             _ => json!({"kind":"explicit_user","ref":op.id}),
         };
-        let fingerprint = if let Some(group) = group_origin {
+        let mut fingerprint = if let Some(group) = group_origin {
             json!(["create", brief, origin, group])
         } else {
             json!(["create", brief, origin])
         };
+        if let Some(text) = body {
+            fingerprint
+                .as_array_mut()
+                .unwrap()
+                .push(json!(crate::sha256_hex(text.as_bytes())));
+        }
         self.mutate(op, &fingerprint, |tx| {
+            if let Actor::MainBot(source) = op.actor
+                && let Some(existing) = find_duplicate(tx, &brief, source, group_origin)?
+            {
+                return spec_files::duplicate_spec(tx, &existing, body);
+            }
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
-            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
+            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor)
+                && tx.logical_input_origin(source)?.as_ref() == Some(&chat)
+            {
                 doc["originChatId"] = json!(chat);
                 doc["originMessageId"] = json!(source);
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
             if doc["originChatId"].is_string() {
-                tx.enqueue(
+                tx.notify_task(
                     matter_id(&doc)?,
                     &activity.activity_id,
-                    "wake_matter_thread",
                     &json!({"wakeKind":"matter_created", "sourceMessageId":doc["originMessageId"]}),
                 )?;
             }
@@ -597,8 +813,28 @@ impl MatterService {
                 doc["originMessageId"] = json!(group.message_id);
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
-            Ok(receipt(&doc, &activity))
+            let mut result = receipt(&doc, &activity);
+            let initial;
+            let text = if let Some(text) = body {
+                text
+            } else {
+                initial = spec_files::render_matter_spec(&doc, "");
+                &initial
+            };
+            spec_files::register_spec(&self.home, tx, &doc, text, &mut result)?;
+            Ok(result)
         })
+    }
+
+    fn publish_committed_spec(&self, scope: &str, commit: &MatterCommit) -> Result<()> {
+        let Some(id) = commit.receipt["matterId"].as_str() else {
+            return Ok(());
+        };
+        let doc = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        spec_files::publish_spec(&self.home, scope, &doc, "")?;
+        Ok(())
     }
 
     pub fn update_user(
@@ -684,12 +920,7 @@ impl MatterService {
             .as_ref()
             .map(|_| supervisor.transition_lock_for_matter())
             .transpose()?;
-        let delivery_fact = input
-            .delivery
-            .as_ref()
-            .filter(|request| request.review_id.is_none())
-            .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
-        self.mutate(
+        let commit = self.mutate(
             &op,
             &json!([
                 "update",
@@ -699,6 +930,13 @@ impl MatterService {
                 input
             ]),
             |tx| {
+                // mutate checks the original operation fingerprint before this
+                // point, so a previously committed legacy receipt remains replayable.
+                if input.delivery.as_ref().is_some_and(|d| {
+                    d.review_id.is_none() && (d.session_id.is_some() || d.follow_up_epoch.is_some())
+                }) {
+                    return Err(MatterError::Rejected("UPGRADE_REQUIRED"));
+                }
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
                 if input.status != Some(Status::Delivered) && tx.has_dispatch_intent(id)? {
@@ -734,6 +972,7 @@ impl MatterService {
                     }
                     let fields = next.as_object().expect("brief object");
                     if fields.iter().any(|(key, value)| doc[key] != *value) {
+                        decision_gate::brief_changed(tx, id, &mut doc)?;
                         doc.as_object_mut()
                             .expect("matter object")
                             .extend(fields.clone());
@@ -753,7 +992,7 @@ impl MatterService {
                     }
                 }
                 if let Some(draft) = &input.decision {
-                    if unresolved_decision(&doc) {
+                    if unresolved_decision(&doc) || doc["openGateId"].is_string() {
                         return Err(MatterError::Rejected("DECISION_PENDING"));
                     }
                     let card = prepare_decision(draft, &doc)?;
@@ -806,11 +1045,15 @@ impl MatterService {
                             }
                             let request = input.delivery.as_ref().ok_or_else(invalid)?;
                             let delivery = if request.review_id.is_some() {
+                                if doc["review"]["candidateVersion"]["kind"] == "direct" {
+                                    let Actor::MainBot(source) = op.actor else {
+                                        return Err(invalid());
+                                    };
+                                    tx.require_direct_command(id, source)?;
+                                }
                                 self.review_delivery(supervisor, tx, &mut doc, request)?
                             } else {
-                                let fact = delivery_fact
-                                    .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
-                                execution::authorize_delivery(tx, &doc, request, fact)?
+                                execution::waived_delivery(tx, &doc, request)?
                             };
                             last = Some(Self::record_delivery(
                                 &op,
@@ -841,7 +1084,11 @@ impl MatterService {
                 tx.replace(id, versions, &doc)?;
                 Ok(receipt(&doc, &activity))
             },
-        )
+        )?;
+        if input.brief.is_some() {
+            self.publish_committed_spec(op.scope, &commit)?;
+        }
+        Ok(commit)
     }
 
     pub fn comment_user(
@@ -959,11 +1206,31 @@ impl MatterService {
             if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == answer.request_id {
                 set_state(&mut doc, Status::Pending, None)?;
             }
+            if let Some(source) = payload["sourceEventId"].as_str() {
+                let event = tx.append_matter_event(
+                    id,
+                    peer_store::matter::MatterEventDraft {
+                        event_id: answer_id.clone(),
+                        kind: "owner_reply".into(),
+                        author_role: "owner".into(),
+                        author_id: "owner".into(),
+                        run_id: doc["activeRunId"].as_str().map(str::to_owned),
+                        reply_to_event_id: Some(source.to_owned()),
+                        blocking: false,
+                        body: body.clone(),
+                        payload_json: json!({"requestId":answer.request_id}).to_string(),
+                        artifact_path: None,
+                        artifact_sha256: None,
+                        created_at: now(),
+                    },
+                )?;
+                doc["latestSeq"] = json!(event.seq);
+            }
+            tx.reset_retry_budget(id)?;
             let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
-            tx.enqueue(
+            tx.notify_task(
                 id,
                 &activity.activity_id,
-                "wake_matter_thread",
                 &json!({
                     "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
                 }),
@@ -984,6 +1251,11 @@ impl MatterService {
         versions: MatterVersions,
         reason: &str,
     ) -> Result<MatterCommit> {
+        let reason = if reason.trim().is_empty() {
+            USER_REOPEN_REASON
+        } else {
+            reason
+        };
         validate_text(reason, MAX_TEXT)?;
         let op = Operation {
             scope,
@@ -1027,6 +1299,53 @@ impl MatterService {
         )
     }
 
+    fn matching_open_matter(
+        &self,
+        scope: &str,
+        brief: &Brief,
+        source: &str,
+        group: Option<&GroupMatterOrigin>,
+    ) -> Result<Option<Value>> {
+        self.read(scope, |read| match read {
+            Some(read) => find_duplicate(read, brief, source, group),
+            None => Ok(None),
+        })
+    }
+
+    /// Bot cleanup of a never-started draft. Anything that has run, is waiting, needs a person, or has a claim stays with the user.
+    fn cancel_empty_draft(
+        &self,
+        op: &Operation<'_>,
+        id: &str,
+        reason: &str,
+    ) -> Result<MatterCommit> {
+        if !matches!(op.actor, Actor::MainBot(_)) {
+            return Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"));
+        }
+        validate_text(reason, MAX_TEXT)?;
+        validate_key(id)?;
+        self.mutate(op, &json!(["cancel_empty_draft", id, reason]), |tx| {
+            let mut doc = tx.get(id)?;
+            if !empty_draft(tx, &doc)? {
+                return Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"));
+            }
+            let versions = current_versions(&doc);
+            decision_gate::clear_marker(&mut doc);
+            doc["cancelReason"] = json!(reason);
+            finalize_cancel(&mut doc)?;
+            let activity = op.record(
+                tx,
+                &doc,
+                "cancelled",
+                reason,
+                json!({"emptyDraft": true, "reason": reason}),
+            )?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            Ok(receipt(&doc, &activity))
+        })
+    }
+
     pub fn cancel(
         &self,
         scope: &str,
@@ -1035,6 +1354,11 @@ impl MatterService {
         versions: MatterVersions,
         reason: &str,
     ) -> Result<MatterCommit> {
+        let reason = if reason.trim().is_empty() {
+            USER_CANCEL_REASON
+        } else {
+            reason
+        };
         validate_text(reason, MAX_TEXT)?;
         let op = Operation {
             scope,
@@ -1054,8 +1378,10 @@ impl MatterService {
             |tx| {
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
-                tx.settle_matter_wakes(id)?;
+                tx.cancel_pending_notices(id)?;
+                tx.cancel_blocked_preparations(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
+                decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
                 let activity = if settling {
@@ -1066,7 +1392,7 @@ impl MatterService {
                         reason,
                         json!({"cancelSettling":true}),
                     )?;
-                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    tx.request_stop(id, &activity.activity_id)?;
                     activity
                 } else {
                     finalize_cancel(&mut doc)?;
@@ -1202,7 +1528,7 @@ fn verify_brief_change(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod property_input_and_delivery;

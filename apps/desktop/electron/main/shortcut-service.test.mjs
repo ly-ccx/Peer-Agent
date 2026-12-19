@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createSettingsStore } from './settings-store.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
 import { DEFAULT_SHORTCUT_SNAPSHOT, WINDOW_SHORTCUTS } from '../shared/desktop-shortcuts.mjs';
 
-function fixture(t, initial = {}, isMac = true) {
-  const root = mkdtempSync(join(tmpdir(), 'peer-shortcuts-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const settingsFile = join(root, 'settings.json');
-  writeFileSync(settingsFile, JSON.stringify({ schemaVersion: 3, ...initial }));
-  const open = () => createShortcutService({ settingsStore: createSettingsStore({ settingsFile }), isMac });
-  return { service: open(), open, read: () => JSON.parse(readFileSync(settingsFile, 'utf8')) };
+function fixture(_t, initial = {}, isMac = true) {
+  let state = { schemaVersion: 3, ...structuredClone(initial) };
+  const settingsStore = {
+    getAll: () => structuredClone(state),
+    merge: (patch) => {
+      state = { ...state, ...structuredClone(patch) };
+      return structuredClone(state);
+    },
+  };
+  const open = () => createShortcutService({ settingsStore, isMac });
+  return { service: open(), open, read: () => structuredClone(state) };
 }
 
 test('default shortcuts are window-local and retire Classic newTask, Quick Chat and Appshots', t => {

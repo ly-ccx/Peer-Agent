@@ -84,8 +84,9 @@ impl SessionOutput {
         async fn get(stream: &Mutex<CapturedStream>) -> OutputSnapshot {
             let stream = stream.lock().await;
             OutputSnapshot {
-                preview: stream.preview.clone(),
-                stored: stream.stored,
+                preview: stream.bytes[..stream.bytes.len().min(super::super::PREVIEW_BYTES)]
+                    .to_vec(),
+                stored: stream.bytes.len(),
                 artifact_truncated: stream.artifact_truncated,
             }
         }
@@ -304,7 +305,7 @@ async fn finish_stream(
                 .await
                 .map_err(|_| "shell_artifact_unavailable");
         }
-        captured.lock().await.append(&chunk[..count]).await?;
+        captured.lock().await.append(&chunk[..count]);
     }
 }
 

@@ -1,7 +1,6 @@
 //! The ordinary Runner uses the Goal's canonical body and the same writer fence
 //! as task publications and Explorer lifecycles.
 use super::{explorer::PlanWrite, *};
-use crate::durable_jsonl as log;
 use peer_protocol::{ConversationExecution, ConversationExecutionIdentity};
 use serde_json::json;
 
@@ -496,10 +495,9 @@ impl GoalStore {
         let transaction = PlanWrite::lock(self)?;
         let index = self.directory.join("index.jsonl");
         let mut owned = None;
-        for row in log::read(&index, None)?
-            .into_iter()
-            .filter(|row| row["conversationId"] == run.identity.conversation_id)
-        {
+        for row in super::index_rows(&index, None, |row| {
+            row["conversationId"] == run.identity.conversation_id
+        })? {
             let id = row["planId"].as_str().ok_or(GoalError::Invalid)?;
             let revision = self.revision(id)?;
             let plan = self.read_context(id, &revision)?;

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
-import { createProjectInputRecovery, type InputRecoveryView, type ProjectInputRecovery } from '@peer-agent/runtime-core';
+import { createProjectInputRecovery, type InputRecoveryView, type ProjectInputRecovery } from './projectInputRecovery';
 import type { LocalInputSurface } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { createInputRecoveryProjection } from './inputRecoveryProjection';

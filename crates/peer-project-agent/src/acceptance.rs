@@ -114,12 +114,173 @@ pub fn verdict_ref_for(session_id: &str, outcome: &str) -> String {
     format!("verdict:{id}:{out}")
 }
 
+pub use peer_protocol::handoff::{HandoffAction, HandoffCardRequest};
+
 pub fn is_handoff_conflict(handoff: &Value) -> bool {
-    handoff["status"].as_str() == Some("stopped")
+    handoff["status"] == "stopped"
+        && (handoff["stoppedReason"] == "merge_conflict" || handoff["reason"] == "merge_conflict")
+}
+
+pub(crate) fn handoff_actions(handoff: &Value) -> &'static [HandoffAction] {
+    use HandoffAction::*;
+    if handoff["status"] == "closed_external" {
+        &[]
+    } else if handoff["status"] == "published_branch" || handoff["status"] == "already_landed" {
+        &[MarkAlreadyLanded]
+    } else if is_handoff_conflict(handoff) {
+        &[
+            ResolveConflictInTask,
+            HandleManually,
+            DiscardChanges,
+            PublishBranchForPr,
+            MarkAlreadyLanded,
+        ]
+    } else if handoff["branchMismatch"] == true {
+        &[
+            MergeToBaseBranch,
+            PublishBranchForPr,
+            RecheckTarget,
+            MarkAlreadyLanded,
+            Defer,
+            DiscardChanges,
+        ]
+    } else if handoff["status"] == "stopped"
         && !matches!(
             handoff["stoppedReason"].as_str(),
-            Some("acceptance_required" | "handoff_confirmation_required")
+            Some("handoff_confirmation_required" | "acceptance_required")
         )
+    {
+        &[RecheckTarget, Defer, PublishBranchForPr, MarkAlreadyLanded]
+    } else {
+        &[MergeNow, Defer, MarkAlreadyLanded]
+    }
+}
+
+pub(crate) fn with_handoff_binding(mut receipt: Value, binding: &Value) -> Value {
+    if !receipt.is_object() {
+        receipt = serde_json::json!({});
+    }
+    for (key, source) in [
+        ("targetBranch", "targetBranch"),
+        ("targetTip", "expectedTargetTip"),
+        ("targetTip", "targetTip"),
+        ("taskBranch", "taskBranch"),
+        ("taskBranch", "branch"),
+        ("repoId", "repoId"),
+        ("repoId", "repoKey"),
+        ("baseRef", "baseRef"),
+        ("baseCommit", "baseCommit"),
+        ("baseCommit", "baselineCommit"),
+    ] {
+        if receipt[key].as_str().is_none_or(|s| s.trim().is_empty()) {
+            receipt[key] = binding[source].clone();
+        }
+    }
+    if !receipt["stoppedReason"].is_string() && receipt["reason"].is_string() {
+        receipt["stoppedReason"] = receipt["reason"].clone();
+    }
+    let different = receipt["baseRef"]
+        .as_str()
+        .zip(receipt["targetBranch"].as_str())
+        .is_some_and(|(base, target)| {
+            base != "HEAD" && base.strip_prefix("origin/").unwrap_or(base) != target
+        });
+    receipt["baseDiverged"] = Value::Bool(
+        receipt["baseDiverged"] == true || different || binding["baseDiverged"] == true,
+    );
+    receipt
+}
+
+pub(crate) struct HandoffFact {
+    pub session_id: String,
+    pub title: String,
+    pub handoff: Value,
+    pub actions: Vec<HandoffAction>,
+    pub deferred: bool,
+    pub question_id: String,
+}
+
+impl HandoffFact {
+    pub(crate) fn disallow_repair(&mut self) {
+        self.actions
+            .retain(|action| *action != HandoffAction::ResolveConflictInTask);
+        self.handoff["actions"] = serde_json::json!(&self.actions);
+    }
+}
+
+pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
+    if sid.is_empty()
+        || plan["status"].as_str() != Some("completed")
+        || plan["delegationOrigin"]["supersededBy"].is_string()
+        || plan["worktreeCleanup"]["status"] == "cleaned"
+        || !plan["worktreeOperation"].is_null()
+    {
+        return None;
+    }
+    let accepted_at = plan["resultAcceptance"]["acceptedAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    plan["deliveryBinding"]["worktreePath"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let mut handoff =
+        with_handoff_binding(plan["deliveryHandoff"].clone(), &plan["deliveryBinding"]);
+    handoff["title"] = serde_json::json!(plan["title"].as_str().unwrap_or_default());
+    handoff["matterNumber"] = serde_json::json!(
+        plan["delegationOrigin"]["matterNumber"]
+            .as_u64()
+            .or_else(|| plan["matterNumber"].as_u64())
+    );
+    handoff["matterId"] = plan["delegationOrigin"]["matterId"].clone();
+    if !handoff["updatedAt"].is_string() {
+        handoff["updatedAt"] = serde_json::json!(accepted_at);
+    }
+
+    if matches!(
+        handoff["status"].as_str(),
+        Some(
+            "delivered"
+                | "delivering"
+                | "nothing_to_merge"
+                | "reconciling"
+                | "closed_external"
+                | "discarded"
+        )
+    ) {
+        return None;
+    }
+    if handoff["status"] != "published_branch" {
+        crate::worktree::diagnose(&plan["deliveryBinding"], &mut handoff);
+    }
+    let actions = handoff_actions(&handoff).to_vec();
+    handoff["actions"] = serde_json::json!(&actions);
+    let conflict = is_handoff_conflict(&handoff);
+    let updated_at = plan["deliveryHandoff"]["updatedAt"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let deferred = handoff["status"] != "already_landed"
+        && plan["delegationOrigin"]["handoffDeferredAt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|d| updated_at.is_none_or(|u| u == d));
+    let question_id = handoff_question_id(
+        accepted_at,
+        conflict,
+        updated_at,
+        handoff["commitSha"].as_str().filter(|s| !s.is_empty()),
+        plan["deliveryHandoff"]["stoppedReason"]
+            .as_str()
+            .or_else(|| plan["deliveryHandoff"]["reason"].as_str())
+            .filter(|s| !s.is_empty()),
+    );
+    Some(HandoffFact {
+        session_id: sid.to_owned(),
+        title: plan["title"].as_str().unwrap_or("").to_owned(),
+        handoff,
+        actions,
+        deferred,
+        question_id,
+    })
 }
 
 pub fn handoff_question_id(
@@ -129,7 +290,7 @@ pub fn handoff_question_id(
     commit_sha: Option<&str>,
     stopped_reason: Option<&str>,
 ) -> String {
-    let payload = if conflict {
+    let payload = if conflict || updated_at.is_some() || stopped_reason.is_some() {
         serde_json::json!([accepted_at, updated_at, commit_sha, stopped_reason])
     } else {
         serde_json::json!([accepted_at])
@@ -610,6 +771,22 @@ pub fn decide_session_acceptance(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_plans_never_recreate_a_question_even_with_a_retained_tree() {
+        for status in [
+            "closed_external",
+            "discarded",
+            "delivered",
+            "nothing_to_merge",
+        ] {
+            let mut plan = json!({"status":"completed","resultAcceptance":{"acceptedAt":"then"},
+                "deliveryBinding":{"worktreePath":"retained"},"deliveryHandoff":{"status":status}});
+            assert!(build_handoff_fact(&plan, "session").is_none());
+            plan["worktreeCleanup"] = json!({"status":"cleaned"});
+            assert!(build_handoff_fact(&plan, "session").is_none());
+        }
+    }
 
     #[test]
     fn policy_acceptance_requires_indexed_evidence_and_reported_reply() {

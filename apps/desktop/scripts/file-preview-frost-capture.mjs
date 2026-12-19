@@ -58,30 +58,16 @@ export function assertFrostTheme(metrics, theme) {
 
 export async function captureDocumentFrost({ page, reply, panel, activeDocument, theme, selectMode, shot, audit, commit }) {
   await theme('dark');
-  await reply.locator('.bot-message-action-details').press('Enter');
-  const replyDetails = panel.locator('.bot-reply-details');
+  await reply.getByRole('link', { name: '打开验收记录', exact: true }).click();
+  await activeDocument.getByRole('heading', { name: '抽屉导航验收记录', exact: true }).waitFor();
   const returnPill = panel.locator('.resource-return-detail');
-  await replyDetails.waitFor();
-  assert.equal(await panel.locator('.resource-detail-heading button').count(), 0, 'the root reply has no return arrow');
-  const openEvidenceDocument = async () => {
-    await replyDetails.locator('.bot-evidence-list button').first().click();
-    const evidence = panel.locator('.bot-evidence-view');
-    await evidence.getByText('本次交付', { exact: true }).click();
-    await evidence.getByRole('button', { name: '打开当前文件', exact: true }).click();
-    await activeDocument.getByRole('heading', { name: '抽屉导航验收记录', exact: true }).waitFor();
-  };
-  await openEvidenceDocument();
-  assert.equal(await returnPill.textContent(), '返回依据');
-  assert.equal(await returnPill.getAttribute('title'), '返回回复依据');
+  assert.equal(await returnPill.count(), 0, 'a chat file link does not inherit an evidence return');
   const launcher = panel.getByRole('button', { name: '新标签页', exact: true });
   await launcher.click();
   await panel.getByRole('tab', { name: '新标签页', exact: true }).waitFor();
   assert.equal(await returnPill.count(), 0, 'launcher does not inherit an evidence return');
   await panel.getByRole('tab', { name: '验收记录.md', exact: true }).click();
-  await returnPill.click();
-  await replyDetails.waitFor();
-  assert.equal(await panel.locator('.resource-detail-heading button').count(), 0, 'return consumes the evidence trail');
-  await openEvidenceDocument();
+  await activeDocument.getByRole('heading', { name: '抽屉导航验收记录', exact: true }).waitFor();
 
   const pathButton = activeDocument.locator('.resource-document-crumb');
   await pathButton.click();
@@ -107,12 +93,12 @@ export async function captureDocumentFrost({ page, reply, panel, activeDocument,
     assert.ok(metrics.fixedHeaderHeight <= 82);
     assert.equal(metrics.segmentTrackHeight, 26);
     assert.equal(metrics.segmentButtonHeight, 20);
-    assert.equal(await returnPill.textContent(), '返回依据');
+    assert.equal(await returnPill.count(), 0);
     assert.equal(metrics.h1FontSize, '20px');
     assert.equal(metrics.h1FontWeight, '600');
     assert.equal(metrics.ulMarkerVisible, true);
     assert.equal(metrics.runningRefreshRotations, 0);
-    assert.equal(await activeDocument.locator('.resource-document-delivery-disclosure').evaluate(node => node.getBoundingClientRect().height), 0);
+    assert.equal(await activeDocument.locator('.resource-document-delivery-disclosure').count(), 0);
     await shot(filename);
     return metrics;
   };
@@ -122,13 +108,10 @@ export async function captureDocumentFrost({ page, reply, panel, activeDocument,
   await theme('dark');
 
   await selectMode('源码');
-  await activeDocument.getByRole('button', { name: '交付依据', exact: true }).click();
-  await activeDocument.getByRole('region', { name: '关联交付记录', exact: true }).getByText('验收记录.md', { exact: true }).waitFor();
   await activeDocument.locator('.source-gutter').first().waitFor();
   audit.darkSourceDelivery = await measureFrostPanel(panel);
   assert.equal(audit.darkSourceDelivery.sourceGutterWidth, 38);
   await shot('03-dark-md-source-and-delivery.png');
-  await activeDocument.getByRole('button', { name: '交付依据', exact: true }).click();
   await selectMode('Diff');
   await activeDocument.locator('.diff-line--add').first().waitFor();
   await activeDocument.locator('.diff-line--del').first().waitFor();

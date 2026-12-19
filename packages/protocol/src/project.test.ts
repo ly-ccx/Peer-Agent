@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  type ConversationHandoffCommitRequest,
   BOT_AVATAR_COLORS,
   BOT_AVATAR_SHAPES,
   filterBotList,
@@ -122,4 +123,25 @@ test('global Bot identity is explicit and absent for ordinary profiles', () => {
   assert.equal(isGlobalBotProfile({ kind: 'global' }), true);
   assert.equal(isGlobalBotProfile(undefined), false);
   assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(profile)), 'kind'), false);
+});
+
+test('handoff commit can ask to discard a queued input', () => {
+  const request: ConversationHandoffCommitRequest = {
+    workspaceId: 'ws',
+    sourceConversationId: 'conversation',
+    targetInstanceId: 'peer-builtin',
+    operationId: 'op',
+    sourceRevision: 'rev',
+    discardQueuedInputs: true,
+  };
+  const roundTrip = JSON.parse(JSON.stringify(request)) as ConversationHandoffCommitRequest;
+  assert.equal(roundTrip.discardQueuedInputs, true);
+  const bare: ConversationHandoffCommitRequest = {
+    workspaceId: request.workspaceId,
+    sourceConversationId: request.sourceConversationId,
+    targetInstanceId: request.targetInstanceId,
+    operationId: request.operationId,
+    sourceRevision: request.sourceRevision,
+  };
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(bare)), 'discardQueuedInputs'), false);
 });

@@ -206,7 +206,13 @@ export function createInteractiveSession({ api, opened, evaluator, createId = ()
           if (!equal(fresh.state.result, opened.result.reference) || fresh.state.specHash !== content.specHash || fresh.state.stateSchemaHash !== content.stateSchemaHash) throw { code: 'interactive_state_receipt_invalid' };
           const normalized = validateState(fresh.state.values, content.stateSchema, fresh.state.inputDrafts);
           const reply = await api.acquire({ handle, expectedRevision: fresh.state.stateRevision, ...(takeover ? { takeover: true } : {}) });
-          if (!reply.ok) throw { code: reply.code };
+          if (!reply.ok) {
+            if (preserveLocal) {
+              const dirty = !equal(state.values, fresh.state.values) || !equal(state.inputDrafts, fresh.state.inputDrafts);
+              changed({ confirmed: clone(fresh.state), dirty });
+            }
+            throw { code: reply.code };
+          }
           if (!preserveLocal) changed(normalized);
           const dirty = !equal(state.values, fresh.state.values) || !equal(state.inputDrafts, fresh.state.inputDrafts);
           if (!dirty) savedEdit = edit;

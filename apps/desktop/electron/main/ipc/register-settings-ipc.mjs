@@ -1,37 +1,47 @@
-import { createUsageRequestLog } from '../usage-request-log.mjs';
-import { startOfLocalDayMs, sumRoleSpendUsd } from '../usage-stats.mjs';
-
-const MODEL_ROUTING_ROLES = [
-  'project_agent',
-  'session_worker',
-  'explorer',
-  'verifier',
-  'visual_verifier',
-  'memory_curator',
-  'objective_probe',
-  'compactor', 'input_predictor',
-];
+import { randomUUID } from 'node:crypto';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
 }
 
-function readTodayRoleSpend() {
-  const rows = createUsageRequestLog().readAll({ limit: 20_000 });
-  const sinceMs = startOfLocalDayMs();
-  return Object.fromEntries(MODEL_ROUTING_ROLES.map((role) => [
-    role,
-    sumRoleSpendUsd(rows, { role, sinceMs }),
-  ]));
+function owner(ownerName, register) {
+  return Object.freeze({ owner: ownerName, register });
 }
 
-function owner(owner, register) {
-  return Object.freeze({ owner, register });
-}
-
-export function createSettingsIpcRegistrations({ settings, permissions, listProviders, roleSpendUsd } = {}) {
+export function createSettingsIpcRegistrations({
+  settings, modelRouting, permissions, bridge, hostMeta, chooseExportDir, chooseImportDir, onLocaleUpdated,
+} = {}) {
+  if (bridge) {
+    settings ||= {
+      get: bridge.getSettings, getSyncMirror: bridge.getSettingsSyncMirror,
+      update: bridge.updateSettings, getDeveloperSettings: bridge.getDeveloperSettings,
+      updateDeveloperSettings: bridge.updateDeveloperSettings, resetDeveloperSettings: bridge.resetDeveloperSettings,
+      diagnostics: () => bridge.getDeveloperDiagnostics(hostMeta || {}),
+      exportSettings: async () => { const d = await chooseExportDir?.(); return d ? bridge.exportSettings(d) : { canceled: true, exported: [] }; },
+      importSettings: async () => { const d = await chooseImportDir?.(); return d ? bridge.importSettings(d) : { canceled: true, imported: [] }; },
+      updateLocale: async (p) => {
+        const s = await bridge.setLocale({ locale: p?.locale, resourcesRoot: hostMeta?.resourcesRoot, workspaceRoot: hostMeta?.workspaceRoot });
+        onLocaleUpdated?.(s);
+        return s;
+      },
+    };
+    modelRouting ||= { get: bridge.modelRoutingGet, update: bridge.modelRoutingUpdate, preview: bridge.modelRoutingPreview };
+    if (!permissions) {
+      const grant = (payload, granted) => {
+        const g = {
+          grantId: randomUUID(), toolCallId: payload.toolCallId, granted,
+          duration: granted ? (payload.duration || 'once') : 'denied',
+          scope: payload.scope || 'client_session', decidedAt: new Date().toISOString(),
+        };
+        bridge.resolvePermissionGrant(payload.toolCallId, g);
+        return g;
+      };
+      permissions = { approve: (p) => grant(p, true), deny: (p) => grant(p, false) };
+    }
+  }
   const getSettings = assertFunction(settings?.get, 'settings.get');
+  const getSyncMirror = assertFunction(settings?.getSyncMirror, 'settings.getSyncMirror');
   const updateSettings = assertFunction(settings?.update, 'settings.update');
   const exportSettings = assertFunction(settings?.exportSettings, 'settings.exportSettings');
   const importSettings = assertFunction(settings?.importSettings, 'settings.importSettings');
@@ -51,33 +61,35 @@ export function createSettingsIpcRegistrations({ settings, permissions, listProv
   const updateLocale = assertFunction(settings?.updateLocale, 'settings.updateLocale');
   const approvePermission = assertFunction(permissions?.approve, 'permissions.approve');
   const denyPermission = assertFunction(permissions?.deny, 'permissions.deny');
-  const describeModelRouting = assertFunction(settings?.describeModelRouting, 'settings.describeModelRouting');
-  const updateModelRouting = assertFunction(settings?.updateModelRouting, 'settings.updateModelRouting');
-  const previewModelRouting = assertFunction(settings?.previewModelRouting, 'settings.previewModelRouting');
-  const readProviders = typeof listProviders === 'function' ? listProviders : () => [];
-  const readSpend = typeof roleSpendUsd === 'function' ? roleSpendUsd : readTodayRoleSpend;
+  const getModelRouting = assertFunction(
+    modelRouting?.get ?? settings?.describeModelRouting,
+    'modelRouting.get',
+  );
+  const updateModelRouting = assertFunction(
+    modelRouting?.update ?? settings?.updateModelRouting,
+    'modelRouting.update',
+  );
+  const previewModelRouting = assertFunction(
+    modelRouting?.preview ?? settings?.previewModelRouting,
+    'modelRouting.preview',
+  );
 
   return Object.freeze([
     owner('settings-ipc', (ipc) => {
       ipc.handle('settings:get', () => getSettings());
       ipc.handle('settings:update', (_event, partial) => updateSettings(partial));
+      // ADR 165 §2 / §3.3: strict 3-field read-only memory mirror (appearance, locale, shortcuts).
+      // Zero disk I/O and zero blocking RPC.
       ipc.on('settings:get-sync', (event) => {
-        event.returnValue = getSettings();
+        event.returnValue = getSyncMirror();
       });
       ipc.handle('settings:export', () => exportSettings());
       ipc.handle('settings:import', () => importSettings());
     }),
     owner('model-routing-ipc', (ipc) => {
-      ipc.handle('model-routing:get', () => describeModelRouting(readProviders()));
-      ipc.handle('model-routing:update', (_event, partial) => {
-        const current = describeModelRouting(readProviders());
-        if (!current.providers.length) return current;
-        updateModelRouting(partial, readProviders());
-        return describeModelRouting(readProviders());
-      });
-      ipc.handle('model-routing:preview', () => previewModelRouting(readProviders(), {
-        spentByRole: readSpend() || {},
-      }));
+      ipc.handle('model-routing:get', () => getModelRouting());
+      ipc.handle('model-routing:update', (_event, partial) => updateModelRouting(partial));
+      ipc.handle('model-routing:preview', () => previewModelRouting());
     }),
     owner('developer-settings-ipc', (ipc) => {
       ipc.handle('developer-settings:get', () => getDeveloperSettings());

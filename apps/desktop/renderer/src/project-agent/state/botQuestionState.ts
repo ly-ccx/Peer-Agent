@@ -19,7 +19,7 @@ export function hideAcknowledgedQuestions(messages: readonly BotChatMessage[]): 
   const next = messages.map((message, index) => {
     let cardsChanged = false;
     const cards = message.cards.map(card => {
-      const resolve = card.kind === 'question'
+      const resolve = card.kind === 'question' && !card.handoff
         && card.resolvedState !== 'resolved'
         && (answered.has(card.cardId) || index < lastInput && card.cardId.startsWith('card:question:reply:'));
       if (!resolve) return card;

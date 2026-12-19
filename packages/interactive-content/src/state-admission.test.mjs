@@ -39,7 +39,7 @@ test('native payloads nested in arrays, JSON strings and fenced JSON retain the 
 test('business words, public IDs, incomplete input and composition text are preserved literally', () => {
   for (const text of ['approval required', 'permission denied', 'grant-example', 'tool-result://example', '密码重置流程',
     '{"approval":"required","token":"business label"}', JSON.stringify(Array.from({ length: 40 }, (_, row) => ({ row, cost: row + 1 }))),
-    'Budget & API documentation', '-', '150.', '中文输入中', 'https://example.test/?budget=100']) {
+    'task-workspace-panel-view.tsx', 'Budget & API documentation', '-', '150.', '中文输入中', 'https://example.test/?budget=100']) {
     assert.equal(validateState({ $note: text }, schema, { $note: text }).inputDrafts.$note, text);
   }
   const numeric = validateState({ $budget: 100 }, { $budget: { type: 'number' } }, { $budget: '-' });

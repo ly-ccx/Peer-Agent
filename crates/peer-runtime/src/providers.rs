@@ -18,6 +18,7 @@ mod file;
 #[cfg(test)]
 pub(crate) use file::SCANNED_DIRECTORIES;
 pub(crate) use file::matches_reviewed_file;
+pub(crate) use file::matter_read_alias;
 mod git;
 pub(crate) mod goal;
 mod mcp;
@@ -31,6 +32,7 @@ mod skill;
 pub(crate) use skill::PREFIX as SKILL_PREFIX;
 pub use skill::{skill_id, wire_skill_name};
 mod tool_artifact;
+pub(crate) mod tool_security;
 mod web;
 pub use crate::effect_admission::EffectAdmission;
 pub(crate) use crate::recorder::group_absent;
@@ -40,7 +42,7 @@ pub(crate) use shell::{
     background_start_fields, restore_background_start_fields, shell_stop_outcome,
 };
 pub(crate) mod interaction;
-mod shell_risk;
+pub(crate) mod shell_risk;
 #[cfg(test)]
 mod tests;
 pub struct EffectOutcome {
@@ -64,7 +66,7 @@ impl EffectOutcome {
 
     pub fn tool_error(&self) -> Option<Value> {
         self.error.map(|code| {
-            self.input_diagnostic.as_deref().copied().map_or_else(
+            self.input_diagnostic.as_deref().map_or_else(
                 || json!({"code":code,"message":HostError::failure_message_for(code).unwrap_or(code),"recoverable":true}),
                 InputDiagnostic::tool_error,
             )
@@ -98,6 +100,7 @@ pub type EffectFuture = Pin<Box<dyn Future<Output = EffectOutcome> + Send>>;
 /// Host-issued correlation facts, never an execution grant. All actual effects
 /// require a live response from the separately bound EffectAdmission port.
 pub struct ProviderCall {
+    pub(crate) foreground: Option<peer_store::matter::v10::ForegroundSession>,
     conversation: String,
     tool_call: String,
     started_at: String,
@@ -110,6 +113,7 @@ impl ProviderCall {
             conversation: conversation.into(),
             tool_call: tool_call.into(),
             started_at: started_at.into(),
+            foreground: None,
             browser_owner: None,
             goal_runner: None,
         }
@@ -154,6 +158,11 @@ pub trait PreparedEffect {
     }
     fn requires_scoped_approval(&self) -> bool {
         false
+    }
+    /// A destructive operation that requires one-time review unless the
+    /// local caller holds FullLocal access. The reason is shown to the user.
+    fn destructive_review(&self) -> Option<&'static str> {
+        None
     }
     fn requires_process_approval(&self) -> bool {
         false
@@ -242,6 +251,8 @@ pub trait CapabilityProvider {
         self.prepare(capability, args, workspace, home)
             .map_err(Into::into)
     }
+
+    fn mount_matter_reads(&mut self, _root: &Path) {}
 }
 pub struct ProjectedTool {
     pub alias: String,
@@ -258,12 +269,15 @@ pub struct ProviderRegistry {
     pub(crate) browser_targets: Option<Arc<peer_browser::managed::TargetManager>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
+    matter_reads: Option<PathBuf>,
+    pub(crate) image: file::ImageSlot,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum ShellHostMode {
     OneShot,
     Work,
     Conversation,
+    ReadOnlyConversation,
 }
 
 impl Default for ProviderRegistry {
@@ -303,6 +317,8 @@ impl ProviderRegistry {
             browser_targets: None,
             data_home: None,
             write_scope: None,
+            matter_reads: None,
+            image: Default::default(),
             providers: vec![
                 Box::<file::FileProvider>::default(),
                 Box::new(file::BatchSearchProvider),
@@ -315,8 +331,19 @@ impl ProviderRegistry {
             ],
         }
     }
+    pub(crate) fn add_image_reader(&mut self) {
+        self.register(Box::new(file::FileProvider::images(self.image.clone())));
+    }
+
     pub(crate) fn confine_writes(&mut self, scope: write_scope::WriteScope) {
         self.write_scope = Some(scope);
+    }
+
+    pub(crate) fn mount_matter_reads(&mut self, root: PathBuf) {
+        self.matter_reads = Some(root.clone());
+        for provider in &mut self.providers {
+            provider.mount_matter_reads(&root);
+        }
     }
     pub(crate) fn write_scope(&self) -> Option<&write_scope::WriteScope> {
         self.write_scope.as_ref()
@@ -346,7 +373,10 @@ impl ProviderRegistry {
         {
             return Err(HostError("skill_identity_invalid"));
         }
-        let ordinary = matches!(shell_mode, ShellHostMode::Conversation);
+        let ordinary = matches!(
+            shell_mode,
+            ShellHostMode::Conversation | ShellHostMode::ReadOnlyConversation
+        );
         let mut registry = Self::builtins(ordinary || !skills.mounted.is_empty(), shell_mode);
         registry.data_home = Some(home.to_owned());
         if !skills.mounted.is_empty() {
@@ -420,15 +450,10 @@ impl ProviderRegistry {
                     tools.remove(index);
                 }
                 let mut manifest = manifest;
-                if self.write_scope.is_some() {
-                    if capability.starts_with("local.mcp.") {
-                        continue;
-                    }
-                    if capability == "local.shell.exec" {
-                        manifest["description"] = json!(
-                            "Run one command from this task's execution root or a task-local cwd. Shell syntax and unallocated dev/build overrides are blocked. Each child process needs explicit approval and runs without an OS filesystem sandbox. Task-local temporary and build paths are supplied through the environment."
-                        );
-                    }
+                if self.write_scope.is_some() && capability == "local.shell.exec" {
+                    manifest["description"] = json!(
+                        "Run one governed command from this task's execution root or a task-local cwd. Pipes, &&, ||, cd inside the worktree, and read-only git status/diff/log are allowed. File redirects stay inside the worktree. The origin project may be read when the host mounted it. Shell interpreters, command substitution, redirects outside the worktree, Git metadata changes, and credential paths are blocked. Programs that mutate files (rm, touch, chmod, mv, cp) are not started. Each child process needs explicit approval and runs without an OS filesystem sandbox. Task-local temporary and build paths are supplied through the environment."
+                    );
                 }
                 tools.push(ProjectedTool {
                     alias,
@@ -477,6 +502,13 @@ impl ProviderRegistry {
         let tool = projection
             .lookup(alias)
             .ok_or(HostError("tool_not_projected"))?;
+        tool_security::check_target(
+            &tool.capability,
+            &args,
+            workspace,
+            home,
+            self.matter_reads.as_deref(),
+        )?;
         let provider = self
             .providers
             .get_mut(tool.provider)
@@ -541,6 +573,20 @@ impl RuntimeProjection {
         json!(self.tools.iter().map(|t|json!({"type":"function","function":{"name":t.alias,"description":t.manifest["description"],"parameters":t.manifest["inputSchema"]}})).collect::<Vec<_>>())
     }
 }
+pub(crate) fn canonical_matter_root(home: &Path, matter_id: &str) -> Option<PathBuf> {
+    if matter_id.is_empty()
+        || matter_id.len() > 160
+        || !matter_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    let home = std::fs::canonicalize(home).ok()?;
+    let root = home.join("project-runtime").join("matters").join(matter_id);
+    (std::fs::canonicalize(&root).ok()? == root && root.is_dir()).then_some(root)
+}
+
 pub(super) fn resolve(workspace: &Path, input: &str) -> Result<PathBuf, HostError> {
     if input.is_empty() || input.len() > 16384 || input.contains('\0') {
         return Err(HostError("invalid_path"));

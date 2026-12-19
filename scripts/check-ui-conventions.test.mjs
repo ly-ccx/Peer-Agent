@@ -38,7 +38,7 @@ test('renderer satisfies the shared radius and SVG rules', () => assert.deepEqua
 
 test('message/composer and their insets have explicit role relationships', () => {
   const css = readFileSync(new URL('../apps/desktop/renderer/src/styles/tokens.css', import.meta.url), 'utf8');
-  const expected = { detail: '4px', chip: '8px', 'control-compact': '8px', control: '10px', row: '10px', panel: '16px',
+  const expected = { detail: '4px', sm: '6px', chip: '8px', 'control-compact': '8px', control: '10px', row: '10px', panel: '16px',
     modal: 'var(--ui-radius-popover)', inset: '12px', sheet: '14px', message: '16px', composer: 'var(--ui-radius-popover)',
     popover: 'calc(var(--ui-radius-row) + var(--space-2))', dialog: 'calc(var(--ui-radius-inset) + var(--space-2))',
     pill: '999px', circle: '50%', avatar: '28%' };
@@ -74,6 +74,15 @@ test('keeps neutral focus and preserves independent status and selection marks',
     @media (forced-colors: active) { .button:focus-visible { outline-color: Highlight; } }
   `;
   assert.deepEqual(checkUiSource('view.css', source), []);
+});
+
+test('rejects strokes on segmented tracks and active segments', () => {
+  for (const source of [
+    '.appearance-segmented button.active { border: 1px solid var(--chrome-keycap-border); }',
+    '.mcp-segment__btn.is-active { border-color: var(--chrome-hairline); border-style: solid; border-width: 1px; }',
+    '.workbench-diff-segmented { border: 1px solid transparent; }',
+  ]) assert.match(checkUiSource('view.css', source)[0], /solid fill without a stroke/);
+  assert.deepEqual(checkUiSource('view.css', '.appearance-segmented button.active { border: none; background: var(--segment-active-bg); }'), []);
 });
 
 test('rejects visible borders on menu items, quiet actions and audited badges', () => {

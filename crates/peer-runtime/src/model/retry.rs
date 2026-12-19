@@ -115,6 +115,11 @@ impl NativeModel {
         retry: &ModelRetry,
         cancel: &CancellationToken,
     ) -> Result<Option<OwnedSemaphorePermit>, ModelError> {
+        super::notify_phase(super::RequestPhase::RetryingBackoff {
+            attempt: retry.notice.attempt,
+            delay_ms: retry.notice.delay_ms,
+            timeout: retry.notice.error_category == "model_timeout",
+        });
         let mut origin = self.endpoint.clone();
         origin.set_path("/");
         origin.set_query(None);

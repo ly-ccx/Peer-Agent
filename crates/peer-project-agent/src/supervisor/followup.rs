@@ -1,5 +1,34 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMessageSender {
+    ParentBot,
+    User,
+}
+
+impl SessionMessageSender {
+    pub(crate) fn from_matter_author_role(author_role: &str) -> Self {
+        match author_role {
+            "parent_bot" | "host" => Self::ParentBot,
+            _ => Self::User,
+        }
+    }
+
+    pub(crate) fn role_str(self) -> &'static str {
+        match self {
+            Self::ParentBot => "parent_bot",
+            Self::User => "user",
+        }
+    }
+
+    pub(crate) fn kind_str(self) -> &'static str {
+        match self {
+            Self::ParentBot => "parent_steer",
+            Self::User => "user_followup",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageSessionRequest<'a> {
     pub workspace_id: &'a str,
@@ -63,7 +92,7 @@ fn reusable_workspace(plan: &Value) -> bool {
     }
     !matches!(
         plan["deliveryHandoff"]["status"].as_str(),
-        Some("merged" | "delivered" | "reconciling")
+        Some("merged" | "delivered" | "published_branch" | "closed_external" | "reconciling")
     ) && plan["worktreeCleanup"]["status"] != "cleaned"
         && plan["worktreeOperation"].is_null()
         && worktree::verify_binding(&plan["deliveryBinding"])
@@ -92,6 +121,13 @@ impl SessionSupervisor {
         let rows = crate::read_full_conversation_messages(&self.conversations, conversation)?;
         if let Some(existing) = rows.iter().find(|row| row["id"] == message["id"]) {
             message["createdAt"] = existing["createdAt"].clone();
+            if existing.get("senderRole").is_none()
+                && existing.get("senderKind").is_none()
+                && let Some(fields) = message.as_object_mut()
+            {
+                fields.remove("senderRole");
+                fields.remove("senderKind");
+            }
             if *existing != message {
                 return Err(ProjectError::code("session_input_conflict"));
             }
@@ -123,6 +159,35 @@ impl SessionSupervisor {
         .map(|sent| sent.summary)
     }
 
+    pub(crate) fn message_session_as_parent(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        text: &str,
+        intent: &str,
+        holds_lease: bool,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        self.deliver_session_message_inner(
+            MessageSessionRequest {
+                workspace_id,
+                session_id,
+                text,
+                intent,
+                expected_epoch: None,
+                anchor_message_ids: Vec::new(),
+                worker_model_selection: None,
+                holds_lease,
+            },
+            None,
+            &[],
+            &Default::default(),
+            None,
+            None,
+            SessionMessageSender::ParentBot,
+        )
+        .map(|sent| sent.summary)
+    }
+
     pub fn message_session_full(
         &self,
         req: MessageSessionRequest<'_>,
@@ -138,7 +203,12 @@ impl SessionSupervisor {
         answer: &super::parent_coordination::AnswerIdentity<'_>,
         handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message_inner(req, parent, attachments, answer, None, handoff)
+        let sender = if parent.is_some() {
+            SessionMessageSender::ParentBot
+        } else {
+            SessionMessageSender::User
+        };
+        self.deliver_session_message_inner(req, parent, attachments, answer, None, handoff, sender)
     }
 
     pub(crate) fn message_matter_session(
@@ -146,6 +216,7 @@ impl SessionSupervisor {
         req: MessageSessionRequest<'_>,
         matter: crate::matter::RunBinding,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         self.deliver_session_message_inner(
             req,
@@ -154,9 +225,11 @@ impl SessionSupervisor {
             &Default::default(),
             Some(matter),
             handoff,
+            sender,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver_session_message_inner(
         &self,
         req: MessageSessionRequest<'_>,
@@ -165,6 +238,7 @@ impl SessionSupervisor {
         answer: &super::parent_coordination::AnswerIdentity<'_>,
         matter: Option<crate::matter::RunBinding>,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         if !req.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -186,7 +260,16 @@ impl SessionSupervisor {
             self.find_plan_by_session(req.workspace_id, req.session_id)
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
         };
+        self.authorize_plan(&plan)?;
         let origin = &plan["delegationOrigin"];
+        if let Some(session) = origin["sessionId"].as_str()
+            && origin["matterId"].is_null()
+            && crate::matter::MatterService::new(&self.data_home)
+                .historical_session(req.workspace_id, session)
+                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+        {
+            return Err(ProjectError::code("HISTORICAL_SESSION_READ_ONLY"));
+        }
         if origin["matterId"].is_string()
             && req.intent == "followup"
             && matter
@@ -238,6 +321,11 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_busy_settling"));
         }
+        // Only a leased answer can resume a parked Worker. A direct session
+        // steer must not replace its pending question or reissue the episode.
+        if plan["checkpointRun"].is_string() && status == "waiting_agent" {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         if req.intent == "answer" {
             if let Some(summary) = self.answer_coordination_locked(
                 &mut plan,
@@ -287,6 +375,7 @@ impl SessionSupervisor {
                 attachments,
                 matter,
                 handoff,
+                sender,
             );
         }
         let is_waiting = matches!(status.as_str(), "waiting_user" | "waiting_agent");
@@ -295,7 +384,7 @@ impl SessionSupervisor {
         }
         if status == "waiting_agent" && req.intent == "answer" {
             self.check_recovery_gates(&plan)?;
-            let summary = self.answer_worker_locked(&mut plan, text, attachments)?;
+            let summary = self.answer_worker_locked(&mut plan, text, attachments, sender)?;
             return Ok(outcome(summary, "answered", None));
         }
         if autonomous && !wake_amend {
@@ -326,6 +415,8 @@ impl SessionSupervisor {
         let mut message = json!({
             "id": message_id, "role": "user",
             "kind": if answered { "user_input" } else { "user_correction" },
+            "senderRole": sender.role_str(),
+            "senderKind": sender.kind_str(),
             "content": text, "followUpEpoch": epoch, "steerSeq": seq,
             "attachments": attachments, "createdAt": at,
         });
@@ -333,6 +424,9 @@ impl SessionSupervisor {
             message["directHandoff"] = json!(handoff);
         }
         self.append_session_input(&conv_id, message)?;
+        if matter.is_some() && super::external_worker::external(&plan) {
+            plan["delegationOrigin"]["followUpPrompt"] = json!(text);
+        }
         if is_waiting || status == "paused" {
             if self.load_worker_checkpoint(&plan)?.is_some() {
                 plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
@@ -364,6 +458,7 @@ impl SessionSupervisor {
         attachments: &[Value],
         mut matter: Option<crate::matter::RunBinding>,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         let at = now_iso();
         let text = req.text.trim();
@@ -399,14 +494,21 @@ impl SessionSupervisor {
                 .ok_or_else(|| ProjectError::code("session_message_limit"))?;
             let conv_id = &checkpoint.identity.conversation_id;
             let id = format!("worker-followup-{}-{next_epoch}", req.session_id);
-            self.append_session_input(
-                conv_id,
-                json!({
-                    "id": id, "role": "user", "kind": "user_followup",
-                    "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
-                    "createdAt": at,
-                }),
-            )?;
+            let publish_input = || {
+                self.append_session_input(
+                    conv_id,
+                    json!({
+                        "id": id, "role": "user", "kind": "user_followup",
+                        "senderRole": sender.role_str(),
+                        "senderKind": sender.kind_str(),
+                        "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
+                        "createdAt": at,
+                    }),
+                )
+            };
+            if matter.is_none() {
+                publish_input()?;
+            }
             let previous = json!({
                 "epoch": epoch,
                 "previousStatus": status,
@@ -419,6 +521,12 @@ impl SessionSupervisor {
                 "verificationReport": plan["verificationReport"],
                 "failure": plan["failure"],
             });
+            // Pin pre-epoch repair receipts before reusing this session for a new request.
+            if plan["handoffRepair"]["targetTip"].is_string()
+                && plan["handoffRepair"]["followUpEpoch"].is_null()
+            {
+                plan["handoffRepair"]["followUpEpoch"] = json!(epoch);
+            }
             let origin = &mut plan["delegationOrigin"];
             let mut history = origin["followUpHistory"]
                 .as_array()
@@ -431,6 +539,7 @@ impl SessionSupervisor {
                 binding.apply(origin);
             }
             origin["followUpEpoch"] = json!(next_epoch);
+            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
             origin["parentCoordinationMaxRounds"] =
                 json!(self.parent_question_round_limit(req.workspace_id));
             origin["continueWorkerConversation"] = json!(true);
@@ -443,6 +552,8 @@ impl SessionSupervisor {
             origin["errorDetail"] = Value::Null;
             origin["independentVerifier"] = Value::Null;
             plan["resultAcceptance"] = Value::Null;
+            plan["workerResultRevision"] = Value::Null;
+            plan["workerResultAt"] = Value::Null;
             plan["manualConfirmations"] = Value::Null;
             plan["modelReviews"] = Value::Null;
             plan["criterionResults"] = Value::Null;
@@ -453,7 +564,13 @@ impl SessionSupervisor {
                 .expect("plan object")
                 .remove("matterResultGit");
             queue(&mut plan, &at);
-            self.write_plan(&plan)?;
+            if let Some(binding) = &matter {
+                plan["checkpointVersion"] = json!(0);
+                plan["preparationAttempt"] = json!(0);
+                self.prepare_worker_with(&mut plan, binding, publish_input)?;
+            } else {
+                self.write_plan(&plan)?;
+            }
             if let Some(worker_cid) = plan["delegationOrigin"]["workerConversationId"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -461,14 +578,16 @@ impl SessionSupervisor {
                 let _ = WorkingPlanStore::new(&self.data_home)
                     .archive_for_epoch(worker_cid, next_epoch, &at);
             }
-            self.emit_event(
-                req.workspace_id,
-                "session_resumed",
-                req.session_id,
-                json!({
-                    "planId": plan["planId"], "followUpEpoch": next_epoch,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    req.workspace_id,
+                    "session_resumed",
+                    req.session_id,
+                    json!({
+                        "planId": plan["planId"], "followUpEpoch": next_epoch,
+                    }),
+                );
+            }
             return Ok(outcome(self.summarize(&plan), "resumed_followup", None));
         }
 
@@ -540,7 +659,11 @@ impl SessionSupervisor {
                 .map(|binding| (binding, origin["requireIndependentVerifier"] == true)),
             handoff,
         )?;
-        self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        // The new reservation has already replaced the authoritative slot.
+        // A settled Worker checkpoint and its execution evidence stay frozen.
+        if !plan["checkpointRun"].is_string() {
+            self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
+        }
         Ok(outcome(
             successor,
             "started_fresh",

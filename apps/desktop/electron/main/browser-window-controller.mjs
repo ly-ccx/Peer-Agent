@@ -1,4 +1,6 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
+import { bindNativeFullscreen, nativeInsetChrome } from './native-window-chrome.mjs';
 import { bindBrowserSelectionFeedback } from './browser-selection-feedback.mjs';
 import { randomUUID } from 'node:crypto';
 import { normalizeBrowserWindowCopyRequest, normalizeBrowserWindowUrl } from '@peer-agent/protocol';
@@ -9,7 +11,7 @@ const same = (a, b) => a && b && ['viewId', 'windowId', 'generation'].every(k =>
 const alive = wc => wc && !wc.isDestroyed();
 /** Owns native chrome + one remote instance. No task, permission, filesystem or script port. */
 export function createBrowserWindowController({ BrowserWindow, WebContentsView, trustedWindows, rendererLocation, preloadPath,
-  getWebContents, getEntry, register, unregister, getOwner, restoreSource, getAppearance = () => ({}), getLocale = () => '',
+  getWebContents, getEntry, register, unregister, getOwner, restoreSource, getAppearance = () => ({}), getLocale = () => '', nativeTheme = { shouldUseDarkColors: false },
   prepareFeedback, popupFeedback, getFeedbackRecipient, isZh = () => false,
   canFocus = () => false, rebuildMenu = () => {}, createId = randomUUID }) {
   const records = new Map(), handoffs = createResourceWindowHandoffs(); let disposed = false, preparing = 0;
@@ -22,7 +24,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
     canBack: r.view.webContents.navigationHistory.canGoBack(), canForward: r.view.webContents.navigationHistory.canGoForward(),
     failure: r.failure, sequence: r.sequence, copy: true });
   const publish = r => {
-    if (r.closed || !alive(r.view.webContents) || !alive(r.win.webContents)) return;
+    if (r.closed || !alive(r.view.webContents) || !isUiSenderReady(r.win.webContents)) return;
     r.sequence += 1; r.win.webContents.send('browser-window:state', snapshot(r));
     // Metadata cannot activate an instance that has since yielded to another tab/window.
     const current = getEntry(r.owner.conversationId);
@@ -65,6 +67,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
     try {
       const found = await resolveSource(sender, raw); if (!found) return fail('scope_denied');
       const win = winCreated = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false, title: 'Peer Browser',
+        ...nativeInsetChrome(process.platform, getAppearance(), nativeTheme),
         ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
         webPreferences: { preload: preloadPath, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false,
           ...(silentElectronTest ? { backgroundThrottling: false } : {}) } });
@@ -74,6 +77,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
         identity: { viewId: createId(), windowId: createId(), generation: createId() }, tabId: createId(),
         closed: false, presented: false, sequence: 0, failure: null, ready: false };
       records.set(win.webContents, r); preparing -= 1; counted = false;
+      bindNativeFullscreen(win);
       trustedWindows.registerWindow({ window: win, role: 'browser-resource', allowedLocations: [rendererLocation] });
       win.contentView.addChildView(view); view.setVisible(false);
       win.once('closed', () => cleanup(r)); win.webContents.once('destroyed', () => cleanup(r));
@@ -86,7 +90,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
           return !r.closed && recipient && (!r.owner.workspaceId || recipient.workspaceId === r.owner.workspaceId) ? { sourceSender: r.sourceSender,
             recipient, conversationId: r.owner.conversationId, browserTabId: r.tabId, identity: r.identity } : null;
         }, prepare: prepareFeedback, popup: item => popupFeedback(r.win, item),
-        report: notice => { if (!r.closed && alive(win.webContents)) win.webContents.send('resource-feedback:notice', notice); } });
+        report: notice => { if (!r.closed && isUiSenderReady(win.webContents)) win.webContents.send('resource-feedback:notice', notice); } });
       wc.setWindowOpenHandler(() => ({ action: 'deny' }));
       const guard = (event, url) => { if (!normalizeBrowserWindowUrl(typeof url === 'string' ? url : event.url)) { event.preventDefault(); r.failure = 'unsupported_address'; publish(r); } };
       wc.on('will-navigate', guard); wc.on('will-redirect', guard);
@@ -95,7 +99,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
       wc.on('did-start-loading', () => { r.failure = null; publish(r); });
       wc.on('did-fail-load', (_event, code, _desc, _url, isMainFrame) => { if (isMainFrame !== false && code !== -3) { r.failure = 'page_load_failed'; publish(r); } });
       wc.on('render-process-gone', () => { r.failure = 'page_crashed'; publish(r);
-        if (alive(win.webContents)) { r.sequence += 1; win.webContents.send('browser-window:state', { ...snapshot(r), failure: r.failure }); } });
+        if (isUiSenderReady(win.webContents)) { r.sequence += 1; win.webContents.send('browser-window:state', { ...snapshot(r), failure: r.failure }); } });
       wc.once('destroyed', () => { if (!r.closed) { r.retiring = true; cleanup(r); if (!win.isDestroyed()) win.destroy(); } });
       let timer, onClosed;
       try {

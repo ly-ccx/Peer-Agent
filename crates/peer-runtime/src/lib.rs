@@ -8,6 +8,7 @@ mod effect_admission;
 pub mod input_diagnostic;
 mod mcp;
 mod mcp_auth;
+pub mod mcp_manage;
 pub mod mcp_oauth;
 pub mod progress;
 mod read_scope;
@@ -38,16 +39,19 @@ pub mod model_auth;
 pub mod model_catalog;
 pub mod model_config;
 mod model_oauth;
+pub use model_oauth::catalog as subscription_catalog;
 pub mod native_exec;
 mod network;
 mod oauth_callback;
 pub mod one_time_approval;
 pub mod principal;
 pub mod providers;
+mod quota_projection;
 pub mod recorder;
 pub mod sandbox_runtime;
 pub mod session_control;
 pub mod session_host;
+pub mod skills_marketplace;
 pub mod subscription_quota;
 pub mod system_context;
 pub mod tool_markup;
@@ -59,3 +63,7 @@ pub use cognition::{
 pub use tokio_util::sync::CancellationToken;
 
 pub mod parent_coordination;
+
+#[cfg(test)]
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

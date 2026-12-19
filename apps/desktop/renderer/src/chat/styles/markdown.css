@@ -183,6 +183,15 @@
     color: var(--azure-seal);
   }
 
+  .markdown-content .markdown-streaming-link {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-color: var(--graphite-soft);
+    color: inherit;
+    pointer-events: none;
+    cursor: text;
+  }
+
   .markdown-content blockquote {
     @apply my-0 border-l-2 py-0.5 pl-3;
     border-color: var(--chrome-hairline-strong);

@@ -212,6 +212,7 @@ fn already_observed_lanes_survive_control_stop_without_starting_queued_reads() {
 fn hard_exit_after_batch_observation_keeps_unknown_and_recovery_never_replays_it() {
     let server = Server::new(vec![
         reply_tool("batch_search", input(8)),
+        reply_text("New task after dead writer."),
         reply_text("Later task."),
     ]);
     let f = Fixture::new(&server);
@@ -245,13 +246,14 @@ fn hard_exit_after_batch_observation_keeps_unknown_and_recovery_never_replays_it
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     let unknown = f.budget(|_| {});
     f.seed("p2", "c2", "s2", "work2", "epoch2");
-    let blocked = f.command("exec", "p2").output().unwrap();
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("execution_resource_busy"));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
-    // An undeclared interrupted batch retains the original conservative
-    // namespace protection. Use a genuinely independent directory, not a new
-    // task ID inside that protected namespace, and never clear the old unknown.
+    let next = f.command("exec", "p2").output().unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    f.assert_dead_writer_receipt();
     let directory = f.root.path().join("independent-workspace");
     std::fs::create_dir(&directory).unwrap();
     f.seed("p3", "c3", "s3", "work3", "epoch3");
@@ -265,7 +267,7 @@ fn hard_exit_after_batch_observation_keeps_unknown_and_recovery_never_replays_it
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
     assert_eq!(f.budget(|_| {}), unknown);
     assert_eq!(f.history().len(), 1);
 }

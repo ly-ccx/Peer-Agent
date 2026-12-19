@@ -10,6 +10,14 @@ import { build, transformWithEsbuild } from 'vite';
 const desktop = fileURLToPath(new URL('..', import.meta.url)), repo = path.resolve(desktop, '../..');
 const require = createRequire(new URL('../package.json', import.meta.url));
 const href = file => pathToFileURL(path.join(repo, file)).href;
+async function closeNative(page) {
+  await page.evaluate(async () => {
+    const binding = await window.peerResource.bootstrap();
+    if (!binding.ok) throw new Error(binding.status);
+    const result = await window.peerResource.close({ viewId: binding.context.viewId, windowId: binding.context.windowId, generation: binding.context.generation });
+    if (!result.ok) throw new Error(result.status);
+  });
+}
 
 async function renderer(output) {
   const entry = '\0peer-interactive-workspace.tsx';
@@ -56,15 +64,39 @@ async function renderer(output) {
 }
 
 async function reloadSavedWorkspace(electron, page) {
-  const saved = page.getByText('You can close or reload again.', { exact: true });
+  const savedText = 'You can close or reload again.';
+  const protectedText = 'Conditions or layout are not confirmed saved. This window is preserved. Finish input or resolve saving before closing or reloading.';
+  const saved = page.getByText(savedText, { exact: true });
   for (let attempt = 0; attempt < 3; attempt++) {
     const keepWorking = page.getByRole('button', { name: 'Keep working', exact: true });
     if (await keepWorking.isVisible()) await keepWorking.click();
-    const loaded = page.waitForEvent('domcontentloaded').then(() => 'loaded');
-    const settled = saved.waitFor().then(() => 'saved');
-    const protectedView = page.getByText('Conditions or layout are not confirmed saved. This window is preserved. Finish input or resolve saving before closing or reloading.', { exact: true }).waitFor().then(() => 'protected');
-    await electron.evaluate(() => globalThis.workspaceFixture.reloadSource());
-    const outcome = await Promise.race([loaded, settled, protectedView]);
+    let onLoad;
+    const loaded = new Promise(resolve => {
+      onLoad = () => resolve('loaded');
+      page.once('domcontentloaded', onLoad);
+    });
+    const recovery = page.waitForFunction(
+      ([s, p]) => {
+        const text = document.body?.innerText ?? '';
+        if (text.includes(s)) return 'saved';
+        if (text.includes(p)) return 'protected';
+        return false;
+      },
+      [savedText, protectedText],
+      { polling: 50, timeout: 15_000 },
+    ).then(handle => handle.jsonValue()).catch(err => {
+      if (/Execution context was destroyed|Target page, context or browser has been closed/.test(String(err?.message ?? err))) {
+        return new Promise(() => {});
+      }
+      throw err;
+    });
+    let outcome;
+    try {
+      await electron.evaluate(() => globalThis.workspaceFixture.reloadSource());
+      outcome = await Promise.race([loaded, recovery]);
+    } finally {
+      page.off('domcontentloaded', onLoad);
+    }
     if (outcome === 'loaded') return;
     if (outcome === 'protected') {
       await page.getByRole('button', { name: 'Retry saving', exact: true }).click(); await saved.waitFor();
@@ -73,7 +105,7 @@ async function reloadSavedWorkspace(electron, page) {
   throw Error('The saved workspace did not accept the explicit reload retry');
 }
 
-test('the main workspace opens canonical interactive deliveries, restores result tabs and hands off the exact fixed result', { timeout: 150_000 }, async () => {
+test('the main workspace opens canonical interactive deliveries, restores result tabs and hands off the exact fixed result', { timeout: 150_000 }, async t => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-interactive-workspace-')), output = path.join(root, 'renderer');
   await renderer(output);
   const location = pathToFileURL(path.join(output, 'index.html')).href, mainFile = path.join(root, 'main.mjs');
@@ -81,17 +113,15 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import{app,BrowserWindow,ipcMain}from'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
-    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES}from${JSON.stringify(href('packages/runtime-node/dist/interactive-results-public.js'))};
-    import{createProjectInputDraftStore}from${JSON.stringify(href('packages/runtime-node/src/project-agent/input-draft-store.mjs'))};
-    import{createInputQueue}from${JSON.stringify(href('packages/runtime-node/src/project-agent/input-queue.mjs'))};
-    import{createConversationStore}from${JSON.stringify(href('packages/conversation-store/src/index.mjs'))};
+    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES,createInteractiveBridgeApplication}from${JSON.stringify(href('scripts/native-cli/interactive-result-test-fixture.mjs'))};
+    import{createFixtureBotProfileStore as createBotProfileStore,createFixtureInputDraftStore as createProjectInputDraftStore,createFixtureInputQueue as createInputQueue,createFixtureConversationStore as createConversationStore,createFixtureEvidenceDeliveryProjection as createEvidenceDeliveryProjection,createFixtureEvidenceReader as createEvidenceReader}from${JSON.stringify(href('apps/desktop/scripts/fixture-data-seeder.mjs'))};
+    import{createPeerCoreClient}from${JSON.stringify(href('apps/desktop/electron/main/peer-core-client.mjs'))};
+    import{createClassicCoreBridge}from${JSON.stringify(href('apps/desktop/electron/main/classic-core-bridge.mjs'))};
+    import{readFileSync,writeFileSync as fsWriteFileSync}from'node:fs';
     import{createResourceFeedbackPreparation}from${JSON.stringify(href('apps/desktop/electron/main/resource-feedback-preparation.mjs'))};
     import{createResourceFeedbackIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-feedback-ipc.mjs'))};
-    import{createDesktopInteractiveApplication}from${JSON.stringify(href('apps/desktop/electron/main/interactive-results/application-service.mjs'))};
-    import{createEvidenceDeliveryProjection}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-deliveries.mjs'))};
-    import{createEvidenceReader}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-reader.mjs'))};
     import{createProjectAgentApplicationService}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/project-agent-application-service.mjs'))};
-    import{createDesktopReplyComposer}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/reply-composer-port.mjs'))};
+    import assert from "node:assert/strict";
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};
     import{createTrustedWindowRegistry}from${JSON.stringify(href('apps/desktop/electron/main/ipc/trusted-window-registry.mjs'))};
     import{createCatalogIpcMain}from${JSON.stringify(href('apps/desktop/electron/main/ipc/catalog-ipc-main.mjs'))};
@@ -104,16 +134,24 @@ test('the main workspace opens canonical interactive deliveries, restores result
     app.on('window-all-closed',()=>{});
     await app.whenReady();
     const conversations=createConversationStore({storeDir:${JSON.stringify(path.join(root, 'conversations'))}}),parent=conversations.createConversation({role:'project_agent',workspaceId:'workspace-bot',title:'Trial Bot'});
-    const owner={workspaceId:'workspace-bot',conversationId:parent.id},resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'runtime'))},assertCompatibility:()=>true}),stateStore=createInteractiveStateStore({resultStore}),runtime={resultStore,stateStore};
-    const feedback=createInteractiveFeedbackAdmission({stateStore}),drafts=createProjectInputDraftStore({rootDir:${JSON.stringify(path.join(root, 'runtime'))},validateInteractiveFeedback:feedback.validate});
+    const owner={workspaceId:'workspace-bot',conversationId:parent.id},resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))}}),stateStore=createInteractiveStateStore({resultStore});
+    const profiles=createBotProfileStore({rootDir:${JSON.stringify(root)}});
+    profiles.create({...owner,displayName:'Trial Bot',agentConversationId:owner.conversationId});
+    const profilePath=${JSON.stringify(path.join(root, 'projects', 'workspace-bot', 'profile.json'))};
+    const setProfileConversationId=(conversationId)=>{const p=JSON.parse(readFileSync(profilePath,'utf8'));p.agentConversationId=conversationId;fsWriteFileSync(profilePath,JSON.stringify(p,null,2));};
+    const coreClient=createPeerCoreClient({dataHome:${JSON.stringify(root)},repositoryRoot:${JSON.stringify(repo)},useDaemon:false,env:{...process.env,PEER_AGENT_HOME:${JSON.stringify(root)},PEER_AGENT_DATA_DIR:${JSON.stringify(root)},NO_PROXY:'127.0.0.1,localhost'}});
+    const bridge=createClassicCoreBridge({getClient:()=>coreClient});
+    await coreClient.ensureStarted();
+    const feedback=createInteractiveFeedbackAdmission({stateStore}),drafts=createProjectInputDraftStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},validateInteractiveFeedback:feedback.validate});
     const draftAddress={workspaceId:owner.workspaceId,surface:'desktop'};drafts.write({...draftAddress,revision:0,draft:{text:'Keep this draft',quote:{messageId:'quoted-message',text:'Keep this quote'},attachmentIds:['original-file']},pending:[],uploads:[{id:'original-file',name:'original.txt',sourceKind:'user_upload',kind:'text',mimeType:'text/plain',size:4,text:'keep'}]});
-    const queue=createInputQueue({rootDir:${JSON.stringify(path.join(root, 'runtime'))},validateInteractiveFeedback:feedback.validate,holdsLease:()=>true,resolveConversationId:()=>owner.conversationId,hasMessage:(id,message)=>conversations.getConversation(id).messages.some(row=>row.id===message),appendMessage:(id,row)=>conversations.appendMessage(id,row)});
+    const queue=createInputQueue({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},validateInteractiveFeedback:feedback.validate,holdsLease:()=>true,resolveConversationId:()=>owner.conversationId,hasMessage:(id,message)=>conversations.getConversation(id).messages.some(row=>row.id===message),appendMessage:(id,row)=>conversations.appendMessage(id,row)});
     const program='$x=2\\n$name="Workspace trial"\\nroot=Col([Title($name),Input("name","Trial name",$name),NumberInput("x","Divisor",$x,0,10,1),Metric("Ratio",10/$x),'
       +'Button("Allow once",@Set($x,3)),Button("Use existing observations",@Set($x,4)),Button("Confirm result",@Set($x,5)),'
       +Array.from({length:32},(_,i)=>'Text("Saved model observation '+i+'. Fixed content preserves the reading position while changing local conditions.")').join(',')+'])';
     const draft={publication:{kind:'create'},title:'Workspace trial',textFallback:'Unverified saved model trial.',program,inputs:[]};
     const receipt=resultStore.commitPublication({owner,source:{conversationId:'worker',sessionId:'session',planId:'plan',executionEpoch:'epoch',toolCallId:'publication'},draft,content:await validateDraft(draft),provenance:[],dataLevel:'D3_private',grant:{toolCallId:'publication',grantId:'fixture-grant',granted:true}},()=>true);resultStore.markIndexed(receipt.callRef,receipt.indexEntry);
-    const windows=createTrustedWindowRegistry(),source=createWindow({show:process.platform==='linux',width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
+    const keepVisible = process.env.PEER_ELECTRON_SHOW_WINDOW === '1' || (process.env.PEER_ELECTRON_SHOW_WINDOW !== '0' && process.env.CI === 'true');
+    const windows=createTrustedWindowRegistry(),source=createWindow({show:process.platform==='linux',focusable:keepVisible,width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
     if (process.env.CI === 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') source.show=()=>{};
     windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
     let host,activeOwner=owner,settingsWrites=[],fileReads=0,legacyHistoryWrites=0,blockedCloses=0,closeAttempts=0,navigations=0;
@@ -121,30 +159,30 @@ test('the main workspace opens canonical interactive deliveries, restores result
     source.webContents.on('did-start-navigation',(_event,_url,_sameDocument,mainFrame)=>{if(mainFrame)navigations++});
     const initial={locale:'en-US',workbench:{activeTab:{[owner.conversationId]:'launcher'},documentSessions:{},browserSessions:{}}};
     const preparation=createResourceFeedbackPreparation({isMainSender:sender=>windows.getRole(sender)==='main',getRecipient:()=>owner});
-    const interactive=createDesktopInteractiveApplication({getRole:sender=>windows.getRole(sender),getOwner:workspaceId=>workspaceId===owner.workspaceId?activeOwner:null,getNativeBinding:sender=>host.interactiveBinding(sender),getRuntime:()=>runtime,prepareFeedback:preparation.prepare,readDraft:drafts.read,openWindow:(sender,reference)=>host.open(sender,{resource:{kind:"interactive",reference}})});
+    const interactive=createInteractiveBridgeApplication({bridge,getRole:sender=>windows.getRole(sender),getNativeBinding:sender=>host.interactiveBinding(sender),prepareFeedback:preparation.prepare,openWindow:(sender,reference)=>host.open(sender,{resource:{kind:"interactive",reference}})});
     const originalReadLayout=interactive.readLayout;let holdLayoutRead=false,releaseLayoutRead=null;
-    interactive.readLayout=(sender,request)=>{
-      const receipt=originalReadLayout(sender,request);
+    interactive.readLayout=async(sender,request)=>{
+      const receipt=await originalReadLayout(sender,request);
       if(sender!==source.webContents||!holdLayoutRead)return receipt;
       holdLayoutRead=false;
       return new Promise(resolve=>{releaseLayoutRead=()=>{releaseLayoutRead=null;resolve(receipt);};});
     };
     const originalWriteLayout=interactive.writeLayout;let rejectLayoutWrite=false;
-    interactive.writeLayout=(sender,request)=>rejectLayoutWrite&&sender===source.webContents
-      ?{ok:false,code:'fixture_layout_unconfirmed'}:originalWriteLayout(sender,request);
+    interactive.writeLayout=async(sender,request)=>rejectLayoutWrite&&sender===source.webContents
+      ?{ok:false,code:'fixture_layout_unconfirmed'}:await originalWriteLayout(sender,request);
     const originalSave=interactive.save;let saveFault=null, faultRole='main', withholdOwnerOutcome=false;
-    interactive.save=(sender,request)=>{
+    interactive.save=async(sender,request)=>{
       if(windows.getRole(sender)===faultRole&&saveFault){
         const fault=saveFault;saveFault=null;
         if(fault==='uncommitted')return{ok:false,code:'fixture_save_unconfirmed'};
-        const reply=originalSave(sender,request);return reply.ok?{ok:false,code:'fixture_save_unconfirmed'}:reply;
+        const reply=await originalSave(sender,request);return reply.ok?{ok:false,code:'fixture_save_unconfirmed'}:reply;
       }
-      const reply=originalSave(sender,request);
+      const reply=await originalSave(sender,request);
       return withholdOwnerOutcome&&reply.code==='interactive_owner_replaced'?{ok:false,code:reply.code}:reply;
     };
     const nativeWindows=[];
     function FixtureWindow(options) {
-      const win=createWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
+      const win=createWindow({...options,focusable:keepVisible,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
       if (process.env.CI === 'true' && process.platform !== 'linux' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') win.show=()=>{};
       nativeWindows.push(win);return win;
     }
@@ -160,27 +198,29 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const evidenceEntries=[receipt.indexEntry],findRecords=refs=>evidenceEntries.filter(row=>refs.includes(row.evidenceRef));
     const publications=createInteractivePublicationSource({resultStore,goalPlanStore:{getPlan:evidenceFacts.getPlan,findEvidenceIndexRecords:findRecords},getBotConversationId:evidenceFacts.getConversationId,getSession:evidenceFacts.getSession});
     conversations.appendMessage(owner.conversationId,{id:'fixture-result-anchor',role:'user',kind:'user_input',content:'Show the saved trial and current task status'});
-    const replyComposer=createDesktopReplyComposer({readResultReferences:publications.replyReferences,readDelivery:()=>({sessionIds:['session'],sessionStates:[{sessionId:'session',status:'failed'}],verdicts:[]})});
-    const composed=replyComposer.postReply({text:'The saved trial is available; remaining analysis is incomplete and unverified.',replyTo:['fixture-result-anchor'],sources:['session'],statusClaims:[{sessionId:'session',status:'failed'}]},{...owner,turnId:'fixture-reply',toolCallOrdinal:1,messages:conversations.getPersistedConversationHistory(owner.conversationId).messages});
-    if(composed.error||composed.message?.meta.evidenceRefs?.[0]!==receipt.indexEntry.evidenceRef)throw Error('The actual reply composer did not confirm the fixed publication reference: '+(composed.error??'missing fixed reference'));
-    conversations.appendMessage(owner.conversationId,composed.message);
+    // The Rust compose_reply contract test verifies both complete messages.
+    // Bind the publication placeholder only through the real scoped resolver.
+    const [composed, textOnly] = ${JSON.stringify(require(path.join(repo, 'crates/peer-project-agent/tests/fixtures/desktop-replies.json')))};
+    assert.deepEqual(composed.meta.sessionStates, [{ sessionId: 'session', status: 'failed' }]);
+    assert.deepEqual(composed.meta.evidenceRefs, ['$publication']);
+    composed.meta.evidenceRefs = publications.replyReferences({ ...owner, sessionIds: composed.sources });
+    assert.deepEqual(composed.meta.evidenceRefs, [receipt.indexEntry.evidenceRef]);
+    conversations.appendMessage(owner.conversationId, composed);
     conversations.appendMessage(owner.conversationId,{id:'fixture-text-anchor',role:'user',kind:'user_input',content:'Show a program as text only'});
-    const fence=String.fromCharCode(96).repeat(3);
-    const uncitedProgram='root=Col([Title("Uncited trial"),Metric("Uncited metric",7)])';
-    const textOnly=replyComposer.postReply({text:'Uncited program:\\n\\n'+uncitedProgram+'\\n\\n'+fence+'openui\\n'+uncitedProgram+'\\n'+fence+'\\n\\n'+receipt.indexEntry.evidenceRef,replyTo:['fixture-text-anchor'],sources:[]},
-      {...owner,turnId:'fixture-text',toolCallOrdinal:1,messages:conversations.getPersistedConversationHistory(owner.conversationId).messages});
-    if(!textOnly.message||textOnly.meta.evidenceRefs?.length)throw Error('Ordinary reply acquired publication evidence');
-    conversations.appendMessage(owner.conversationId,textOnly.message);
+    textOnly.content = textOnly.content.replace('$publication', receipt.indexEntry.evidenceRef);
+    assert.deepEqual(publications.replyReferences({ ...owner, sessionIds: textOnly.sources }), []);
+    assert.equal(textOnly.meta.evidenceRefs, undefined);
+    conversations.appendMessage(owner.conversationId, textOnly);
     const governanceCards=[
       {cardId:'fixture-approval',kind:'approval',content:'Host permission request',actions:[{id:'allow',channel:'project-agent:decide-approval',payload:{approvalId:'fixture-approval',decision:'approve',duration:'once'}}]},
       {cardId:'fixture-question',kind:'question',content:'Host question about the observation range',actions:[{id:'answer',channel:'project-agent:submit-input',payload:{answerTo:'fixture-question',text:'Use existing observations'}}]},
       {cardId:'fixture-acceptance',kind:'completion',content:'Host result awaiting confirmation',actions:[{id:'confirm',channel:'project-agent:confirm-result',payload:{sessionId:'session'}}]},
     ];
     ipc.handle('bootstrap:get',()=>{const rows=conversations.getPersistedConversationHistory(owner.conversationId).messages;return {fixture:{
-      owner:{...owner,path:'/isolated-project'},evidenceRef:rows.find(row=>row.id===composed.message.id).meta.evidenceRefs[0],
-      textReply:rows.find(row=>row.id===textOnly.message.id),governanceCards}};});
-    const readEvidence=createEvidenceReader({resolveScopedRecord:publications.resolveEvidence,findRecords,projectDeliveries:createEvidenceDeliveryProjection(evidenceFacts),readMessages:()=>[],readArtifact:()=>{throw Error('unexpected artifact body read')}});
-    const projectApplication=createProjectAgentApplicationService({enabled:()=>true,readEvidenceBody:readEvidence});
+      owner:{...owner,path:'/isolated-project'},evidenceRef:rows.find(row=>row.id===composed.id).meta.evidenceRefs[0],
+      textReply:rows.find(row=>row.id===textOnly.id),governanceCards}};});
+    const readEvidence=createEvidenceReader({resolveScopedRecord:publications.resolveEvidence,findRecords,projectDeliveries:createEvidenceDeliveryProjection(evidenceFacts)});
+    const projectApplication=createProjectAgentApplicationService({enabled:()=>true,classicCoreBridge:{isAvailable:()=>true,projectBotReadEvidence:readEvidence}});
     ipc.handle('project-agent:read-evidence',(_event,request)=>projectApplication.readEvidence(request));
     ipc.handle('resource-edit:list',()=>({ok:true,drafts:[],operations:[],staleCount:0}));
     globalThis.workspaceFixture={snapshot:(reference=receipt.reference)=>stateStore.read(reference,()=>true),
@@ -194,8 +234,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
         const retire=createInteractiveRetention({resultStore,stateStore,assertOwner:()=>true,acquireRoots:()=>({sources:Object.fromEntries(INTERACTIVE_RETENTION_SOURCES.map(source=>[source,'sha256:'+'0'.repeat(64)])),pins:[],followupIds:[],assertCurrent:()=>true,release(){}})});
         const preview=retire.preview(saved.reference);retire.cleanup({reference:saved.reference,requestId:'retire-fixture',expectedDigest:preview.cleanupDigest});return saved.reference;},
       failSave:(kind,role='main')=>{if(!['committed','uncommitted'].includes(kind))throw Error('invalid fault');saveFault=kind;faultRole=role},
-      replaceOwner(){activeOwner={...owner,conversationId:'replacement-conversation'};withholdOwnerOutcome=true},
-      restoreOwner(){activeOwner=owner;withholdOwnerOutcome=false},
+      replaceOwner(){activeOwner={...owner,conversationId:'replacement-conversation'};setProfileConversationId(activeOwner.conversationId);withholdOwnerOutcome=true},
+      restoreOwner(){activeOwner=owner;setProfileConversationId(owner.conversationId);withholdOwnerOutcome=false},
       rejectLayoutWrites(){rejectLayoutWrite=true},
       allowLayoutWrites(){rejectLayoutWrite=false},
       allowOutcome(){withholdOwnerOutcome=false},
@@ -206,14 +246,16 @@ test('the main workspace opens canonical interactive deliveries, restores result
       closeSource:()=>{closeAttempts++;source.close()},
       reloadSource:()=>source.webContents.reload(),
       facts:()=>({settingsWrites,fileReads,legacyHistoryWrites,blockedCloses,closeAttempts,navigations,sourceAlive:!source.isDestroyed(),versions:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM versions').get().n),operations:Number(resultStore.storage.connect(owner.workspaceId).db.prepare('SELECT COUNT(*) AS n FROM operations').get().n)}),
-      remoteReading(top){const current=interactive.readLayout(source.webContents,{owner});if(!current.ok||!current.snapshot)throw Error('missing layout');const {order,recent,interactive:session,revision}=current.snapshot;return interactive.writeLayout(source.webContents,{owner,expectedRevision:revision,order,recent,interactive:{...session,tabs:session.tabs.map(tab=>({...tab,navigation:{top,left:0}}))}})},
+      async remoteReading(top){const current=await interactive.readLayout(source.webContents,{owner});if(!current.ok||!current.snapshot)throw Error('missing layout');const {order,recent,interactive:session,revision}=current.snapshot;return interactive.writeLayout(source.webContents,{owner,expectedRevision:revision,order,recent,interactive:{...session,tabs:session.tabs.map(tab=>({...tab,navigation:{top,left:0}}))}})},
     };
     await source.loadURL(${JSON.stringify(location)});
-    app.on('before-quit',()=>{preparation.dispose();interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close()});
+    app.on('before-quit',()=>{preparation.dispose();interactive.dispose();host.dispose();ipc.dispose();windows.dispose();stateStore.close();resultStore.close();void coreClient.dispose().catch(()=>{});});
   `);
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);
   const electron = await launchElectronTest({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } }, process.platform === 'linux' ? 'inactive' : 'hidden');
+  const killElectron = () => { try { electron.process()?.kill('SIGKILL'); } catch {} };
+  t.signal.addEventListener('abort', killElectron, { once: true });
   const errors = [], external = [];
   const observe = page => { page.on('pageerror', error => errors.push(error.message)); page.on('console', event => { if (event.type() === 'error') errors.push(event.text()); }); page.on('websocket', socket => external.push(socket.url()));
     page.on('dialog', dialog => { void dialog.dismiss().catch(error => { if (!error.message.includes('No dialog is showing')) errors.push(error.message); }); }); };
@@ -279,15 +321,15 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.equal((await electron.evaluate(() => globalThis.workspaceFixture.inputs())).messages.length, 0, 'preparation cannot submit');
     await page.screenshot({ path: path.join(root, 'workspace-draft-prepared.png'), animations: 'disabled' });
     await page.locator('.resource-interactive-body').evaluate(node => { node.scrollTop = 440; node.dispatchEvent(new Event('scroll')); });
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
-    await page.waitForFunction(async () => { const { fixture } = await window.peerAgent.getBootstrap(); const { workspaceId, conversationId } = fixture.owner; const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } }); return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top >= 400; });
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
+    await page.waitForFunction(async () => { const { fixture } = await window.peerAgent.getBootstrap(); const { workspaceId, conversationId } = fixture.owner; const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } }); return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top >= 400; }, undefined, { polling: 50 });
     await page.screenshot({ path: path.join(root, 'workspace-saved-light.png'), animations: 'disabled' });
     await page.getByRole('button', { name: 'Close tab: Workspace trial', exact: true }).click();
     await page.getByLabel('Divisor', { exact: true }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Open interactive result', exact: true }).click();
     await page.getByLabel('Divisor', { exact: true }).waitFor();
     assert.equal(await page.getByLabel('Divisor', { exact: true }).inputValue(), '5');
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
     const position = page.locator('.resource-interactive-body');
     const retryLoading = page.getByRole('button', { name: 'Retry loading layout', exact: true });
     const reopenAfterTimeout = async () => {
@@ -302,7 +344,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await reopenAfterTimeout();
     const content = await position.elementHandle();
     await retryLoading.click();
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.releaseLayoutRead());
     assert.equal(await position.evaluate((node, original) => node === original, content), true, 'layout recovery restores reading without remounting the result');
     await content.dispose();
@@ -320,7 +362,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       const { workspaceId, conversationId } = fixture.owner;
       const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } });
       return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top === top;
-    }, localReading);
+    }, localReading, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.releaseLayoutRead());
     assert.equal(await position.evaluate(node => node.scrollTop), localReading, 'late layout receipts cannot overwrite active reading');
     await page.screenshot({ path: path.join(root, 'workspace-layout-reading-recovered.png'), animations: 'disabled' });
@@ -343,10 +385,10 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await native.screenshot({ path: path.join(root, 'native-draft-prepared.png'), animations: 'disabled' });
     await native.getByRole('button', { name: 'Return to source conversation', exact: true }).click();
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await page.waitForFunction(() => document.querySelector('.interactive-field input')?.disabled === true);
+    await page.waitForFunction(() => document.querySelector('.interactive-field input')?.disabled === true, undefined, { polling: 50 });
     assert.equal(await page.locator('.bot-composer textarea').inputValue(), 'Keep this draft');
     await page.locator('.bot-composer button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector('.bot-composer textarea')?.value === '');
+    await page.waitForFunction(() => document.querySelector('.bot-composer textarea')?.value === '', undefined, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.consume());
     const sent = await electron.evaluate(() => globalThis.workspaceFixture.inputs());
     assert.equal(sent.messages.length, 1); assert.equal(sent.messages[0].content, 'Keep this draft');
@@ -355,7 +397,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.deepEqual(sent.messages[0].selected.map(row => row.version.values.$x), [5, 4]);
     await page.locator('.bot-composer textarea').fill('Keep this draft');
     await page.getByRole('button', { name: 'Continue calculation here', exact: true }).click();
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '4'));
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '4'), undefined, { polling: 50 });
     for (const [kind, local, remote] of [['committed', '6', '7'], ['uncommitted', '8', '9']]) {
       await electron.evaluate((_electron, kind) => globalThis.workspaceFixture.failSave(kind), kind);
       await page.getByLabel('Divisor', { exact: true }).fill(local);
@@ -378,7 +420,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await page.getByRole('button', { name: 'Use saved layout', exact: true }).waitFor();
     await page.locator('.resource-interactive-body').evaluate(node => { node.scrollTop = 900; node.dispatchEvent(new Event('scroll')); });
     await page.getByRole('button', { name: 'Use saved layout', exact: true }).click();
-    await page.waitForFunction(() => { const top = document.querySelector('.resource-interactive-body')?.scrollTop; return top >= 100 && top < 200; });
+    await page.waitForFunction(() => { const top = document.querySelector('.resource-interactive-body')?.scrollTop; return top >= 100 && top < 200; }, undefined, { polling: 50 });
     await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
     await page.screenshot({ path: path.join(root, 'workspace-restored-dark.png'), animations: 'disabled' });
     const layout = await electron.evaluate(() => globalThis.workspaceFixture.layout());
@@ -399,7 +441,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const checkpoint = await electron.evaluate(() => globalThis.workspaceFixture.snapshot());
     assert.equal(checkpoint.inputDrafts.$name, '中断输入'); assert.equal(checkpoint.values.$name, 'Workspace trial');
     assert.deepEqual(errors, []);
-    const nativeClosed = native.waitForEvent('close'); await native.getByRole('button', { name: 'Close this window', exact: true }).click(); await nativeClosed;
+    const nativeClosed = native.waitForEvent('close'); await closeNative(native); await nativeClosed;
     const surfaceChunk = readdirSync(path.join(output, 'assets')).find(name => /^InteractiveSurface-.*\.js$/.test(name));
     assert.ok(surfaceChunk); const chunk = path.join(output, 'assets', surfaceChunk), missing = `${chunk}.unavailable`;
     renameSync(chunk, missing);
@@ -438,7 +480,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await page.getByRole('button', { name: 'Open newer version', exact: true }).click();
     await page.getByRole('tab', { name: 'Workspace trial updated', exact: true }).waitFor();
     assert.equal(await page.getByRole('tab', { name: 'Workspace trial updated', exact: true }).evaluate(node => node === document.activeElement), true, 'explicit navigation keeps focus on the selected resource tab');
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '9'));
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '9'), undefined, { polling: 50 });
     assert.equal((await electron.evaluate((_electron, reference) => globalThis.workspaceFixture.snapshot(reference), next)).values.$x, 9);
     const shownSurface = page.locator('.resource-interactive-view[data-active="true"] .interactive-surface');
     const hiddenView = page.locator('.resource-interactive-view[data-active="false"]');
@@ -495,7 +537,18 @@ test('the main workspace opens canonical interactive deliveries, restores result
     }, raw);
     // Establish both fixed views and their saved layout before creating an
     // unsaved layout change alongside the unfinished condition edit.
-    await page.bringToFront();
+    const keepVisible = process.env.PEER_ELECTRON_SHOW_WINDOW === '1' || (process.env.PEER_ELECTRON_SHOW_WINDOW !== '0' && process.env.CI === 'true');
+    if (keepVisible) await page.bringToFront();
+    else {
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      assert.equal(
+        await electron.evaluate(
+          ({ BrowserWindow }, requireHidden) => BrowserWindow.getAllWindows().some(w => (requireHidden && w.isVisible()) || w.isFocused()),
+          process.platform !== 'linux',
+        ),
+        false,
+      );
+    }
     await compose(revised.getByLabel('Trial name', { exact: true }), 'Native local recovery');
     await compose(page.getByLabel('Trial name', { exact: true }), 'Main local recovery');
     await page.waitForFunction(async version => {
@@ -507,7 +560,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       return !!active && active.reference.contentVersion !== version
         && layout.tabs.some(tab => tab.reference.contentVersion === version)
         && !document.querySelector('.resource-layout-notice');
-    }, next.contentVersion);
+    }, next.contentVersion, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.rejectLayoutWrites());
     const readingChanged = await page.locator('.resource-interactive-view[data-active="true"] .resource-interactive-body').evaluate(node => {
       const previous = node.scrollTop;
@@ -527,12 +580,16 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const remainingView = ownerRecovery.filter({ hasNot: preservedInput });
     await mainRecovery.getByLabel('Preserved local input', { exact: true }).waitFor();
     await remainingView.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
-    await revised.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(revised);
     const nativeRecovery = revised.getByRole('region', { name: 'Previous view input recovery' });
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).waitFor();
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
     assert.equal(revised.isClosed(), false);
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).click();
+    await revised.waitForFunction(() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Check previous save');
+      return !!btn && !btn.disabled;
+    }, undefined, { polling: 50 });
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
     await electron.evaluate(() => globalThis.workspaceFixture.allowOutcome());
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).click();
@@ -553,7 +610,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await revised.getByText('Local input in this view was discarded.', { exact: true }).waitFor();
     assert.equal(revised.isClosed(), false, 'confirming discard does not close a window');
     const closedReplacement = revised.waitForEvent('close');
-    await revised.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(revised);
     await closedReplacement;
     const nativeConfirmed = await electron.evaluate((_electron, reference) => globalThis.workspaceFixture.snapshot(reference), next);
     assert.equal(nativeConfirmed.values.$x, 7);
@@ -563,14 +620,14 @@ test('the main workspace opens canonical interactive deliveries, restores result
       node.scrollTop = 370; node.dispatchEvent(new Event('scroll')); return node.scrollTop;
     });
     assert.ok(previousTop > 0, 'the old view has a real unsaved reading position');
-    await previous.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(previous);
     const readingRecovery = previous.getByRole('region', { name: 'Previous view input recovery' });
     await readingRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
     await previous.getByRole('button', { name: 'Discard local reading position', exact: true }).waitFor();
     await discard(previous, readingRecovery, 0);
     await previous.getByText('Local input in this view was discarded.', { exact: true }).waitFor();
     const closedReading = previous.waitForEvent('close');
-    await previous.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(previous);
     await closedReading;
 
     assert.ok((await mainRecovery.getByLabel('Preserved local input', { exact: true }).inputValue()).includes('Trial name: Main local recovery'));
@@ -591,7 +648,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       node.scrollTop = 200; node.dispatchEvent(new Event('scroll')); return node.scrollTop;
     });
     assert.ok(cleanedTop > 0, 'the static tombstone has a real reading position without a condition session');
-    await cleaned.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(cleaned);
     const discardReading = cleaned.getByRole('button', { name: 'Discard local reading position', exact: true });
     await discardReading.waitFor();
     assert.equal(await cleaned.getByRole('region', { name: 'Previous view input recovery' }).count(), 0);
@@ -649,6 +706,17 @@ test('the main workspace opens canonical interactive deliveries, restores result
     }).catch(() => null) : null;
     if (page && !page.isClosed()) { console.log('Workspace fixture diagnostics:', JSON.stringify({ text: (await page.locator('body').innerText()).slice(0, 2600), nativeReading, errors, root })); await page.screenshot({ path: path.join(root, 'workspace-failed.png'), animations: 'disabled' }); }
     throw error;
-  } finally { await electron.evaluate(({BrowserWindow})=>{for(const window of BrowserWindow.getAllWindows())window.destroy()}).catch(()=>{}); await electron.close(); }
+  } finally {
+    t.signal.removeEventListener('abort', killElectron);
+    let closeTimer;
+    await Promise.race([
+      (async () => {
+        await electron.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+        await electron.close().catch(() => {});
+      })(),
+      new Promise(resolve => { closeTimer = setTimeout(() => { killElectron(); resolve(); }, 10_000); }),
+    ]);
+    clearTimeout(closeTimer);
+  }
   console.log(`Interactive workspace screenshots: ${root}`);
 });

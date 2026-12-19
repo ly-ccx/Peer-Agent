@@ -71,6 +71,13 @@ impl DecimalAmount {
         self.0.checked_add(other.0).map(Self)
     }
 
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
+        self.0
+            .checked_sub(other.0)
+            .filter(|value| !value.is_sign_negative())
+            .map(Self)
+    }
+
     pub fn from_rate(rate: Self, tokens: u64) -> Option<Self> {
         rate.0
             .checked_mul(tokens.into())?

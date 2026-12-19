@@ -152,6 +152,9 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
   } finally {
     if (await page.locator('.app-settings-page').count()) await closeAppearance();
     if (nativeGlass) {
+      // Restore a collapsed sidebar before cleanup, so the settings click cannot mask a geometry failure.
+      const toggle = page.locator('.bot-collapsed-chrome-bar > button');
+      if (await toggle.count()) await toggle.click();
       await openAppearance();
       await page.getByRole('radiogroup', { name: '窗口材质', exact: true }).getByRole('radio', {
         name: previous.appearance?.windowMaterial === 'solid' ? '实色' : '毛玻璃', exact: true,

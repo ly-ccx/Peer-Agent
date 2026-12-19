@@ -1,5 +1,5 @@
 import type { DrawerSession } from './drawerState';
-import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isVerificationFailed, readDrawerSession } from './drawerState.ts';
+import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isVerificationFailed, readDrawerSession } from './drawerState.ts';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { TaskConversationContext } from './taskConversationState';
@@ -36,6 +36,7 @@ export function mergeTaskDetail(selected: DrawerSession | null, detail: DrawerSe
     verificationProgress: selected.verificationProgress ?? (current && isActivelyVerifying(selected) ? detail.verificationProgress : undefined),
     workerOutput: detail.workerOutput ?? selected.workerOutput,
     workingPlan: detail.workingPlan ?? selected.workingPlan,
+    taskPlan: detail.taskPlan ?? selected.taskPlan,
     failure: detail.failure ?? selected.failure,
     evidenceRefs: detail.evidenceRefs,
     verification: current ? detail.verification : undefined };
@@ -52,7 +53,10 @@ export function taskWorkspaceSession(live: DrawerSession | null, report: TaskRep
   const verification = report.state === 'ready' && !['queued', 'starting', 'running', 'verifying', 'awaiting_approval'].includes(merged.status)
     ? merged.verification : undefined;
   const status = WORK_SESSION_STATUSES.find(value => value === merged.status);
-  const statusLabel = merged.statusLabel || (status ? i18n.t(status === 'waiting_user' ? 'projectAgent.chat.work.waiting'
+  const rawStatusLabel = isStalledRunningStatusLabel(merged.status, merged.statusLabel)
+    ? i18n.t('projectAgent.chat.sessionState.runningAwaitingOutput')
+    : merged.statusLabel;
+  const statusLabel = rawStatusLabel || (status ? i18n.t(status === 'waiting_user' ? 'projectAgent.chat.work.waiting'
     : status === 'result_ready' ? 'projectAgent.chat.work.resultReady' : `projectAgent.chat.sessionState.${status}`) : merged.status);
   return { ...merged, statusLabel, verification,
     coordinationDecision: live || report.state === 'ready' ? merged.coordinationDecision : undefined,

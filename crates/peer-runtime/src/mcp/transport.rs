@@ -99,7 +99,6 @@ pub(super) async fn open(
     command.process_group(0);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         command.creation_flags(crate::recorder::CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().map_err(|_| "mcp_spawn_failed")?;

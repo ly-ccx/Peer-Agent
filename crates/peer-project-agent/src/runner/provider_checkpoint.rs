@@ -251,6 +251,7 @@ mod tests {
 
     async fn exercise_retry(compatible: Option<bool>) {
         let home = tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let workspace = tempdir().unwrap();
         let file = workspace.path().join("fixture.txt");
         let old_text = "original checkpoint content";
@@ -259,7 +260,7 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host.bind_workspace(workspace.path(), Some("Test")).unwrap();
         let ws = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         host.runner().set_retry_delays_ms(vec![]);
         host.submit_user_input(ws, "checkpoint-input", "Read fixture.txt", None)
             .unwrap();
@@ -300,10 +301,24 @@ mod tests {
         assert_eq!(interrupted.tool_calls, 1);
 
         let path = turn_trace_path(home.path(), ws, &interrupted.turn_id).unwrap();
-        let mut trace: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(!path.exists());
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        let read_turn = |id: &str| -> Value {
+            let raw:String=db.query_row("SELECT record_json FROM foreground_execution_records WHERE turn_id=? AND record_id=turn_id",[id],|r|r.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let mut trace = read_turn(&interrupted.turn_id);
+        let anchor: String = db
+            .query_row(
+                "SELECT input_ref FROM input_admissions WHERE input_id='checkpoint-input'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         let checkpoint = &trace["providerCheckpoint"];
         assert_eq!(checkpoint["conversationId"], conversation);
-        assert_eq!(checkpoint["anchors"], json!(["input-checkpoint-input"]));
+        assert_eq!(checkpoint["anchors"], json!([anchor]));
         assert_eq!(checkpoint["provider"], model.provider());
         assert_eq!(checkpoint["providerId"], model.provider_id());
         assert_eq!(checkpoint["model"], model.model_id());
@@ -322,7 +337,8 @@ mod tests {
         assert!(!checkpoint.to_string().contains("unfinished reply"));
         if compatible.is_none() {
             trace.as_object_mut().unwrap().remove("providerCheckpoint");
-            fs::write(&path, serde_json::to_vec(&trace).unwrap()).unwrap();
+            let raw = trace.to_string();
+            db.execute("UPDATE foreground_execution_records SET record_json=?,digest=? WHERE turn_id=? AND record_id=turn_id",rusqlite::params![raw,crate::sha256_hex(raw.as_bytes()),interrupted.turn_id]).unwrap();
         }
 
         fs::write(file, new_text).unwrap();
@@ -349,7 +365,8 @@ mod tests {
         let after_repeat = requests[offset + 1]["messages"].as_array().unwrap();
         let result = after_repeat.last().unwrap()["content"].as_str().unwrap();
         let retry_path = turn_trace_path(home.path(), ws, &retried.turn_id).unwrap();
-        let retry_trace: Value = serde_json::from_slice(&fs::read(retry_path).unwrap()).unwrap();
+        assert!(!retry_path.exists());
+        let retry_trace = read_turn(&retried.turn_id);
         if compatible == Some(true) {
             let pair = initial
                 .windows(2)

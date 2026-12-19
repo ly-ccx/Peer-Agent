@@ -53,6 +53,6 @@ test('deferPanel keeps its Suspense branch stable across lazy resolution during 
 
 test('LlmSettingsPanel keys catalog dialog target by groupId so removing the head model keeps dialog close intact', async () => {
   const source = await readFile(new URL('../components/LlmSettingsPanel.tsx', import.meta.url), 'utf8');
-  assert.match(source, /openCatalog\(head\.id, g\.groupId\)/);
+  assert.match(source, /openCatalog\(head\.id, group\.groupId\)/);
   assert.match(source, /\(provider\.groupId \?\? provider\.id\) === targetKey \|\| provider\.id === targetKey/);
 });

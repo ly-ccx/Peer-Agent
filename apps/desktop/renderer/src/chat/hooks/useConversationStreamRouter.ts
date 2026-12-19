@@ -227,6 +227,9 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       return;
     }
     streamRouterOwner = lease.occupiedBy;
+    conversationStore.setWorkerBackgroundDiscarder((cid) => {
+      backgroundStreamBufferRef.current.drain(cid);
+    });
 
     // 按会话保存「完成后短暂停顿再隐藏」的 timer，并绑定触发它的 streamId。
     // 单例 timer 会让会话 A / 旧压缩流的迟到收尾误清会话 B / 新压缩流。
@@ -269,9 +272,22 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       }
     });
 
-    const offDelta = clientApi.onChatStreamDelta(({ streamId, content }) => {
+    const routeChunk = <T extends { streamId: string }>(event: T, apply: (event: T) => void) =>
+      conversationStore.routeWorkerEvent(event, () => apply(event),
+        conversationId => clientApi.chatStreamReattach({ conversationId }));
+
+    const offDelta = clientApi.onChatStreamDelta(event => routeChunk(event, ({ streamId, content }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
+      if ('resetPreview' in event && event.resetPreview === true) {
+        flushBackgroundStream(cid);
+        if (cid === activeRef.current) {
+          flushThinkingTypewriter();
+          flushTextTypewriter();
+        }
+        conversationStore.resetWorkerPreview(cid, streamId);
+        return;
+      }
       // 观测：分别统计正文/思考 delta 到达速率——两者是否逐 delta 交替，
       // 决定了跨泵交接的写入成本（交替流无法靠节流降频）。
       getStreamProfiler().bump('renderer.delta.text');
@@ -289,9 +305,9 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         backgroundStreamBufferRef.current.pushText(cid, content);
         scheduleBackgroundFlush();
       }
-    });
+    }));
 
-    const offThinking = clientApi.onChatStreamThinking(({ streamId, content, kind: rawKind }) => {
+    const offThinking = clientApi.onChatStreamThinking(event => routeChunk(event, ({ streamId, content, kind: rawKind }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       getStreamProfiler().bump('renderer.delta.thinking');
@@ -311,11 +327,20 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         backgroundStreamBufferRef.current.pushThinking(cid, content, kind);
         scheduleBackgroundFlush();
       }
-    });
+    }));
+
+    const resolveTerminal = (streamId: string, conversationId?: string | null) => {
+      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+      if (cid && streamId.startsWith('worker-')) {
+        conversationStore.flushWorkerAttach(cid);
+        conversationStore.clearStream(streamId);
+      }
+      return cid;
+    };
 
     const offDone = clientApi.onChatStreamDone(
       ({ streamId, conversationId, reason, usage, lifetimeUsage, contextAccounting }) => {
-        const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+        const cid = resolveTerminal(streamId, conversationId);
         if (!cid) return;
         // Goal 交接后 Runner 可能已换上新 streamId；迟到的 intake 终态不能再改写当前流。
         if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
@@ -426,7 +451,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
     });
 
     const offAborted = clientApi.onChatStreamAborted(({ streamId, conversationId }) => {
-      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+      const cid = resolveTerminal(streamId, conversationId);
       if (!cid) return;
       if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
       flushBackgroundStream(cid);
@@ -486,7 +511,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       conversationStore.setState(cid, { toolProgress: { tool, path, receivedLines } });
     });
 
-    const offToolCall = clientApi.onChatStreamToolCall(({ streamId, tool, displayName, args, toolCallId, startedAtMs }) => {
+    const offToolCall = clientApi.onChatStreamToolCall(event => routeChunk(event, ({ streamId, tool, displayName, args, toolCallId, startedAtMs }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       // 内置浏览器工具：通知上层自动展开 Workbench。仅前台触发，避免后台会话抢占视图。
@@ -504,13 +529,30 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         const last = msgs[msgs.length - 1];
         if (!last || last.role !== 'assistant') return {};
         const segments = [...(last.segments || [])];
-        segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        const existingIndex = toolCallId
+          ? segments.findIndex((seg) => seg.type === 'tool-call' && seg.toolCallId === toolCallId)
+          : -1;
+        if (existingIndex >= 0) {
+          const existing = segments[existingIndex];
+          if (existing.type === 'tool-call') {
+            const hasArgs = Boolean(args && Object.keys(args).length > 0);
+            segments[existingIndex] = {
+              ...existing,
+              tool: tool || existing.tool,
+              displayName: displayName ?? existing.displayName,
+              args: hasArgs ? args : existing.args,
+              startedAtMs: existing.startedAtMs ?? startedAtMs,
+            };
+          }
+        } else {
+          segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        }
         // 持久化真值由主进程累积代理负责，渲染端仅更新表达层，避免双写。
         return { messages: [...msgs.slice(0, -1), { ...last, segments }] };
       });
-    });
+    }));
 
-    const offToolResult = clientApi.onChatStreamToolResult(({ streamId, toolCallId, result, startedAtMs, endedAtMs, durationMs }) => {
+    const offToolResult = clientApi.onChatStreamToolResult(event => routeChunk(event, ({ streamId, toolCallId, result, startedAtMs, endedAtMs, durationMs }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       flushBackgroundStream(cid);
@@ -532,7 +574,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         );
         return { messages: [...msgs.slice(0, -1), { ...last, segments }], toolProgress: null };
       });
-    });
+    }));
 
     const offPermissionRequest = clientApi.onChatStreamPermissionRequest(({ streamId, call }) => {
       const cid = conversationStore.resolveConversation(streamId);
@@ -550,7 +592,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
     });
 
     const offError = clientApi.onChatStreamError(({ streamId, conversationId, error, streamFailure, usage, lifetimeUsage }) => {
-      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+      const cid = resolveTerminal(streamId, conversationId);
       if (!cid) return;
       if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
       flushBackgroundStream(cid);
@@ -799,6 +841,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
 
     return () => {
       streamRouterOwner = releaseStreamRouterLease(streamRouterOwner, ownerId);
+      conversationStore.setWorkerBackgroundDiscarder(null);
       for (const { timer } of compactionDoneTimers.values()) clearTimeout(timer);
       compactionDoneTimers.clear();
       // 先把待提交的 accounting 落库，再丢弃订阅：否则最后一次快照会丢。

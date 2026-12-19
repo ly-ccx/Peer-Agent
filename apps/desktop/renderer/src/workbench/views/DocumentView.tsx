@@ -18,6 +18,7 @@ import {
   highlightLanguageForPath,
   type WorkbenchFileKind,
 } from '../file-preview/fileTypes';
+import { HtmlDocumentPreview } from '../file-preview/HtmlDocumentPreview';
 import { MarkdownDocument } from '../file-preview/MarkdownDocument';
 import { SourceViewer } from '../file-preview/SourceViewer';
 import { ScopedDocumentPage } from '../ScopedDocumentPage';
@@ -130,7 +131,7 @@ function modeBadge(mode: WorkbenchFileMode, kind: WorkbenchFileKind, isZh: boole
     case 'image':
       return isZh ? '图片' : 'Image';
     case 'html':
-      return isZh ? '只读源码' : 'Read-only source';
+      return 'HTML';
     default:
       return isZh ? '预览' : 'Preview';
   }
@@ -455,7 +456,7 @@ function DocumentPage({ idPrefix, isZh, tab: fileTarget, active, onModeChange }:
     }
 
     if (kind === 'html') return <>{resolved}
-      <SourceViewer isZh={isZh} content={content.value.content} language={highlightLanguage} emptyLabel={isZh ? '文件为空。' : 'The file is empty.'} /></>;
+      <HtmlDocumentPreview isZh={isZh} path={fileTarget.absPath} content={content.value.content} /></>;
 
     if (kind === 'json') {
       const formatted = formatJsonForPreview(content.value.content);
@@ -640,7 +641,7 @@ function DocumentPage({ idPrefix, isZh, tab: fileTarget, active, onModeChange }:
       {actions.get('open').error ? <p role="alert">{isZh ? '打开或默认编辑器保存未确认，请检查路径后重试。' : 'Opening or saving the default editor was not confirmed. Check the path and try again.'}</p> : null}
       {mode !== 'diff' && documentAdapterNotice(fileTarget.absPath, isZh) ? <p className="resource-adapter-notice" role="status">{documentAdapterNotice(fileTarget.absPath, isZh)}</p> : null}
       {content.value?.ok && content.value.resolvedFrom && !content.value.resolvedPath && kind === 'markdown' && mode === 'preview' ? <p className="resource-adapter-notice" role="status">{isZh ? '还不能确定文件位置，暂时无法打开相对链接。仍可以打开完整路径。' : 'The reader did not return an exact file location. Relative links are unavailable; explicit absolute paths remain usable.'}</p> : null}
-      <div className="workbench-diff-body" aria-busy={mode === 'diff' ? diff.loading : isImage ? image.loading : content.loading}>
+      <div className="workbench-diff-body" data-html-preview={kind === 'html' && mode === 'preview' ? 'true' : undefined} aria-busy={mode === 'diff' ? diff.loading : isImage ? image.loading : content.loading}>
         <DocumentPreviewContext.Provider value={navigation}>{mode === 'diff' ? renderDiff() : mode === 'source' ? renderSource() : renderPreview()}</DocumentPreviewContext.Provider>
       </div>
     </div>

@@ -26,6 +26,11 @@ pub struct MaintenanceOutcome {
     pub changed_ids: Vec<String>,
 }
 
+enum Schedule {
+    Due(i64, String, PathBuf),
+    Skip(MaintenanceOutcome),
+}
+
 pub struct MemoryMaintenance {
     data_home: PathBuf,
     store: MemoryStore,
@@ -67,48 +72,46 @@ impl MemoryMaintenance {
             .join("memory-maintenance.json"))
     }
 
-    /// Run once-daily deterministic memory expiry & verified file-anchor staleness check.
-    pub fn run_due(
+    fn schedule(
         &self,
         workspace_id: &str,
-        workspace_path: &Path,
         at_iso: &str,
         digest_time: &str,
-    ) -> Result<MaintenanceOutcome, ProjectError> {
+    ) -> Result<Schedule, ProjectError> {
         if !is_valid_workspace_id(workspace_id) {
-            return Ok(MaintenanceOutcome {
+            return Ok(Schedule::Skip(MaintenanceOutcome {
                 ok: false,
                 skipped: Some("invalid_workspace"),
                 date: None,
                 changed_ids: Vec::new(),
-            });
+            }));
         }
         let Some(now_ms) = parse_iso_ms(at_iso) else {
-            return Ok(MaintenanceOutcome {
+            return Ok(Schedule::Skip(MaintenanceOutcome {
                 ok: false,
                 skipped: Some("invalid_time"),
                 date: None,
                 changed_ids: Vec::new(),
-            });
+            }));
         };
         let Some((target_h, target_m)) = parse_digest_hm(digest_time) else {
-            return Ok(MaintenanceOutcome {
+            return Ok(Schedule::Skip(MaintenanceOutcome {
                 ok: false,
                 skipped: Some("invalid_time"),
                 date: None,
                 changed_ids: Vec::new(),
-            });
+            }));
         };
         let dt = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000)
             .map_err(|_| ProjectError::code("INVALID_TIME"))?;
         let now_mins = u32::from(dt.hour()) * 60 + u32::from(dt.minute());
         if now_mins < target_h * 60 + target_m {
-            return Ok(MaintenanceOutcome {
+            return Ok(Schedule::Skip(MaintenanceOutcome {
                 ok: true,
                 skipped: Some("not_due"),
                 date: None,
                 changed_ids: Vec::new(),
-            });
+            }));
         }
         let date = format!(
             "{:04}-{:02}-{:02}",
@@ -121,20 +124,55 @@ impl MemoryMaintenance {
             && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
             && parsed["date"].as_str() == Some(date.as_str())
         {
-            return Ok(MaintenanceOutcome {
+            return Ok(Schedule::Skip(MaintenanceOutcome {
                 ok: true,
                 skipped: Some("already_ran"),
                 date: Some(date),
                 changed_ids: Vec::new(),
-            });
+            }));
         }
 
-        let items = self.store.list(&MemoryFilter {
+        Ok(Schedule::Due(now_ms, date, state_file))
+    }
+
+    pub fn is_due(
+        &self,
+        workspace_id: &str,
+        _path: &Path,
+        at_iso: &str,
+        digest_time: &str,
+    ) -> bool {
+        // An empty corpus needs no daily marker. Recheck if material appears later today.
+        self.schedule(workspace_id, at_iso, digest_time)
+            .is_ok_and(|s| matches!(s, Schedule::Due(..)))
+            && self
+                .items(workspace_id)
+                .iter()
+                .any(|i| matches!(i.status.as_str(), "active" | "conflicted"))
+    }
+
+    fn items(&self, workspace_id: &str) -> Vec<super::MemoryItem> {
+        self.store.list(&MemoryFilter {
             scope: None,
             workspace_id: Some(workspace_id),
             kind: None,
             status: None,
-        });
+        })
+    }
+
+    /// Run once-daily deterministic memory expiry & verified file-anchor staleness check.
+    pub fn run_due(
+        &self,
+        workspace_id: &str,
+        workspace_path: &Path,
+        at_iso: &str,
+        digest_time: &str,
+    ) -> Result<MaintenanceOutcome, ProjectError> {
+        let (now_ms, date, state_file) = match self.schedule(workspace_id, at_iso, digest_time)? {
+            Schedule::Due(now, date, file) => (now, date, file),
+            Schedule::Skip(skipped) => return Ok(skipped),
+        };
+        let items = self.items(workspace_id);
         let mut changed_ids = Vec::new();
         for item in items {
             if !matches!(item.status.as_str(), "active" | "conflicted") {

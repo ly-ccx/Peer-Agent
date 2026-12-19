@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { PeerIcon } from '../../ui/icons';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions, useResourceWorkspaceOwner } from '../../workbench/ResourceWorkspaceContext';
 import type { BotChatMessage, ConversationDisplayRow } from '../state/botConversationState';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { workPanelActivity, workPanelInteractiveRefs, workPanelMaterials, workPanelMaterialSections } from '../state/botWorkPanelState';
@@ -17,8 +17,9 @@ export function BotProjectMaterials({ workspaceId, index, messages, rows, i18n, 
   workspaceId: string; index: BotWorkIndex; messages: readonly BotChatMessage[];
   rows: readonly ConversationDisplayRow[]; i18n: I18nRuntime; onOpenTask: (id: string) => void;
 }) {
-  const resources = useResourceWorkspace();
-  const path = resources?.owner?.workspaceId === workspaceId && resources.ready ? resources.owner.path : null;
+  const actions = useResourceWorkspaceActions();
+  const owner = useResourceWorkspaceOwner();
+  const path = owner?.workspaceId === workspaceId && owner.ready ? owner.path : null;
   const slot = useBotSwitchSlot(workspaceId);
   const data = useBotWorkPanelData(workspaceId, path, true);
   const activity = workPanelActivity(rows);
@@ -34,7 +35,7 @@ export function BotProjectMaterials({ workspaceId, index, messages, rows, i18n, 
         {path && <button type="button" className="matter-text-button" onClick={data.reload}>{i18n.t('resources.retryRead')}</button>}</p>}
       {!data.loaded && data.loading && <p role="status">{i18n.t('resources.loading')}</p>}
       {path && <button type="button" className="ui-button is-compact" onClick={() =>
-        resources?.openComparison({ workspaceId, path: '.', kind: 'directory' }, { fromRef: 'HEAD', comparison: 'working' })}>
+        actions?.openComparison({ workspaceId, path: '.', kind: 'directory' }, { fromRef: 'HEAD', comparison: 'working' })}>
         {i18n.t('projectAgent.workPanel.projectChanges')}</button>}
       <BotWorkMaterials materials={outputs} i18n={i18n} onOpenTask={onOpenTask} />
       {interactiveRefs.length > 0 && <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={interactiveRefs}
@@ -44,7 +45,7 @@ export function BotProjectMaterials({ workspaceId, index, messages, rows, i18n, 
       {data.loaded && <button type="button" className="matter-text-button" disabled={data.loading} onClick={data.loadMore}>
         {i18n.t('projectAgent.workPanel.loadMore')}</button>}
       {(git.status || git.repos?.length || git.error) && <BotWorkGitSection {...git} i18n={i18n}
-        onOpen={path ? (value, kind) => resources?.openReference({ workspaceId, path: value, kind }, { literalPath: true }) : undefined} />}
+        onOpen={path ? (value, kind) => actions?.openReference({ workspaceId, path: value, kind }, { literalPath: true }) : undefined} />}
     </MotionDetails>
     <MotionDetails>
       <summary><PeerIcon name="chevronDown" size={12} />{i18n.t('projectAgent.workPanel.references')}</summary>

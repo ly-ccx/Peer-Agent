@@ -214,7 +214,7 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
 
 /// Open an existing store without contending for its initialization lock.
 /// An uninitialized store has neither file. A partial pair fails closed.
-pub(super) fn open_governance_for_read(root: &Path) -> Result<Option<MemoryGovernance>> {
+pub(crate) fn open_governance_for_read(root: &Path) -> Result<Option<MemoryGovernance>> {
     let database = checked_path(root, "project-runtime/memory-governance.sqlite")?;
     let key = checked_path(root, KEY)?;
     match (metadata(&database)?, metadata(&key)?) {
@@ -457,12 +457,15 @@ pub(super) fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    let mut builder = DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
     match builder.create(path) {
         Ok(()) => sync_memory_directory(path.parent().expect("private directory parent"))
             .map_err(io_error),

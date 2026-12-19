@@ -1265,8 +1265,7 @@ async fn run_inspect(
 mod tests {
     use super::*;
     use crate::{
-        BotProfileStore, CreateBotProfile, InteractiveValidationError, SessionSupervisor,
-        SpawnCriterion, SpawnSessionRequest,
+        InteractiveValidationError, SessionSupervisor, SpawnCriterion, SpawnSessionRequest,
         verifier::resolve_work_session_profile_with_interactive,
     };
     use peer_protocol::HostSurface;
@@ -1376,23 +1375,21 @@ mod tests {
     fn pre_dispatch_gates_tui_disabled_desktop_and_admits_readonly_desktop_worker() {
         let dir = tempdir().unwrap();
         let ws = tempdir().unwrap();
-        let profiles = BotProfileStore::new(dir.path());
-        profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-ir-gate",
-                display_name: "GateBot",
-                agent_conversation_id: "conv-bot-1",
-                managed: true,
-                avatar_salt: "ws-ir-gate",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(dir.path(), "test", None).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("GateBot")).unwrap();
+        let scope = &entry.workspace_id;
+        let req = |id, path, read_only, caps| {
+            let mut req = spawn_req(id, path, read_only, caps);
+            req.parent_conversation_id = host.logical_main(&profile).unwrap();
+            req
+        };
 
         // 1. TUI surface rejects interactive publish before spawning.
         let tui_sup = SessionSupervisor::new_for_surface(dir.path(), HostSurface::Tui, Some(1));
         let err = tui_sup
             .spawn_session(
-                spawn_req(
-                    "ws-ir-gate",
+                req(
+                    scope,
                     ws.path(),
                     true,
                     vec![
@@ -1414,12 +1411,7 @@ mod tests {
         })));
         let err_off = desk_sup
             .spawn_session(
-                spawn_req(
-                    "ws-ir-gate",
-                    ws.path(),
-                    true,
-                    vec![INTERACTIVE_PUBLISH_CAPABILITY],
-                ),
+                req(scope, ws.path(), true, vec![INTERACTIVE_PUBLISH_CAPABILITY]),
                 true,
             )
             .unwrap_err();
@@ -1431,8 +1423,8 @@ mod tests {
         desk_sup.set_interactive_enabled_override(Some(true));
         let summary = desk_sup
             .spawn_session(
-                spawn_req(
-                    "ws-ir-gate",
+                req(
+                    scope,
                     ws.path(),
                     true,
                     vec![
@@ -1444,7 +1436,7 @@ mod tests {
             )
             .unwrap();
         let plan = desk_sup
-            .find_plan_by_session("ws-ir-gate", &summary.session_id)
+            .find_plan_by_session(scope, &summary.session_id)
             .unwrap();
 
         let worker_profile =
@@ -1506,7 +1498,7 @@ mod tests {
             (false, vec![INTERACTIVE_PUBLISH_TOOL], true, true),
         ] {
             let mut request = spawn_req(workspace_id, workspace.path(), read_only, required);
-            request.parent_conversation_id = profile.agent_conversation_id.clone().unwrap();
+            request.parent_conversation_id = host.logical_main(&profile).unwrap();
             request.title = format!("Inspect fixture {read_only} {publish} {inspect}");
             request.brief = "Read the fixture and report the result.".into();
             request.success_criteria = vec![SpawnCriterion {

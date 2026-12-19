@@ -70,6 +70,11 @@ test('work-panel reads keep compact status text and drafts use the sweep without
   const hero = block(css, '.bot-thread-empty.is-reading .bot-reading-shimmer');
   assert.doesNotMatch(hero, /bot-work-panel-note|bot-draft-status/);
   const overlay = block(panel, '.bot-work-panel {');
+  assert.match(overlay, /background:\s*var\(--paper-sheet\)/);
+  assert.match(panel, /background:\s*var\(--paper-raised\)/);
+  assert.match(panel, /box-shadow:\s*var\(--shadow-row\)/);
+  assert.match(panel, /border:\s*1px solid var\(--chrome-hairline\)/);
+  assert.doesNotMatch(panel, /\.bot-work-panel-foundation,\s*\.bot-work-panel-archive\s*\{[^}]*border-block-start/);
   assert.match(overlay, /position:\s*absolute/);
   assert.match(overlay, /top:\s*var\(--work-panel-gap\);\s*right:\s*var\(--work-panel-gap\);\s*bottom:\s*var\(--work-panel-gap\);/);
   assert.match(overlay, /border-radius:\s*var\(--ui-radius-sheet\)/);

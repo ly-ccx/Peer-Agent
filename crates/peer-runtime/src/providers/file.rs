@@ -18,13 +18,19 @@ const READ_BYTES: usize = 2_000_000;
 const WRITE_BYTES: usize = 128 * 1024;
 const SNAPSHOT_ENTRIES: usize = 128;
 type Snapshots = Arc<Mutex<HashMap<PathBuf, String>>>;
+/// Only the last successful image is held in memory for this execution.
+/// Pixels never enter Tool Result, Evidence or saved conversation history.
+pub(crate) type ImageSlot = Arc<Mutex<Option<(String, String)>>>;
 #[derive(Default)]
 pub(super) struct FileProvider {
+    images: Option<ImageSlot>,
     snapshots: Snapshots,
+    matter_root: Option<PathBuf>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Read,
+    Image,
     List,
     Search,
     Write,
@@ -36,6 +42,7 @@ impl Operation {
     }
 }
 struct FileEffect {
+    images: Option<ImageSlot>,
     args: Value,
     path: PathBuf,
     workspace: PathBuf,
@@ -208,8 +215,87 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
     )
 }
 
+// Both conversation turns and plan episodes enter here before preparation.
+// Mounts apply to a single read, never to a directory scan or a write.
+/// Rejects any `..` parent-directory traversal segment, including when a
+/// Windows verbatim prefix (`\\?\`) causes `Path::components()` to emit
+/// `".."` (or a forward-slash segment containing `".."`) as
+/// `Component::Normal` instead of `Component::ParentDir`.
+fn has_parent_dir_segment(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::ParentDir => true,
+        std::path::Component::Normal(part) => part
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|segment| segment == ".."),
+        _ => false,
+    })
+}
+
+pub(super) fn mounted_read(root: &Path, raw: &Path, capability: &str) -> Option<PathBuf> {
+    if has_parent_dir_segment(raw) {
+        return None;
+    }
+    let path = if raw.is_absolute() {
+        let real = std::fs::canonicalize(raw).ok()?;
+        let suffix = real.strip_prefix(root).ok()?;
+        if !raw.ends_with(suffix) || symlink_inside(root, raw) {
+            return None;
+        }
+        real
+    } else {
+        existing_matter_relative(root, raw.strip_prefix(".").unwrap_or(raw)).ok()??
+    };
+    let relative = path.strip_prefix(root).ok()?;
+    let name = relative.to_str()?.replace('\\', "/");
+    let parts = name.split('/').collect::<Vec<_>>();
+    let published = match capability {
+        "local.image.read" => matches!(
+            relative
+                .extension()?
+                .to_str()?
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        ),
+        "local.file.read" => match parts.as_slice() {
+            ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
+            ["context" | "spec", file] => file.ends_with(".md"),
+            ["runs", _, file] => {
+                matches!(*file, "report.md" | "run-brief.md" | "diff.json")
+                    || (file.starts_with("report.v") && file.ends_with(".md"))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    (published
+        && path.is_file()
+        && !crate::harness::permissions::protected_runtime_path(relative)
+        && !crate::manifest::contains_high_confidence_secret(&name))
+    .then_some(path)
+}
+
+impl FileProvider {
+    pub(super) fn images(slot: ImageSlot) -> Self {
+        Self {
+            images: Some(slot),
+            ..Self::default()
+        }
+    }
+}
 impl CapabilityProvider for FileProvider {
+    fn mount_matter_reads(&mut self, root: &Path) {
+        self.matter_root = Some(root.to_path_buf());
+    }
+
     fn manifests(&self) -> Vec<(String, Value)> {
+        if self.images.is_some() {
+            return vec![(
+                "read_image".into(),
+                json!({"capabilityId":"local.image.read","displayName":"Read image","description":"View a local PNG, JPEG, GIF or WebP image up to 2 MB. Request one image per turn.","riskLevel":"L1_local_read","modeScopes":["chat"],"inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}),
+            )];
+        }
         file_manifests()
             .as_array()
             .unwrap()
@@ -248,6 +334,7 @@ impl CapabilityProvider for FileProvider {
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let operation = match capability {
             "local.file.read" => Operation::Read,
+            "local.image.read" if self.images.is_some() => Operation::Image,
             "local.file.list" => Operation::List,
             "local.file.search" => Operation::Search,
             "local.file.edit" => Operation::Edit,
@@ -258,7 +345,7 @@ impl CapabilityProvider for FileProvider {
             &args,
             match operation {
                 Operation::Read => &["path", "start_line", "end_line"],
-                Operation::List => &["path"],
+                Operation::Image | Operation::List => &["path"],
                 Operation::Search => &["path", "query", "case_sensitive", "max_results"],
                 Operation::Edit => &["path", "old_string", "new_string", "replace_all"],
                 Operation::Write => &["path", "content", "allow_overwrite"],
@@ -277,14 +364,39 @@ impl CapabilityProvider for FileProvider {
         } else if operation == Operation::Write {
             target::resolve_write(&canonical_workspace, raw_path)?
         } else {
-            match resolve(&canonical_workspace, raw_path) {
+            match resolve_matter_read(&canonical_workspace, raw_path, self.matter_root.as_deref()) {
                 Ok(path) => path,
-                Err(HostError("file_parent_unavailable")) => {
+                Err(HostError("file_parent_unavailable"))
+                    if self.matter_root.is_none() || !matter_alias(raw_path) =>
+                {
                     target::resolve_write(&canonical_workspace, raw_path)?
                 }
                 Err(error) => return Err(error.into()),
             }
         };
+        let mounted = matches!(operation, Operation::Read | Operation::Image)
+            && self.matter_root.as_deref().is_some_and(|root| {
+                path.starts_with(root)
+                    && mounted_read(root, Path::new(raw_path.trim()), capability).as_ref()
+                        == Some(&path)
+            });
+        if !mounted
+            && (self
+                .matter_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+                || crate::harness::permissions::protected_runtime_path(
+                    path.strip_prefix(&canonical_workspace).unwrap_or(&path),
+                ))
+        {
+            return Err(HostError("protected_tool_target_denied").into());
+        }
+        if operation.write()
+            && let Some(root) = &self.matter_root
+            && (path.starts_with(root) || other_matter(root, &path))
+        {
+            return Err(HostError("write_scope_denied").into());
+        }
         match operation {
             Operation::Write => {
                 if string(&args, "content")?.len() > WRITE_BYTES {
@@ -326,13 +438,14 @@ impl CapabilityProvider for FileProvider {
                     return Err(HostError("invalid_line_range").into());
                 }
             }
-            Operation::List => {}
+            Operation::Image | Operation::List => {}
         }
         let target = operation
             .write()
             .then(|| target::Target::inspect(&path))
             .transpose()?;
         Ok(Box::new(FileEffect {
+            images: self.images.clone(),
             args,
             path,
             // Match the canonicalized target's namespace as well (macOS /var
@@ -371,6 +484,7 @@ impl FileEffect {
         &self,
         run: &RunGuard,
         materialization: &mut Option<peer_store::ResourceIdentity>,
+        call: &str,
     ) -> Result<Value, HostError> {
         run.check()?;
         #[cfg(feature = "test-fixtures")]
@@ -387,6 +501,22 @@ impl FileEffect {
             run.check()?;
         }
         match self.operation {
+            Operation::Image => {
+                use base64::Engine;
+                let bytes = read_handle_bytes(&mut run.open_read(&self.path)?, READ_BYTES)?;
+                let mime = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+                    .into_iter()
+                    .find(|mime| crate::harness::matches_image_magic(mime, &bytes))
+                    .ok_or(HostError("unsupported_image_format"))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                run.check()?;
+                let slot = self.images.as_ref().ok_or(HostError("image_unavailable"))?;
+                *slot.lock().map_err(|_| HostError("image_unavailable"))? =
+                    Some((call.to_owned(), format!("data:{mime};base64,{data}")));
+                return Ok(
+                    json!({"path":scan::display(&self.workspace,&self.path),"mimeType":mime,"bytes":bytes.len(),"contentHash":format!("{:x}",Sha256::digest(&bytes))}),
+                );
+            }
             Operation::List => return scan::list(&self.path, &self.workspace, run),
             Operation::Search => return scan::search(&self.path, &self.workspace, &self.args, run),
             Operation::Read => {
@@ -415,7 +545,10 @@ impl PreparedEffect for FileEffect {
     }
 
     fn read_scope(&self) -> Result<Option<&Path>, HostError> {
-        Ok((self.operation == Operation::Search).then_some(self.path.as_path()))
+        Ok(
+            (matches!(self.operation, Operation::Search | Operation::Image))
+                .then_some(self.path.as_path()),
+        )
     }
 
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
@@ -455,7 +588,7 @@ impl PreparedEffect for FileEffect {
     }
     fn start(
         mut self: Box<Self>,
-        _call: ProviderCall,
+        call: ProviderCall,
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         let port = self
@@ -472,12 +605,14 @@ impl PreparedEffect for FileEffect {
         Ok(Box::pin(async move {
             let task = tokio::task::spawn_blocking(move || {
                 let mut materialization = None;
-                let result = self.perform(&run, &mut materialization).and_then(|v| {
-                    if !is_read {
-                        scan::bounded(&v)?;
-                    }
-                    Ok(v)
-                });
+                let result = self
+                    .perform(&run, &mut materialization, call.tool_call_id())
+                    .and_then(|v| {
+                        if !is_read {
+                            scan::bounded(&v)?;
+                        }
+                        Ok(v)
+                    });
                 match result {
                     Ok(output) => EffectOutcome {
                         status: "success",
@@ -510,9 +645,252 @@ impl PreparedEffect for FileEffect {
         }))
     }
 }
+
+pub(crate) fn matter_read_alias(input: &str) -> bool {
+    matter_alias(input)
+}
+
+fn matter_alias(input: &str) -> bool {
+    let input = input.trim().trim_start_matches("./");
+    matches!(
+        input,
+        "spec.md" | "report.md" | "diff.json" | "run-brief.md" | "thread.jsonl"
+    ) || input.starts_with("runs/")
+        || input.starts_with("spec/")
+        || input.starts_with("context/")
+}
+
+fn other_matter(matter: &Path, path: &Path) -> bool {
+    matter.parent().is_some_and(|parent| {
+        parent.file_name() == Some(std::ffi::OsStr::new("matters"))
+            && path.starts_with(parent)
+            && !path.starts_with(matter)
+    })
+}
+
+fn other_matter_lexical(matter: &Path, raw: &Path) -> bool {
+    let Some(matter_id) = matter.file_name() else {
+        return false;
+    };
+    let components: Vec<_> = raw.components().collect();
+    components.windows(2).any(|window| {
+        matches!(
+            (window[0], window[1]),
+            (
+                std::path::Component::Normal(dir),
+                std::path::Component::Normal(id)
+            ) if dir == "matters" && id != matter_id
+        )
+    })
+}
+
+/// True when `raw` is the Matter root or a path beneath it. Ancestor symlinks
+/// such as macOS `/var` → `/private/var` do not count: only an ancestor that
+/// canonicalizes to `root` itself, or to a directory inside it, does.
+fn path_within(root: &Path, raw: &Path) -> bool {
+    if raw.starts_with(root) {
+        return true;
+    }
+    let mut cursor = raw.to_path_buf();
+    while cursor.pop() {
+        if cursor.as_os_str().is_empty() {
+            break;
+        }
+        if cursor == root {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&cursor)
+            && (canon == root || canon.starts_with(root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Symlinks at or below `root` are escapes. Call this only for a path already
+/// known to sit inside `root`; ancestors above `root` are not inspected.
+fn symlink_inside(root: &Path, raw: &Path) -> bool {
+    let mut cursor = raw.to_path_buf();
+    loop {
+        if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+        if cursor == root
+            || std::fs::canonicalize(&cursor).ok().as_deref() == Some(root)
+            || !cursor.pop()
+        {
+            return false;
+        }
+    }
+}
+
+fn existing_real(root: &Path, path: &Path) -> Result<Option<PathBuf>, HostError> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    if symlink_inside(root, path) {
+        return Err(HostError("file_unavailable"));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|_| HostError("file_unavailable"))?;
+    if canon.starts_with(root) {
+        Ok(Some(canon))
+    } else {
+        Err(HostError("file_unavailable"))
+    }
+}
+
+fn existing_matter_relative(matter: &Path, raw: &Path) -> Result<Option<PathBuf>, HostError> {
+    if raw.is_absolute()
+        || has_parent_dir_segment(raw)
+        || raw.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(HostError("file_unavailable"));
+    }
+    let mut cursor = matter.to_path_buf();
+    for component in raw.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(HostError("file_unavailable"));
+        };
+        cursor.push(name);
+        if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(HostError("file_unavailable"));
+        }
+    }
+    if !cursor.exists() {
+        return Ok(None);
+    }
+    if symlink_inside(matter, &cursor) {
+        return Err(HostError("file_unavailable"));
+    }
+    let canon = std::fs::canonicalize(&cursor).map_err(|_| HostError("file_unavailable"))?;
+    if canon.starts_with(matter) {
+        Ok(Some(canon))
+    } else {
+        Err(HostError("file_unavailable"))
+    }
+}
+
+fn resolve_matter_read(
+    workspace: &Path,
+    input: &str,
+    matter: Option<&Path>,
+) -> Result<PathBuf, HostError> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 16384 || input.contains('\0') {
+        return Err(HostError("invalid_path"));
+    }
+    let raw = Path::new(input);
+    if let Some(matter) = matter {
+        if raw.is_absolute() {
+            let within = path_within(matter, raw);
+            // A symlink inside this Matter, including one whose target leaves it,
+            // is an escape. Do not walk ancestors of a worktree path: on macOS
+            // `/tmp` and `/var` are symlinks and would reject every temp file.
+            if within && symlink_inside(matter, raw) {
+                return Err(HostError("file_unavailable"));
+            }
+            if let Ok(canon) = std::fs::canonicalize(raw) {
+                if other_matter(matter, &canon) || (within && !canon.starts_with(matter)) {
+                    return Err(HostError("file_unavailable"));
+                }
+                if canon.starts_with(matter) {
+                    return Ok(canon);
+                }
+            } else if within || other_matter_lexical(matter, raw) {
+                return Err(HostError("file_unavailable"));
+            }
+        } else if matter_alias(input) {
+            let local = existing_real(workspace, &workspace.join(raw))?;
+            if input.trim_start_matches("./") != "spec.md"
+                && let Some(path) = local
+            {
+                return Ok(path);
+            }
+            if let Some(path) = mounted_read(matter, raw, "local.file.read") {
+                return Ok(path);
+            }
+            return Err(HostError("file_unavailable"));
+        }
+    }
+    let resolved = resolve(workspace, input)?;
+    if let Some(matter) = matter
+        && other_matter(matter, &resolved)
+    {
+        return Err(HostError("file_unavailable"));
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_matter_images_are_scoped_to_the_bound_root_and_image_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join("bound");
+        std::fs::create_dir(&root).unwrap();
+        let image = root.join("shot.png");
+        let other = home.join("other.png");
+        let spec = root.join("spec.md");
+        for path in [&image, &other, &spec] {
+            std::fs::write(path, []).unwrap();
+        }
+        let read_image = |path: &Path| mounted_read(&root, path, "local.image.read");
+        assert_eq!(read_image(&image).as_ref(), Some(&image));
+        assert!(mounted_read(&root, &image, "local.file.read").is_none());
+        assert!(read_image(&spec).is_none());
+        assert!(read_image(&other).is_none());
+        // Rust 1.100+ on Windows collapses `..` during `Path::join` on `\\?\` verbatim
+        // paths before `mounted_read` sees them. Construct raw paths that preserve `..`
+        // segments directly across relative, forward-slash, backslash, and plain forms.
+        assert!(read_image(Path::new("../bound/shot.png")).is_none());
+        let slash_traversal = PathBuf::from(format!("{}/../bound/shot.png", root.display()));
+        let backslash_traversal = PathBuf::from(format!(r"{}\..\bound\shot.png", root.display()));
+        assert!(read_image(&slash_traversal).is_none());
+        assert!(read_image(&backslash_traversal).is_none());
+        if let Some(stripped) = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            let plain_slash = PathBuf::from(format!("{stripped}/../bound/shot.png"));
+            let plain_backslash = PathBuf::from(format!(r"{stripped}\..\bound\shot.png"));
+            assert!(read_image(&plain_slash).is_none());
+            assert!(read_image(&plain_backslash).is_none());
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("link.png");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert!(read_image(&link).is_none());
+        }
+    }
+
+    #[test]
+    fn verbatim_parent_dir_segments_are_rejected_cross_platform() {
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound/../bound/shot.png"
+        )));
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\../bound/shot.png"
+        )));
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\..\bound\shot.png"
+        )));
+        assert!(has_parent_dir_segment(Path::new("../bound/shot.png")));
+        assert!(!has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\shot..png"
+        )));
+        assert!(!has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound\shot.png"
+        )));
+    }
+
     #[test]
     fn native_file_limits_match_the_registered_contract() {
         let data: Value = serde_json::from_str(include_str!(
@@ -535,6 +913,7 @@ mod tests {
             args: json!({"path":"created.txt","content":"never written"}),
             path: target.clone(),
             workspace: home.path().into(),
+            images: None,
             operation: Operation::Write,
             snapshots: Default::default(),
             target: Some(target::Target::inspect(&target).unwrap()),
@@ -553,7 +932,7 @@ mod tests {
                 port,
                 runtime,
             };
-            effect.perform(&run, &mut None)
+            effect.perform(&run, &mut None, "test")
         });
         let authority = async move {
             while let Some(request) = receive.recv().await {
@@ -585,6 +964,7 @@ mod tests {
             args: json!({"path":"oversized.txt"}),
             path,
             workspace: home.path().into(),
+            images: None,
             operation: Operation::Read,
             snapshots,
             target: None,
@@ -604,6 +984,7 @@ mod tests {
                     runtime,
                 },
                 &mut None,
+                "test",
             )
         });
         let authority = async move {

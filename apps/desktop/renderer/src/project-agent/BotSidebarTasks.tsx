@@ -51,8 +51,16 @@ export const BotSidebarTasks = memo(function BotSidebarTasks({
         const selected = activeSessionId === task.sessionId;
         const label = `${task.title} · ${visual.text}`;
         const className = `bot-sidebar-task${selected ? ' is-selected' : ''}`;
+        const hasExternalExecutor = Boolean(
+          task.runtimeIdentity?.runRuntimeKind && task.runtimeIdentity.runRuntimeKind !== 'peer',
+        );
         const body = <>
-          {task.runtimeIdentity && task.runtimeIdentity.runRuntimeKind !== 'peer' ? <FrozenExecutorBadge identity={task.runtimeIdentity} /> : <span className="bot-subtask-glyph" aria-hidden="true" />}
+          {hasExternalExecutor ? (
+            <span className="bot-sidebar-task-executor" aria-hidden="true">
+              <FrozenExecutorBadge identity={task.runtimeIdentity} />
+              <span className="bot-subtask-glyph bot-subtask-glyph--badge" aria-hidden="true" />
+            </span>
+          ) : <span className="bot-subtask-glyph" aria-hidden="true" />}
           <span className="bot-sidebar-task-title">{task.title}</span>
           <TaskExecutionDuration surface="sidebar" timing={task} i18n={i18n} fallback={formatBotListTime(task.updatedAt)} />
         </>;

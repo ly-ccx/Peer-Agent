@@ -11,10 +11,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  openFullDiskAccessSettings,
-  resolveFullDiskAccessDragTarget,
-} from './session-import/import-permission-preflight.mjs';
 
 /**
  * @typedef {{
@@ -214,4 +210,113 @@ export function buildStartupOsPermissions(options = {}) {
   return result;
 }
 
-export { openFullDiskAccessSettings, resolveFullDiskAccessDragTarget };
+/**
+ * 解析“拖到完全磁盘访问列表”的目标 App/.app 路径。
+ * @param {{ platform?: string, appGetPath?: (name: string) => string, execPath?: string, resourcesPath?: string, existsSync?: (p: string) => boolean }} [options]
+ */
+export function resolveFullDiskAccessDragTarget(options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'darwin') {
+    return { ok: false, error: 'unsupported_platform' };
+  }
+  const existsSync = options.existsSync || ((target) => {
+    try { return fs.existsSync(target); } catch { return false; }
+  });
+  const execPath = options.execPath || process.execPath;
+  const resourcesPath = options.resourcesPath || process.resourcesPath || '';
+  let appPath = '';
+  try {
+    appPath = options.appGetPath ? options.appGetPath('exe') : '';
+  } catch {
+    appPath = '';
+  }
+  const candidates = [];
+  const pushCandidate = (raw, kind) => {
+    if (!raw || typeof raw !== 'string') return;
+    const normalized = path.resolve(raw);
+    let bundle = normalized;
+    const marker = `${path.sep}Contents${path.sep}MacOS${path.sep}`;
+    const idx = normalized.lastIndexOf(marker);
+    if (idx > 0) {
+      bundle = normalized.slice(0, idx);
+    } else if (normalized.endsWith('.app')) {
+      bundle = normalized;
+    }
+    if (!candidates.some((c) => c.path === bundle)) {
+      candidates.push({ path: bundle, kind });
+    }
+  };
+  pushCandidate(appPath, 'app_get_path_exe');
+  pushCandidate(execPath, 'process_exec_path');
+  if (resourcesPath) {
+    const maybeApp = path.resolve(resourcesPath, '..', '..');
+    if (maybeApp.endsWith('.app')) pushCandidate(maybeApp, 'resources_path_app');
+  }
+
+  for (const item of candidates) {
+    if (existsSync(item.path)) {
+      const name = path.basename(item.path).replace(/\.app$/i, '') || 'Peer Agent';
+      return {
+        ok: true,
+        appPath: item.path,
+        displayName: name,
+        kind: item.kind,
+        isPackagedApp: item.path.endsWith('.app'),
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: 'app_path_not_found',
+    candidates: candidates.map((c) => c.path),
+  };
+}
+
+/**
+ * 打开 macOS「完全磁盘访问权限」设置页（尽力而为）。
+ * @param {{ shellOpenExternal?: (url: string) => Promise<void> }} [options]
+ */
+export async function openFullDiskAccessSettings(options = {}) {
+  const openExternal = options.shellOpenExternal;
+  if (typeof openExternal !== 'function') {
+    return { ok: false, error: 'shell_open_unavailable' };
+  }
+  const candidates = [
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
+    'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles',
+    'x-apple.systempreferences:com.apple.preference.security?Privacy',
+  ];
+  /** @type {Error|null} */
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      await openExternal(url);
+      return { ok: true, url };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  return { ok: false, error: lastErr?.message || 'open_settings_failed' };
+}
+
+/** Build full startup OS permissions payload including resolved macOS FDA drag icon. */
+export async function buildStartupOsPermissionsPayload({
+  platform = process.platform, app, execPath = process.execPath, resourcesPath = process.resourcesPath,
+  resolveDragTarget, resolveDragIconDataUrl,
+}) {
+  try {
+    const snapshot = buildStartupOsPermissions({
+      platform, includeDragTarget: true, appGetPath: (n) => app.getPath(n), execPath, resourcesPath,
+    });
+    const dragTarget = snapshot.dragTarget || resolveDragTarget();
+    const iconDataUrl = dragTarget?.ok && dragTarget.appPath ? await resolveDragIconDataUrl(dragTarget.appPath) : null;
+    return {
+      ...snapshot,
+      dragTarget: dragTarget?.ok
+        ? { ok: true, appPath: dragTarget.appPath, displayName: dragTarget.displayName, kind: dragTarget.kind, isPackagedApp: dragTarget.isPackagedApp, iconDataUrl }
+        : { ok: false, error: dragTarget?.error || 'app_path_not_found' },
+    };
+  } catch (error) {
+    return { ok: false, blocked: true, checks: [], required: [], error: error?.message || 'startup_permissions_failed' };
+  }
+}

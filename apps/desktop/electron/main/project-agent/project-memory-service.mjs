@@ -1,16 +1,7 @@
-/** Native Core owns memory reads, writes, and policy receipts. */
-import { writeFileSync } from 'node:fs';
+/** Native Core owns memory reads, writes, export formatting, and policy receipts. */
 
 function fail(code) {
   return { ok: false, code };
-}
-
-function markdown(items) {
-  const lines = ['# 记忆', ''];
-  for (const item of items) {
-    lines.push(`## ${item.kind} · ${item.trust} · ${item.id}`, '', item.text, '');
-  }
-  return `${lines.join('\n')}\n`;
 }
 
 export function createProjectMemoryService({
@@ -30,6 +21,9 @@ export function createProjectMemoryService({
   const list = (payload) => request('projectMemoryList', payload);
 
   async function exportMemory(payload = {}) {
+    if (!classicCoreBridge?.isAvailable?.()) return fail('MEMORY_POLICY_UNAVAILABLE');
+    const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId.trim() : '';
+    if (!workspaceId) return fail('INVALID_WORKSPACE');
     const format = payload.format === 'markdown' ? 'markdown' : 'json';
     const picked = await showSaveDialog({
       title: '导出记忆',
@@ -38,14 +32,13 @@ export function createProjectMemoryService({
     if (!picked || picked.canceled || typeof picked.filePath !== 'string' || !picked.filePath) {
       return fail('CANCELLED');
     }
-    const listed = await list({ workspaceId: payload.workspaceId, status: 'active' });
-    if (!listed.ok) return listed;
-    if (!listed.policy?.useMemory || listed.policy.rootStatus.readOnly) return fail('memory_disabled');
-    const body = format === 'markdown'
-      ? markdown(listed.items)
-      : `${JSON.stringify(listed.items, null, 2)}\n`;
-    writeFileSync(picked.filePath, body, 'utf8');
-    return { ok: true, path: picked.filePath, format };
+    const result = await classicCoreBridge.projectMemoryExport({
+      workspaceId,
+      format,
+      targetPath: picked.filePath,
+    });
+    if (!result?.ok) return result ?? fail('MEMORY_POLICY_UNAVAILABLE');
+    return { ok: true, path: result.path ?? picked.filePath, format: result.format ?? format };
   }
 
   return {

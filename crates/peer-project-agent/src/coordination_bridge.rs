@@ -184,26 +184,17 @@ fn sync_read_model_index(
     let published = models_dir.join(&filename);
 
     {
+        // Private unpublished temp DB: build without journaling/per-statement fsync,
+        // create tables first, bulk-insert rows, then build all 12 indexes in one pass,
+        // and sync_all() once before atomic rename.
         let mut conn = Connection::open(&tmp_path).map_err(map_sql)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout=3000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;\
+            "PRAGMA busy_timeout=3000; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE;\
             CREATE TABLE IF NOT EXISTS objects (bucket TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(bucket,id));\
             CREATE TABLE IF NOT EXISTS meta (id TEXT PRIMARY KEY, value TEXT NOT NULL);\
             CREATE TABLE IF NOT EXISTS observations (workId TEXT, id TEXT, PRIMARY KEY(workId,id));\
             CREATE TABLE IF NOT EXISTS dispatches (workId TEXT, attemptId TEXT, callId TEXT, value TEXT, PRIMARY KEY(workId,attemptId,callId));\
-            CREATE TABLE IF NOT EXISTS supervision_index (bucket TEXT NOT NULL,id TEXT NOT NULL,recipientConversationId TEXT,sessionId TEXT,workId TEXT,conversationId TEXT,parentConversationId TEXT,sequence INTEGER NOT NULL,pending INTEGER NOT NULL,PRIMARY KEY(bucket,id));\
-            CREATE INDEX IF NOT EXISTS supervision_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_workId ON supervision_index(bucket,workId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_workId ON supervision_index(bucket,workId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_work_conversation ON supervision_index(bucket,workId,conversationId,sequence DESC,id DESC);\
-            CREATE UNIQUE INDEX IF NOT EXISTS supervision_open_request ON supervision_index(sessionId) WHERE bucket='agentRequests' AND pending=1;",
+            CREATE TABLE IF NOT EXISTS supervision_index (bucket TEXT NOT NULL,id TEXT NOT NULL,recipientConversationId TEXT,sessionId TEXT,workId TEXT,conversationId TEXT,parentConversationId TEXT,sequence INTEGER NOT NULL,pending INTEGER NOT NULL,PRIMARY KEY(bucket,id));",
         )
         .map_err(map_sql)?;
 
@@ -338,6 +329,32 @@ fn sync_read_model_index(
             }
         }
         tx.commit().map_err(map_sql)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS supervision_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_workId ON supervision_index(bucket,workId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_workId ON supervision_index(bucket,workId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_work_conversation ON supervision_index(bucket,workId,conversationId,sequence DESC,id DESC);\
+            CREATE UNIQUE INDEX IF NOT EXISTS supervision_open_request ON supervision_index(sessionId) WHERE bucket='agentRequests' AND pending=1;",
+        )
+        .map_err(map_sql)?;
+    }
+
+    // Windows FlushFileBuffers requires write access. Fail before publishing
+    // the pointer if either reopening or flushing the closed SQLite file fails.
+    if let Err(err) = fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)
+        .and_then(|file| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io(err));
     }
 
     if let Err(err) = fs::rename(&tmp_path, &published) {
@@ -498,15 +515,31 @@ impl CoordinationHub {
     }
 
     pub fn heartbeat(&self, workspace_id: &str, now_ms: i64) -> Result<bool, ProjectError> {
+        Ok(self
+            .heartbeat_record(workspace_id, now_ms, false)?
+            .is_some())
+    }
+
+    pub(crate) fn heartbeat_record(
+        &self,
+        workspace_id: &str,
+        now_ms: i64,
+        idle_probe: bool,
+    ) -> Result<Option<peer_protocol::HostLeaseRecord>, ProjectError> {
         let mut guard = self
             .stores
             .lock()
             .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
         let Some(store) = guard.get_mut(workspace_id) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if store.heartbeat(now_ms).is_ok() {
-            Ok(true)
+        let result = if idle_probe {
+            store.heartbeat_idle(now_ms)
+        } else {
+            store.heartbeat(now_ms)
+        };
+        if result.is_ok() {
+            Ok(Some(store.lease().record().clone()))
         } else {
             guard.remove(workspace_id);
             if let Ok(mut owned) = self.owned.lock() {
@@ -515,7 +548,7 @@ impl CoordinationHub {
             if let Ok(mut epochs) = self.lease_epochs.lock() {
                 epochs.remove(workspace_id);
             }
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -527,15 +560,16 @@ impl CoordinationHub {
     }
 
     pub(crate) fn holds_generation(&self, workspace_id: &str, epoch: &str) -> bool {
-        let Ok(stores) = self.stores.lock() else {
-            return false;
-        };
-        stores.get(workspace_id).is_some_and(|store| {
-            let lease = store.lease();
-            let record = lease.record();
-            epoch == format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at)
-                && lease.holds().unwrap_or(false)
-        })
+        self.lease_owner(workspace_id, epoch).is_some()
+    }
+
+    pub(crate) fn lease_owner(&self, workspace_id: &str, epoch: &str) -> Option<String> {
+        let stores = self.stores.lock().ok()?;
+        let lease = stores.get(workspace_id)?.lease();
+        let record = lease.record();
+        (epoch == format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at)
+            && lease.holds().unwrap_or(false))
+        .then(|| record.host_id.clone())
     }
 
     pub fn lease_epoch(&self, workspace_id: &str) -> Option<String> {
@@ -560,13 +594,26 @@ impl CoordinationHub {
             .lock()
             .ok()
             .and_then(|g| {
-                g.get(workspace_id)
-                    .map(|s| s.lease().takeover_requested().unwrap_or(false))
+                g.get(workspace_id).map(|s| {
+                    // A missing request cannot match any holder. The lease heartbeat
+                    // still revalidates the on-disk generation before renewal.
+                    if s.lease()
+                        .workspace_dir()
+                        .is_some_and(|dir| matches!(dir.join("host.yield").try_exists(), Ok(false)))
+                    {
+                        return false;
+                    }
+                    s.lease().takeover_requested().unwrap_or(false)
+                })
             })
             .unwrap_or(false)
     }
 
-    pub fn release(&self, workspace_id: &str) -> Result<(), ProjectError> {
+    pub(crate) fn release_with(
+        &self,
+        workspace_id: &str,
+        before: impl FnOnce(&LeaseToken) -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError> {
         let removed = {
             let mut guard = self
                 .stores
@@ -581,9 +628,16 @@ impl CoordinationHub {
             guard.remove(workspace_id)
         };
         if let Some(store) = removed {
-            store.into_lease().release()?;
+            let lease = store.into_lease();
+            let writer = before(&lease);
+            lease.release()?;
+            writer?;
         }
         Ok(())
+    }
+
+    pub fn release(&self, workspace_id: &str) -> Result<(), ProjectError> {
+        self.release_with(workspace_id, |_| Ok(()))
     }
 
     pub fn release_all(&self) {
@@ -749,6 +803,11 @@ impl CoordinationHub {
         &self,
         transaction: peer_runtime::parent_coordination::journal::Transaction,
     ) -> Result<Value, ProjectError> {
+        if transaction.binding.matter_id.is_some()
+            || transaction.binding.target_conversation_id.is_some()
+        {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let mut guard = self
             .stores
             .lock()

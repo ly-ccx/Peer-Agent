@@ -266,10 +266,10 @@ fn progress_uses_actual_admission_as_throttle_anchor() {
 
 #[test]
 fn guard_detects_identical_normalized_content_no_progress_and_frozen_limit() {
-    for (next, no_progress, max) in [
-        ("cafe\u{301}  x", false, 6),
-        ("different", true, 6),
-        ("different", false, 1),
+    for (next, no_progress, max, fatal) in [
+        ("cafe\u{301}  x", false, 6, true),
+        ("different", true, 6, false),
+        ("different", false, 1, false),
     ] {
         let mut state = json!({});
         let row = question("first", "café\r\nx", max, false)
@@ -281,34 +281,70 @@ fn guard_detects_identical_normalized_content_no_progress_and_frozen_limit() {
             .apply(&mut state)
             .unwrap();
         assert_eq!(row["roundIndex"], 2);
-        assert_eq!(row["loopGuardTriggered"], true);
-        assert_eq!(
-            txn(answer(&row), 11).apply(&mut state),
-            Err("coordination_loop_guard")
-        );
-        let upgraded = txn(
-            escalation(&row, CoordinationEscalationReason::CoordinationLoopGuard),
-            12,
+        assert_eq!(row["loopGuardTriggered"], fatal);
+        if fatal {
+            assert_eq!(
+                txn(answer(&row), 11).apply(&mut state),
+                Err("coordination_loop_guard")
+            );
+            let upgraded = txn(
+                escalation(&row, CoordinationEscalationReason::CoordinationLoopGuard),
+                12,
+            )
+            .apply(&mut state)
+            .unwrap();
+            assert_eq!(upgraded["requestId"], row["requestId"]);
+            assert_eq!(
+                upgraded["decisionCard"]["options"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(upgraded["recentQuestions"][0]["question"], "café\r\nx");
+            assert_eq!(
+                txn(
+                    escalation(&row, CoordinationEscalationReason::CoordinationLoopGuard),
+                    13
+                )
+                .apply(&mut state),
+                Err("coordination_request_stale")
+            );
+        } else {
+            assert_eq!(row["softReminder"], true);
+            assert_eq!(
+                txn(
+                    escalation(&row, CoordinationEscalationReason::CoordinationLoopGuard),
+                    12,
+                )
+                .apply(&mut state),
+                Err("coordination_loop_guard")
+            );
+            txn(answer(&row), 11).apply(&mut state).unwrap();
+        }
+    }
+}
+
+#[test]
+fn seven_distinct_questions_do_not_trip_the_loop_guard() {
+    let mut state = json!({});
+    for round in 1..=7 {
+        let row = question(
+            &format!("q{round}"),
+            &format!("Question {round}?"),
+            6,
+            false,
         )
         .apply(&mut state)
         .unwrap();
-        assert_eq!(upgraded["requestId"], row["requestId"]);
-        assert_eq!(
-            upgraded["decisionCard"]["options"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(upgraded["recentQuestions"][0]["question"], "café\r\nx");
-        assert_eq!(
-            txn(
-                escalation(&row, CoordinationEscalationReason::CoordinationLoopGuard),
-                13
-            )
-            .apply(&mut state),
-            Err("coordination_request_stale")
-        );
+        assert_eq!(row["loopGuardTriggered"], false, "round {round}");
+        if round == 7 {
+            assert_eq!(row["softReminder"], true);
+            assert_eq!(row["softReminderReason"], "round_limit");
+        } else {
+            assert!(row.get("softReminder").is_none());
+        }
+        txn(answer(&row), round).apply(&mut state).unwrap();
     }
 }
 
@@ -438,4 +474,50 @@ fn notice_escalation_keeps_only_one_card_and_supports_an_attributed_cancel() {
         "cancel_pending"
     );
     assert_eq!(cancel.apply(&mut state), Err("coordination_request_stale"));
+}
+
+#[test]
+fn unanswered_wake_retries_survive_recovery_and_ignore_stale_failures() {
+    let mut state = json!({});
+    let row = question("first", "Which path?", 6, false)
+        .apply(&mut state)
+        .unwrap();
+    let id = row["requestId"].as_str().unwrap();
+    let fail = |attempts, at| {
+        txn(
+            Command::FailWake {
+                id: id.into(),
+                seq: row["seq"].as_str().unwrap().into(),
+                attempts,
+                code: "model_timeout".into(),
+            },
+            at,
+        )
+    };
+    for (attempts, now, due) in [
+        (0, 0, json!(15000)),
+        (1, 15000, json!(75000)),
+        (2, 75000, Value::Null),
+    ] {
+        let wake = fail(attempts, now).apply(&mut state).unwrap();
+        assert_eq!(wake["dueMs"], due);
+        assert_eq!(wake["attempts"], attempts + 1);
+        assert!(fail(attempts, now).apply(&mut state).unwrap().is_null());
+        assert!(
+            fail(attempts + 1, now + 1)
+                .apply(&mut state)
+                .unwrap()
+                .is_null()
+        );
+        txn(
+            Command::RecoverWake {
+                request_id: id.into(),
+                expected_revision: 1,
+            },
+            now + 2,
+        )
+        .apply(&mut state)
+        .unwrap();
+        assert_eq!(state["parentCoordination"]["wakes"][id], wake);
+    }
 }

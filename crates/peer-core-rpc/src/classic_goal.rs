@@ -1,5 +1,6 @@
-//! Classic Goal Runner RPC handlers (`classic.goal.*`) and reverse host
-//! adapters (`host.goal.prepareWorkspace`, `host.goal.runVisualVerification`).
+//! Classic Goal Runner RPC handlers (`classic.goal.*`).
+//!
+//! Pure Rust execution without reverse Electron goal callbacks.
 
 use crate::{
     classic::{
@@ -7,7 +8,7 @@ use crate::{
         format_usage_amounts,
     },
     external_provider::ExternalRpcProvider,
-    protocol::{CODE_METHOD_NOT_FOUND, ExternalCapabilityManifest, RpcError},
+    protocol::{ExternalCapabilityManifest, RpcError},
     server::ServerContext,
 };
 use peer_runtime::{
@@ -34,8 +35,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-const PREPARE_WORKSPACE_TIMEOUT: Duration = Duration::from_secs(30);
-const VISUAL_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
@@ -455,19 +454,15 @@ impl GoalHostHooks for RpcGoalHostHooks {
                     conversation_id,
                     change_kind,
                 } => {
-                    let _ = self
-                        .ctx
-                        .peer
-                        .notify(
-                            "goalPlans:changed",
-                            json!({
-                                "reason": "persist",
-                                "planId": plan_id,
-                                "conversationId": conversation_id,
-                                "changeKind": change_kind,
-                            }),
-                        )
-                        .await;
+                    crate::task_overview_rpc::emit_changed(
+                        &self.ctx,
+                        change_kind,
+                        json!({
+                            "planId": plan_id,
+                            "conversationId": conversation_id,
+                        }),
+                    )
+                    .await;
                 }
                 GoalRunnerEvent::StateChanged {
                     plan_id,
@@ -501,66 +496,19 @@ impl GoalHostHooks for RpcGoalHostHooks {
 
     fn run_visual_verification<'a>(
         &'a mut self,
-        plan_id: &'a str,
-        conversation_id: &'a str,
-        verifier_run_id: &'a str,
-        workspace: &'a Path,
-        cancel: &'a CancellationToken,
+        _plan_id: &'a str,
+        _conversation_id: &'a str,
+        _verifier_run_id: &'a str,
+        _workspace: &'a Path,
+        _cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<VisualVerificationOutcome, CapabilityError>> + 'a>>
     {
         Box::pin(async move {
-            let workspace_str = workspace
-                .to_str()
-                .ok_or(CapabilityError("invalid_workspace"))?;
-            let response = self
-                .ctx
-                .peer
-                .call_host_with_timeout(
-                    "host.goal.runVisualVerification",
-                    json!({
-                        "planId": plan_id,
-                        "conversationId": conversation_id,
-                        "verifierRunId": verifier_run_id,
-                        "workspacePath": workspace_str,
-                    }),
-                    VISUAL_VERIFY_TIMEOUT,
-                    cancel,
-                )
-                .await;
-
-            match response {
-                Ok(val) => {
-                    let required = val["required"].as_bool().unwrap_or(false);
-                    let passed = if !required {
-                        true
-                    } else {
-                        val["passed"] == true || val["report"]["passed"] == true
-                    };
-                    let report = val.get("report").cloned().unwrap_or(Value::Null);
-                    Ok(VisualVerificationOutcome {
-                        required,
-                        passed,
-                        report,
-                    })
-                }
-                Err(err) if err.code == CODE_METHOD_NOT_FOUND => Ok(VisualVerificationOutcome {
-                    required: false,
-                    passed: true,
-                    report: Value::Null,
-                }),
-                Err(_) if cancel.is_cancelled() || self.goal_cancel.is_cancelled() => {
-                    Err(CapabilityError("CANCELLED"))
-                }
-                Err(err) => Ok(VisualVerificationOutcome {
-                    required: true,
-                    passed: false,
-                    report: json!({
-                        "passed": false,
-                        "summary": err.message,
-                        "evidenceRefs": [],
-                    }),
-                }),
-            }
+            Ok(VisualVerificationOutcome {
+                required: false,
+                passed: true,
+                report: Value::Null,
+            })
         })
     }
 }
@@ -629,48 +577,8 @@ async fn start_or_resume(
         .ok_or_else(|| RpcError::invalid_params("plan conversationId is missing"))?
         .to_owned();
 
-    let prep_cancel = ctx.peer.shutdown_child_token();
-    let prep_result = match ctx
-        .peer
-        .call_host_with_timeout(
-            "host.goal.prepareWorkspace",
-            json!({
-                "planId": plan_id,
-                "conversationId": conversation_id,
-            }),
-            PREPARE_WORKSPACE_TIMEOUT,
-            &prep_cancel,
-        )
-        .await
-    {
-        Ok(val) => Some(val),
-        Err(err) if err.code == CODE_METHOD_NOT_FOUND => None,
-        Err(err) => {
-            return Err(RpcError::host_call_failed(
-                format!("host.goal.prepareWorkspace failed: {}", err.message),
-                Some(err.to_error_object()),
-            ));
-        }
-    };
-
-    let Some(plan) = goal_store
-        .read_plan_snapshot(&plan_id)
-        .map_err(map_goal_error)?
-    else {
-        return Ok(Value::Null);
-    };
-    if !plan["delegationOrigin"].is_null() || !plan["parentPlanId"].is_null() {
-        return Err(RpcError::invalid_params("delegated_goal_out_of_scope"));
-    }
-
     let conv_store = ConversationStore::new(&ctx.config.data_home);
-    let workspace = prep_result
-        .as_ref()
-        .and_then(|v| v["workspacePath"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| resolve_plan_workspace(&plan, &conv_store))
+    let workspace = resolve_plan_workspace(&initial_plan, &conv_store)
         .ok_or_else(|| RpcError::invalid_params("workspacePath unavailable for goal runner"))?;
 
     let meta = conv_store
@@ -939,18 +847,6 @@ pub async fn handle_pause(ctx: &Arc<ServerContext>, params_val: Value) -> Result
         let _ = ctx
             .peer
             .notify(
-                "goalPlans:changed",
-                json!({
-                    "reason": "persist",
-                    "planId": plan_id,
-                    "conversationId": conv_id,
-                    "changeKind": "runner-state",
-                }),
-            )
-            .await;
-        let _ = ctx
-            .peer
-            .notify(
                 "goalRunner:changed",
                 json!({
                     "type": "goalRunner:paused",
@@ -1005,18 +901,6 @@ pub async fn handle_clear(ctx: &Arc<ServerContext>, params_val: Value) -> Result
         return Ok(Value::Null);
     };
     let conv_id = updated["conversationId"].as_str().unwrap_or("");
-    let _ = ctx
-        .peer
-        .notify(
-            "goalPlans:changed",
-            json!({
-                "reason": "persist",
-                "planId": plan_id,
-                "conversationId": conv_id,
-                "changeKind": "runner-state",
-            }),
-        )
-        .await;
     let _ = ctx
         .peer
         .notify(

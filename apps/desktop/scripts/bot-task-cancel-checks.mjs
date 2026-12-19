@@ -2,10 +2,10 @@ import { closeCompactWorkPanel, workPanelSessionEntry, openWorkPanel, openWorkHi
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
-import { openReplyDetails, closeReplyDetails, scrollToBotMessage } from './bot-reply-details-checks.mjs';
+import { openReplyDetails, closeReplyDetails, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
 
 /** Controlled cancellation receipts at the existing application-service seam; production IPC/UI. */
-export async function checkBotTaskCancellation({ page, until, report, captureDirectory, commandFile }) {
+export async function checkBotTaskCancellation({ page, until, report, captureDirectory, commandFile, openLiveBot = null }) {
   const originalViewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   const originalTheme = await page.evaluate(() => document.documentElement.dataset.theme);
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
@@ -134,24 +134,42 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await until(() => otherRow.count(), count => count === 0);
 
   // The real Core receipt moves the Matter from the active list to the archive.
+  // ADR 163/164 Matter writes require a registered v10 Bot workspace.
+  const matterBot = openLiveBot ? await openLiveBot() : null;
+  const matterWorkspaceId = matterBot?.workspaceId ?? initial.workspaceId;
   const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({ method: 'create', workspaceId,
-    operationId: crypto.randomUUID(), brief: { title: '核对任务书取消分组', goal: '单独取消这一项', doneMeans: '收到真实取消回执' } }), initial.workspaceId);
+    operationId: crypto.randomUUID(), brief: { title: '核对任务书取消分组', goal: '单独取消这一项', doneMeans: '收到真实取消回执' } }), matterWorkspaceId);
   assert.equal(created.ok, true, JSON.stringify(created));
   await openWorkPanel(page);
   const matterRow = page.locator(`[data-matter-row=${JSON.stringify(created.matterId)}]`);
   await matterRow.click();
   const detail = page.locator('.matter-detail:not([hidden])');
-  await detail.getByRole('button', { name: '取消任务书', exact: true }).click();
-  await detail.getByRole('textbox', { name: '原因', exact: true }).fill('验证用户主动取消');
-  await detail.getByRole('button', { name: /^确认\s+取消任务书$/ }).click();
+  await detail.waitFor();
+  const inlineCancel = detail.getByRole('button', { name: '取消任务书', exact: true });
+  if (await inlineCancel.count()) {
+    await inlineCancel.click();
+  } else {
+    await page.locator('.matter-ledger-tools').getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('menuitem', { name: '取消任务', exact: true }).click();
+  }
+  await detail.getByRole('button', { name: '确认取消', exact: true }).click();
   await detail.locator('.matter-ledger-status[data-status="cancelled"]').waitFor();
-  await detail.locator('.matter-ledger-feed').getByText('验证用户主动取消', { exact: true }).waitFor();
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  const timeline = detail.locator('[data-dossier-tab="timeline"]');
+  if (await timeline.count()) await timeline.click();
+  await detail.locator('.matter-ledger-feed').getByText('用户手动取消', { exact: true }).waitFor();
+  await page.locator('.bot-work-panel .matter-ledger-bar, .ws-matter').getByRole('button', { name: '关闭面板', exact: true }).click();
   const matterArchive = await openWorkHistory(page);
   await matterArchive.locator(matterRow).and(page.locator('[data-status="cancelled"]')).waitFor();
   assert.equal(await page.locator('[data-work-matters]').locator(matterRow).count(), 0);
-  assert.equal(await firstRow.count(), 1);
   await closeCompactWorkPanel(page);
+  if (matterBot) {
+    await selectBotByName(page, 'project-000');
+    await openWorkPanel(page);
+    assert.equal(await firstRow.count(), 1);
+    await closeCompactWorkPanel(page);
+  } else {
+    assert.equal(await firstRow.count(), 1);
+  }
   report.taskCancellation = { panelTaskAction: true, keyboard: true, detailAction: true, sharedPending: true,
     failureRetry: true, failureVisible: true, latestReceipt: true, noDuplicate: true, unrelatedPreserved: true, narrowFits: true,
     deferredStopReceipt: true, focusReturned: true, focusPreserved: true, matterCancelledInCore: true };

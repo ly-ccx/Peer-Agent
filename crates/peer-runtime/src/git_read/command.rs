@@ -127,7 +127,6 @@ pub(crate) async fn run(request: Request<'_>) -> Result<Output, GitReadError> {
     command.process_group(0);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         command.creation_flags(crate::recorder::CREATE_NO_WINDOW);
     }
     request.authority.check().await?;

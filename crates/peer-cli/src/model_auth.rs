@@ -18,6 +18,9 @@ pub fn run(action: &str, channel: &str) -> io::Result<CliExit> {
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
     let (result, cancelled) = crate::cancellation::run(|cancel| async move {
         let result = match action {
+            "catalog" => peer_runtime::subscription_catalog::list(&home, channel, true, &cancel)
+                .await
+                .map(|r| json!(r)),
             "status" => peer_runtime::model_auth::status(&home, channel, &cancel)
                 .await
                 .map(|status| serde_json::to_value(status).unwrap()),
@@ -42,6 +45,9 @@ pub fn run(action: &str, channel: &str) -> io::Result<CliExit> {
             .await
             .map(|metadata| receipt(action, channel, metadata)),
         };
+        if action == "auth" && result.is_ok() {
+            let _ = peer_runtime::subscription_catalog::list(&home, channel, false, &cancel).await;
+        }
         (result, cancel.is_cancelled())
     })?;
     match result {

@@ -15,12 +15,18 @@ const presentation = (() => {
 })();
 // Native chrome only; no remote-page bridge, files, task control or generic guest methods.
 contextBridge.exposeInMainWorld('peerBrowserWindow', Object.freeze({
+  platform: globalThis.process?.platform ?? '',
   initialAppearance: presentation.appearance ?? {},
   initialLocale: typeof presentation.locale === 'string' ? presentation.locale : '',
   onAppearanceChanged: listener => {
     const handler = (_event, appearance) => listener(appearance);
     ipcRenderer.on('appearance:changed', handler);
     return () => ipcRenderer.removeListener('appearance:changed', handler);
+  },
+  onFullscreenChange: listener => {
+    const handler = (_event, payload) => listener(Boolean(payload?.fullscreen));
+    ipcRenderer.on('window:fullscreen-changed', handler);
+    return () => ipcRenderer.removeListener('window:fullscreen-changed', handler);
   },
   bootstrap: () => ipcRenderer.invoke('browser-window:bootstrap'),
   action: request => ipcRenderer.invoke('browser-window:action', request),

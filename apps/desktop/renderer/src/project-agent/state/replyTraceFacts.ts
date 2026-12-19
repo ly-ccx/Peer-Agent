@@ -40,16 +40,24 @@ export function readWorkReplyTrace(value: unknown): WorkReplyTrace | undefined {
   };
 }
 
-export function readTraceModelSpans(value: unknown): ReplyTraceModelSpan[] | undefined {
+export function readTraceModelSpans(value: unknown, allowOpen = false): ReplyTraceModelSpan[] | undefined {
   if (!Array.isArray(value)) return undefined;
   let remaining = 8_000;
-  return value.slice(0, 100).flatMap(item => {
-    const { startedAtMs, endedAtMs, durationMs, text, failed } = record(item);
+  return value.slice(0, 100).flatMap<ReplyTraceModelSpan>(item => {
+    const { id, timingSource, inProgress, startedAtMs, endedAtMs, durationMs, text, failed } = record(item);
     const start = traceNumber(startedAtMs), end = traceNumber(endedAtMs), duration = traceNumber(durationMs);
-    if (start === undefined || end === undefined || end < start || duration === undefined) return [];
+    const source = timingSource === 'engine_events' || timingSource === 'measured' ? timingSource : undefined;
+    const spanId = traceNumber(id);
+    if (start === undefined) return [];
+    if (allowOpen && source === 'engine_events' && inProgress === true && endedAtMs == null && Number.isSafeInteger(spanId)) {
+      return [{ id: spanId, timingSource: source, startedAtMs: start, inProgress: true, durationMs: 0 }];
+    }
+    if (end === undefined || end < start || duration === undefined) return [];
     const visible = typeof text === 'string' && failed !== true ? text.slice(0, remaining).trim() : '';
     remaining -= visible.length;
     return [{ startedAtMs: start, endedAtMs: end, durationMs: duration, failed: failed === true,
+      ...(Number.isSafeInteger(spanId) ? { id: spanId } : {}),
+      ...(source ? { timingSource: source } : {}),
       ...(visible ? { text: visible } : {}) }];
   });
 }

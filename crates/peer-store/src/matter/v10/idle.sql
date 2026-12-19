@@ -1,0 +1,13 @@
+NOT EXISTS (SELECT 1 FROM matters WHERE scope=?1 AND (status NOT IN ('delivered','cancelled') OR coalesce(cancel_json->>'settling',0)!=0))
+AND NOT EXISTS (SELECT 1 FROM matter_runs WHERE scope=?1 AND state!='settled')
+AND NOT EXISTS (SELECT 1 FROM worker_mailbox b JOIN matter_runs r USING(run_id) WHERE r.scope=?1 AND b.state!='acked')
+AND NOT EXISTS (SELECT 1 FROM gate_continuation g JOIN matters m USING(matter_id) WHERE m.scope=?1 AND g.state!='committed')
+AND NOT EXISTS (SELECT 1 FROM decision_gates WHERE scope=?1 AND status='open')
+AND NOT EXISTS (SELECT 1 FROM memory_delivery_candidates d JOIN matters m USING(matter_id) WHERE m.scope=?1 AND d.state!='settled')
+AND NOT EXISTS (SELECT 1 FROM event_waits WHERE scope=?1 AND status='armed')
+AND NOT EXISTS (SELECT 1 FROM control_operations WHERE scope=?1 AND state!='committed')
+AND NOT EXISTS (SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state='unknown')
+AND NOT EXISTS (SELECT 1 FROM finalization_failures JOIN matter_results USING(result_id) WHERE workspace_id=?1)
+AND NOT EXISTS (SELECT 1 FROM turn_attempts WHERE logical_conversation_id=c.logical_conversation_id
+    AND state IN ('queued','preparing','running','parked','suspended','waiting_children'))
+AND NOT EXISTS (SELECT 1 FROM timeline_outbox WHERE target_logical_conversation_id=c.logical_conversation_id AND state!='acked')

@@ -1,19 +1,23 @@
-import { useState } from 'react';
+import { useState, type Ref } from 'react';
 import type { MatterRun } from '@peer-agent/protocol';
 import type { MatterTarget } from '../state/botNavigationState';
 import type { DrawerSession } from '../state/drawerState';
 import { clientApi } from '../../clientApi';
-import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
+import { ExecutorIcon } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
-import { matterRunModel, matterRunRole } from './MatterPrimitives';
+import { matterRunExecutor, matterRunModel, matterRunRole } from './MatterPrimitives';
 import { matterDisplayTitle } from './matterState';
 
-export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, isZh, titleId, onBot, onMatter, onEvidence }: {
+export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, isZh, titleId, onBot, onMatter, onEvidence, inspectorOpen, inspectorId, detailsButtonRef }: {
   workspaceId: string; botName: string; matter: MatterTarget; run?: MatterRun; session?: DrawerSession;
   isZh: boolean; titleId: string; onBot: () => void; onMatter: () => void; onEvidence?: () => void;
+  inspectorOpen?: boolean; inspectorId?: string; detailsButtonRef?: Ref<HTMLButtonElement>;
 }) {
   const [copy, setCopy] = useState<'pending' | 'copied' | 'failed' | null>(null);
   const label = matterDisplayTitle(matter);
+  const executor = run ? matterRunExecutor(run, session) : null;
+  const roleLabel = run ? matterRunRole(run, session, isZh, matter.title) : '';
+  const modelLabel = run ? matterRunModel(session, isZh, run) : '';
   async function copyMarkdown() {
     setCopy('pending');
     try {
@@ -27,15 +31,26 @@ export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, i
     <nav className="matter-breadcrumbs" aria-label={isZh ? '当前位置' : 'Breadcrumb'}>
       <button type="button" className="matter-breadcrumb-button" onClick={onBot} title={botName}>{botName}</button>
       <PeerIcon name="chevronRight" size={12} />
-      {run ? <>
+      {run && executor ? <>
         <button type="button" className="matter-breadcrumb-button" onClick={onMatter} title={label}>{label}</button>
         <PeerIcon name="chevronRight" size={12} />
-        <h1 className="matter-breadcrumb-current matter-role" id={titleId} aria-current="page"><ExecutorIcon kind={executorKindFromRuntime(run.runtimeIdentity?.runRuntimeKind)} size={14} /><span>{matterRunRole(run, session, isZh)}</span></h1>
+        <h1 className="matter-breadcrumb-current matter-role" id={titleId} aria-current="page" title={roleLabel}>
+          <ExecutorIcon kind={executor.kind} manifestId={executor.manifestId} size={14} />
+          <span>{roleLabel}</span>
+        </h1>
       </> : <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page" title={label}>{label}</h1>}
     </nav>
     {run ? <>
-      <span className="matter-chip matter-breadcrumb-model">{matterRunModel(session, isZh)}</span>
-      {onEvidence ? <button type="button" className="matter-ghost" onClick={onEvidence}>Evidence</button> : null}
+      {modelLabel ? <span className="matter-chip matter-breadcrumb-model" title={modelLabel}>{modelLabel}</span> : null}
+      {onEvidence ? <button ref={detailsButtonRef} type="button"
+        className={`bot-profile is-icon bot-inspector-toggle matter-breadcrumb-details${inspectorOpen ? ' is-active' : ''}`}
+        aria-expanded={Boolean(inspectorOpen)}
+        aria-controls={inspectorOpen ? inspectorId : undefined}
+        aria-label={isZh ? '详情' : 'Details'}
+        title={isZh ? '详情' : 'Details'}
+        onClick={onEvidence}>
+        <PeerIcon name="info" size={16} />
+      </button> : null}
     </> : <>
       <button type="button" className="matter-ghost" disabled={copy === 'pending'} onClick={() => void copyMarkdown()}>
         <PeerIcon name="fileText" size={13} />{isZh ? '导出 MD' : 'Export MD'}

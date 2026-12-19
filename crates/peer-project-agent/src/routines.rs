@@ -58,7 +58,7 @@ pub struct ClaimedRoutine {
 pub struct DueRoutines {
     pub jobs: Vec<ClaimedRoutine>,
     pub changed: Vec<(String, u64)>,
-    pub next_check: Duration,
+    pub next_check: Option<Duration>,
 }
 
 impl RoutineService {
@@ -79,7 +79,7 @@ impl RoutineService {
         page: &IndexPage,
         actor: Option<&RoutineActor>,
     ) -> Result<Value> {
-        let (entries, globally_paused) = self.store.transaction(|tx| -> Result<_> {
+        let read = |tx: &RoutineTransaction<'_>| -> Result<_> {
             let complete = cutover_complete(tx)?;
             let entries = tx
                 .list()?
@@ -103,7 +103,12 @@ impl RoutineService {
                 })
                 .collect::<std::result::Result<Vec<_>, StoreError>>()?;
             Ok((entries, tx.setting("globally_paused")? == Some(json!(true))))
-        })?;
+        };
+        let (entries, globally_paused) = if actor.is_some() {
+            self.store.read(read)?.unwrap_or_default()
+        } else {
+            self.store.transaction(read)?
+        };
         let mut items: Vec<_> = entries
             .into_iter()
             .filter_map(|(entry, latest_run, active_run)| {
@@ -463,6 +468,10 @@ impl RoutineService {
         })
     }
 
+    pub fn run_legacy(&self, id: &str) -> Result<Option<Value>> {
+        Ok(self.store.read(|tx| tx.run_legacy(id))?.flatten())
+    }
+
     pub fn request_cancel(&self, request: &Value) -> Result<Value> {
         let id = string(request, "runId")?;
         let operation = Operation::new("cancel", id, string(request, "operationId")?, request)?;
@@ -554,7 +563,7 @@ impl RoutineService {
             let mut batch = DueRoutines {
                 jobs: Vec::new(),
                 changed: Vec::new(),
-                next_check: Duration::from_secs(30),
+                next_check: None,
             };
             if tx.setting("globally_paused")? == Some(json!(true)) {
                 return Ok(batch);
@@ -654,7 +663,7 @@ impl RoutineService {
                 tx.put(&entry)?;
             }
             if let Some(next) = tx.next_due(&boundary)? {
-                batch.next_check = delay(now, instant(&next)?);
+                batch.next_check = Some(delay(now, instant(&next)?));
             }
             Ok(batch)
         })

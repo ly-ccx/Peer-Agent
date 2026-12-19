@@ -27,6 +27,7 @@ fn server() -> Server {
             "write_file",
             json!({"path":"new/deep/file.txt","content":"must not be replayed"}),
         ),
+        reply_text("New task after dead writer."),
         reply_text("Independent later task."),
     ])
 }
@@ -64,25 +65,29 @@ fn recover_and_later(f: &Fixture, server: &Server) {
         "directory effects cannot be narrowed by dropping their directory scope"
     );
     f.seed("p2", "c2", "s2", "work2", "epoch2");
-    let blocked = f.command("exec", "p2").output().unwrap();
+    let next = f.command("exec", "p2").output().unwrap();
     assert!(
-        !blocked.status.success(),
-        "the partially-created namespace must stay protected"
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    f.assert_dead_writer_receipt();
+    assert!(!f.root.path().join("workspace/new/deep/file.txt").exists());
+    f.seed("p3", "c3", "s3", "work3", "epoch3");
     let independent = f.root.path().join("independent-workspace");
     std::fs::create_dir(&independent).unwrap();
-    let file = f.root.path().join("goal-plans/p2.json");
+    let file = f.root.path().join("goal-plans/p3.json");
     let mut goal = get(&file);
     goal["targetWorkspacePath"] = json!(independent);
     put(&file, &goal);
-    let later = f.command("exec", "p2").output().unwrap();
+    let later = f.command("exec", "p3").output().unwrap();
     assert!(
         later.status.success(),
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
 #[test]
 fn parent_creation_then_revocation_cancellation_or_symlink_change_retains_unknown_and_drains() {

@@ -24,7 +24,7 @@ fn manifest_catalog_is_complete_and_round_trips_without_schema_drift() {
         actual,
         MANIFESTS.iter().map(|(id, _)| (*id).to_owned()).collect()
     );
-    assert_eq!(ManifestCatalog::list().len(), 11);
+    assert_eq!(ManifestCatalog::list().len(), MANIFESTS.len() + 37);
     for (id, raw) in MANIFESTS {
         let manifest = ManifestCatalog::get(id).unwrap();
         assert_eq!(
@@ -59,6 +59,264 @@ fn manifest_catalog_is_complete_and_round_trips_without_schema_drift() {
             assert_eq!(regex::Regex::new(pattern).unwrap().captures_len(), 2);
         }
     }
+}
+
+#[test]
+fn official_registry_is_deduped_and_does_not_treat_npx_as_installed() {
+    let listed: Vec<_> = ManifestCatalog::list().collect();
+    let ids: BTreeSet<_> = listed.iter().map(|manifest| manifest.id.as_str()).collect();
+    assert_eq!(ids.len(), listed.len());
+    for skipped in [
+        "codex_acp",
+        "claude_acp",
+        "opencode_v2",
+        "gemini",
+        "kimi",
+        "pi_acp",
+    ] {
+        assert!(!ids.contains(skipped), "{skipped}");
+    }
+    assert!(ids.contains("kimi_code") && ids.contains("github_copilot_cli"));
+    assert_eq!(
+        listed
+            .iter()
+            .take(5)
+            .map(|manifest| manifest.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "codex",
+            "claude_code",
+            "opencode",
+            "cursor_agent",
+            "gemini_cli"
+        ]
+    );
+    assert_eq!(listed[listed.len() - 2].id, "peer");
+    assert_eq!(listed[listed.len() - 1].id, "custom_acp");
+    let copilot = ManifestCatalog::get("github_copilot_cli").unwrap();
+    assert_eq!(copilot.discovery.binary_names, ["copilot"]);
+    let pi = ManifestCatalog::get("pi").unwrap();
+    assert_eq!(pi.discovery.binary_names, ["pi-acp"]);
+    assert!(
+        pi.discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("pi-acp")
+    );
+    assert!(
+        copilot
+            .discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("npx -y ")
+    );
+    assert_eq!(copilot.discovery.default_acp_args, ["--acp"]);
+    let fast = ManifestCatalog::get("fast_agent").unwrap();
+    assert_eq!(
+        string_list(&fast.discovery.binary_names),
+        ["fast-agent-acp"]
+    );
+    assert_eq!(string_list(&fast.discovery.default_acp_args), ["-x"]);
+    assert!(
+        fast.discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("uvx ")
+    );
+    for manifest in listed {
+        assert!(
+            manifest
+                .discovery
+                .binary_names
+                .iter()
+                .all(|name| name != "npx" && name != "uvx")
+        );
+        assert_eq!(
+            preset(manifest).settings.idle_release_minutes,
+            IDLE_RELEASE_MINUTES
+        );
+    }
+}
+
+fn string_list(values: &[String]) -> Vec<&str> {
+    values.iter().map(String::as_str).collect()
+}
+
+const PROJECTED: &[(&str, &[&str], &[&str])] = &[
+    ("agoragentic_acp", &["agoragentic-mcp"], &["--acp"]),
+    ("amp_acp", &["amp-acp"], &[]),
+    ("antigravity_acp", &["agy", "agy_acp_server.par"], &[]),
+    ("auggie", &["auggie"], &["--acp"]),
+    ("autohand", &["autohand"], &["--acp"]),
+    ("bob", &["bob"], &["acp"]),
+    ("cline", &["cline"], &["--acp"]),
+    (
+        "codebuddy_code",
+        &["codebuddy", "codebuddy-code"],
+        &["--acp"],
+    ),
+    ("cortex_code", &["cortex"], &["acp", "serve"]),
+    ("corust_agent", &["corust-agent-acp"], &[]),
+    ("crow_cli", &["crow-cli"], &["acp"]),
+    ("deepagents", &["deepagents-acp"], &[]),
+    ("devin", &["devin"], &["acp"]),
+    ("dimcode", &["dimcode"], &["acp"]),
+    ("dirac", &["dirac", "dirac-cli"], &["--acp"]),
+    (
+        "factory_droid",
+        &["droid"],
+        &["exec", "--output-format", "acp-daemon"],
+    ),
+    ("fast_agent", &["fast-agent-acp"], &["-x"]),
+    ("github_copilot_cli", &["copilot"], &["--acp"]),
+    ("gitlab_duo", &["duo"], &["acp"]),
+    ("glm_acp_agent", &["glm-acp-agent"], &[]),
+    ("goose", &["goose"], &["acp"]),
+    ("grok_build", &["grok"], &["agent", "stdio"]),
+    ("harn", &["harn"], &["serve", "acp"]),
+    ("junie", &["junie"], &["--acp=true"]),
+    ("kilo", &["kilo"], &["acp"]),
+    ("kimchi", &["kimchi"], &["--mode", "acp"]),
+    ("kimi_code", &["kimi-code"], &["acp"]),
+    ("minimax_code", &["minimax-code", "code-acp"], &["acp"]),
+    ("minion_code", &["minion-code"], &["acp"]),
+    ("mistral_vibe", &["vibe-acp"], &[]),
+    ("muse_code", &["muse"], &["acp"]),
+    ("nova", &["nova"], &["acp"]),
+    ("poolside", &["pool"], &["acp"]),
+    ("qoder", &["qodercli"], &["--acp"]),
+    ("sigit", &["sigit"], &[]),
+    ("stakpak", &["stakpak"], &["acp"]),
+    ("vtcode", &["vtcode"], &["acp"]),
+];
+
+#[test]
+fn every_external_engine_has_a_local_binary_and_official_acp_args() {
+    let handwritten: BTreeSet<_> = MANIFESTS.iter().map(|(id, _)| *id).collect();
+    let projected: BTreeSet<_> = PROJECTED.iter().map(|(id, _, _)| *id).collect();
+    let listed: Vec<_> = ManifestCatalog::list().collect();
+    let listed_ids: BTreeSet<_> = listed.iter().map(|manifest| manifest.id.as_str()).collect();
+    assert_eq!(handwritten.len(), 11);
+    assert_eq!(projected.len(), 37);
+    assert!(projected.is_disjoint(&handwritten));
+    let mut expected_ids = handwritten.clone();
+    expected_ids.extend(projected.iter().copied());
+    assert_eq!(listed_ids, expected_ids);
+    assert_eq!(listed_ids.len(), 48);
+    const GENERIC: &[&str] = &[
+        "npx", "uvx", "cli", "agent", "code", "mcp", "acp", "app", "bin", "run", "tool", "ai",
+        "node", "python", "python3",
+    ];
+    let mut external = 0;
+    for manifest in &listed {
+        let hint = manifest.discovery.install_hint.as_deref().unwrap_or("");
+        assert!(!hint.contains("--uid="), "{}", manifest.id);
+        assert!(
+            manifest
+                .discovery
+                .default_acp_args
+                .iter()
+                .all(|arg| !arg.starts_with("--uid=")),
+            "{}",
+            manifest.id
+        );
+        if manifest.id == "antigravity_acp" {
+            assert_eq!(manifest.discovery.binary_acp_args.len(), 1);
+            assert_eq!(
+                string_list(manifest.discovery.binary_acp_args.get("agy").unwrap()),
+                ["acp"]
+            );
+        } else {
+            assert!(
+                manifest.discovery.binary_acp_args.is_empty(),
+                "{}",
+                manifest.id
+            );
+        }
+        if manifest.id == "peer" || manifest.id == "custom_acp" {
+            assert!(
+                manifest.discovery.binary_names.is_empty(),
+                "{}",
+                manifest.id
+            );
+            continue;
+        }
+        external += 1;
+        assert!(
+            !manifest.discovery.binary_names.is_empty(),
+            "{}",
+            manifest.id
+        );
+        for name in &manifest.discovery.binary_names {
+            let cursor_alias = manifest.id == "cursor_agent" && name == "agent";
+            assert!(
+                cursor_alias || !GENERIC.contains(&name.as_str()),
+                "{} binary {name}",
+                manifest.id
+            );
+        }
+    }
+    assert_eq!(external, 46);
+    for (id, binaries, args) in PROJECTED {
+        let manifest = ManifestCatalog::get(id).unwrap();
+        assert_eq!(
+            string_list(&manifest.discovery.binary_names),
+            *binaries,
+            "{id}"
+        );
+        assert_eq!(
+            string_list(&manifest.discovery.default_acp_args),
+            *args,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn offline_catalog_loads_under_twenty_milliseconds() {
+    let started = std::time::Instant::now();
+    let cold = build_catalog();
+    let elapsed = started.elapsed();
+    eprintln!("Cold embedded catalog: {elapsed:?}");
+    assert_eq!(cold.ordered.len(), 48);
+    assert!(
+        elapsed < std::time::Duration::from_millis(20),
+        "{elapsed:?}"
+    );
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().cloned().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|key| {
+                        let child = canonical_json(&map[&key]);
+                        (key, child)
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn rust_catalog_matches_the_typescript_loader() {
+    use sha2::{Digest, Sha256};
+    let manifests = ManifestCatalog::list()
+        .map(|manifest| serde_json::to_value(manifest).unwrap())
+        .collect();
+    let bytes = serde_json::to_vec(&canonical_json(&Value::Array(manifests))).unwrap();
+    let expected =
+        include_str!("../../../../packages/runtime-manifest/registry/catalog.sha256").trim();
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
 }
 
 #[test]

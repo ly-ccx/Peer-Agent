@@ -1,5 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterRun } from '@peer-agent/protocol';
+import { MatterVerification } from './MatterVerification';
 import { PeerIcon } from '../../ui/icons';
 import { TaskCancelButton } from '../state/TaskCancellation';
 import type { BotWorkIndex } from '../state/botWorkState';
@@ -8,8 +9,8 @@ import { matterRunKey } from './matterState';
 
 const engines: Record<string, string> = { peer: 'Peer', codex: 'Codex', opencode: 'OpenCode', claude_code: 'Claude', acp: 'ACP' };
 
-export function MatterRunDock({ runs, workIndex, onRun, loadMore, i18n }: {
-  runs: readonly MatterRun[]; workIndex: BotWorkIndex;
+export function MatterRunDock({ runs, workspaceId, reload, workIndex, onRun, loadMore, i18n }: {
+  workspaceId?: string; reload?: () => void; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
   onRun: (run: MatterRun) => void; loadMore?: () => void; i18n: I18nRuntime;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -25,9 +26,12 @@ export function MatterRunDock({ runs, workIndex, onRun, loadMore, i18n }: {
     const title = matterRunRole(run, session, zh);
     const runtime = run.runtimeIdentity?.runRuntimeKind ?? session?.runtimeIdentity?.runRuntimeKind;
     const engine = runtime && engines[runtime];
-    const status = run.hostStatus ?? run.state;
+    const status = run.hostStatus === 'verification_failed' && (run.verificationV2 || run.legacyVerification) ? 'settled' : run.hostStatus ?? run.state;
     const failed = ['failed', 'verification_failed', 'blocked'].includes(status);
-    const dot = failed ? 'failed' : ['accepted', 'completed', 'succeeded', 'running'].includes(status) ? 'running'
+    const dot = status === 'verification_failed' ? 'verification_failed'
+      : failed ? 'failed'
+      : ['accepted', 'completed', 'succeeded', 'running'].includes(status) ? 'running'
+      : status === 'result_ready' ? 'review'
       : status === 'waiting_user' ? 'attention' : 'waiting';
     return <div key={matterRunKey(run)} className="matter-ledger-run">
       <button type="button" className="matter-ledger-link" data-matter-run={matterRunKey(run)} onClick={() => onRun(run)}>
@@ -48,6 +52,7 @@ export function MatterRunDock({ runs, workIndex, onRun, loadMore, i18n }: {
       if (!latest) return null;
       return <div key={latest.sessionId}>
         {renderRun(latest)}
+        {workspaceId && reload && <MatterVerification run={latest} zh={zh} workspaceId={workspaceId} reload={reload} />}
         {earlier.length > 0 && <details className="matter-run-attempts">
           <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.workPanel.attempts', { count: attempts.length })}</summary>
           {earlier.map(renderRun)}

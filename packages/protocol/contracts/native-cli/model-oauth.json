@@ -1204,6 +1204,8 @@
     }
   ],
   "contextCases": [
+    { "model": "gpt-6.3-astra", "values": {}, "expected": 272000 },
+    { "model": "gpt-6.9-future", "values": {}, "expected": 128000 },
     {
       "model": "gpt-6.2-astra",
       "values": {},

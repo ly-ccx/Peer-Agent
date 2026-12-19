@@ -1,17 +1,18 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { RemoteAccessConfigPatch, RemoteAccessConfirmation, RemoteAccessDevice, RemoteAccessStatus } from '@peer-agent/protocol';
 import { clientApi } from '../../../clientApi';
 import { useUnsavedChanges } from '../../../ui/forms/UnsavedChanges';
 import { Switch } from '../../../ui/boolean-controls/Switch';
-import { PeerIcon } from '../../../ui/icons';
 import { SecurityReadFailure, SecurityRow, SecuritySection, SecurityStatus } from './SecurityRows';
+import { MOBILE_APP_DOWNLOAD_URL } from './mobileDownload';
+import { MobileAppDownloadRow } from './mobileDownloadView';
 import { pairingQr, remainingPairingTime } from './pairingQr';
 
 type Pairing = { readonly pairingId: string; readonly expiresAtMs: number; readonly drawing: ReturnType<typeof pairingQr>; readonly revision: number };
 type RemoteFeedback = 'security.conflict' | 'security.writeFailed' | 'mobileRemote.revoked' | 'mobileRemote.revokedPending' | 'mobileRemote.pairConfirmed';
 
-export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; children?: ReactNode }) {
+export function MobileRemoteAccess({ i18n }: { i18n: I18nRuntime }) {
   const { t } = i18n;
   const [remote, setRemote] = useState<RemoteAccessStatus>();
   const [devices, setDevices] = useState<readonly RemoteAccessDevice[]>();
@@ -22,8 +23,8 @@ export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; chil
   const [relayEdit, setRelayEdit] = useState(false);
   const [relayDraft, setRelayDraft] = useState('');
   const [now, setNow] = useState(Date.now);
-  const [legacy, setLegacy] = useState(false);
   const [accepted, setAccepted] = useState<string>();
+  const [downloadQrOpen, setDownloadQrOpen] = useState(false);
   const busyRef = useRef(false);
   const mounted = useRef(false);
   const readId = useRef(0);
@@ -202,6 +203,9 @@ export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; chil
             <button type="button" className="security-button" onClick={() => { setRelayEdit(false); setRelayDirty(false); }}>{t('security.cancel')}</button>
           </form>}
         </SecurityRow>
+        <MobileAppDownloadRow i18n={i18n} open={downloadQrOpen}
+          onToggle={() => setDownloadQrOpen(value => !value)}
+          onOpen={() => { void clientApi.openBrowserExternal(MOBILE_APP_DOWNLOAD_URL); }} />
         {enabled && <div className="security-pairing">
           {livePair && !pending && <svg className="security-qr" role="img" aria-label={t('mobileRemote.qrLabel')}
             width={livePair.drawing.size * 3} height={livePair.drawing.size * 3}
@@ -250,12 +254,6 @@ export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; chil
           {!!devices && !devices.length && <li><p>{t('mobileRemote.noDevices')}</p></li>}
         </ul>
       </section>
-      {children && <div>
-        <button type="button" className="security-button" aria-expanded={legacy} onClick={() => setLegacy(value => !value)}>
-          <PeerIcon name={legacy ? 'chevronDown' : 'chevronRight'} size={14} />{t('mobileRemote.gateway')}
-        </button>
-      </div>}
     </article>
-    {legacy && children}
   </div>;
 }

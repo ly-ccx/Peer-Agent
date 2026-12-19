@@ -78,8 +78,7 @@ fn real_encrypted_vault_retains_interrupted_refresh_and_explicit_login_restores_
     ]);
     let f = Fixture::new(&server);
     let oauth = OAuth::new("stall-token");
-    let helper =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/vault-fixture");
+    let helper = vault_fixture_path();
     std::fs::write(f.root.path().join(".synthetic-vault-key"), [23u8; 32]).unwrap();
     let peer = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/native-cli/mcp-credential-peer.mjs");

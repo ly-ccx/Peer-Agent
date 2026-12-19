@@ -11,9 +11,7 @@ export type BrowserMenuActionId =
   | 'zoom_reset'
   | 'device_toolbar'
   | 'screenshot'
-  | 'import_site_session'
   | 'clear_site_data'
-  | 'password_manager'
   | 'downloads'
   | 'clear_browsing_data'
   | 'browser_settings';
@@ -77,21 +75,8 @@ export function buildBrowserOverflowMenu(isZh: boolean): readonly BrowserMenuIte
     { kind: 'separator' },
     {
       kind: 'action',
-      id: 'import_site_session',
-      // 刻意不用 “Import cookies and passwords”
-      label: isZh ? '导入站点会话…' : 'Import site session…',
-      enabled: true,
-    },
-    {
-      kind: 'action',
       id: 'clear_site_data',
       label: isZh ? '清除此站点数据…' : 'Clear this site data…',
-      enabled: true,
-    },
-    {
-      kind: 'action',
-      id: 'password_manager',
-      label: isZh ? '密码管理…' : 'Password manager…',
       enabled: true,
     },
     { kind: 'separator' },
@@ -119,13 +104,5 @@ export function buildBrowserOverflowMenu(isZh: boolean): readonly BrowserMenuIte
 /** P0 已接线的动作 id 集合（其余仅展示）。 */
 export const BROWSER_MENU_P0_ENABLED_IDS: ReadonlySet<BrowserMenuActionId> = new Set([
   'screenshot',
-  'import_site_session',
   'clear_site_data',
-  'password_manager',
 ]);
-
-export function importSiteSessionPlaceholder(isZh: boolean): string {
-  return isZh
-    ? '导入站点会话将在后续版本接通（仅 Cookie，不含密码）。'
-    : 'Import site session will be wired in a later build (cookies only, not passwords).';
-}

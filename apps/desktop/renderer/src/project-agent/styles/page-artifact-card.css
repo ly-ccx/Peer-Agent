@@ -1,0 +1,69 @@
+.bot-page-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.bot-page-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 50px;
+  min-height: 48px;
+  max-height: 52px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--ui-radius-inset) - 1px);
+  background: var(--control-fill);
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.bot-page-card:hover {
+  background: var(--paper-hover);
+}
+
+.bot-page-card:focus-visible {
+  outline: 2px solid var(--graphite-base);
+  outline-offset: 2px;
+}
+
+.bot-page-card-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.bot-page-card-title {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-page-card-meta {
+  overflow: hidden;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-page-card-open {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}

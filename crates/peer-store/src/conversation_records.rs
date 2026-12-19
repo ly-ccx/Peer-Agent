@@ -42,11 +42,28 @@ pub(crate) struct IndexRow {
     digest: [u8; 32],
 }
 
+pub(crate) fn indexed(path: &Path, id: &str) -> Option<IndexRow> {
+    let (raw, version) = crate::store_index::metadata(path, id)?;
+    let metadata = decode_json_bounded(&raw, log::RECORD_LIMITS).ok()?.value;
+    if metadata["id"] != id {
+        return None;
+    }
+    Some(IndexRow {
+        metadata,
+        version,
+        digest: digest(&raw),
+    })
+}
+
 pub(crate) fn find_index_row(
     path: &Path,
     id: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<IndexRow>, StoreError> {
+    log::check_cancel(cancel)?;
+    if let Some(row) = indexed(path, id) {
+        return Ok(Some(row));
+    }
     let mut selected = None;
     let version = log::scan_records(path, cancel, |bytes, row| {
         if let Some(row) = row.filter(|row| row["id"] == id) {
@@ -168,6 +185,27 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// Replaces just the selected record. Other rows retain their exact bytes and
 /// can grow independently of the conversation being committed.
+pub(crate) enum IndexPublication {
+    Entity(Value),
+    Snapshot(tempfile::NamedTempFile),
+}
+pub(crate) fn publish_index(
+    path: &Path,
+    index: IndexPublication,
+    before: &Option<files::FileIdentity>,
+    cancel: Option<&AtomicBool>,
+    check: impl FnMut() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    log::check_cancel(cancel)?;
+    match index {
+        IndexPublication::Snapshot(temp) => {
+            log::publish_replacement(path, temp, before, cancel, check)
+        }
+        IndexPublication::Entity(row) => {
+            crate::store_index::entities::single(path, row, before, check)
+        }
+    }
+}
 pub(crate) fn prepare_index(
     path: &Path,
     id: &str,
@@ -277,6 +315,11 @@ impl<'a> ConversationRecords<'a> {
 
     pub fn open_for_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
         let index = directory.join("index.jsonl");
+        if let Some(row) = indexed(&index, id) {
+            #[cfg(feature = "test-fixtures")]
+            sample_hook(id, "index_scan");
+            return Self::from_index_row(directory, id, index, row);
+        }
         let snapshot = read_cached_index(&index, Some(id))?;
         snapshot.check(&index)?;
         let row = snapshot.rows.get(id).cloned().ok_or(StoreError::NotFound)?;
@@ -399,7 +442,7 @@ impl<'a> ConversationRecords<'a> {
 
     /// Read an ID collision at its previously validated canonical byte offset.
     pub(crate) fn cached_record(&self, offset: u64) -> Option<Value> {
-        let (mut file, version) = files::open(&self.body, u64::MAX).ok()??;
+        let (mut file, version) = files::open_logical(&self.body, u64::MAX).ok()??;
         if Some(&version) != self.body_version.as_ref() {
             return None;
         }
@@ -500,10 +543,13 @@ impl<'a> ConversationRecords<'a> {
         &self,
         metadata: &Value,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(tempfile::NamedTempFile, Vec<u8>), StoreError> {
+    ) -> Result<(IndexPublication, Vec<u8>), StoreError> {
         let encoded = log::encode_record(metadata)?;
+        if crate::store_index::entities::writable(&self.index)? {
+            return Ok((IndexPublication::Entity(metadata.clone()), encoded));
+        }
         let temp = prepare_index(&self.index, self.id, &self.row.version, &encoded, cancel)?;
-        Ok((temp, encoded))
+        Ok((IndexPublication::Snapshot(temp), encoded))
     }
 
     pub fn accept_index(

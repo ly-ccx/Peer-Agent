@@ -15,8 +15,33 @@ async fn call(client: &mut DaemonClient, method: &str, params: Value) -> Value {
     client.request(method, params).await.unwrap().unwrap()
 }
 
+fn read_db(home: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+}
+fn execution(home: &Path, logical: &str) -> Vec<Value> {
+    let db = read_db(home);
+    db.prepare(
+        "SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=?",
+    )
+    .unwrap()
+    .query_map([logical], |r| r.get::<_, String>(0))
+    .unwrap()
+    .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+    .collect()
+}
 async fn activity(client: &mut DaemonClient, data: &Path, id: &str, phase: &str) -> Value {
-    let anchor = json!([format!("input-{id}")]);
+    let db = read_db(data);
+    let anchor = json!([db
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE input_id=?",
+            [id],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap()]);
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if let Some((method, value)) = client
@@ -31,14 +56,7 @@ async fn activity(client: &mut DaemonClient, data: &Path, id: &str, phase: &str)
                     return activity.clone();
                 }
                 if activity["phase"] == "error" {
-                    let store = peer_store::ConversationStore::new(data);
-                    let card = store
-                        .read_committed_message(
-                            activity["conversationId"].as_str().unwrap(),
-                            &format!("{}-card", activity["turnId"].as_str().unwrap()),
-                        )
-                        .unwrap();
-                    panic!("Claude {id} failed: {:?}", card.history.messages);
+                    panic!("Claude {id} failed: {activity}");
                 }
             }
         }
@@ -118,6 +136,66 @@ fn processes_stopped(trace: &Value) -> bool {
 fn assert_cleanup(trace: &Value) {
     assert!(!Path::new(trace["settings"].as_str().unwrap()).exists());
     assert!(processes_stopped(trace), "{trace}");
+}
+
+// Exercise invalid decisions only on independent SQLite backups. No driver or
+// permission broker is attached to these copies.
+fn check_external_fences(data: &Path, ws: &str, l: &str, turn: &str) {
+    use peer_store::matter::v10::{Fence, ForegroundExecution, MatterKernelV10};
+    let source = read_db(data);
+    let (bot,generation,attempt,owner,writer,epoch,id):(String,i64,String,String,i64,i64,String)=source.query_row(
+        "SELECT bot_id,generation,attempt_id,host_owner,writer_generation,lease_epoch,approval_id FROM external_protocol_approvals WHERE turn_id=? AND protocol='claude' AND phase='open'",
+        [turn],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
+    let approval = peer_store::ApprovalStore::new(data)
+        .find_project_approval(ws, &id)
+        .unwrap()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let token = ForegroundExecution {
+        fence: Fence {
+            workspace: ws,
+            owner: &owner,
+            generation: writer,
+            now,
+        },
+        bot: &bot,
+        logical: l,
+        generation,
+        attempt: &attempt,
+        turn,
+        lease_generation: epoch,
+    };
+    for case in ["acp", "codex", "takeover", "duplicate"] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(peer_store::matter::MATTER_DATABASE);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        source.backup(rusqlite::MAIN_DB, &path, None).unwrap();
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert!(k.approval_live(ws, l, turn, &id, now).unwrap());
+        match case {
+            "takeover" => {
+                k.acquire_or_renew_workspace_lease(ws, "other", Some(writer), now, 1000)
+                    .unwrap();
+            }
+            "duplicate" => {
+                k.external_permission(token, &approval, Some(false), || true)
+                    .unwrap();
+            }
+            _ => {
+                assert_eq!(db.execute("UPDATE external_protocol_approvals SET protocol=?1,request_digest=?1||':'||substr(request_digest,8) WHERE approval_id=?2",rusqlite::params![case,id]).unwrap(),1);
+            }
+        }
+        assert!(!k.approval_live(ws, l, turn, &id, now).unwrap());
+        assert!(
+            k.external_permission(token, &approval, Some(true), || true)
+                .is_err()
+        );
+        assert!(db.prepare("SELECT 1 FROM external_protocol_approvals p JOIN turn_attempts a USING(attempt_id) WHERE p.approval_id=? AND p.phase='unknown' AND a.state='effect_unknown' AND a.retryable=0").unwrap().exists([&id]).unwrap(),"{case}");
+    }
 }
 
 #[tokio::test]
@@ -253,7 +331,14 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     .await;
     assert_eq!(created["ok"], true, "{created}");
     let ws = created["workspaceId"].as_str().unwrap();
-    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    let logical = read_db(&data)
+        .query_row(
+            "SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
+            [ws],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    let conversation = logical.as_str();
     assert_eq!(
         call(
             &mut client,
@@ -285,6 +370,7 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
         json!(["allow_once", "deny"]),
         "{review}"
     );
+    check_external_fences(&data, ws, conversation, live["turnId"].as_str().unwrap());
     assert!(!workspace.join("allow.txt").exists());
     let switched = call(
         &mut client,
@@ -304,6 +390,19 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
         fs::read_to_string(workspace.join("allow.txt")).unwrap(),
         "approved file body"
     );
+    let executed = execution(&data, conversation);
+    let turn = executed
+        .iter()
+        .find(|row| row["id"] == live["turnId"] && row["kind"] == "agent_turn")
+        .unwrap();
+    let write = &turn["rounds"][0]["toolCalls"][0];
+    assert_eq!(write["name"], "claude.Write");
+    assert_eq!(
+        write["input"]["file_path"],
+        json!(workspace.join("allow.txt"))
+    );
+    assert_eq!(write["result"]["status"], "success");
+    assert!(write["durationMs"].is_u64());
     let first = trace(&workspace, "allow");
     assert_eq!(first["config"], json!(a));
     assert_cleanup(&first);
@@ -312,83 +411,145 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     let done = activity(&mut client, &data, "shell-denied", "done").await;
     assert_eq!(done["replyText"], "shell-denied");
     assert!(!workspace.join("shell-sentinel").exists());
-    let history = peer_store::ConversationStore::new(&data)
-        .read_execution_history(conversation)
-        .unwrap();
-    let shell_denials: Vec<_> = history
-        .history
-        .messages
+    let history = execution(&data, conversation);
+    let protected_denials: Vec<_> = history
+        .iter()
+        .map(|row| &row["runtimeProtocol"])
+        .filter(|step| step["denialReason"] == "protected_command_denied")
+        .collect();
+    let powershell_denials: Vec<_> = history
         .iter()
         .map(|row| &row["runtimeProtocol"])
         .filter(|step| step["denialReason"] == "runtime_sandbox_unavailable")
         .collect();
-    assert_eq!(shell_denials.len(), 2);
-    assert_eq!(
-        shell_denials
-            .iter()
-            .filter(|step| step["paramHash"].is_string())
-            .count(),
-        1
-    );
+    assert_eq!(protected_denials.len(), 1);
+    assert!(protected_denials[0]["paramHash"].is_string());
+    assert_eq!(powershell_denials.len(), 1);
     let shell_denied = trace(&workspace, "shell-denied");
     assert_eq!(shell_denied["config"], first["config"]);
     assert_eq!(shell_denied["session"], first["session"]);
     assert_cleanup(&shell_denied);
 
-    // A new default applies to a new direct thread. The earlier thread stays
-    // pinned to the account that accepted its first input.
+    // ADR 164 Wave C (B1): AskBeforeLocal Bash goes through live PreToolUse approval.
+    submit(&mut client, ws, conversation, "shell-allow").await;
+    let live_bash = activity(&mut client, &data, "shell-allow", "responding").await;
+    let bash_review = approval(&mut client, ws, conversation, &live_bash["turnId"]).await;
+    assert_eq!(
+        bash_review["allowedDecisions"],
+        json!(["allow_once", "deny"]),
+        "{bash_review}"
+    );
+    check_external_fences(
+        &data,
+        ws,
+        conversation,
+        live_bash["turnId"].as_str().unwrap(),
+    );
+    assert!(!workspace.join("shell-allow.txt").exists());
+    decide(&mut client, ws, &bash_review, "allow").await;
+    assert_eq!(
+        activity(&mut client, &data, "shell-allow", "done").await["replyText"],
+        "shell-allowed"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("shell-allow.txt")).unwrap(),
+        "approved bash output"
+    );
+    let executed_bash = execution(&data, conversation);
+    let bash_turn = executed_bash
+        .iter()
+        .find(|row| row["id"] == live_bash["turnId"] && row["kind"] == "agent_turn")
+        .unwrap();
+    let bash_call = &bash_turn["rounds"][0]["toolCalls"][0];
+    assert_eq!(bash_call["name"], "claude.Bash");
+    assert_eq!(bash_call["result"]["status"], "success");
+    assert_eq!(bash_call["result"]["exitCode"], 0);
+    assert_cleanup(&trace(&workspace, "shell-allow"));
+
+    // The new default applies to an independent workspace. L stays pinned.
     let new_thread = call(
         &mut client,
         "project.bot.newConversation",
         json!({"workspaceId":ws,"separateThread":true}),
     )
     .await;
-    assert_eq!(new_thread["ok"], true, "{new_thread}");
-    let second_conversation = new_thread["conversationId"].as_str().unwrap();
+    assert_eq!(new_thread, json!({"ok":false,"code":"UPGRADE_REQUIRED"}));
+    let second_workspace = root.join("independent");
+    fs::create_dir(&second_workspace).unwrap();
+    symlink(&home, second_workspace.join("escape")).unwrap();
+    let created = call(&mut client,"project.bot.create",json!({"workspacePath":second_workspace,"displayName":"Independent Claude","startFamiliarize":false})).await;
+    assert_eq!(created["ok"], true, "{created}");
+    let second_ws = created["workspaceId"].as_str().unwrap();
+    let second_logical = read_db(&data)
+        .query_row(
+            "SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
+            [second_ws],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    let second_conversation = second_logical.as_str();
     assert_ne!(second_conversation, conversation);
-    submit(&mut client, ws, second_conversation, "deny").await;
+    submit(&mut client, second_ws, second_conversation, "deny").await;
     let live = activity(&mut client, &data, "deny", "responding").await;
-    let review = approval(&mut client, ws, second_conversation, &live["turnId"]).await;
-    decide(&mut client, ws, &review, "reject").await;
+    let review = approval(&mut client, second_ws, second_conversation, &live["turnId"]).await;
+    decide(&mut client, second_ws, &review, "reject").await;
     assert_eq!(
         activity(&mut client, &data, "deny", "done").await["replyText"],
         "denied"
     );
-    assert!(!workspace.join("deny.txt").exists());
-    let second = trace(&workspace, "deny");
+    assert!(!second_workspace.join("deny.txt").exists());
+    let second = trace(&second_workspace, "deny");
     assert_eq!(second["config"], json!(b));
     assert_ne!(first["session"], second["session"]);
     assert_cleanup(&second);
 
+    // Rejecting a live Bash approval must never execute the command.
+    submit(&mut client, second_ws, second_conversation, "shell-reject").await;
+    let live_reject = activity(&mut client, &data, "shell-reject", "responding").await;
+    let reject_review = approval(
+        &mut client,
+        second_ws,
+        second_conversation,
+        &live_reject["turnId"],
+    )
+    .await;
+    decide(&mut client, second_ws, &reject_review, "reject").await;
+    assert_eq!(
+        activity(&mut client, &data, "shell-reject", "done").await["replyText"],
+        "shell-rejected"
+    );
+    assert!(!second_workspace.join("shell-reject.txt").exists());
+    assert_cleanup(&trace(&second_workspace, "shell-reject"));
+
     for id in ["wrong-token", "altered", "outside"] {
-        submit(&mut client, ws, second_conversation, id).await;
+        submit(&mut client, second_ws, second_conversation, id).await;
         assert_eq!(
             activity(&mut client, &data, id, "done").await["replyText"],
             "denied"
         );
-        let resumed = trace(&workspace, id);
+        let resumed = trace(&second_workspace, id);
         assert_eq!(resumed["mode"], "resume");
         assert_eq!(resumed["session"], second["session"]);
         assert_cleanup(&resumed);
-        assert!(!workspace.join(format!("{id}.txt")).exists());
+        assert!(!second_workspace.join(format!("{id}.txt")).exists());
         assert!(!home.join(format!("{id}.txt")).exists());
     }
 
-    submit(&mut client, ws, second_conversation, "cancel").await;
+    submit(&mut client, second_ws, second_conversation, "cancel").await;
     let live = activity(&mut client, &data, "cancel", "responding").await;
-    let _pending = approval(&mut client, ws, second_conversation, &live["turnId"]).await;
+    let _pending = approval(&mut client, second_ws, second_conversation, &live["turnId"]).await;
     let stopped = call(
         &mut client,
         "project.bot.stopResponse",
         json!({
-            "workspaceId":ws,"turnId":live["turnId"],
+            "workspaceId":second_ws,"turnId":live["turnId"],
         }),
     )
     .await;
     assert_eq!(stopped["ok"], true, "{stopped}");
     activity(&mut client, &data, "cancel", "stopped").await;
-    assert!(!workspace.join("cancel.txt").exists());
-    assert_cleanup(&trace(&workspace, "cancel"));
+    assert!(!second_workspace.join("cancel.txt").exists());
+    assert_cleanup(&trace(&second_workspace, "cancel"));
 
     let rebound = call(
         &mut client,
@@ -432,13 +593,51 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     assert_cleanup(&stopped);
     println!("Claude Stop {elapsed:?}, no remaining helper, process, or settings file");
 
+    // Once launched, an unproven external stop fences L permanently pending reconciliation.
+    tokio::time::timeout(Duration::from_secs(5),async {
+       loop {
+           let states=read_db(&data).query_row("SELECT group_concat(input_id||':'||state) FROM turn_attempts WHERE input_id IN ('stop','cancel')",[],|r|r.get::<_,String>(0)).unwrap();
+           if states.split(',').filter(|s|s.ends_with(":effect_unknown")).count()==2 {break}
+           tokio::time::sleep(Duration::from_millis(25)).await;
+       }
+    }).await.expect("both stopped attempts fenced");
+    let check_fences = || {
+        let db = read_db(&data);
+        for input in ["stop", "cancel"] {
+            assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_id=? AND state='effect_unknown' AND retryable=0").unwrap().exists([input]).unwrap(),"{input}");
+        }
+        assert!(db.prepare("SELECT 1 FROM external_protocol_approvals p JOIN turn_attempts a USING(attempt_id) WHERE a.input_id='cancel' AND p.protocol='claude' AND p.request_digest LIKE 'claude:%' AND p.phase='unknown'").unwrap().exists([]).unwrap());
+        assert!(
+            !db.prepare("SELECT 1 FROM external_protocol_approvals WHERE phase='open'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    };
+    check_fences();
     submit(&mut client, ws, conversation, "after-stop").await;
+    let third_workspace = root.join("fresh");
+    fs::create_dir(&third_workspace).unwrap();
+    let created=call(&mut client,"project.bot.create",json!({"workspacePath":third_workspace,"displayName":"Fresh Claude","startFamiliarize":false})).await;
+    assert_eq!(created["ok"], true, "{created}");
+    let third_ws = created["workspaceId"].as_str().unwrap();
+    let third_logical = read_db(&data)
+        .query_row(
+            "SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
+            [third_ws],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    let third = third_logical.as_str();
+    assert_ne!(third, conversation);
+    assert_ne!(third, second_conversation);
+    submit(&mut client, third_ws, third, "fresh-session").await;
     assert_eq!(
-        activity(&mut client, &data, "after-stop", "done").await["replyText"],
-        "after-stop"
+        activity(&mut client, &data, "fresh-session", "done").await["replyText"],
+        "fresh-session"
     );
-    assert_eq!(trace(&workspace, "after-stop")["mode"], "new");
-    assert_cleanup(&trace(&workspace, "after-stop"));
+    assert_eq!(trace(&third_workspace, "fresh-session")["mode"], "new");
+    assert_cleanup(&trace(&third_workspace, "fresh-session"));
     assert!(!home.join(".claude").exists());
 
     for (level, id, revision, expected) in [
@@ -449,44 +648,94 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
             &mut client,
             "project.access.update",
             json!({
-                "workspaceId":ws,"expectedRevision":revision,"accessLevel":level,
+                "workspaceId":third_ws,"expectedRevision":revision,"accessLevel":level,
             }),
         )
         .await;
         assert_eq!(policy["ok"], true, "{policy}");
-        submit(&mut client, ws, conversation, id).await;
+        submit(&mut client, third_ws, third, id).await;
         assert_eq!(
             activity(&mut client, &data, id, "done").await["replyText"],
             expected
         );
         assert_eq!(
-            workspace.join(format!("{id}.txt")).exists(),
+            third_workspace.join(format!("{id}.txt")).exists(),
             expected == "allowed"
         );
-        assert_cleanup(&trace(&workspace, id));
+        assert_cleanup(&trace(&third_workspace, id));
+        if level == "restricted_local" {
+            submit(&mut client, third_ws, third, "shell-readonly").await;
+            assert_eq!(
+                activity(&mut client, &data, "shell-readonly", "done").await["replyText"],
+                "shell-rejected"
+            );
+            assert!(!third_workspace.join("shell-readonly.txt").exists());
+            assert_cleanup(&trace(&third_workspace, "shell-readonly"));
+        }
     }
 
-    let ledger = fs::read_to_string(data.join("usage/requests.jsonl")).unwrap();
-    let rows: Vec<Value> = ledger
-        .lines()
-        .map(|row| serde_json::from_str(row).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 9);
+    check_fences();
+    assert!(!workspace.join("trace-after-stop.json").exists());
+    assert!(
+        read_db(&data)
+            .prepare(
+                "SELECT 1 FROM turn_attempts WHERE input_id='after-stop' AND model_turn_id IS NULL"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending = match peer_store::ConversationStore::pending_usage_status(&data) {
+                Err(peer_store::StoreError::VersionChanged) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            assert_eq!(pending["coverageGaps"], 0);
+            if pending["count"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("usage outbox did not drain");
+    // Production reader scans both legacy and monthly shards by billing identity.
+    let rows = peer_store::usage_queries::read_usage_request_tail(&data, 100);
+    assert_eq!(rows.len(), 12);
     assert_eq!(
         rows.iter()
             .filter(|row| row["conversationId"] == conversation)
             .count(),
-        5
+        3
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["conversationId"] == third)
+            .count(),
+        4
     );
     assert_eq!(
         rows.iter()
             .filter(|row| row["conversationId"] == second_conversation)
             .count(),
-        4
+        5
     );
     for row in rows {
         assert_eq!(row["runtimeKind"], "claude_code");
-        assert_eq!(row["botId"], ws);
+        assert_eq!(
+            row["botId"],
+            if row["conversationId"] == conversation {
+                ws
+            } else if row["conversationId"] == third {
+                third_ws
+            } else {
+                second_ws
+            }
+        );
         assert_eq!(row["totalTokens"], 13);
         assert_eq!(row["model"], "claude-fixture");
         assert_eq!(row["estimatedCostUsd"], 0.004);

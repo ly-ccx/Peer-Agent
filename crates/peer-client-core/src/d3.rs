@@ -85,6 +85,16 @@ pub struct MatterProjection {
     pub external_links: Vec<MatterLink>,
     pub active_session_id: Option<String>,
     pub active_attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<peer_protocol::projection::MatterPresentationV1>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,4 +385,56 @@ impl From<Error> for Rejection {
         }
         .into()
     }
+}
+
+// Versioned separately from D3Entity so persisted journals and legacy peers
+// never have to deserialize a new record on the old snapshot route.
+pub use peer_protocol::projection::{
+    AttentionFlag, AvailableAction, LocalizedText, MatterPresentationPhase, MatterPresentationTone,
+    MatterPresentationV1, MatterProjectionV2,
+    NeedsYouActionProjection as NeedsYouActionProjectionV2, PresentationActionKind,
+    ReadProjectionV1Response as LogicalConversationProjectionV2,
+    TurnAttemptProjection as TurnAttemptProjectionV2,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LegacySource {
+    Message {
+        conversation_id: String,
+        message_id: String,
+    },
+    Matter {
+        matter_id: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LegacyAnchor {
+    Timeline { seq: u64, anchor: String },
+    Archive { matter_id: String },
+    Matter { matter_id: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LegacyIdMapping {
+    pub source: LegacySource,
+    pub target: LegacyAnchor,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogicalSnapshotV2 {
+    pub workspace_id: String,
+    pub projection: LogicalConversationProjectionV2,
+    pub legacy_map: Vec<LegacyIdMapping>,
 }

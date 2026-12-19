@@ -461,6 +461,23 @@ async fn run_classic_turn(
         streams: ctx.streams.clone(),
     };
 
+    let _ = ctx
+        .peer
+        .notify(
+            "runtime:event",
+            json!({
+                "type": "session.started",
+                "sessionId": stream_id,
+                "conversationId": conversation_id,
+                "mode": params.mode,
+                "workspacePath": params.workspace_path,
+                "providerId": resolved_model.provider_id,
+                "model": resolved_model.model.model_id(),
+                "effort": resolved_model.effort,
+            }),
+        )
+        .await;
+
     let exec_result = ctx
         .runtime
         .execute_prepared_interactive(
@@ -603,10 +620,190 @@ async fn deliver_terminal_outcome(
     if let Some(lu) = lifetime_usage {
         payload["lifetimeUsage"] = lu;
     }
-    if let Some(acct) = outcome.context_accounting {
-        payload["contextAccounting"] = acct;
+    if let Some(ref acct) = outcome.context_accounting {
+        payload["contextAccounting"] = acct.clone();
+        let _ = ctx
+            .peer
+            .notify(
+                "runtime:event",
+                json!({
+                    "type": "context.accounting",
+                    "sessionId": stream_id,
+                    "conversationId": conversation_id,
+                    "snapshot": acct,
+                }),
+            )
+            .await;
     }
     let _ = ctx.peer.notify("chat:stream:done", payload).await;
+    crate::task_overview_rpc::emit_changed(
+        ctx,
+        "chat_done",
+        json!({ "conversationId": conversation_id }),
+    )
+    .await;
+}
+
+pub fn handle_compaction_get(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+    let conv_id = params_val["conversationId"]
+        .as_str()
+        .or_else(|| params_val["id"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if conv_id.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(ctx.streams.get_compaction(conv_id))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartTaskParams {
+    #[serde(default, alias = "text")]
+    prompt: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    model_provider_id: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    fast_mode: bool,
+    #[serde(default)]
+    preferred_execution_isolation: Option<String>,
+    #[serde(default)]
+    attachments: Vec<Value>,
+    #[serde(default)]
+    context_attachments: Vec<Value>,
+}
+
+fn resolve_registered_task_workspace(
+    data_home: &std::path::Path,
+    requested: Option<&str>,
+) -> Option<String> {
+    let raw = std::fs::read_to_string(data_home.join("settings.json")).ok()?;
+    let settings: Value = serde_json::from_str(&raw).ok()?;
+    let workspaces = settings["workspaces"].as_array()?;
+    let configured: std::collections::HashSet<&str> = workspaces
+        .iter()
+        .filter_map(|w| w["path"].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    let active = settings["activeWorkspace"].as_str();
+    for candidate in [requested, active].into_iter().flatten() {
+        if !candidate.is_empty() && configured.contains(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+pub async fn handle_start_task(
+    ctx: &Arc<ServerContext>,
+    params_val: Value,
+) -> Result<Value, RpcError> {
+    let params: StartTaskParams = serde_json::from_value(params_val).map_err(|err| {
+        RpcError::invalid_params(format!("Invalid classic.chat.start_task params: {err}"))
+    })?;
+    let prompt = params.prompt.trim();
+    if prompt.is_empty() && params.attachments.is_empty() {
+        return Err(RpcError::invalid_params("Task prompt must not be empty"));
+    }
+    let workspace_path =
+        resolve_registered_task_workspace(&ctx.config.data_home, params.workspace_path.as_deref())
+            .ok_or_else(|| RpcError::invalid_params("WORKSPACE_NOT_SELECTED"))?;
+
+    let mode = match params.mode.as_deref() {
+        Some("plan") => "plan",
+        Some("goal") => "goal",
+        _ => "chat",
+    };
+    let store = ConversationStore::new(&ctx.config.data_home);
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(48).collect::<String>())
+        .unwrap_or_else(|| {
+            let derived: String = prompt.chars().take(48).collect();
+            if derived.is_empty() {
+                "新任务".to_owned()
+            } else {
+                derived
+            }
+        });
+    let created = store
+        .create_classic_conversation(&json!({
+            "title": title,
+            "workspacePath": workspace_path,
+            "mode": mode,
+            "fastMode": params.fast_mode,
+            "preferredExecutionIsolation": params.preferred_execution_isolation.as_deref().unwrap_or("none"),
+            "modelProviderId": params.model_provider_id,
+        }))
+        .map_err(|err| RpcError::internal_error(err.code()))?;
+    let conv_id = created["id"]
+        .as_str()
+        .ok_or_else(|| RpcError::internal_error("conversation_create_failed"))?
+        .to_owned();
+
+    let user_msg_id = format!("user-{}", uuid::Uuid::new_v4());
+    let mut user_msg = json!({
+        "id": user_msg_id,
+        "role": "user",
+        "content": prompt,
+    });
+    if !params.attachments.is_empty() {
+        user_msg["attachments"] = Value::Array(params.attachments.clone());
+    }
+    store
+        .append_classic_message(&conv_id, &user_msg)
+        .map_err(|err| RpcError::internal_error(err.code()))?;
+
+    let assistant_msg_id = format!("asst-{}", uuid::Uuid::new_v4());
+    store
+        .append_classic_message(
+            &conv_id,
+            &json!({
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "content": "",
+            }),
+        )
+        .map_err(|err| RpcError::internal_error(err.code()))?;
+
+    crate::classic_conversations::emit_conversation_changed(
+        ctx,
+        &conv_id,
+        Some(&workspace_path),
+        "created",
+    )
+    .await;
+
+    let stream_id = format!("stream-{}", uuid::Uuid::new_v4());
+    let send_params = json!({
+        "conversationId": conv_id,
+        "streamId": stream_id,
+        "assistantMessageId": assistant_msg_id,
+        "workspacePath": workspace_path,
+        "mode": mode,
+        "modelProviderId": params.model_provider_id,
+        "effort": params.effort,
+        "fastMode": params.fast_mode,
+        "contextAttachments": params.context_attachments,
+    });
+    let _ = handle_send(ctx, send_params).await?;
+
+    Ok(json!({
+        "conversationId": conv_id,
+        "streamId": stream_id,
+        "assistantMessageId": assistant_msg_id,
+        "workspacePath": workspace_path,
+    }))
 }
 
 pub fn handle_abort(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
@@ -677,6 +874,7 @@ pub fn handle_access_set(ctx: &ServerContext, params_val: Value) -> Result<Value
     ctx.access
         .set(level)
         .map_err(|err| RpcError::internal_error(err.0))?;
+    ctx.session().set_access_level(level);
     Ok(json!({
         "ok": true,
         "accessLevel": level.as_str(),
@@ -749,6 +947,8 @@ pub async fn handle_compact(
         }
     };
 
+    ctx.streams
+        .begin_compaction(&params.conversation_id, &stream_id, true);
     let _ = ctx
         .peer
         .notify(
@@ -757,6 +957,7 @@ pub async fn handle_compact(
                 "conversationId": params.conversation_id,
                 "streamId": stream_id,
                 "stage": "start",
+                "manual": true,
             }),
         )
         .await;
@@ -798,6 +999,26 @@ pub async fn handle_compact(
 
     match outcome {
         Ok(compact) => {
+            ctx.streams
+                .end_compaction(&params.conversation_id, Some(&stream_id));
+            let _ = crate::diagnostics_rpc::record_prompt_snapshot(
+                &ctx.config.data_home,
+                crate::diagnostics_rpc::PromptRecordInput {
+                    conversation_id: Some(params.conversation_id.clone()),
+                    stream_id: Some(stream_id.clone()),
+                    workspace_path: Some(workspace.to_owned()),
+                    provider: None,
+                    provider_id: Some(resolved.provider_id.clone()),
+                    model: None,
+                    mode: Some(mode_str.to_owned()),
+                    effort: Some(resolved.effort.clone()),
+                    baseline_reason: Some("manual_compact".to_owned()),
+                    context_epoch_id: None,
+                    rendered_text: None,
+                    section_refs: vec!["manual_compact".to_owned()],
+                    context_payload: None,
+                },
+            );
             let (before_tokens, after_tokens) =
                 read_compaction_token_counts(&store, &params.conversation_id);
             let _ = ctx
@@ -823,6 +1044,8 @@ pub async fn handle_compact(
             }))
         }
         Err(err) if err.0 == "native_compaction_no_user" => {
+            ctx.streams
+                .end_compaction(&params.conversation_id, Some(&stream_id));
             let _ = ctx
                 .peer
                 .notify(
@@ -837,6 +1060,8 @@ pub async fn handle_compact(
             Ok(json!({ "compacted": false }))
         }
         Err(err) => {
+            ctx.streams
+                .fail_compaction(&params.conversation_id, &stream_id, err.0, err.0, None);
             let _ = ctx
                 .peer
                 .notify(
@@ -1013,6 +1238,19 @@ pub(crate) struct RpcConversationOutput {
     pub(crate) streams: ClassicStreamRegistry,
 }
 
+impl RpcConversationOutput {
+    async fn notify_stream(&self, method: &str, mut payload: Value) -> std::io::Result<()> {
+        payload["conversationId"] = json!(self.conversation_id);
+        if let Some(id) = payload["streamId"]
+            .as_str()
+            .filter(|id| id.starts_with("worker-"))
+        {
+            payload["streamRevision"] = json!(self.streams.revision(id));
+        }
+        self.peer.notify(method, payload).await
+    }
+}
+
 impl ConversationOutput for RpcConversationOutput {
     fn publish<'a>(
         &'a mut self,
@@ -1027,32 +1265,36 @@ impl ConversationOutput for RpcConversationOutput {
             match event {
                 ConversationEvent::Started { .. } | ConversationEvent::AssistantText(_) => {}
                 ConversationEvent::ThinkingDelta(content) => {
-                    self.streams
-                        .append_thinking_delta(&stream_id, content, "reasoning");
-                    let _ = self
-                        .peer
-                        .notify(
-                            "chat:stream:thinking",
-                            json!({
-                                "streamId": stream_id,
-                                "content": content,
-                                "kind": "reasoning",
-                            }),
-                        )
-                        .await;
+                    if let Some((_rev, accepted)) =
+                        self.streams
+                            .append_thinking_delta(&stream_id, content, "reasoning")
+                    {
+                        let _ = self
+                            .notify_stream(
+                                "chat:stream:thinking",
+                                json!({
+                                    "streamId": stream_id,
+                                    "content": accepted,
+                                    "kind": "reasoning",
+                                }),
+                            )
+                            .await;
+                    }
                 }
                 ConversationEvent::AssistantDelta(content) => {
-                    self.streams.append_text_delta(&stream_id, content);
-                    let _ = self
-                        .peer
-                        .notify(
-                            "chat:stream:delta",
-                            json!({
-                                "streamId": stream_id,
-                                "content": content,
-                            }),
-                        )
-                        .await;
+                    if let Some((_rev, accepted)) =
+                        self.streams.append_text_delta(&stream_id, content)
+                    {
+                        let _ = self
+                            .notify_stream(
+                                "chat:stream:delta",
+                                json!({
+                                    "streamId": stream_id,
+                                    "content": accepted,
+                                }),
+                            )
+                            .await;
+                    }
                 }
                 ConversationEvent::ToolPrepared {
                     call_id,
@@ -1063,8 +1305,7 @@ impl ConversationOutput for RpcConversationOutput {
                         .streams
                         .record_tool_prepared(&stream_id, call_id, tool, tool, arguments);
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:tool-call",
                             json!({
                                 "streamId": stream_id,
@@ -1084,8 +1325,7 @@ impl ConversationOutput for RpcConversationOutput {
                 } => {
                     self.streams.clear_permission_waiter(&stream_id, call_id);
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:permission-settled",
                             json!({
                                 "streamId": stream_id,
@@ -1120,52 +1360,13 @@ impl ConversationOutput for RpcConversationOutput {
                     if let Some(ev) = evidence_ref {
                         payload["evidenceRefs"] = json!([ev]);
                     }
-                    let _ = self.peer.notify("chat:stream:tool-result", payload).await;
-
-                    if let Some(capability_id) = result["capabilityId"].as_str()
-                        && matches!(
-                            capability_id,
-                            "local.goal.create_plan" | "local.goal.update_task"
-                        )
-                        && result["status"] == "success"
-                    {
-                        let output = &result["output"];
-                        let plan_id = output["planId"]
-                            .as_str()
-                            .or_else(|| output["plan"]["planId"].as_str())
-                            .filter(|s| !s.is_empty());
-                        if let Some(plan_id) = plan_id {
-                            let workflow_kind = output["workflowKind"]
-                                .as_str()
-                                .or_else(|| output["plan"]["workflowKind"].as_str());
-                            let change_kind = if capability_id == "local.goal.create_plan"
-                                && workflow_kind == Some("goal_self_driven")
-                            {
-                                "goal-accepted"
-                            } else {
-                                "persist"
-                            };
-                            let _ = self
-                                .peer
-                                .notify(
-                                    "goalPlans:changed",
-                                    json!({
-                                        "reason": "persist",
-                                        "planId": plan_id,
-                                        "conversationId": self.conversation_id,
-                                        "changeKind": change_kind,
-                                    }),
-                                )
-                                .await;
-                        }
-                    }
+                    let _ = self.notify_stream("chat:stream:tool-result", payload).await;
                 }
                 ConversationEvent::Usage(snapshot) => {
                     let usage_json = format_usage_snapshot(snapshot);
                     self.streams.record_usage(&stream_id, usage_json.clone());
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:usage",
                             json!({
                                 "streamId": stream_id,
@@ -1207,4 +1408,123 @@ fn format_tool_result_for_stream(result: &Value) -> String {
         "{truncated}… [truncated at {MAX_STREAM_TOOL_RESULT_CHARS} chars at {}ms]",
         now_epoch_ms()
     )
+}
+
+/// Delegated runs own their stream lifecycle. Started only supplies a conversation
+/// identity, so each continuation receives a fresh presentation stream.
+pub(crate) struct WorkerConversationOutput {
+    rpc: RpcConversationOutput,
+    cancel: CancellationToken,
+}
+
+impl WorkerConversationOutput {
+    pub(crate) fn new(
+        peer: RpcPeer,
+        streams: ClassicStreamRegistry,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            rpc: RpcConversationOutput {
+                peer,
+                streams,
+                stream_id: StreamIdRef::Fixed(String::new()),
+                conversation_id: String::new(),
+            },
+            cancel,
+        }
+    }
+
+    async fn active_changed(&self, id: &str) {
+        let mut snapshot = self.rpc.streams.list_active();
+        snapshot["streamId"] = json!(id);
+        snapshot["conversationId"] = json!(self.rpc.conversation_id);
+        let _ = self
+            .rpc
+            .peer
+            .notify("chat:stream:active-changed", snapshot)
+            .await;
+    }
+
+    pub(crate) async fn finish(&mut self, error: Option<&str>) {
+        let id = self.rpc.stream_id.current();
+        if id.is_empty() {
+            return;
+        }
+        let status = if self.cancel.is_cancelled() || error == Some("CANCELLED") {
+            "aborted"
+        } else if error.is_some() {
+            "error"
+        } else {
+            "done"
+        };
+        self.rpc
+            .streams
+            .finish_stream(&id, status, status != "done", None, None);
+        self.rpc.stream_id = StreamIdRef::Fixed(String::new());
+        let _ = self
+            .rpc
+            .notify_stream(
+                &format!("chat:stream:{status}"),
+                json!({"streamId":id,"error":error}),
+            )
+            .await;
+        self.active_changed(&id).await;
+    }
+}
+
+impl Drop for WorkerConversationOutput {
+    fn drop(&mut self) {
+        let id = self.rpc.stream_id.current();
+        if !id.is_empty() {
+            self.rpc
+                .streams
+                .finish_stream(&id, "aborted", true, None, None);
+        }
+    }
+}
+
+impl ConversationOutput for WorkerConversationOutput {
+    fn publish<'a>(
+        &'a mut self,
+        event: ConversationEvent<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), peer_runtime::capability::CapabilityError>> + 'a>>
+    {
+        Box::pin(async move {
+            if let ConversationEvent::Started { conversation_id } = event {
+                self.finish(None).await;
+                let id = format!("worker-{}", uuid::Uuid::new_v4());
+                self.rpc
+                    .streams
+                    .register_stream(&id, conversation_id, &id, self.cancel.clone())
+                    .map_err(peer_runtime::capability::CapabilityError)?;
+                self.rpc.stream_id = StreamIdRef::Fixed(id.clone());
+                self.rpc.conversation_id = conversation_id.to_owned();
+                self.active_changed(&id).await;
+                return Ok(());
+            }
+            self.rpc.publish(event).await
+        })
+    }
+
+    fn model_retry<'a>(
+        &'a mut self,
+        _notice: peer_runtime::model::ModelRetryNotice,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, peer_runtime::capability::CapabilityError>> + 'a>>
+    {
+        Box::pin(async move {
+            let id = self.rpc.stream_id.current();
+            if id.is_empty() {
+                return Ok(false);
+            }
+            self.rpc.streams.reset_preview(&id);
+            let _ = self
+                .rpc
+                .notify_stream(
+                    "chat:stream:delta",
+                    json!({"streamId":id,"content":"","resetPreview":true}),
+                )
+                .await;
+            Ok(true)
+        })
+    }
 }

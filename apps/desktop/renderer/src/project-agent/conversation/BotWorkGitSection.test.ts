@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import type { BotGitRepository } from '@peer-agent/protocol';
 import type { WorkPanelGitStatus } from '../gitStatusTypes';
+import * as matterDisplayState from '../state/matterDisplayState.ts';
 import * as workPanelState from '../state/botWorkPanelState.ts';
 import { indexBotWork } from '../state/botWorkState.ts';
 import { readDrawerSession } from '../state/drawerState.ts';
@@ -103,10 +104,15 @@ test('multiple repositories use the compact disclosure and refresh independently
 
 test('work panel has two direct workbench entrances and opens history inline on demand', () => {
   const { BotWorkPanel } = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
-    react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
+    '../state/useBotProjection': { useProjection: () => undefined },
+    './ProjectionSurfaces': {},
+    './QuietEventRow': { QuietContext: { Provider: 'provider' } },
+    './QuietInspectorView': { QuietInspectorView: 'inspector', useQuietInspector: () => ({}) },
+    react: { useContext: () => null, useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
       useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] },
     'react-dom': { createPortal: (node: unknown) => node }, '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
-    '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': { WorkHistory: 'archive' },
+    '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': { MatterWorkList: () => null, WorkHistory: 'archive' },
+    '../matter/collaboration': { matterQuickCancelRequest: () => ({}) },
     '../matter/MatterLedgerControls': { MatterLedgerControls: 'ledger' },
     '../matter/matterState': { useMatterList: () => ({ value: null }) }, './ArchivedWorkActions': {},
     '../../ui/resources/useResourceState': { useResourceRead: () => ({ value: null, error: null }) },
@@ -115,8 +121,11 @@ test('work panel has two direct workbench entrances and opens history inline on 
       displayShortcut: (value: string) => value },
     '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop }, '../../app/state/visualMotion': {},
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null },
+    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null, useResourceWorkspaceOwner: () => null },
+    '../state/matterDisplayState': matterDisplayState,
     '../state/botWorkPanelState': workPanelState, '../styles/bot-work-panel.css': {},
+    '../../chat/components/markdown/inlineCanvasRelay': { closeInlineCanvasRelay: noop, useInlineCanvasRelay: () => null },
+    '../../chat/components/markdown/RichMediaBlocks': { InlineCanvasPopout: () => null },
   });
   const shortcuts: string[] = [];
   const all = elements(BotWorkPanel({
@@ -141,6 +150,7 @@ test('zero matters show an honest empty state above a closed 178-record archive'
     '../conversation/BotWorkSessionRow': { BotWorkSessionRow: ({ row }: { row: { sessionId: string } }) =>
       jsxRuntime.jsx('button', { 'data-session-id': row.sessionId }) },
     '../state/botWorkPanelState': workPanelState,
+    '../state/useBotProjection': { useProjection: () => undefined },
   });
   const history = workPanelState.workPanelGroups(null, indexBotWork(
     Array.from({ length: 178 }, (_, index) => readDrawerSession({ sessionId: `old-${index}`, title: 'Old task', status: 'failed' })!), true));

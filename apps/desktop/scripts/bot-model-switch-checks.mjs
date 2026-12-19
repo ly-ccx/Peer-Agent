@@ -14,9 +14,23 @@ export async function openModelProvider({ page, picker, model }) {
 }
 
 export async function chooseModelInPanel({ page, picker, model, close = true }) {
+  const unifiedTrigger = await picker.evaluate(node => node.classList.contains('unified-runtime-trigger'));
+  if (unifiedTrigger) {
+    if (await picker.getAttribute('aria-expanded') !== 'true') await picker.click();
+    const unified = page.locator('.unified-runtime-pop[data-surface-state="open"]');
+    await unified.waitFor();
+    const label = model?.label || '跟随全局';
+    await unified.getByRole('option', { name: label, exact: true }).click();
+    if (close) {
+      await page.keyboard.press('Escape');
+      await unified.waitFor({ state: 'hidden' });
+    }
+    return unified.locator('.model-selection-panel');
+  }
   const panel = await openModelProvider({ page, picker, model });
   await panel.locator('.model-selection-model').filter({ has: page.getByText(model?.label || '跟随全局', { exact: true }) }).click();
   if (close) { await page.keyboard.press('Escape'); await panel.waitFor({ state: 'detached' }); }
+  return panel;
 }
 
 /** Real menu events and committed DOM, measured inside the disposable renderer. */

@@ -307,40 +307,7 @@ impl PolicyGate {
             return Err(ProjectError::code("invalid_memory_scope"));
         }
         self.lock.check(&self.directory)?;
-        let settings = Document::read(&self.root, "settings.json");
-        let profile = Document::read(&self.root, &profile_name(workspace));
-        let status = memory_root_status(&self.root);
-        let global = settings_switches(&settings);
-        let project = project_switch(&profile, workspace);
-        let mut policy = combine(
-            workspace,
-            settings.revision,
-            profile.revision,
-            global,
-            project,
-            status,
-        );
-
-        let file = checked_path(&self.root, "project-runtime/memory-policy/generations.json")?;
-        let mut generations: Generations = read_small(&file, LIMIT)?
-            .map(|bytes| serde_json::from_slice(&bytes))
-            .transpose()
-            .map_err(|_| ProjectError::code("memory_policy_unavailable"))?
-            .unwrap_or_default();
-        let before = generations.epoch;
-        // Full content revisions detect outside edits and invalidate receipts as well as tokens.
-        let global_fingerprint = policy.settings_revision.clone();
-        let project_fingerprint = format!("{}:{}", policy.profile_revision, status.code());
-        let at_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let settings = &mut generations.settings;
-        observe(settings, &mut generations.epoch, global_fingerprint, at_ms);
-        let project = generations
-            .workspaces
-            .entry(workspace.to_owned())
-            .or_default();
-        observe(project, &mut generations.epoch, project_fingerprint, at_ms);
-        policy.policy_epoch = settings.epoch.max(project.epoch);
-        policy.collection_since_ms = settings.changed_at_ms.max(project.changed_at_ms);
+        let (policy, generations, before, file) = Self::snapshot(&self.root, workspace)?;
         if generations.epoch != before {
             if self.permit.mode == Mode::Read {
                 return Ok(None);
@@ -355,6 +322,46 @@ impl PolicyGate {
                 .map_err(|_| ProjectError::code("memory_policy_unavailable"))?;
         }
         Ok(Some(policy))
+    }
+
+    /// Advisory only. Never persist policy observations or authorize work here.
+    pub(crate) fn preview(
+        root: &Path,
+        workspace: &str,
+    ) -> Result<EffectiveMemoryPolicy, ProjectError> {
+        if !valid_scope(workspace) {
+            return Err(ProjectError::code("invalid_memory_scope"));
+        }
+        Ok(Self::snapshot(root, workspace)?.0)
+    }
+
+    fn snapshot(
+        root: &Path,
+        workspace: &str,
+    ) -> Result<(EffectiveMemoryPolicy, Generations, u64, PathBuf), ProjectError> {
+        let mut policy = inspect_memory_policy(root, workspace);
+        let file = checked_path(root, "project-runtime/memory-policy/generations.json")?;
+        let mut generations: Generations = read_small(&file, LIMIT)?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(|_| ProjectError::code("memory_policy_unavailable"))?
+            .unwrap_or_default();
+        let before = generations.epoch;
+        // Full content revisions detect outside edits and invalidate receipts as well as tokens.
+        let global_fingerprint = policy.settings_revision.clone();
+        let project_fingerprint =
+            format!("{}:{}", policy.profile_revision, policy.root_status.status);
+        let at_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let settings = &mut generations.settings;
+        observe(settings, &mut generations.epoch, global_fingerprint, at_ms);
+        let project = generations
+            .workspaces
+            .entry(workspace.to_owned())
+            .or_default();
+        observe(project, &mut generations.epoch, project_fingerprint, at_ms);
+        policy.policy_epoch = settings.epoch.max(project.epoch);
+        policy.collection_since_ms = settings.changed_at_ms.max(project.changed_at_ms);
+        Ok((policy, generations, before, file))
     }
 
     /// The caller keeps this gate through a synchronous effect or transport initiation.

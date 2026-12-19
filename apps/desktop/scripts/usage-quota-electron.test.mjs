@@ -18,7 +18,7 @@ function installUsageFixture() {
   const holdTimeout = view === 'quota-timeout';
   const observedAt = new Date().toISOString();
   const reset = minutes => String(Math.floor(Date.now() / 1000 + minutes * 60));
-  const fixture = { calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
+  const fixture = { workspaceReads: 0, calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
   window.usageFixture = fixture;
   const clock = Date.now.bind(Date);
   let offset = 0;
@@ -42,7 +42,11 @@ function installUsageFixture() {
     id, groupId: id, provider: id, channelId: id, name, model: id, enabled: true, apiKeyConfigured: true,
     accountUsageRevision: `renderer-${id}`, authMethod,
   });
-  const providers = quota9 ? [
+  // The no-budget view needs a successful account read with no active
+  // quota. An OAuth provider without observed windows is a failed read.
+  const providers = noBudget ? [
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: false } },
+  ] : quota9 ? [
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('GLM Coding Plan', 'glm-coding-plan-cn', 'api_key'),
     provider('OpenCode Go', 'opencode-go', 'api_key'),
@@ -52,7 +56,7 @@ function installUsageFixture() {
     provider('Grok', 'grok', 'oauth_grok'),
   ] : [
     provider('Codex', 'codex', 'oauth_chatgpt'), provider('Claude Code', 'claude-code', 'api_key'),
-    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: !noBudget } },
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: true } },
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('Test channel', 'empty', 'api_key'),
     { ...provider('DeepSeek', 'deepseek', 'api_key'), id: 'deepseek::second-model' },
@@ -140,6 +144,9 @@ function installUsageFixture() {
     workspaceId, profile: { workspaceId, displayName, kind, avatar: { kind: 'generated', shape, color, variant: 0, neck: 'none' } },
     state: { running: 0, needsYou: 0, unread: 0 }, activeSessions: [], preview, lastActiveAt: observedAt,
   }));
+  // contextBridge exposes stable methods. A fresh subscribe function on
+  // every property read would re-run useWorkspaceRead after each response.
+  const subscribe = () => () => {};
   window.peerAgent = new Proxy({
     initialSettings: settings,
     getBootstrap: async () => ({
@@ -154,7 +161,10 @@ function installUsageFixture() {
     projectAgentList: async () => ({ ok: true, items: bots }),
     projectAgentGlobalPreferencesGet: async () => ({ ok: true, visible: true, pinned: true, revision: 'fixture' }),
     projectAgentEnsureGlobal: async () => ({ ok: true }),
-    projectAgentWorkspaceRequest: async () => ({ ok: true, items: [], states: [] }),
+    projectAgentWorkspaceRequest: async () => {
+      fixture.workspaceReads++;
+      return { ok: true, items: [], states: [], snapshots: [] };
+    },
     projectAgentBotTeamsGet: async () => ({ ok: true, teams: [] }),
     updaterGetStatus: async () => ({
       currentVersion: '0.1.0-rc.52', availableVersion: '0.1.0-rc.53', channel: 'beta', preference: 'auto', enabled: true,
@@ -199,8 +209,8 @@ function installUsageFixture() {
   }, {
     get(target, key) {
       if (Reflect.has(target, key)) return Reflect.get(target, key);
-      if (['resourceEdits', 'resourcePresentation', 'interactiveResults'].includes(key)) return undefined;
-      if (typeof key === 'string' && key.startsWith('on')) return () => () => {};
+      if (['botBus', 'resourceEdits', 'resourcePresentation', 'interactiveResults'].includes(key)) return undefined;
+      if (typeof key === 'string' && key.startsWith('on')) return subscribe;
       return async () => ({ ok: false, items: [], conversations: [], workspaces: [] });
     },
   });
@@ -229,7 +239,6 @@ function modalMetrics() {
   const border = el => [...['Top', 'Right', 'Bottom', 'Left']].map(side => parseFloat(getComputedStyle(el)[`border${side}Width`]));
   const grid = modal.querySelector('.usage-quota-grid');
   const chart = modal.querySelector('.usage-quota-bars');
-  const ring = modal.querySelector('.usage-quota-ring svg');
   const g = el => getComputedStyle(el);
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 1;
@@ -262,7 +271,7 @@ function modalMetrics() {
     && el.getClientRects().length && g(el).visibility === 'visible'
     && [...el.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim()))
     .map(el => ({ text: el.textContent.trim().slice(0, 55), ratio: contrast(el) }));
-  const segment = chart.querySelector('.usage-quota-day span');
+  const segment = chart?.querySelector('.usage-quota-day span');
   const probe = document.createElement('div');
   probe.style.cssText = 'position:absolute;border-radius:var(--ui-radius-modal)';
   modal.append(probe);
@@ -274,15 +283,14 @@ function modalMetrics() {
     paper: g(modal).backgroundColor,
     rail: modal.querySelector('.usage-quota-nav').getBoundingClientRect().width,
     bodyOverflow: body.scrollHeight - body.clientHeight,
-    plotHeight: chart.getBoundingClientRect().height,
-    rows: modal.querySelectorAll('.usage-quota-item').length,
-    gridColumns: g(grid).gridTemplateColumns,
-    ring: ring && { width: ring.getBoundingClientRect().width, height: ring.getBoundingClientRect().height },
+    plotHeight: chart?.getBoundingClientRect().height ?? 0,
+    rows: modal.querySelectorAll('.quota-channel-card').length,
+    gridColumns: grid ? g(grid).gridTemplateColumns : '',
     bars: modal.querySelectorAll('.usage-quota-day').length,
     xTicks: modal.querySelectorAll('.usage-quota-x-axis span').length,
     gridLines: modal.querySelectorAll('.usage-quota-grid-lines i').length,
     segmentRadius: segment && g(segment).borderRadius,
-    stackGap: g(segment?.parentElement ?? chart).gap,
+    stackGap: segment?.parentElement ? g(segment.parentElement).gap : '',
     titleOutline: g(modal.querySelector('[data-overlay-autofocus]')).outlineStyle,
     minContrast: Math.min(...textContrast.map(item => item.ratio)),
     lowContrast: textContrast.filter(item => item.ratio < 4.5),
@@ -296,7 +304,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   process.env.PEER_ELECTRON_SHOW_WINDOW = '0';
   process.env.CI = 'false';
   const { page, open } = await openCraftFixture(
-    t, "import './renderer/src/main.tsx';", installUsageFixture, { width: 1280, height: 800 },
+    t, "import './renderer/src/main.tsx';", installUsageFixture, { width: 1280, height: 800, focusable: false },
   );
   await page.setViewportSize({ width: 1280, height: 800 });
   const output = process.env.PEER_CRAFT_SCREENSHOTS;
@@ -341,13 +349,16 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     await modal.waitFor();
     await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   }
-  async function saveModal(name, expectedRows) {
+  async function saveModal(name, expectedRows, columns = 2, bars = 30) {
     const dimensions = await page.evaluate(modalMetrics);
     metrics[name] = dimensions;
     assert.equal(dimensions.rect.width, 824);
-    assert.ok(dimensions.rect.height >= 516 && dimensions.rect.height <= 580, JSON.stringify(dimensions));
-    assert.equal(dimensions.rect.x + dimensions.rect.width / 2, dimensions.viewport.width / 2);
-    assert.equal(dimensions.rect.y + dimensions.rect.height / 2, dimensions.viewport.height / 2);
+    assert.ok(dimensions.rect.height >= 516 && dimensions.rect.height <= 760, JSON.stringify(dimensions));
+    // Grid centering lands on a device pixel. A fractional modal height can sit
+    // a fraction of a CSS pixel off the mathematical center.
+    const centerDelta = (start, size, space) => Math.abs(start + size / 2 - space / 2);
+    assert.ok(centerDelta(dimensions.rect.x, dimensions.rect.width, dimensions.viewport.width) < 0.5, JSON.stringify(dimensions.rect));
+    assert.ok(centerDelta(dimensions.rect.y, dimensions.rect.height, dimensions.viewport.height) < 0.5, JSON.stringify(dimensions.rect));
     assert.deepEqual(dimensions.shellBorder, [1, 1, 1, 1]);
     assert.equal(dimensions.rail, 218);
     assert.equal(dimensions.radius, dimensions.modalRadiusToken);
@@ -355,12 +366,13 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     assert.equal(dimensions.bodyOverflow, 0);
     assert.deepEqual(dimensions.lowContrast, []);
     assert.equal(dimensions.debugOccurrences, 0);
-    assert.equal(dimensions.bars, 30);
-    assert.equal(dimensions.xTicks, 3);
-    assert.equal(dimensions.gridLines, 3);
-    assert.equal(dimensions.gridColumns.split(' ').length, 2);
+    assert.equal(dimensions.bars, bars);
+    if (bars > 0) {
+      assert.equal(dimensions.xTicks, 3);
+      assert.equal(dimensions.gridLines, 3);
+    }
+    assert.equal(dimensions.gridColumns.split(' ').length, columns);
     assert.equal(dimensions.titleOutline, 'none');
-    assert.deepEqual(dimensions.ring, { width: 44, height: 44 });
     if (dimensions.segmentRadius) {
       assert.equal(dimensions.segmentRadius, '2.5px');
       assert.equal(dimensions.stackGap, '1.5px');
@@ -378,25 +390,27 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     await show();
     const rail = modal.locator('.usage-quota-total');
     assert.match(await rail.innerText(), /\$.*\n\+ ¥.*订阅参考 ≈ \$/);
-    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).getByText('70%', { exact: true }).waitFor();
+    await modal.locator('.quota-channel-card').filter({ hasText: 'DeepSeek' }).locator('.quota-channel-metric strong').getByText('¥186.20', { exact: true }).waitFor();
     await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }).getByText('82%', { exact: true }).waitFor();
+    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Claude Code' }).getByText('78%', { exact: true }).waitFor();
     await click(modal.getByRole('button', { name: 'Tokens', exact: true }));
-    await saveModal(`quota-modal-overview-${theme}.png`, 7);
+    await modal.getByText('缓存命中 76%').waitFor();
+    await saveModal(`quota-modal-overview-${theme}.png`, 4);
     if (theme === 'light') {
-      await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }));
+      await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'OpenRouter' }));
       await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
-      await modal.getByText('Peer 内置引擎 · 渠道预算与余额').waitFor();
-      await modal.locator('.usage-quota-item').filter({ hasText: 'Prompt 缓存命中率' }).getByText('76%', { exact: true }).waitFor();
+      await modal.getByRole('button', { name: '返回总览' }).waitFor();
+      await modal.getByText('该渠道暂无独立费用流水').waitFor();
       await modal.getByText('余 $35.18 / $50.00').waitFor();
-      await modal.locator('.usage-quota-item').getByText('¥186.20', { exact: true }).waitFor();
-      await saveModal('quota-modal-peer-light.png', 3);
+      await saveModal('quota-modal-peer-light.png', 1, 1, 0);
     } else {
       await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
       await click(modal.getByRole('button', { name: '费用', exact: true }));
       await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
-      await modal.getByText('Codex CLI · 官方订阅窗口与活动').waitFor();
+      await modal.getByRole('button', { name: '返回总览' }).waitFor();
+      await modal.locator('.quota-channel-card').filter({ hasText: 'Codex' }).locator('.quota-channel-metric strong').getByText('82%', { exact: true }).waitFor();
       await modal.locator('.usage-quota-cost-stack span').first().waitFor();
-      await saveModal('quota-modal-codex-dark.png', 3);
+      await saveModal('quota-modal-codex-dark.png', 1, 1);
     }
   }
   await ready('alert', 'light');
@@ -488,9 +502,9 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await page.waitForFunction(() => window.usageFixture.activeChannels === 4);
   await page.evaluate(() => window.usageFixture.rotateCodex());
   await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
-  assert.equal(await modal.locator('.usage-quota-item').filter({ hasText: 'Codex' }).count(), 0);
-  assert.equal(await modal.locator('.usage-quota-item').filter({ hasText: 'Claude Code' }).count(), 2);
-  metrics.changedAccount = { staleCodexWindows: 0, currentClaudeWindows: 2 };
+  assert.equal(await modal.locator('.quota-channel-card').filter({ hasText: 'Codex' }).count(), 0);
+  assert.equal(await modal.locator('.quota-channel-card').filter({ hasText: 'Claude Code' }).count(), 1);
+  metrics.changedAccount = { staleCodexWindows: 0, currentClaudeWindows: 1 };
   await page.evaluate(() => { window.usageFixture.failNextGlobal = true; });
   const refresh = modal.getByRole('button', { name: '刷新配额' });
   await refresh.focus();
@@ -511,8 +525,8 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
   await modal.getByText('尚未开启 Codex 本机日志读取').waitFor();
   await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
-  assert.equal(await modal.locator('.usage-quota-ring').filter({ hasText: '—' }).count(), 2);
-  assert.equal(await modal.locator('.usage-quota-ring-arc').count(), 0);
+  assert.equal(await modal.locator('.usage-quota-ring').count(), 0);
+  assert.equal(await modal.locator('.quota-channel-card').filter({ hasText: 'Codex' }).count(), 0);
   await click(modal.getByRole('button', { name: '开启本机统计' }));
   await modal.getByText('尚未开启 Codex 本机日志读取').waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(() => localStorage.getItem('peer.usage.local-logs')), '["codex"]');
@@ -532,12 +546,16 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
 
   await ready('no-budget', 'light');
   await show();
-  await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }));
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  assert.equal(await modal.locator('.usage-quota-errors').count(), 0);
+  assert.equal(await modal.locator('.quota-channel-card').count(), 0);
+  await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer Core' }));
   await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   const setup = modal.getByRole('button', { name: '设置月度预算' });
   await setup.waitFor();
-  await modal.locator('.usage-quota-item').filter({ hasText: 'Prompt 缓存命中率' }).getByText('76%', { exact: true }).waitFor();
-  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).locator('.usage-quota-nav-value').count(), 0);
+  await modal.getByText('Prompt 缓存命中率').waitFor();
+  await modal.getByText('76%', { exact: true }).waitFor();
+  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer Core' }).locator('.usage-quota-nav-value').count(), 0);
   await click(setup);
   await modal.waitFor({ state: 'detached' });
   await click(page.getByRole('button', { name: '数据源', exact: true }));
@@ -547,20 +565,38 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   for (const [theme, name] of [['dark', 'obsidian'], ['light', 'paper']]) {
     await ready('quota-nine', theme);
     await show();
-    assert.equal(await modal.locator('.usage-quota-grid [data-tone]').count(), 9);
-    const go = modal.locator('.usage-quota-item-title').filter({ hasText: 'OpenCode Go' });
-    assert.deepEqual(await go.allTextContents(), ['OpenCode Go · 5h 窗口', 'OpenCode Go · 每周窗口', 'OpenCode Go · 每月窗口']);
-    await modal.locator('.usage-quota-grid-wrap[data-more]').waitFor();
+    assert.equal(await modal.locator('.quota-channel-card').count(), 5);
+    const go = modal.locator('.quota-channel-card').filter({ hasText: 'OpenCode Go' });
+    assert.equal(await go.count(), 1);
+    await go.getByText('5h 窗口', { exact: true }).waitFor();
+    await go.getByText('每周窗口', { exact: true }).waitFor();
+    await go.getByText('每月窗口', { exact: true }).waitFor();
+    assert.equal(await modal.locator('.usage-quota-scroll-hint').count(), 0);
     assert.equal(await modal.locator('.usage-quota-errors').count(), 0);
     metrics[`${name}9cards`] = await page.evaluate(modalMetrics);
     const scroll = await modal.locator('.usage-quota-grid').evaluate(el => ({
       viewport: el.clientHeight, height: el.scrollHeight, overflow: getComputedStyle(el).overflowY,
     }));
-    assert.equal(scroll.viewport, 222);
-    assert.ok(scroll.height > scroll.viewport);
-    assert.equal(scroll.overflow, 'auto');
+    assert.ok(scroll.height - scroll.viewport <= 1, JSON.stringify(scroll));
+    assert.equal(scroll.overflow, 'visible');
     metrics[`${name}Scroll`] = scroll;
     await capture(`${name}-quota-with-opencode-9cards.png`);
+    // Seven channels plus one global snapshot. Switching the selected
+    // channel is a projection of the current read, never a new load.
+    const groups = await page.evaluate(() => window.usageFixture.calls.map(call => call.filters?.groupId ?? 'global'));
+    assert.equal(groups.length, 8);
+    assert.equal(new Set(groups).size, 8);
+    const directoryReads = await page.evaluate(() => window.usageFixture.workspaceReads);
+    assert.ok(directoryReads > 0 && directoryReads < 10);
+    await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'OpenCode Go' }));
+    await modal.locator('.quota-channel-card').filter({ hasText: 'OpenCode Go' }).waitFor();
+    await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
+    await modal.locator('.quota-channel-card').filter({ hasText: 'Codex' }).waitFor();
+    await click(close);
+    await modal.waitFor({ state: 'detached' });
+    await page.waitForTimeout(250);
+    assert.equal((await page.evaluate(readIdle)).requests, groups.length);
+    assert.equal(await page.evaluate(() => window.usageFixture.workspaceReads), directoryReads);
   }
 
   await ready('quota-loading', 'dark');
@@ -568,13 +604,14 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await modal.getByText('正在读取近 30 天用量…').waitFor();
   assert.equal(await modal.getByText('暂无输入用量').count(), 0);
   assert.equal(await modal.getByText('此周期暂无活动').count(), 0);
-  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'API 余额服务商' }).count(), 1);
+  assert.equal(await modal.locator('.quota-channel-card').count(), 0);
+  await modal.getByText('正在读取配额…').waitFor();
   await capture('obsidian-quota-loading-honest.png');
   await page.evaluate(() => (window.usageFixture.releaseLoading ?? []).forEach(resolve => resolve()));
 
   await ready('quota-timeout', 'dark');
   await click(trigger);
-  await modal.getByText('OpenCode Go · 每月窗口', { exact: true }).waitFor();
+  await modal.locator('.quota-channel-card').filter({ hasText: 'OpenCode Go' }).getByText('每月窗口', { exact: true }).waitFor();
   assert.equal(await modal.locator('.usage-quota-refresh').getAttribute('aria-disabled'), 'true');
   await click(modal.getByText('1 个渠道暂不可用（查看详情）'));
   const failures = modal.locator('.usage-quota-errors');

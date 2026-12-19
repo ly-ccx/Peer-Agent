@@ -151,12 +151,26 @@ export function createEditorLaunchService({
     return found;
   }
 
+  const DETECT_TTL_MS = 60_000;
+  let cachedDetected = null;
+  let cachedDetectedExpiresAt = 0;
+  let cachedWithIcons = null;
+  let cachedWithIconsExpiresAt = 0;
+  let inflightWithIcons = null;
+
   return Object.freeze({
     /** 本机已安装的候选编辑器；顺序即候选表顺序（稳定，便于 UI 展示）。 */
     detect() {
-      if (platform === 'darwin') return Object.freeze(detectMac());
-      if (platform === 'win32') return Object.freeze(detectWindows());
-      return Object.freeze([]);
+      const now = Date.now();
+      if (cachedDetected && now < cachedDetectedExpiresAt) return cachedDetected;
+      const result = platform === 'darwin'
+        ? Object.freeze(detectMac())
+        : platform === 'win32'
+          ? Object.freeze(detectWindows())
+          : Object.freeze([]);
+      cachedDetected = result;
+      cachedDetectedExpiresAt = now + DETECT_TTL_MS;
+      return result;
     },
 
     /**
@@ -164,27 +178,38 @@ export function createEditorLaunchService({
      * 图标读失败时 iconDataUrl 为 null，UI 不得再用字母/符号冒充。
      */
     async detectWithIcons() {
-      const editors = this.detect();
-      return Object.freeze(
-        await Promise.all(
-          editors.map(async (editor) => {
-            // Prefer the .app CFBundleIconFile icns. getFileIcon(.app) often returns empty.
-            const iconPath =
-              (editor.appPath && resolveIconPath(editor.appPath)) ||
-              editor.appPath ||
-              editor.exePath;
-            let iconDataUrl = null;
-            if (iconPath) {
-              try {
-                iconDataUrl = (await iconOf(iconPath)) || null;
-              } catch {
-                iconDataUrl = null;
+      const now = Date.now();
+      if (cachedWithIcons && now < cachedWithIconsExpiresAt) return cachedWithIcons;
+      if (inflightWithIcons) return inflightWithIcons;
+      inflightWithIcons = (async () => {
+        const editors = this.detect();
+        const result = Object.freeze(
+          await Promise.all(
+            editors.map(async (editor) => {
+              // Prefer the .app CFBundleIconFile icns. getFileIcon(.app) often returns empty.
+              const iconPath =
+                (editor.appPath && resolveIconPath(editor.appPath)) ||
+                editor.appPath ||
+                editor.exePath;
+              let iconDataUrl = null;
+              if (iconPath) {
+                try {
+                  iconDataUrl = (await iconOf(iconPath)) || null;
+                } catch {
+                  iconDataUrl = null;
+                }
               }
-            }
-            return Object.freeze({ ...editor, iconDataUrl });
-          }),
-        ),
-      );
+              return Object.freeze({ ...editor, iconDataUrl });
+            }),
+          ),
+        );
+        cachedWithIcons = result;
+        cachedWithIconsExpiresAt = Date.now() + DETECT_TTL_MS;
+        return result;
+      })().finally(() => {
+        inflightWithIcons = null;
+      });
+      return inflightWithIcons;
     },
 
     /** 该 editorId 是否在本机可用。 */

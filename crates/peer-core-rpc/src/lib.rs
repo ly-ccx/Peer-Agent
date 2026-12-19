@@ -17,11 +17,23 @@ mod classic_streams;
 mod classic_usage;
 pub mod client;
 mod computer_use_rpc;
+mod control;
 pub mod daemon;
+mod diagnostics_rpc;
 mod external_provider;
+mod fs_rpc;
 mod group_chat;
+mod input_prediction_rpc;
+mod interactive_rpc;
+mod llm_coordinator;
+pub mod local_client;
+mod mcp_coordinator;
+mod model_routing_rpc;
+mod notifications_rpc;
+mod obligation_log;
 mod pages;
 mod project;
+mod project_attachments_rpc;
 mod project_bot;
 mod project_bot_live;
 mod project_bot_ops;
@@ -31,13 +43,18 @@ mod project_io;
 mod project_matter;
 pub mod protocol;
 mod remote_access_rpc;
+mod resource_edit_rpc;
 mod routines;
 mod runtime_rpc;
 mod sandbox_rpc;
+mod selection_rpc;
 pub mod server;
+mod settings_rpc;
+mod task_overview_rpc;
 mod transport;
 mod vault;
 mod workspace;
+mod workspace_rpc;
 
 pub use classic::{ModelLoader, ResolvedTurnModel};
 pub use client::{DaemonClient, HostRequestHandler, RawDaemonConnection};
@@ -46,12 +63,17 @@ pub use daemon::{
     DaemonDescriptor, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
     daemon_descriptor_path, read_daemon_descriptor, resolve_daemon_endpoint, serve_daemon,
 };
+pub use local_client::{
+    ConnectionState, DefaultReverseHostHandler, FilteredEventReceiver, HostNotificationEvent,
+    LocalCoreClient, LocalCoreClientConfig, LocalCoreError, LocalCoreEvent, OAuthPromptEvent,
+    ReverseHostFuture, ReverseHostHandler, TransportMode,
+};
 pub use project_matter::request_local_project_matter;
 pub use protocol::{
-    CODE_UNAUTHORIZED, ClientInfo, CoreCapabilitiesSummary, DEFAULT_REVERSE_TIMEOUT,
-    DaemonStatusResult, ExternalCapabilityManifest, InitializeParams, InitializeResult,
-    MAX_EXTERNAL_CAPABILITIES, MAX_FRAME_BYTES, PROTOCOL_VERSION, PingParams, PingResult, RpcError,
-    ServerInfo, ShutdownResult,
+    BundleIdentity, CODE_UNAUTHORIZED, ClientInfo, CoreCapabilitiesSummary,
+    DEFAULT_REVERSE_TIMEOUT, DaemonStatusResult, ExternalCapabilityManifest, InitializeParams,
+    InitializeResult, MAX_EXTERNAL_CAPABILITIES, MAX_FRAME_BYTES, PROTOCOL_VERSION, PingParams,
+    PingResult, RpcError, ServerInfo, ShutdownResult,
 };
 pub use server::{
     CoreEngine, CoreServerConfig, DaemonRuntimeMeta, RpcPeer, serve_connection, serve_io,
@@ -91,6 +113,71 @@ mod tests {
                 return None;
             }
             Some(serde_json::from_str(&line).expect("parse response"))
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_rejects_offline_upgrade_and_holds_guard_through_drain() {
+        use peer_store::matter::v10::cutover::Cutover;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("project-runtime");
+        let config = || CoreServerConfig::new("test", home.path().to_owned());
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(server);
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(serve_io(read, write, config(), shutdown.clone()));
+        let (read, writer) = tokio::io::split(client);
+        let mut client = TestClient {
+            reader: BufReader::new(read),
+            writer,
+        };
+        client
+            .send(&json!({"jsonrpc":"2.0","id":1,"method":"core.ping","params":{}}))
+            .await;
+        assert_eq!(client.recv().await.unwrap()["id"], 1);
+        assert!(Cutover::acquire(&root).is_err());
+        drop(client);
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+        let _exclusive = Cutover::acquire(&root).unwrap();
+        assert!(
+            serve_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+                config(),
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_rejects_legacy_header_without_creating_sqlite_sidecars() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("project-runtime");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("matters.sqlite");
+        for version in 1i32..=9 {
+            let mut header = [0u8; 100];
+            header[..16].copy_from_slice(b"SQLite format 3\0");
+            header[60..64].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&path, header).unwrap();
+            let error = serve_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+                CoreServerConfig::new("test", home.path().to_owned()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            let result: Value = serde_json::from_str(&error.to_string()).unwrap();
+            assert_eq!(
+                result,
+                json!({"code":"offline_cutover_required","userVersion":version})
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), header);
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         }
     }
 
@@ -577,3 +664,4 @@ mod tests {
         server_handle.await.expect("join").expect("clean exit");
     }
 }
+pub mod vnext_projection;

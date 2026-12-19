@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "provenance": {
-    "reference": "Actual current createNodeFileProvider over isolated files, plus actual Node Intl locale observations. Not native/Host authorization acceptance."
+    "reference": "Historical createNodeFileProvider vectors and Node Intl observations. Native listings omit protected entries, including .git, even when present in the fixture."
   },
   "cases": [
     {
@@ -30,11 +30,6 @@
             "output": {
               "path": ".",
               "entries": [
-                {
-                  "name": ".git",
-                  "path": ".git",
-                  "type": "directory"
-                },
                 {
                   "name": "a.txt",
                   "path": "a.txt",

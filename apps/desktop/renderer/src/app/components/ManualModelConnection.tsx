@@ -199,7 +199,9 @@ export function ManualModelConnection({
             <PeerIcon name="close" size={16} />
           </button>
         </header>
-        <fieldset ref={region} className="llm-form llm-modal-body ui-form-fields" disabled={busy}>
+        {/* 滚动由这层 div 承担：Chromium 里 fieldset 设了 overflow 也不会滚动，表单长过面板时末尾字段够不到。 */}
+        <div className="llm-modal-body">
+        <fieldset ref={region} className="llm-form ui-form-fields llm-form-in-modal" disabled={busy}>
           {group ? (
             <p>
               {zh ? '服务商' : 'Provider'} · {group.name} · {zh ? '使用已保存的凭证' : 'Using saved credentials'}
@@ -305,6 +307,7 @@ export function ManualModelConnection({
                   setForm(next);
                 }}
                 selectedChannel={channel}
+                showCustomHeaders={!group}
               />
             </>
           )}
@@ -314,6 +317,7 @@ export function ManualModelConnection({
             </p>
           )}
         </fieldset>
+        </div>
         <footer className="llm-modal-footer">
           <button className="ui-button" disabled={busy} onClick={() => void submit(true)}>
             {zh ? '测试连接' : 'Test connection'}

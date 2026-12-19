@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { usePointerResize } from '../../app/hooks/usePointerResize';
 import { isImeKey } from '../../chat/state/compositionGuard';
-import { DRAWER_MAX_WIDTH, DRAWER_MIN_WIDTH, clampDrawerWidth } from '../state/drawerState';
+import { DRAWER_MAX_WIDTH, DRAWER_MIN_WIDTH, DRAWER_WIDTH, clampDrawerWidth } from '../state/drawerState';
 
 interface BotDrawerResizerProps {
   /** 当前落定宽度；undefined 表示用户从未拖过，用 CSS 默认值。 */
@@ -11,9 +11,6 @@ interface BotDrawerResizerProps {
   readonly onResize: (width: number) => void;
   readonly enabled?: boolean;
 }
-
-/** 与 .bot-drawer-dock 和 .bot-drawer-panel 的 --pa-drawer-width 默认值保持一致。 */
-const CSS_DEFAULT_WIDTH = 414;
 
 /**
  * 设置抽屉与中间会话区之间的拖拽分隔条。
@@ -33,7 +30,7 @@ export function BotDrawerResizer({ width, isZh, onResize, enabled = true }: BotD
   const gesture = usePointerResize();
   useEffect(() => { if (!enabled) gesture.cancel(); }, [enabled]);
 
-  const currentWidth = () => width ?? CSS_DEFAULT_WIDTH;
+  const currentWidth = () => width ?? DRAWER_WIDTH;
 
   /** dock 与本组件同为 frame 的子元素，从父元素里找 dock。 */
   const findDock = () =>
@@ -67,8 +64,8 @@ export function BotDrawerResizer({ width, isZh, onResize, enabled = true }: BotD
   };
 
   const onDoubleClick = () => {
-    applyWidth(CSS_DEFAULT_WIDTH);
-    onResize(CSS_DEFAULT_WIDTH);
+    applyWidth(DRAWER_WIDTH);
+    onResize(DRAWER_WIDTH);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {

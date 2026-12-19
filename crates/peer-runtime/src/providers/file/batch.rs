@@ -177,6 +177,9 @@ impl CapabilityProvider for BatchSearchProvider {
             return Err(HostError("tool_not_projected"));
         }
         let normalized = lanes(&args)?;
+        for lane in &normalized {
+            tool_security::check_target("local.file.search", &lane.args, workspace, _home, None)?;
+        }
         let concurrency = concurrency(&args);
         Ok(Box::new(Batch {
             args,

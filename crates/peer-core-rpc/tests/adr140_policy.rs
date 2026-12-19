@@ -5,7 +5,7 @@ mod project_model;
 
 use peer_core_rpc::{CoreServerConfig, PROTOCOL_VERSION, serve_io};
 use peer_project_agent::{
-    MemoryFilter, NativeProjectHost, RunTurnOptions, WriteMemoryRequest, create_snapshot,
+    MemoryFilter, NativeProjectHost, WriteMemoryRequest, create_snapshot,
     memory::policy::{CommitStatus, PolicyPatch, PolicyRevisions},
     now_iso, read_snapshots,
 };
@@ -34,12 +34,14 @@ impl Fixture {
         let workspace_path = root.path().join("work");
         fs::create_dir(&workspace_path).unwrap();
         fs::write(workspace_path.join("readme.md"), "Test workspace").unwrap();
+        fs::create_dir_all(root.path().join("home")).unwrap();
+        project_model::seed_injected_model(&root.path().join("home"));
         let host = NativeProjectHost::new(root.path().join("home"), "adr140", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(&workspace_path, Some("Fixture"))
             .unwrap();
         let workspace = entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         host.ensure_lease(&workspace).unwrap();
         for (scope, kind, text) in [
             ("project", "fact", CANARY),
@@ -77,22 +79,20 @@ impl Fixture {
         self.root.path().join("work")
     }
 
-    fn opts<'a>(
-        &'a self,
-        path: &'a Path,
-        inputs: &'a [peer_project_agent::ProjectInput],
-    ) -> RunTurnOptions<'a> {
-        RunTurnOptions {
-            workspace_id: &self.workspace,
-            workspace_path: path,
-            conversation_id: &self.conversation,
-            kind: if inputs.is_empty() { "wake" } else { "user" },
-            user_inputs: inputs,
-            wake_events: &[],
-            worker_model_selection: json!({}),
-            holds_lease: true,
-            manual_trial: true,
+    async fn drive(
+        &self,
+        host: &NativeProjectHost,
+        model: &peer_runtime::model::NativeModel,
+        wake: bool,
+    ) -> peer_project_agent::AgentTurnOutcome {
+        if wake {
+            host.inbox().append(&self.workspace,&[json!({"eventId":"policy-wake","kind":"report_available","workspaceId":self.workspace,"sessionId":"memory-policy-test"})]).unwrap();
         }
+        host.tick_foreground(&self.workspace, model, json!({}), &CancellationToken::new())
+            .await
+            .unwrap()
+            .last_turn
+            .unwrap()
     }
 
     fn patch(
@@ -240,15 +240,7 @@ async fn adr140_g02_six_surfaces_all_sixteen_combinations() {
 
         let server = start_mock_server(vec![Box::new(|_| sse_text("NO_REPLY"))]);
         let model = mock_model(&server.endpoint);
-        f.host
-            .runner()
-            .run_turn(
-                &f.opts(&f.project(), &[]),
-                &model,
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        f.drive(&f.host, &model, true).await;
         let requests = server.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "{mask}");
         let body = &requests[0];
@@ -602,16 +594,12 @@ async fn adr140_g02_inflight_curator_cannot_commit_and_blocked_sources_do_not_ba
             .record_task_events(&ws, &queued, &now_iso())
             .is_none()
     );
-    let response = start_mock_server(vec![Box::new(|_| sse_text("Reply to the user normally."))]);
-    new_host
-        .runner()
-        .run_turn(
-            &f.opts(&f.project(), &[blocked]),
-            &mock_model(&response.endpoint),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let response = start_mock_server(vec![
+        Box::new(|_| sse_text("Reply to the user normally.")),
+        Box::new(|_| sse_text("Blocked event wake acknowledged.")),
+    ]);
+    f.drive(&new_host, &mock_model(&response.endpoint), false)
+        .await;
     assert_eq!(
         new_host.memory_curator().episodes().user_input_count(&ws),
         0
@@ -661,37 +649,25 @@ async fn adr140_g02_old_tool_rejected_and_next_transport_omits_memory() {
         }),
         Box::new(|_| sse_text("The operation finished.")),
     ]);
-    let input = f
-        .host
+    f.host
         .submit_user_input(&f.workspace, "tool-turn", "Check project conventions", None)
         .unwrap();
-    let outcome = f
-        .host
-        .runner()
-        .run_turn(
-            &f.opts(&f.project(), &[input]),
-            &mock_model(&server.endpoint),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let outcome = f.drive(&f.host, &mock_model(&server.endpoint), false).await;
     assert_eq!(outcome.tool_calls, 1);
     let req = server.requests.lock().unwrap();
     assert_eq!(req.len(), 2);
     assert!(req[0].to_string().contains(CANARY));
     assert!(!req[1].to_string().contains(CANARY));
     assert!(!req[1].to_string().contains("memory_remember"));
-    let history = fs::read_to_string(
-        home.join("conversations")
-            .join(format!("{}.jsonl", f.conversation)),
-    )
-    .unwrap();
-    let mut turn = history
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|row| row["kind"] == "agent_turn")
-        .unwrap();
-    peer_project_agent::hydrate_agent_turn_record(&home, &f.workspace, &mut turn);
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let raw:String=db.query_row("SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=? AND record_json->>'kind'='agent_turn'",[&f.conversation],|r|r.get(0)).unwrap();
+    let turn: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        !home
+            .join("conversations")
+            .join(format!("{}.jsonl", f.conversation))
+            .exists()
+    );
     assert_eq!(
         turn["rounds"][0]["toolCalls"][0]["result"]["error"], "memory_disabled",
         "{turn}"
@@ -761,15 +737,7 @@ async fn adr140_g02_hot_close_after_preflight_before_first_physical_send() {
     let model = mock_model(&serve.endpoint)
         .with_grok_compatibility_fixture(&home)
         .unwrap();
-    f.host
-        .runner()
-        .run_turn(
-            &f.opts(&f.project(), &[]),
-            &model,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    f.drive(&f.host, &model, true).await;
     let req = serve.requests.lock().unwrap();
     assert_eq!(req.len(), 2);
     assert!(!req[1].to_string().contains(CANARY));
@@ -924,20 +892,10 @@ async fn adr140_g02_nonmemory_tools_keep_their_current_turn_results() {
             sse_text("Read the README.")
         }),
     ]);
-    let input = f
-        .host
+    f.host
         .submit_user_input(&f.workspace, "ordinary-tool", "Read the README.", None)
         .unwrap();
-    let result = f
-        .host
-        .runner()
-        .run_turn(
-            &f.opts(&f.project(), &[input]),
-            &mock_model(&server.endpoint),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let result = f.drive(&f.host, &mock_model(&server.endpoint), false).await;
     assert!(matches!(
         result.end,
         peer_project_agent::TurnEndKind::ReplyCommitted { .. }
@@ -964,25 +922,10 @@ async fn adr140_g02_memory_off_can_compact_user_history_without_replaying_memory
             None,
         )
         .unwrap();
-    f.host
-        .inputs()
-        .consume(&f.workspace, &f.conversation, f.host.conversations(), true)
-        .unwrap();
-    f.host
-        .inputs()
-        .mark_executed(&f.workspace, &["old".into()], &[], true)
-        .unwrap();
-    let at = now_iso();
-    f.host
-        .conversations()
-        .append_message_idempotent(
-            &f.conversation,
-            &json!({"id": "reply-old", "role": "assistant", "kind": "agent_reply",
-            "content": "Old assistant text using alloy-sentinel", "createdAt": at}),
-            &at,
-            None,
-        )
-        .unwrap();
+    let first = start_mock_server(vec![Box::new(|_| {
+        sse_text("Old assistant text using alloy-sentinel")
+    })]);
+    f.drive(&f.host, &mock_model(&first.endpoint), false).await;
     let server = start_http_mock_server(vec![
         Box::new(|_| {
             (
@@ -1006,20 +949,10 @@ async fn adr140_g02_memory_off_can_compact_user_history_without_replaying_memory
             )
         }),
     ]);
-    let input = f
-        .host
+    f.host
         .submit_user_input(&f.workspace, "compact-tool", "Continue now.", None)
         .unwrap();
-    let result = f
-        .host
-        .runner()
-        .run_turn(
-            &f.opts(&f.project(), &[input]),
-            &mock_model(&server.endpoint),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let result = f.drive(&f.host, &mock_model(&server.endpoint), false).await;
     assert!(
         matches!(
             result.end,

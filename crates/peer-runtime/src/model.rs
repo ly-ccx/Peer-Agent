@@ -15,7 +15,7 @@ mod media;
 mod tool_results;
 pub(crate) use tool_results::ToolResultEncoding;
 mod count;
-mod grok;
+pub(crate) mod grok;
 mod request;
 mod retry;
 pub use count::ProviderTokenCount;
@@ -24,7 +24,7 @@ mod reply_draft;
 mod sse;
 pub use continuation::LiveHistory;
 mod error;
-mod gemini_error;
+pub(crate) mod gemini_error;
 pub(crate) mod pricing;
 mod sse_frame;
 mod stream;
@@ -213,6 +213,15 @@ impl NativeModel {
     }
     pub fn provider_id(&self) -> &str {
         self.provider_id.as_deref().unwrap_or(&self.provider)
+    }
+    /// The loader records modelProviderId (catalog entry), whereas a caller
+    /// injecting a model without a catalog id supplies its channel directly.
+    pub fn matches_catalog_route(&self, channel: &str, entry: Option<&str>, model: &str) -> bool {
+        self.model_id() == model
+            && match self.provider_id.as_deref() {
+                Some(id) => id == entry.unwrap_or(channel),
+                None => self.provider == channel,
+            }
     }
     /// Stable routing identity for local checkpoints, not an authentication token.
     pub fn checkpoint_route(&self) -> String {
@@ -544,7 +553,9 @@ impl PreparedRequest<'_> {
         mut publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
         observed: impl FnOnce(i64, u64, bool),
     ) -> Result<ModelTurn, ModelError> {
-        use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
+        use ModelFailurePhase::{
+            Connect, FirstByte, Headers, MidStream, NoProgress, Publish, Terminal,
+        };
 
         let measurement = std::sync::OnceLock::new();
         let admit = || {
@@ -569,44 +580,69 @@ impl PreparedRequest<'_> {
         let mut request_identity = None;
         let mut phase = Connect;
         let mut response_metadata = None;
+        // Set only when a single HTTP 400 names the other token-limit field.
+        let mut adapted_body: Option<Value> = None;
         let read = async {
-            let send_request = async {
-                match &model.compatibility {
-                    Some(adapter) => adapter.send(model, &self.bytes, cancel, &admit).await,
-                    None => {
-                        let request = model
-                            .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
-                            .await?
-                            .body(self.bytes.clone());
-                        send_admitted(request, &admit).await
-                    }
-                }
-            };
+            let mut outbound = self.bytes.clone();
+            let mut param_retried = false;
             request_identity = model.pricing.group_id.as_ref().and_then(|_| {
                 let at = time::OffsetDateTime::now_utc()
                     .format(&time::format_description::well_known::Rfc3339)
                     .ok()?;
                 Some((uuid::Uuid::new_v4().to_string(), at))
             });
-            let mut response = tokio::time::timeout(model.deadline, send_request)
-                .await
-                .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|header| header.to_str().ok())
-                .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
-            response_metadata = Some((status, retry_after));
-            phase = Headers;
-            if let Some(error) = ModelError::http_access_rejection(status) {
-                return Err(error);
-            }
-            if status == 407 {
-                return Err(ModelError::new("model_http_rejected"));
-            }
-            phase = FirstByte;
-            if !response.status().is_success() {
+            let mut response = loop {
+                phase = Connect;
+                let send_request = async {
+                    match &model.compatibility {
+                        Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
+                        None => {
+                            let request = model
+                                .request_builder(
+                                    model.endpoint.clone(),
+                                    "text/event-stream",
+                                    cancel,
+                                )
+                                .await?
+                                .body(outbound.clone());
+                            send_admitted(request, &admit).await
+                        }
+                    }
+                };
+                // The replay window controls admission only. Each admitted send gets its own budget.
+                // It must not stay armed after a 2xx stream has started.
+                let budget = phase_budget(model.deadline, retry_deadline)
+                    .map_err(|error| error.at(phase))?;
+                notify_phase(RequestPhase::WaitingHeaders);
+                let mut response = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => {
+                        Err(ModelError::new("model_timeout").at(Headers))
+                    }
+                    result = send_request => result,
+                }?;
+                let status = response.status().as_u16();
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
+                response_metadata = Some((status, retry_after));
+                phase = Headers;
+                if let Some(error) = ModelError::http_access_rejection(status) {
+                    return Err(error);
+                }
+                if status == 407 {
+                    return Err(ModelError::new("model_http_rejected"));
+                }
+                phase = FirstByte;
+                if response.status().is_success() {
+                    break response;
+                }
+                // Preserve the admitted response's HTTP diagnosis even when a
+                // subsequent replay can no longer be scheduled.
+                let budget = model.deadline;
                 let read_error = async {
                     let mut body = Vec::new();
                     while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
@@ -618,44 +654,108 @@ impl PreparedRequest<'_> {
                     }
                     Ok(body)
                 };
-                let body = tokio::time::timeout(model.deadline, read_error)
-                    .await
-                    .map_err(|_| ModelError::new("model_timeout"))??;
+                let body = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => Err(ModelError::new("model_timeout")),
+                    result = read_error => result,
+                }?;
+                if !param_retried
+                    && model.wire == wire::Wire::Chat
+                    && let Some(next) = wire::adapt_chat_completion_rejection(
+                        adapted_body.as_ref().unwrap_or(&self.body),
+                        status,
+                        &String::from_utf8_lossy(&body),
+                    )
+                {
+                    outbound = bytes::Bytes::from(
+                        serde_json::to_vec(&next)
+                            .map_err(|_| ModelError::new("model_request_invalid"))?,
+                    );
+                    adapted_body = Some(next);
+                    param_retried = true;
+                    continue;
+                }
                 return Err(if model.is_official_gemini() && status == 429 {
                     ModelError::gemini_429(&body)
                 } else {
                     ModelError::http(status, &body)
                 });
-            }
+            };
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
             }
+            // Heartbeats reset the transport idle timer only. Text, reasoning
+            // and tool arguments renew the independent progress budget.
             let decoder = stream.as_mut().expect("one request decoder");
             let mut shown = 0;
             let mut shown_thinking = 0;
             let mut reported_tool_intent = false;
             let mut shown_reply = String::new();
-            while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
+            let start = tokio::time::Instant::now();
+            let mut last = start;
+            let mut emitted = None;
+            let mut chars = 0usize;
+            let mut progress = 0usize;
+            while let Some(chunk) = tokio::time::timeout_at(
+                last + model.deadline,
+                response_chunk(&mut response, model.deadline),
+            )
+            .await
+            .map_err(|_| ModelError::new("model_timeout").at(NoProgress))??
+            {
                 phase = MidStream;
                 decoder.push(&chunk)?;
+                let next = decoder.preview_text().len()
+                    + decoder.preview_thinking().len()
+                    + usize::from(decoder.has_tool_intent())
+                    + decoder.tool_bytes();
+                if next > progress {
+                    progress = next;
+                    last = tokio::time::Instant::now();
+                    chars += decoder.preview_text()[shown..].chars().count()
+                        + decoder.preview_thinking()[shown_thinking..].chars().count();
+                    if emitted.is_none_or(|t| last.duration_since(t) >= Duration::from_millis(600))
+                    {
+                        notify_phase(RequestPhase::Streaming {
+                            chars,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                        });
+                        emitted = Some(last);
+                    }
+                }
                 if !reported_tool_intent && decoder.has_tool_intent() {
-                    publish(ModelDelta::ToolIntent).await?;
+                    tokio::time::timeout(model.deadline, publish(ModelDelta::ToolIntent))
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     reported_tool_intent = true;
                 }
                 let thinking = decoder.preview_thinking();
                 if thinking.len() > shown_thinking {
-                    publish(ModelDelta::Thinking(&thinking[shown_thinking..])).await?;
+                    tokio::time::timeout(
+                        model.deadline,
+                        publish(ModelDelta::Thinking(&thinking[shown_thinking..])),
+                    )
+                    .await
+                    .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     shown_thinking = thinking.len();
                 }
                 let text = decoder.preview_text();
                 if text.len() > shown {
-                    publish(ModelDelta::Text(&text[shown..])).await?;
+                    tokio::time::timeout(model.deadline, publish(ModelDelta::Text(&text[shown..])))
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     shown = text.len();
                 }
                 if reported_tool_intent {
                     let reply = decoder.reply_draft().unwrap_or_default();
                     if reply != shown_reply {
-                        publish(ModelDelta::ReplyDraft(&reply)).await?;
+                        tokio::time::timeout(
+                            model.deadline,
+                            publish(ModelDelta::ReplyDraft(&reply)),
+                        )
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                         shown_reply = reply;
                     }
                 }
@@ -665,7 +765,7 @@ impl PreparedRequest<'_> {
                 }
             }
             final_observation = decoder.observed_usage();
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
             let mut turn = stream
                 .take()
                 .expect("one request decoder")
@@ -676,16 +776,9 @@ impl PreparedRequest<'_> {
             }
             Ok(turn)
         };
-        let retry_timeout = async {
-            match retry_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
-            _ = retry_timeout => Err(ModelError::new("model_timeout")),
             // Keep the streaming reader off the enclosing conversation future's stack.
             result = Box::pin(read) => result,
         };
@@ -699,7 +792,7 @@ impl PreparedRequest<'_> {
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
         if let Some(decoder) = &stream {
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
         }
         let request_spend =
             request_identity
@@ -754,6 +847,22 @@ impl PreparedRequest<'_> {
             })
     }
 }
+/// Per-attempt budget for an admitted send.
+/// An already elapsed replay deadline fails immediately instead of starting I/O.
+fn phase_budget(
+    deadline: Duration,
+    retry_deadline: Option<tokio::time::Instant>,
+) -> Result<Duration, ModelError> {
+    let Some(limit) = retry_deadline else {
+        return Ok(deadline);
+    };
+    let now = tokio::time::Instant::now();
+    if now >= limit {
+        return Err(ModelError::new("model_timeout"));
+    }
+    Ok(deadline)
+}
+
 async fn response_chunk(
     response: &mut reqwest::Response,
     timeout: Duration,
@@ -873,4 +982,32 @@ mod tests {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(
+    tag = "phase",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RequestPhase {
+    WaitingHeaders,
+    RetryingBackoff {
+        attempt: u32,
+        delay_ms: u64,
+        timeout: bool,
+    },
+    Streaming {
+        chars: usize,
+        elapsed_ms: u64,
+    },
+    ExecutingTool,
+    Settling,
+}
+tokio::task_local! {
+    /// Installed only by the isolated worker for its own execution lifetime.
+    pub static REQUEST_PHASE: Box<dyn Fn(RequestPhase) + Send + Sync>;
+}
+pub fn notify_phase(phase: RequestPhase) {
+    let _ = REQUEST_PHASE.try_with(|notify| notify(phase));
 }

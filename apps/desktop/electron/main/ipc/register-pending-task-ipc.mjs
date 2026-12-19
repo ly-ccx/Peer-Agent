@@ -7,12 +7,18 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createPendingTaskIpcRegistrations({ pendingTask } = {}) {
+export function createPendingTaskIpcRegistrations({ pendingTask, bridge, workspaceRoot } = {}) {
+  const src = pendingTask || (bridge ? {
+    write: (t = {}) => bridge.pendingTaskWrite(t, workspaceRoot),
+    consume: () => bridge.pendingTaskConsume(workspaceRoot),
+    peek: () => bridge.pendingTaskPeek(workspaceRoot),
+    clear: bridge.pendingTaskClear,
+  } : null);
   const ports = {
-    write: assertFunction(pendingTask?.write, 'pendingTask.write'),
-    consume: assertFunction(pendingTask?.consume, 'pendingTask.consume'),
-    peek: assertFunction(pendingTask?.peek, 'pendingTask.peek'),
-    clear: assertFunction(pendingTask?.clear, 'pendingTask.clear'),
+    write: assertFunction(src?.write, 'pendingTask.write'),
+    consume: assertFunction(src?.consume, 'pendingTask.consume'),
+    peek: assertFunction(src?.peek, 'pendingTask.peek'),
+    clear: assertFunction(src?.clear, 'pendingTask.clear'),
   };
 
   return Object.freeze([

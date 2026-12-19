@@ -317,6 +317,7 @@ fn invalid_mcp_proxy_fails_before_dispatch_without_erasing_history_and_repaired_
 fn proxied_duplex_cancel_closes_owned_connections_preserves_unknown_and_admits_later_work() {
     let server = Server::new(vec![
         reply_tool("mcp__s__read_fact", json!({})),
+        reply_text("New task after dead writer."),
         reply_tool("read_file", json!({"path":"input.txt"})),
         reply_text("later work"),
     ]);
@@ -375,15 +376,18 @@ fn proxied_duplex_cancel_closes_owned_connections_preserves_unknown_and_admits_l
     );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     let old = f.history();
-    f.seed("next", "nc", "ns", "nw", "ne");
-    let mut command = f.command("exec", "next");
+    f.seed("overlap", "oc", "os", "ow", "oe");
+    let mut command = f.command("exec", "overlap");
     clean_network(&mut command);
-    let denied = command.output().unwrap();
+    let overlap = command.output().unwrap();
     assert!(
-        !denied.status.success(),
-        "unknown must still fence the original workspace"
+        overlap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overlap.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    f.assert_dead_writer_receipt();
+    f.seed("next", "nc", "ns", "nw", "ne");
     let directory = f.root.path().join("independent-worktree");
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("input.txt"), "synthetic later input").unwrap();

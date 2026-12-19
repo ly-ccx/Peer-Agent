@@ -1,9 +1,13 @@
 /**
  * 机器人列表的纯投影。排序用协议 sortBotList（最近活动，同刻稳定）。
  * 搜索结果来自 project-agent:search，这里只把它和本地行合并，避免角标被旧命中盖住。
- * 名字规则与 main 的 cleanDisplayName / cleanManagedName 对齐，渲染进程不读文件系统。
+ * 名字规则与 Rust clean_display_name / main cleanDisplayName 对齐，渲染进程不读文件系统。
  */
 import { filterBotList, sortBotList, type BotListItem } from '@peer-agent/protocol';
+
+export function activeBotConversationId(profile: { readonly activeConversationId?: string; readonly agentConversationId?: string } | null | undefined) {
+  return profile?.activeConversationId || profile?.agentConversationId;
+}
 
 export const BOT_LIST_WIDTH_DEFAULT = 292;
 export const BOT_LIST_WIDTH_MIN = 240;
@@ -11,7 +15,6 @@ export const BOT_LIST_WIDTH_MAX = 360;
 export const BOT_LIST_WIDTH_STORAGE_KEY = 'peer.projectAgent.botListWidth';
 
 const NAME_MAX = 40;
-const RESERVED_MANAGED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 interface BotMessageFocus {
   readonly workspaceId: string;
@@ -37,22 +40,19 @@ export function readBotListWidth(raw: string | null | undefined): number {
   return clampBotListWidth(Number(raw));
 }
 
-/** 与 bot-profile-store.cleanDisplayName 同一套清洗。空结果返回空串。 */
+/** 与 Rust clean_display_name / bot-profile-store.cleanDisplayName 同一套清洗。空结果返回空串。 */
 export function cleanBotDisplayName(value: string): string {
   const stripped = String(value ?? '')
     .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[\\/]/g, '')
     .replace(/[\u200b-\u200f\u202a-\u202e]/g, '')
-    .trim()
-    .replace(/[. ]+$/g, '')
     .trim();
   return Array.from(stripped).slice(0, NAME_MAX).join('');
 }
 
-/** 空白机器人的名字。无效时与 main 一样返回 INVALID_NAME。 */
+/** 空白机器人的名字。无效时与后端一样返回 INVALID_NAME。 */
 export function validateManagedBotName(value: string): { ok: true; name: string } | { ok: false; code: 'INVALID_NAME' } {
   const name = cleanBotDisplayName(value);
-  if (!name || name === '.' || name === '..' || RESERVED_MANAGED_NAME.test(name)) {
+  if (!name) {
     return { ok: false, code: 'INVALID_NAME' };
   }
   return { ok: true, name };

@@ -16,6 +16,7 @@ function load(file: string) {
       if (id === 'react') return { useState: (value: unknown) => [value, () => {}] };
       if (id === '../../clientApi') return { clientApi: { projectAgentRequestClaimClosure: async () => ({ ok: false, code: 'unavailable' }) } };
       if (id === '../../ui/icons') return { PeerIcon: 'icon' };
+      if (id === '../coordination/CoordinationLog') return { CoordinationLog: (props: object) => ({ type: 'CoordinationLog', props }) };
       throw Error(id);
     },
   });
@@ -71,4 +72,30 @@ test('a file-scoped protection blocker names the affected file, not the whole di
   assert.ok(body.includes('/project/a.ts'), body);
   assert.equal(body.includes('file:'), false, 'the raw prefix never reaches the reader');
   assert.equal(body.includes('projectAgent.drawer.resourceScope'), true, 'no scope degrades to the directory label');
+});
+
+test('legacy coordination log only renders inside CoordinationDetails when session.coordination exists', () => {
+  const { CoordinationDetails } = load('./CoordinationDetails.tsx');
+  assert.equal(CoordinationDetails({ session: { sessionId: 'matter-run-1' }, i18n, workspaceId: 'w' }), null);
+  const legacy = CoordinationDetails({
+    session: {
+      sessionId: 'legacy-coord-1',
+      followUpEpoch: 2,
+      coordination: { operationId: 'op-1', action: 'revise', phase: 'completed', goalRevision: 1, reason: 'Updated scope' },
+    },
+    i18n,
+    workspaceId: 'w',
+  });
+  const nodes: any[] = [];
+  const collect = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(collect); return; }
+    nodes.push(node);
+    collect(node.props?.children);
+  };
+  collect(legacy);
+  const logNode = nodes.find((node) => typeof node.type === 'function' && node.props?.sessionId === 'legacy-coord-1');
+  assert.ok(logNode, 'legacy coordination session exposes CoordinationLog inside the Scope tab');
+  assert.equal(logNode.props.workspaceId, 'w');
+  assert.equal(logNode.props.followUpEpoch, 2);
 });

@@ -1,4 +1,5 @@
 //! Native Helper v1 port. The renderer never receives secrets or invokes this.
+use peer_protocol::projection::{FailureFacts, HelperLookupSource};
 use peer_protocol::{JsonLimits, decode_json_bounded};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -15,6 +16,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod sibling;
+#[cfg(target_os = "macos")]
+pub use sibling::mac::bind as bind_signed_bundle;
 const MAX_REQUEST: usize = 512 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_SECRET: usize = 256 * 1024;
@@ -30,6 +34,11 @@ pub enum CredentialError {
     ResponseInvalid,
     ResponseLimit,
     HelperRejected,
+    Denied,
+    NotFound,
+    SpawnFailed,
+    Signal,
+    Nonzero,
     SecureStorageUnavailable,
     MasterKeyMissing,
     MasterKeyInvalid,
@@ -49,6 +58,11 @@ impl std::fmt::Display for CredentialError {
             Self::Busy => "credential_helper_busy",
             Self::ResponseInvalid => "credential_helper_response_invalid",
             Self::ResponseLimit => "credential_helper_response_limit",
+            Self::Denied => "credential_helper_denied",
+            Self::NotFound => "credential_helper_missing",
+            Self::SpawnFailed => "credential_helper_spawn_failed",
+            Self::Signal => "credential_helper_signal",
+            Self::Nonzero => "credential_helper_nonzero",
             Self::HelperRejected => "credential_helper_failed",
             Self::SecureStorageUnavailable => "secure_storage_unavailable",
             Self::MasterKeyMissing => "vault_master_key_missing",
@@ -89,6 +103,7 @@ fn valid_revision(revision: &str) -> bool {
 }
 
 pub struct HelperClient {
+    lookup_source: HelperLookupSource,
     executable: PathBuf,
     data_home: PathBuf,
     deadline: Duration,
@@ -156,16 +171,69 @@ impl std::io::Write for RequestWriter {
 }
 
 impl HelperClient {
-    pub(crate) fn for_home(home: &Path) -> Result<Self, CredentialError> {
-        let path = match std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()
-                .map_err(|_| CredentialError::Unavailable)?
-                .parent()
-                .ok_or(CredentialError::Unavailable)?
-                .join("peer-credential-helper"),
+    pub fn for_home(home: &Path) -> Result<Self, FailureFacts> {
+        use peer_protocol::projection::{CauseCode, FailureStage};
+        let exe = sibling::current_native().map_err(|_| {
+            FailureFacts::new(FailureStage::HelperLookup, CauseCode::BindingInvalid)
+        })?;
+        let explicit = std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from);
+        #[cfg(any(test, feature = "test-fixtures"))]
+        let explicit = explicit.or_else(|| {
+            if home.join(".native-cli-fixture").is_file()
+                && home.join(".synthetic-vault-key").is_file()
+            {
+                let profile = exe
+                    .ancestors()
+                    .find(|p| p.ends_with("deps") || p.ends_with("build"))
+                    .and_then(Path::parent)?;
+                let fixture = profile
+                    .join("examples")
+                    .join(format!("vault-fixture{}", std::env::consts::EXE_SUFFIX));
+                if fixture.is_file() {
+                    return Some(fixture);
+                }
+            }
+            None
+        });
+        let source = if explicit.is_some() {
+            HelperLookupSource::VerifiedOverride
+        } else if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Resources/bin"))
+        {
+            HelperLookupSource::BundleSibling
+        } else {
+            HelperLookupSource::NativeSibling
         };
-        Self::new(&path, home, Duration::from_secs(10))
+        let path = sibling::resolve(&exe, explicit).map_err(|_| {
+            FailureFacts::new(FailureStage::HelperLookup, CauseCode::BindingInvalid)
+        })?;
+        Self::lookup(home, path, source)
+    }
+
+    fn lookup(
+        home: &Path,
+        path: PathBuf,
+        source: HelperLookupSource,
+    ) -> Result<Self, FailureFacts> {
+        use peer_protocol::projection::{CauseCode, FailureStage, HelperExitKind};
+        let mut missing = FailureFacts::new(FailureStage::HelperLookup, CauseCode::HelperNotFound);
+        missing.exit = Some(HelperExitKind::Missing);
+        missing.source = source;
+        let mut client = Self::new(&path, home, Duration::from_secs(10)).map_err(|_| missing)?;
+        client.lookup_source = source;
+        if source == HelperLookupSource::BundleSibling
+            && matches!(sibling::regular(&path), Err(CredentialError::Denied))
+        {
+            missing.cause = CauseCode::BindingInvalid;
+            missing.exit = Some(HelperExitKind::Denied);
+            return Err(missing);
+        }
+        if matches!(path.try_exists(), Ok(false)) {
+            missing.exists = Some(false);
+            return Err(missing);
+        }
+        Ok(client)
     }
     /// The host resolves the existing explicit-path/adjacent executable policy.
     /// Absolute paths avoid searching PATH or invoking a shell.
@@ -183,6 +251,7 @@ impl HelperClient {
         }
         Ok(Self {
             executable: executable.to_owned(),
+            lookup_source: HelperLookupSource::None,
             data_home: data_home.to_owned(),
             deadline,
             permits: Semaphore::new(4),
@@ -394,14 +463,40 @@ impl HelperClient {
             .permits
             .try_acquire()
             .map_err(|_| CredentialError::Busy)?;
-        let mut child = Command::new(&self.executable)
+        let path = sibling::checked_path(|| {
+            if self.lookup_source == HelperLookupSource::BundleSibling {
+                sibling::resolve(&sibling::current_native()?, None)
+            } else {
+                Ok(self.executable.clone())
+            }
+        })?;
+        #[cfg(target_os = "macos")]
+        let signature = if self.lookup_source == HelperLookupSource::BundleSibling
+            || !cfg!(any(debug_assertions, feature = "test-fixtures"))
+        {
+            Some(sibling::mac::verify(&path)?)
+        } else {
+            None
+        };
+        let mut child = Command::new(&path)
             .env("PEER_AGENT_HOME", &self.data_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| CredentialError::Unavailable)?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CredentialError::NotFound
+                } else {
+                    CredentialError::SpawnFailed
+                }
+            })?;
+        // Authenticate the running image before sending even a key name.
+        #[cfg(target_os = "macos")]
+        if let Some(hash) = signature {
+            sibling::mac::loaded(child.id().ok_or(CredentialError::Denied)?, &hash)?;
+        }
         let mut stdin = child.stdin.take().ok_or(CredentialError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(CredentialError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(CredentialError::Unavailable)?;
@@ -439,6 +534,9 @@ impl HelperClient {
             let _ = child.wait().await;
         }
         let (output, status) = outcome?;
+        if status.code().is_none() {
+            return Err(CredentialError::Signal);
+        }
         let decoded = decode_json_bounded(
             &output,
             JsonLimits {
@@ -448,8 +546,22 @@ impl HelperClient {
                 string_bytes: MAX_RESPONSE,
             },
         )
-        .map_err(|_| CredentialError::ResponseInvalid)?;
+        .map_err(|_| {
+            if status.success() {
+                CredentialError::ResponseInvalid
+            } else {
+                CredentialError::Nonzero
+            }
+        })?;
         let mut response = decoded.value;
+        if !status.success()
+            && !(response["version"] == 1
+                && response["ok"] == false
+                && response["error"]["code"].is_string())
+        {
+            scrub(&mut response);
+            return Err(CredentialError::Nonzero);
+        }
         if response["version"].as_u64() != Some(1) || !response["ok"].is_boolean() {
             scrub(&mut response);
             return Err(CredentialError::ResponseInvalid);
@@ -457,6 +569,11 @@ impl HelperClient {
         if response["ok"] != true {
             // Error bodies and stderr are untrusted; neither is exposed or logged.
             let error = match response["error"]["code"].as_str() {
+                Some(
+                    "credential_key_namespace_denied"
+                    | "credential_access_denied"
+                    | "credential_helper_denied",
+                ) => CredentialError::Denied,
                 Some("secure_storage_unavailable") => CredentialError::SecureStorageUnavailable,
                 Some("vault_master_key_missing") => CredentialError::MasterKeyMissing,
                 Some("vault_master_key_invalid") => CredentialError::MasterKeyInvalid,
@@ -466,6 +583,7 @@ impl HelperClient {
                     CredentialError::VaultAuthenticationFailed
                 }
                 Some("credential_oauth_refresh_pending") => CredentialError::OAuthRefreshPending,
+                _ if !status.success() => CredentialError::Nonzero,
                 _ => CredentialError::HelperRejected,
             };
             scrub(&mut response);
@@ -518,5 +636,295 @@ async fn read_bounded(
             return Err(CredentialError::ResponseLimit);
         }
         bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// A daemon-only, startup snapshot. Never accept a caller-supplied file name,
+/// bind address or credential through a tool or control request.
+pub struct WebhookSource {
+    pub workspace_id: String,
+    pub source_id: String,
+    pub generation: uuid::Uuid,
+    pub port: u16,
+    pub secret: std::sync::Arc<Secret>,
+}
+
+#[cfg(unix)]
+pub fn webhook_sources(home: &Path) -> Option<Vec<WebhookSource>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Entry {
+        workspace_id: String,
+        source_id: String,
+        generation: String,
+        port: u16,
+        secret: String,
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = flags | OFlags::DIRECTORY;
+    let root = open(home, dir, Mode::empty()).ok()?;
+    let runtime = openat(root, "project-runtime", dir, Mode::empty()).ok()?;
+    let file =
+        std::fs::File::from(openat(runtime, "webhook-sources.json", flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+    {
+        return None;
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(65537).read_to_end(&mut raw).ok()?;
+    if raw.len() > 65536 {
+        return None;
+    }
+    let entries: Vec<Entry> = serde_json::from_slice(&raw).ok()?;
+    if entries.len() > 32 {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut ports = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .map(|e| {
+            let secret = Secret::from_string(e.secret).ok()?;
+            let generation = uuid::Uuid::parse_str(&e.generation).ok()?;
+            if secret.expose().len() < 32
+                || generation.get_version_num() != 4
+                || e.port < 1024
+                || !ports.insert(e.port)
+                || !ids.insert((e.workspace_id.clone(), e.source_id.clone()))
+            {
+                return None;
+            }
+            Some(WebhookSource {
+                workspace_id: e.workspace_id,
+                source_id: e.source_id,
+                generation,
+                port: e.port,
+                secret: std::sync::Arc::new(secret),
+            })
+        })
+        .collect()
+}
+
+// A POSIX mode cannot establish a Windows ACL. Keep helper registrations
+// available but do not trust a plaintext source file without equivalent proof.
+#[cfg(not(unix))]
+pub fn webhook_sources(_: &Path) -> Option<Vec<WebhookSource>> {
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn daemon_sources_require_an_owned_private_regular_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("project-runtime");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("webhook-sources.json");
+    let load = || webhook_sources(root.path());
+    assert!(load().is_none());
+    std::fs::write(&file, "[]").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load().is_none());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(load().unwrap().is_empty());
+    let alias = dir.join("alias");
+    std::fs::hard_link(&file, &alias).unwrap();
+    assert!(load().is_none());
+    std::fs::remove_file(&file).unwrap();
+    symlink(&alias, &file).unwrap();
+    assert!(load().is_none());
+}
+
+impl HelperClient {
+    pub(crate) fn failure_facts(
+        &self,
+        error: Option<CredentialError>,
+    ) -> peer_protocol::projection::FailureFacts {
+        use CredentialError::*;
+        use peer_protocol::projection::{
+            CauseCode as C, FailureFacts, FailureStage as S, HelperExitKind as E,
+        };
+        let (stage, cause, exit) = match error {
+            Some(NotFound) => (S::HelperLookup, C::HelperNotFound, Some(E::Missing)),
+            Some(SpawnFailed) => (S::HelperSpawn, C::HelperExitFailed, None),
+            Some(Denied) if self.lookup_source == HelperLookupSource::BundleSibling => {
+                (S::HelperLookup, C::BindingInvalid, Some(E::Denied))
+            }
+            Some(Denied) => (S::HelperGet, C::HelperDenied, Some(E::Denied)),
+            Some(Timeout) => (S::HelperGet, C::HelperTimeout, Some(E::Timeout)),
+            Some(Signal) => (S::HelperGet, C::HelperExitFailed, Some(E::Signal)),
+            Some(Nonzero) => (S::HelperGet, C::HelperExitFailed, Some(E::Nonzero)),
+            Some(Cancelled) => (S::HelperGet, C::HelperExitFailed, Some(E::Cancelled)),
+            Some(ResponseInvalid | ResponseLimit | InvalidSecret) => {
+                (S::HelperGet, C::HelperInvalidReply, Some(E::InvalidReply))
+            }
+            None => (S::HelperGet, C::CredentialMissing, Some(E::Empty)),
+            _ => (S::HelperGet, C::HelperExitFailed, None),
+        };
+        FailureFacts {
+            provider_digest: None,
+            stage,
+            cause,
+            source: self.lookup_source,
+            exists: if error == Some(NotFound) {
+                Some(false)
+            } else {
+                self.executable.try_exists().ok()
+            },
+            exit,
+            duration_ms: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use peer_protocol::projection::{
+        CauseCode as C, FailureFacts, FailureStage as S, FailureSubjectV1, HelperExitKind as E,
+    };
+    #[test]
+    fn missing_helper_preserves_selected_route_without_paths() {
+        use HelperLookupSource::*;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sk-CANARY-SECRET-999");
+        for (explicit, relative, expected) in [
+            (Some(dir.join("override")), "peer-native", VerifiedOverride),
+            (Option::None, "peer-native", NativeSibling),
+            (Option::None, "Resources/bin/peer-native", BundleSibling),
+        ] {
+            let facts = HelperClient::lookup(
+                home.path(),
+                explicit.unwrap_or_else(|| dir.join(relative)),
+                expected,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                (facts.stage, facts.cause),
+                (S::HelperLookup, C::HelperNotFound)
+            );
+            assert_eq!(
+                (facts.source, facts.exists, facts.exit),
+                (expected, Some(false), Some(E::Missing))
+            );
+            let diagnostic = facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: "a1".into(),
+                    },
+                    Option::None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            let wire = serde_json::to_string(&diagnostic).unwrap();
+            for secret in ["CANARY", home.path().to_str().unwrap()] {
+                assert!(!wire.contains(secret) && !format!("{facts:?}").contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn helper_failure_is_honest_and_canaries_never_cross_wire_or_log() {
+        let home = tempfile::tempdir().unwrap();
+        let client = HelperClient::new(
+            &home.path().join("sk-CANARY-SECRET-999"),
+            home.path(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut cases = vec![];
+        for (error, cause, exit) in [
+            (
+                Some(CredentialError::NotFound),
+                C::HelperNotFound,
+                E::Missing,
+            ),
+            (Some(CredentialError::Denied), C::HelperDenied, E::Denied),
+            (
+                Some(CredentialError::Nonzero),
+                C::HelperExitFailed,
+                E::Nonzero,
+            ),
+            (
+                Some(CredentialError::Signal),
+                C::HelperExitFailed,
+                E::Signal,
+            ),
+            (Some(CredentialError::Timeout), C::HelperTimeout, E::Timeout),
+            (
+                Some(CredentialError::ResponseInvalid),
+                C::HelperInvalidReply,
+                E::InvalidReply,
+            ),
+            (None, C::CredentialMissing, E::Empty),
+        ] {
+            let f = client.failure_facts(error);
+            assert_eq!((f.cause, f.exit), (cause, Some(exit)));
+            cases.push(f);
+        }
+        for (stage, cause) in [
+            (S::Config, C::ConfigReadFailed),
+            (S::Frozen, C::ModelMismatch),
+            (S::Oauth, C::OauthFailed),
+            (S::ModelLoad, C::PreparationTimeout),
+            (S::Verification, C::VerifierUnavailable),
+        ] {
+            cases.push(FailureFacts::new(stage, cause));
+        }
+        for facts in cases {
+            let subject = FailureSubjectV1::Attempt {
+                attempt_id: "turn-123".into(),
+            };
+            for raw in [
+                "sk-CANARY-SECRET-999",
+                "/Users/secret/path/vault.json",
+                "Bearer CANARY_TOKEN",
+                "stderr: CANARY",
+                "HTTP 500: CANARY",
+                "ghp_CANARY",
+            ] {
+                assert!(facts.bind(subject.clone(), Some(raw), true, true).is_err());
+                let failure = facts.bind(subject.clone(), None, true, true).unwrap();
+                let json = serde_json::to_string(&failure).unwrap();
+                assert!(!format!("{facts:?} {failure:?} {json}").contains(raw));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn config_read_failure_has_only_opaque_provider_identity() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("llm-providers.json"), "HTTP 500: CANARY").unwrap();
+        let facts = crate::model_config::load_model_diagnosed(
+            home.path(),
+            &json!({"modelProviderId":"sk-CANARY-SECRET-999"}),
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!((facts.stage, facts.cause), (S::Config, C::ConfigReadFailed));
+        let wire = serde_json::to_string(
+            &facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: "a".into(),
+                    },
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.contains("provider-"));
+        assert!(!wire.contains("CANARY"));
     }
 }

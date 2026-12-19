@@ -1,4 +1,5 @@
 //! Bounded ADR 143 projection for the Bot tool and local RPC clients.
+mod mail;
 use crate::{
     BotProfile, BotProfileStore, ProjectError, SessionSupervisor, is_valid_workspace_id,
     obligation::CoordinationBuckets,
@@ -222,7 +223,8 @@ pub(crate) fn current_request<'a>(
                 && row["followUpEpoch"].as_u64()
                     == Some(origin["followUpEpoch"].as_u64().unwrap_or(0))
                 && row["matterId"] == origin["matterId"]
-                && row["binding"]["targetConversationId"] == origin["matterThreadConversationId"]
+                && row["binding"]["targetConversationId"].is_null()
+                && origin["matterId"].is_null()
         })
         .max_by_key(|row| ordinal(&row["seq"]))
 }
@@ -262,38 +264,54 @@ pub fn coordination_log(
     read_coordination_log(home, query, canonical_projection_with_generation)
 }
 
-pub(crate) fn published_matter_coordination_log(
-    home: &Path,
-    query: &CoordinationLogQuery,
-) -> Result<CoordinationLogPage, ProjectError> {
-    read_coordination_log(home, query, published_matter_snapshot)
-}
-
-fn published_matter_snapshot(
+fn authorized_plans(
+    supervisor: &SessionSupervisor,
+    profile: &BotProfile,
     home: &Path,
     workspace: &str,
-    buckets: &[&str],
-) -> Result<CoordinationProjection, ProjectError> {
-    let head = coordination_head(home, workspace)
-        .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
-    let generation = head["generation"]
-        .as_str()
-        .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
-    // Matter activity presents already-admitted source records. The last
-    // published snapshot can supply them while the next revision is indexed.
-    // Only a snapshot from the current journal generation is admissible.
-    let state = crate::obligation::read_published_coordination_snapshot(
-        home, workspace, buckets, generation,
-    )?;
-    if coordination_erasure_pending(home, workspace)
-        || coordination_head(home, workspace)
-            .and_then(|head| head["generation"].as_str().map(str::to_owned))
-            .as_deref()
-            != Some(generation)
-    {
-        return Err(ProjectError::code("coordination_read_recovering"));
+    matches: impl Fn(&str, Option<&str>) -> bool,
+) -> Result<HashMap<String, std::sync::Arc<Value>>, ProjectError> {
+    let mut plans = HashMap::new();
+    for summary in supervisor.projected_delegated_summaries().iter() {
+        if summary.matter_id.is_some()
+            || summary.workspace_id != workspace
+            || !matches(&summary.session_id, summary.matter_id.as_deref())
+        {
+            continue;
+        }
+        let Ok(plan) = supervisor.read_projection_plan(&summary.plan_id) else {
+            continue;
+        };
+        let origin = &plan["delegationOrigin"];
+        let Some(id) = origin["sessionId"].as_str() else {
+            continue;
+        };
+        if origin["workspaceId"] == workspace
+            && matches(id, origin["matterId"].as_str())
+            && crate::runtime_binding::authorized_main_conversation(
+                home,
+                profile,
+                origin["parentConversationId"].as_str().unwrap_or_default(),
+            )?
+        {
+            plans.insert(id.to_owned(), plan);
+        }
     }
-    Ok((state, Some(generation.to_owned())))
+    Ok(plans)
+}
+
+fn log_supervisor(home: &Path) -> std::sync::Arc<SessionSupervisor> {
+    use std::sync::{Arc, Mutex};
+    static READER: Mutex<Option<(std::path::PathBuf, Arc<SessionSupervisor>)>> = Mutex::new(None);
+    let mut slot = READER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, reader)) = slot.as_ref()
+        && path == home
+    {
+        return reader.clone();
+    }
+    let reader = Arc::new(SessionSupervisor::new(home, None));
+    *slot = Some((home.to_owned(), reader.clone()));
+    reader
 }
 
 fn read_coordination_log(
@@ -304,6 +322,7 @@ fn read_coordination_log(
     let profile = authorized_profile(home, &query.workspace_id)?;
     let parent = profile
         .agent_conversation_id
+        .as_deref()
         .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
     let limit = query.limit.unwrap_or(20);
     if !(1..=50).contains(&limit)
@@ -312,26 +331,23 @@ fn read_coordination_log(
     {
         return Err(ProjectError::code("coordination_query_invalid"));
     }
-    let supervisor = SessionSupervisor::new(home, None);
-    let mut plans: HashMap<String, Value> = HashMap::new();
-    for plan in supervisor.list_workspace_plans(&query.workspace_id) {
-        let origin = &plan["delegationOrigin"];
-        let Some(id) = origin["sessionId"].as_str() else {
-            continue;
-        };
-        if origin["parentConversationId"] == parent
-            && query
+    if let Some(page) = mail::read(home, &profile, query)? {
+        return Ok(page);
+    }
+    let supervisor = log_supervisor(home);
+    let plans = authorized_plans(
+        &supervisor,
+        &profile,
+        home,
+        &query.workspace_id,
+        |id, matter| {
+            query
                 .session_id
                 .as_deref()
                 .is_none_or(|session| session == id)
-            && query
-                .matter_id
-                .as_deref()
-                .is_none_or(|matter| origin["matterId"] == matter)
-        {
-            plans.insert(id.to_owned(), plan);
-        }
-    }
+                && query.matter_id.as_deref().is_none_or(|m| Some(m) == matter)
+        },
+    )?;
     if plans.is_empty() {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
@@ -442,11 +458,14 @@ pub(crate) fn coordination_item(
 ) -> Result<Value, ProjectError> {
     let profile = authorized_profile(home, workspace)?;
     let origin = &plan["delegationOrigin"];
-    if profile.agent_conversation_id.as_deref() != origin["parentConversationId"].as_str()
-        || origin["matterThreadConversationId"]
-            .as_str()
-            .or_else(|| origin["parentConversationId"].as_str())
-            != Some(parent)
+    if origin["workspaceId"] != workspace
+        || !crate::runtime_binding::authorized_main_conversation(
+            home,
+            &profile,
+            origin["parentConversationId"].as_str().unwrap_or_default(),
+        )?
+        || !origin["matterId"].is_null()
+        || origin["parentConversationId"].as_str() != Some(parent)
     {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
@@ -462,7 +481,7 @@ pub(crate) fn coordination_item(
         .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
     if row["binding"].is_null()
         || row["parentConversationId"] != origin["parentConversationId"]
-        || row["binding"]["targetConversationId"] != origin["matterThreadConversationId"]
+        || !row["binding"]["targetConversationId"].is_null()
         || row["sessionId"] != origin["sessionId"]
         || row["workspaceId"] != workspace
         || row["matterId"] != origin["matterId"]

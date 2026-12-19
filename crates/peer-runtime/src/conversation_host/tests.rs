@@ -307,6 +307,7 @@ async fn original_grant_revocation_stops_background_shell_during_the_next_model_
     assert_eq!(canonical_tool(root.path(), &conversation), saved);
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum Interruption {
     Cancel,
@@ -605,7 +606,7 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
     assert_eq!(outcome.content, "Native complete.");
     assert_eq!(outcome.turns, 2);
     assert_eq!(outcome.usage.turn_total.amounts.total_tokens, 46);
-    assert_eq!(outcome.lifetime_usage.unwrap()["totalTokens"], 46);
+    assert!(outcome.lifetime_usage.is_none());
     let store = ConversationStore::new(root.path());
     let run = store
         .read_conversation_execution(&outcome.session_id)
@@ -655,7 +656,21 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
         .unwrap();
     assert_eq!(second.error, None);
     assert_eq!(second.turns, 1);
-    assert_eq!(second.lifetime_usage.unwrap()["totalTokens"], 69);
+    // The asynchronous projector may have caught up with the first
+    // receipt. Only its 46 tokens can be visible before the second publish.
+    if let Some(prior) = &second.lifetime_usage {
+        assert_eq!(prior["usageScope"], "conversation_lifetime");
+        assert_eq!(prior["runtimeTurnCount"], 1);
+        let tokens: u64 = prior["byModel"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|model| model["totalTokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(tokens, 46);
+    }
+    let facts = store.read_index_snapshot().unwrap();
+    assert!(facts.metadata(&outcome.session_id).unwrap()["lifetimeUsage"].is_null());
     let requests = served.join().unwrap();
     assert_eq!(requests.len(), 3);
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();
@@ -670,12 +685,18 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
             .any(|m| m["role"] == "tool"
                 && m["content"].to_string().contains("real ordinary source"))
     );
-    let ledger = std::fs::read_to_string(root.path().join("usage/requests.jsonl")).unwrap();
+    let ledger = pending::pending_rows(root.path());
     let rows: Vec<Value> = ledger
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["totalTokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        69
+    );
     for row in rows {
         assert_eq!(row["groupId"], "fixture");
         assert_eq!(row["pricingSource"], "manual");
@@ -1090,16 +1111,19 @@ fn outside_includes(outside: &Path) -> [PathBuf; 2] {
     [first, second]
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum Answer {
     Once,
     Repeat,
     Deny,
 }
+#[cfg(unix)]
 struct Answering {
     answer: Answer,
     prompts: Arc<std::sync::Mutex<Vec<Value>>>,
 }
+#[cfg(unix)]
 impl PermissionInput for Answering {
     fn decide<'a>(
         &'a mut self,
@@ -1892,4 +1916,80 @@ async fn verifier_reads_outside_configuration_only_under_the_bots_full_policy() 
     }
 }
 
+#[tokio::test]
+async fn matter_alias_read_is_authorized_without_a_worktree_copy() {
+    for absolute in [false, true] {
+        check_managed_read(absolute).await;
+    }
+}
+
+async fn check_managed_read(absolute: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path())
+        .unwrap()
+        .join(".peer-agent");
+    let workspace_path = home_path.join("projects/managed/技术调研");
+    std::fs::create_dir_all(&workspace_path).unwrap();
+    std::fs::write(workspace_path.join("note.txt"), "local\n").unwrap();
+    let spec = "authoritative specification\n";
+    peer_store::MatterFiles::new(&home_path)
+        .write_spec("matter_a", 1, spec)
+        .unwrap();
+    assert!(crate::providers::canonical_matter_root(&home_path, "matter_a").is_some());
+    assert!(!workspace_path.join("spec.md").exists());
+    let runtime = NativeConversationRuntime::new(
+        &home_path,
+        ConversationAccess::new(LocalAccessLevel::AskBeforeLocal),
+    )
+    .with_delegated_contract(DelegatedTaskContract {
+        session_id: "matter-read".into(),
+        plan_id: Some("plan-matter".into()),
+        title: "Read the specification".into(),
+        goal: "Read spec.md from the Matter directory.".into(),
+        matter_id: Some("matter_a".into()),
+        ..Default::default()
+    });
+    let (endpoint, served) = server(vec![
+        tool_stream(
+            "read_file",
+            json!({"path":if absolute {home_path.join("project-runtime/matters/matter_a/spec.md")} else {"spec.md".into()}}),
+        ),
+        stream("text"),
+    ]);
+    let outcome = runtime
+        .execute_delegated(
+            &ConversationOptions {
+                workspace: &workspace_path,
+                conversation_id: None,
+                resume_from: None,
+                prompt: "Read the specification.",
+                image_paths: &[],
+                provider_id: "fixture",
+                mode: RuntimeMode::Chat,
+                effort: "default",
+                persist_model_selection: false,
+                allowlist: Some(&["local.file.read".into()]),
+                max_turns: Some(2),
+            },
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.error, None);
+    assert_eq!(served.join().unwrap().len(), 2);
+    let message = last_tool_message(&home_path, &outcome.session_id);
+    let result = &message["segments"][0]["result"];
+    assert_eq!(result["status"], "success", "{result}");
+    assert_eq!(result["output"]["content"], spec);
+    let grants = message["permissionGrants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["granted"], true);
+    assert_eq!(grants[0]["reason"], "host_policy_read");
+    assert!(!workspace_path.join("spec.md").exists());
+}
+
 mod property_session_grant;
+
+use crate::pending;

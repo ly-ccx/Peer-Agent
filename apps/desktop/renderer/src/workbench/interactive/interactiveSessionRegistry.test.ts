@@ -1,29 +1,20 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
 import test, { type TestContext } from 'node:test';
 import { validateDraft } from '@peer-agent/interactive-content';
-import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveViewService } from '@peer-agent/runtime-node/interactive-results';
 import type { InteractiveResultsApi } from '@peer-agent/protocol';
 import { createInteractiveSessionRegistry } from './interactiveSessionRegistry.ts';
+import { createInteractiveTestHarness } from './interactiveTestHarness.ts';
 
 async function fixture(t: TestContext) {
-  const rootDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'interactive-registry-'))), owner = { workspaceId: 'bot-a', conversationId: 'parent-a' };
-  const results = createInteractiveResultStore({ rootDir, assertCompatibility: () => true }), states = createInteractiveStateStore({ resultStore: results });
+  const owner = { workspaceId: 'bot-a', conversationId: 'parent-a' };
   const draft = { publication: { kind: 'create' as const }, title: 'Trial', textFallback: 'Unverified saved summary.', inputs: [],
     program: '$x=2\nroot=Col([NumberInput("x","Divisor",$x,0,10,1),Metric("Ratio",10/$x)])' };
-  const receipt = results.commitPublication({ owner, source: { conversationId: 'worker-a', planId: 'plan-a', sessionId: 'session-a', toolCallId: 'publish-a', executionEpoch: 'epoch-a' },
-    draft, content: await validateDraft(draft), provenance: [], dataLevel: 'D3_private', grant: { toolCallId: 'publish-a', grantId: 'grant-a', granted: true } }, () => true);
-  results.markIndexed(receipt.callRef, receipt.indexEntry);
-  const sender = new EventEmitter(), service = createInteractiveViewService({ resultStore: results, stateStore: states, maxViews: 1,
-    resolveSource: () => ({ owner, assertCurrent: () => true }) });
-  const api = Object.fromEntries(['open', 'cancelOpen', 'readState', 'acquire', 'save', 'release', 'prepareFollowup']
-    .map(method => [method, async (request: unknown) => (service as unknown as Record<string, (sender: EventEmitter, request: unknown) => unknown>)[method](sender, request)])) as unknown as InteractiveResultsApi;
+  const content = await validateDraft(draft);
+  const harness = createInteractiveTestHarness({ owner, content, title: draft.title, textFallback: draft.textFallback, maxViews: 1 });
+  const api = harness.adapt({});
   const registry = createInteractiveSessionRegistry(api);
-  t.after(() => { service.dispose(); states.close(); results.close(); rmSync(rootDir, { recursive: true, force: true }); });
-  return { api, registry, reference: receipt.reference, results, states };
+  t.after(() => { harness.dispose(); });
+  return { api, registry, reference: harness.reference, states: harness.states };
 }
 
 test('opening a fixed result coalesces pending requests, preserves domain state across mounts and never takes a writer automatically', async t => {

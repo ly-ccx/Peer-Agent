@@ -161,6 +161,74 @@ fn actual_ts_file_provider_vectors_match_native_results_and_persisted_evidence()
 }
 
 #[test]
+fn protected_entries_are_omitted_from_scans_but_env_example_remains_readable() {
+    let server = Server::new(vec![
+        reply_tool("list_files", json!({"path":"."})),
+        reply_tool("search_files", json!({"path":".","query":"fixture"})),
+        reply_tool("read_file", json!({"path":".env.example"})),
+        reply_text("Protected file checks complete."),
+    ]);
+    let f = Fixture::new(&server);
+    let workspace = f.root.path().join("workspace");
+    for name in [
+        ".git/object",
+        ".env",
+        ".env.local",
+        ".ssh/config",
+        ".peer-agent/state.json",
+        "credentials.json",
+        "credentials.vault.json",
+        "webhook-sources.json",
+        ".env.example",
+    ] {
+        let path = workspace.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fixture").unwrap();
+    }
+    let out = f.run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let history = f.history();
+    let results = history
+        .iter()
+        .flat_map(|m| m["segments"].as_array().into_iter().flatten())
+        .map(|s| &s["result"])
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 3);
+    let entries = results[0]["output"]["entries"].as_array().unwrap();
+    assert!(!entries.iter().any(|entry| entry["name"] == ".git"));
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|entry| entry["name"] == ".env.example"));
+    assert!(entries.iter().any(|entry| entry["name"] == "input.txt"));
+    assert_eq!(results[1]["output"]["matchCount"], 1);
+    assert_eq!(results[1]["output"]["matches"][0]["path"], ".env.example");
+    assert_eq!(results[2]["output"]["content"], "fixture");
+}
+
+#[test]
+fn protected_git_targets_are_rejected_before_dispatch() {
+    // A protected target terminates this CLI episode during preparation.
+    for (tool, path) in [("read_file", ".git/object"), ("list_files", ".git")] {
+        let server = Server::new(vec![reply_tool(tool, json!({"path":path}))]);
+        let f = Fixture::new(&server);
+        let git = f.root.path().join("workspace/.git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("object"), "private fixture").unwrap();
+        let out = f.run();
+        assert!(!out.status.success(), "{tool}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("protected_tool_target_denied"),
+            "{tool}: {error}"
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn file_scan_limits_fail_explicitly_and_special_files_do_not_block_later_work() {
     let server = Server::new(vec![
         reply_tool("list_files", json!({"path":"many"})),

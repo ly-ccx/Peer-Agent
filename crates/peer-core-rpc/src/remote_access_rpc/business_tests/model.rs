@@ -32,7 +32,7 @@ impl FixtureModel {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let loader: ModelLoader = Arc::new(move |_, _, effort, _, _| {
+        let loader: ModelLoader = Arc::new(move |_, provider, effort, _, _| {
             let endpoint = endpoint.clone();
             Box::pin(async move {
                 let effort = effort.unwrap_or_else(|| "default".into());
@@ -53,7 +53,7 @@ impl FixtureModel {
                 )
                 .map_err(|error| RpcError::internal_error(error.code))?;
                 Ok(ResolvedTurnModel {
-                    provider_id: "fixture-openai".into(),
+                    provider_id: provider.unwrap_or_else(|| "fixture-openai".into()),
                     effort,
                     model,
                 })

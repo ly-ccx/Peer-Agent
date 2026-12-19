@@ -19,7 +19,7 @@ impl Client {
     }
 
     async fn receive(&mut self) -> Value {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let mut line = String::new();
                 assert_ne!(self.0.read_line(&mut line).await.unwrap(), 0);
@@ -82,6 +82,31 @@ async fn save_instance(client: &mut Client, binary: &Path) {
 }
 
 const INSTANCE: &str = "codex-fixture";
+
+#[tokio::test]
+async fn authenticated_catalog_can_arrive_after_the_old_probe_deadline() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut client, cancel, handle) = server(data.path()).await;
+    let bin = data.path().join("cold-catalog");
+    let script = include_str!("fixtures/codex-direct.py").replace(
+        "    elif method == \"model/list\":\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(5)\n",
+    );
+    write_executable(&bin, &script);
+    save_instance(&mut client, &bin).await;
+    let reply = client
+        .call("runtime.instances.probe", json!({"instanceId": INSTANCE}))
+        .await;
+    let probe = &reply["probes"][0];
+    assert_eq!(probe["admitted"], true, "{probe}");
+    assert_eq!(probe["routingModels"][0]["id"], "gpt-5.5", "{probe}");
+    assert_eq!(
+        probe["routingModels"][0]["reasoningEffortLevels"],
+        json!(["high"])
+    );
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
 
 async fn burst(client: &mut Client, method: &str, params: Value) -> Vec<Value> {
     for id in 1..=12 {
@@ -160,7 +185,7 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
     let bin = data.path().join("forge-private-path");
     let catalog = include_str!("fixtures/codex-direct.py").replace(
         "    elif method == \"model/list\":\n",
-        "    elif method == \"model/list\":\n        __import__('time').sleep(1)\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(60)\n",
     );
     for (script, stage, code, top_code) in [
         (
@@ -185,7 +210,7 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
             &catalog,
             "model_catalog",
             "runtime_model_catalog_timeout",
-            "runtime_capability_mismatch",
+            "runtime_model_catalog_timeout",
         ),
     ] {
         write_executable(&bin, script);
@@ -261,18 +286,39 @@ async fn global_peer_rejects_external_bindings_before_any_profile_patch_field_is
         .join("projects")
         .join(workspace)
         .join("profile.json");
-    let original = fs::read(&profile_path).unwrap();
+    // Kind-only Codex follows the same freeze+admit path as a project bot.
+    // A machine with a probed Codex CLI may persist it; an unprobed one must
+    // fail closed without GLOBAL_BOT_BUILTIN_ONLY and without writing the file.
+    let before_kind = fs::read(&profile_path).unwrap();
+    let kind_only = client
+        .call(
+            "project.profile.update",
+            json!({
+                "workspaceId":workspace, "displayName":"Must stay Peer",
+                "proactivity":"high", "autoHandoffOnPolicyAccept":true,
+                "runtimeBinding": {"kind":"codex"},
+            }),
+        )
+        .await;
+    assert_ne!(kind_only["code"], "GLOBAL_BOT_BUILTIN_ONLY", "{kind_only}");
+    if kind_only["ok"] == false {
+        assert_eq!(fs::read(&profile_path).unwrap(), before_kind);
+    } else {
+        assert_eq!(kind_only["profile"]["runtimeBinding"]["kind"], "codex");
+    }
     for binding in [
-        json!({"kind":"codex"}),
-        json!({"kind":"claude_code"}),
-        json!({"kind":"acp","instanceId":"acp-opencode","acpProductId":"opencode"}),
+        json!({"kind":"codex","instanceId":"codex-unprobed"}),
+        json!({"kind":"claude_code","instanceId":"claude-unprobed"}),
+        json!({"kind":"acp","instanceId":"acp-unprobed","acpProductId":"opencode"}),
         json!({"kind":"peer","instanceId":"codex-default"}),
     ] {
+        let original = fs::read(&profile_path).unwrap();
         let denied = client.call("project.profile.update", json!({
             "workspaceId":workspace, "displayName":"Must stay Peer",
             "proactivity":"high", "autoHandoffOnPolicyAccept":true, "runtimeBinding": binding,
         })).await;
-        assert_eq!(denied, json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_ne!(denied["code"], "GLOBAL_BOT_BUILTIN_ONLY", "{denied}");
         assert_eq!(fs::read(&profile_path).unwrap(), original);
     }
     let accepted = client

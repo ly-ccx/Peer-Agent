@@ -5,6 +5,7 @@ use peer_store::ToolProvenance;
 impl MatterService {
     pub(super) fn project_deliverables(
         &self,
+        read: &MatterRead<'_>,
         scope: &str,
         id: &str,
         delivery: &Value,
@@ -49,7 +50,20 @@ impl MatterService {
                     ));
                 }
                 if let Some(commit) = commit {
-                    let source = json!({"repoKey":binding["repoKey"],"commit":commit,"baseSha":run["git"]["baseSha"]});
+                    let frozen = &delivery["review"]["candidateVersion"];
+                    let matched = frozen["result"]["resultRevision"] == version
+                        && version.is_string()
+                        && frozen["result"]["sessionId"] == run["sessionId"]
+                        && frozen["result"]["followUpEpoch"] == run["followUpEpoch"]
+                        && frozen["git"]["commit"] == commit
+                        && frozen["git"]["baseSha"] == binding["baselineCommit"];
+                    let base = if matched {
+                        &frozen["git"]["baseSha"]
+                    } else {
+                        &run["git"]["baseSha"]
+                    };
+                    let source =
+                        json!({"repoKey":binding["repoKey"],"commit":commit,"baseSha":base});
                     let (state, reason) =
                         crate::worktree::matter_git_validity(binding, Some(commit), false);
                     values.push(resource(
@@ -66,14 +80,19 @@ impl MatterService {
                     ) && delivery["sessionId"] == run["sessionId"]
                         && delivery["followUpEpoch"] == run["followUpEpoch"]
                     {
-                        let available = peer_store::ToolArtifactStore::new(&self.home)
-                            .read_window(id, &diff, 0, 1, &|| false)
-                            .is_ok();
+                        let available = matched
+                            && run["workerConversationId"].as_str().is_some_and(|worker| {
+                                peer_store::ToolArtifactStore::new(&self.home)
+                                    .read_window(worker, &diff, 0, 1, &|| false)
+                                    .is_ok()
+                            });
                         values.push(resource("diff", "Frozen candidate diff",
                             json!({"toolArtifact":diff,"baseSha":source["baseSha"],"commit":commit}),
                             &version,&run_ref,if available { "available" } else { "unavailable" },
                             (!available).then_some("DIFF_SOURCE_UNAVAILABLE")));
-                    } else if run["resultClean"] == true {
+                    } else if (matched && frozen["git"]["clean"] == true)
+                        || run["resultClean"] == true
+                    {
                         values.push(resource(
                             "diff",
                             "Commit diff",
@@ -96,9 +115,17 @@ impl MatterService {
             .take(100)
             .collect();
         let provenance = ToolProvenance::new(&self.home);
-        let mut indexed = provenance
-            .list_for_conversation(id, None)
-            .unwrap_or_default();
+        let direct = delivery["review"]["candidateVersion"]["kind"] == "direct"
+            && read.require_never_dispatched(id).is_ok();
+        let mut indexed: Vec<Value> = if direct {
+            self.bound_observations(read, id, &refs)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| o.row)
+                .collect()
+        } else {
+            vec![]
+        };
         for plan_id in runs
             .iter()
             .filter(|run| {
@@ -118,7 +145,7 @@ impl MatterService {
         for reference in refs {
             let row = indexed.iter().find(|row| row["evidenceRef"] == reference);
             let trusted = row.filter(|row| {
-                row["conversationId"] == id
+                direct
                     || runs.iter().any(|run| {
                         run["sessionId"] == delivery["sessionId"]
                             && run["followUpEpoch"] == delivery["followUpEpoch"]
@@ -234,42 +261,54 @@ impl MatterService {
                         .and_then(|(session, epoch)| read.run(id, session, epoch).ok());
                     if snapshot["kind"] == "pr" {
                         let current = self.revalidate_pull_request(
+                            read,
                             snapshot,
                             run.as_ref().map(|run| &run["deliveryBinding"]),
                         );
-                        return self.open_deliverable(&current, run.as_ref());
+                        return self.open_deliverable(read, &current, run.as_ref());
                     }
-                    let resources = self.project_deliverables(scope, id, delivery, run.as_slice());
+                    let resources =
+                        self.project_deliverables(read, scope, id, delivery, run.as_slice());
                     let current = resources
                         .into_iter()
                         .find(|item| item["deliverableId"] == deliverable_id)
                         .ok_or(MatterError::Rejected("DELIVERABLE_SOURCE_UNAVAILABLE"))?;
-                    return self.open_deliverable(&current, run.as_ref());
+                    return self.open_deliverable(read, &current, run.as_ref());
                 }
             }
             let runs = read.runs(id, 0, 100, false)?;
             if let Some(current) = self
-                .pull_request_deliverables(&doc, &runs)
+                .pull_request_deliverables(read, &doc, &runs)
                 .iter()
                 .find(|resource| resource["deliverableId"] == deliverable_id)
             {
-                return self.open_deliverable(current, None);
+                return self.open_deliverable(read, current, None);
             }
             for run in runs {
-                let resources =
-                    self.project_deliverables(scope, id, &Value::Null, std::slice::from_ref(&run));
+                let resources = self.project_deliverables(
+                    read,
+                    scope,
+                    id,
+                    &Value::Null,
+                    std::slice::from_ref(&run),
+                );
                 if let Some(current) = resources
                     .iter()
                     .find(|item| item["deliverableId"] == deliverable_id)
                 {
-                    return self.open_deliverable(current, Some(&run));
+                    return self.open_deliverable(read, current, Some(&run));
                 }
             }
             Err(MatterStoreError::NotFound.into())
         })
     }
 
-    fn open_deliverable(&self, item: &Value, run: Option<&Value>) -> Result<Value> {
+    fn open_deliverable(
+        &self,
+        read: &MatterRead<'_>,
+        item: &Value,
+        run: Option<&Value>,
+    ) -> Result<Value> {
         let unavailable = || MatterError::Rejected("DELIVERABLE_SOURCE_UNAVAILABLE");
         if item["validity"] != "available" {
             return Ok(
@@ -296,7 +335,7 @@ impl MatterService {
                 if let Ok(reference) = serde_json::from_value::<peer_store::ToolArtifactRef>(
                     source["toolArtifact"].clone(),
                 ) {
-                    let id = item["runRef"]["matterId"]
+                    let id = run.ok_or_else(unavailable)?["workerConversationId"]
                         .as_str()
                         .ok_or_else(unavailable)?;
                     let window = peer_store::ToolArtifactStore::new(&self.home)
@@ -327,9 +366,15 @@ impl MatterService {
                     .as_str()
                     .or_else(|| source["matterId"].as_str())
                     .ok_or_else(unavailable)?;
-                let mut rows = provenance
-                    .list_for_conversation(matter, None)
-                    .unwrap_or_default();
+                let mut rows: Vec<Value> =
+                    if run.is_none() && read.require_never_dispatched(matter).is_ok() {
+                        self.bound_observations(read, matter, &[reference.to_owned()])?
+                            .into_iter()
+                            .map(|o| o.row)
+                            .collect()
+                    } else {
+                        vec![]
+                    };
                 if let Some(plan) = run.and_then(|value| value["planId"].as_str()) {
                     rows.extend(
                         provenance

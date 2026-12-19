@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeBotMessage, repliedUserIds, type ConversationDisplayRow } from './botConversationState.ts';
-import { replyAnchorsForMessages, replyReferencesForRows } from './replyReferenceState.ts';
+import { formatQuoteExcerpt, replyAnchorsForMessages, replyReferencesForRows } from './replyReferenceState.ts';
 
 function message(id: string, kind: string, replyTo: string[] = [], extra: Record<string, unknown> = {}): ConversationDisplayRow {
   return { type: 'message', message: normalizeBotMessage({ id, kind, role: kind === 'user_input' ? 'user' : 'assistant', replyTo, ...extra })! };
@@ -90,4 +90,27 @@ test('quote display preserves the full excerpt and source without changing canon
   assert.equal(JSON.stringify(source), before);
   const imageOnly = normalizeBotMessage({ id: 'image', kind: 'user_input', role: 'user', content: '' })!;
   assert.deepEqual(replyAnchorsForMessages([imageOnly], { user: '你', bot: 'Bot' }).get('image'), { author: '你', excerpt: '' });
+});
+
+test('formatQuoteExcerpt strips markdown noise, folds multiline whitespace, and falls back when empty', () => {
+  assert.equal(
+    formatQuoteExcerpt('查看 **重点**、__下划线__、*斜体*、`runCheck()`、~~旧方案~~ 与 [文档](https://example.com/a(1))'),
+    '查看 重点、下划线、斜体、runCheck()、旧方案 与 文档',
+  );
+  assert.equal(
+    formatQuoteExcerpt('# 标题\n> 引用段落\n> - **嵌套列表**\n- 普通项\n\n  尾行\t内容'),
+    '标题 引用段落 嵌套列表 普通项 尾行 内容',
+  );
+  assert.equal(
+    formatQuoteExcerpt('[**粗体链接** 和 `code`](https://example.com/docs)'),
+    '粗体链接 和 code',
+  );
+  assert.equal(
+    formatQuoteExcerpt('保留 `foo_bar_baz`、`__init__` 和 2 * 3 * 4 运算'),
+    '保留 foo_bar_baz、__init__ 和 2 * 3 * 4 运算',
+  );
+  assert.equal(formatQuoteExcerpt('```ts\nconst x = 1;\n```'), 'const x = 1;');
+  assert.equal(formatQuoteExcerpt('   >   '), '>');
+  assert.equal(formatQuoteExcerpt('  ![](https://example.com/a.png)  '), '![](https://example.com/a.png)');
+  assert.equal(formatQuoteExcerpt('   \n\t  '), '');
 });

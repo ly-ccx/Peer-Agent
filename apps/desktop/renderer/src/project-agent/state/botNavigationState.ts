@@ -3,13 +3,18 @@
  * 严守 ADR 110 / 124：活跃/历史边界唯一消费宿主 followUp.inCurrentList，
  * 隐藏 obligation_indexed，不在前端另建第二套状态过滤白名单。
  */
-import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary } from '@peer-agent/protocol';
+import type { BotListItem, BotListSession, FollowUpProjection, MatterPresentationV1, MatterRun, MatterSummary, VerificationV2 } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
+import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
-export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { readonly focusDecision?: boolean };
+export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & {
+  readonly focusDecision?: boolean; replyTarget?: { id: string };
+  readonly dossier?: 'report' | 'spec' | 'diff' | 'timeline';
+  readonly diffPath?: string;
+};
 
 export type ShellView =
+  | { readonly kind: 'workMatter'; readonly workspaceId: string; readonly matter: MatterTarget }
   | { readonly kind: 'bot'; readonly workspaceId: string }
   | { readonly kind: 'matter'; readonly workspaceId: string; readonly matter: MatterTarget }
   | { readonly kind: 'task'; readonly workspaceId: string; readonly sessionId: string;
@@ -31,8 +36,11 @@ export interface SidebarTaskEntry {
   readonly updatedAt: string;
   readonly startedAt?: string;
   readonly endedAt?: string;
+  readonly durationMs?: number | null;
+  readonly presentation?: MatterPresentationV1;
   readonly followUp?: FollowUpProjection;
   readonly verificationActive?: boolean;
+  readonly verificationV2?: VerificationV2;
   readonly blockedReason?: DrawerSession['blockedReason'];
   readonly phaseLabel?: string;
   readonly anchorMessageId?: string;
@@ -69,6 +77,7 @@ export function currentNavigationView(state: NavigationState): ShellView | null 
 export function viewsEqual(a: ShellView | null, b: ShellView | null): boolean {
   if (!a || !b) return a === b;
   if (a.kind !== b.kind || a.workspaceId !== b.workspaceId) return false;
+  if (a.kind === 'workMatter' && b.kind === 'workMatter') return a.matter.matterId === b.matter.matterId;
   if (a.kind === 'matter' && b.kind === 'matter') return a.matter.matterId === b.matter.matterId;
   if (a.kind === 'task' && b.kind === 'task') {
     return a.sessionId === b.sessionId
@@ -90,6 +99,12 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
   const current = currentNavigationView(state);
   const expandedBots = { ...state.expandedBots, [next.workspaceId]: true };
   if (viewsEqual(current, next)) {
+    // Preserve updated Matter sub-view fields (dossier, diffPath, focusDecision)
+    // in place without pushing a duplicate stack entry.
+    if (current && (current.kind === 'matter' || current.kind === 'workMatter') && next.kind === current.kind && current.matter !== next.matter) {
+      const stack = state.stack.map((entry, idx) => (idx === state.index ? next : entry));
+      return { ...state, stack, expandedBots };
+    }
     return { ...state, expandedBots };
   }
   const head = state.index >= 0 ? state.stack.slice(0, state.index + 1) : [];
@@ -101,6 +116,16 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
     index: trimmed.length - 1,
     expandedBots,
   };
+}
+
+// A local breadcrumb/close returns to chat even after following multiple matters.
+// Global back/forward still traverses each distinct selection.
+export function dismissWorkMatter(state: NavigationState): NavigationState {
+  const view = currentNavigationView(state);
+  if (view?.kind !== 'workMatter') return state;
+  const previous = state.stack[state.index - 1];
+  return previous?.kind === 'bot' && previous.workspaceId === view.workspaceId
+    ? navigateBack(state) : navigateTo(state, { kind: 'bot', workspaceId: view.workspaceId });
 }
 
 export function navigateBack(state: NavigationState): NavigationState {
@@ -158,6 +183,11 @@ export function pruneDeletedWorkspace(state: NavigationState, deletedWorkspaceId
       if (idx <= state.index) nextIndex -= 1;
       return;
     }
+    // Collapse consecutive duplicates created by pruning an intervening workspace (e.g. [A, B, A] -> [A]).
+    if (remaining.length > 0 && viewsEqual(remaining[remaining.length - 1]!, entry)) {
+      if (idx <= state.index) nextIndex -= 1;
+      return;
+    }
     remaining.push(entry);
   });
   const clamped = remaining.length === 0 ? -1 : Math.max(0, Math.min(remaining.length - 1, nextIndex));
@@ -202,8 +232,10 @@ function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
     updatedAt: session.updatedAt || '',
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
+    ...(session.presentation ? { presentation: session.presentation } : {}),
+    ...(session.presentation?.durationMs ? { durationMs: session.presentation.durationMs } : {}),
     followUp: session.followUp,
-    phaseLabel: session.phaseLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.phaseLabel) ? undefined : session.phaseLabel,
     anchorMessageId: session.anchorMessageId,
     planId: session.planId,
   };
@@ -218,10 +250,13 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     updatedAt: session.spawnedAt || '',
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
+    ...(session.presentation ? { presentation: session.presentation } : {}),
+    ...(session.presentation?.durationMs ? { durationMs: session.presentation.durationMs } : {}),
     followUp: session.followUp,
     verificationActive: session.verificationActive,
+    ...(session.verificationV2 ? { verificationV2: session.verificationV2 } : {}),
     blockedReason: session.blockedReason,
-    phaseLabel: session.statusLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.statusLabel) ? undefined : session.statusLabel,
     anchorMessageId: session.anchorMessageId || undefined,
     planId: session.planId,
   };

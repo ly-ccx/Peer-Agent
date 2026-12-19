@@ -10,13 +10,10 @@ const mode = process.argv[2] ?? '--smoke';
 const expectedVersion = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const packages = [
   { dir: 'packages/protocol', name: '@peer-agent/protocol' },
-  { dir: 'packages/runtime-core', name: '@peer-agent/runtime-core' },
-  { dir: 'packages/runtime-sdk', name: '@peer-agent/runtime-sdk' },
 ];
 
 // Host adapters stay private and must not publish as open runtime.
 const privatePackages = [
-  { dir: 'packages/runtime-node', name: '@peer-agent/runtime-node' },
   { dir: 'packages/interactive-content', name: '@peer-agent/interactive-content' },
 ];
 
@@ -138,27 +135,6 @@ try {
     const manifest = readTarJson(tarball, 'package/package.json');
     assertPackageManifest(manifest, pkg.name);
     assertTarballContents(tarball, pkg.name);
-
-    if (pkg.name === '@peer-agent/runtime-core') {
-      // runtime-core is host-neutral pure logic; may have no runtime deps.
-      assert.equal(manifest.dependencies?.['@peer-agent/runtime-sdk'], undefined);
-      assert.equal(manifest.dependencies?.['@peer-agent/runtime-node'], undefined);
-    }
-    if (pkg.name === '@peer-agent/runtime-sdk') {
-      // Source of truth in monorepo is workspace:^; pnpm pack may rewrite to
-      // a registry range for the stamped product version before publish.
-      assertOpenRuntimeDep(
-        manifest.dependencies?.['@peer-agent/protocol'],
-        expectedVersion,
-        '@peer-agent/runtime-sdk → protocol',
-      );
-      assertOpenRuntimeDep(
-        manifest.dependencies?.['@peer-agent/runtime-core'],
-        expectedVersion,
-        '@peer-agent/runtime-sdk → runtime-core',
-      );
-      assert.equal(manifest.dependencies?.['@peer-agent/runtime-node'], undefined);
-    }
   }
 
   if (mode === '--smoke') {
@@ -171,8 +147,6 @@ try {
           type: 'module',
           dependencies: {
             '@peer-agent/protocol': `file:${tarballs.get('@peer-agent/protocol')}`,
-            '@peer-agent/runtime-core': `file:${tarballs.get('@peer-agent/runtime-core')}`,
-            '@peer-agent/runtime-sdk': `file:${tarballs.get('@peer-agent/runtime-sdk')}`,
           },
         },
         null,
@@ -210,8 +184,6 @@ try {
           type: 'module',
           dependencies: {
             '@peer-agent/protocol': `file:${tarballs.get('@peer-agent/protocol')}`,
-            '@peer-agent/runtime-core': `file:${tarballs.get('@peer-agent/runtime-core')}`,
-            '@peer-agent/runtime-sdk': `file:${tarballs.get('@peer-agent/runtime-sdk')}`,
           },
         },
         null,
@@ -224,73 +196,9 @@ try {
     writeFileSync(
       join(consumerDir, 'smoke.mjs'),
       `import assert from 'node:assert/strict';
-import {
-  RUNTIME_EVENT_PROTOCOL_VERSION,
-  createRuntimePipeline,
-  createRuntimeSdk,
-  createRuntimeSessionController,
-} from '@peer-agent/runtime-sdk';
-import { createCapabilityProviderRegistry } from '@peer-agent/runtime-core';
+import { RUNTIME_EVENT_PROTOCOL_VERSION } from '@peer-agent/protocol';
 
 assert.equal(typeof RUNTIME_EVENT_PROTOCOL_VERSION, 'number');
-assert.equal(typeof createCapabilityProviderRegistry, 'function');
-const registry = createCapabilityProviderRegistry();
-assert.equal(typeof registry.replace, 'function');
-assert.equal(typeof registry.unregister, 'function');
-
-const host = {
-  executeProvider: async () => ({
-    result: {
-      toolCallId: 'tool-1',
-      status: 'completed',
-      evidence: { evidenceId: 'evidence-1' },
-    },
-  }),
-  createBlockedExecution: ({ request, reason }) => ({
-    call: request.call,
-    grant: { granted: false },
-    result: {
-      toolCallId: request.call.toolCallId,
-      status: 'failed',
-      reason,
-    },
-  }),
-  appendHookEvidence: (result) => result,
-};
-
-const runtime = createRuntimeSdk({ host });
-assert.equal(typeof runtime.execute, 'function');
-assert.equal(typeof runtime.subscribe, 'function');
-
-const sessions = createRuntimeSessionController();
-const turn = sessions.start({
-  sessionId: 'external-host-session',
-  conversationId: 'external-host-conversation',
-  streamId: 'stream-1',
-});
-const completed = turn.complete();
-assert.equal(completed.status, 'idle');
-assert.equal(completed.lastTurn?.status, 'completed');
-
-const pipeline = createRuntimePipeline({
-  model: {
-    initialize: ({ input }) => ({ transcript: [input] }),
-    runTurn: async (state) => ({ kind: 'completed', state, output: 'ok' }),
-    applyToolResults: (state) => state,
-  },
-  tools: {
-    execute: async () => {
-      throw new Error('tool executor should not run in smoke');
-    },
-  },
-});
-const pipelineResult = await pipeline.run({
-  sessionId: 'external-host-session',
-  streamId: 'stream-1',
-  input: 'hello from external host',
-});
-assert.equal(pipelineResult.status, 'completed');
-assert.equal(pipelineResult.output, 'ok');
 
 console.log('external host smoke ok');
 `,
@@ -298,11 +206,11 @@ console.log('external host smoke ok');
 
     run('node', ['smoke.mjs'], { cwd: consumerDir });
 
-    const installedSdk = JSON.parse(
-      readFileSync(join(consumerDir, 'node_modules/@peer-agent/runtime-sdk/package.json'), 'utf8'),
+    const installedProtocol = JSON.parse(
+      readFileSync(join(consumerDir, 'node_modules/@peer-agent/protocol/package.json'), 'utf8'),
     );
-    assert.equal(installedSdk.version, expectedVersion);
-    assert.equal(installedSdk.private, undefined);
+    assert.equal(installedProtocol.version, expectedVersion);
+    assert.equal(installedProtocol.private, undefined);
 
     console.log(`Runtime package smoke test passed (${expectedVersion}).`);
   } else {

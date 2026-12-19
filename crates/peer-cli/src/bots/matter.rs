@@ -153,11 +153,14 @@ pub(crate) fn delivery_binding_lines(binding: &Value, zh: bool) -> Vec<String> {
 pub const USAGE: &str = "Usage: peer matter list [--cursor CURSOR] [--limit N]
        peer matter show TARGET [--cursor CURSOR] [--limit N]
        peer matter comment TARGET (--text TEXT | --text-file PATH) [--operation-id ID]
-       peer matter send TARGET (--text TEXT | --text-file PATH) [--input-id ID]
+       peer matter send TARGET (--text TEXT | --text-file PATH) [--input-id ID | --operation-id ID] [--expected-version N]
        peer matter answer TARGET --decision-id ID --revision N (--option-id ID | --text TEXT | --text-file PATH) [--input-id ID]
        peer matter open TARGET
+       peer matter report TARGET
+       peer matter diff TARGET
+       peer matter events TARGET
 All actions accept --workspace ID|PATH and --json. TARGET is an ID or '#N'. Use - for stdin.
-Alias: peer bots matter";
+Alias: peer bot matter, peer bots matter";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct MatterCommand {
@@ -191,9 +194,9 @@ impl MatterCommand {
         let allowed = match action.as_str() {
             "list" | "show" => "workspace cursor limit",
             "comment" => "workspace operation-id text text-file",
-            "send" => "workspace input-id text text-file",
+            "send" => "workspace input-id operation-id expected-version text text-file",
             "answer" => "workspace input-id decision-id revision option-id text text-file",
-            "open" => "workspace",
+            "open" | "report" | "diff" | "events" => "workspace",
             _ => return None,
         };
         let flags = Flags::parse(rest, allowed, "json", "")?;
@@ -203,6 +206,17 @@ impl MatterCommand {
                 .filter(|key| flags.get(key).is_some())
                 .count()
                 != 1
+        {
+            return None;
+        }
+        if action == "send"
+            && (flags
+                .get("expected-version")
+                .is_some_and(|v| v.parse::<i64>().map_or(true, |n| n <= 0))
+                || flags
+                    .get("operation-id")
+                    .zip(flags.get("input-id"))
+                    .is_some_and(|(a, b)| a != b))
         {
             return None;
         }
@@ -287,11 +301,27 @@ impl MatterCommand {
                 "project.matter.comment"
             }
             "send" => {
+                payload["operationId"] = input.into();
+                if let Some(v) = self.flags.get("expected-version") {
+                    payload["expectedVersion"] = v
+                        .parse::<i64>()
+                        .map_err(|_| failure("INVALID_INPUT", USAGE))?
+                        .into();
+                }
                 payload["inputId"] = input.into();
                 payload["text"] = self.flags.body("text")?.into();
                 payload["surface"] = "tui".into();
                 "project.bot.submitInput"
             }
+            "report" | "diff" => {
+                payload["relativePath"] = match action {
+                    "report" => "report.md",
+                    _ => "diff.json",
+                }
+                .into();
+                "project.matter.read_artifact"
+            }
+            "events" => "project.matter.events",
             "answer" => {
                 let mut answer = json!({"requestId":self.flags.get("decision-id"),"decisionRevision":self.flags.get("revision").and_then(|n|n.parse::<u64>().ok())});
                 if let Some(id) = self.flags.get("option-id") {
@@ -372,6 +402,7 @@ pub fn run(command: MatterCommand, mut out: impl Write) -> io::Result<CliExit> {
     let mut reply = crate::cancellation::run(|_| async {
         let home = peer_protocol::data_home()
             .ok_or_else(|| failure("DATA_HOME_UNAVAILABLE", "Missing data home."))?;
+        crate::doctor::require_current(&home)?;
         let ws = workspace(&home, command.flags.get("workspace"))?;
         if command.action == "open" && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
             let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -403,6 +434,9 @@ pub fn run(command: MatterCommand, mut out: impl Write) -> io::Result<CliExit> {
         );
     }
     if matches!(command.action.as_str(), "answer" | "send") {
+        if command.action == "send" {
+            reply["operationId"] = input.clone().into();
+        }
         reply["inputId"] = input.into();
     } else if command.action == "comment" {
         reply["operationId"] = input.into();
@@ -458,10 +492,13 @@ pub fn list_lines(value: &Value, selected: Option<usize>) -> Vec<String> {
                 .or(item["cancelReason"].as_str())
                 .map(|reason| format!(" · {}", peer_tui::terminal_text(reason)))
                 .unwrap_or_default();
+            let state = item["lifecycleState"]
+                .as_str()
+                .unwrap_or_else(|| item["status"].as_str().unwrap_or("—"));
             lines.push(format!(
                 "{prefix}#{} [{}] {}{waiting}",
                 item["number"],
-                text(&item["status"]),
+                state,
                 text(&item["title"])
             ));
             index += 1;
@@ -487,11 +524,15 @@ pub fn detail_lines(value: &Value) -> Vec<String> {
     } else {
         ""
     };
+    let state = item["lifecycleState"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| text(&item["status"]));
     let mut lines = vec![
         format!(
             "#{} [{}{}] {}",
             item["number"],
-            text(&item["status"]),
+            state,
             overlay,
             text(&item["title"])
         ),

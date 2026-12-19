@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
-import type { InputRecoveryView, ProjectInputRecovery } from '@peer-agent/runtime-core';
+import type { InputRecoveryView, ProjectInputRecovery } from '../state/projectInputRecovery';
 import { canRestoreRejectedInput, rejectionLabelKey } from '../state/userReceiptState';
 
 /** Recovery feedback is separate from permission, execution and result facts. */

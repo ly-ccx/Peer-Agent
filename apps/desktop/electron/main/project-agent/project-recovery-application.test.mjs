@@ -2,16 +2,28 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 
-test('recovery commands require the local project scope and never go through chat input submission', async () => {
+test('recovery commands delegate to Rust Core and reject when disabled or bridge unavailable', async () => {
   const calls = [];
-  const service = createProjectAgentApplicationService({ enabled: () => true,
-    directory: { get: id => ({ ok: id === 'owned' }) },
-    inputQueue: { enqueue() { assert.fail('maintenance is not a new user input'); } },
-    recoveryControl: { execute: input => { calls.push(input); return { ok: true, view: { phase: 'inspection' } }; } } });
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      isProjectBotHostActive: () => true,
+      projectBotRecovery: async (input) => {
+        calls.push(input);
+        return input.workspaceId === 'owned'
+          ? { ok: true, view: { phase: 'inspection' } }
+          : { ok: false, code: 'NOT_FOUND' };
+      },
+    },
+  });
   assert.equal((await service.controlRecovery({ workspaceId: 'other', action: 'restore' })).code, 'NOT_FOUND');
-  assert.deepEqual(calls, []);
   const request = { workspaceId: 'owned', action: 'inspect' };
   assert.equal((await service.controlRecovery(request)).ok, true);
-  assert.deepEqual(calls, [request]);
+  assert.deepEqual(calls, [{ workspaceId: 'other', action: 'restore' }, request]);
   service.dispose?.();
+
+  const offline = createProjectAgentApplicationService({ enabled: () => true });
+  assert.equal((await offline.controlRecovery(request)).code, 'RECOVERY_UNAVAILABLE');
+  offline.dispose?.();
 });

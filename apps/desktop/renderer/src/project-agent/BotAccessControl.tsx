@@ -1,8 +1,8 @@
-import { createContext, memo, useContext, useEffect, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import type { LocalAccessLevel } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Dropdown } from '../app/components/Dropdown';
-import { ACCESS_LEVELS, accessLevelLabel, accessLevelTitle, isLocalAccessLevel } from '../chat/state/preferences';
+import { ACCESS_LEVELS, accessLevelLabel, accessLevelMenuDescription, accessLevelTitle, isLocalAccessLevel } from '../chat/state/preferences';
 import { PeerIcon } from '../ui/icons';
 import { useBotAccessPolicy } from './state/useBotAccessPolicy';
 import './styles/bot-access-control.css';
@@ -14,7 +14,8 @@ const BotAccessContext = createContext<{ workspaceId?: string; access: Access } 
 
 export function BotAccessPolicyScope({ workspaceId, children }: { workspaceId?: string; children: ReactNode }) {
   const access = useBotAccessPolicy({ workspaceId });
-  return <BotAccessContext.Provider value={{ workspaceId, access }}>{children}</BotAccessContext.Provider>;
+  const value = useMemo(() => ({ workspaceId, access }), [workspaceId, access]);
+  return <BotAccessContext.Provider value={value}>{children}</BotAccessContext.Provider>;
 }
 
 type AccessProps = {
@@ -70,7 +71,7 @@ function AccessField({ i18n, variant, onSavingChange, access }: AccessProps & { 
       prefix={access.view?.policy ? <PeerIcon name={ACCESS_ICONS[access.view.policy.accessLevel]} size={16} /> : undefined}
       menuLabel={i18n.t('projectAgent.access.label')}
       options={ACCESS_LEVELS.map(level => ({ value: level, label: accessLevelLabel(level, isZh),
-        description: accessLevelTitle(level, isZh), icon: <PeerIcon name={ACCESS_ICONS[level]} size={20} />,
+        description: accessLevelMenuDescription(level, isZh), icon: <PeerIcon name={ACCESS_ICONS[level]} size={20} />,
         tone: level === 'full_local' ? 'danger' : undefined }))}
       placeholder={i18n.t('projectAgent.access.loading')}
       disabled={disabled}

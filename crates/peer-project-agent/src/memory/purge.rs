@@ -103,9 +103,14 @@ pub fn run(
     sources.sort();
     sources.dedup();
     db.begin_purge(&scope, id, now, &sources).map_err(err)?;
-    crate::matter::MatterService::new(home)
+    let receipt = crate::matter::MatterService::new(home)
         .erase_memory(&scope, id)
         .map_err(|_| blocked())?;
+    if !receipt.covered {
+        return Ok(
+            json!({"status":"blocked","code":"purge_blocked","covered":false,"reason":receipt.blocked_reason,"matter":receipt}),
+        );
+    }
     for sub in ["", "/_legacy/rc46", "/_legacy/.rc46-detached"] {
         let log = |name: &str| migration::checked_path(home, &format!("{base}{sub}/{name}"));
         let candidates = log("candidates.jsonl")?;
@@ -184,6 +189,11 @@ pub fn run(
         }
     }
     md.erase_topic(id, now).map_err(err)?;
+    // Release any cached FTS connection before unlinking backing files so Windows
+    // never blocks removal with a sharing violation.
+    if let Some(slot) = super::ADMITTED_FTS.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     // The compatibility index can contain both scopes. It is a disposable
     // cache; discard every backing file while the Legacy writer gate is held.
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -195,9 +205,6 @@ pub fn run(
             fs::remove_file(&path).map_err(|_| blocked())?;
             sync_memory_directory(path.parent().ok_or_else(blocked)?).map_err(|_| blocked())?;
         }
-    }
-    if let Some(slot) = super::ADMITTED_FTS.get() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     lock.check(&directory)?;
     db.finish_purge(&scope, id).map_err(err)?;
@@ -276,6 +283,15 @@ fn scrub_log(
 }
 
 /// Retry durable local-user requests even when passive learning is disabled.
+pub(crate) fn has_due_work(home: &Path, ws: &str) -> Result<bool, ProjectError> {
+    use peer_store::memory_governance::MemoryGovernance;
+    let scope = bot_memory_scope(home, ws)?;
+    Ok(!MemoryGovernance::pending_purges(home, &scope)
+        .map_err(err)?
+        .is_empty()
+        || MemoryGovernance::requires_purge_compaction(home, &scope).map_err(err)?)
+}
+
 pub(crate) fn resume(
     home: &Path,
     project: &Path,

@@ -1,139 +1,12 @@
 //! Admission of source records into the Matter's transactional activity sequence.
 use super::*;
-use crate::ProjectError;
-use peer_protocol::{CoordinationExchangeItem, CoordinationLogPage, CoordinationLogQuery};
-use peer_store::ConversationStore;
-
-const THREAD: &str = "thread";
-const COORDINATION: &str = "coordination";
-const BATCH: usize = 100;
-
-type CoordinationLogReader =
-    fn(&Path, &CoordinationLogQuery) -> std::result::Result<CoordinationLogPage, ProjectError>;
+use peer_protocol::{CoordinationExchangeItem, CoordinationLogQuery};
 
 impl MatterService {
-    pub(super) fn reconcile_active_activity(&self, scope: &str) -> Result<()> {
-        let mut after_number = 0;
-        loop {
-            let rows = self.read(scope, |read| {
-                read.map(|reader| reader.activity_targets(after_number, BATCH as u32))
-                    .transpose()
-                    .map(|rows| rows.unwrap_or_default())
-                    .map_err(Into::into)
-            })?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-            for (id, number) in rows {
-                self.reconcile_activity(scope, &id)?;
-                after_number = number;
-            }
-        }
-    }
-
-    pub(super) fn reconcile_activity(&self, scope: &str, id: &str) -> Result<()> {
-        let (doc, thread_mark, coordination_mark, has_runs) = self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            Ok((
-                doc,
-                read.activity_watermark(id, THREAD)?,
-                read.activity_watermark(id, COORDINATION)?,
-                !read.runs(id, 0, 1, false)?.is_empty(),
-            ))
-        })?;
-        if !protected_history(&doc) {
-            return Ok(());
-        }
-        let threads = self.thread_activity(scope, id, thread_mark)?;
-        let coordination = if has_runs {
-            self.coordination_activity(scope, id, crate::coordination_log)?
-        } else {
-            Vec::new()
-        };
-        if threads.is_empty() && coordination.len() <= coordination_mark as usize {
-            return Ok(());
-        }
-        self.store.write(scope, |tx| {
-            if !protected_history(&tx.get(id)?) {
-                return Ok(());
-            }
-            for (ordinal, row) in threads {
-                let source = row["id"].as_str().ok_or_else(invalid)?;
-                let mut activity = source_activity("matter_thread_message",
-                    row["role"].as_str().map_or("main_bot", |role| if role == "user" { "user" } else { "main_bot" }),
-                    row["createdAt"].as_str().unwrap_or_default(), THREAD, source, "1",
-                    json!({"messageId":source,"conversationId":id}));
-                tx.admit_activity(id, THREAD, ordinal, (source, "1"), &mut activity)?;
-            }
-            let mut user_decisions = HashSet::new();
-            let mut admitted = 0;
-            for (ordinal, item) in (1_u64..).zip(coordination) {
-                if item.kind == peer_protocol::CoordinationExchangeKind::UserDecision
-                    && let Some(request) = &item.request_id
-                {
-                    user_decisions.insert(request.clone());
-                }
-                if ordinal <= coordination_mark {
-                    continue;
-                }
-                if tx.run(id, &item.session_id, item.follow_up_epoch).is_err() || admitted >= BATCH {
-                    break;
-                }
-                let kind = json!(item.kind);
-                if let Some(request) = &item.request_id
-                    && user_decisions.contains(request)
-                    && matches!(kind.as_str(), Some("user_decision" | "parent_answer" | "delivery"))
-                    && !tx.has_activity_ref(id, "decision_answered", "requestId", request)?
-                {
-                    break;
-                }
-                let payload = json!({
-                    "itemId":item.item_id, "sourceSeq":item.seq, "sessionId":item.session_id,
-                    "followUpEpoch":item.follow_up_epoch, "requestId":item.request_id, "exchangeKind":kind,
-                });
-                let mut activity = source_activity("worker_coordination", "host",
-                    &item.occurred_at, COORDINATION, &item.item_id, &item.seq, payload);
-                tx.admit_activity(id, COORDINATION, ordinal, (&item.item_id, &item.seq), &mut activity)?;
-                admitted += 1;
-            }
-            Ok(())
-        })
-    }
-
-    fn thread_activity(&self, scope: &str, id: &str, after: u64) -> Result<Vec<(u64, Value)>> {
-        let store = ConversationStore::new(&self.home);
-        let meta = store
-            .read_metadata(id)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            .metadata;
-        let Some(meta) = meta else {
-            return Ok(Vec::new());
-        };
-        if meta["role"] != "matter_thread" || meta["workspaceId"] != scope {
-            return Err(MatterStoreError::NotFound.into());
-        }
-        let ((_, rows), _) = store.fold_committed(id, || (0, Vec::new()), |(ordinal, rows), row, _| {
-            if matches!((row["kind"].as_str(), row["role"].as_str()),
-                (Some("user_input"), Some("user")) | (Some("agent_reply"), Some("assistant")))
-                && row["id"].is_string()
-            {
-                *ordinal += 1;
-                if *ordinal > after && rows.len() < BATCH {
-                    // Only the persistent identity is needed during admission.
-                    rows.push((*ordinal, json!({"id":row["id"],"role":row["role"],"createdAt":row["createdAt"]})));
-                }
-            }
-            Ok(())
-        }).map_err(|_| MatterStoreError::Unavailable)?;
-        Ok(rows)
-    }
-
     fn coordination_activity(
         &self,
         scope: &str,
         id: &str,
-        log: CoordinationLogReader,
     ) -> Result<Vec<CoordinationExchangeItem>> {
         let mut query = CoordinationLogQuery {
             workspace_id: scope.to_owned(),
@@ -145,7 +18,7 @@ impl MatterService {
         };
         let mut pages = Vec::new();
         loop {
-            let page = match log(&self.home, &query) {
+            let page = match crate::coordination_log::coordination_log(&self.home, &query) {
                 Ok(page) => page,
                 // A missing, revoked or replaced source cannot supply further admission.
                 Err(_) => return Ok(Vec::new()),
@@ -175,23 +48,16 @@ impl MatterService {
                         || row.payload["receiptId"].is_string())
         });
         let coordination = if permitted && needs_coordination {
-            self.coordination_activity(
-                scope,
-                id,
-                crate::coordination_log::published_matter_coordination_log,
-            )?
+            self.coordination_activity(scope, id)?
         } else {
             Vec::new()
         };
-        let store = ConversationStore::new(&self.home);
         let mut rows = Vec::with_capacity(activities.len());
         for mut activity in activities {
             let message = activity.payload["messageId"].as_str();
             if activity.kind == "matter_thread_message" {
                 let source = if permitted {
-                    message
-                        .and_then(|message| store.read_committed_message(id, message).ok())
-                        .and_then(|r| r.history.messages.into_iter().next())
+                    message.and_then(|message| self.archived_message(scope, id, message))
                 } else {
                     None
                 };
@@ -246,7 +112,11 @@ impl MatterService {
                     });
                     if let Some(latest) = latest {
                         activity.payload["backfeedState"] =
-                            json!(backfeed_state(&store, read, id, latest));
+                            json!(match latest.disposition.as_deref() {
+                                Some("acked") => "delivered",
+                                Some("pending") => "queued",
+                                _ => "recorded",
+                            });
                     }
                 }
             }
@@ -260,6 +130,7 @@ impl MatterService {
                 activity.payload = json!({"sourceUnavailable":true});
             }
             let projected_kind = match activity.kind.as_str() {
+                "settle" | "settle_without_report" => "run_settled",
                 "created" => "matter_created",
                 "delivered" => "matter_delivered",
                 "reopened" => "matter_reopened",
@@ -272,81 +143,6 @@ impl MatterService {
             rows.push(value);
         }
         Ok(rows)
-    }
-}
-
-fn backfeed_state(
-    store: &ConversationStore,
-    read: &MatterRead<'_>,
-    matter: &str,
-    item: &CoordinationExchangeItem,
-) -> &'static str {
-    if item.kind != peer_protocol::CoordinationExchangeKind::ParentAnswer
-        || item.erased == Some(true)
-    {
-        return "recorded";
-    }
-    let worker = read
-        .run(matter, &item.session_id, item.follow_up_epoch)
-        .ok()
-        .and_then(|run| run["workerConversationId"].as_str().map(str::to_owned));
-    let Some(worker) = worker else {
-        return "queued";
-    };
-    let seen = store
-        .fold_committed(
-            &worker,
-            || (false, false),
-            |(delivered, observed), row, _| {
-                if row["id"] == item.item_id
-                    && row["kind"] == "agent_answer"
-                    && row["role"] == "user"
-                    && row["receiptId"].is_string()
-                {
-                    *delivered = true;
-                } else if *delivered
-                    && row["role"] == "assistant"
-                    && (row["segments"]
-                        .as_array()
-                        .is_some_and(|segments| !segments.is_empty())
-                        || row["content"]
-                            .as_str()
-                            .is_some_and(|content| !content.is_empty()))
-                {
-                    *observed = true;
-                }
-                Ok(())
-            },
-        )
-        .map(|(seen, _)| seen)
-        .unwrap_or_default();
-    match seen {
-        (true, true) => "observed",
-        (true, false) => "delivered",
-        _ => "queued",
-    }
-}
-
-fn source_activity(
-    kind: &str,
-    actor: &str,
-    at: &str,
-    stream: &str,
-    source: &str,
-    source_revision: &str,
-    mut payload: Value,
-) -> Activity {
-    let identity = crate::sha256_hex(format!("{stream}\0{source}\0{source_revision}").as_bytes());
-    payload["sourceRef"] = json!({"stream": stream,"id":source,"revision":source_revision});
-    Activity {
-        activity_id: format!("matter-source-{}", uuid::Uuid::new_v4()),
-        seq: 0,
-        kind: kind.to_owned(),
-        actor_kind: actor.to_owned(),
-        body: String::new(),
-        payload,
-        operation_id: format!("activity:{identity}"),
-        created_at: at.to_owned(),
     }
 }
 

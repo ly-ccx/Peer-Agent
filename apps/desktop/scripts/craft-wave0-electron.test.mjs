@@ -80,11 +80,23 @@ function installFixtureApi() {
       ...(answered ? [] : [{ id: 'q', workspaceId, botName: '交付助手', kind: 'question', title: question.content, card: question }]),
       { id: 'p', workspaceId, botName: '交付助手', kind: 'approval', title: '交付计划', card: planCard },
     ] }),
-    projectAgentGetSession: async () => ({ ok: true, session: { sessionId: 'session', planId: 'plan', title: '更新发布说明' } }),
-    goalPlansGet: async () => ({ planId: 'plan', conversationId: 'session', title: '更新发布说明', goal: '核对发布说明与测试结果，整理给协作者审阅。',
-      targetWorkspacePath: '/projects/release',
-      tasks: ['核对版本变更', '汇总验证结果', '更新说明文档', '确认交付清单'].map((title, i) => ({ taskId: String(i), title })),
-      successCriteria: [{ id: 'criteria', description: '发布说明包含版本与测试结果' }] }),
+    projectAgentGetSession: async () => ({
+      ok: true,
+      session: {
+        sessionId: 'session',
+        planId: 'plan',
+        title: '更新发布说明',
+        taskPlan: {
+          planId: 'plan',
+          conversationId: 'session',
+          title: '更新发布说明',
+          goal: '核对发布说明与测试结果，整理给协作者审阅。',
+          targetWorkspacePath: '/projects/release',
+          tasks: ['核对版本变更', '汇总验证结果', '更新说明文档', '确认交付清单'].map((title, i) => ({ taskId: String(i), title })),
+          successCriteria: [{ id: 'criteria', description: '发布说明包含版本与测试结果' }],
+        },
+      },
+    }),
     projectAgentReadInputDraft: async () => ({ ok: true, snapshot: { revision, draft: { text: '', attachments: [] }, pending: [] } }),
     projectAgentWriteInputDraft: async () => ({ ok: true, revision: ++revision }),
     projectAgentSubmitInput: async input => {

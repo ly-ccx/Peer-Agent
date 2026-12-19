@@ -30,7 +30,7 @@
   "readerManifest": {
     "capabilityId": "local.tool-result.read",
     "displayName": "Read saved tool result",
-    "description": "Read a verified immutable tool-result snapshot from this conversation. Never reruns its original tool. Offset and length are byte ranges; length is at most 262144 bytes. A preview is not the full result.",
+    "description": "Read a verified immutable tool-result snapshot from this conversation. Never reruns its original tool. Offset and length are byte ranges. Length defaults to 4096 and is clamped to 16384 bytes. The result includes offset, length, totalChars, hasMore, and nextOffset. This reader's output is returned inline and is never archived again. A preview is not the full result.",
     "riskLevel": "L1_readonly",
     "modeScopes": [
       "goal"
@@ -81,7 +81,8 @@
         "length": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 262144
+          "maximum": 262144,
+          "description": "Byte length to read. Defaults to 4096. Values above 16384 are clamped. Follow nextOffset while hasMore is true."
         }
       },
       "required": [

@@ -5,11 +5,13 @@ import * as botListState from './botListState.ts';
 import {
   applyBotRefresh,
   clampBotListWidth,
+  cleanBotDisplayName,
   enterBotSelection,
   formatBotListTime,
   mergeBotSearch,
   moveBotSelection,
   readBotListWidth,
+  activeBotConversationId,
   retainSelectedId,
   sumNeedsYou,
   validateManagedBotName,
@@ -151,17 +153,25 @@ test('上下选择在可见行里移动，到头停住', () => {
   assert.equal(moveBotSelection([], 'a', 1), 'a');
 });
 
-test('空白机器人名字与 main 的清洗和保留名一致', () => {
-  assert.deepEqual(validateManagedBotName('  笔记. '), { ok: true, name: '笔记' });
-  assert.deepEqual(validateManagedBotName('a/b'), { ok: true, name: 'ab' });
-  assert.deepEqual(validateManagedBotName('笔记/../笔记'), { ok: true, name: '笔记..笔记' });
+test('空白机器人名字只做展示层清洗，允许文件系统字符与保留名，拒绝空结果', () => {
+  assert.deepEqual(validateManagedBotName('  笔记. '), { ok: true, name: '笔记.' });
+  assert.deepEqual(validateManagedBotName('a/b'), { ok: true, name: 'a/b' });
+  assert.deepEqual(validateManagedBotName('笔记/../笔记'), { ok: true, name: '笔记/../笔记' });
+  assert.deepEqual(validateManagedBotName('UI/UX: 客服? <v2>*'), { ok: true, name: 'UI/UX: 客服? <v2>*' });
+  assert.deepEqual(validateManagedBotName('a\\b.'), { ok: true, name: 'a\\b.' });
+  assert.deepEqual(validateManagedBotName('con'), { ok: true, name: 'con' });
+  assert.deepEqual(validateManagedBotName('CON'), { ok: true, name: 'CON' });
+  assert.deepEqual(validateManagedBotName('aux'), { ok: true, name: 'aux' });
+  assert.deepEqual(validateManagedBotName('COM1'), { ok: true, name: 'COM1' });
+  assert.deepEqual(validateManagedBotName('lpt9'), { ok: true, name: 'lpt9' });
+  assert.deepEqual(validateManagedBotName('..'), { ok: true, name: '..' });
+  assert.deepEqual(validateManagedBotName('.'), { ok: true, name: '.' });
   assert.deepEqual(validateManagedBotName(`\u0001${'甲'.repeat(41)}`), { ok: true, name: '甲'.repeat(40) });
-  assert.deepEqual(validateManagedBotName('con'), { ok: false, code: 'INVALID_NAME' });
-  assert.deepEqual(validateManagedBotName('COM1'), { ok: false, code: 'INVALID_NAME' });
-  assert.deepEqual(validateManagedBotName('lpt9'), { ok: false, code: 'INVALID_NAME' });
+  assert.equal(cleanBotDisplayName(' \u0007\u200bUI/UX\u202e. '), 'UI/UX.');
   assert.deepEqual(validateManagedBotName(''), { ok: false, code: 'INVALID_NAME' });
-  assert.deepEqual(validateManagedBotName('..'), { ok: false, code: 'INVALID_NAME' });
-  assert.deepEqual(validateManagedBotName(' \u200b. '), { ok: false, code: 'INVALID_NAME' });
+  assert.deepEqual(validateManagedBotName('   '), { ok: false, code: 'INVALID_NAME' });
+  assert.deepEqual(validateManagedBotName('\u0000\u001f\u007f'), { ok: false, code: 'INVALID_NAME' });
+  assert.deepEqual(validateManagedBotName(' \u200b\u202e '), { ok: false, code: 'INVALID_NAME' });
 });
 
 test('列表宽度夹在 240 到 360，缺省 292', () => {
@@ -180,4 +190,10 @@ test('同一天显示时分，更早的日期显示月日', () => {
   assert.equal(formatBotListTime(morning.toISOString(), now), '09:05');
   assert.equal(formatBotListTime(yesterday.toISOString(), now), '9/26');
   assert.equal(formatBotListTime('not-a-time', now), '');
+});
+
+test('the active direct conversation wins over the ownership root', () => {
+  assert.equal(activeBotConversationId({ agentConversationId: 'root', activeConversationId: 'live' }), 'live');
+  assert.equal(activeBotConversationId({ agentConversationId: 'root' }), 'root');
+  assert.equal(activeBotConversationId(undefined), undefined);
 });

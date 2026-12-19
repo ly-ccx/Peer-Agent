@@ -1,11 +1,50 @@
 //! Shared local SQLite file admission. Never creates or repairs a database.
 use rusqlite::{Connection, OpenFlags, config::DbConfig, limits::Limit};
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, UNIX_EPOCH},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    main_len: u64,
+    main_mtime_ns: u128,
+    wal_len: u64,
+    wal_mtime_ns: u128,
+}
+
+fn quick_check_cache() -> &'static Mutex<HashMap<(u64, u64), FileStamp>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), FileStamp>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn meta_len_mtime(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn sqlite_file_stamp(path: &Path) -> Option<FileStamp> {
+    let (main_len, main_mtime_ns) = meta_len_mtime(path)?;
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wal_len, wal_mtime_ns) = meta_len_mtime(Path::new(&wal_os)).unwrap_or((0, 0));
+    Some(FileStamp {
+        main_len,
+        main_mtime_ns,
+        wal_len,
+        wal_mtime_ns,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SqliteFileError {
@@ -113,11 +152,32 @@ impl SqliteFile {
             c.execute_batch("PRAGMA temp_store=MEMORY; BEGIN DEFERRED;")
                 .map_err(|_| SqliteFileError::Unavailable)?;
         }
-        let check: String = c
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|_| SqliteFileError::Unavailable)?;
-        if check != "ok" {
-            return Err(SqliteFileError::Unavailable);
+        let key = (self.device, self.inode);
+        let stamp = sqlite_file_stamp(&self.path);
+        let verified = stamp.is_some_and(|s| {
+            quick_check_cache()
+                .lock()
+                .ok()
+                .is_some_and(|cache| cache.get(&key) == Some(&s))
+        });
+        if !verified {
+            let check: String = c
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|_| SqliteFileError::Unavailable)?;
+            if check != "ok" {
+                if let Ok(mut cache) = quick_check_cache().lock() {
+                    cache.remove(&key);
+                }
+                return Err(SqliteFileError::Unavailable);
+            }
+            if let Some(s) = stamp
+                && let Ok(mut cache) = quick_check_cache().lock()
+            {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(key, s);
+            }
         }
         self.check_current()?;
         Ok(c)
@@ -173,5 +233,45 @@ fn sqlite_uri_path(path: &Path) -> Result<String, SqliteFileError> {
             }
         }
         Ok(uri)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_check_cache_revalidates_after_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("sample.sqlite");
+        {
+            let conn = Connection::open(&db_path).expect("create db");
+            conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'ok');")
+                .expect("seed db");
+        }
+        // First read populates quick_check_cache; second read hits cache on unchanged stamp.
+        let file1 = SqliteFile::existing(&db_path).expect("file1");
+        let conn1 = file1.open(false, Duration::ZERO).expect("conn1");
+        let val: String = conn1
+            .query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
+            .expect("query1");
+        assert_eq!(val, "ok");
+        drop(conn1);
+
+        let file2 = SqliteFile::existing(&db_path).expect("file2");
+        let conn2 = file2.open(false, Duration::ZERO).expect("conn2 cached");
+        let val2: String = conn2
+            .query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
+            .expect("query2");
+        assert_eq!(val2, "ok");
+        drop(conn2);
+
+        // Corrupt the database file in place (changing content/length) and verify cache invalidates.
+        fs::write(&db_path, b"not a valid sqlite database payload at all!").expect("corrupt db");
+        let file3 = SqliteFile::existing(&db_path).expect("file3");
+        assert!(matches!(
+            file3.open(false, Duration::ZERO),
+            Err(SqliteFileError::Unavailable)
+        ));
     }
 }

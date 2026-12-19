@@ -1,8 +1,8 @@
 {
   "manifestVersion": 1,
   "id": "peer",
-  "displayName": "Peer",
-  "shortDescription": "Built-in Peer runtime",
+  "displayName": "Peer Core",
+  "shortDescription": "Peer Core runtime",
   "icon": "peer",
   "category": "builtin",
   "transport": "peer_native",
@@ -16,7 +16,7 @@
   "authModes": [
     {
       "id": "builtin_provider",
-      "label": "Peer provider"
+      "label": "Peer Core provider"
     }
   ],
   "permissionMapping": {

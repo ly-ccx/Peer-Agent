@@ -45,6 +45,11 @@ test('native view is a separate sandboxed copy, not a task/main-window owner', a
   const f = fixture(), opened = await f.host.open(f.source, request), child = f.children[0];
   assert.equal(opened.ok, true); assert.equal(child.url, 'https://app.local/index.html?window=resource');
   assert.deepEqual(child.options.webPreferences, { preload: '/app/resource-window.cjs', contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false });
+  if (process.platform === 'darwin') {
+    assert.equal(child.options.titleBarStyle, 'hiddenInset');
+    assert.deepEqual(child.options.trafficLightPosition, { x: 16, y: 18 });
+    assert.equal(child.options.backgroundColor, '#19191C');
+  } else assert.equal(child.options.titleBarStyle, undefined);
   assert.equal((await f.host.read(child.webContents, { identity: opened.context, operation: 'content' })).status, 'not_ready');
   assert.equal(f.host.ready(child.webContents, opened.context).ok, true);
   assert.equal((await f.host.read(child.webContents, { identity: opened.context, operation: 'content' })).ok, true);

@@ -41,6 +41,12 @@ fn write_exact_rows(path: &Path, mut rows: Vec<Value>, bytes: usize) {
 
 pub fn seed_conversation(root: &Path, id: &str, mut metadata: Value) {
     let directory = root.join("conversations");
+    // Seed a cold legacy snapshot. Wave 2 events pin the previous index fingerprint.
+    peer_store::reset_store_index_for_test(root).unwrap();
+    let segments = directory.join(id);
+    if segments.try_exists().unwrap() {
+        fs::remove_dir_all(segments).unwrap();
+    }
     fs::create_dir_all(&directory).unwrap();
     metadata["id"] = json!(id);
     metadata["contentRevision"] = json!(ROWS);

@@ -45,6 +45,61 @@ struct Empty {}
 fn args<T: serde::de::DeserializeOwned>(value: &Value, limit: usize) -> Result<T> {
     wire::decode(&wire::bounded(value, limit).map_err(reject)?, limit).map_err(reject)
 }
+pub(crate) fn control_mail(
+    bus: &BotBus,
+    state: &crate::provider::TurnExecutionState,
+    tool: peer_runtime::control_mcp::ControlTool,
+    args: &Value,
+) -> std::result::Result<Value, Value> {
+    use crate::orchestration::services;
+    let ws = &state.workspace_id;
+    let principal = format!("bot:{ws}");
+    match tool {
+        peer_runtime::control_mcp::ControlTool::BusListBots => {
+            services::list_bots(bus, ws, &principal, args)
+        }
+        peer_runtime::control_mcp::ControlTool::MailSend => {
+            let mut p = json!({"recipientBotId":args["to_bot_id"],"kind":args["kind"],"title":args["subject"],"summary":args["body"],"operationId":args.get("idempotency_key").cloned().unwrap_or_else(||json!(uuid::Uuid::new_v4().to_string()))});
+            if let Some(matter) = args.get("matter_id") {
+                p["matterId"] = matter.clone();
+            }
+            if let Some(parent) = &state.bus_parent {
+                if args.get("reply_to").is_some_and(|v| v != parent) {
+                    return Err(peer_protocol::orchestration::failure("INVALID_INPUT"));
+                }
+                p["replyTo"] = json!(parent);
+            } else if let Some(parent) = args.get("reply_to") {
+                p["replyTo"] = parent.clone();
+            }
+            services::mail(
+                &bus.home,
+                bus,
+                ws,
+                &principal,
+                &state.turn_id,
+                "bus.send",
+                &p,
+            )
+        }
+        peer_runtime::control_mcp::ControlTool::MailInbox => {
+            services::inbox(bus, ws, &principal, args)
+        }
+        peer_runtime::control_mcp::ControlTool::MailReply => {
+            let p = json!({"deliveryId":args["delivery_id"],"operationId":args["operation_id"],"disposition":args["disposition"],"summary":args["summary"],"etaMs":args["eta_ms"]});
+            services::mail(
+                &bus.home,
+                bus,
+                ws,
+                &principal,
+                &state.turn_id,
+                "bus.reply",
+                &p,
+            )
+        }
+        _ => Err(peer_protocol::orchestration::failure("UNSUPPORTED_METHOD")),
+    }
+}
+
 pub(crate) fn execute(
     bus: &BotBus,
     cap: &str,
@@ -77,7 +132,24 @@ pub(crate) fn execute(
             .ok_or_else(|| reject("BUS_UNKNOWN_ARTIFACT"))?;
         use peer_store::ToolProvenance;
         let source = ToolProvenance::new(&bus.home);
-        let owned = source.list_for_conversation(&state.conversation_id, None)?;
+        let owned = if let Some(turn) = &state.logical {
+            let service = crate::matter::MatterService::new(&bus.home);
+            refs.iter()
+                .filter_map(|r| {
+                    service
+                        .foreground_evidence(
+                            me,
+                            turn.task.as_ref().map(|(id, _)| id.as_str()),
+                            &[r.to_string()],
+                        )
+                        .ok()
+                })
+                .flatten()
+                .filter(|row| row["conversationId"] == state.conversation_id)
+                .collect()
+        } else {
+            source.list_for_conversation(&state.conversation_id, None)?
+        };
         let mut missing: Vec<_> = refs
             .into_iter()
             .filter(|reference| {

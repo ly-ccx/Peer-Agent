@@ -3,7 +3,7 @@ import { taskEntry } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
-import { createConversationStore } from '@peer-agent/conversation-store';
+import { createFixtureConversationStore as createConversationStore } from './fixture-data-seeder.mjs';
 
 export async function setFixtureBotAccess(page, workspaceId, accessLevel) {
   const result = await page.evaluate(async ({ workspaceId, accessLevel }) => {
@@ -15,8 +15,18 @@ export async function setFixtureBotAccess(page, workspaceId, accessLevel) {
   return result.policy;
 }
 
+export function seedAccessChild(home, bots) {
+  const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
+  const history = conversations.getPersistedConversationHistory(bots[0].conversationId);
+  const anchorMessageId = history.messages.findLast(message => message.role === 'user').id;
+  return conversations.createChildConversation({ title: '继承主 Bot 权限的任务', role: 'work_session',
+    capturedAt: new Date().toISOString(), anchorMessageId, delegation: { sessionId: 'access-policy-fixture', anchorMessageId, inputId: 'access-policy-input' },
+    backgroundMessageIds: [anchorMessageId], runtimeState: { conversationId: bots[0].conversationId, contentRevision: history.contentRevision, status: 'idle' },
+    workspaceId: bots[0].workspaceId, workspacePath: bots[0].path, parentConversationId: bots[0].conversationId });
+}
+
 /** Uses production local IPC/persistence and actual child conversation metadata. No model calls. */
-export async function checkBotAccessPolicy({ page, until, report, captureDirectory, home, bots, commandFile }) {
+export async function checkBotAccessPolicy({ page, until, report, captureDirectory, child, bots, commandFile }) {
   if (await page.locator(BOT_DETAIL_SURFACE).count()) await page.locator(BOT_DETAIL_CLOSE).click();
   const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);
   const read = workspaceId => page.evaluate(workspaceId => window.peerAgent.projectAgentReadAccessPolicy({ workspaceId }), workspaceId);
@@ -26,6 +36,8 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   await picker.focus(); await page.keyboard.press('Enter');
   await page.getByRole('option', { name: '完全访问', exact: true }).click();
   await until(() => read(bots[0].workspaceId), result => result.ok && result.policy.accessLevel === 'full_local');
+  // A previous suite can leave the composer under 500px, where the access words are an icon.
+  await page.setViewportSize({ width: 1280, height: 860 });
   await until(() => picker.innerText(), label => label.includes('完全访问'));
   assert.deepEqual((await read(bots[1].workspaceId)).policy, otherBefore.policy);
   for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
@@ -38,13 +50,6 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
     assert.equal(await page.locator('.bot-composer').evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.locator('.bot-composer').screenshot({ path: path.join(captureDirectory, `bot-access-${width}-${appearance}.png`) });
   }
-  const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
-  const history = conversations.getPersistedConversationHistory(bots[0].conversationId);
-  const anchorMessageId = history.messages.findLast(message => message.role === 'user').id;
-  const child = conversations.createChildConversation({ title: '继承主 Bot 权限的任务', role: 'work_session',
-    capturedAt: new Date().toISOString(), anchorMessageId, delegation: { sessionId: 'access-policy-fixture', anchorMessageId, inputId: 'access-policy-input' },
-    backgroundMessageIds: [anchorMessageId], runtimeState: { conversationId: bots[0].conversationId, contentRevision: history.contentRevision, status: 'idle' },
-    workspaceId: bots[0].workspaceId, workspacePath: bots[0].path, parentConversationId: bots[0].conversationId });
   const inherited = await page.evaluate(conversationId => window.peerAgent.projectAgentReadAccessPolicy({ conversationId }), child.id);
   assert.equal(inherited.ok, true, JSON.stringify(inherited)); assert.equal(inherited.inherited, true); assert.equal(inherited.policy.accessLevel, 'full_local');
   const initial = JSON.parse(readFileSync(commandFile, 'utf8'));
@@ -60,7 +65,7 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   // Process viewing deliberately has no composer or inherited access control.
   // Verify inheritance through its real host facts, and the view through its DOM.
   const assertReadOnlyScene = async () => {
-    await scene.locator('.chat-surface--process').waitFor({ state: 'visible' });
+    await scene.locator('.chat-surface-shell > .chat-surface--readonly > .chat-thread').waitFor({ state: 'visible' });
     assert.equal(await scene.locator('.chat-composer').count(), 0);
     assert.equal(await scene.locator('.composer-access-dropdown').count(), 0);
     assert.equal(await scene.locator('.conversation-access-inherited').count(), 0);
@@ -85,7 +90,8 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   await page.locator('.bot-crumb-parent').focus(); await page.keyboard.press('Enter');
   await scene.waitFor({ state: 'detached' });
   await workspace.waitFor({ state: 'hidden' });
-  assert.ok((await picker.innerText()).includes('完全访问'));
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await until(() => picker.innerText(), label => label.includes('完全访问'));
   writeFileSync(commandFile + '.next', JSON.stringify({ ...initial, seq: command.seq + 1 })); renameSync(commandFile + '.next', commandFile);
   await setFixtureBotAccess(page, bots[0].workspaceId, 'ask_before_local');
   if (viewport) await page.setViewportSize(viewport); await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);

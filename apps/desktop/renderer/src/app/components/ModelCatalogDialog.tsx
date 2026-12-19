@@ -24,6 +24,7 @@ function compactTokens(value: number | undefined): string | null {
 }
 
 function sourceLabel(source: LlmModelListResult['source'], zh: boolean): string {
+  if (source === 'cache') return zh ? '账号缓存' : 'Account cache';
   if (source === 'builtin') return zh ? '内置目录' : 'Built-in catalog';
   if (source === 'local') return zh ? '本机目录' : 'Local catalog';
   if (source === 'fallback') return zh ? '兜底目录' : 'Fallback catalog';
@@ -36,7 +37,7 @@ export function ModelCatalogDialog({
   channelId,
   models,
   configuredModels,
-  source,
+  source, fetchedAt, stale,
   loading,
   error,
   onRefresh,
@@ -53,6 +54,8 @@ export function ModelCatalogDialog({
   readonly models: readonly LlmModelInfo[];
   readonly configuredModels: readonly LlmProviderConfigView[];
   readonly source?: LlmModelListResult['source'];
+  readonly fetchedAt?: number;
+  readonly stale?: boolean;
   readonly loading: boolean;
   readonly error?: string;
   readonly onRefresh: () => void;
@@ -67,6 +70,13 @@ export function ModelCatalogDialog({
   readonly pendingCreation?: boolean;
 }) {
   const zh = i18n.locale === 'zh-CN';
+  const errors: Record<string, string> = {
+    subscription_login_required: zh ? '登录已失效，请重新登录。' : 'Sign in again to access this catalog.',
+    subscription_forbidden: zh ? '当前账号无权读取模型目录。' : 'This account cannot access the catalog.',
+    subscription_offline: zh ? '网络不可用，以下目录仅供参考。' : 'Offline. Availability is unverified.',
+    subscription_rate_limited: zh ? '请求过于频繁，请稍后重试。' : 'Rate limited. Try again shortly.',
+    subscription_backoff: zh ? '暂时无法刷新，请稍后重试。' : 'Refresh paused. Try again shortly.',
+  };
   const [query, setQuery] = useState('');
   const configuredIds = useMemo(
     () => new Set(configuredModels.map((model) => model.model)),
@@ -84,7 +94,14 @@ export function ModelCatalogDialog({
   const [importedModels, setImportedModels] = useState<readonly LlmProviderConfigView[]>(configuredModels);
   const [showFetchComplete, setShowFetchComplete] = useState(false);
   const wasLoadingRef = useRef(loading);
-  const catalog = useMemo(() => buildModelCatalog(models, importedModels), [models, importedModels]);
+  const catalog = useMemo<ReturnType<typeof buildModelCatalog>>(() => {
+    const available = buildModelCatalog(models, importedModels);
+    if (!allowManualModel || pendingCreation || loading) return available;
+    const ids = new Set(models.map(model => model.id));
+    const unlisted = importedModels.filter(item => !ids.has(item.model))
+      .map(item => ({ configured: true, model: { id: item.model, label: item.modelLabel || item.model } }));
+    return [...available, ...unlisted];
+  }, [models, importedModels, allowManualModel, pendingCreation, loading]);
   const visible = useMemo(() => filterModelCatalog(catalog, query), [catalog, query]);
   const isInitialLoading = loading && catalog.length === 0;
   const isRefreshing = loading && catalog.length > 0;
@@ -158,6 +175,10 @@ export function ModelCatalogDialog({
   const importManualModel = async (requestClose: () => void) => {
     const id = manualModel.trim();
     if (!id || importLock.current) return;
+    if (!pendingCreation && (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(id) || id.includes('..'))) {
+      setImportError(zh ? '请输入有效的模型 ID。' : 'Enter a valid model ID.');
+      return;
+    }
     importLock.current = true; setImporting(true);
     setImportError(null);
     try {
@@ -190,7 +211,9 @@ export function ModelCatalogDialog({
           <header className="llm-dialog-header">
             <div>
               <h3>{zh ? '获取模型列表' : 'Import models'}</h3>
-              <p>{providerName} · {sourceLabel(source, zh)}</p>
+              <p>{providerName}{source && <> · {sourceLabel(source, zh)}</>}
+                {fetchedAt && <> · {new Date(fetchedAt).toLocaleString(i18n.locale)}</>}
+                {stale && (zh ? ' · 未更新' : ' · Out of date')}</p>
             </div>
             <button type="button" className="llm-dialog-close" onClick={requestClose} aria-label={zh ? '关闭' : 'Close'}><PeerIcon name="close" size={14} /></button>
           </header>
@@ -221,7 +244,7 @@ export function ModelCatalogDialog({
             {showFetchComplete ? (zh ? `模型目录已更新，共 ${catalog.length} 个模型。` : `Model catalog updated with ${catalog.length} models.`) : null}
           </div>
 
-          {error ? <p className="llm-catalog-error">{error}</p> : null}
+          {error ? <p className="llm-catalog-error">{errors[error] ?? error}</p> : null}
           {importError ? <p className="llm-catalog-error">{importError}</p> : null}
           <div className="llm-catalog-summary">
             <span>{zh ? `发现 ${catalog.length} 个模型` : `${catalog.length} models found`}</span>
@@ -273,7 +296,7 @@ export function ModelCatalogDialog({
               const checked = selected.has(model.id);
               const contextRange = modelContextWindowRange(model);
               const context = compactTokens(contextRange.defaultContextWindow);
-              const maxContext = compactTokens(contextRange.maxContextWindow);
+              const maxContext = compactTokens(model.maxContextWindow ?? contextRange.maxContextWindow);
               const contextSummary = context && maxContext && context !== maxContext
                 ? (zh ? `默认 ${context} · 最高 ${maxContext}` : `Default ${context} · Up to ${maxContext}`)
                 : context;
@@ -291,8 +314,12 @@ export function ModelCatalogDialog({
                         ? [contextSummary ? `${contextSummary} ctx` : null, output ? `${output} out` : null, model.supportsVision ? (zh ? '图像输入' : 'vision') : null, model.supportsReasoning ? (zh ? '推理' : 'reasoning') : null].filter(Boolean).join(' · ')
                         : (zh ? '远程接口仅返回 Model ID；导入后元数据待完善' : 'Only a model ID was returned; metadata needs review after import')}
                     </small>
+                    {checked && model.reasoningEffortValues?.length ? <small>{model.reasoningEffortValues.join(' · ')}</small> : null}
                   </span>
-                  <span className={`llm-catalog-status ${configured ? 'is-configured' : ''}`}>{configured ? (zh ? '已配置' : 'Configured') : (zh ? '新模型' : 'New')}</span>
+                  <span className={`llm-catalog-status ${configured ? 'is-configured' : ''}`}>{configured && allowManualModel && !loading && !models.some(m => m.id === model.id)
+                    ? (importedModels.some(m => m.model === model.id && m.metadataSource === 'manual')
+                      ? (zh ? '手动 · 未验证' : 'Manual · Unverified')
+                      : (zh ? '未列出' : 'Unlisted')) : configured ? (zh ? '已配置' : 'Configured') : (zh ? '新模型' : 'New')}</span>
                 </label>
               );
             }) : null}
@@ -301,7 +328,7 @@ export function ModelCatalogDialog({
           {allowManualModel ? (
             <div className="llm-catalog-manual">
               <div>
-                <strong>{zh ? '目录不可用？手动添加首个模型' : 'Catalog unavailable? Add the first model manually'}</strong>
+                <strong>{!pendingCreation ? (zh ? '手动添加模型 · 未验证' : 'Add manually · unverified') : zh ? '目录不可用？手动添加首个模型' : 'Catalog unavailable? Add the first model manually'}</strong>
                 <small>{zh ? '仅保存你输入的 Model ID，其余元数据保持未知。' : 'Only the Model ID is saved; other metadata stays unknown.'}</small>
               </div>
               <div className="llm-catalog-manual-controls">

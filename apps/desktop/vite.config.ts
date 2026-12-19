@@ -8,6 +8,7 @@ const devPort = Number(process.env.PEER_DEV_PORT ?? 5173);
 
 export default defineConfig({
   base: './',
+  worker: { format: 'es' },
   plugins: [
     peerOpenuiSdkPolicy(),
     react(),

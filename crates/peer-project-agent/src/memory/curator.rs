@@ -575,12 +575,90 @@ impl MemoryCurator {
         }
     }
 
+    fn admit_legacy(ep: &MemoryEpisode, policy: &EffectiveMemoryPolicy) -> bool {
+        SourceAdmission::admits(None, &ep.closed_at, policy).is_some()
+            && (ep.memory_source_origin
+                != peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+                || policy.learn_preferences)
+    }
+
+    fn stale(
+        row: &peer_store::memory_governance::CandidateRecord,
+        ep: &MemoryEpisode,
+        policy: &EffectiveMemoryPolicy,
+    ) -> bool {
+        let epoch = row.payload.as_ref().and_then(|p| p["policyEpoch"].as_u64());
+        epoch.is_some_and(|e| e != policy.policy_epoch)
+            || (epoch.is_none() && SourceAdmission::admits(None, &ep.closed_at, policy).is_none())
+    }
+
+    /// Import and stale-row disposal can be due without any model request.
+    pub(crate) fn due_work(
+        &self,
+        policy: &EffectiveMemoryPolicy,
+        at: &str,
+    ) -> Result<(bool, bool), ProjectError> {
+        let ws = &policy.workspace_id;
+        if !policy.allows_curation() {
+            return Ok((false, false));
+        }
+        let legacy = self.episodes.next_legacy(ws);
+        let db = super::migration::open_governance_for_read(&self.data_home)?;
+        let mut cleanup = legacy.is_some();
+        let mut material = false;
+        if let Some(db) = &db {
+            let rows = super::queue::pending_in(db, &self.data_home, ws, 32)?;
+            for (row, ep) in &rows {
+                if !Self::stale(row, ep, policy) {
+                    material = true;
+                    break;
+                }
+                cleanup = true;
+            }
+            if !material && rows.len() == 32 {
+                return Ok((true, false));
+            }
+        }
+        if let Some(ep) = legacy
+            && Self::admit_legacy(&ep, policy)
+        {
+            let scope = crate::bot_memory_scope(&self.data_home, ws)?;
+            material |= match db {
+                None => true,
+                Some(db) => db
+                    .candidate(&scope, &ep.id)
+                    .map_err(|e| ProjectError::code(e.as_str()))?
+                    .is_none(),
+            };
+        }
+        let model = material && self.episodes.due(ws, at);
+        Ok((cleanup || model, model))
+    }
+
+    pub fn has_due_work(&self, ws: &str, _path: &Path, at: &str) -> bool {
+        PolicyGate::preview(&self.data_home, ws)
+            .and_then(|policy| self.due_work(&policy, at))
+            .is_ok_and(|(run, _)| run)
+    }
+
     pub async fn extract_due_with_model(
         &self,
         workspace_id: &str,
         workspace_path: &Path,
         at_iso: &str,
         model: &NativeModel,
+        cancel: &CancellationToken,
+    ) -> Result<CuratorOutcome, ProjectError> {
+        self.extract_due(workspace_id, workspace_path, at_iso, Some(model), cancel)
+            .await
+    }
+
+    pub(crate) async fn extract_due(
+        &self,
+        workspace_id: &str,
+        workspace_path: &Path,
+        at_iso: &str,
+        model: Option<&NativeModel>,
         cancel: &CancellationToken,
     ) -> Result<CuratorOutcome, ProjectError> {
         let Ok((gate, policy)) = PolicyGate::open(&self.data_home, workspace_id) else {
@@ -592,11 +670,7 @@ impl MemoryCurator {
         // A historical row is marked imported only after the governance queue
         // durably accepts its identity. Interrupted handoffs can be replayed.
         if let Some(ep) = self.episodes.next_legacy(workspace_id) {
-            if SourceAdmission::admits(None, &ep.closed_at, &policy).is_some()
-                && (ep.memory_source_origin
-                    != peer_protocol::memory::MemorySourceOrigin::DirectUserChat
-                    || policy.learn_preferences)
-            {
+            if Self::admit_legacy(&ep, &policy) {
                 super::queue::enqueue(&self.data_home, &ep, policy.policy_epoch)?;
             }
             self.episodes.mark_extracted(workspace_id, &ep.id)?;
@@ -606,11 +680,7 @@ impl MemoryCurator {
             let Some((row, ep)) = super::queue::queued(&self.data_home, workspace_id)? else {
                 break;
             };
-            let epoch = row.payload.as_ref().and_then(|p| p["policyEpoch"].as_u64());
-            if epoch.is_some_and(|e| e != policy.policy_epoch)
-                || (epoch.is_none()
-                    && SourceAdmission::admits(None, &ep.closed_at, &policy).is_none())
-            {
+            if Self::stale(&row, &ep, &policy) {
                 super::queue::discard(&self.data_home, row)?;
             } else {
                 pending = Some((row, ep));
@@ -628,6 +698,9 @@ impl MemoryCurator {
                 decisions: Vec::new(),
             });
         }
+        let Some(model) = model else {
+            return Ok(curator_skipped("model_unavailable"));
+        };
         drop(gate);
         let mut prompt = curator_prompt(&episode);
         let related = super::belief::catalog(
@@ -799,6 +872,39 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn maintenance_preflight_respects_governance_throttle_and_discards_stale_rows_without_model()
+     {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host.bind_workspace(project.path(), Some("Queue")).unwrap();
+        let ws = &entry.workspace_id;
+        host.ensure_lease(ws).unwrap();
+        host.logical_main(&profile).unwrap();
+        let epoch = host.memory_policy(ws).policy_epoch;
+        let at = "2026-12-17T09:00:00Z";
+        let mut episode:MemoryEpisode=serde_json::from_value(json!({
+            "id":"episode-1","workspaceId":ws,"anchorMessageId":"msg-1","memorySourceOrigin":"matter_delivery",
+            "summary":"Cargo","openedAt":at,"closedAt":at,"trigger":"task_events","fingerprint":"fp-1"
+        })).unwrap();
+        let curator = host.memory_curator();
+        crate::memory::queue::enqueue(home.path(), &episode, epoch + 1).unwrap();
+        let need = host.maintenance_preflight(ws, at, None);
+        assert!(need.needs_run && !need.needs_model);
+        curator
+            .extract_due(ws, project.path(), at, None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!host.maintenance_preflight(ws, at, None).needs_run);
+        episode.id = "episode-2".into();
+        crate::memory::queue::enqueue(home.path(), &episode, epoch).unwrap();
+        curator.episodes().mark_ran(ws, at);
+        assert!(!host.maintenance_preflight(ws, at, None).needs_run);
+        let need = host.maintenance_preflight(ws, "2026-12-17T09:10:00Z", None);
+        assert!(need.needs_run && need.needs_model);
+    }
 
     #[test]
     fn curator_records_facts_and_keeps_preferences_pending() {

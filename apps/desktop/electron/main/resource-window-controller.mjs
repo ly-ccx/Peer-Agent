@@ -1,4 +1,6 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
+import { bindNativeFullscreen, nativeInsetChrome } from './native-window-chrome.mjs';
 import { createResourceWindowEditSource } from './resource-window-edit-source.mjs';
 import { createResourceWindowFeedback } from './resource-window-feedback.mjs';
 import { createResourceViewRegistry } from './resource-view-registry.mjs';
@@ -8,8 +10,8 @@ import { createResourceWindowHandoffs } from './resource-window-handoffs.mjs';
 
 const fail = status => ({ ok: false, status });
 /** Owns only read-only native views. No runtime/task/write port is admitted here. */
-export function createResourceWindowController({ BrowserWindow, trustedWindows, rendererLocation, preloadPath, resolveDocument, fileAccess, getOwner, getAppearance = () => ({}), getLocale = () => '', readHistory, writeHistory, prepareFeedback, interactiveResources }) {
-  const reader = createResourceWindowReader({ resolveDocument, fileAccess, getOwner, interactiveResources });
+export function createResourceWindowController({ BrowserWindow, trustedWindows, rendererLocation, preloadPath, resolveDocument, fileAccess, getOwner, getAppearance = () => ({}), getLocale = () => '', nativeTheme = { shouldUseDarkColors: false }, readHistory, writeHistory, prepareFeedback, interactiveResources, readResourceWindow = null }) {
+  const reader = createResourceWindowReader({ resolveDocument, fileAccess, getOwner, interactiveResources, readResourceWindow });
   const history = createResourceWindowHistory({ read: readHistory, write: writeHistory });
   const handoffs = createResourceWindowHandoffs();
   const scopes = new Map(), windows = new Map();
@@ -26,8 +28,8 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
   });
   const editSource = createResourceWindowEditSource({ registry, reader, getScope: id => scopes.get(id) });
   const feedback = createResourceWindowFeedback({ registry, reader, getScope: id => scopes.get(id), prepare: prepareFeedback });
-  function mergedHistory(owner) {
-    const original = history.list(owner), interactive = interactiveResources?.listWindows(owner) ?? { ok: true, status: 'ok', entries: [] };
+  async function mergedHistory(owner) {
+    const original = history.list(owner), interactive = (await interactiveResources?.listWindows(owner)) ?? { ok: true, status: 'ok', entries: [] };
     if (!original.ok || !interactive.ok) return { ok: false, status: 'storage_unavailable', entries: [] };
     return { ok: true, status: 'ok', entries: [...original.entries, ...interactive.entries].sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt)) };
   }
@@ -42,6 +44,19 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
     try { await Promise.race([win.loadURL(url), retired]); }
     finally { clearTimeout(timer); win.removeListener('closed', onClosed); }
   }
+  function applyPersistResult(scope, saved) {
+    const ownerReplaced = Boolean(saved && typeof saved === 'object' && saved.ownerReplaced);
+    const id = typeof saved === 'string' ? saved : (saved && typeof saved === 'object' ? saved.id ?? null : null);
+    if (ownerReplaced) {
+      scope.persisted = false;
+      scope.checkpointNeedsFreshWrite = true;
+      return { persisted: false, ownerReplaced: true };
+    }
+    if (id) scope.recoveryId = id;
+    scope.persisted = !!id;
+    if (scope.persisted && scope.checkpointNeedsFreshWrite) scope.checkpointNeedsFreshWrite = false;
+    return { persisted: !!id, ownerReplaced: false };
+  }
   function persist(context) {
     const scope = scopes.get(context.viewId); if (!scope) return false;
     if (scope.historySuppressed) return true;
@@ -49,10 +64,12 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
     if (resource.kind === 'document') resource = { ...resource,
       ...(resource.mode !== 'diff' && context.navigation?.mode ? { mode: context.navigation.mode } : {}),
       reference: { ...resource.reference, ...(scope.lastObservation ? { expectedObservation: { resourceId: scope.lastObservation.resourceId, contentVersion: scope.lastObservation.contentVersion } } : {}) } };
-    const id = resource.kind === 'interactive' ? interactiveResources?.saveWindow({ ...context, resource }, scope, scope.recoveryId)
+    const saved = resource.kind === 'interactive' ? interactiveResources?.saveWindow({ ...context, resource }, scope, scope.recoveryId)
       : history.save({ ...context, resource }, scope, scope.recoveryId);
-    if (id) scope.recoveryId = id;
-    scope.persisted = !!id; return !!id;
+    if (saved && typeof saved.then === 'function') {
+      return saved.then(res => applyPersistResult(scope, res), () => { scope.persisted = false; return { persisted: false, ownerReplaced: false }; });
+    }
+    return applyPersistResult(scope, saved).persisted;
   }
   async function ownerFor(sender, workspaceId) {
     if (disposed || trustedWindows.getRole(sender) !== 'main' || typeof workspaceId !== 'string') return null;
@@ -77,10 +94,12 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       const captured = scopes.get(context.viewId);
       if (!scope.ok || !captured || resourceWindowSourceBinding(scope) !== resourceWindowSourceBinding(captured) || scope.owner.conversationId !== context.owner.conversationId || disposed) throw new Error('source_unavailable');
       win = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false,
+        ...nativeInsetChrome(process.platform, getAppearance(), nativeTheme),
         ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
         title: context.title || (context.resource.kind === 'interactive' ? 'Peer' : context.resource.reference.path.split(/[\\/]/).pop()) || 'Peer',
         webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
           ...(silentElectronTest ? { backgroundThrottling: false } : {}) } });
+      bindNativeFullscreen(win);
       trustedWindows.registerWindow({ window: win, role: 'resource', allowedLocations: [rendererLocation] });
       const attached = registry.attach(context, win.webContents);
       if (!attached.ok) throw new Error(attached.status);
@@ -92,19 +111,20 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
         if (authorizedClose) { authorizedClose = false; return; }
         if (disposed || !binding.ok || binding.context.phase !== 'ready') return;
         event.preventDefault(); if (closing) return; closing = true;
-        void handoffs.request(win.webContents, context, 'checkpoint', requestId => win.webContents.send('resource-window:checkpoint-request', { requestId, identity: context }))
-          .then(status => {
+        void handoffs.request(win.webContents, context, 'checkpoint', requestId => isUiSenderReady(win.webContents) && win.webContents.send('resource-window:checkpoint-request', { requestId, identity: context }))
+          .then(async status => {
             closing = false;
             if (win.isDestroyed() || disposed) return;
             const latest = registry.bootstrap(win.webContents);
             if (!latest.ok) return;
             if (status !== 'confirmed') {
-              win.webContents.send('resource-window:close-blocked', { identity: context, reason: status === 'blocked' ? 'save_failed' : 'unconfirmed' });
+              if (isUiSenderReady(win.webContents)) win.webContents.send('resource-window:close-blocked', { identity: context, reason: status === 'blocked' ? 'save_failed' : 'unconfirmed' });
               return;
             }
             // A rejected old reading position can only become durable through a new
             // authenticated navigation receipt, even if its Bot returns before close.
-            if (!scopes.get(context.viewId)?.checkpointNeedsFreshWrite) persist(latest.context);
+            if (!scopes.get(context.viewId)?.checkpointNeedsFreshWrite) await persist(latest.context);
+            if (win.isDestroyed() || disposed) return;
             authorizedClose = true; win.close();
           });
       });
@@ -116,7 +136,9 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       if (disposed || win.isDestroyed() || !registry.bootstrap(win.webContents).ok) throw new Error('source_unavailable');
       if (!handleElectronTestWindowReveal(win)) win.show();
       const latest = registry.bootstrap(win.webContents);
-      return { ...attached, persisted: latest.ok && persist(latest.context) };
+      const initialPersist = latest.ok ? await persist(latest.context) : false;
+      const persisted = typeof initialPersist === 'object' ? initialPersist.persisted : Boolean(initialPersist);
+      return { ...attached, persisted };
     } catch {
       registry.release(context); scopes.delete(context.viewId); windows.delete(context.viewId);
       if (win && !win.isDestroyed()) win.destroy();
@@ -154,6 +176,11 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       }
       if (!result.ok) return result;
       const persisted = persist(result.context), scope = scopes.get(result.context.viewId);
+      if (persisted && typeof persisted.then === 'function') {
+        return persisted.then(outcome => (outcome.ownerReplaced
+          ? { ...result, persisted: false, checkpointStatus: 'owner_replaced' }
+          : { ...result, persisted: outcome.persisted }));
+      }
       if (persisted && scope?.checkpointNeedsFreshWrite) scope.checkpointNeedsFreshWrite = false;
       return { ...result, persisted };
     },
@@ -161,17 +188,17 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
     acknowledgeReturn: (sender, payload) => ({ ok: handoffs.acknowledge(sender, payload, 'return') }),
     async history(sender, { workspaceId } = {}) {
       const owner = await ownerFor(sender, workspaceId);
-      return owner ? mergedHistory(owner) : { ok: false, status: 'scope_denied', entries: [] };
+      return owner ? await mergedHistory(owner) : { ok: false, status: 'scope_denied', entries: [] };
     },
     async restore(sender, { workspaceId, id } = {}) {
       const owner = await ownerFor(sender, workspaceId); if (!owner) return fail('scope_denied');
-      if (!mergedHistory(owner).ok) return fail('storage_unavailable');
-      const record = history.find(id, owner) ?? interactiveResources?.findWindow(id, owner); if (!record) return fail('source_unavailable');
+      if (!(await mergedHistory(owner)).ok) return fail('storage_unavailable');
+      const record = history.find(id, owner) ?? (await interactiveResources?.findWindow(id, owner)); if (!record) return fail('source_unavailable');
       return open(sender, record.request, { restoration: record });
     },
     async forget(sender, { workspaceId, id } = {}) {
       const owner = await ownerFor(sender, workspaceId);
-      const ok = !!owner && (history.remove(id, owner) || interactiveResources?.removeWindow(id, owner) === true);
+      const ok = !!owner && (history.remove(id, owner) || (await interactiveResources?.removeWindow(id, owner)) === true);
       if (ok) for (const scope of scopes.values()) if (scope.recoveryId === id) scope.historySuppressed = true;
       return { ok };
     },

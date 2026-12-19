@@ -307,21 +307,22 @@ const TITLE_CROP_PANEL = path.join(
   'desktop',
   'renderer',
   'src',
-  'workbench',
-  'BackgroundRuntimePanel.tsx',
+  'project-agent',
+  'drawer',
+  'BotProfileDrawer.tsx',
 );
-const TITLE_CROP_SOURCE_FROM = '<header className="background-runtime-header" data-testid="background-runtime-state" data-read-state={readState}>';
-const TITLE_CROP_SOURCE_TO = '<header className="background-runtime-header" data-testid="background-runtime-state" data-read-state={readState} style={{ height: \'16px\', overflow: \'hidden\', whiteSpace: \'nowrap\', lineHeight: \'16px\' }}>';
-const TITLE_CROP_DIST_FROM = 'className:"background-runtime-header","data-testid":"background-runtime-state"';
-const TITLE_CROP_DIST_TO = 'className:"background-runtime-header",style:{height:"16px",overflow:"hidden",whiteSpace:"nowrap",lineHeight:"16px"},"data-testid":"background-runtime-state"';
+const TITLE_CROP_SOURCE_FROM = '<h2 className="bot-drawer-watch-title">';
+const TITLE_CROP_SOURCE_TO = '<h2 className="bot-drawer-watch-title" style={{ height: \'16px\', overflow: \'hidden\', whiteSpace: \'nowrap\', lineHeight: \'16px\' }}>';
+const TITLE_CROP_DIST_FROM = 'className:"bot-drawer-watch-title"';
+const TITLE_CROP_DIST_TO = 'className:"bot-drawer-watch-title",style:{height:"16px",overflow:"hidden",whiteSpace:"nowrap",lineHeight:"16px"}';
 
 // 只改隔离源码和隔离产物。日常仓库必须保持干净。
 // 必须在 prepare + seedIsolatedRendererDist 之后调用，否则会被干净副本盖掉。
 export function injectIsolatedTitleCrop(isolated) {
   const source = injectIsolatedSource(isolated, TITLE_CROP_PANEL, (text) => {
-    if (text.includes("height: '16px'")) return text;
+    if (text.includes(TITLE_CROP_SOURCE_TO)) return text;
     if (!text.includes(TITLE_CROP_SOURCE_FROM)) {
-      throw new Error('隔离源码找不到后台运行标题节点，无法植入裁切缺陷');
+      throw new Error('隔离源码找不到Bot 抽屉标题节点，无法植入裁切缺陷');
     }
     return text.replace(TITLE_CROP_SOURCE_FROM, TITLE_CROP_SOURCE_TO);
   });
@@ -333,14 +334,14 @@ export function injectIsolatedTitleCrop(isolated) {
       if (!fs.statSync(full).isFile()) continue;
       const before = fs.readFileSync(full, 'utf8');
       if (!before.includes(TITLE_CROP_DIST_FROM)) continue;
-      if (!before.includes('height:"16px"')) {
+      if (!before.includes(TITLE_CROP_DIST_TO)) {
         fs.writeFileSync(full, before.replaceAll(TITLE_CROP_DIST_FROM, TITLE_CROP_DIST_TO));
       }
       distHits.push(full);
     }
   }
   if (distHits.length === 0) {
-    throw new Error('隔离产物找不到后台运行标题节点，无法植入裁切缺陷');
+    throw new Error('隔离产物找不到Bot 抽屉标题节点，无法植入裁切缺陷');
   }
   return { source, distHits };
 }

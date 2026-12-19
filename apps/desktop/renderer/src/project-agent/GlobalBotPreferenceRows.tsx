@@ -28,9 +28,9 @@ export function GlobalBotPreferenceRows({ i18n, drawer = false }: { i18n: I18nRu
     {(drawer ? [...controls].reverse() : controls).map(control => {
       const controlId = `${id}-${control.key}`;
       const hintId = control.hint ? `${controlId}-hint` : undefined;
-      return <div key={control.key} className={drawer ? 'bot-settings-row' : 'general-setting-row'}>
+      return <div key={control.key} className={drawer ? 'bot-settings-row bot-settings-toggle-row' : 'general-setting-row'}>
         <div className={drawer ? 'bot-settings-preference-copy' : 'general-setting-copy'}>
-          <label htmlFor={controlId}>{control.label}</label>
+          {drawer ? <label htmlFor={controlId}>{control.label}</label> : <h3><label htmlFor={controlId}>{control.label}</label></h3>}
           {control.hint ? <p id={hintId} className={drawer ? 'bot-drawer-note' : undefined}>{control.hint}</p> : null}
         </div>
         <Switch id={controlId} aria-describedby={hintId} checked={control.checked} disabled={control.disabled}

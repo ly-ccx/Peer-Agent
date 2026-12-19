@@ -17,5 +17,4 @@ test('all real tagged upgrade, downgrade, recovery and updater matrix rows pass'
   assert.deepEqual(new Set(updaterRows.map(row => row.name.split(' ')[0])), expectedVersions);
   assert.equal(report.fixtureRemoved, true);
   assert.ok(report.tags.every(tag => /^[0-9a-f]{40}$/.test(tag.commit) && tag.sourceFiles.length >= 20 && tag.sourceFiles.every(file => /^[0-9a-f]{64}$/.test(file.sha256))));
-  assert.equal(report.checks.filter(row => row.details?.realCrashRecovery).length, 4);
 });

@@ -260,6 +260,9 @@ impl CoordinationStore {
         cancel: Option<&AtomicBool>,
         after_body: impl FnOnce() -> Result<(), Error>,
     ) -> Result<CoordinationSnapshot, Error> {
+        if super::read_model::bound(event) {
+            return Err(Error::Invalid);
+        }
         log::check_cancel(cancel)?;
         let current = self.read(reducer, cancel)?;
         same_source(&current, expected)?;

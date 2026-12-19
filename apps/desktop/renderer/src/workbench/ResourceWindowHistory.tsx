@@ -44,19 +44,24 @@ export function ResourceWindowHistory({ workspaceId, isZh, active }: { readonly 
     } catch { if (live.current) setFailure(isZh ? '未能移除记录，可重试。' : 'Unable to remove the record. Retry.'); }
     finally { if (live.current) setBusy(null); }
   };
-  return <section className="resource-window-history" aria-label={isZh ? '独立窗口阅读记录' : 'Saved window readings'}>
-    <h2>{isZh ? '独立窗口阅读记录' : 'Saved window readings'}</h2>
+  return <section className="resource-launcher-card resource-window-history" aria-label={isZh ? '独立窗口阅读记录' : 'Saved window readings'}>
+    <header className="resource-launcher-card-head">
+      <h2>{isZh ? '独立窗口阅读记录' : 'Saved window readings'}</h2>
+      {entries.length ? <span className="resource-launcher-card-count">{isZh ? `${entries.length} 项` : `${entries.length}`}</span> : null}
+    </header>
     {failure ? <p role="alert">{failure}<button className="ui-button is-compact" type="button" onClick={() => setRetry(value => value + 1)}>{isZh ? '重新读取' : 'Read again'}</button></p> : null}
-    {entries.map(entry => {
-      const resource = entry.request.resource;
-      const label = resource.kind === 'interactive' ? entry.title || (isZh ? '交互结果' : 'Interactive result') : resource.reference.path.split(/[\\/]/).pop() || resource.reference.path;
-      return <div className="resource-window-history-row" key={entry.id}>
-      <button className="resource-recent" type="button" disabled={busy !== null} title={resource.kind === 'interactive' ? label : resource.reference.path} onClick={() => void restore(entry.id)}>
-        <PeerIcon name={entry.request.resource.kind === 'directory' ? 'folder' : 'fileText'} size={16} />
-        <span>{label}</span>
-        <small>{isZh ? '继续只读查看' : 'Continue reading'}</small>
-      </button>
-      <button className="ui-button resource-search-submit" type="button" disabled={busy !== null} aria-label={isZh ? '移除阅读记录' : 'Remove reading record'} title={resource.kind === 'interactive' ? (isZh ? '仅移除阅读记录，保留结果' : 'Remove the reading record and keep the result') : (isZh ? '仅移除记录，保留原文件' : 'Remove the record and keep the file')} onClick={() => void forget(entry.id)}><PeerIcon name="close" size={14} /></button>
-    </div>; })}
+    {entries.length ? <div className="resource-window-history-list">
+      {entries.map(entry => {
+        const resource = entry.request.resource;
+        const label = resource.kind === 'interactive' ? entry.title || (isZh ? '交互结果' : 'Interactive result') : resource.reference.path.split(/[\\/]/).pop() || resource.reference.path;
+        return <div className="resource-window-history-row" key={entry.id}>
+          <button className="resource-recent" type="button" disabled={busy !== null} title={resource.kind === 'interactive' ? label : resource.reference.path} onClick={() => void restore(entry.id)}>
+            <PeerIcon name={entry.request.resource.kind === 'directory' ? 'folder' : 'fileText'} size={16} />
+            <span>{label}</span>
+            <small>{isZh ? '继续只读查看' : 'Continue reading'}</small>
+          </button>
+          <button className="ui-button resource-search-submit" type="button" disabled={busy !== null} aria-label={isZh ? '移除阅读记录' : 'Remove reading record'} title={resource.kind === 'interactive' ? (isZh ? '仅移除阅读记录，保留结果' : 'Remove the reading record and keep the result') : (isZh ? '仅移除记录，保留原文件' : 'Remove the record and keep the file')} onClick={() => void forget(entry.id)}><PeerIcon name="close" size={14} /></button>
+        </div>; })}
+    </div> : null}
   </section>;
 }

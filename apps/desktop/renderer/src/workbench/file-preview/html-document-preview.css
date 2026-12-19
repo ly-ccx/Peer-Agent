@@ -1,0 +1,49 @@
+/* HTML 正文铺满阅读区。Markdown 的居中栏宽不能作用在这里。 */
+.resource-document-body[data-html-preview='true'],
+.workbench-diff-body[data-html-preview='true'] {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.resource-document-body[data-html-preview='true'] > .resource-document-sheet {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.resource-document-body[data-html-preview='true'] > .resource-document-sheet > .resource-document-meta {
+  flex: none;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.html-document-preview {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.html-document-preview > iframe[data-peer-html-preview='sandbox'] {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  border: 0;
+}
+
+.html-document-preview.is-fallback {
+  display: block;
+  overflow: auto;
+}

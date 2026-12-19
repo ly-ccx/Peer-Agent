@@ -583,18 +583,12 @@ impl GroupChatOrchestrator {
 
     fn resolve_attachment(&self, reference: &GroupAttachmentRef) -> Result<Value> {
         let unavailable = || ProjectError::code("GROUP_ATTACHMENT_UNAVAILABLE");
-        let conversation = self
-            .profile(&reference.workspace_id)
-            .and_then(|p| p.agent_conversation_id)
-            .ok_or_else(unavailable)?;
-        let message = peer_store::ConversationStore::new(&self.home)
-            .read_committed_message(&conversation, &reference.message_id)
-            .map_err(|_| unavailable())?
-            .history
-            .messages
-            .into_iter()
-            .find(|row| row["role"] == "user" && row["kind"] == "user_input")
-            .ok_or_else(unavailable)?;
+        let message = crate::BotDirectory::new(&self.home)
+            .committed_bot_message(&reference.workspace_id, None, &reference.message_id)
+            .map_err(|_| unavailable())?;
+        if message["role"] != "user" || message["kind"] != "user_input" {
+            return Err(unavailable());
+        }
         crate::attachments::attachments_from_messages_persisted(
             &[message],
             std::slice::from_ref(&reference.message_id),

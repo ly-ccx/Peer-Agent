@@ -69,13 +69,16 @@ fn ordinary_recovery_settles_billing_only_after_a_canonical_legacy_stop() {
     assert_eq!(facts["facts"]["stop"], stop);
     assert_eq!(facts["facts"]["unknownUsage"], true);
     let repaired_index = std::fs::read(&index).unwrap();
-    let repaired_ledger = std::fs::read(&ledger).unwrap();
+    let repaired_ledger = crate::pending::pending_rows(&fixture.home()).into_bytes();
     let row: Value = serde_json::from_slice(&repaired_ledger).unwrap();
     assert_eq!(row["id"], stream);
     assert_eq!(row["totalTokens"], 10);
     assert!(recover(&fixture, &id).status.success());
     assert_eq!(std::fs::read(index).unwrap(), repaired_index);
-    assert_eq!(std::fs::read(ledger).unwrap(), repaired_ledger);
+    assert_eq!(
+        crate::pending::pending_rows(&fixture.home()).into_bytes(),
+        repaired_ledger
+    );
 }
 
 #[test]
@@ -248,13 +251,13 @@ fn public_ordinary_owner_death_after_actual_effect_preserves_unknown_and_bills_o
         peer_protocol::ConversationDispatchPhase::OutcomeUnknown
     );
     assert!(!recovered.permits_new_run());
-    let ledger = std::fs::read(fixture.home().join("usage/requests.jsonl")).unwrap();
+    let ledger = crate::pending::pending_rows(&fixture.home()).into_bytes();
     assert_eq!(std::str::from_utf8(&ledger).unwrap().lines().count(), 1);
     let again = recover(&fixture, id);
     assert_eq!(again.status.code(), Some(1));
     assert_eq!(run_facts(&fixture, id), recovered);
     assert_eq!(
-        std::fs::read(fixture.home().join("usage/requests.jsonl")).unwrap(),
+        crate::pending::pending_rows(&fixture.home()).into_bytes(),
         ledger
     );
     assert_eq!(
@@ -473,7 +476,8 @@ fn fixture_ordinary_legacy_display_start_with_existing_pid_stays_unproven_and_un
     cmd.env("PEER_NATIVE_ORDINARY_FAULT", "after_prepared")
         .args(["--access", "full", "Prepare one call"]);
     assert_eq!(wait(cmd.spawn().unwrap()).status.code(), Some(88));
-    let mut meta = fixture.metadata();
+    let store = ConversationStore::new(fixture.home());
+    let mut meta = store.list_all_metas_with_counts().unwrap().pop().unwrap();
     let id = meta["id"].as_str().unwrap().to_owned();
     // Synthetic old control record, actual still-live OS PID. No running Host
     // watches this fixture, so changing its record cannot cancel a real task.
@@ -490,7 +494,15 @@ fn fixture_ordinary_legacy_display_start_with_existing_pid_stays_unproven_and_un
         "macos:{}",
         String::from_utf8_lossy(&old.stdout).trim()
     ));
-    let index = fixture.home().join("conversations/index.jsonl");
+    // Import this synthetic legacy snapshot into a fresh store. Editing
+    // the frozen index of the original store would test external tampering.
+    let previous = fixture.root.path().join("previous");
+    std::fs::rename(fixture.home(), &previous).unwrap();
+    let dir = fixture.home().join("conversations");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = format!("{id}.jsonl");
+    std::fs::copy(previous.join("conversations").join(&file), dir.join(file)).unwrap();
+    let index = dir.join("index.jsonl");
     let original = format!("{meta}\n");
     std::fs::write(&index, &original).unwrap();
     let mut command = recovery_command(&fixture, &id);
@@ -888,13 +900,13 @@ fn fixture_ordinary_recovery_prepared_grant_result_and_billing_crash_windows() {
         if let Some(grant) = grant_before {
             assert_eq!(message["permissionGrants"], json!(grant));
         }
-        let ledger = std::fs::read(fixture.home().join("usage/requests.jsonl")).unwrap();
+        let ledger = crate::pending::pending_rows(&fixture.home()).into_bytes();
         assert_eq!(std::str::from_utf8(&ledger).unwrap().lines().count(), 1);
         let again = recover(&fixture, id);
         assert_eq!(again.status.code(), Some(0));
         assert_eq!(run_facts(&fixture, id), settled);
         assert_eq!(
-            std::fs::read(fixture.home().join("usage/requests.jsonl")).unwrap(),
+            crate::pending::pending_rows(&fixture.home()).into_bytes(),
             ledger
         );
         assert_eq!(

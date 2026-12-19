@@ -70,3 +70,6 @@ CREATE TABLE bus_rates (bot TEXT NOT NULL, bucket TEXT NOT NULL, tokens REAL NOT
 CREATE TABLE bus_routes (issuer TEXT NOT NULL, recipient TEXT NOT NULL, correlation TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX route_window ON bus_routes(correlation,issuer,recipient,at);
 CREATE INDEX route_cleanup ON bus_routes(at);
+CREATE INDEX IF NOT EXISTS audit_bot_at ON bus_audit_log(bot,at DESC,seq DESC);
+CREATE INDEX IF NOT EXISTS message_bot_at ON bus_messages(issuer,created DESC);
+CREATE INDEX IF NOT EXISTS delivery_recipient ON bus_deliveries(recipient,message);

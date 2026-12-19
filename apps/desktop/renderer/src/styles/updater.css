@@ -239,7 +239,7 @@
 
   .updater-modal-hero {
     padding: 20px 20px 14px;
-    border-bottom: 1px solid var(--chrome-hairline);
+    border: 0;
     background: linear-gradient(
       180deg,
       color-mix(in srgb, var(--graphite-base) 4%, transparent),
@@ -326,7 +326,7 @@
     justify-content: space-between;
     gap: 12px;
     padding: 14px 20px 16px;
-    border-top: 1px solid var(--chrome-hairline);
+    border: 0;
     background: color-mix(in srgb, var(--paper-raised) 88%, var(--graphite-base) 3%);
   }
 
@@ -443,8 +443,8 @@
   .updater-btn {
     padding: 7px 16px;
     border-radius: var(--ui-radius-control);
-    border: 1px solid var(--chrome-hairline-strong);
-    background: var(--paper-hover);
+    border: 0;
+    background: var(--control-fill);
     color: var(--graphite-base);
     font-size: 13px;
     cursor: pointer;
@@ -452,12 +452,12 @@
   }
 
   .updater-btn:hover {
-    background: var(--paper-active);
+    background: var(--control-fill-hover);
   }
 
   .updater-btn.primary {
     background: var(--chrome-keycap-bg);
-    border-color: var(--chrome-keycap-border);
+    border: 0;
     color: var(--chrome-keycap-fg);
     box-shadow: var(--chrome-keycap-shadow);
   }

@@ -3,11 +3,13 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { DrawerSession } from '../state/drawerState';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import { CoordinationLog } from '../coordination/CoordinationLog';
 
 /** Renders host receipts and task relationships; it never drives a transition. */
 export function CoordinationDetails({session,i18n,onSelect,workspaceId}: {readonly session:DrawerSession;readonly i18n:I18nRuntime;readonly onSelect?:(id:string)=>void;readonly workspaceId?:string}) {
   const [release, setRelease] = useState<'idle' | 'pending' | 'requested' | { error: string }>('idle');
   const facts=session.coordination?.action==='parallel' ? undefined : session.coordination;
+  const showLegacyLog = Boolean(session.coordination && workspaceId);
   const unknownCount=session.withdrawalUnknownCallIds?.length || 0;
   const blocker = session.resourceBlocker;
   const closure = session.executionClaimClosure;
@@ -23,7 +25,7 @@ export function CoordinationDetails({session,i18n,onSelect,workspaceId}: {readon
       setRelease('requested');
     } catch { setRelease({ error: 'UNAVAILABLE' }); }
   }
-  if (!facts && !unknownCount && !blocker && !closure) return null;
+  if (!facts && !unknownCount && !blocker && !closure && !showLegacyLog) return null;
   const key=facts?.phase==='awaiting_outcome' ? 'unknown' : facts?.phase==='blocked' ? 'blocked' : facts?.phase==='completed' ? 'applied' : 'pending';
   const executionKey = facts?.executionEffect === 'unknown' ? 'unknown' : facts?.executionEffect === 'rejected' || facts?.executionAdmission === 'rejected' ? 'blocked'
     : facts?.executionEffect === 'applied' ? 'executionObserved' : facts?.executionAdmission ? 'executionQueued' : null;
@@ -59,5 +61,6 @@ export function CoordinationDetails({session,i18n,onSelect,workspaceId}: {readon
       {related===facts.replacementSessionId ? i18n.t('projectAgent.task.coordination.replacement',{title:facts.replacementTitle || i18n.t('projectAgent.drawer.replacement')}) : i18n.t('projectAgent.task.coordination.prior')}
       <PeerIcon name="arrowUpRight" size={13} />
     </button> : null}
+    {showLegacyLog ? <CoordinationLog workspaceId={workspaceId!} sessionId={session.sessionId} followUpEpoch={session.followUpEpoch} i18n={i18n} /> : null}
   </section>;
 }

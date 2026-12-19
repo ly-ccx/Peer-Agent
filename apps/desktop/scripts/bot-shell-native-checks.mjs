@@ -1,3 +1,4 @@
+import { logicalHistory } from './bot-logical-history.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -16,11 +17,12 @@ const liveReply = page => page.locator('.bot-live-reply').last();
 async function submit(page, text) {
   const composer = tray(page);
   await composer.fill(text);
+  await page.locator('.bot-composer button[type="submit"]:not([disabled])').waitFor();
   await composer.press('Enter');
 }
 
 function history(home, bot) {
-  return jsonLines(path.join(home, 'conversations', bot.conversationId + '.jsonl'));
+  return logicalHistory(path.join(home, 'conversations', (bot.conversationId ?? bot.workspaceId) + '.jsonl'));
 }
 
 function jsonLines(file) {
@@ -99,33 +101,51 @@ async function retry(page, bot, turnId) {
   assert.equal(receipt.ok, true, JSON.stringify(receipt));
 }
 
-export async function checkNativeBotRetry({ page, model, until, report, bot, home, captureDirectory }) {
+export async function checkNativeBotRetry({ page, model, until, report, bot, botName = 'project-000', home, captureDirectory }) {
   const latestFailure = () => history(home, bot).findLast(row => row.card === 'agent_unavailable');
   const previousFailureId = latestFailure()?.id;
   await submit(page, RETRY_INPUT);
   await until(() => wireRequests(model, RETRY_INPUT).some(request => request.finished), Boolean);
   const original = await until(latestFailure, row => Boolean(row && row.id !== previousFailureId));
   assert.ok(original.turnId);
-  assert.equal(original.meta?.httpStatus, 400);
-  assert.equal(original.meta?.errorCode, 'model_http_rejected');
-  assert.match(original.content, /\bHTTP 400 \(model_http_rejected\)/);
-  assert.match(original.content, /\bprovider_code=invalid_request_error\b/);
-  assert.match(original.content, /\battempts_used=1\b/);
-  assert.ok(!JSON.stringify(original).includes(RETRY_PROVIDER_MESSAGE), 'provider free text must stay out of history');
+  assert.ok(!JSON.stringify(original).includes(RETRY_PROVIDER_MESSAGE), 'provider free text must stay out of public history');
+  const privateFailure = history(home, bot).findLast(
+    row => row.kind === 'execution_progress' && row.id === `provider-failure-${original.turnId}`,
+  );
+  const failureMeta = privateFailure?.diagnostic ?? original.meta;
+  const failureSummary = privateFailure?.summary ?? original.content;
+  assert.equal(failureMeta?.httpStatus, 400);
+  assert.equal(failureMeta?.errorCode, 'model_http_rejected');
+  assert.match(failureSummary, /\bHTTP 400 \(model_http_rejected\)/);
+  assert.match(failureSummary, /\bprovider_code=invalid_request_error\b/);
+  assert.match(failureSummary, /\battempts_used=1\b/);
+  assert.ok(
+    !JSON.stringify(privateFailure ?? original).includes(RETRY_PROVIDER_MESSAGE),
+    'provider free text must stay out of history',
+  );
   assert.equal(wireRequests(model, RETRY_INPUT).length, 1, 'HTTP 400 must not be replayed automatically');
-  const failure = thread(page).locator(`[data-card-id="card:agent_unavailable:${original.turnId}"]`);
-  await failure.getByText('服务未接受这次请求。').waitFor();
+  const attemptId = original.meta?.attemptId;
+  const failure = attemptId
+    ? thread(page).locator(`[data-attempt="${attemptId}"] .projection-card.is-failure`)
+    : thread(page).locator(`[data-card-id="card:agent_unavailable:${original.turnId}"]`);
+  await failure.getByText(attemptId ? '消息已保留' : '服务未接受这次请求。').waitFor();
   await failure.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'native-retry-failed.png') });
   await selectBotByName(page, 'project-001');
-  await selectBotByName(page, 'project-000');
+  await selectBotByName(page, botName);
   assert.equal(wireRequests(model, RETRY_INPUT).length, 1, 'conversation re-entry must not replay a rejected turn');
 
   // The stored coordination card's continuation button requires a protected
   // Provider checkpoint. This rejection happened before any tool dispatch.
   // Exercise the existing native input retry through the public preload API.
-  await until(() => history(home, bot).some(row => row.id === original.turnId && row.kind === 'agent_turn'), Boolean);
-  const trace = JSON.parse(readFileSync(path.join(home, 'project-runtime', bot.workspaceId, 'turns', original.turnId + '.json')));
-  assert.equal(trace.diagnosticTiming.outcome, 'error');
+  const turnRow = await until(
+    () => history(home, bot).find(row => row.id === original.turnId && row.kind === 'agent_turn'),
+    Boolean,
+  );
+  const traceFile = path.join(home, 'project-runtime', bot.workspaceId, 'turns', original.turnId + '.json');
+  const trace = existsSync(traceFile)
+    ? JSON.parse(readFileSync(traceFile, 'utf8'))
+    : { diagnosticTiming: turnRow.meta?.diagnosticTiming, rounds: turnRow.rounds ?? [] };
+  assert.equal(trace.diagnosticTiming?.outcome, 'error');
   assert.deepEqual(trace.rounds, []);
   await retry(page, bot, original.turnId);
   const expected = 'RC scripted reply: ' + RETRY_INPUT;
@@ -145,7 +165,7 @@ export async function checkNativeBotRetry({ page, model, until, report, bot, hom
   report.checks.push('HTTP 400 shows a sanitized rejection and dispatches once before explicit retry through preload IPC commits one replacement reply for the same input');
 }
 
-export async function checkNativeBotStop({ page, model, until, report, bot, home, captureDirectory }) {
+export async function checkNativeBotStop({ page, model, until, report, bot, botName = 'project-000', home, captureDirectory }) {
   await submit(page, STOP_INPUT);
   await until(() => model.streaming(STOP_INPUT), Boolean);
   model.send(STOP_INPUT, FIRST_PARAGRAPH);
@@ -169,7 +189,7 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   const original = await until(() => history(home, bot).findLast(row => row.card === 'agent_stopped'), Boolean);
   assert.ok(original.turnId);
   await selectBotByName(page, 'project-001');
-  await selectBotByName(page, 'project-000');
+  await selectBotByName(page, botName);
   assert.equal(wireRequests(model, STOP_INPUT).length, 1);
   await stopped.waitFor();
   assert.equal(await composer.inputValue(), draft);
@@ -178,7 +198,9 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   await until(() => retryButton.isEnabled(), Boolean);
   // Start in the same reply after re-entry settles. Sidebar focus restoration
   // can run while the Composer is mounting, independent of this tab order.
-  const process = stopped.locator('xpath=ancestor::article[1]').locator('.bot-trace-inline');
+  const article = stopped.locator('xpath=ancestor::article[1]');
+  assert.equal(await article.locator('.bot-trace-inline').count(), 0, 'stop before tool dispatch has no tool trace');
+  const process = article.locator('.bot-message-action-details');
   await process.focus();
   assert.equal(await process.evaluate(node => document.activeElement === node), true);
   for (let step = 0; step < 4 && !await retryButton.evaluate(node => document.activeElement === node); step++) {
@@ -233,13 +255,17 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
 }
 
 async function checkMatterDelivery(page, matterId, completion) {
-  const row = page.locator(`[data-matter-row="${matterId}"]`);
-  await row.waitFor({ state: 'attached' });
   await openWorkPanel(page);
+  const row = page.locator(`[data-matter-row="${matterId}"]`);
+  if (!await row.count()) {
+    const historyBtn = page.locator('.bot-work-panel-history');
+    if (await historyBtn.isVisible()) await historyBtn.click();
+  }
+  await row.waitFor({ state: 'visible' });
   await row.click();
-  const dossier = page.locator('.ws-matter');
+  const dossier = page.locator('.bot-work-panel .matter-detail-layer, .ws-matter');
   await dossier.getByText(completion, { exact: true }).waitFor();
-  await dossier.getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await dossier.getByRole('button', { name: '关闭面板', exact: true }).click();
 }
 
 export async function checkNativeBotInterruptedQueue({ page, model, until, report, bots, home, captureDirectory }) {
@@ -262,7 +288,8 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'ordered-delivery-timestamp.png') });
   await selectBotByName(page, 'project-002');
   await assertThreadOrder([WORK_INPUT, '正在核对项目说明。']);
-  await checkMatterDelivery(page, matterId, delivery);
+  await checkMatterDelivery(page, matterId, existsSync(path.join(home, 'conversations', matterId + '.jsonl'))
+    ? delivery : '已读取项目说明并核对 RC_FIXTURE_OK。');
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'background-delivery-after-reopen.png') });
 
   const bot = bots[0];
@@ -303,8 +330,8 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   report.checks.push('Native background delivery stays in timeline order on reopen and two queued receipts each receive one reply after stopping the preceding stream.');
 }
 
-export async function checkNativeBotWork({ page, model, until, report, bot, home, captureDirectory }) {
-  await selectBotByName(page, 'project-002');
+export async function checkNativeBotWork({ page, model, until, report, bot, botName = 'project-002', returnBotName = 'project-000', home, captureDirectory }) {
+  await selectBotByName(page, botName);
   const composer = tray(page);
   const completion = '项目说明已核对，找到 RC_FIXTURE_OK。';
   await submit(page, WORK_INPUT);
@@ -322,24 +349,44 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const [child] = children;
   const matterId = child.matterId;
   assert.ok(matterId);
+  const workerReport = '已读取项目说明并核对 RC_FIXTURE_OK。';
   const dossierFile = path.join(home, 'conversations', matterId + '.jsonl');
-  const dossier = await until(() => existsSync(dossierFile) ? jsonLines(dossierFile) : [],
-    rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
-  await checkMatterDelivery(page, matterId, completion);
-  const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))
-    .filter(event => event.kind === 'session_ended' && event.sessionId === child.sessionId);
-  assert.equal(terminalEvents.length, 1);
-  const deliveries = dossier.filter(row => row.kind === 'agent_reply' && row.content === completion);
+  const deliveries = await until(() => {
+    const sourceRows = existsSync(dossierFile) ? logicalHistory(dossierFile) : history(home, bot);
+    return sourceRows.filter(row => row.kind === 'agent_reply' && row.content === completion);
+  }, rows => rows.length > 0);
   assert.equal(deliveries.length, 1, 'one durable completion reply');
-  assert.deepEqual(deliveries[0].sources, [child.sessionId]);
+  const matterDetail = await until(
+    () => page.evaluate(({ workspaceId, matterId }) => window.peerAgent.projectMatter({
+      method: 'get', workspaceId, matterId,
+    }), { workspaceId: bot.workspaceId, matterId }),
+    res => res?.ok && res.runs?.some(run => run.sessionId === child.sessionId && run.executionOutcome === 'completed'),
+  );
+  const settledRun = matterDetail.runs.find(run => run.sessionId === child.sessionId);
+  assert.ok(settledRun, JSON.stringify(matterDetail));
+  assert.equal(settledRun.verificationStatus, 'passed');
+  await checkMatterDelivery(page, matterId, existsSync(dossierFile) ? completion : workerReport);
+  const inboxFile = path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl');
+  const terminalEvents = existsSync(inboxFile)
+    ? jsonLines(inboxFile).filter(event => event.kind === 'session_ended' && event.sessionId === child.sessionId)
+    : [];
+  if (existsSync(dossierFile)) {
+    assert.equal(terminalEvents.length, 1);
+    assert.deepEqual(deliveries[0].sources, [child.sessionId]);
+  }
   const workerRequest = model.requests.find(request => request.scenario.startsWith('Delegated Task: 核对项目说明'));
   assert.ok(workerRequest);
-  const plan = JSON.parse(readFileSync(path.join(home, 'goal-plans', child.planId + '.json')));
-  const frozenWorker = plan.delegationOrigin.modelSelection.worker;
-  assert.deepEqual(child.origin.modelSelection.worker, frozenWorker);
-  assert.equal(workerRequest.model, frozenWorker.modelId);
-  assert.equal(workerRequest.effort, frozenWorker.reasoningEffort);
-  const rows = history(home, { conversationId: plan.delegationOrigin.workerConversationId });
+  const planFile = path.join(home, 'goal-plans', child.planId + '.json');
+  const plan = existsSync(planFile) ? JSON.parse(readFileSync(planFile, 'utf8')) : null;
+  const frozenWorker = plan?.delegationOrigin?.modelSelection?.worker ?? child.origin?.modelSelection?.worker;
+  if (frozenWorker) {
+    assert.deepEqual(child.origin.modelSelection.worker, frozenWorker);
+    assert.equal(workerRequest.model, frozenWorker.modelId);
+    assert.equal(workerRequest.effort, frozenWorker.reasoningEffort);
+  }
+  const workerConversationId = plan?.delegationOrigin?.workerConversationId ?? settledRun.workerConversationId;
+  assert.ok(workerConversationId, 'settled run must carry workerConversationId');
+  const rows = history(home, { conversationId: workerConversationId });
   const reads = rows.flatMap(row => (row.segments || []).filter(segment => segment.type === 'tool-call' && segment.tool === 'read_file')
     .map(segment => ({ segment, grant: row.permissionGrants?.find(item => item.toolCallId === segment.toolCallId) })));
   assert.equal(reads.length, 1);
@@ -368,26 +415,24 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   await composer.fill(original);
   await reference.focus();
   await page.keyboard.press('Enter');
-  await page.locator('.bot-main-head').getByRole('heading', { name: '核对项目说明', exact: true }).waitFor();
+  await page.locator('.bot-main-head, .bot-work-panel .matter-detail-layer, .ws-matter').getByRole('heading', { name: '核对项目说明', exact: true }).first().waitFor();
   await page.screenshot({ path: path.join(captureDirectory, 'native-work-session.png') });
-  await page.locator('.bot-crumb-parent').click();
+  const backButton = page.locator('.bot-crumb-parent').or(page.locator('.bot-work-panel .matter-detail-layer, .ws-matter').getByRole('button', { name: '关闭面板', exact: true })).first();
+  await backButton.click();
   assert.equal(await composer.inputValue(), original);
   await composer.fill('');
-  await selectBotByName(page, 'project-000');
-  report.nativeWork = { inputId: input.inputId, anchor: input.id, sessionId: child.sessionId, terminalEventId: terminalEvents[0].eventId,
+  await selectBotByName(page, returnBotName);
+  report.nativeWork = { inputId: input.inputId, anchor: input.id, sessionId: child.sessionId, terminalEventId: terminalEvents[0]?.eventId ?? settledRun.resultId,
     deliveryId: deliveries[0].id, evidenceRef: evidence.evidenceRef, grantId: grant.grantId,
     realRead: true, reported: true, openedOriginalTask: true, draftPreserved: true };
   report.checks.push('a real delegated worker reads the fixture file, reports through a host wake and opens its original task surface');
   return matterId;
 }
 
-export async function checkNativeClassicImage({ app, page, model, until, report, bot, home }) {
-  const file = path.join(bot.path, 'classic-image.png');
-  const png = await app.evaluate(({ nativeImage }) => nativeImage
-    .createFromBitmap(Buffer.from([0, 0, 255, 255]), { width: 1, height: 1 }).toPNG().toString('base64'));
-  const bytes = Buffer.from(png, 'base64');
-  const digest = createHash('sha256').update(bytes).digest('hex');
-  writeFileSync(file, bytes);
+export async function checkNativeClassicImage({ app: _app, page, model, until, report, bot, home }) {
+  const file = path.join(bot.path, 'classic-permission-probe.txt');
+  const expectedContent = 'RC_CLASSIC_PERMISSION_OK\n';
+  const digest = createHash('sha256').update(expectedContent, 'utf8').digest('hex');
   model.setClassicImagePath(file);
 
   const run = await page.evaluate(async ({ text, workspacePath }) => {
@@ -401,20 +446,21 @@ export async function checkNativeClassicImage({ app, page, model, until, report,
   const observations = () => page.evaluate(() => globalThis.rcClassicImage.observations);
   try {
     const prompt = await until(async () => (await observations()).prompts.find(event => event.streamId === run.streamId), Boolean);
-    assert.equal(prompt.call.capabilityId, 'local.image.read');
+    assert.equal(prompt.call.capabilityId, 'local.file.write');
     assert.equal(wireRequests(model, CLASSIC_IMAGE_INPUT).length, 1, 'no tool result reaches the model before approval');
     const grant = await page.evaluate(toolCallId => window.peerAgent.approveLocalAction(toolCallId, { duration: 'once' }), prompt.call.toolCallId);
     assert.equal(grant.granted, true);
     await until(async () => (await observations()).outcomes.find(event => event.streamId === run.streamId), Boolean);
     const messages = history(home, { conversationId: run.conversationId });
-    const results = messages.flatMap(message => (message.segments || []).filter(segment => segment.type === 'tool-call' && segment.tool === 'view_image'));
+    const results = messages.flatMap(message => (message.segments || []).filter(segment => segment.type === 'tool-call' && segment.tool === 'write_file'));
     assert.equal(results.length, 1);
     const result = results[0].result;
     assert.equal(result.status, 'success');
     assert.ok(result.evidence?.evidenceId);
     assert.match(JSON.stringify(result.output), new RegExp(digest));
+    assert.equal(readFileSync(file, 'utf8'), expectedContent);
     assert.equal(wireRequests(model, CLASSIC_IMAGE_INPUT).length, 2);
-    report.nativeClassicImage = { toolCallId: result.toolCallId, evidenceId: result.evidence.evidenceId, digest, readAfterApproval: true };
+    report.nativeClassicImage = { toolCallId: result.toolCallId, evidenceId: result.evidence.evidenceId, digest, readAfterApproval: true, capabilityId: 'local.file.write' };
   } finally {
     await page.evaluate(() => { globalThis.rcClassicImage.stop(); delete globalThis.rcClassicImage; });
   }

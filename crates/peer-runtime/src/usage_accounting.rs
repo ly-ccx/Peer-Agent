@@ -17,6 +17,7 @@ pub struct UsageSnapshot {
 #[derive(Default)]
 pub struct RuntimeUsageAccounting {
     count: u64,
+    known_amounts: bool,
     last: Option<ProviderRequestUsage>,
     total: UsageAmounts,
     request_breakdown: Vec<RequestSpend>,
@@ -75,6 +76,7 @@ impl RuntimeUsageAccounting {
             return Err("native_usage_limit");
         }
         let count = sum(self.count, 1)?;
+        let known = usage.is_some();
         let mut total = self.total.clone();
         let request = if let Some(usage) = usage {
             let usage = normalized(usage)?;
@@ -118,11 +120,16 @@ impl RuntimeUsageAccounting {
             }
         }
         self.count = count;
+        self.known_amounts |= known;
         self.total = total;
         if metadata.capacity_bearing && request.is_some() {
             self.last = request;
         }
         Ok(())
+    }
+    /// An explicit all-zero provider report is still an observation.
+    pub fn has_known_usage(&self) -> bool {
+        self.known_amounts || !self.request_breakdown.is_empty()
     }
     pub fn snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {
@@ -141,6 +148,19 @@ impl RuntimeUsageAccounting {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    #[test]
+    fn absent_and_zero_reports_remain_distinct() {
+        let mut accounting = RuntimeUsageAccounting::default();
+        accounting
+            .observe(None, RequestMetadata::default())
+            .unwrap();
+        assert!(!accounting.has_known_usage());
+        accounting
+            .observe(Some(UsageAmounts::default()), RequestMetadata::default())
+            .unwrap();
+        assert!(accounting.has_known_usage());
+    }
+
     #[test]
     fn real_ts_usage_scope_sequences_match_at_every_request_boundary() {
         let data: Value = serde_json::from_str(include_str!(

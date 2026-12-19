@@ -145,13 +145,16 @@ fn live_mcp_claims_are_shared_only_by_the_owning_execution_and_never_when_unknow
         store.keep_live_connection(&connection, AT),
         Err(ResourceError::ClaimScope)
     );
-    let ResourceAcquire::Blocked(blocked) = store
+    // The connection is no longer a live writer. The next acquire reaps it.
+    let ResourceAcquire::Acquired(_) = store
         .acquire_owned(direct("foreign"), &scopes, None, AT)
         .unwrap()
     else {
-        panic!("unknown connection must block writes");
+        panic!("a dead retained connection must not block");
     };
-    assert_eq!(blocked.code, "execution_outcome_unknown");
+    let audit = store.stored_release(connection.id()).unwrap().unwrap();
+    assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
+    assert_eq!(audit["state"], "released");
 }
 
 #[test]
@@ -239,14 +242,21 @@ fn path_aliases_and_subdirectories_compete_across_workspaces() {
     store.dispatch_owned(&first, AT).unwrap();
     store.retain_owned_unknown(&first, AT).unwrap();
     drop(store);
-    let store = ExecutionResourceStore::open_existing(home.path()).unwrap();
-    assert_eq!(
+    let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+    assert!(matches!(
         store
-            .inspect_owned_resources(&[checkout_write_scope(alias).unwrap()])
-            .unwrap()
-            .unwrap()
-            .code,
-        "execution_outcome_unknown"
+            .acquire_owned(
+                direct("alias"),
+                &[checkout_write_scope(alias).unwrap()],
+                None,
+                AT
+            )
+            .unwrap(),
+        ResourceAcquire::Acquired(_)
+    ));
+    assert_eq!(
+        store.stored_release(first.id()).unwrap().unwrap()["releaseReason"],
+        "owner_dead_auto_reaped"
     );
 }
 

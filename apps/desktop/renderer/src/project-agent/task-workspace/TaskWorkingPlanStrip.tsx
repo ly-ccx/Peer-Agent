@@ -1,10 +1,11 @@
+import { createI18n } from '@peer-agent/i18n';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkingPlanStepStatus, WorkingPlanView } from '@peer-agent/protocol';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { PeerIcon, type PeerIconName } from '../../ui/icons';
 import '../styles/task-working-plan-strip.css';
 
-type PlanExecutionState = 'running' | 'inactive' | 'stopped' | 'failed' | 'blocked';
+type PlanExecutionState = 'waiting_parent_agent' | 'running' | 'inactive' | 'stopped' | 'failed' | 'blocked';
 type PlanStatus = WorkingPlanStepStatus | 'stopped' | 'failed' | 'inactive';
 
 const stepIcons: Record<Exclude<PlanStatus, 'in_progress'>, PeerIconName> = {
@@ -90,7 +91,7 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
   let status: PlanStatus = 'pending';
   if (executionState === 'failed' || executionState === 'stopped' || executionState === 'blocked') {
     status = executionState;
-  } else if (current && executionState === 'running') {
+  } else if ((current || blocked > 0) && executionState === 'running') {
     status = 'in_progress';
   } else if (blocked > 0) {
     status = 'blocked';
@@ -104,8 +105,12 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
     ? { pending: '待处理', in_progress: '进行中', completed: '已完成', blocked: '受阻', stopped: '已停止', failed: '执行失败', inactive: '未在执行' }
     : { pending: 'Pending', in_progress: 'In progress', completed: 'Completed', blocked: 'Blocked', stopped: 'Stopped', failed: 'Failed', inactive: 'Inactive' };
   const planLabel = isZh ? '执行计划' : 'Working plan';
-  const preview = status === 'in_progress' ? current?.title : statuses[status];
+  const waiting = executionState === 'waiting_parent_agent' && !blocked && !workingPlan.steps.some(step => step.status === 'blocked');
+  const partial = executionState === 'running' && blocked > 0;
+  const label = partial ? (isZh ? `进行中（${blocked} 步受阻）` : `In progress (${blocked} blocked)`) : waiting ? createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.plan.waitingBot') : statuses[status];
+  const preview = partial ? `${planLabel} · ${label}` : waiting ? `${label} ·` : status === 'in_progress' ? current?.title : statuses[status];
   const progressLabel = isZh ? `已完成 ${completed} 项，共 ${total} 项` : `${completed} of ${total} steps completed`;
+  const progressRatio = total > 0 ? Math.max(0, Math.min(1, completed / total)) : 0;
 
   return (
     <section ref={root} className="bot-working-plan" aria-label={planLabel}
@@ -150,26 +155,30 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
         <PeerIcon name="chevronUp" className="bot-working-plan-chevron" size={12} />
       </button>
       <div id={detailsId} className="bot-working-plan-details" role="region" inert={!expanded}
-        aria-hidden={!expanded} aria-label={isZh ? '计划步骤' : 'Plan steps'} data-open={expanded}>
+        aria-hidden={!expanded} aria-label={isZh ? '计划步骤' : 'Plan steps'} data-open={expanded} data-status={status}>
         <div className="bot-working-plan-head">
           <PlanIndicator status={status} animate={expanded && motionAllowed} />
-          <span className="bot-working-plan-count" aria-hidden="true">{completed}/{total}</span>
-          <span>{statuses[status]}</span>
-          <button ref={closeButton}
-            className="bot-working-plan-close"
-            type="button"
-            aria-label={isZh ? '收起执行计划' : 'Collapse working plan'}
-            onClick={() => {
-              restoreFocus.current = true;
-              setDisclosure('closed');
-            }}
-          >
-            <PeerIcon name="chevronDown" size={14} />
-          </button>
-        </div>
-        <div className="bot-working-plan-track" role="progressbar" aria-label={planLabel}
-          aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed} aria-valuetext={progressLabel}>
-          <div className="bot-working-plan-fill" style={{ transform: `scaleX(${completed / total})` }} />
+          <span className="bot-working-plan-head-label">{planLabel} · {label}</span>
+          <div className="bot-working-plan-meter-wrap">
+            <div className="bot-working-plan-track" role="progressbar" aria-label={planLabel}
+              aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed} aria-valuetext={progressLabel}
+              data-status={status}>
+              <div className="bot-working-plan-fill" data-status={status}
+                style={{ transform: `scaleX(${progressRatio})` }} />
+            </div>
+            <span className="bot-working-plan-count" aria-hidden="true">{completed}/{total}</span>
+            <button ref={closeButton}
+              className="bot-working-plan-close"
+              type="button"
+              aria-label={isZh ? '收起执行计划' : 'Collapse working plan'}
+              onClick={() => {
+                restoreFocus.current = true;
+                setDisclosure('closed');
+              }}
+            >
+              <PeerIcon name="chevronDown" size={14} />
+            </button>
+          </div>
         </div>
         <div className="bot-working-plan-scroll" tabIndex={0}>
           <ol className="bot-working-plan-steps" role="list">
@@ -197,7 +206,10 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
           </ol>
           {workingPlan.invariants?.length ? (
             <div className="bot-working-plan-invariants">
-              <span>{isZh ? '执行约束' : 'Invariants'}</span>
+              <div className="bot-working-plan-invariants-head">
+                <PeerIcon name="shieldCheck" size={13} />
+                <span>{isZh ? '执行约束' : 'Invariants'}</span>
+              </div>
               <ul>{workingPlan.invariants.map((invariant, index) => <li key={index}>{invariant}</li>)}</ul>
             </div>
           ) : null}

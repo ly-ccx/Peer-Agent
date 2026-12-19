@@ -118,10 +118,10 @@ test('lane appearing only in result (not in args) is still included', () => {
   assert.equal(view.lanes[0].laneId, 'z');
 });
 
-test('malformed result string degrades gracefully to running', () => {
+test('malformed non-empty settled result string never regresses to running', () => {
   const view = buildBatchSearchView({ queries: [{ id: 'a', query: 'x' }] }, 'not-json{');
-  assert.equal(view.status, 'running');
-  assert.equal(view.lanes[0].phase, 'running');
+  assert.equal(view.status, 'failed');
+  assert.equal(view.lanes[0].phase, 'failed');
 });
 
 test('lanePhaseLabel localizes completed phase', () => {
@@ -171,4 +171,130 @@ test('failed/blocked batch_search without lanes settles all lanes with error rea
   assert.equal(view.lanes[0].phase, 'failed');
   assert.equal(view.lanes[0].errorMessage, 'tool_arguments_invalid');
   assert.equal(view.lanes[1].phase, 'failed');
+});
+
+test('live Rust stream outer envelope with outputPreview metadata shell resolves output lanes as completed', () => {
+  const envelope = JSON.stringify({
+    toolCallId: 'call_live_59_a',
+    capabilityId: 'local.search.aggregate',
+    status: 'success',
+    output: {
+      status: 'success',
+      laneCount: 2,
+      completedCount: 2,
+      failedCount: 0,
+      lanes: [
+        { id: 'lane-1', label: 'deliveryContract', query: 'deliveryContract', status: 'completed', matchCount: 5 },
+        { id: 'lane-2', label: 'contract_missing', query: 'contract_missing', status: 'completed', matchCount: 3 },
+      ],
+      aggregated: {
+        totalUniqueMatches: 8,
+        truncated: false,
+        matches: [{ path: 'crates/peer-project-agent/src/matter/contract.rs', line: 48, text: 'deliveryContract', hitCount: 2, laneIds: ['lane-1'] }],
+      },
+    },
+    outputPreview: { kind: 'json' },
+  });
+  const view = buildBatchSearchView(
+    {
+      queries: [
+        { id: 'lane-1', label: 'deliveryContract', query: 'deliveryContract' },
+        { id: 'lane-2', label: 'contract_missing', query: 'contract_missing' },
+      ],
+    },
+    envelope,
+  );
+  assert.equal(view.status, 'success');
+  assert.equal(view.lanes.length, 2);
+  assert.equal(view.lanes[0].phase, 'completed');
+  assert.equal(view.lanes[0].resultCount, 5);
+  assert.equal(view.lanes[1].phase, 'completed');
+  assert.equal(view.lanes[1].resultCount, 3);
+  assert.equal(view.aggregate?.totalUniqueMatches, 8);
+});
+
+test('live Rust stream outer envelope with offloaded local_tool_result_ref recovers all 4 lanes and totalUniqueMatches', () => {
+  const truncatedPreview = '{"status":"success","laneCount":4,"completedCount":4,"failedCount":0,"lanes":['
+    + '{"id":"lane-1","label":"deliveryContract","query":"deliveryContract","status":"completed","matchCount":24,"truncated":false},'
+    + '{"id":"lane-2","label":"matter","query":"matter","status":"completed","matchCount":31,"truncated":false},'
+    + '{"id":"lane-3","label":"架构改版","query":"架构改版","status":"completed","matchCount":12,"truncated":false},'
+    + '{"id":"lane-4","label":"spec.md","query":"spec.md","status":"completed","matchCount":19,"truncated":false}'
+    + '],"aggregated":{"totalUniqueMatches":86,"truncated":true,"matches":[{"path":"a.md","line":1,"text":"x';
+  const envelope = JSON.stringify({
+    toolCallId: 'call_live_59_b',
+    capabilityId: 'local.search.aggregate',
+    status: 'success',
+    output: {
+      kind: 'local_tool_result_ref',
+      chars: 28412,
+      preview: truncatedPreview,
+      truncated: true,
+    },
+    outputPreview: { kind: 'json' },
+  });
+  const view = buildBatchSearchView(
+    {
+      queries: [
+        { id: 'lane-1', label: 'deliveryContract', query: 'deliveryContract' },
+        { id: 'lane-2', label: 'matter', query: 'matter' },
+        { id: 'lane-3', label: '架构改版', query: '架构改版' },
+        { id: 'lane-4', label: 'spec.md', query: 'spec.md' },
+      ],
+    },
+    envelope,
+  );
+  assert.equal(view.status, 'success');
+  assert.deepEqual(view.lanes.map((l) => l.phase), ['completed', 'completed', 'completed', 'completed']);
+  assert.equal(view.aggregate?.totalUniqueMatches, 86);
+});
+
+test('stream-truncated Rust tool-result JSON string recovers settled lanes and never hangs in running', () => {
+  const fullEnvelope = JSON.stringify({
+    toolCallId: 'call_trunc',
+    capabilityId: 'local.search.aggregate',
+    status: 'success',
+    output: {
+      kind: 'local_tool_result_ref',
+      preview: '{"status":"success","lanes":[{"id":"a","status":"completed","matchCount":4},{"id":"b","status":"completed","matchCount":9}],"aggregated":{"totalUniqueMatches":13,"matches":[]}}',
+    },
+    outputPreview: { kind: 'json' },
+  });
+  const streamTruncated = `${fullEnvelope.slice(0, fullEnvelope.length - 40)}… [truncated at 16384 chars at 210ms]`;
+  const view = buildBatchSearchView(
+    { queries: [{ id: 'a', query: 'foo' }, { id: 'b', query: 'bar' }] },
+    streamTruncated,
+  );
+  assert.equal(view.status, 'success');
+  assert.deepEqual(view.lanes.map((l) => l.phase), ['completed', 'completed']);
+  assert.equal(view.aggregate?.totalUniqueMatches, 13);
+});
+
+test('outer Rust failed and denied envelopes map to failed and blocked with error details', () => {
+  const failed = buildBatchSearchView(
+    { queries: [{ id: 'a', query: 'foo' }] },
+    JSON.stringify({
+      toolCallId: 'call_err',
+      capabilityId: 'local.search.aggregate',
+      status: 'failed',
+      error: { code: 'SEARCH_FAILED', message: 'ripgrep unavailable' },
+      outputPreview: { kind: 'json' },
+    }),
+  );
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.lanes[0].phase, 'failed');
+  assert.equal(failed.lanes[0].errorMessage, 'ripgrep unavailable');
+
+  const denied = buildBatchSearchView(
+    { queries: [{ id: 'a', query: 'foo' }] },
+    JSON.stringify({
+      toolCallId: 'call_deny',
+      capabilityId: 'local.search.aggregate',
+      status: 'denied',
+      error: { code: 'PERMISSION_DENIED', message: 'search denied by policy' },
+      outputPreview: { kind: 'json' },
+    }),
+  );
+  assert.equal(denied.status, 'blocked');
+  assert.equal(denied.lanes[0].phase, 'failed');
+  assert.equal(denied.lanes[0].errorMessage, 'search denied by policy');
 });

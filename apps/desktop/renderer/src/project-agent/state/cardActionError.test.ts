@@ -17,3 +17,12 @@ test('recovery refusal explains the required next step without raw error codes',
   assert.equal(cardActionErrorKey('RECOVERY_CHECKPOINT_UNAVAILABLE'), 'projectAgent.chat.recoveryMissingCheckpoint');
   assert.equal(cardActionErrorKey('WORK_BUDGET_LIMITED'), 'projectAgent.chat.budgetExhausted');
 });
+
+test('approval, revision, retry, and browser upload action conflicts map to specific localized keys', () => {
+  assert.equal(cardActionErrorKey('REVISION_CONFLICT'), 'projectAgent.chat.cardActionRevisionConflict');
+  assert.equal(cardActionErrorKey('APPROVAL_STALE_REVISION'), 'projectAgent.chat.cardActionApprovalStale');
+  assert.equal(cardActionErrorKey('APPROVAL_NOT_LIVE'), 'projectAgent.chat.cardActionApprovalNotLive');
+  assert.equal(cardActionErrorKey('PERSISTENT_RULE_NOT_ALLOWED'), 'projectAgent.chat.cardActionPersistentRuleNotAllowed');
+  assert.equal(cardActionErrorKey('RETRY_IN_FLIGHT'), 'projectAgent.chat.cardActionRetryInFlight');
+  assert.equal(cardActionErrorKey('BROWSER_UPLOAD_SELECTION_REQUIRED'), 'projectAgent.chat.cardActionBrowserUploadRequired');
+});

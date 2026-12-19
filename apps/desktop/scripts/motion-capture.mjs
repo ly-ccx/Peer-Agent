@@ -11,6 +11,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
     const triggers = panel ? [node, panel.querySelector('.matter-icon-button')]
       : [node.querySelector(':scope > summary')];
     let clicks = 0, lastClick = null, raf = 0, finished = false, deadline;
+    let previousSettledOpen;
     const finish = timeoutPhase => {
       if (finished) return;
       finished = true;
@@ -24,6 +25,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
     };
     const mark = () => {
       lastClick = performance.now(); clicks += 1;
+      previousSettledOpen = undefined;
       // Keep the6s deadline for all intended input. Only its completion starts
       // a separate bounded observation; an extra click cannot extend the cap.
       if (clicks === expectedClicks) {
@@ -68,7 +70,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
         for (const [target, element] of [['panel', panel], ['scrim', scrim], ['primary', primary]]) {
           for (const animation of element?.getAnimations() ?? []) {
             const property = animation.transitionProperty;
-            if (property && (animation.pending || animation.playState === 'running')) transitioning = true;
+            if (property && (animation.pending || animation.playState === 'running' || animation.playState === 'paused')) transitioning = true;
             if (!property || seen.has(animation) || !animation.effect) continue;
             seen.add(animation);
             const frames = animation.effect.getKeyframes();
@@ -84,8 +86,16 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
           }
         }
       }
-      // A delayed renderer or compositor can still be settling at 480 ms.
-      if (clicks >= expectedClicks && now - lastClick >= 480 && !transitioning) finish(null);
+      // CSS can finish before BotWorkPanel's preserved frame and React's hidden
+      // commit. Confirm the same committed state on two consecutive idle frames.
+      let settled = true;
+      if (panel) {
+        const { open, hidden, inert } = samples.at(-1);
+        const committed = !transitioning && hidden === !open && inert === !open;
+        settled = committed && previousSettledOpen === open;
+        previousSettledOpen = committed ? open : undefined;
+      }
+      if (clicks >= expectedClicks && now - lastClick >= 480 && settled) finish(null);
       else raf = requestAnimationFrame(frame);
     };
     deadline = setTimeout(() => finish('input'), 6000);

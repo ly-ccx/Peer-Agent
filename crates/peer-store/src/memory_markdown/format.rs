@@ -34,6 +34,10 @@ pub struct MemoryFrontmatter {
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub importance: Option<u8>,
@@ -196,6 +200,8 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
                 | "anchors"
                 | "scope"
                 | "importance"
+                | "topic_key"
+                | "topic_value"
                 | "applicability"
                 | "created_at"
                 | "last_used_at"
@@ -215,6 +221,8 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
             key.as_str(),
             "scope"
                 | "importance"
+                | "topic_key"
+                | "topic_value"
                 | "applicability"
                 | "created_at"
                 | "last_used_at"
@@ -277,7 +285,19 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
     metadata.details = serde_json::from_value(details.into())
         .map_err(|_| FormatError::at_start("invalid_details"))?;
     let details = &metadata.details;
-    if details.importance.is_some_and(|v| !(1..=5).contains(&v))
+    if details.topic_key.is_some() != details.topic_value.is_some()
+        || details.topic_key.as_ref().is_some_and(|v| {
+            v.is_empty()
+                || v.len() > 120
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+        || details
+            .topic_value
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.chars().count() > 200)
+        || details.importance.is_some_and(|v| !(1..=5).contains(&v))
         || details
             .created_at
             .iter()

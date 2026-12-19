@@ -7,6 +7,7 @@ import * as jsxRuntime from 'react/jsx-runtime';
 import ts from 'typescript';
 import { BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, generateAvatar, type BotAvatar as Avatar } from '@peer-agent/protocol';
 import * as catParts from './botCatParts.ts';
+import * as channelBadge from './botChannelBadge.ts';
 import * as avatarState from './state/botAvatarState.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -16,7 +17,15 @@ function loadAvatar(imageData: unknown = null) {
   const imports: Record<string, unknown> = {
     react: { useEffect() {}, useState: () => [imageData] },
     'react/jsx-runtime': jsxRuntime,
-    '../clientApi': {}, './ExecutorIcon': {}, './CatWorkshopPortrait': {},
+    '../clientApi': {},
+    './botChannelBadge': channelBadge,
+    './styles/bot-avatar-badge.css': {},
+    './ExecutorIcon': {
+      ExecutorIcon: (props: { kind?: string; manifestId?: string | null; className?: string }) => jsxRuntime.jsx('svg', {
+        'data-executor-kind': props.kind, 'data-runtime-brand': props.manifestId, className: props.className,
+      }),
+    },
+    './CatWorkshopPortrait': {},
     './botCatParts': catParts, './state/botAvatarState': avatarState,
     './state/useAvatarMotion': { useAvatarMotion: () => ({ active: false }) },
   };
@@ -106,4 +115,46 @@ test('uploaded images use the shared corner radius and fall back to the generate
   const PhotoAvatar = loadAvatar({ key: 'bot:photo', dataUrl: 'data:image/png;base64,AA==' });
   assert.match(renderToStaticMarkup(PhotoAvatar({ workspaceId, label, avatar })), /class="bot-avatar bot-avatar-image"/);
   assert.match(read('./styles/bot-list.css'), /\.bot-avatar-image\s*\{[^}]*border-radius: var\(--ui-radius-avatar\)/);
+});
+
+test('channel badges sit on the top-right sky opening and leave the bottom-right status point alone', () => {
+  const workspaceId = 'bot', label = 'Peer';
+  const avatar = { ...generateAvatar(workspaceId), shape: 'circle' } as const;
+  const BotAvatar = loadAvatar();
+  const plain = renderToStaticMarkup(BotAvatar({ workspaceId, label, avatar }));
+  assert.equal(plain.includes('bot-avatar-channel-badge'), false);
+  assert.equal(plain.includes('bot-avatar-executor'), false);
+  const codex = renderToStaticMarkup(BotAvatar({
+    workspaceId, label, avatar, executorKind: 'codex', runtimeManifestId: 'codex',
+  }));
+  assert.match(codex, /class="bot-avatar-channel-badge"/);
+  assert.match(codex, /data-badge-corner="top-right"/);
+  assert.match(codex, /data-channel-badge="codex"/);
+  assert.match(codex, /data-runtime-brand="codex"/);
+  assert.equal(codex.includes('bot-avatar-executor'), false);
+  assert.match(codex, /d="M4 102 C2 64 16 32 50 32/);
+  const peerCore = renderToStaticMarkup(BotAvatar({
+    workspaceId, label, avatar, executorKind: 'peer', runtimeManifestId: null,
+  }));
+  assert.equal(peerCore.includes('data-badge-corner'), false);
+  assert.equal(peerCore.includes('llm-brand'), false);
+  for (const engine of [
+    ['claude-code', 'claude_code'],
+    ['opencode', 'opencode'],
+    ['cursor', 'cursor'],
+    ['github-copilot-cli', 'github-copilot-cli'],
+    ['antigravity-acp', 'antigravity-acp'],
+  ]) {
+    const markup = renderToStaticMarkup(BotAvatar({
+      workspaceId, label, avatar, executorKind: engine[0], runtimeManifestId: engine[1],
+    }));
+    assert.match(markup, /data-badge-corner="top-right"/);
+    assert.match(markup, new RegExp(`data-channel-badge="${engine[1]}"`));
+    assert.equal(markup.includes('is-raster'), false);
+    assert.equal(markup.includes('llm-brand'), false);
+  }
+  const badge = read('./styles/bot-avatar-badge.css');
+  assert.match(badge, /\.bot-avatar-channel-badge\s*\{[^}]*top:\s*-3px;[^}]*right:\s*-3px;/);
+  assert.equal(/bottom:\s*0/.test(badge), false);
+  assert.match(read('./styles/persistent-workspace.css'), /\.ws-point,\s*\.ws-star\s*\{[^}]*right:\s*-2px;[^}]*bottom:\s*-2px;/);
 });

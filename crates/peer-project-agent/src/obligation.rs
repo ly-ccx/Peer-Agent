@@ -34,6 +34,34 @@ const ALLOWED_ACTIONS: [&str; 4] = [
     "close_claim",
 ];
 const RECORDER_FIELDS: [&str; 5] = ["bootId", "pid", "pidStart", "hostId", "acquiredAt"];
+const HOST_CLOSE_ACTIONS: [&str; 2] = ["close_claim", "acknowledge_unknown"];
+
+/// Host may issue close_claim without a user_panel card when the item is already
+/// closeable and either the recorder is proven dead or a legacy stop settled.
+pub(crate) fn host_may_issue_claim_closure(item: &Value) -> bool {
+    if item["closeClaimAvailable"] != true {
+        return false;
+    }
+    matches!(
+        item["recorderProof"].as_str(),
+        Some("dead" | "reused" | "different_boot")
+    ) || item["outcome"]["nativeUnknownCallIds"].is_array()
+}
+
+fn actions_are_host_close_only(actions: &Value) -> bool {
+    let Some(rows) = actions.as_array() else {
+        return false;
+    };
+    !rows.is_empty()
+        && rows.iter().all(|action| {
+            action
+                .as_str()
+                .is_some_and(|name| HOST_CLOSE_ACTIONS.contains(&name))
+        })
+        && rows
+            .iter()
+            .any(|action| action.as_str() == Some("close_claim"))
+}
 
 static PROOF_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -773,6 +801,79 @@ pub async fn reconcile_unknown_outcome(
     Ok(json!({ "ok": true, "evidence": recorded }))
 }
 
+fn owned_claim_inspect(data_home: &Path, target_id: &str) -> Option<Value> {
+    let mut store = ExecutionResourceStore::open_existing_writable(data_home).ok()?;
+    let _ = store.reap_abandoned_claims(&now_iso());
+    let status = store.owner_status(target_id).ok()??;
+    let message = if status.live {
+        format!(
+            "目录 {} 正被仍在运行的 {} 占用（工作区 {}，标识 {}，状态 {}）。等这次执行结束后再写入或删除。",
+            status.path, status.owner_kind, status.workspace_id, status.holder_id, status.state
+        )
+    } else {
+        "该目录占用属于已经结束的执行，宿主已自动核销并保留关闭回执。目录不再被挡住，不需要人工确认。"
+            .to_owned()
+    };
+    Some(if status.live {
+        json!({
+            "id": target_id,
+            "error": "live_resource_holder",
+            "claimId": status.claim_id,
+            "ownerKind": status.owner_kind,
+            "state": status.state,
+            "resourceRef": status.resource_ref,
+            "path": status.path,
+            "workspaceId": status.workspace_id,
+            "holderId": status.holder_id,
+            "message": message,
+        })
+    } else {
+        json!({
+            "id": target_id,
+            "status": "released",
+            "releaseReason": status.release_reason,
+            "resourceRef": status.resource_ref,
+            "path": status.path,
+            "message": message,
+        })
+    })
+}
+
+fn dead_claim_inspect(
+    data_home: &Path,
+    workspace_id: &str,
+    target_id: &str,
+    claim: &Value,
+) -> Value {
+    let claim_id = claim["claimId"].as_str().unwrap_or(target_id);
+    if let Ok(mut store) = ExecutionResourceStore::open_existing_writable(data_home) {
+        let _ = store.reap_abandoned_claims(&now_iso());
+    }
+    let fresh = ExecutionResourceStore::open_existing(data_home)
+        .ok()
+        .and_then(|store| legacy_claims::lookup(&store, workspace_id, claim_id));
+    let row = fresh.as_ref().unwrap_or(claim);
+    if row["state"] == "released" || row.get("releaseReason").is_some() {
+        return json!({
+            "id": target_id,
+            "status": "released",
+            "releaseReason": row.get("releaseReason").cloned().unwrap_or(Value::Null),
+            "resourceRef": row["resourceRef"],
+            "message": "该目录占用属于已经结束的执行，宿主已自动核销并保留关闭回执。目录不再被挡住，不需要人工确认。",
+        });
+    }
+    json!({
+        "id": target_id,
+        "error": "live_resource_holder",
+        "claimId": row["claimId"],
+        "state": row["state"],
+        "resourceRef": row["resourceRef"],
+        "workspaceId": row["workspaceId"],
+        "sessionId": row["execution"]["sessionId"],
+        "message": "此目录仍被一条尚未结束的执行占用。等它结束后再写入或删除；这不是需要人工对账的死记录。",
+    })
+}
+
 pub struct ExecutionObligationService<'a> {
     data_home: &'a Path,
     coordination: &'a CoordinationHub,
@@ -790,6 +891,26 @@ impl<'a> ExecutionObligationService<'a> {
             coordination,
             supervisor,
         }
+    }
+
+    fn matches_principal(&self, w: &str, l: &str, original: Option<&str>) -> bool {
+        let Some(original) = original else {
+            return false;
+        };
+        let Some(bot) = crate::BotProfileStore::new(self.data_home)
+            .read(w)
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+        else {
+            return false;
+        };
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(self.data_home) else {
+            return false;
+        };
+        k.logical_for_bot(w, &bot).ok().flatten().as_deref() == Some(l)
+            && (original == l
+                || k.proves_legacy_principal(w, &bot, l, original)
+                    .unwrap_or(false))
     }
 
     fn build_item_view(
@@ -993,45 +1114,79 @@ impl<'a> ExecutionObligationService<'a> {
             let claim = store
                 .as_ref()
                 .and_then(|store| legacy_claims::lookup(store, workspace_id, &target_id));
-            let found = all_plans.iter().find(|plan| {
-                if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-                    return false;
-                }
-                let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
-                if let Some(claim) = &claim {
-                    return legacy_claims::matches_plan(claim, plan);
-                }
-                if sid == target_id {
-                    return true;
-                }
-                if let Some(obl_head) = coord_state["obligationHeads"][sid].as_str()
-                    && obl_head == target_id
-                {
-                    return true;
-                }
-                let oid = plan_operation_id(plan, plan_control(plan));
-                let computed = obligation_id_for(
-                    workspace_id,
-                    sid,
-                    plan["planId"].as_str().unwrap_or(""),
-                    &oid,
-                );
-                computed == target_id
-            });
+            let found = all_plans
+                .iter()
+                .find(|plan| {
+                    if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
+                        return false;
+                    }
+                    let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
+                    if let Some(claim) = &claim {
+                        return legacy_claims::matches_plan(claim, plan);
+                    }
+                    if sid == target_id {
+                        return true;
+                    }
+                    if let Some(obl_head) = coord_state["obligationHeads"][sid].as_str()
+                        && obl_head == target_id
+                    {
+                        return true;
+                    }
+                    let oid = plan_operation_id(plan, plan_control(plan));
+                    let computed = obligation_id_for(
+                        workspace_id,
+                        sid,
+                        plan["planId"].as_str().unwrap_or(""),
+                        &oid,
+                    );
+                    computed == target_id
+                })
+                .cloned()
+                .or_else(|| {
+                    // Legacy unproven claims can outlive the session index. Open
+                    // the Plan file named by the claim (or by a claim that still
+                    // names this session) so Desktop review and confirm still
+                    // settle the owning bot conversation.
+                    let related = if let Some(claim) = claim.as_ref() {
+                        claim.clone()
+                    } else {
+                        store.as_ref()?.snapshot().ok()?.into_iter().find(|row| {
+                            row["workspaceId"] == workspace_id
+                                && row["execution"]["sessionId"].as_str()
+                                    == Some(target_id.as_str())
+                                && legacy_claims::is_unproven(row)
+                        })?
+                    };
+                    let plan_id = related["execution"]["planId"].as_str()?;
+                    let plan = self.supervisor.read_plan(plan_id).ok()?;
+                    (plan["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                        && legacy_claims::matches_plan(&related, &plan))
+                    .then_some(plan)
+                });
             match found {
                 Some(plan)
                     if parent_conv_id.is_none_or(|pcid| {
-                        plan["delegationOrigin"]["parentConversationId"].as_str() == Some(pcid)
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            plan["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
                     }) =>
                 {
-                    out.push(Ok((target_id, plan.clone())));
+                    out.push(Ok((target_id, plan)));
                 }
-                _ if claim.is_some() => out.push(Err(json!({
-                    "id": target_id,
-                    "error": "host_reconciliation_required",
-                    "message": "This workspace is protected by an older task. Ask the user to open Review workspace protection in Desktop. The host must review the claim before it can release the directory."
-                }))),
-                _ => out.push(Err(json!({ "id": target_id, "error": "out_of_scope" }))),
+                _ if claim.is_some() => {
+                    out.push(Err(dead_claim_inspect(
+                        self.data_home,
+                        workspace_id,
+                        &target_id,
+                        claim.as_ref().unwrap(),
+                    )));
+                }
+                _ => out.push(Err(owned_claim_inspect(self.data_home, &target_id)
+                    .unwrap_or_else(
+                        || json!({ "id": target_id, "error": "out_of_scope" }),
+                    ))),
             }
         }
         Ok(out)
@@ -1096,6 +1251,9 @@ impl<'a> ExecutionObligationService<'a> {
         parent_conv_id: &str,
         items: &[Value],
     ) -> Result<Value, ProjectError> {
+        if !self.matches_principal(workspace_id, parent_conv_id, Some(parent_conv_id)) {
+            return Err(ProjectError::code("authorization_scope_mismatch"));
+        }
         if items.is_empty() {
             return Err(ProjectError::code("obligation_scope_empty"));
         }
@@ -1311,6 +1469,61 @@ impl<'a> ExecutionObligationService<'a> {
             }),
         )?;
 
+        let host_issued = closes
+            && rejected.is_empty()
+            && card.iter().all(|item| {
+                actions_are_host_close_only(&item["actions"]) && host_may_issue_claim_closure(item)
+            });
+        if host_issued {
+            let confirmed = self.confirm_grant(workspace_id, Some(parent_conv_id), &grant_id)?;
+            let grant_items = confirmed["grant"]["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let resolve_items: Vec<Value> = grant_items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "sessionId": item["sessionId"],
+                        "operationId": item["operationId"],
+                        "actions": item["actions"],
+                    })
+                })
+                .collect();
+            let settled = self
+                .resolve(
+                    workspace_id,
+                    parent_conv_id,
+                    &grant_id,
+                    &format!("host-close-{grant_id}"),
+                    &resolve_items,
+                    "host:claim_closure",
+                )
+                .await?;
+            let released_count = settled["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["result"] == "applied")
+                .count() as u64;
+            return Ok(json!({
+                "ok": true,
+                "grantId": grant_id,
+                "status": "released",
+                "releasedCount": released_count,
+                "idempotencyKey": format!("host-close-{grant_id}"),
+                "items": settled["items"],
+                "rejected": rejected,
+                "consequences": {
+                    "willBeMarkedCancelled": false,
+                    "resourceWillRemain": false,
+                    "requiresAcknowledge": false,
+                    "retainsUnknown": true,
+                    "hostIssued": true,
+                },
+            }));
+        }
+
         Ok(json!({
             "ok": true,
             "grantId": grant_id,
@@ -1338,8 +1551,13 @@ impl<'a> ExecutionObligationService<'a> {
         map.values()
             .filter(|g| {
                 g["status"] == "pending"
-                    && parent_conv_id.is_none_or(|pcid| {
-                        g["principal"]["parentConversationId"].as_str() == Some(pcid)
+                    && g["principal"]["workspaceId"] == workspace_id
+                    && parent_conv_id.is_some_and(|pcid| {
+                        self.matches_principal(
+                            workspace_id,
+                            pcid,
+                            g["principal"]["parentConversationId"].as_str(),
+                        )
                     })
                     && g["expiresAt"]
                         .as_str()
@@ -1365,8 +1583,13 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_pending"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || parent_conv_id
-                .is_some_and(|p| grant["principal"]["parentConversationId"].as_str() != Some(p))
+            || parent_conv_id.is_none_or(|p| {
+                !self.matches_principal(
+                    workspace_id,
+                    p,
+                    grant["principal"]["parentConversationId"].as_str(),
+                )
+            })
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1472,7 +1695,11 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("grant_not_found"));
         }
         if grant["principal"]["workspaceId"].as_str() != Some(workspace_id)
-            || grant["principal"]["parentConversationId"].as_str() != Some(parent_conv_id)
+            || !self.matches_principal(
+                workspace_id,
+                parent_conv_id,
+                grant["principal"]["parentConversationId"].as_str(),
+            )
         {
             return Err(ProjectError::code("authorization_scope_mismatch"));
         }
@@ -1568,12 +1795,37 @@ impl<'a> ExecutionObligationService<'a> {
                 }));
                 continue;
             }
-            let Some(plan) = all_plans.iter().find(|p| {
-                p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
-                    && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
-                    && p["delegationOrigin"]["parentConversationId"].as_str()
-                        == Some(parent_conv_id)
-            }) else {
+            let plan = all_plans
+                .iter()
+                .find(|p| {
+                    p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
+                        && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                        && self.matches_principal(
+                            workspace_id,
+                            parent_conv_id,
+                            p["delegationOrigin"]["parentConversationId"].as_str(),
+                        )
+                })
+                .cloned()
+                .or_else(|| {
+                    let store = ExecutionResourceStore::open_existing(self.data_home).ok()?;
+                    let related = store.snapshot().ok()?.into_iter().find(|row| {
+                        row["workspaceId"] == workspace_id
+                            && row["execution"]["sessionId"].as_str() == Some(sid)
+                            && legacy_claims::is_unproven(row)
+                    })?;
+                    let plan = self
+                        .supervisor
+                        .read_plan(related["execution"]["planId"].as_str()?)
+                        .ok()?;
+                    (self.matches_principal(
+                        workspace_id,
+                        parent_conv_id,
+                        plan["delegationOrigin"]["parentConversationId"].as_str(),
+                    ) && legacy_claims::matches_plan(&related, &plan))
+                    .then_some(plan)
+                });
+            let Some(plan) = plan else {
                 results.push(json!({
                     "sessionId": sid,
                     "result": "rejected",
@@ -1583,8 +1835,8 @@ impl<'a> ExecutionObligationService<'a> {
             };
 
             let cur_state = self.coordination.read_state(workspace_id)?;
-            let live_proof = self.live_proof_for_plan(plan, &cur_state).await;
-            let current = self.build_item_view(plan, &cur_state, Some(&live_proof));
+            let live_proof = self.live_proof_for_plan(&plan, &cur_state).await;
+            let current = self.build_item_view(&plan, &cur_state, Some(&live_proof));
             if current["evidenceRevision"] != bound["evidenceRevision"] {
                 let conflict = current["claimRevision"] != bound["claimRevision"]
                     || current["controlRevision"] != bound["controlRevision"];
@@ -1662,7 +1914,7 @@ impl<'a> ExecutionObligationService<'a> {
                     }));
                     continue;
                 }
-                let Some(host_plan) = host_resource_plan_from_plan(plan) else {
+                let Some(host_plan) = host_resource_plan_from_plan(&plan) else {
                     results.push(json!({
                         "sessionId": sid,
                         "result": "rejected",
@@ -1746,7 +1998,11 @@ impl<'a> ExecutionObligationService<'a> {
             });
             let mut audit = json!({
                 "auditId": format!("{grant_id}:{sid}:{phase}:{next_rev}"),
-                "actor": if tool_call_id.is_empty() { "user_panel" } else { "main_bot" },
+                "actor": match tool_call_id {
+                    "" => "user_panel",
+                    id if id.starts_with("host:") => "host",
+                    _ => "main_bot",
+                },
                 "toolCallId": tool_call_id,
                 "workspaceId": workspace_id,
                 "parentConversationId": parent_conv_id,
@@ -1913,23 +2169,6 @@ pub fn read_coordination_read_model_buckets(
     read_coordination_buckets(data_home, workspace_id, buckets, None)
 }
 
-pub(crate) fn read_published_coordination_snapshot(
-    data_home: &Path,
-    workspace_id: &str,
-    buckets: &[&str],
-    generation: &str,
-) -> Result<CoordinationBuckets, ProjectError> {
-    let read = || read_coordination_buckets(data_home, workspace_id, buckets, Some(generation));
-    // Publication can retire the old database after we read its pointer.
-    for _ in 0..2 {
-        match read() {
-            Err((_, "coordination_index_missing")) => continue,
-            result => return result.map_err(|(_, cause)| ProjectError::code(cause)),
-        }
-    }
-    read().map_err(|(_, cause)| ProjectError::code(cause))
-}
-
 fn read_coordination_buckets(
     data_home: &Path,
     workspace_id: &str,
@@ -2032,9 +2271,11 @@ fn read_coordination_buckets(
         let raw_val: String = row
             .get(2)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        let parsed: Value = serde_json::from_str(&raw_val)
+        let mut parsed: Value = serde_json::from_str(&raw_val)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        out.entry(bucket).or_default().insert(id, parsed);
+        if peer_store::retain_independent_coordination(&bucket, &id, &mut parsed) {
+            out.entry(bucket).or_default().insert(id, parsed);
+        }
     }
     Ok(out)
 }
@@ -2357,8 +2598,39 @@ pub fn list_persisted_obligation_grants_enriched(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id};
+    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest};
     use tempfile::tempdir;
+
+    #[test]
+    fn host_may_issue_only_closeable_dead_or_legacy_settled_claims() {
+        assert!(!host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": false,
+            "recorderProof": "dead",
+        })));
+        assert!(host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "dead",
+            "outcome": {},
+        })));
+        assert!(host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "unproven",
+            "outcome": { "nativeUnknownCallIds": [] },
+        })));
+        assert!(!host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "unproven",
+            "outcome": {},
+        })));
+        assert!(actions_are_host_close_only(&json!([
+            "close_claim",
+            "acknowledge_unknown"
+        ])));
+        assert!(!actions_are_host_close_only(&json!([
+            "retire_follow_up",
+            "close_claim"
+        ])));
+    }
 
     #[test]
     fn obligation_id_and_classifier_respect_barrier_and_indexed_states() {
@@ -2418,12 +2690,20 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("OblBot")).unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.submit_user_input(&entry.workspace_id, "in-o1", "Run write task", None)
             .unwrap();
-        host.inputs()
-            .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-o1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2432,7 +2712,7 @@ mod tests {
                     workspace_id: entry.workspace_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-o1".into(),
                     surface: "tui".into(),
                     title: "Obligation Test".into(),
@@ -2656,13 +2936,21 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("ReadOblBot")).unwrap();
         let ws_id = entry.workspace_id.clone();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.ensure_lease(&ws_id).unwrap();
         host.submit_user_input(&ws_id, "in-ro1", "Run confined file task", None)
             .unwrap();
-        host.inputs()
-            .consume(&ws_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-ro1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2671,7 +2959,7 @@ mod tests {
                     workspace_id: ws_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-ro1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-ro1".into(),
                     surface: "tui".into(),
                     title: "Clean up temp files".into(),
@@ -2852,5 +3140,54 @@ mod tests {
             obligation_display_title(&json!({ "sessionId": uuid_sid, "title": uuid_sid }), None);
         assert_eq!(title_opt, None);
         assert_eq!(short_opt.as_deref(), Some("aaaaaaaa"));
+    }
+}
+
+#[cfg(test)]
+mod owned_claim_inspect_tests {
+    use super::owned_claim_inspect;
+    use peer_protocol::ExecutionResourceOwner;
+    use peer_store::{ExecutionResourceStore, ResourceAcquire};
+
+    const AT: &str = "2026-12-08T10:00:00.000Z";
+
+    fn direct(label: &str) -> ExecutionResourceOwner {
+        ExecutionResourceOwner::DirectTurn {
+            workspace_id: format!("ws-{label}"),
+            conversation_id: format!("conv-{label}"),
+            turn_id: format!("turn-{label}"),
+            tool_call_id: format!("call-{label}"),
+            host_epoch: "epoch".into(),
+        }
+    }
+
+    #[test]
+    fn dead_owned_claim_is_released_and_a_live_one_names_the_holder() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        let scope = peer_protocol::ExecutionResourceScope::Directory {
+            path: dir.path().to_str().unwrap().into(),
+        };
+        let ResourceAcquire::Acquired(live) = store
+            .acquire_owned(direct("live"), std::slice::from_ref(&scope), None, AT)
+            .unwrap()
+        else {
+            panic!("live acquire");
+        };
+        let id = live.id().to_owned();
+        drop(store);
+        let row = owned_claim_inspect(home.path(), &id).unwrap();
+        assert_eq!(row["error"], "live_resource_holder");
+        assert_eq!(row["holderId"], "conv-live/turn-live/call-live");
+        assert_eq!(row["workspaceId"], "ws-live");
+        assert!(owned_claim_inspect(home.path(), "not-a-claim").is_none());
+
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        store.retain_owned_unknown(&live, AT).unwrap();
+        drop(store);
+        let row = owned_claim_inspect(home.path(), &id).unwrap();
+        assert_eq!(row["status"], "released");
+        assert_eq!(row["releaseReason"], "owner_dead_auto_reaped");
     }
 }

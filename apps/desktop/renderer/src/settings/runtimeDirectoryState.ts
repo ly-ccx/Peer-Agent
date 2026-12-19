@@ -74,6 +74,7 @@ export function findRuntime(entries: readonly RuntimeDirectoryEntry[], binding: 
 
 export function runtimeSelectable(entry: RuntimeDirectoryEntry) {
   return entry.instance.enabled && (entry.manifest.category === 'builtin'
+    || (entry.source === 'discovered' && entry.probe?.diagnostic === 'runtime_account_unverified')
     || (entry.source !== 'catalog' && entry.probe?.admitted === true));
 }
 
@@ -83,12 +84,17 @@ export function acceptRuntimeProbes(
   result: RuntimeInstancesProbeResult,
 ) {
   return result.revision === revision
-    ? { ...previous, ...Object.fromEntries(result.probes.map(probe => [probe.instanceId, probe])) }
+    ? { ...previous, ...Object.fromEntries(result.probes.map(probe => {
+      const old = previous[probe.instanceId];
+      // Preserve the last display snapshot only. Never preserve admission on failure.
+      return [probe.instanceId, !probe.admitted && old?.capabilities && !probe.capabilities?.models?.length
+        ? { ...probe, capabilities: old.capabilities, routingModels: old.routingModels } : probe];
+    })) }
     : previous;
 }
 
-export function runtimeDisplayName(entry: RuntimeDirectoryEntry, zh: boolean) {
+export function runtimeDisplayName(entry: RuntimeDirectoryEntry, _zh: boolean) {
   return entry.manifest.category === 'builtin'
-    ? (zh ? 'Peer 内置引擎' : 'Peer Built-in')
+    ? 'Peer Core'
     : entry.instance.displayName;
 }

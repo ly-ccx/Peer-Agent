@@ -6,9 +6,8 @@ use crate::{CoreServerConfig, DaemonClient, DaemonOptions, serve_daemon};
 use futures_util::{SinkExt, StreamExt};
 use peer_client_core::{
     ClientHandshake, D3Entity, DeviceGrant, EngineSelection, FrameTransport,
-    InMemoryHardwareKeyStore, PairingPayload, PushPlatform, PushSubscription, RemoteErrorCode,
-    RemoteRequest, RemoteResponse, RuntimeKind, SecureChannel, SendMessage, TransportFuture,
-    request_over_noise,
+    InMemoryHardwareKeyStore, PairingPayload, PushPlatform, PushSubscription, RemoteRequest,
+    RemoteResponse, RuntimeKind, SecureChannel, SendMessage, TransportFuture, request_over_noise,
 };
 use tokio::{
     net::TcpStream,
@@ -189,6 +188,21 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
             .any(|entity| matches!(entity, D3Entity::Bot(bot) if bot.workspace_id == workspace))
     );
     assert!(snapshot.event_seq > 0);
+    let RemoteResponse::LogicalSnapshotV2(logical) = remote(
+        &mut channel,
+        &mut wire,
+        RemoteRequest::LogicalSnapshotV2 {
+            workspace_id: workspace.clone(),
+            sources: vec![],
+            cursor: None,
+        },
+    )
+    .await
+    else {
+        panic!("missing logical projection")
+    };
+    assert_eq!(logical.workspace_id, workspace);
+    assert!(snapshot.entities.iter().any(|e|matches!(e,D3Entity::Bot(b) if b.workspace_id==workspace&&b.conversation_id.as_ref()==Some(&logical.projection.logical_conversation_id))));
     let ledger = snapshot
         .entities
         .iter()
@@ -235,16 +249,21 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
             _ => panic!("host did not acknowledge the input"),
         }
     }
-    let rows = peer_project_agent::InputQueue::new(home.path())
-        .list(&workspace)
+    let profile = peer_project_agent::BotProfileStore::new(home.path())
+        .read(&workspace)
         .unwrap();
-    assert_eq!(rows.iter().filter(|row| row.text == send.text).count(), 1);
-
-    let denied = remote(
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot_id = profile.registration_id.unwrap();
+    let logical = k.logical_for_bot(&workspace, &bot_id).unwrap().unwrap();
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM input_admissions i JOIN timeline_outbox o ON i.input_ref=o.deterministic_message_id WHERE i.logical_conversation_id=? AND o.payload_json->>'$.message.content'=?",rusqlite::params![logical,send.text],|r|r.get::<_,i64>(0)).unwrap(),1);
+    // Same client_mutation_id with a different engine is rejected as an idempotency conflict;
+    // a new client_mutation_id with an unconfigured instance fails cleanly without panicking.
+    let conflict = remote(
         &mut channel,
         &mut wire,
         RemoteRequest::SendMessage(SendMessage {
-            client_mutation_id: Uuid::new_v4(),
             engine: Some(EngineSelection {
                 kind: RuntimeKind::Codex,
                 instance_id: "codex-default".into(),
@@ -255,9 +274,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         }),
     )
     .await;
-    assert!(matches!(denied, RemoteResponse::Rejected(error)
-        if error.code == RemoteErrorCode::ConversationRuntimeLocked
-        && error.host_code.as_deref() == Some("CONVERSATION_RUNTIME_LOCKED")));
+    assert!(matches!(conflict, RemoteResponse::Rejected(_)));
 
     tokio::time::sleep(Duration::from_millis(101)).await;
     let RemoteResponse::Delta(delta) = remote(
@@ -303,7 +320,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         )
         .await;
         assert!(install["instance"].is_object(), "{install}");
-        let source = bot["profile"]["agentConversationId"].as_str().unwrap();
+        let source = logical.as_str();
         let target = HandoffTarget {
             workspace_id: workspace.clone(),
             source_conversation_id: source.into(),
@@ -319,15 +336,24 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         .await;
         assert!(matches!(preview,RemoteResponse::HandoffPreview(receipt)
             if !receipt.settled && receipt.blockers.iter().any(|code| code == "queued_input")));
-        let queue = peer_project_agent::InputQueue::new(home.path());
-        let conversations = peer_store::ConversationStore::new(home.path());
-        queue
-            .consume(&workspace, source, &conversations, true)
-            .unwrap();
-        queue
-            .mark_executed(&workspace, &[rows[0].input_id.clone()], &[], true)
-            .unwrap();
-
+        let enabled = local(
+            &mut client,
+            "project.bot.hostConfigure",
+            json!({"enabled":true}),
+        )
+        .await;
+        assert_eq!(enabled["enabled"], true);
+        timeout(DEADLINE, async {
+            loop {
+                let depth = k.foreground_depth(&workspace, &bot_id, &logical).unwrap();
+                if depth.terminal.is_some() && depth.queued + depth.executing == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
         let preview = remote(
             &mut channel,
             &mut wire,
@@ -376,20 +402,23 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         )
         .await;
         assert!(matches!(replay,RemoteResponse::HandoffCommit(replayed) if replayed == receipt));
-        let readonly = remote(
+        // The logical conversation survives a handoff without changing address.
+        let reopened = remote(
             &mut channel,
             &mut wire,
             RemoteRequest::SendMessage(SendMessage {
                 client_mutation_id: Uuid::new_v4(),
                 workspace_id: workspace.clone(),
                 conversation_id: Some(source.into()),
-                text: "do not reopen source".into(),
+                text: "continue on source".into(),
                 engine: None,
             }),
         )
         .await;
-        assert!(matches!(readonly,RemoteResponse::Rejected(error)
-            if error.host_code.as_deref() == Some("CONVERSATION_HANDED_OFF_READONLY")));
+        assert!(matches!(
+            reopened,
+            RemoteResponse::Dispatch(peer_client_core::DispatchReceipt::Acknowledged { .. })
+        ));
 
         use peer_protocol::{LocalAccessLevel, runtime_harness::RuntimeBinding};
         use peer_runtime::{harness::CodexLease, manifest::RuntimeInstanceStore};
@@ -404,7 +433,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         let instance = RuntimeInstanceStore::new(home.path())
             .freeze(Some(&binding))
             .unwrap();
-        let cwd = home.path().join("bots/D3 Fixture");
+        let cwd = std::path::PathBuf::from(bot["path"].as_str().unwrap());
         let lease = CodexLease::acquire(
             home.path(),
             &cwd,
@@ -657,6 +686,7 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
     let workspace_path = tempfile::tempdir().unwrap();
     let model = model::FixtureModel::start().await;
     let mut config = CoreServerConfig::new("d3-approval", home.path().to_owned());
+    crate::project_host::wake_tests::catalog(home.path(), "test");
     config.model_loader = Some(model.loader.clone());
     let shutdown = CancellationToken::new();
     let (ready, waiting) = oneshot::channel();
@@ -735,25 +765,39 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
     )
     .await;
     assert_eq!(sent["ok"], true, "{sent}");
+    let unexpected_snapshot = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let record_unexpected = unexpected_snapshot.clone();
     let ticket = timeout(Duration::from_secs(8), async {
         loop {
             let reply = remote(&mut channel, &mut wire, RemoteRequest::SyncSnapshot).await;
-            let RemoteResponse::Snapshot(snapshot) = reply else {
-                panic!("no approval snapshot")
-            };
-            if let Some(approval) = snapshot.entities.into_iter().find_map(|row| match row {
-                D3Entity::Approval(approval) if approval.workspace_id == workspace => {
-                    Some(approval)
+            if let RemoteResponse::Snapshot(snapshot) = reply {
+                if let Some(approval) = snapshot.entities.into_iter().find_map(|row| match row {
+                    D3Entity::Approval(approval) if approval.workspace_id == workspace => {
+                        Some(approval)
+                    }
+                    _ => None,
+                }) {
+                    return approval;
                 }
-                _ => None,
-            }) {
-                break approval;
+            } else if let Ok(mut recorded) = record_unexpected.lock() {
+                *recorded = serde_json::to_string(&reply).unwrap_or_default();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("waiting for the real approval");
+    .unwrap_or_else(|_| {
+        let last = unexpected_snapshot
+            .lock()
+            .ok()
+            .map(|recorded| recorded.clone())
+            .filter(|recorded| !recorded.is_empty());
+        panic!(
+            "waiting for the real approval{}",
+            last.map(|reply| format!("; last non-snapshot reply: {reply}"))
+                .unwrap_or_default()
+        )
+    });
     let pushed = remote(
         &mut channel,
         &mut wire,

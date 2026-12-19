@@ -13,6 +13,7 @@ use peer_protocol::ExecutionResourceScope;
 use peer_runtime::{
     CancellationToken,
     capability::{CapabilityError as HostError, ProviderPermission},
+    control_mcp::MAX_CONTROL_RESULT_BYTES,
     providers::{
         CapabilityProvider, EffectAdmission, EffectFuture, EffectOutcome, PreparedEffect,
         ProviderCall, ToolOutputKind,
@@ -25,9 +26,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-pub(super) const LIST: &str = "local.project.concierge.list";
-pub(super) const INSPECT: &str = "local.project.concierge.inspect";
-pub(super) const CREATE: &str = "local.project.concierge.create";
+pub(crate) const LIST: &str = "local.project.concierge.list";
+pub(crate) const INSPECT: &str = "local.project.concierge.inspect";
+pub(crate) const CREATE: &str = "local.project.concierge.create";
 pub(super) const CAPABILITIES: [&str; 3] = [LIST, INSPECT, CREATE];
 pub(super) fn observation_follow_up(capability: &str) -> bool {
     matches!(
@@ -38,30 +39,41 @@ pub(super) fn observation_follow_up(capability: &str) -> bool {
 }
 
 const MAX_OUTPUT: usize = 64 * 1024;
+const MESSAGE_PREVIEW_BYTES: usize = 320;
+const MAX_PUBLIC_TEXT_BYTES: usize = 8192;
+const MAX_MESSAGE_LIMIT: usize = 100;
+const MAX_BEFORE_SEQ: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone)]
-pub(super) struct GlobalTools {
-    pub(super) home: PathBuf,
-    pub(super) workspace_id: String,
-    pub(super) conversation_id: String,
-    pub(super) main_conversation_id: String,
-    pub(super) supervisor: Arc<SessionSupervisor>,
-    pub(super) activities: Arc<Mutex<super::Activities>>,
-    pub(super) statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
-    pub(super) coordination: Arc<crate::CoordinationHub>,
-    pub(super) epoch: String,
-    pub(super) review_available: bool,
+pub(crate) struct GlobalTools {
+    pub(crate) home: PathBuf,
+    pub(crate) workspace_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) main_conversation_id: String,
+    pub(crate) supervisor: Arc<SessionSupervisor>,
+    pub(crate) activities: Arc<Mutex<super::Activities>>,
+    pub(crate) statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) coordination: Arc<crate::CoordinationHub>,
+    pub(crate) epoch: String,
+    pub(crate) review_available: bool,
 }
 
+pub(super) fn registered_main(home: &std::path::Path, workspace: &str) -> Option<String> {
+    let profile = BotProfileStore::new(home).read(workspace)?;
+    if !profile.is_global() || !profile.is_active() {
+        return None;
+    }
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .ok()?
+        .logical_for_bot(workspace, profile.registration_id.as_deref()?)
+        .ok()?
+}
 impl GlobalTools {
     fn check(&self) -> Result<(), HostError> {
-        let profile = BotProfileStore::new(&self.home).read(&self.workspace_id);
-        if !profile.is_some_and(|profile| {
-            profile.is_global()
-                && profile.is_active()
-                && profile.agent_conversation_id.as_deref() == Some(&self.main_conversation_id)
-        }) || crate::global_bot::validate_published(&self.home, &self.workspace_id, None)
-            .is_err()
+        if self.conversation_id != self.main_conversation_id
+            || registered_main(&self.home, &self.workspace_id).as_deref()
+                != Some(self.main_conversation_id.as_str())
+            || crate::global_bot::validate_published(&self.home, &self.workspace_id, None).is_err()
             || !self
                 .coordination
                 .holds_generation(&self.workspace_id, &self.epoch)
@@ -142,9 +154,15 @@ impl CapabilityProvider for GlobalTools {
             manifest(
                 "inspect_project_bot",
                 INSPECT,
-                "Read one local project Bot's bounded public summaries. Supply exactly one identifier. Results are external observations for this turn.",
-                json!({"oneOf":[properties(json!({"workspaceId":{"type":"string","format":"uuid"}}), &["workspaceId"]),
-                    properties(json!({"displayName":{"type":"string","maxLength":40}}), &["displayName"])]}),
+                "Read one local project Bot's status and latest public messages. Pass olderBeforeSeq as beforeSeq for older messages. Supply exactly one identifier. Results are external observations for this turn.",
+                json!({"type":"object","additionalProperties":false,
+                "oneOf":[{"required":["workspaceId"]},{"required":["displayName"]}],
+                "properties":{
+                    "workspaceId":{"type":"string","format":"uuid"},
+                    "displayName":{"type":"string","maxLength":40},
+                    "limit":{"type":"integer","minimum":1,"maximum":MAX_MESSAGE_LIMIT,"default":20},
+                    "beforeSeq":{"type":"integer","minimum":1,"maximum":MAX_BEFORE_SEQ}
+                }}),
             ),
         ];
         if self.review_available {
@@ -219,12 +237,16 @@ fn default_limit() -> usize {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Inspect {
-    #[serde(rename_all = "camelCase")]
-    Id { workspace_id: String },
-    #[serde(rename_all = "camelCase")]
-    Name { display_name: String },
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Inspect {
+    #[serde(default, deserialize_with = "optional")]
+    workspace_id: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    display_name: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default, deserialize_with = "optional")]
+    before_seq: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -468,33 +490,35 @@ fn safe_meta(value: &Value, limit: usize) -> Value {
 }
 
 fn public_text(text: &str, limit: usize) -> Option<String> {
-    if text.len() > 8192
+    if text.len() > MAX_PUBLIC_TEXT_BYTES
         || text.contains("```")
         || text.contains("~~~")
-        || text.lines().any(|line| {
-            let trimmed = line.trim_start();
-            line.starts_with([' ', '\t'])
-                || trimmed.starts_with("diff --git")
-                || trimmed.starts_with("+++ ")
-                || trimmed.starts_with("--- ")
-                || trimmed.starts_with("@@")
-                || (trimmed.starts_with("def ") && trimmed.ends_with(':'))
-                || (trimmed.starts_with("from ") && trimmed.contains(" import "))
-                || (trimmed.starts_with('{') && trimmed.contains("\":"))
-                || (trimmed.ends_with(['{', ';', '}'])
-                    && (trimmed.contains(" = ")
-                        || trimmed.contains("::")
-                        || trimmed.contains("fn ")
-                        || trimmed.contains("return ")
-                        || trimmed.contains("import ")
-                        || trimmed.contains("const ")))
-        })
+        || text
+            .lines()
+            .any(|line| line.starts_with([' ', '\t']) || raw_source_line(line.trim_start()))
         || crate::memory_secret_reason(text).is_some()
     {
         return None;
     }
     let cleaned = tool_preview::observation_text(text, limit);
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn diff_marker(line: &str) -> bool {
+    ["diff --git", "+++ ", "--- ", "@@"]
+        .iter()
+        .any(|marker| line.starts_with(marker))
+}
+
+fn raw_source_line(line: &str) -> bool {
+    diff_marker(line)
+        || (line.starts_with("def ") && line.ends_with(':'))
+        || (line.starts_with("from ") && line.contains(" import "))
+        || (line.starts_with('{') && line.contains("\":"))
+        || (line.ends_with(['{', ';', '}'])
+            && [" = ", "::", "fn ", "return ", "import ", "const "]
+                .iter()
+                .any(|token| line.contains(token)))
 }
 
 fn array<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
@@ -517,6 +541,167 @@ fn summary(row: &BotListItem, path: &str, active: Vec<Value>) -> Value {
 
 fn when(value: &Value) -> Option<&str> {
     value.as_str().filter(|at| parse_iso_ms(at).is_some())
+}
+
+fn conversation_summary(message: &Value) -> Option<Value> {
+    let role = match crate::directory::message_kind(message) {
+        "user_input" => "user",
+        "agent_reply" => "assistant",
+        _ => return None,
+    };
+    if message["meta"]["crossProjectObservation"] == true {
+        return None;
+    }
+    let has_attachments = message["attachments"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    let text = message["content"]
+        .as_str()
+        .or_else(|| message["text"].as_str())
+        .unwrap_or_default();
+    let partial = !message["contentFragment"].is_null();
+    let (summary, truncated) = if role == "user" && has_attachments && text.trim().is_empty() {
+        ("[含附件]".to_owned(), partial)
+    } else {
+        conversation_public_summary(text, partial)?
+    };
+    let mut output = json!({
+        "role":role,"at":when(&message["createdAt"]).or_else(|| when(&message["at"])),
+        "summary":summary,"summaryTruncated":truncated
+    });
+    if has_attachments {
+        output["hasAttachments"] = json!(true);
+    }
+    Some(output)
+}
+
+fn markdown_list_body(line: &str) -> Option<&str> {
+    let (marker, body) = line.split_once([' ', '\t'])?;
+    if matches!(marker, "-" | "*" | "+")
+        || marker.strip_suffix('.').is_some_and(|number| {
+            (1..=9).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return Some(body.trim_start());
+    }
+    None
+}
+
+fn markdown_fence(line: &str) -> Option<(u8, usize, &str)> {
+    let marker @ (b'`' | b'~') = line.bytes().next()? else {
+        return None;
+    };
+    let width = line.bytes().take_while(|byte| *byte == marker).count();
+    (width >= 3).then(|| (marker, width, &line[width..]))
+}
+
+fn conversation_public_summary(text: &str, partial: bool) -> Option<(String, bool)> {
+    // Check all available text, including code and bytes beyond the preview.
+    if crate::memory_secret_reason(text).is_some()
+        || peer_store::memory_markdown::credential_kind(text).is_some()
+        || peer_runtime::tool_markup::has_literal_tool_call_syntax(text)
+    {
+        return None;
+    }
+    const SCAN_BYTES: usize = 32 * 1024;
+    let visible = clip_utf8_bytes(text, SCAN_BYTES);
+    let mut truncated = partial || visible.len() < text.len();
+    let mut fence = None;
+    let mut diff = false;
+    let mut prose = Vec::new();
+    for line in visible.lines() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let mut quoted = trimmed;
+        let mut quote_depth = 0;
+        while let Some(rest) = quoted.strip_prefix('>') {
+            quoted = rest.trim_start();
+            quote_depth += 1;
+        }
+        if let Some((open, width, depth, max_indent)) = fence {
+            if depth == quote_depth
+                && indent <= max_indent
+                && markdown_fence(quoted).is_some_and(|(marker, count, tail)| {
+                    marker == open && count >= width && tail.trim().is_empty()
+                })
+            {
+                fence = None;
+            }
+            continue;
+        }
+        let list = markdown_list_body(quoted);
+        let body = list.unwrap_or(quoted);
+        let fence_start = [body.find("```"), body.find("~~~")]
+            .into_iter()
+            .flatten()
+            .min();
+        let (display, body) = if let Some((offset, (marker, width, tail))) = fence_start
+            .and_then(|offset| markdown_fence(&body[offset..]).map(|fence| (offset, fence)))
+        {
+            if !tail
+                .split(|ch| ch != char::from(marker))
+                .any(|run| run.len() >= width)
+            {
+                let list_indent = quoted.len() - body.len();
+                fence = Some((marker, width, quote_depth, indent.max(3) + list_indent));
+            }
+            truncated = true;
+            if offset == 0 {
+                continue;
+            }
+            (
+                &trimmed[..trimmed.len() - body.len() + offset],
+                body[..offset].trim_end(),
+            )
+        } else {
+            (trimmed, body)
+        };
+        if diff_marker(body) && body.trim_end() != "---" {
+            diff = true;
+            truncated = true;
+            continue;
+        }
+        if diff
+            && (line.starts_with([' ', '\t', '+', '-', '\\'])
+                || [
+                    "index ",
+                    "old mode ",
+                    "new mode ",
+                    "new file mode ",
+                    "deleted file mode ",
+                    "similarity index ",
+                    "dissimilarity index ",
+                    "rename from ",
+                    "rename to ",
+                    "copy from ",
+                    "copy to ",
+                ]
+                .iter()
+                .any(|header| body.starts_with(header)))
+        {
+            truncated = true;
+            continue;
+        }
+        diff = false;
+        if raw_source_line(body)
+            || (body.starts_with('"') && body.contains("\":"))
+            || matches!(body, "{" | "}" | "[" | "]" | "}," | "],")
+            || (list.is_none() && (line.starts_with("    ") || line[..indent].contains('\t')))
+        {
+            truncated = true;
+            continue;
+        }
+        prose.extend(display.split_whitespace());
+    }
+    // Collapse whitespace before observation_text removes control characters.
+    let summary = tool_preview::observation_text(&prose.join(" "), SCAN_BYTES);
+    let preview = clip_utf8_bytes(&summary, MESSAGE_PREVIEW_BYTES);
+    (!preview.is_empty()).then(|| {
+        (
+            preview.to_owned(),
+            truncated || preview.len() < summary.len(),
+        )
+    })
 }
 
 impl GlobalTools {
@@ -670,7 +855,7 @@ impl GlobalTools {
         loop {
             let next = start + items.len();
             let result = json!({"ok":true,"items":items,"nextCursor":(next < bots.len()).then(|| make_cursor(next,&version))});
-            if fits(&result) {
+            if fits_control_observation(&result) {
                 return Ok(result);
             }
             items
@@ -680,13 +865,20 @@ impl GlobalTools {
     }
 
     fn inspect(&self, query: Inspect) -> Result<Value, ProjectError> {
+        if !(1..=MAX_MESSAGE_LIMIT).contains(&query.limit)
+            || query
+                .before_seq
+                .is_some_and(|seq| !(1..=MAX_BEFORE_SEQ).contains(&seq))
+        {
+            return Ok(fail("INVALID_INPUT"));
+        }
         let bots = self.bots()?;
-        let mut matched = match &query {
-            Inspect::Id { workspace_id } if is_uuid_v4(workspace_id) => bots
+        let mut matched = match (query.workspace_id.as_deref(), query.display_name.as_deref()) {
+            (Some(workspace_id), None) if is_uuid_v4(workspace_id) => bots
                 .iter()
-                .filter(|(row, _)| &row.workspace_id == workspace_id)
+                .filter(|(row, _)| row.workspace_id == workspace_id)
                 .collect::<Vec<_>>(),
-            Inspect::Name { display_name }
+            (None, Some(display_name))
                 if (1..=40).contains(&display_name.trim().chars().count()) =>
             {
                 bots.iter()
@@ -714,7 +906,7 @@ impl GlobalTools {
                 .as_str()
                 .cmp(&a["lastEffectiveChangeAt"].as_str())
         });
-        let mut truncated = closed.len() > 4
+        let matters_truncated = closed.len() > 4
             || [
                 "needsYouCursor",
                 "activeCursor",
@@ -724,7 +916,7 @@ impl GlobalTools {
             .iter()
             .any(|cursor| matters[*cursor].is_string());
         closed.truncate(4);
-        let mut items: Vec<_> = [
+        let items: Vec<_> = [
             ("needs_you", array(&matters, "needsYou").collect::<Vec<_>>()),
             ("in_progress", array(&matters, "active").collect()),
             ("closed", closed),
@@ -738,49 +930,51 @@ impl GlobalTools {
             })
         })
         .collect();
-        let (mut runs, more_runs) = recent_runs(&self.home, &self.supervisor, &row.workspace_id);
-        let directory = BotDirectory::new(&self.home);
-        let mut conversation = Vec::new();
-        if let Ok(page) = directory.read_interactions(&row.workspace_id, 32, None) {
-            for message in page.messages.iter().rev() {
-                let kind = message["kind"].as_str();
-                if !matches!(kind, Some("agent_reply" | "user_input"))
-                    || message["meta"]["crossProjectObservation"] == true
-                    || message["attachments"]
-                        .as_array()
-                        .is_some_and(|items| !items.is_empty())
-                {
-                    continue;
-                }
-                if let Some(text) = message["content"]
-                    .as_str()
-                    .and_then(|text| public_text(text, 320))
-                {
-                    conversation.push(
-                        json!({"role":if kind==Some("user_input") {"user"} else {"assistant"},
-                        "at":when(&message["createdAt"]),"summary":text}),
-                    );
-                }
-            }
-            truncated |= page.next_cursor.is_some() || conversation.len() > 8;
-        }
-        truncated |= more_runs;
-        conversation.truncate(8);
-        let mut memory = memory_overview(&self.home, &row.workspace_id, Path::new(path));
-        loop {
-            let result = json!({"ok":true,"bot":self.summary(row,path,&matters),"matters":items,
-                "runs":runs,"conversation":conversation,"memory":memory,"truncated":truncated});
-            if fits(&result) {
-                return Ok(result);
-            }
-            truncated = true;
-            if conversation.pop().is_none() && runs.pop().is_none() && items.pop().is_none() {
-                if memory.is_null() {
-                    return Err(ProjectError::code("OUTPUT_LIMIT"));
-                }
-                memory = Value::Null;
-            }
-        }
+        let (runs, more_runs) = recent_runs(&self.home, &self.supervisor, &row.workspace_id);
+        let (messages, has_older) = BotDirectory::new(&self.home).recent_steward_messages(
+            &row.workspace_id,
+            query.limit,
+            query.before_seq,
+            conversation_summary,
+        )?;
+        let conversation: Vec<_> = messages
+            .into_iter()
+            .map(|(seq, mut summary)| {
+                summary["seq"] = json!(seq);
+                summary
+            })
+            .collect();
+        let (routines, more_routines) = self.routines(&row.workspace_id);
+        let mut result = json!({
+            "ok":true,"bot":self.summary(row,path,&matters),"matters":items,
+            "runs":runs,"conversation":conversation,"routines":routines,
+            "memory":memory_overview(&self.home,&row.workspace_id,Path::new(path)),
+            "truncated":has_older || matters_truncated || more_runs || more_routines
+        });
+        conversation_cursor(&mut result, has_older);
+        Ok(trim_inspect(result, |value| {
+            value.to_string().len() <= MAX_OUTPUT
+        }))
+    }
+
+    fn routines(&self, workspace: &str) -> (Value, bool) {
+        use crate::routines::{RoutineActor, RoutineService};
+        let page = RoutineService::new(&self.home).list_scoped(
+            &json!({"targetKind":"bot","targetId":workspace,"archived":false}),
+            &crate::workspace_index::IndexPage {
+                limit: Some(4),
+                ..Default::default()
+            },
+            Some(&RoutineActor(self.workspace_id.clone())),
+        );
+        page.map_or((Value::Null, false), |page| {
+            let entries: Vec<_> = array(&page, "items").map(|routine| json!({
+                "id":routine["id"],"name":safe_meta(&routine["name"],160),"enabled":routine["enabled"],
+                "nextRunAt":when(&routine["nextRunAt"]),"lastRunStatus":routine["lastRunStatus"],
+                "activeRunStatus":routine["activeRun"]["status"],
+            })).collect();
+            (json!(entries), page["nextCursor"].is_string())
+        })
     }
 }
 
@@ -865,8 +1059,66 @@ fn memory_overview(home: &Path, workspace: &str, path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn fits(value: &Value) -> bool {
-    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= MAX_OUTPUT)
+pub(super) fn fits_control_observation(value: &Value) -> bool {
+    // MCP sends both the structured result and its escaped text form in the
+    // same HTTP body. Leave room for the broker and JSON-RPC envelopes.
+    let encoded = value.to_string();
+    let escapes = encoded
+        .bytes()
+        .filter(|byte| matches!(byte, b'"' | b'\\'))
+        .count();
+    encoded.len() * 2 + escapes + 1024 <= MAX_CONTROL_RESULT_BYTES
+}
+
+fn conversation_cursor(output: &mut Value, has_older: bool) {
+    output["hasOlderMessages"] = json!(has_older);
+    output["olderBeforeSeq"] = if has_older {
+        output["conversation"][0]["seq"].clone()
+    } else {
+        Value::Null
+    };
+    if has_older {
+        output["readHint"] = json!(
+            "Pass olderBeforeSeq as beforeSeq to read older messages in this Bot's active conversation."
+        );
+    }
+}
+
+pub(super) fn trim_inspect(mut output: Value, fits: impl Fn(&Value) -> bool) -> Value {
+    if fits(&output) {
+        return output;
+    }
+    output["truncated"] = json!(true);
+    if output["conversation"].is_array() {
+        while !fits(&output) {
+            let messages = output["conversation"]
+                .as_array_mut()
+                .expect("conversation array");
+            if messages.len() <= 1 {
+                // Real messages are capped before projection. Keep the latest
+                // preview even if a producer supplied an oversized string.
+                if let Some(last) = messages.last_mut()
+                    && let Some(summary) = last["summary"].as_str()
+                    && summary.len() > MESSAGE_PREVIEW_BYTES
+                {
+                    last["summary"] = json!(clip_utf8_bytes(summary, MESSAGE_PREVIEW_BYTES));
+                    last["summaryTruncated"] = json!(true);
+                }
+                break;
+            }
+            messages.remove(0);
+            output["olderMessagesTruncated"] = json!(true);
+            conversation_cursor(&mut output, true);
+        }
+    } else {
+        while !fits(&output)
+            && output["candidates"]
+                .as_array_mut()
+                .and_then(Vec::pop)
+                .is_some()
+        {}
+    }
+    output
 }
 
 fn cursor_signature(offset: usize, expiry: i64, version: &str) -> String {
@@ -907,7 +1159,7 @@ mod tests {
         model::ModelToolCall,
         session_host::{LocalPermissionDecision, PermissionInput},
     };
-    use peer_store::{ConversationStore, PolicyStore};
+    use peer_store::PolicyStore;
     use std::{future::Future, pin::Pin, sync::Mutex};
 
     struct Review {
@@ -934,7 +1186,7 @@ mod tests {
     fn setup(host: &NativeProjectHost, review_available: bool) -> GlobalTools {
         let global = host.ensure_global_bot().unwrap();
         host.ensure_lease(&global.workspace_id).unwrap();
-        let main = global.profile.agent_conversation_id.unwrap();
+        let main = host.logical_main(&global.profile).unwrap();
         GlobalTools {
             home: host.data_home().into(),
             conversation_id: main.clone(),
@@ -956,6 +1208,7 @@ mod tests {
     fn global_tools_list_cursor_and_inspect_use_bounded_public_facts() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, false);
         assert_eq!(tools.manifests().len(), 2);
@@ -998,41 +1251,54 @@ mod tests {
 
         assert_eq!(
             tools
-                .inspect(Inspect::Name {
-                    display_name: " Shared ".into()
-                })
+                .inspect(decode(json!({"displayName":" Shared "})).unwrap())
                 .unwrap()["code"],
             "AMBIGUOUS_BOT"
         );
         assert_eq!(
             tools
-                .inspect(Inspect::Name {
-                    display_name: "shared".into()
-                })
+                .inspect(decode(json!({"displayName":"shared"})).unwrap())
                 .unwrap()["code"],
             "NOT_FOUND"
         );
-        let conversation = profile.agent_conversation_id.unwrap();
-        let store = ConversationStore::new(home.path());
+        let conversation = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&first.workspace_id).unwrap();
         for index in 0..12 {
             let content = match index {
                 10 => "```rust\nSOURCE_SENTINEL\n```".into(),
                 11 => "apiKey=sk-123456789012abcdef".into(),
                 _ => format!("Review note {index} {}", "é".repeat(200)),
             };
-            let at = now_iso();
-            store.append_message_idempotent(&conversation,&json!({
-                "id":format!("inspect-message-{index}"),"createdAt":at,"role":"user","kind":"user_input","content":content
-            }),&at,None).unwrap();
+            host.submit_user_input(
+                &first.workspace_id,
+                &format!("inspect-message-{index}"),
+                &content,
+                None,
+            )
+            .unwrap();
         }
+        let mut kernel = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let writer = kernel
+            .workspace_writer_state(&first.workspace_id)
+            .unwrap()
+            .unwrap();
+        let f = peer_store::matter::v10::Fence {
+            workspace: &first.workspace_id,
+            owner: host.host_id(),
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        while kernel
+            .commit_next_timeline_item(f, &conversation)
+            .unwrap()
+            .is_some()
+        {}
         let result = tools
-            .inspect(Inspect::Id {
-                workspace_id: first.workspace_id.clone(),
-            })
+            .inspect(decode(json!({"workspaceId":first.workspace_id})).unwrap())
             .unwrap();
         assert_eq!(result["ok"], true);
         let messages = result["conversation"].as_array().unwrap();
-        assert_eq!(messages.len(), 8);
+        assert_eq!(messages.len(), 10);
         assert!(messages.iter().all(|row| {
             row["summary"]
                 .as_str()
@@ -1041,10 +1307,15 @@ mod tests {
         assert!(!result.to_string().contains("SOURCE_SENTINEL"));
         assert!(!result.to_string().contains("sk-123456789012abcdef"));
         assert!(result["memory"].is_null());
-        assert_eq!(result["truncated"], true);
-        assert!(
-            decode::<Inspect>(json!({"workspaceId":first.workspace_id,"displayName":"Shared"}))
-                .is_err()
+        assert_eq!(result["hasOlderMessages"], false);
+        assert_eq!(
+            tools
+                .inspect(
+                    decode(json!({"workspaceId":first.workspace_id,"displayName":"Shared"}))
+                        .unwrap()
+                )
+                .unwrap()["code"],
+            "INVALID_INPUT"
         );
         assert!(decode::<List>(json!({"limit":1,"unknown":true})).is_err());
         assert!(
@@ -1056,9 +1327,93 @@ mod tests {
     }
 
     #[test]
+    fn global_conversation_summary_keeps_prose_and_discards_source() {
+        let text = concat!(
+            "进度正常\n  - 子列表\n    1. 下一步\n\n",
+            "```json\n{\"private\":\"SOURCE_SENTINEL\"}\n- ```\nFENCE_SENTINEL\n```\n",
+            "~~~bash\nTILDE_SENTINEL\n~~~\n",
+            "diff --git a/src b/src\nindex INDEX_SENTINEL\n@@ -1 +1 @@\n+ DIFF_SENTINEL\n",
+            "    INDENTED_SENTINEL\n\tTAB_SENTINEL\n",
+            "def def_sentinel():\nfrom source import IMPORT_SENTINEL\n",
+            "  {\"raw\":\"JSON_SENTINEL\"}\n",
+            "已找到原因 ```json\nINLINE_FENCE_SENTINEL\n```\n",
+            "小结 ```INLINE_SNIPPET_SENTINEL```\n",
+            "已经验证\n```rust\nUNCLOSED_SENTINEL\n",
+        );
+        let message = json!({"kind":"agent_reply","content":text});
+        let summary = conversation_summary(&message).unwrap();
+        assert_eq!(
+            summary["summary"],
+            "进度正常 - 子列表 1. 下一步 已找到原因 小结 已经验证"
+        );
+        assert_eq!(summary["summaryTruncated"], true);
+        for unsafe_text in [
+            "```rust\nSOURCE_SENTINEL\n```",
+            "进度正常\n```text\napiKey=sk-123456789012abcdef\n```",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE_KEY_BODY",
+            "    SOURCE_SENTINEL",
+            "> ~~~\n> SOURCE_SENTINEL\n> ~~~",
+        ] {
+            assert!(
+                conversation_summary(&json!({"kind":"agent_reply","content":unsafe_text}))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn global_conversation_summary_admits_long_and_fragmented_prose() {
+        let text = format!("进度正常。{}", "当前工作进展。".repeat(1200));
+        assert!(text.len() > 12 * 1024);
+        for fragment in [Value::Null, json!({"nextByte":text.len()})] {
+            let summary = conversation_summary(&json!({
+                "kind":"agent_reply","content":text,"contentFragment":fragment,
+            }))
+            .unwrap();
+            let preview = summary["summary"].as_str().unwrap();
+            assert!(preview.starts_with("进度正常。"));
+            assert!(preview.len() <= MESSAGE_PREVIEW_BYTES);
+            assert_eq!(summary["summaryTruncated"], true);
+        }
+        let summary = conversation_summary(&json!({
+            "kind":"agent_reply","text":"分片开头","contentFragment":{"nextByte":1024},
+        }))
+        .unwrap();
+        assert_eq!(summary["summary"], "分片开头");
+        assert_eq!(summary["summaryTruncated"], true);
+        let secret_late = format!(
+            "{}\napiKey=sk-123456789012abcdef",
+            "普通记录。".repeat(5000)
+        );
+        assert!(
+            conversation_summary(&json!({"kind":"agent_reply","content":secret_late})).is_none()
+        );
+    }
+
+    #[test]
+    fn global_conversation_summary_only_marks_attachment_presence() {
+        let attachment = json!({"kind":"image","dataUrl":"data:image/png;base64,PRIVATE_IMAGE",
+            "name":"PRIVATE_NAME","text":"PRIVATE_TEXT"});
+        for (text, expected) in [("看看这个样式", "看看这个样式"), ("", "[含附件]")]
+        {
+            let summary = conversation_summary(&json!({
+                "kind":"user_input","content":text,"attachments":[attachment],
+            }))
+            .unwrap();
+            assert_eq!(summary["summary"], expected);
+            assert_eq!(summary["hasAttachments"], true);
+            assert!(!summary.to_string().contains("PRIVATE_"));
+        }
+        assert!(conversation_summary(&json!({
+            "kind":"user_input","content":"apiKey=sk-123456789012abcdef","attachments":[attachment],
+        })).is_none());
+    }
+
+    #[test]
     fn adr152_g06_live_project_summary_admits_technical_prose_and_rejects_sensitive_blocks() {
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (entry, profile) = host
             .bind_workspace(folder.path(), Some("Cargo Project"))
@@ -1066,7 +1421,7 @@ mod tests {
         let mut tools = setup(&host, false);
         tools.activities = Arc::clone(&host.runner().activities);
         let workspace = entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         let write_summary = |text: &str| {
             let mut activities = tools.activities.lock().unwrap();
             activities
@@ -1110,9 +1465,7 @@ mod tests {
         ] {
             write_summary(sensitive);
             let inspected = tools
-                .inspect(Inspect::Id {
-                    workspace_id: workspace.clone(),
-                })
+                .inspect(decode(json!({"workspaceId":workspace})).unwrap())
                 .unwrap();
             assert!(
                 inspected["bot"]["liveSummary"].is_null(),
@@ -1126,6 +1479,7 @@ mod tests {
         use crate::test_model::*;
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let global = host.ensure_global_bot().unwrap();
         let (ordinary, _) = host
@@ -1231,23 +1585,39 @@ mod tests {
                 .unwrap()
                 .contains("Project observation sentinel")
         );
-        let main = global.profile.agent_conversation_id.unwrap();
-        let path = home
-            .path()
-            .join("conversations")
-            .join(format!("{main}.jsonl"));
-        let raw = std::fs::read_to_string(path).unwrap();
-        assert!(raw.contains("cross_project_observation"));
-        let committed_replies = raw
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|row| {
-                row["kind"] == "agent_reply"
-                    && row["content"] == "Project observation sentinel is active."
-            })
-            .count();
-        assert_eq!(committed_replies, 1, "{raw}");
-        assert!(!raw.contains(r#""displayName":"Project observation sentinel""#));
+        let main = host.logical_main(&global.profile).unwrap();
+        assert!(
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{main}.jsonl"))
+                .exists()
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let private:String=db.query_row("SELECT group_concat(record_json) FROM foreground_execution_records WHERE logical_conversation_id=?",[&main],|r|r.get(0)).unwrap();
+        assert!(private.contains("cross_project_observation"));
+        let visible = host
+            .directory()
+            .read_interactions(workspace, 50, None)
+            .unwrap()
+            .messages;
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|m| m["kind"] == "agent_reply"
+                    && m["content"] == "Project observation sentinel is active.")
+                .count(),
+            1
+        );
+        assert!(
+            !json!(visible)
+                .to_string()
+                .contains(r#""displayName":"Project observation sentinel""#)
+        );
         assert!(!home.path().join("memory/episodes.jsonl").exists());
         assert!(
             !home
@@ -1302,6 +1672,7 @@ mod tests {
     async fn global_tools_create_requires_once_and_records_real_evidence() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, true);
         let sandbox = home.path().join("global-workspace");
@@ -1348,6 +1719,9 @@ mod tests {
             let lease = || host.holds_lease(&tools.workspace_id);
             let allowlist = [CREATE, LIST, INSPECT, "local.file.read"].map(str::to_owned);
             let cancel = CancellationToken::new();
+            let ctx =
+                super::super::logical::LogicalTurn::fixture(&host, &tools.workspace_id, &turn);
+            let runtime = runtime.with_foreground_session(Some(ctx.session.clone()));
             let mut native = runtime
                 .begin_direct_turn_with_providers(
                     DirectTurnOptions {
@@ -1388,11 +1762,6 @@ mod tests {
                 assert_eq!(list.result["status"], "success");
                 assert_eq!(list.result["output"]["items"], json!([]));
             }
-            let expected_path = if index == 4 {
-                managed_root.join("Native reports")
-            } else {
-                path.clone()
-            };
             let args = if index == 4 {
                 json!({"mode":"managed","displayName":"Native reports"})
             } else {
@@ -1410,12 +1779,9 @@ mod tests {
                 .await
                 .unwrap();
             native.finish().await.unwrap();
+            ctx.close_fixture();
             let prompts = prompts.lock().unwrap();
             assert_eq!(prompts.len(), if index == 0 { 2 } else { 1 });
-            assert_eq!(
-                prompts.last().unwrap()["scopes"][0]["path"],
-                expected_path.to_string_lossy().as_ref()
-            );
             assert_eq!(prompts.last().unwrap()["approval"]["planId"], Value::Null);
             assert_eq!(
                 prompts.last().unwrap()["approval"]["sessionId"],
@@ -1426,10 +1792,35 @@ mod tests {
                 assert_eq!(receipt.result["output"]["ok"], true, "{:?}", receipt.result);
                 let workspace = receipt.result["output"]["workspaceId"].as_str().unwrap();
                 assert!(is_uuid_v4(workspace));
+                let expected_path = if index == 4 {
+                    managed_root.join(format!("bot-{}", &workspace[..8]))
+                } else {
+                    path.clone()
+                };
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["path"],
+                    expected_path.to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["displayName"],
+                    if index == 4 {
+                        "Native reports"
+                    } else {
+                        "Reviewed"
+                    }
+                );
                 assert_eq!(count, index - 1);
                 assert_eq!(
                     receipt.result["output"]["path"],
                     expected_path.to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    receipt.result["output"]["displayName"],
+                    if index == 4 {
+                        "Native reports"
+                    } else {
+                        "Reviewed"
+                    }
                 );
                 assert!(expected_path.is_dir());
                 assert!(prompts.last().unwrap()["scopes"][0]["avatar"].is_object());
@@ -1449,6 +1840,10 @@ mod tests {
                     "ALREADY_BOUND"
                 );
             } else {
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["path"],
+                    path.to_string_lossy().as_ref()
+                );
                 assert_eq!(count, 1);
                 assert_ne!(receipt.result["status"], "success");
             }
@@ -1459,6 +1854,7 @@ mod tests {
     fn global_tools_bind_rejects_protected_paths_and_rechecks_approval_target() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, true);
         let sandbox = home.path().join("global-workspace");

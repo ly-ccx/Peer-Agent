@@ -1,4 +1,5 @@
 import { CONVERSATION_PAGE_SIZE, normalizeBotMessage, type BotChatMessage } from './botConversationState.ts';
+import { ConversationTransientError, transientAvailability } from './conversationTransient.ts';
 import { conversationValuesEqual } from './conversationValueEquality.ts';
 
 type DecisionSnapshot = import('@peer-agent/protocol').BotDecisionSnapshot;
@@ -65,8 +66,12 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
   let initialized = Boolean(seed);
   const boundaries = new Map<string, { before?: string; next: string | null; first: boolean; sourceVersion?: string }>();
   const rememberBoundary = (items: readonly BotChatMessage[], next: string | null, before?: string, sourceVersion?: string) => {
-    items.forEach((message, index) => {
-      if (message.kind !== 'agent_turn') boundaries.set(message.id, { before, next, first: index === 0, sourceVersion });
+    let seenPublic = false;
+    items.forEach((message) => {
+      if (message.kind !== 'agent_turn') {
+        boundaries.set(message.id, { before, next, first: !seenPublic, sourceVersion });
+        seenPublic = true;
+      }
     });
   };
   if (seed) {
@@ -85,6 +90,8 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
   const readPage = async (params: Pick<WindowCondition, 'sourceVersion' | 'deltaCursor'> & { before?: string }) => {
     const result = await read({ latest: true, limit: CONVERSATION_PAGE_SIZE, ...params });
     if (!stopped && (!result?.ok || result.availability)) {
+      const availability = transientAvailability(result);
+      if (availability) throw new ConversationTransientError(result?.code || availability, availability);
       throw new Error(result?.code ?? 'Conversation read failed');
     }
     return result;
@@ -256,6 +263,49 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
       } : {}),
       ...(!before && !resumed ? { familiarizeOffer: first!.familiarizeOffer, activity: first!.activity, activityRevision: first!.activityRevision } : {}) });
   };
+  // The host has a before cursor only. Walk backwards from the cached tail
+  // until a public row proves continuity. Never expose a gap or let repeated
+  // process sidecars count as overlap. A distant checkpoint can continue on
+  // the next gesture without re-reading the same four pages.
+  let forward: { tail: ConversationReadingSnapshot; pages: ConversationReadingSnapshot[]; visited: Set<string> } | undefined;
+  const newer = async () => {
+    if (!detached || !latest) return;
+    const work = forward?.tail === latest ? forward : { tail: latest, pages: [latest], visited: new Set<string>() };
+    forward = work;
+    const edge = messages.findLast(message => message.kind !== 'agent_turn');
+    if (!edge) return;
+    for (let reads = 0; ; reads++) {
+      const head = work.pages.at(-1)!;
+      if (head.messages.some(message => message.id === edge.id)) break;
+      if (reads === CONVERSATION_REFRESH_PAGE_BUDGET) return;
+      const before = head.nextCursor;
+      if (!before || work.visited.has(before)) {
+        forward = undefined;
+        throw new Error('Conversation cursor did not reach the reading window');
+      }
+      const result = await readPage({ before });
+      if (stopped || !detached) return;
+      const rows = (result.messages ?? []).flatMap(raw => normalizeBotMessage(raw) ?? []);
+      const next = snapshot(result, rows);
+      work.visited.add(before);
+      work.pages.push(next);
+      rememberBoundary(rows, next.nextCursor, before, next.sourceVersion);
+    }
+    const byId = new Map(messages.map(message => [message.id, message]));
+    let reachedEdge = false;
+    for (const part of work.pages.reverse()) {
+      for (const message of part.messages) {
+        if (message.id === edge.id) reachedEdge = true;
+        if (!reachedEdge && !byId.has(message.id)) continue;
+        const previous = byId.get(message.id);
+        if (!previous || !conversationValuesEqual(previous, message)) byId.set(message.id, message);
+      }
+    }
+    forward = undefined;
+    messages = [...byId.values()];
+    detached = false;
+    publish({ messages, hasOlder: cursor !== null, detached, familiarizeOffer: latest.familiarizeOffer });
+  };
   let remembered: { latest: ConversationReadingSnapshot; rows: readonly BotChatMessage[]; anchorId?: string; window: ConversationWindow } | undefined;
   return {
     latestActivity: () => activity ?? null,
@@ -288,11 +338,13 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
     },
     resumeLatest() {
       if (!detached || !latest || stopped) return;
+      forward = undefined;
       detached = false;
       messages = latest.messages;
       cursor = latest.nextCursor;
       publish({ messages, hasOlder: cursor !== null, detached, familiarizeOffer: latest.familiarizeOffer });
     },
+    newer: () => serial(newer),
     refresh: () => serial(() => page()),
     older: () => serial(async () => { if (cursor) await page(cursor); }),
     locate: (id: string, maxPages = CONVERSATION_REFRESH_PAGE_BUDGET, isActive: () => boolean = () => true) => serial(async () => {
@@ -313,6 +365,6 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
       }
       return !stopped && isActive() && messages.some(message => message.id === id);
     }),
-    stop: () => { stopped = true; bridge = null; delta = undefined; },
+    stop: () => { stopped = true; forward = undefined; bridge = null; delta = undefined; },
   };
 }

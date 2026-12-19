@@ -1,19 +1,12 @@
 import { PeerIcon } from '../../../ui/icons';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { formatBytes } from '../../state/format';
+import { getCachedAttachmentThumb, invalidateAttachmentThumb, loadAttachmentThumb } from '../../state/attachmentThumbCache';
 import { isSelectionQuoteAttachment } from '../../state/composerQuote';
 import { loadLocalImageDataUrl } from '../../state/localImagePreview';
 import type { ChatAttachment } from '../../state/types';
 
 export const PEER_ATTACHMENT_DND_TYPE = 'application/x-peer-attachment-id';
-
-/** 按附件 id 缓存已降采样的缩略图，避免每字输入反复解码 2MB 原图 dataUrl。 */
-const attachmentThumbCache = new Map<string, { source: string; thumbnail: string }>();
-
-/** 输入区与已发送消息都是 88px 小图；缓存 360px 边长覆盖 2x 屏。 */
-const THUMB_EDGE_PX = 360;
-/** 小于约 64KB 的 dataUrl 直接用原图，跳过 canvas。 */
-const THUMB_SKIP_BYTES = 64 * 1024;
 
 function fileExtensionLabel(name: string): string {
   const base = name.trim().split(/[/\\]/).pop() ?? name;
@@ -26,54 +19,6 @@ function fileExtensionLabel(name: string): string {
 
 function attachmentChipSurface(attachment: ChatAttachment): 'attachment-chip--media' | 'attachment-chip--doc' {
   return attachment.kind === 'image' ? 'attachment-chip--media' : 'attachment-chip--doc';
-}
-
-function estimateDataUrlBytes(dataUrl: string): number {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) return dataUrl.length;
-  // base64 ≈ 3/4 of encoded length
-  return Math.floor(((dataUrl.length - comma - 1) * 3) / 4);
-}
-
-/**
- * 把大图 dataUrl 降采样成小 JPEG dataUrl。
- * 失败时回落原图，不阻塞预览。
- */
-function downscaleDataUrl(dataUrl: string): Promise<string> {
-  return new Promise((resolve) => {
-    if (estimateDataUrlBytes(dataUrl) <= THUMB_SKIP_BYTES) {
-      resolve(dataUrl);
-      return;
-    }
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const srcW = img.naturalWidth || 1;
-        const srcH = img.naturalHeight || 1;
-        const scale = Math.min(1, THUMB_EDGE_PX / Math.max(srcW, srcH));
-        if (scale >= 1) {
-          resolve(dataUrl);
-          return;
-        }
-        const w = Math.max(1, Math.round(srcW * scale));
-        const h = Math.max(1, Math.round(srcH * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
-      } catch {
-        resolve(dataUrl);
-      }
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
 }
 
 /**
@@ -304,20 +249,22 @@ const AttachmentThumb = memo(function AttachmentThumb({
 }) {
   const [decodeFailed, setDecodeFailed] = useState(false);
   useEffect(() => setDecodeFailed(false), [dataUrl]);
-  const [thumb, setThumb] = useState(() => attachmentThumbCache.get(attachmentId) ?? null);
-  const thumbSrc = thumb?.source === dataUrl ? thumb.thumbnail : '';
+  const cachedThumb = getCachedAttachmentThumb(attachmentId, dataUrl);
+  const [thumb, setThumb] = useState<{ readonly source: string; readonly thumbnail: string } | null>(
+    () => (cachedThumb ? { source: dataUrl, thumbnail: cachedThumb } : null),
+  );
+  const thumbSrc = cachedThumb ?? (thumb?.source === dataUrl ? thumb.thumbnail : '');
 
   useEffect(() => {
-    const cached = attachmentThumbCache.get(attachmentId);
-    if (cached?.source === dataUrl) {
-      setThumb(cached);
+    const cached = getCachedAttachmentThumb(attachmentId, dataUrl);
+    if (cached) {
+      setThumb((prev) => (prev?.source === dataUrl && prev.thumbnail === cached ? prev : { source: dataUrl, thumbnail: cached }));
       return;
     }
     let cancelled = false;
     // 先占位空 src，避免首帧直接解码 2MB 原图；降采样完成后写入缓存。
-    void downscaleDataUrl(dataUrl).then((thumb) => {
-      const entry = { source: dataUrl, thumbnail: thumb };
-      if (!cancelled) { attachmentThumbCache.set(attachmentId, entry); setThumb(entry); }
+    void loadAttachmentThumb(attachmentId, dataUrl).then((thumbnail) => {
+      if (!cancelled) setThumb({ source: dataUrl, thumbnail });
     });
     return () => {
       cancelled = true;
@@ -332,7 +279,7 @@ const AttachmentThumb = memo(function AttachmentThumb({
   return (
     <img
       src={thumbSrc}
-      onError={() => { attachmentThumbCache.delete(attachmentId); setDecodeFailed(true); }}
+      onError={() => { invalidateAttachmentThumb(attachmentId); setDecodeFailed(true); }}
       alt=""
       className="attachment-thumb"
       loading={loading}

@@ -1,12 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readWithdrawnTaskSnapshots } from '../../../../scripts/withdrawn-task-fixture.mjs';
 import { readDrawerSession } from './drawerState.ts';
 import { backgroundWork, indexBotWork } from './botWorkState.ts';
 
+function withdrawnSnapshotFixture() {
+  const base = {
+    sessionId: 'sess-withdrawn-1',
+    planId: 'plan-withdrawn-1',
+    workspaceId: 'ws-1',
+    title: 'Withdrawn task',
+    kind: 'research',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+  };
+  const pending = [{ ...base, status: 'running' }];
+  const withdrawn = [{
+    ...base,
+    status: 'cancelled',
+    followUp: { inCurrentList: false, owner: 'none', reason: 'user_withdrawn', phase: 'settled', requiresReply: false },
+    origin: {
+      cancellation: {
+        phase: 'completed',
+        disposition: 'user_withdrawn',
+        evidenceCalls: ['unknown-bash'],
+      },
+    },
+  }];
+  return { pending, withdrawn, recovered: withdrawn.map((row) => ({ ...row })) };
+}
+
 test('native cancellation and cold recovery remove the withdrawn task from the real consumer count', async () => {
-  const snapshots = await readWithdrawnTaskSnapshots();
-  for (const rows of Object.values(snapshots)) assert.equal(rows.length, 4, 'get/list/summaries/batch all supply a real host response');
+  const snapshots = withdrawnSnapshotFixture();
   for (const raw of snapshots.pending) {
     const row = readDrawerSession(raw);
     assert.ok(row);

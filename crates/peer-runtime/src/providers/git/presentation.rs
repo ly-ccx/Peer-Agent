@@ -20,7 +20,7 @@ fn size(value: &Value) -> usize {
 fn preview(
     full: &Value,
     reference: &peer_store::ToolArtifactRef,
-    path: &Path,
+    path: Option<&Path>,
     limit: u64,
     guard: &BlockingAdmission,
 ) -> Result<Value, &'static str> {
@@ -43,8 +43,10 @@ fn preview(
         out["status"]["truncated"] =
             json!(entries.len() < full["status"]["entries"].as_array().unwrap().len());
     }
-    out["artifactPath"] = json!(path);
-    out["retrievalHint"] = json!({"tool":"read_file","path":path});
+    if let Some(path) = path {
+        out["artifactPath"] = json!(path);
+        out["retrievalHint"] = json!({"tool":"read_file","path":path});
+    }
     out["nativeContentRef"] = json!(reference);
     out["retrieval"] = json!({"tool":"read_tool_result","arguments":{"reference":reference,"offset":0,"length":4096},"note":"Saved Git observation; read omitted entries from this immutable JSON, without rerunning Git."});
     loop {
@@ -73,11 +75,12 @@ fn preview(
 }
 pub(super) fn save(
     home: &Path,
-    conversation: &str,
+    call: &ProviderCall,
     observation: Value,
     limit: u64,
     guard: &BlockingAdmission,
 ) -> EffectOutcome {
+    let conversation = call.conversation_id();
     let mut full = observation;
     full["kind"] = json!("local_git_observation");
     let store = ToolArtifactStore::new(home);
@@ -89,8 +92,24 @@ pub(super) fn save(
         let reference = store
             .describe_json(conversation, &full, &|| guard.interrupted())
             .map_err(|e| guard.error().unwrap_or(e.code()))?;
+        if let Some(session) = &call.foreground {
+            let output = preview(&full, &reference, None, limit, guard)?;
+            if size(&output) > 4000 {
+                return Err("git_query_output_limit");
+            }
+            guard.check().map_err(|e| e.0)?;
+            effect = true;
+            let actual = session
+                .publish_artifact(call.tool_call_id(), &full, false, &|| guard.interrupted())
+                .map_err(|e| e.code())?;
+            if actual != reference {
+                return Err("git_artifact_changed");
+            }
+            guard.check().map_err(|e| e.0)?;
+            return Ok((output, vec![format!("sha256:{}", actual.sha256)]));
+        }
         let path = store.path(conversation, &reference).map_err(|e| e.code())?;
-        let mut output = preview(&full, &reference, &path, limit, guard)?;
+        let mut output = preview(&full, &reference, Some(&path), limit, guard)?;
         planned = Some(reference.clone());
         guard.check().map_err(|e| e.0)?;
         effect = true;

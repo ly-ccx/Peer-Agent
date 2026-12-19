@@ -107,6 +107,7 @@ pub fn pending_legacy(home: &Path) -> Result<Vec<Value>, ProjectError> {
             json!({
                 "id": item["automationId"], "name": item["name"], "revision": item["version"],
                 "enabled": false, "sourceKind": "legacy_automation",
+                "legacyDefinition": item,
                 "diagnostic": CUTOVER_REQUIRED, "archived": item["status"] == "archived",
             })
         })

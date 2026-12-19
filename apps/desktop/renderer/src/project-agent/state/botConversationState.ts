@@ -1,7 +1,8 @@
+import { readMatterRunFailureReceipt } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, readWorkReplyTrace, traceNumber } from './replyTraceFacts.ts';
-import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, BOT_TIMEOUT_METHODS, type BotProtocolTimeout, readAcpDenialDiagnostic } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
@@ -26,6 +27,7 @@ import {
   type ProjectWorkState,
   type ProjectReplyFailureStatus,
   type ProjectReplyRecoveryAction,
+  type ProjectAgentFailureFacts,
 } from '@peer-agent/protocol';
 
 import { coalesceAgentActivity, readAgentActivity, agentActivityPresentationId } from './agentActivityState.ts';
@@ -59,24 +61,37 @@ export interface BotChatCard {
   readonly allowedDecisions?: readonly (import('@peer-agent/protocol').BotApprovalDecision | import('@peer-agent/protocol').WorkerApprovalDecision)[];
   readonly ruleScope?: string;
   readonly ruleBlockedReason?: string;
+  readonly matterVerification?: import('@peer-agent/protocol').MatterVerificationReceipt;
+  readonly matterRunFailure?: import('@peer-agent/protocol').MatterRunFailureReceipt;
+  readonly matterCandidateReview?: import('@peer-agent/protocol').MatterCandidateReviewReceipt;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
+  readonly handoff?: import('@peer-agent/protocol').HandoffCard;
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
-  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly errorCode?: string; readonly deadlineAt?: string };
+  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly questionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly errorCode?: string; readonly deadlineAt?: string };
   readonly resolution?: { readonly state: string };
   readonly recovery?: ProjectWorkRecovery;
   readonly recoveryWorkState?: ProjectWorkState;
   readonly failureStatus?: ProjectReplyFailureStatus;
   readonly recoveryAction?: ProjectReplyRecoveryAction;
+  readonly meta?: ProjectAgentFailureFacts & { readonly timeout?: BotProtocolTimeout; readonly restoreTimeout?: BotProtocolTimeout };
 }
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
 
+export interface RuntimeContextUsage {
+  readonly used: number;
+  readonly size?: number;
+}
+
 export interface BotChatMeta {
+  readonly continuityUnavailable?: boolean;
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
+  readonly runtimeContextUsage?: RuntimeContextUsage;
   readonly workId?: string;
-  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
+  readonly collapsedDuplicates?: { readonly count: number; readonly firstId: string };
+  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number; readonly outcome?: 'yielded' | 'stopped' | 'error' };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
   readonly workTrace?: import('@peer-agent/protocol').WorkReplyTrace;
   readonly modelLabel?: string;
@@ -93,6 +108,15 @@ export interface BotChatMeta {
   readonly evidenceRefs?: readonly string[];
   readonly surfacing?: string;
   readonly separatorLabel?: string;
+  readonly pageArtifacts?: readonly PageArtifactCard[];
+}
+
+export interface PageArtifactCard {
+  readonly pageId: string;
+  readonly title: string;
+  readonly format: 'markdown' | 'html_canvas';
+  readonly revision: number;
+  readonly action: 'created' | 'updated';
 }
 
 export interface BotToolCall {
@@ -226,7 +250,10 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
   const kind = explicitKind || (role === 'user' ? 'user_input' : '');
   const agentActivity = readAgentActivity(raw.agentActivity);
   if (kind === 'agent_activity' && agentActivity && ['verifying', 'verified'].includes(agentActivity.state)) return null;
-  const cards = readBotCards(raw.cards);
+  const failureFacts = readFailureFacts(raw.meta);
+  const cards = readBotCards(raw.cards).map((card) => (
+    card.kind === 'agent_unavailable' && !card.meta && failureFacts ? { ...card, meta: failureFacts } : card
+  ));
   if (kind === 'system_card' && cards.length && cards.every(card => card.kind === 'verdict')) return null;
   const material = projectResourceFeedbackTransport(raw.resourceFeedback, raw.attachments);
   const meta = readMeta(raw);
@@ -729,26 +756,46 @@ function readMemoryRefs(value: unknown): MemoryRef[] {
     typeof ref?.id === 'string' && isMemoryScopeKey(ref.scopeKey) && isMemoryRevision(ref.revision)) : [];
 }
 
+function readRuntimeContextUsage(value: unknown): RuntimeContextUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const used = typeof record.used === 'number' && Number.isFinite(record.used) && record.used > 0 ? record.used : undefined;
+  const size = typeof record.size === 'number' && Number.isFinite(record.size) && record.size > 0 ? record.size : undefined;
+  if (used === undefined) return undefined;
+  return size !== undefined ? { used, size } : { used };
+}
+
 function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
+  const duplicates = record.collapsedDuplicates as { count?: unknown; firstId?: unknown } | undefined;
+  const collapsedDuplicates = typeof duplicates?.count === 'number' && Number.isSafeInteger(duplicates.count)
+    && duplicates.count > 1 && typeof duplicates.firstId === 'string' && duplicates.firstId
+    ? { count: duplicates.count, firstId: duplicates.firstId } : undefined;
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
-  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown } | undefined;
+  const pageArtifacts = readPageArtifacts(record.pageArtifacts);
+  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown; outcome?: unknown } | undefined;
   const startedAt = readString(timing?.startedAt);
   const durationMs = [raw.durationMs, timing?.durationMs].find((value): value is number =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  const outcome = timing?.outcome === 'yielded' || timing?.outcome === 'stopped' || timing?.outcome === 'error' ? timing.outcome : undefined;
   const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
   const modelId = readString(record.modelId) || readString(raw.modelId);
   const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity ?? raw.runtimeIdentity);
-  if (!runtimeIdentity && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
+  const runtimeContextUsage = readRuntimeContextUsage(record.runtimeContextUsage);
+  if (!runtimeIdentity && !runtimeContextUsage && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
+    ...(record.runtimeResumeDiagnostic === 'runtime_acp_continuity_unavailable' ? { continuityUnavailable: true } : {}),
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
+    ...(runtimeContextUsage ? { runtimeContextUsage } : {}),
+    ...(collapsedDuplicates ? { collapsedDuplicates } : {}),
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
-    ...(startedAt || durationMs !== undefined ? { diagnosticTiming: {
+    ...(startedAt || durationMs !== undefined || outcome ? { diagnosticTiming: {
       ...(startedAt ? { startedAt } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(outcome ? { outcome } : {}),
     } } : {}),
     ...(record.traceSummary ? { traceSummary: readTraceSummary(record.traceSummary) } : {}),
     ...(record.workTrace ? { workTrace: readWorkReplyTrace(record.workTrace) } : {}),
@@ -771,6 +818,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
     evidenceRefs: readStringList(record.evidenceRefs),
     ...(surfacing ? { surfacing } : {}),
     ...(separatorLabel ? { separatorLabel } : {}),
+    ...(pageArtifacts.length ? { pageArtifacts } : {}),
   };
 }
 
@@ -805,6 +853,25 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ? record.resolvedState
       : undefined;
     const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
+    const matterRunFailure = readMatterRunFailureReceipt(record);
+    const disposition = record.disposition;
+    const matterId = readString(record.matterId);
+    const matterCandidateReview = record.kind === 'matter_candidate_review'
+      && /^[a-z0-9_-]{1,128}$/i.test(matterId)
+      && typeof record.number === 'number' && Number.isSafeInteger(record.number) && record.number > 0
+      && (disposition === 'awaiting_confirmation' || disposition === 'needs_owner_decision' || disposition === 'review_failed')
+      ? { matterId, number: record.number, title: readString(record.title).slice(0, 240), disposition,
+          runId: readString(record.runId), resultRevision: readString(record.resultRevision),
+          followUpEpoch: typeof record.followUpEpoch === 'number' ? record.followUpEpoch : undefined,
+          briefRevision: typeof record.briefRevision === 'number' ? record.briefRevision : undefined,
+          verification: readString(record.verification),
+          changedFileCount: typeof record.changedFileCount === 'number' ? record.changedFileCount : undefined,
+          reportBytes: typeof record.reportBytes === 'number' ? record.reportBytes : undefined,
+          leadSummary: readString(record.leadSummary).slice(0, 240), reasonCode: readString(record.reasonCode),
+          decisionOptions: Array.isArray(record.decisionOptions)
+            ? record.decisionOptions.filter((option): option is string => typeof option === 'string').slice(0, 8) : undefined,
+          mainTreeDirty: record.mainTreeDirty === true } as const
+      : undefined;
     cards.push({
       ...(runtimeIdentity ? { runtimeIdentity } : {}),
       cardId,
@@ -815,8 +882,23 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
+      ...(record.kind === 'matter_verification' && /^[a-z0-9_-]{1,128}$/i.test(matterId)
+        && typeof record.number === 'number' && Number.isSafeInteger(record.number) && record.number > 0
+        && typeof record.followUpEpoch === 'number' && Number.isSafeInteger(record.followUpEpoch) && record.followUpEpoch >= 0
+        && typeof record.briefRevision === 'number' && Number.isSafeInteger(record.briefRevision) && record.briefRevision > 0
+        && readString(record.sessionId) && readString(record.resultRevision) ? { matterVerification: {
+          matterId, number: record.number, title: readString(record.title).slice(0, 240), sessionId: readString(record.sessionId),
+          followUpEpoch: record.followUpEpoch, briefRevision: record.briefRevision, resultRevision: readString(record.resultRevision),
+          noCodeChanges: record.noCodeChanges === true, replyMessageId: readString(record.replyMessageId) || undefined,
+          summary: readString(record.summary).slice(0, 500),
+        } } : {}),
+      ...(matterRunFailure ? { matterRunFailure } : {}),
+      ...(matterCandidateReview ? { matterCandidateReview } : {}),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
+      ...(record.handoff && typeof record.handoff === 'object' && 'title' in record.handoff
+        && typeof record.handoff.title === 'string' && 'actions' in record.handoff && Array.isArray(record.handoff.actions)
+        ? { handoff: record.handoff as import('@peer-agent/protocol').HandoffCard } : {}),
       ...(readCompletionReview(record.completionReview) ? { completionReview: readCompletionReview(record.completionReview)! } : {}),
       ...(resolved ? { resolvedState: resolved } : {}),
       ...(readRecovery(record.recovery) ? { recovery: readRecovery(record.recovery)! } : {}),
@@ -826,6 +908,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       actions: readActions(record.actions),
       ...(record.refs && typeof record.refs === 'object' ? { refs: {
         ...(readString((record.refs as Record<string, unknown>).approvalId) ? { approvalId: readString((record.refs as Record<string, unknown>).approvalId) } : {}),
+        questionId: readString((record.refs as Record<string, unknown>).questionId),
         sessionId: readString((record.refs as Record<string, unknown>).sessionId),
         conversationId: readString((record.refs as Record<string, unknown>).conversationId),
         turnId: readString((record.refs as Record<string, unknown>).turnId),
@@ -836,9 +919,57 @@ export function readBotCards(value: unknown): BotChatCard[] {
         deadlineAt: readString((record.refs as Record<string, unknown>).deadlineAt),
       } } : {}),
       ...(record.resolution && typeof record.resolution === 'object' ? { resolution: { state: readString((record.resolution as Record<string, unknown>).state) } } : {}),
+      ...(readFailureFacts(record.meta) ? { meta: readFailureFacts(record.meta) } : {}),
     });
   }
   return cards;
+}
+
+function safeFailureToken(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : undefined;
+}
+
+function safeFailureParam(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_.[\]-]{0,63}$/.test(value) && !/bearer/i.test(value)
+    ? value : undefined;
+}
+
+function readProtocolTimeout(value: unknown): BotProtocolTimeout | undefined {
+  if (!value || typeof value !== 'object') return;
+  const record = value as Record<string, unknown>;
+  const method = BOT_TIMEOUT_METHODS.find(name => name === record.method);
+  const { phase, elapsed_ms: elapsed, budget_ms: budget } = record;
+  if (!method || (phase !== 'write' && phase !== 'response')
+    || typeof elapsed !== 'number' || !Number.isSafeInteger(elapsed) || elapsed < 0
+    || typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget <= 0) return;
+  return { method, phase, elapsedMs: elapsed, budgetMs: budget };
+}
+
+function readFailureFacts(value: unknown): BotChatCard['meta'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const errorCode = safeFailureToken(record.errorCode);
+  const providerCode = safeFailureToken(record.providerCode);
+  const httpDetail = safeFailureToken(record.httpDetail);
+  const providerParam = safeFailureParam(record.providerParam);
+  const httpStatus = typeof record.httpStatus === 'number' && Number.isInteger(record.httpStatus)
+    && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : undefined;
+  const diagnostic = readAcpDenialDiagnostic(record.diagnostic);
+  const facts = record.diagnostic as Record<string, unknown> | undefined;
+  const timeout = readProtocolTimeout(facts?.timeout);
+  const restoreTimeout = readProtocolTimeout(facts?.restoreTimeout);
+  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined
+    && !diagnostic && !timeout && !restoreTimeout) return undefined;
+  return {
+    ...(errorCode ? { errorCode } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(httpDetail ? { httpDetail } : {}),
+    ...(providerParam ? { providerParam } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(timeout ? { timeout } : {}),
+    ...(restoreTimeout ? { restoreTimeout } : {}),
+    ...(diagnostic ? { diagnostic } : {}),
+  };
 }
 
 function readFailureStatus(value: unknown): ProjectReplyFailureStatus | undefined {
@@ -965,6 +1096,28 @@ function readStringList(value: unknown): string[] {
     if (trimmed) items.push(trimmed);
   }
   return items;
+}
+
+const PAGE_ARTIFACT_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+function readPageArtifacts(value: unknown): PageArtifactCard[] {
+  if (!Array.isArray(value)) return [];
+  const byId = new Map<string, PageArtifactCard>();
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const pageId = readString(record.pageId);
+    const title = readString(record.title);
+    const format = record.format === 'html_canvas' || record.format === 'markdown' ? record.format : '';
+    const action = record.action === 'updated' || record.action === 'created' ? record.action : '';
+    const revision = typeof record.revision === 'number' && Number.isInteger(record.revision) && record.revision >= 1
+      ? record.revision : 0;
+    if (!PAGE_ARTIFACT_ID.test(pageId) || !title || !format || !action || !revision) continue;
+    const next: PageArtifactCard = { pageId, title, format, revision, action };
+    const previous = byId.get(pageId);
+    if (!previous || next.revision >= previous.revision) byId.set(pageId, next);
+  }
+  return [...byId.values()];
 }
 
 function readString(value: unknown): string {

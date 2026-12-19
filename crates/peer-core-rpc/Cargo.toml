@@ -1,6 +1,6 @@
 [package]
 name = "peer-core-rpc"
-version = "0.1.0-rc.54"
+version = "0.1.0-rc.55"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -10,6 +10,7 @@ base64 = "0.22"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 mdns-sd = "0.15"
+notify = { version = "8.2", default-features = false, features = ["macos_kqueue"] }
 peer-client-core = { path = "../peer-client-core" }
 peer-computer-use = { path = "../peer-computer-use" }
 peer-relay = { path = "../peer-relay" }
@@ -27,15 +28,22 @@ peer-protocol = { path = "../peer-protocol" }
 peer-store = { path = "../peer-store" }
 peer-runtime = { path = "../peer-runtime" }
 peer-project-agent = { path = "../peer-project-agent" }
+regex = "=1.13.1"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "=1.48.0", features = ["rt", "macros", "io-std", "io-util", "net", "sync", "time"] }
+tokio = { version = "=1.48.0", features = ["rt", "macros", "io-std", "io-util", "net", "process", "sync", "time"] }
 uuid = { version = "=1.18.1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 socket2 = "0.6"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue = "1.2"
+
 [dev-dependencies]
+peer-store = { path = "../peer-store", features = ["test-fixtures"] }
+peer-runtime = { path = "../peer-runtime", features = ["test-fixtures"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 peer-client-core = { path = "../peer-client-core", features = ["test-fixtures"] }

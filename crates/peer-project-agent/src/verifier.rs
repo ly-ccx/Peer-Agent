@@ -3,15 +3,14 @@
 //! `verifier-report.mjs`, `verifier-lifecycle.mjs`, ADR 80 / ADR 88 / ADR 103).
 
 use crate::{
-    BotCapabilityPolicy, INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_INSPECT_TOOL,
-    InteractiveContentBridge, ProjectError, WorkSessionInteractiveContext,
-    WorkSessionInteractiveProvider, interactive_context_extension, now_iso,
+    BotCapabilityPolicy, INTERACTIVE_INSPECT_CAPABILITY, InteractiveContentBridge, ProjectError,
+    WorkSessionInteractiveContext, WorkSessionInteractiveProvider, interactive_context_extension,
+    now_iso,
 };
 use peer_protocol::{
     LocalAccessLevel,
     interactive_result::{
-        INTERACTIVE_PUBLISH_CAPABILITY, INTERACTIVE_PUBLISH_TOOL, INTERACTIVE_RESULT_PREFIX,
-        InteractiveOwner,
+        INTERACTIVE_PUBLISH_CAPABILITY, INTERACTIVE_RESULT_PREFIX, InteractiveOwner,
     },
 };
 use peer_runtime::{
@@ -40,22 +39,28 @@ pub const WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES: [&str; 4] = [
     "local.memory.",
 ];
 
-pub const READ_ONLY_CAPABILITY_CEILING: [&str; 6] = [
+pub const READ_ONLY_CAPABILITY_CEILING: [&str; 9] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
     "local.git.query",
     "local.search.aggregate",
+    "local.image.read",
     "local.tool-result.read",
+    "local.matter.list",
+    "local.matter.read",
 ];
 
-pub const WORKER_CAPABILITY_CEILING: [&str; 21] = [
+pub const WORKER_CAPABILITY_CEILING: [&str; 24] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
     "local.git.query",
     "local.search.aggregate",
+    "local.image.read",
     "local.tool-result.read",
+    "local.matter.list",
+    "local.matter.read",
     "local.file.write",
     "local.file.edit",
     "local.shell.exec",
@@ -117,10 +122,12 @@ pub(crate) fn delegated_access(
         .map_err(|error| ProjectError::code(error.0))
 }
 
-fn is_excluded_capability(cap: &str) -> bool {
+pub(crate) fn is_excluded_capability(cap: &str) -> bool {
     WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES
         .iter()
         .any(|prefix| cap.starts_with(prefix))
+        || cap.starts_with("local.routine.")
+        || cap.starts_with("local.goal.")
 }
 
 pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
@@ -171,10 +178,7 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
             vec!["local.web.search", "local.web.fetch"]
         }
         "local.interactive.publish" | "publish_interactive_result" => {
-            vec![
-                INTERACTIVE_PUBLISH_CAPABILITY,
-                INTERACTIVE_INSPECT_CAPABILITY,
-            ]
+            vec![INTERACTIVE_PUBLISH_CAPABILITY]
         }
         "local.interactive.inspect" | "inspect_interactive_result" => {
             vec![INTERACTIVE_INSPECT_CAPABILITY]
@@ -183,11 +187,8 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
     }
 }
 
-/// Computes the governed capability profile for a delegated work-session role
-/// (`"worker"`, `"explorer"`, `"verifier"`). Intersects requested capabilities
-/// against strict role ceilings and never admits control/delegation/write caps
-/// in read-only roles (except the ADR 118 §9.1 internal interactive publication
-/// exception when `interactive_enabled` is true for `"worker"`).
+/// Required capabilities describe needs, not a projection filter. ADR 118
+/// interactive tools still require explicit admission.
 ///
 /// The profile decides which capabilities a role may use. Whether an admitted
 /// call needs user approval is the Bot's current policy, read by the Host at
@@ -206,154 +207,49 @@ pub fn resolve_work_session_profile_with_interactive(
         .get("readOnly")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let read_only = matches!(agent_kind, "verifier" | "explorer") || read_only_origin;
-
+    let worker = agent_kind == "worker";
+    let read_only = !worker || read_only_origin;
     let ceiling: &[&str] = if read_only {
         &READ_ONLY_CAPABILITY_CEILING
     } else {
         &WORKER_CAPABILITY_CEILING
     };
-    let mut requested_interactive_publish = false;
-    let mut requested_interactive_inspect = false;
-    let mut requested_web_fetch = false;
-    let mut requested_web_search = false;
-    let requested: Vec<String> = origin
-        .get("requiredCapabilities")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .flat_map(expand_requested_capabilities)
-        .filter(|c| !is_excluded_capability(c))
-        .filter(|c| {
-            if *c == INTERACTIVE_PUBLISH_CAPABILITY {
-                requested_interactive_publish = true;
-                return false;
-            }
-            if *c == INTERACTIVE_INSPECT_CAPABILITY {
-                requested_interactive_inspect = true;
-                return false;
-            }
-            if *c == "local.web.fetch" {
-                requested_web_fetch = true;
-                return !read_only;
-            }
-            if *c == "local.web.search" {
-                requested_web_search = true;
-                return !read_only;
-            }
-            ceiling.contains(c)
-        })
-        .map(str::to_owned)
-        .collect();
-
-    let mut allowlist = Vec::new();
-    let mut seen = HashSet::new();
-    let push_unique = |item: String, list: &mut Vec<String>, set: &mut HashSet<String>| {
-        if set.insert(item.clone()) {
-            list.push(item);
-        }
-    };
-
-    if read_only {
-        if requested.is_empty() {
-            for &cap in &READ_ONLY_CAPABILITY_CEILING {
-                push_unique(cap.to_owned(), &mut allowlist, &mut seen);
-            }
-        } else {
-            for cap in requested {
-                push_unique(cap, &mut allowlist, &mut seen);
-            }
-            push_unique(
-                "local.tool-result.read".to_owned(),
-                &mut allowlist,
-                &mut seen,
+    let mut allowlist: Vec<String> = ceiling.iter().map(|cap| (*cap).to_owned()).collect();
+    if worker {
+        if read_only {
+            // The Host enforces read-only diagnostics before Bot approvals.
+            allowlist.extend(
+                [
+                    "local.web.search",
+                    "local.web.fetch",
+                    "local.shell.exec",
+                    "local.shell.stop",
+                ]
+                .map(str::to_owned),
             );
         }
-    } else {
-        for &cap in &READ_ONLY_CAPABILITY_CEILING {
-            push_unique(cap.to_owned(), &mut allowlist, &mut seen);
-        }
-        for cap in requested {
-            push_unique(cap, &mut allowlist, &mut seen);
-        }
-        let needs_shell = plan["successCriteria"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|c| matches!(c["kind"].as_str(), Some("command" | "test")));
-        if needs_shell {
-            push_unique("local.shell.exec".to_owned(), &mut allowlist, &mut seen);
-            push_unique("local.shell.stop".to_owned(), &mut allowlist, &mut seen);
-        }
-        let has_write_or_shell = allowlist.iter().any(|cap| {
-            matches!(
-                cap.as_str(),
-                "local.file.write" | "local.file.edit" | "local.shell.exec"
-            )
-        });
-        if !has_write_or_shell {
-            for &cap in &WORKER_CAPABILITY_CEILING {
-                // Browser tools require an explicit delegated request.
-                if peer_protocol::browser::BrowserCapability::from_id(cap).is_some() {
-                    continue;
-                }
-                push_unique(cap.to_owned(), &mut allowlist, &mut seen);
+        allowlist.push(peer_protocol::WORKING_PLAN_CAPABILITY.to_owned());
+        if interactive_enabled {
+            let requested: HashSet<_> = origin
+                .get("requiredCapabilities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .flat_map(expand_requested_capabilities)
+                .collect();
+            let publish = requested.contains(INTERACTIVE_PUBLISH_CAPABILITY);
+            if publish {
+                allowlist.push(INTERACTIVE_PUBLISH_CAPABILITY.to_owned());
+            }
+            // ADR 118 §9.1: publishers must be able to inspect their receipt.
+            if publish || requested.contains(INTERACTIVE_INSPECT_CAPABILITY) {
+                allowlist.push(INTERACTIVE_INSPECT_CAPABILITY.to_owned());
             }
         }
+    } else if interactive_enabled && matches!(agent_kind, "verifier" | "visual_verifier") {
+        allowlist.push(INTERACTIVE_INSPECT_CAPABILITY.to_owned());
     }
-
-    // Read-only web research workers may explicitly request `local.web.search`
-    // and/or `local.web.fetch` (read-only HTTP only; writes, shell, and
-    // `local.web.control.*` remain forbidden). Independent verifiers, explorers,
-    // and default read-only workers never receive either web capability.
-    if agent_kind == "worker" {
-        push_unique(
-            peer_protocol::WORKING_PLAN_CAPABILITY.to_owned(),
-            &mut allowlist,
-            &mut seen,
-        );
-        if requested_web_search {
-            push_unique("local.web.search".to_owned(), &mut allowlist, &mut seen);
-        }
-        if requested_web_fetch {
-            push_unique("local.web.fetch".to_owned(), &mut allowlist, &mut seen);
-        }
-    }
-
-    // ADR 118 §9.1: Worker publication requires an explicit request, even for
-    // writable tasks. Include inspection for publication receipt reconciliation.
-    if interactive_enabled {
-        match agent_kind {
-            "worker" => {
-                if requested_interactive_publish {
-                    push_unique(
-                        INTERACTIVE_PUBLISH_CAPABILITY.to_owned(),
-                        &mut allowlist,
-                        &mut seen,
-                    );
-                }
-                if requested_interactive_publish || requested_interactive_inspect {
-                    push_unique(
-                        INTERACTIVE_INSPECT_CAPABILITY.to_owned(),
-                        &mut allowlist,
-                        &mut seen,
-                    );
-                }
-            }
-            "verifier" | "visual_verifier" => {
-                push_unique(
-                    INTERACTIVE_INSPECT_CAPABILITY.to_owned(),
-                    &mut allowlist,
-                    &mut seen,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    let _ = (INTERACTIVE_PUBLISH_TOOL, INTERACTIVE_INSPECT_TOOL);
-
     Some(WorkSessionProfile {
         agent_kind: agent_kind.to_owned(),
         read_only,
@@ -701,28 +597,15 @@ pub fn decode_verifier_report(text: &str) -> Option<VerifierReport> {
     if passed && evidence_refs.is_empty() {
         return None;
     }
+    // A missing explanation is a malformed response, never a model rejection.
     let summary = match obj.get("summary") {
-        None | Some(Value::Null) => {
-            if passed {
-                "Verifier passed.".to_owned()
-            } else {
-                "Verifier found issues.".to_owned()
-            }
-        }
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                if passed {
-                    "Verifier passed.".to_owned()
-                } else {
-                    "Verifier found issues.".to_owned()
-                }
-            } else {
-                t.to_owned()
-            }
-        }
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+        None | Some(Value::Null | Value::String(_)) if passed => "Verifier passed.".to_owned(),
         _ => return None,
     };
+    if !passed && failed_criteria.is_empty() && missing_evidence.is_empty() {
+        return None;
+    }
     let recommended_next_action = match obj.get("recommendedNextAction") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -743,7 +626,7 @@ pub fn decode_verifier_report(text: &str) -> Option<VerifierReport> {
     })
 }
 
-struct DenyEscalationPermission;
+pub(crate) struct DenyEscalationPermission;
 
 /// Returns `true` only for read-only `local.git.query` requests reading standard
 /// system/user Git config, ignore, or attributes files (e.g. macOS
@@ -815,7 +698,7 @@ enum RepairFeedback {
     },
 }
 
-fn collect_conversation_evidence_refs(
+pub(crate) fn collect_conversation_evidence_refs(
     evidence_store: &ToolProvenance,
     conversation_id: &str,
     allowed_refs: &mut HashSet<String>,
@@ -871,7 +754,7 @@ fn prioritized_allowed_refs(
     out
 }
 
-fn build_verifier_prompt(
+pub(crate) fn build_verifier_prompt(
     plan: &Value,
     allowed_refs: &HashSet<String>,
     focus: Option<&str>,
@@ -1319,6 +1202,22 @@ mod tests {
     }
 
     #[test]
+    fn interactive_publish_includes_receipt_inspection_only_when_enabled() {
+        let plan =
+            json!({"delegationOrigin":{"requiredCapabilities":[INTERACTIVE_PUBLISH_CAPABILITY]}});
+        for enabled in [true, false] {
+            let profile =
+                resolve_work_session_profile_with_interactive(&plan, "worker", enabled).unwrap();
+            for cap in [
+                INTERACTIVE_PUBLISH_CAPABILITY,
+                INTERACTIVE_INSPECT_CAPABILITY,
+            ] {
+                assert_eq!(profile.allowlist.iter().any(|id| id == cap), enabled);
+            }
+        }
+    }
+
+    #[test]
     fn profile_enforces_strict_read_only_and_worker_ceilings() {
         let plan = json!({
             "delegationOrigin": {
@@ -1358,6 +1257,13 @@ mod tests {
 
     #[test]
     fn decode_verifier_report_handles_fenced_single_and_rejects_ambiguous_or_unbacked() {
+        for malformed in [
+            r#"{bad}"#,
+            r#"{"passed":false,"summary":"Bad"}"#,
+            r#"{"passed":false,"failedCriteria":["missing test"],"summary":" "}"#,
+        ] {
+            assert!(decode_verifier_report(malformed).is_none());
+        }
         // Requires evidenceRefs when passed == true
         assert!(decode_verifier_report(r#"{"passed":true,"evidenceRefs":[]}"#).is_none());
 
@@ -1424,7 +1330,7 @@ mod tests {
             .expect("read-only worker profile");
         assert!(!ro_worker.allowlist.contains(&"local.file.write".to_owned()));
         assert!(!ro_worker.allowlist.contains(&"local.file.edit".to_owned()));
-        assert!(!ro_worker.allowlist.contains(&"local.shell.exec".to_owned()));
+        assert!(ro_worker.allowlist.contains(&"local.shell.exec".to_owned()));
         assert!(ro_worker.allowlist.contains(&"local.file.read".to_owned()));
 
         let verifier =
@@ -1782,6 +1688,15 @@ mod tests {
             });
             for role in ["worker", "verifier", "explorer", "visual_verifier"] {
                 let profile = resolve_work_session_profile(&plan, role).unwrap();
+                if role != "worker" {
+                    assert!(profile.read_only);
+                    assert!(
+                        profile
+                            .allowlist
+                            .iter()
+                            .all(|cap| READ_ONLY_CAPABILITY_CEILING.contains(&cap.as_str()))
+                    );
+                }
                 assert_eq!(
                     profile
                         .allowlist
@@ -1821,12 +1736,7 @@ mod tests {
         assert!(worker.allowlist.contains(&"local.web.search".to_owned()));
         assert!(worker.allowlist.contains(&"local.web.fetch".to_owned()));
         assert!(worker.allowlist.contains(&"local.file.read".to_owned()));
-        for forbidden in [
-            "local.file.write",
-            "local.file.edit",
-            "local.shell.exec",
-            "local.shell.stop",
-        ] {
+        for forbidden in ["local.file.write", "local.file.edit"] {
             assert!(
                 !worker.allowlist.iter().any(|c| c == forbidden),
                 "read-only web research worker must not receive {forbidden}"
@@ -1859,7 +1769,7 @@ mod tests {
         );
 
         // Independent verifier and explorer NEVER receive `local.web.search` or `local.web.fetch`.
-        for role in ["verifier", "explorer"] {
+        for role in ["verifier", "explorer", "visual_verifier"] {
             let role_profile =
                 resolve_work_session_profile(&web_research_plan, role).expect("role profile");
             assert!(role_profile.read_only);
@@ -1877,7 +1787,7 @@ mod tests {
             );
         }
 
-        // Default read-only worker (no web tools requested) stays strictly local.
+        // Diagnostics are available even when no needs are declared.
         let plain_ro_plan = json!({
             "delegationOrigin": {
                 "readOnly": true,
@@ -1887,12 +1797,12 @@ mod tests {
         let plain_ro_worker =
             resolve_work_session_profile(&plain_ro_plan, "worker").expect("plain read-only worker");
         assert!(
-            !plain_ro_worker
+            plain_ro_worker
                 .allowlist
                 .contains(&"local.web.search".to_owned())
         );
         assert!(
-            !plain_ro_worker
+            plain_ro_worker
                 .allowlist
                 .contains(&"local.web.fetch".to_owned())
         );

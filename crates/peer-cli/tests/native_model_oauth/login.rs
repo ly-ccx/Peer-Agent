@@ -225,11 +225,38 @@ fn assert_no_secrets(out: &Output, form: &Value) {
         assert!(!text.contains(secret));
     }
 }
+// #397 discovers the subscription catalog after a successful ChatGPT login.
+// Keep this HTTP exchange separate from the subsequent Responses tool loop.
+fn catalog_reply() -> String {
+    let body = r#"{"models":[]}"#;
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn assert_login_requests(model: &Server, generations: usize) {
+    let requests = model.requests.lock().unwrap();
+    let headers = model.request_headers.lock().unwrap();
+    assert_eq!(requests.len(), 1 + generations);
+    assert_eq!(headers.len(), requests.len());
+    assert!(headers[0].starts_with("GET /v1/models?client_version="));
+    assert!(requests[0].is_null());
+    for (request, header) in requests[1..].iter().zip(&headers[1..]) {
+        assert!(header.starts_with("POST /v1/responses "));
+        assert!(request.is_object());
+    }
+}
+
 #[test]
 fn native_browser_login_then_real_tool_loop_uses_vault_instead_of_stale_configuration_hints() {
     let (auth, wire) = ("oauth_chatgpt", "openai-responses");
     let idp = Idp::new(body(auth), "200 OK", false, false);
-    let model = Server::new(vec![stream(wire, "tool"), stream(wire, "text")]);
+    let model = Server::new(vec![
+        catalog_reply(),
+        stream(wire, "tool"),
+        stream(wire, "text"),
+    ]);
     let f = Fixture::new(&model);
     let source = setup(&f, auth, &idp, &model);
     vault(&f, "delete", None);
@@ -275,7 +302,7 @@ fn native_browser_login_then_real_tool_loop_uses_vault_instead_of_stale_configur
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert_login_requests(&model, 2);
     let history = f.history();
     let tool = history.iter().find(|v| v["segments"].is_array()).unwrap();
     assert_eq!(tool["segments"][0]["result"]["status"], "success");
@@ -286,7 +313,7 @@ fn native_browser_login_then_real_tool_loop_uses_vault_instead_of_stale_configur
 #[test]
 fn explicit_reauthorization_replaces_unknown_refresh_state_and_logout_is_idempotent() {
     let idp = Idp::new(body("oauth_chatgpt"), "200 OK", false, false);
-    let model = Server::new(vec![]);
+    let model = Server::new(vec![catalog_reply()]);
     let f = Fixture::new(&model);
     let source = setup(&f, "oauth_chatgpt", &idp, &model);
     let mut old = raw_token(&f);
@@ -302,7 +329,7 @@ fn explicit_reauthorization_replaces_unknown_refresh_state_and_logout_is_idempot
         assert_eq!(state(&f)["status"], "not_logged_in");
     }
     assert!(vault(&f, "get-snapshot", None)["secret"].is_null());
-    assert!(model.requests.lock().unwrap().is_empty());
+    assert_login_requests(&model, 0);
     assert_hints(&f, &source, None);
 }
 #[test]
@@ -394,7 +421,7 @@ fn cancellation_after_browser_callback_while_a_config_writer_owns_the_lock_has_n
 #[test]
 fn refresh_config_commit_wait_preserves_pending_then_explicit_native_auth_and_new_task_recover() {
     let mut idp = Idp::new(refreshed(), "200 OK", true, false);
-    let model = Server::new(vec![stream("openai-responses", "text")]);
+    let model = Server::new(vec![catalog_reply(), stream("openai-responses", "text")]);
     let f = Fixture::new(&model);
     setup(&f, "oauth_chatgpt", &idp, &model);
     let child = OwnedChild(Some(command(&f, "p").spawn().unwrap()));
@@ -426,7 +453,7 @@ fn refresh_config_commit_wait_preserves_pending_then_explicit_native_auth_and_ne
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(idp.requests.lock().unwrap().len(), 2);
-    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_login_requests(&model, 1);
 }
 #[test]
 fn denial_signal_timeout_and_port_conflict_preserve_credentials_and_release_callback_owner() {
@@ -620,21 +647,21 @@ fn old_helper_requires_upgrade_before_login_url_but_can_report_fresh_credential_
     let model = Server::new(vec![]);
     let f = Fixture::new(&model);
     setup(&f, "oauth_chatgpt", &idp, &model);
-    let old = Path::new(env!("CARGO_BIN_EXE_mcp-helper-test-fixture"));
+    let old = staged_helper_fixture(f.root.path());
     std::fs::write(
         f.root.path().join("synthetic-secret.txt"),
         json!({"access":"legacy","expires":ms()+3600000,"accountId":"account"}).to_string(),
     )
     .unwrap();
     let out = cli(&f, "auth")
-        .env("PEER_CREDENTIAL_HELPER_PATH", old)
+        .env("PEER_CREDENTIAL_HELPER_PATH", &old)
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("model_oauth_helper_upgrade_required"));
     let out = cli(&f, "status")
-        .env("PEER_CREDENTIAL_HELPER_PATH", old)
+        .env("PEER_CREDENTIAL_HELPER_PATH", &old)
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -652,7 +679,7 @@ fn cancellation_during_helper_negotiation_reports_cancel_and_reaps_the_owned_hel
     let f = Fixture::new(&model);
     setup(&f, "oauth_chatgpt", &idp, &model);
     std::fs::write(f.root.path().join("mode"), "sleep").unwrap();
-    let old = Path::new(env!("CARGO_BIN_EXE_mcp-helper-test-fixture"));
+    let old = staged_helper_fixture(f.root.path());
     let mut child = OwnedChild(Some(
         cli(&f, "auth")
             .env("PEER_CREDENTIAL_HELPER_PATH", old)

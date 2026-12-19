@@ -6,12 +6,12 @@ import { useBotDetailWorkspace } from './useBotDetailWorkspace';
 import { BotDocumentPreview } from '../conversation/BotDocumentPreview';
 import { useMotionSettled } from '../../app/hooks/useMotionSettled';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { BotProfile } from '@peer-agent/protocol';
-import { useCallback, useEffect, useState, useRef, type RefObject } from 'react';
-import { collectFocusable } from '../../app/hooks/focusScope';
+import type { BotProfile, RuntimeBinding } from '@peer-agent/protocol';
+import { useCallback, useEffect, useMemo, useState, useRef, type RefObject } from 'react';
+import { collectFocusable, focusWithoutScroll } from '../../app/hooks/focusScope';
 import { useBotDrawerFocus } from './useBotDrawerFocus';
 import { Drawer } from '../../app/components/Drawer';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions } from '../../workbench/ResourceWorkspaceContext';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { watchVisualMotion } from '../../app/state/visualMotion';
 import { botSwitchViewCache } from '../state/botSwitchViewCache';
@@ -21,6 +21,7 @@ import { useResourceRead } from '../../ui/resources/useResourceState';
 import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
 import {
+  DRAWER_WIDTH,
   drawerLayout,
   readMemoryItems,
   resizeDrawer,
@@ -41,6 +42,7 @@ import { ObjectivesTab } from './ObjectivesTab';
 import { BotPolicyFields } from './BotPolicyFields';
 import { BotModelFeedback } from '../BotModelFeedback';
 import { BotAccessControl } from '../BotAccessControl';
+import { formatReplyThreadCount } from '../conversation/ReplyThreadBar';
 import '../styles/bot-drawer.css';
 import '../styles/bot-settings.css';
 
@@ -49,12 +51,16 @@ const TABS = ['general', 'brain', 'memory', 'permissions'] as const satisfies re
 export function BotProfileDrawer({
   workspaceId,
   profile,
+  activeRuntimeBinding = null,
+  sidebarWidth,
   modelControls,
   capabilities,
   memory,
   inspect = null,
+  replyThreadCount,
   onRestoreInspect,
   onReplyDetailsTarget,
+  onReplyThreadTarget,
   onCloseInspect,
   triggerRef,
   i18n,
@@ -74,12 +80,16 @@ export function BotProfileDrawer({
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly modelControls: BotModelsControlState;
   readonly capabilities: BotCapabilitiesState;
+  readonly sidebarWidth: number;
   readonly memory: DrawerMemory;
   readonly inspect?: BotInspect | null;
+  readonly replyThreadCount?: number;
   readonly onRestoreInspect: (inspect: BotInspect) => void;
   readonly onReplyDetailsTarget?: (node: HTMLDivElement | null) => void;
+  readonly onReplyThreadTarget?: (node: HTMLDivElement | null) => void;
   readonly onCloseInspect: () => void;
   readonly triggerRef: RefObject<HTMLElement | null>;
   readonly i18n: I18nRuntime;
@@ -97,9 +107,23 @@ export function BotProfileDrawer({
   readonly botBusReveal?: number;
   readonly onBotBusRevealed?: () => void;
 }) {
-  const detailTitle = inspect ? i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess') : profile.displayName;
-  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect);
-  const resources = useResourceWorkspace();
+  const detailTitle = inspect
+    ? i18n.t(
+      inspect.evidence
+        ? 'projectAgent.evidence.title'
+        : inspect.replyThreadId
+          ? 'projectAgent.chat.replyThread.drawerTitle'
+          : inspect.replyId
+            ? 'projectAgent.chat.context.title'
+            : 'projectAgent.chat.openProcess',
+    )
+    : profile.displayName;
+  const detailBadge = inspect?.replyThreadId && !inspect.evidence && replyThreadCount !== undefined
+    ? formatReplyThreadCount(replyThreadCount, i18n)
+    : undefined;
+  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect, detailBadge);
+  // Subscribe only to stable actions so opening/closing the right resource pane never re-renders the drawer.
+  const resources = useResourceWorkspaceActions();
   const independent = !!resources && !inspect;
   const embedded = !!workspace;
   const visible = memory.open && (!embedded || workspace.detailsVisible);
@@ -109,10 +133,12 @@ export function BotProfileDrawer({
   const [pathExists, setPathExists] = useState(modelControls.pathExists);
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
-  const layout = drawerLayout(width);
+  const layout = drawerLayout(width, sidebarWidth, memory.width);
+  const resourceCover = independent && layout === 'cover';
+  const docked = !embedded && (independent || layout === 'push');
   const reserveProfileWidth = resources?.reserveProfileWidth;
   useEffect(() => {
-    reserveProfileWidth?.(independent && memory.open && layout === 'push' ? (memory.width ?? 414) : 0);
+    reserveProfileWidth?.(independent && memory.open && layout === 'push' ? (memory.width ?? DRAWER_WIDTH) : 0);
     return () => reserveProfileWidth?.(0);
   }, [reserveProfileWidth, independent, memory.open, memory.width, layout]);
   const [dockPhase, setDockPhase] = useState<'off' | 'in' | 'on' | 'out'>(!memory.open ? 'off' : replayEntrance ? 'in' : 'on');
@@ -150,28 +176,45 @@ export function BotProfileDrawer({
     return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
   }, [inspect, visible]);
   const close = () => {
-    // A live reply can become a durable message while the drawer is open.
-    // Restore its current footer, rather than a detached streaming button.
-    if (inspect?.replyId && !triggerRef.current?.isConnected) {
-      const replyId = bodyRef.current?.querySelector<HTMLElement>('[data-reply-id]')?.dataset.replyId;
-      if (replyId) triggerRef.current = document.querySelector<HTMLButtonElement>(`#${CSS.escape(`bot-msg-${replyId}`)} .bot-reply-context > button`);
-      if (!triggerRef.current) {
-        triggerRef.current = document.querySelector<HTMLElement>('.bot-thread');
-        if (triggerRef.current) triggerRef.current.tabIndex = -1;
-      }
-    }
+    const replyId = inspect?.replyId ?? null;
+    const replyThreadId = inspect?.replyThreadId ?? null;
     const opener = triggerRef.current;
     const focusInDrawer = bodyRef.current?.contains(document.activeElement) || document.activeElement === document.body;
     onMemory({ ...memory, open: false });
-    if (opener && focusInDrawer) requestAnimationFrame(() => {
-      // The closing dock becomes inert before the next frame. Restore from the document only
-      // if focus has not already moved to a live control.
-      if (document.activeElement === document.body && opener.isConnected && !opener.closest('[inert]')) {
-        opener.focus({ preventScroll: true });
+    if (!focusInDrawer) return;
+    // The close click leaves focus on the drawer button. That button becomes
+    // inert in the same commit, and the browser may still report it on the next
+    // frame. Look up the reply's current details control after that commit.
+    const restore = () => {
+      if (replyId || replyThreadId) {
+        const messageId = replyThreadId ?? replyId!;
+        const root = document.getElementById(`bot-msg-${messageId}`)?.closest<HTMLElement>('.bot-reply, .bot-system');
+        // A finished reply replaces the streaming footer with the action bar.
+        const selector = replyThreadId
+          ? '.bot-reply-thread-bar'
+          : '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button';
+        const footer = root?.querySelector<HTMLElement>(selector) ?? null;
+        let target: HTMLElement | null = footer?.isConnected ? footer : null;
+        if (!target) {
+          target = document.querySelector<HTMLElement>('.bot-thread');
+          if (target) target.tabIndex = -1;
+        }
+        if (!target || !target.isConnected || target.closest('[inert]') || document.activeElement === target) return;
+        triggerRef.current = target;
+        focusWithoutScroll(target);
+        return;
       }
-    });
+      const active = document.activeElement;
+      const stillOurs = active === document.body
+        || (bodyRef.current?.contains(active) ?? false)
+        || (active instanceof Element && active.closest('[inert]') !== null);
+      if (!stillOurs || !opener?.isConnected || opener.closest('[inert]')) return;
+      focusWithoutScroll(opener);
+    };
+    requestAnimationFrame(restore);
   };
-  useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open, bodyRef, triggerRef, close);
+  // A closed dock has no focus root until the entry transition mounts its body.
+  useBotDrawerFocus(docked && memory.open && dockPhase === 'on', bodyRef, triggerRef, close, resourceCover);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
@@ -179,7 +222,7 @@ export function BotProfileDrawer({
   }, []);
 
   useEffect(() => {
-    if (embedded || !independent && layout !== 'push') return undefined;
+    if (!docked) return undefined;
     if (memory.open) {
       if (!motionEnabled) {
         setDockPhase('on');
@@ -201,7 +244,7 @@ export function BotProfileDrawer({
     }
     setDockPhase((current) => (current === 'off' ? 'off' : 'out'));
     return undefined;
-  }, [embedded, independent, layout, memory.open, motionEnabled]);
+  }, [docked, memory.open, motionEnabled]);
 
   useEffect(() => {
     if (dockPhase !== 'out') return undefined;
@@ -279,21 +322,34 @@ export function BotProfileDrawer({
     }
   };
 
-  if (!embedded && !independent && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
+  const onRevealFolder = useCallback(() => {
+    if (path) void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' });
+  }, [path]);
+  const folderProp = useMemo(
+    () => ({ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder, onReveal: onRevealFolder }),
+    // handleRebindFolder captures current state; re-create only when folder state changes
+    [path, pathExists, rebinding, rebindFeedback, onRevealFolder],
+  );
+
+  // When the profile drawer is fully closed (off), never render heavy settings/objectives/policy tabs.
+  if (!embedded && (docked ? dockPhase === 'off' : !memory.open)) return null;
 
   const utilityTitle = memory.tab === 'watch' ? i18n.t('projectAgent.drawer.watchDetail')
     : memory.tab === 'timeline' ? i18n.t('projectAgent.drawer.leaseTimeline') : null;
   const settingsTab = utilityTitle ? undefined : TABS.find(tab => tab === memory.tab) ?? 'general';
   const selectTab = (tab: DrawerSettingsTab) => {
-    if (tab !== memory.tab && bodyRef.current) bodyRef.current.scrollTop = 0;
+    const scroller = bodyRef.current?.querySelector<HTMLElement>(':scope > .bot-detail-content');
+    if (tab !== memory.tab && scroller) scroller.scrollTop = 0;
     onMemory({ ...memory, open: true, tab, sessionId: null, objectiveId: undefined });
   };
   const body = (requestClose = close) => (
-    <div className="bot-drawer-body" ref={bodyRef}>
-      <div className="bot-detail-content">
-      <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && !!inspect?.replyId && !inspect.evidence}>
+    <div className={resourceCover ? 'bot-drawer-body bot-drawer-panel' : 'bot-drawer-body'} ref={bodyRef}>
+      <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && Boolean(inspect?.replyId || inspect?.replyThreadId) && !inspect?.evidence}>
         {!embedded && inspect ? <header className="bot-drawer-head">
-          <p>{i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess')}</p>
+          <div className="bot-drawer-head-group">
+            <p>{detailTitle}</p>
+            {detailBadge ? <span className="bot-reply-thread-drawer-badge">{detailBadge}</span> : null}
+          </div>
           <button
             type="button"
             className="ui-button bot-drawer-close"
@@ -303,11 +359,7 @@ export function BotProfileDrawer({
             <PeerIcon name="close" size={16} />
           </button>
         </header> : null}
-        {inspect && (inspect.evidence || !inspect.replyId) && !workspace?.detailParent ? (
-          <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
-            {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
-          </button>
-        ) : !inspect ? (
+        {!inspect ? (
           <div className="bot-drawer-bar">
             {utilityTitle ? <h2 className="bot-drawer-watch-title">{utilityTitle}</h2> : <BotDrawerSegments
               workspaceId={workspaceId}
@@ -329,9 +381,16 @@ export function BotProfileDrawer({
           </div>
         ) : null}
       </div>
+      <div className="bot-detail-content">
+      {inspect && (inspect.evidence || (!inspect.replyId && !inspect.replyThreadId)) && !workspace?.detailParent ? (
+        <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
+          {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
+        </button>
+      ) : null}
       {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} fromDetail={workspace?.detail?.target} /> : null}
       {inspect?.rounds ? <AgentProcessView rounds={inspect.rounds} i18n={i18n} /> : null}
       {inspect?.replyId ? <div className="bot-reply-details-slot" hidden={Boolean(inspect.evidence)} ref={onReplyDetailsTarget} /> : null}
+      {inspect?.replyThreadId ? <div className="bot-reply-thread-slot" hidden={Boolean(inspect.evidence)} ref={onReplyThreadTarget} /> : null}
       {!inspect ? <div ref={paneRef} key={memory.tab} id={`bot-pane-${workspaceId}`} role={settingsTab ? 'tabpanel' : undefined} aria-labelledby={settingsTab ? `bot-tab-${workspaceId}-${settingsTab}` : undefined} tabIndex={0} className={`bot-drawer-pane${paneSettled ? '' : ' motion-enter-fade'}`}>
       {visible && botBusNames && memory.tab === 'timeline' && (
         <InterBotTimeline i18n={i18n} names={botBusNames} reveal={botBusReveal} visible onRevealed={onBotBusRevealed} />
@@ -367,11 +426,10 @@ export function BotProfileDrawer({
         </div>
       ) : null}
       {memory.tab === 'general' ? (
-        <BotSettingsTab workspaceId={workspaceId} profile={profile} i18n={i18n}
+        <BotSettingsTab workspaceId={workspaceId} profile={profile} activeRuntimeBinding={activeRuntimeBinding} i18n={i18n}
           onProfile={onProfile} onDeleted={onDeleted} onOpenSettings={onOpenSettings}
           responsibility={responsibility.value || undefined}
-          folder={{ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder,
-            onReveal: () => { if (path) void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' }); } }} />
+          folder={folderProp} />
       ) : null}
       </div> : null}
       </div>
@@ -397,7 +455,7 @@ export function BotProfileDrawer({
 
   return (
     <div className={`bot-drawer-dock-frame${dockPhase === 'on' ? ' is-open' : ''}`} inert={!memory.open}
-      aria-hidden={!memory.open} data-drawer-cover={independent && layout === 'cover'}>
+      aria-hidden={!memory.open} data-drawer-cover={resourceCover}>
       <BotDrawerResizer
         enabled={memory.open && dockPhase === 'on' && layout === 'push'}
         width={memory.width}

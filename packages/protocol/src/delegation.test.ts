@@ -126,7 +126,7 @@ test('work session conclusion matches the goal-plan projection', () => {
   const delivering = agrees(plan({ status: 'completed', deliveryHandoffStatus: 'delivering' }));
   assert.equal(delivering.status, 'accepted');
   assert.equal(delivering.actionRight, 'peer_advancing');
-  assert.equal(delivering.statusLabel, '正在合进源头');
+  assert.equal(delivering.statusLabel, '正在合回');
 
   const approved = agrees(plan({ status: 'approved' }));
   assert.equal(approved.status, 'queued');

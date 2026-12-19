@@ -60,7 +60,7 @@ impl TurnHost for Host {
             return Err(CapabilityError(error));
         }
         let id = format!("committed:{}", call.name);
-        Ok(match self.input_rejection {
+        Ok(match self.input_rejection.take() {
             Some(diagnostic) => ToolStep::RejectedInput(id, diagnostic),
             None => ToolStep::Continue(id),
         })

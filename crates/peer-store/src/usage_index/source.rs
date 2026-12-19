@@ -11,6 +11,7 @@ const MAX_ENTRIES: usize = 8192;
 
 fn allowed(name: &str, source: Source, depth: usize, directory: bool) -> bool {
     match (source, depth, directory) {
+        (Source::Peer, 0, false) => crate::usage_ledger::monthly::shard(name),
         (Source::Codex, 0..=2, true) => {
             name.len() == if depth == 0 { 4 } else { 2 } && name.bytes().all(|b| b.is_ascii_digit())
         }
@@ -19,6 +20,10 @@ fn allowed(name: &str, source: Source, depth: usize, directory: bool) -> bool {
         (Source::Claude, 1, false) => name
             .strip_suffix(".jsonl")
             .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()),
+        (Source::Antigravity, 0, true) => uuid::Uuid::parse_str(name).is_ok(),
+        (Source::Antigravity, 1, true) => name == ".system_generated",
+        (Source::Antigravity, 2, true) => name == "logs",
+        (Source::Antigravity, 3, false) => name == "transcript.jsonl",
         _ => false,
     }
 }
@@ -26,9 +31,6 @@ pub(super) fn discover(
     root: &Path,
     kind: Source,
 ) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
-    if kind == Source::Peer {
-        return Ok(vec![(PathBuf::from("requests.jsonl"), None)]);
-    }
     let mut result = Vec::new();
     let mut stack = vec![(PathBuf::new(), 0)];
     let mut visits = 0;

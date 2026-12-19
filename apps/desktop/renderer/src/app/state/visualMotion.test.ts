@@ -84,3 +84,29 @@ test('CSS exits retain terminal geometry until native end or the final frame, wi
   const d = animation(); watchVisualMotion([d.value], () => count++, options);
   f.fire(); assert.equal(count, 3, 'missing end and a stuck frame still finish at the existing hard bound');
 });
+
+test('a reversed work panel keeps its exit painted through both panel and scrim completion', async () => {
+  const f = fixture(), panel = animation(), scrim = animation();
+  const frames = new Map<number, () => void>();
+  let hidden = false;
+  const options = { ...f, preserveFinalFrame: true, preserveAnimationOnCancel: true,
+    requestFrame(fn: () => void) { frames.set(1, fn); return 1; }, cancelFrame(id: number) { frames.delete(id); } };
+  const close = (animations: Animation[]) => watchVisualMotion(animations, () => { hidden = true; }, options);
+  const first = close([panel.value, scrim.value]);
+  panel.resolve(); await flush();
+  assert.equal(frames.size, 0);
+  scrim.resolve(); await flush();
+  assert.equal(hidden, false);
+  assert.equal(frames.size, 1);
+  first.cancel(); // Reopen before the preserved frame.
+  assert.equal(frames.size, 0);
+  assert.equal(panel.cancelled() + scrim.cancelled(), 0);
+  assert.equal(hidden, false);
+  const nextPanel = animation(), nextScrim = animation();
+  close([nextPanel.value, nextScrim.value]);
+  nextScrim.resolve(); nextPanel.resolve(); await flush();
+  assert.equal(hidden, false);
+  frames.get(1)!();
+  assert.equal(hidden, true);
+  assert.equal(f.timers.size, 0);
+});

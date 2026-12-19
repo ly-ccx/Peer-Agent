@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type RefObject } from 'react';
-import type { I18nRuntime } from '@peer-agent/i18n';
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
 import { Dropdown } from '../app/components/Dropdown';
@@ -20,6 +20,48 @@ interface HistoryLine {
   readonly id: string;
   readonly role: string;
   readonly text: string;
+}
+
+export const LEGACY_ARCHIVE_BADGE_ZH = '迁移自旧版 · 只读归档';
+export const LEGACY_ARCHIVE_BADGE_EN = 'Migrated from legacy version · Read-only archive';
+const PENDING_COMPOSER_PREFILL_KEY = 'peer:pending-bot-composer-prefill';
+
+export function buildArchiveQuotePrompt(input: {
+  readonly title: string;
+  readonly lines: readonly { readonly role: string; readonly text: string }[];
+  readonly isZh: boolean;
+}): string {
+  const cleanTitle = input.title.trim();
+  const excerpt = input.lines
+    .slice(-2)
+    .map(line => line.text.trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .join(' / ')
+    .slice(0, 260);
+  if (input.isZh) {
+    const header = cleanTitle ? `引用旧版只读归档「${cleanTitle}」继续：` : '引用旧版只读归档继续：';
+    return excerpt ? `${header}\n> ${excerpt}\n\n` : header;
+  }
+  const header = cleanTitle ? `Continue from read-only legacy archive "${cleanTitle}": ` : 'Continue from read-only legacy archive: ';
+  return excerpt ? `${header}\n> ${excerpt}\n\n` : header;
+}
+
+export function historyContinueErrorKey(code?: string): TranslationKey {
+  switch (code) {
+    case 'NOT_FOUND':
+    case 'WORKSPACE_NOT_FOUND':
+      return 'projectAgent.history.continueTargetUnavailable';
+    case 'HOST_OFFLINE':
+    case 'DAEMON_NOT_EXECUTION_HOST':
+      return 'projectAgent.history.continueHostOffline';
+    case 'BOT_TURN_IN_FLIGHT':
+      return 'projectAgent.history.continueBusy';
+    case 'CONVERSATION_LEGACY_READONLY':
+    case 'CONVERSATION_HANDED_OFF_READONLY':
+      return 'projectAgent.history.continueReadonly';
+    default:
+      return 'projectAgent.history.continueFailed';
+  }
 }
 
 export function HistorySheet({
@@ -52,7 +94,7 @@ export function HistorySheet({
   const [botId, setBotId] = useState(workspaceId);
   const [busy, setBusy] = useState(false);
   const [needsConfirm, setNeedsConfirm] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<TranslationKey | null>(null);
   const [readState, setReadState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
   const [previewState, setPreviewState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
   const [readEpoch, setReadEpoch] = useState(0);
@@ -64,7 +106,7 @@ export function HistorySheet({
       setSelectedId(null);
       setLines([]);
       setNeedsConfirm(false);
-      setError('');
+      setError(null);
       setBusy(false);
       setLoaded([]);
       setReadState('loading');
@@ -114,11 +156,47 @@ export function HistorySheet({
   const rows = items ?? loaded;
   const selected = rows.find((item) => item.id === selectedId) ?? null;
   const targetBot = unscoped ? botId : workspaceId;
+  const isZh = i18n.locale.startsWith('zh');
+
+  const quoteInMainChat = (requestClose?: () => void) => {
+    if (!selected || !targetBot) return;
+    const title = historyTitle(selected, i18n.t('projectAgent.history.untitled'));
+    const text = buildArchiveQuotePrompt({ title, lines, isZh });
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage?.setItem(
+          PENDING_COMPOSER_PREFILL_KEY,
+          JSON.stringify({ workspaceId: targetBot, text }),
+        );
+      } catch {
+        // Storage may be unavailable in restricted contexts; live event still delivers.
+      }
+      window.dispatchEvent(new CustomEvent('peer:prefill-bot-composer', {
+        detail: { workspaceId: targetBot, text },
+      }));
+    }
+    if (embedded) onContinued?.(targetBot);
+    else {
+      setContinuedTo(targetBot);
+      requestClose?.();
+    }
+  };
 
   const content = (requestClose?: () => void) => <>
       {(!embedded || selected) && <div className="bot-sheet-head">
         <div><h2 id={titleId}>{selected ? historyTitle(selected, i18n.t('projectAgent.history.untitled')) : i18n.t('projectAgent.list.history')}</h2>
-          <p>{selected ? formatDrawerStamp(selected.updatedAt) : i18n.t('projectAgent.history.hint')}</p></div>
+          {selected ? (
+            <div className="bot-history-archive-meta">
+              <span className="bot-history-archive-badge" data-archive-badge="legacy-readonly">
+                <PeerIcon name="historyLog" size={12.5} />
+                <span>{isZh ? LEGACY_ARCHIVE_BADGE_ZH : LEGACY_ARCHIVE_BADGE_EN}</span>
+              </span>
+              <time dateTime={selected.updatedAt}>{formatDrawerStamp(selected.updatedAt)}</time>
+            </div>
+          ) : (
+            <p>{i18n.t('projectAgent.history.hint')}</p>
+          )}
+        </div>
         {!embedded && <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
           <PeerIcon name="close" size={18} />
         </button>}
@@ -150,35 +228,47 @@ export function HistorySheet({
             </div>
           ) : null}
           {needsConfirm ? <p className="bot-history-confirm">{i18n.t('projectAgent.drawer.historyPartial')}</p> : null}
-          {error ? <p className="bot-sheet-error" role="alert">{i18n.t('projectAgent.history.continueFailed')}</p> : null}
-          <button
-            type="button"
-            className="bot-sheet-submit"
-            disabled={busy || !targetBot || previewState !== 'ready'}
-            onClick={() => {
-              void continueHistory(
-                targetBot,
-                selected.id,
-                needsConfirm,
-                setBusy,
-                setError,
-                setNeedsConfirm,
-                workspaceId => {
-                  if (embedded) onContinued?.(workspaceId);
-                  else { setContinuedTo(workspaceId); requestClose?.(); }
-                },
-              );
-            }}
-          >
-            {i18n.t(busy ? 'projectAgent.history.submitting' : needsConfirm
-              ? 'projectAgent.drawer.historyPartialConfirm'
-              : 'projectAgent.drawer.continueHistory')}
-          </button>
+          {error ? <p className="bot-sheet-error" role="alert">{i18n.t(error)}</p> : null}
+          <div className="bot-history-action-row">
+            <button
+              type="button"
+              className="bot-sheet-submit bot-history-quote-continue"
+              data-history-action="quote-in-main-chat"
+              disabled={busy || !targetBot || previewState !== 'ready'}
+              onClick={() => quoteInMainChat(requestClose)}
+            >
+              <PeerIcon name="arrowUpRight" size={14} />
+              <span>{isZh ? '在主聊引用继续' : 'Continue in main chat'}</span>
+            </button>
+            <button
+              type="button"
+              className="bot-history-secondary"
+              disabled={busy || !targetBot || previewState !== 'ready'}
+              onClick={() => {
+                void continueHistory(
+                  targetBot,
+                  selected.id,
+                  needsConfirm,
+                  setBusy,
+                  setError,
+                  setNeedsConfirm,
+                  workspaceId => {
+                    if (embedded) onContinued?.(workspaceId);
+                    else { setContinuedTo(workspaceId); requestClose?.(); }
+                  },
+                );
+              }}
+            >
+              {i18n.t(busy ? 'projectAgent.history.submitting' : needsConfirm
+                ? 'projectAgent.drawer.historyPartialConfirm'
+                : 'projectAgent.drawer.continueHistory')}
+            </button>
+          </div>
           </div>
         </div>
       ) : null}
       <HistoryConversationList items={rows} active={!selected} state={items || !unscoped ? 'ready' : readState}
-        i18n={i18n} onRetry={() => setReadEpoch(value => value + 1)} onChoose={id => { setError(''); setLines([]); setPreviewState('loading'); setSelectedId(id); }} />
+        i18n={i18n} onRetry={() => setReadEpoch(value => value + 1)} onChoose={id => { setError(null); setLines([]); setPreviewState('loading'); setSelectedId(id); }} />
   </>;
   if (embedded) return <div className="bot-history-sheet settings-unassigned-history">{content()}</div>;
   return <Overlay
@@ -219,13 +309,13 @@ async function continueHistory(
   conversationId: string,
   confirmMissing: boolean,
   setBusy: (busy: boolean) => void,
-  setError: (error: string) => void,
+  setError: (error: TranslationKey | null) => void,
   setNeedsConfirm: (needed: boolean) => void,
   onContinued?: (workspaceId: string) => void,
 ) {
   if (!workspaceId || !conversationId) return;
   setBusy(true);
-  setError('');
+  setError(null);
   try {
     const result = await clientApi.projectAgentContinueHistory({
       workspaceId,
@@ -238,12 +328,12 @@ async function continueHistory(
       return;
     }
     if (!result?.ok) {
-      setError(result?.code || 'INVALID_INPUT');
+      setError(historyContinueErrorKey(result?.code));
       return;
     }
     onContinued?.(workspaceId);
-  } catch (error) {
-    setError(error instanceof Error ? error.message : 'INVALID_INPUT');
+  } catch {
+    setError(historyContinueErrorKey());
   } finally {
     setBusy(false);
   }

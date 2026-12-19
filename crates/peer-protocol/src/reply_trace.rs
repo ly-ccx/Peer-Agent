@@ -19,11 +19,26 @@ pub struct ReplyTraceTool {
     pub match_count: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyTraceTimingSource {
+    Measured,
+    EngineEvents,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyTraceModelSpan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_source: Option<ReplyTraceTimingSource>,
     pub started_at_ms: i64,
-    pub ended_at_ms: i64,
+    /// Omitted only for a provisional span in the live Activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_progress: bool,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
@@ -57,6 +72,24 @@ pub struct WorkReplyTrace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn provisional_external_span_round_trips_without_a_finished_timestamp() {
+        let raw = json!({
+            "id": 3,
+            "timingSource": "engine_events",
+            "startedAtMs": 200,
+            "durationMs": 0,
+            "inProgress": true,
+        });
+        let span = serde_json::from_value::<ReplyTraceModelSpan>(raw.clone()).unwrap();
+        assert_eq!(
+            span.timing_source,
+            Some(ReplyTraceTimingSource::EngineEvents)
+        );
+        assert_eq!(span.ended_at_ms, None);
+        assert_eq!(serde_json::to_value(span).unwrap(), raw);
+    }
 
     #[test]
     fn optional_trace_fields_round_trip_without_expanding_old_records() {

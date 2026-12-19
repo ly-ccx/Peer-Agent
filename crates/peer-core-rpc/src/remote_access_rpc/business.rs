@@ -52,6 +52,21 @@ impl RemoteAccess {
         self.grant_active(grant)?;
         let core = self.core()?;
         match request {
+            RemoteRequest::LogicalSnapshotV2 {
+                workspace_id,
+                sources,
+                cursor,
+            } => {
+                let ctx = core.context_for_client(0);
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    super::projection::logical_snapshot(&ctx, workspace_id, sources, cursor)
+                })
+                .await
+                .map_err(|_| Code::HostUnreachable)?
+                .map_err(core_error)?;
+                self.grant_active(grant)?;
+                Ok(RemoteResponse::LogicalSnapshotV2(Box::new(snapshot)))
+            }
             RemoteRequest::Sync { after_seq }
             | RemoteRequest::SyncDelta {
                 since_event_seq: after_seq,
@@ -577,28 +592,14 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
     let direct = run?;
     let computer_stopped = computer.is_ok_and(|reply| reply["quiesced"] == true);
     let stopped = if let Some(conversation) = direct.filter(|_| computer_stopped) {
-        let store = peer_store::ConversationStore::new(&ctx.config.data_home);
-        tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                if let Ok(Some(execution)) = store.read_conversation_execution(&conversation) {
-                    if execution.identity.stream_id != target.attempt_id {
-                        return false;
-                    }
-                    match execution.phase {
-                        peer_protocol::ConversationExecutionPhase::Stopped => {
-                            return execution.stop.is_some();
-                        }
-                        peer_protocol::ConversationExecutionPhase::RecoveryRequired => {
-                            return false;
-                        }
-                        _ => {}
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or(false)
+        let home = ctx.config.data_home.clone();
+        let attempt_id = target.attempt_id.clone();
+        // The phase is published by the turn that stop just cancelled. Reading
+        // it on this async worker can stall that publication for the whole
+        // confirmation window, so the read waits on the blocking pool.
+        tokio::task::spawn_blocking(move || confirm_direct_stop(&home, &conversation, &attempt_id))
+            .await
+            .unwrap_or(false)
     } else {
         false
     };
@@ -608,4 +609,22 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
     } else {
         StopReceipt::Requested { request_id }
     }))
+}
+
+fn confirm_direct_stop(home: &std::path::Path, conversation: &str, attempt_id: &str) -> bool {
+    let Ok(kernel) = peer_store::matter::v10::MatterKernelV10::open_live(home) else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        match kernel.foreground_stopped(conversation, attempt_id) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

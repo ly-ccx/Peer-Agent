@@ -138,11 +138,24 @@ export function createBotSwitchViewCache(byConversation = false) {
     const readingOwner = ++nextReadingIdentity;
     return slot;
   };
-  function evict(workspaceId: string) {
-    const slot = slots.get(workspaceId);
+  function evict(key: string) {
+    const slot = slots.get(key);
     if (!slot) return;
-    slots.delete(workspaceId);
+    slots.delete(key);
     slot.clear();
+  }
+  function evictWorkspace(workspaceId: string) {
+    if (!byConversation) {
+      evict(workspaceId);
+      return;
+    }
+    for (const [key, slot] of [...slots.entries()]) {
+      if (slot.workspaceId === workspaceId) evict(key);
+    }
+  }
+  function evictSlot(target: BotSwitchSlot) {
+    const key = keyOf(target);
+    if (slots.get(key) === target) evict(key);
   }
   return {
     create,
@@ -161,7 +174,9 @@ export function createBotSwitchViewCache(byConversation = false) {
       while (slots.size > BOT_SWITCH_LIMIT) evict(slots.keys().next().value!);
     },
     evict,
-    reset() { for (const workspaceId of slots.keys()) evict(workspaceId); },
+    evictWorkspace,
+    evictSlot,
+    reset() { for (const key of [...slots.keys()]) evict(key); },
     stats() {
       return [...slots.values()].map(slot => {
         const timeline = slot.read('timeline');
@@ -172,8 +187,22 @@ export function createBotSwitchViewCache(byConversation = false) {
   };
 }
 
-export const botSwitchViewCache = createBotSwitchViewCache();
 export const directConversationViewCache = createBotSwitchViewCache(true);
+
+const primaryBotSwitchViewCache = createBotSwitchViewCache();
+export const botSwitchViewCache = {
+  ...primaryBotSwitchViewCache,
+  // Evicting or resetting a workspace MUST also evict all direct-conversation slots
+  // for that workspace (ADR 121 §10.1 delete/archive/rebind/downgrade isolation).
+  evict(workspaceId: string) {
+    primaryBotSwitchViewCache.evict(workspaceId);
+    directConversationViewCache.evictWorkspace(workspaceId);
+  },
+  reset() {
+    primaryBotSwitchViewCache.reset();
+    directConversationViewCache.reset();
+  },
+};
 
 /** Drop the anchor before declining an oversized latest page. Never truncate a displayed message. */
 export function boundedConversationWindow(window: ConversationWindow): ConversationWindow | undefined {

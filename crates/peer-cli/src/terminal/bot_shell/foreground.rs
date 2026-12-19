@@ -59,6 +59,24 @@ impl ForegroundTick {
         if approval["workspaceId"] == self.workspace
             && let Some(turn) = approval["turnId"].as_str()
         {
+            // An external process waiting on a hook still owns the lane.
+            // Only a durable parked foreground attempt can lend its permit.
+            let Some(l) = approval["conversationId"].as_str() else {
+                return;
+            };
+            let Some(profile) = self.host.profiles().read(&self.workspace) else {
+                return;
+            };
+            let Ok(main) = self.host.logical_main(&profile) else {
+                return;
+            };
+            if main == l
+                && !peer_store::matter::v10::MatterKernelV10::open_live(self.host.data_home())
+                    .and_then(|k| k.foreground_lent(l))
+                    .unwrap_or(false)
+            {
+                return;
+            }
             *self.state.borrow_mut() = Some(turn.to_owned());
             self.guard.borrow_mut().take();
         }

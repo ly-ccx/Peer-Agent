@@ -3,6 +3,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LlmChannelDescriptor, LlmReasoningParamStyle } from '@peer-agent/protocol';
 import { Switch } from '../../ui/boolean-controls';
 import { Dropdown } from './Dropdown';
+import { ConnectionCustomHeadersField } from './ConnectionCustomHeadersField';
 import type { FormState } from './modelConnectionDraft';
 
 function reasoningStyleLabel(style: string | undefined, locale: string): string {
@@ -30,11 +31,14 @@ export function ModelCompatibilityFields({
   setForm,
   selectedChannel,
   i18n,
+  showCustomHeaders,
 }: {
   form: FormState;
   setForm: Dispatch<SetStateAction<FormState>>;
   selectedChannel: LlmChannelDescriptor;
   i18n: I18nRuntime;
+  // 自定义 Header 属于连接：新建连接时可填，给已有连接加模型时不提供。
+  showCustomHeaders: boolean;
 }) {
   const reasoningStyles: readonly LlmReasoningParamStyle[] =
     selectedChannel.legacyProvider === 'anthropic'
@@ -190,20 +194,9 @@ export function ModelCompatibilityFields({
         />
       </div>
 
-      <label>
-        <span>{i18n.locale === 'zh-CN' ? '自定义 Header' : 'Custom Headers'}</span>
-        <textarea
-          value={form.customHeadersText}
-          rows={3}
-          placeholder={'X-Request-Source: peer-agent\nX-Gateway-Project: default'}
-          onChange={(e) => setForm((prev) => ({ ...prev, customHeadersText: e.target.value }))}
-        />
-        <small className="llm-field-hint">
-          {i18n.locale === 'zh-CN'
-            ? '每行一条 Header。Authorization、x-api-key、Content-Type 等鉴权与协议 Header 由渠道接管。'
-            : 'One header per line. Authorization, x-api-key, Content-Type, and protocol headers are managed by the channel.'}
-        </small>
-      </label>
+      {showCustomHeaders && (
+        <ConnectionCustomHeadersField form={form} setForm={setForm} i18n={i18n} />
+      )}
     </>
   );
 }

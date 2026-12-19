@@ -1,0 +1,61 @@
+[
+  {
+    "ok": true,
+    "value": {
+      "id": "att-1",
+      "name": "shot.png",
+      "mimeType": "image/png",
+      "size": 8,
+      "sourceKind": "user_upload",
+      "kind": "image",
+      "dataUrl": "data:image/png;base64,iVBORw0KGgo="
+    }
+  },
+  {
+    "ok": true,
+    "value": {
+      "id": "att-txt",
+      "name": "notes.md",
+      "mimeType": "text/markdown",
+      "size": 17,
+      "sourceKind": "user_upload",
+      "kind": "text",
+      "text": "部署说明 & status"
+    }
+  },
+  {
+    "ok": true,
+    "value": {
+      "id": "att-bin",
+      "name": "archive.bin",
+      "mimeType": "application/octet-stream",
+      "size": 1024,
+      "sourceKind": "user_upload",
+      "kind": "unsupported"
+    }
+  },
+  {
+    "ok": false,
+    "message": "attachment image data is invalid"
+  },
+  {
+    "ok": false,
+    "message": "attachment image data is invalid"
+  },
+  {
+    "ok": false,
+    "message": "attachment text exceeds 512 KiB"
+  },
+  {
+    "ok": false,
+    "message": "attachment size is invalid"
+  },
+  {
+    "ok": false,
+    "message": "attachment kind is invalid"
+  },
+  {
+    "ok": false,
+    "message": "attachment text is invalid"
+  }
+]

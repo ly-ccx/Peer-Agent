@@ -13,6 +13,7 @@ function fixture() {
     useRef: (initial: any) => { const i = cursor++; return slots[i] ??= { current: initial }; },
     useState: (initial: any) => { const i = cursor++; if (!(i in slots)) slots[i] = initial; return [slots[i], (value: any) => { slots[i] = value; }]; },
     useMemo: (create: any, deps: any[]) => { const i = cursor++, old = slots[i]; if (!old || deps.some((v, j) => v !== old.deps[j])) slots[i] = { value: create(), deps }; return slots[i].value; },
+    useEffect: () => {},
   };
   const port = { recipient: { workspaceId: 'bot', conversationId: 'main' }, prepare: async (row: any) => { calls.push(row); return { ok: saved, code: saved ? undefined : 'DRAFT_SAVE_FAILED' }; } };
   const exports: any = {}, element = (type: any, props: any) => ({ type, props });
@@ -26,7 +27,7 @@ function fixture() {
       if (id === './browserFeedbackNotice') return { feedbackPreparationFailureText };
       throw Error(id);
     } });
-  const props = { reference: { workspaceId: 'bot', kind: 'directory', path: '/repo' }, entries: [{ name: 'a.md', isDir: false }], selected: '/repo/a.md', incomplete: false, active: true, isZh: false };
+  const props = { reference: { workspaceId: 'bot', kind: 'directory', path: '/repo' }, entries: [{ name: 'a.md', isDir: false }], selected: '/repo/a.md', incomplete: false, active: true, isZh: false, iconOnly: false };
   const render = () => { cursor = 0; return exports.DirectoryFeedbackAction(props); };
   return { calls, props, render, digest: () => finishDigest(`sha256:${'a'.repeat(64)}`), save: () => { saved = true; } };
 }
@@ -40,6 +41,17 @@ test('rapid activation creates one quote; unknown save retry keeps ID and select
 });
 test('switching directory during digest preserves captured target and does not put its status on the new listing', async () => {
   const h = fixture(); h.render().props.children[0].props.onClick(); h.props.reference = { ...h.props.reference, path: '/other' }; h.props.selected = '/other/new.md'; h.render();
-  h.digest(); await tick(); assert.equal(h.calls[0].resource.reference.path, '/repo'); assert.equal(h.calls[0].selection.path, '/repo/a.md');
+  h.digest(); await tick();   assert.equal(h.calls[0].resource.reference.path, '/repo'); assert.equal(h.calls[0].selection.path, '/repo/a.md');
   assert.equal(h.render().props.children[1], null);
+});
+test('icon-only reference is a borderless icon button and keeps the listing sentence off the control', () => {
+  const h = fixture();
+  h.props.iconOnly = true;
+  const button = h.render();
+  assert.equal(button.type, 'button');
+  assert.equal(button.props['aria-label'], 'Reference this listing');
+  assert.match(button.props.className, /resource-source-icon/);
+  assert.equal(button.props.title, 'Reference this listing in conversation');
+  const rendered = JSON.stringify(button.props.children);
+  assert.equal(rendered.includes('Reference this listing'), false);
 });

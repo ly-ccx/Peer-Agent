@@ -60,6 +60,14 @@ fn main() {
             );
             std::process::exit(1);
         }
+        "denied" => {
+            eprintln!("Bearer CANARY_TOKEN");
+            println!(
+                "{}",
+                json!({"version":1,"ok":false,"error":{"code":"credential_key_namespace_denied","message":"sk-CANARY-SECRET-999"}})
+            );
+            std::process::exit(1);
+        }
         "status" => {
             println!(
                 "{}",

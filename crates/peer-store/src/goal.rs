@@ -20,6 +20,74 @@ mod runner;
 mod task_update;
 mod tool_view;
 mod verifier;
+
+// Preserve the validation scope of each caller, but only retain selected rows.
+fn index_rows(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut select: impl FnMut(&Value) -> bool,
+) -> Result<Vec<Value>, GoalError> {
+    let mut rows = Vec::new();
+    crate::durable_jsonl::scan_records(path, cancel, |_, row| {
+        if let Some(row) = row
+            && select(&row)
+        {
+            rows.push(row);
+        }
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn conversation_rows(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    conversation: &str,
+    requested: Option<&str>,
+) -> Result<Vec<Value>, GoalError> {
+    crate::durable_jsonl::check_cancel(cancel)?;
+    if let Some(plan) = requested
+        && let Some(row) = crate::store_index::goal(path, plan)
+    {
+        return Ok(if row["conversationId"] == conversation {
+            vec![row]
+        } else {
+            vec![]
+        });
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut invalid = false;
+    let rows = index_rows(path, cancel, |row| {
+        let id = row["planId"].as_str().unwrap_or_default();
+        if !valid_id(id, false) || !ids.insert(id.to_owned()) {
+            invalid = true;
+        }
+        row["conversationId"] == conversation && requested.is_none_or(|plan| plan == id)
+    })?;
+    if invalid {
+        return Err(GoalError::Invalid);
+    }
+    Ok(rows)
+}
+
+fn stage_plan(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    entry: &Value,
+) -> Result<crate::durable_jsonl::Snapshot, GoalError> {
+    let mut count = 0;
+    let staged = crate::durable_jsonl::stage_edit(path, cancel, |row| {
+        if row["planId"] == entry["planId"] {
+            *row = entry.clone();
+            count += 1;
+        }
+        Ok(true)
+    })?;
+    if count != 1 {
+        return Err(GoalError::Changed);
+    }
+    Ok(staged)
+}
 pub use approval::PlanApprovalDecision;
 pub use explorer::{
     AutomaticInspect, EXPLORER_TIMEOUT_MS, EXPLORER_TOOL_LIMIT, ExplorerDispatch, ExplorerLease,
@@ -209,6 +277,45 @@ impl GoalStore {
             directory: data_home.as_ref().join("goal-plans"),
         }
     }
+    /// This is the discovery snapshot. Callers still verify the selected plan body.
+    pub fn index_entries(&self) -> Result<Vec<Value>, StoreError> {
+        crate::durable_jsonl::read_records(&self.directory.join("index.jsonl"), None)
+    }
+    /// The caller already holds the goal index lock across plan publication.
+    pub fn publish_index_entry(
+        &self,
+        entry: &Value,
+        guard: &crate::DirectoryLock,
+    ) -> Result<(), StoreError> {
+        let path = self.directory.join("index.jsonl");
+        let before = files::identity(&path)?;
+        let id = entry["planId"]
+            .as_str()
+            .filter(|id| valid_id(id, false))
+            .ok_or(StoreError::InvalidInput)?;
+        guard.check_owned()?;
+        if crate::store_index::entities::writable(&path)? {
+            return crate::store_index::entities::single(&path, entry.clone(), &before, || {
+                guard.check_owned()
+            });
+        }
+        let mut found = false;
+        let mut staged = crate::durable_jsonl::stage_edit(&path, None, |row| {
+            if row["planId"] == id {
+                if found {
+                    return Err(StoreError::GoalCorrupt);
+                }
+                *row = entry.clone();
+                found = true;
+            }
+            Ok(true)
+        })?;
+        if !found {
+            staged.push(entry)?
+        }
+        guard.check_owned()?;
+        staged.publish(None)
+    }
     /// The existing index selects candidates; every candidate is hydrated from
     /// canonical plan + runner progress. A broken/missing index cannot establish
     /// that an ancestor does not exist and thereby expand permission ancestry.
@@ -237,8 +344,8 @@ impl GoalStore {
         let Some(before) = files::identity(&path)? else {
             return Ok(Vec::new());
         };
-        let rows = crate::durable_jsonl::read(&path, cancel)?;
-        let mut ids = std::collections::HashSet::new();
+        let rows = conversation_rows(&path, cancel, conversation, None)?;
+
         let mut out = Vec::new();
         for row in rows {
             crate::durable_jsonl::check_cancel(cancel)?;
@@ -246,12 +353,6 @@ impl GoalStore {
                 .as_str()
                 .filter(|id| valid_id(id, false))
                 .ok_or(GoalError::Invalid)?;
-            if !ids.insert(id.to_owned()) {
-                return Err(GoalError::Invalid);
-            }
-            if row["conversationId"] != conversation {
-                continue;
-            }
             let snapshot = self.read(id, projector, cancel)?;
             if snapshot.facts["conversationId"] != conversation {
                 return Err(GoalError::Invalid);
@@ -386,8 +487,8 @@ impl GoalStore {
         }
         let path = self.directory.join("index.jsonl");
         let before = files::identity(&path)?.ok_or(StoreError::NotFound)?;
-        let rows = crate::durable_jsonl::read(&path, cancel)?;
-        let mut ids = std::collections::HashSet::new();
+        let rows = conversation_rows(&path, cancel, conversation, None)?;
+
         let mut sources = Vec::new();
         let mut selected: Option<GoalSnapshot> = None;
         for row in rows {
@@ -395,12 +496,6 @@ impl GoalStore {
                 .as_str()
                 .filter(|id| valid_id(id, false))
                 .ok_or(GoalError::Invalid)?;
-            if !ids.insert(id.to_owned()) {
-                return Err(GoalError::Invalid);
-            }
-            if row["conversationId"] != conversation {
-                continue;
-            }
             let snapshot = self.read(id, projector, cancel)?;
             if snapshot.facts["conversationId"] != conversation {
                 return Err(GoalError::Invalid);

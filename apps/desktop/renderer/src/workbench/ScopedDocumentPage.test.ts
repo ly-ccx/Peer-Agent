@@ -77,7 +77,7 @@ test('a changed version keeps the accepted body and limits adoption feedback to 
     './useObservedDocument': { useObservedDocument: () => reading },
     './DocumentHistoryTools': { DocumentHistoryTools: 'history-tools' }, './DocumentDeliveryTools': { DocumentDeliveryTools: 'delivery-tools' }, './documentRevisionState': revisionState,
     '../chat/components/markdown/DocumentPreviewContext': { DocumentPreviewContext: { Provider: 'provider' } },
-    './file-preview/MarkdownDocument': { MarkdownDocument: 'markdown' }, './file-preview/SourceViewer': { SourceViewer: 'source' }, './file-preview/DiffViewer': { DiffViewer: 'diff' },
+    './file-preview/MarkdownDocument': { MarkdownDocument: 'markdown' }, './file-preview/HtmlDocumentPreview': { HtmlDocumentPreview: 'html-preview' }, './file-preview/SourceViewer': { SourceViewer: 'source' }, './file-preview/DiffViewer': { DiffViewer: 'diff' },
     './file-preview/RasterImageView': { RasterImageView: 'raster' }, './file-preview/documentAdapterState': adapterState,
     './file-preview/ExternalDocumentActions': { ExternalDocumentActions: 'external-open' },
     './file-preview/fileTypes': fileTypes, './ResourceWorkspaceContext': { useResourceWorkspace: () => ({ documentPreviewAccess: { get: () => undefined } }) },
@@ -93,6 +93,14 @@ test('a changed version keeps the accepted body and limits adoption feedback to 
   const missing = page.ScopedDocumentPage({ workspaceId: 'bot', active: true, isZh: false, tab: { id: 'missing', absPath: 'missing.md', mode: 'preview' }, onModeChange() {} });
   assert.ok(find(missing, node => node.props?.role === 'alert'));
   assert.equal(find(missing, node => node.type === 'markdown'), undefined);
+  reading = { value: { ok: true, content: '<h1>Demo</h1>', media: 'text', resolvedPath: '/real/demo.html' }, failure: null, loading: false };
+  const html = page.ScopedDocumentPage({ workspaceId: 'bot', active: true, isZh: true, tab: { id: 'html', absPath: '/real/demo.html', mode: 'preview' }, onModeChange() {} });
+  assert.equal(find(html, node => node.type === 'html-preview').props.content, '<h1>Demo</h1>');
+  assert.equal(find(html, node => node.props?.['data-html-preview'] === 'true').props['data-html-preview'], 'true');
+  assert.equal(find(html, node => node.type === 'source'), undefined);
+  const source = page.ScopedDocumentPage({ workspaceId: 'bot', active: true, isZh: true, tab: { id: 'html-source', absPath: '/real/demo.html', mode: 'source' }, onModeChange() {} });
+  assert.equal(find(source, node => node.type === 'source').props.language, 'html');
+  assert.equal(find(source, node => node.type === 'html-preview'), undefined);
 });
 
 test('hiding or superseding a pending metadata read retires the follow-up byte request', async () => {

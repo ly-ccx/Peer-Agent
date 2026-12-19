@@ -1,11 +1,29 @@
 import { expect, test } from 'bun:test';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { interactiveArtifactRef } from '../../packages/protocol/dist/index.js';
-import { createBotProfileStore } from '../../packages/runtime-node/dist/project-agent-public.js';
 import { createInteractiveResultStore, createInteractiveRetention, createInteractiveStateStore, INTERACTIVE_RETENTION_SOURCES,
-  readLocalInteractiveText, runInteractiveValidation } from '../../packages/runtime-node/dist/interactive-results-public.js';
+  readLocalInteractiveText, runInteractiveValidation } from './interactive-result-test-fixture.mjs';
+
+function createFixtureBotProfile(rootDir: string, { workspaceId, displayName, agentConversationId }: {
+  workspaceId: string; displayName: string; agentConversationId: string;
+}) {
+  const dir = path.join(rootDir, 'projects', workspaceId);
+  mkdirSync(dir, { recursive: true });
+  const now = new Date().toISOString();
+  writeFileSync(path.join(dir, 'profile.json'), JSON.stringify({
+    schemaVersion: 1,
+    workspaceId,
+    displayName,
+    agentConversationId,
+    status: 'active',
+    avatar: { kind: 'generated', parts: { head: 'round', neck: 'short', shape: 'circle', color: 'cobalt' } },
+    createdAt: now,
+    updatedAt: now,
+  }, null, 2));
+  return { ok: true };
+}
 
 const nativeResult = path.resolve(process.env.PEER_TEST_NATIVE_RESULT_BINARY ?? 'target/release/peer-native');
 async function withPublication(check: (fixture: Awaited<ReturnType<typeof publication>>) => void | Promise<void>, fallback?: string, program?: string) {
@@ -19,8 +37,7 @@ async function publication(fallback = 'Unverified.\u001b[31m ' + 'sample '.repea
   const resultStore = createInteractiveResultStore({ rootDir: path.join(root, 'project-runtime'), assertCompatibility: () => true });
   const stateStore = createInteractiveStateStore({ resultStore });
   try {
-    const profiles = createBotProfileStore({ rootDir: root } as never);
-    expect(profiles.create({ ...owner, displayName: 'Local Bot', agentConversationId: owner.conversationId }).ok).toBe(true);
+    expect(createFixtureBotProfile(root, { workspaceId: owner.workspaceId, displayName: 'Local Bot', agentConversationId: owner.conversationId }).ok).toBe(true);
     const draft = { publication: { kind: 'create' as const }, title: 'Fixed CLI trial', textFallback: fallback,
       inputs: [], program };
     const content = await runInteractiveValidation({ operation: 'validate', draft });

@@ -19,6 +19,17 @@ pub(super) struct DeliveryReconciliation {
 }
 
 impl NativeProjectHost {
+    pub(super) fn is_card_repair(
+        &self,
+        session: &WorkSessionSummary,
+    ) -> Result<bool, ProjectError> {
+        if session.follow_up_epoch.unwrap_or_default() == 0 {
+            return Ok(false);
+        }
+        let plan = self.supervisor.read_projection_plan(&session.plan_id)?;
+        Ok(SessionSupervisor::is_handoff_repair_epoch(&plan))
+    }
+
     pub(super) fn has_due_delivery(&self, workspace_id: &str, now_ms: i64) -> bool {
         self.inbox
             .read_cursor_document(workspace_id)
@@ -68,14 +79,28 @@ impl NativeProjectHost {
         let mut next = BTreeMap::new();
         let mut due = Vec::new();
         if !sessions.is_empty() {
-            let (reported, _) = self.conversations.fold_committed(
-                conversation_id,
-                std::collections::HashSet::new,
-                |reported, row, _| {
+            let profile = self
+                .profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            let fg = foreground::Foreground::open(self, &profile)?;
+            if conversation_id != fg.logical {
+                return Err(ProjectError::code("UPGRADE_REQUIRED"));
+            }
+            let mut reported = std::collections::HashSet::new();
+            let mut before = None;
+            loop {
+                let page = fg
+                    .kernel
+                    .read_logical_timeline_page(workspace_id, conversation_id, before, 256)
+                    .map_err(foreground::error)?;
+                for item in page.messages {
+                    let row = &item["payload"]["message"];
                     if row["kind"] == "agent_reply" {
                         for session in &sessions {
                             if reports_result_revision(
-                                &row,
+                                row,
                                 &session.session_id,
                                 &session.updated_at,
                             ) {
@@ -83,9 +108,16 @@ impl NativeProjectHost {
                             }
                         }
                     }
-                    Ok(())
-                },
-            )?;
+                }
+                if !page.has_more || reported.len() == sessions.len() {
+                    break;
+                }
+                before = Some(
+                    page.next_before_seq
+                        .filter(|v| Some(*v) != before)
+                        .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?,
+                );
+            }
             let digest = self.digests.pending_messages(workspace_id);
             for session in sessions {
                 let sid = &session.session_id;
@@ -125,6 +157,9 @@ impl NativeProjectHost {
                             Err(error) => delivery.record_failure(now_ms, error.code),
                         }
                     }
+                    // Never turn a card repair into a parent Bot report, including
+                    // when maintenance rediscovers the result after a restart.
+                    DeliveryStage::Wake if self.is_card_repair(&session)? => continue,
                     DeliveryStage::Wake if delivery.is_due(now_ms) => {
                         due.push((delivery.next_attempt_ms, session.clone()));
                     }
@@ -235,7 +270,7 @@ mod tests {
     use crate::{
         provider::{ReplyOrigin, TurnExecutionState, commit_composed_reply},
         test_model::{
-            AutoAllowPermission, mock_model, spawn_autonomy_fixture, sse_text, sse_tool_call,
+            AutoAllowPermission, mock_model, spawn_readme_at_anchor, sse_text, sse_tool_call,
             start_mock_server,
         },
     };
@@ -252,9 +287,60 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Settlement"))
             .unwrap();
         let ws = entry.workspace_id;
-        let conv = profile.agent_conversation_id.unwrap();
+        let conv = host.logical_main(&profile).unwrap();
         host.ensure_lease(&ws).unwrap();
-        let child = spawn_autonomy_fixture(&host, &ws, &conv, workspace.path());
+        use peer_store::matter::v10 as db;
+        host.submit_user_input(&ws, "auto-input", "Check the project readme.", None)
+            .unwrap();
+        let mut fg = foreground::Foreground::open(&host, &profile).unwrap();
+        let fence = fg.fence(&host, &ws).unwrap();
+        let mut claim = fg
+            .kernel
+            .claim_next_due_input(
+                db::Operation {
+                    fence,
+                    key: "claim",
+                },
+                &conv,
+                fence.now + 120000,
+            )
+            .unwrap()
+            .unwrap();
+        let turn = "settlement-write";
+        fg.kernel
+            .transition_attempt(
+                db::Operation {
+                    fence,
+                    key: "start",
+                },
+                &claim.attempt_id,
+                claim.version,
+                db::Transition::Running(turn),
+            )
+            .unwrap();
+        claim.version += 1;
+        let logical = crate::runner::logical::LogicalTurn::for_input(
+            home.path(),
+            &crate::runner::LogicalInputTurn {
+                fence,
+                bot: &fg.bot,
+                logical: &conv,
+                claim: &claim,
+                turn,
+                worker_selection: json!({}),
+            },
+            fg.head.generation,
+        )
+        .unwrap();
+        let child = spawn_readme_at_anchor(
+            &host,
+            &ws,
+            &conv,
+            workspace.path(),
+            false,
+            claim.input_ref.clone(),
+            &claim.input_id,
+        );
         host.supervisor.promote_queued(&ws, true).unwrap();
         let server = start_mock_server(vec![
             Box::new(|_| sse_tool_call("read", "read_file", &json!({"path": "readme.md"}))),
@@ -276,7 +362,8 @@ mod tests {
         let mut state = TurnExecutionState {
             workspace_id: ws.clone(),
             conversation_id: conv.clone(),
-            turn_id: "settlement-write".into(),
+            turn_id: turn.into(),
+            logical: Some(logical),
             kind: "user".to_owned(),
             holds_lease: true,
             current_input_anchors: child.anchor_message_ids.clone(),
@@ -303,7 +390,38 @@ mod tests {
         .unwrap();
         assert_eq!(reply["ok"], true);
         assert!(host.supervisor.read_plan(&child.plan_id).unwrap()["resultAcceptance"].is_null());
-        let history = crate::read_full_conversation_messages(&host.conversations, &conv).unwrap();
+        fg.kernel
+            .finish_foreground_reply(
+                db::ForegroundExecution {
+                    fence,
+                    bot: &fg.bot,
+                    logical: &conv,
+                    generation: fg.head.generation,
+                    attempt: &claim.attempt_id,
+                    turn,
+                    lease_generation: claim.lease_generation,
+                },
+                &json!({"kind":"agent_turn","id":turn,"turnId":turn}),
+                &[],
+            )
+            .unwrap();
+        let fence = fg.fence(&host, &ws).unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &conv)
+            .unwrap()
+            .is_some()
+        {}
+        let read = || {
+            fg.kernel
+                .read_logical_timeline_page(&ws, &conv, None, 256)
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|i| i["payload"]["message"].clone())
+                .collect::<Vec<_>>()
+        };
+        let history = read();
         assert!(history.iter().any(|msg| reports_result_revision(
             msg,
             &child.session_id,
@@ -325,8 +443,73 @@ mod tests {
             host.supervisor.read_plan(&child.plan_id).unwrap()["resultAcceptance"]["acceptedBy"],
             "policy"
         );
-        let after = crate::read_full_conversation_messages(&host.conversations, &conv).unwrap();
+        let after = read();
         assert_eq!(after, history);
+    }
+
+    #[tokio::test]
+    async fn card_repair_consumes_failures_and_skips_recovery_only_for_its_epoch() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Repair"))
+            .unwrap();
+        let ws = entry.workspace_id;
+        let conv = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&ws).unwrap();
+        let mut plan = json!({
+            "planId": "plan-repair", "conversationId": "child", "title": "Repair",
+            "status": "failed", "updatedAt": now_iso(),
+            "handoffRepair": {"targetTip": "target", "followUpEpoch": 1},
+            "delegationOrigin": {"phase": "failed", "sessionId": "child", "followUpEpoch": 1,
+                "parentConversationId": conv, "workspaceId": ws}
+        });
+        host.supervisor.save_plan_json(&plan).unwrap();
+        host.inbox
+            .append(
+                &ws,
+                &[json!({
+                    "eventId":"failed-repair","kind":"session_ended","sessionId":"child",
+                    "payload":{"followUpEpoch":1,"status":"failed"}
+                })],
+            )
+            .unwrap();
+        let turn = host
+            .maybe_run_wake_turn(
+                &ws,
+                workspace.path(),
+                &conv,
+                (None, None),
+                Value::Null,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(turn.is_none());
+        assert!(!host.inbox.has_pending(&ws));
+
+        plan["status"] = json!("completed");
+        plan["delegationOrigin"]["phase"] = json!("completed");
+        host.supervisor.save_plan_json(&plan).unwrap();
+        let recover = || {
+            host.reconcile_deliveries(&ws, &conv, 1_000, true, &[])
+                .unwrap()
+                .due
+        };
+        assert!(recover().is_empty());
+        assert!(
+            host.inbox
+                .read_cursor_document(&ws)
+                .pending_deliveries
+                .is_empty()
+        );
+
+        plan["delegationOrigin"]["followUpEpoch"] = json!(2);
+        host.supervisor.save_plan_json(&plan).unwrap();
+        let due = recover();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].follow_up_epoch, Some(2));
     }
 
     #[test]
@@ -338,7 +521,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("Retries"))
             .unwrap();
         let ws = entry.workspace_id;
-        let conv = profile.agent_conversation_id.unwrap();
+        let conv = host.logical_main(&profile).unwrap();
         host.ensure_lease(&ws).unwrap();
         let plan = json!({
             "planId": "plan-pending", "conversationId": "child", "title": "Pending",
@@ -352,20 +535,24 @@ mod tests {
         matter["conversationId"] = json!("matter-child");
         matter["delegationOrigin"]["sessionId"] = json!("matter-child");
         matter["delegationOrigin"]["matterId"] = json!("owned-matter");
-        host.supervisor.save_plan_json(&matter).unwrap();
+        assert_eq!(
+            host.supervisor.save_plan_json(&matter).unwrap_err().code,
+            "worker_preparation_conflict"
+        );
         let missing = AgentTurnOutcome {
             turn_id: "wake-placeholder".into(),
             end: TurnEndKind::Yielded,
             spawned_session_ids: Vec::new(),
             messaged_session_ids: Vec::new(),
             coordination_event_ids: Vec::new(),
-            matter_wake_pending: false,
             matter_changes: Vec::new(),
             tool_calls: 16,
             evidenced_results: Vec::new(),
             question: None,
             failure_hold: None,
+            failure_card_in_thread: false,
             delivery_commit_failed: false,
+            halt_foreground: false,
         };
         let now = 1_000;
         let attempts = host

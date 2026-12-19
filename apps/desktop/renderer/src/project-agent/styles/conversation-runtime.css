@@ -1,3 +1,10 @@
+/* Global .pa-dropdown keeps a 200px floor for form selects. In the composer that
+   floor is wider than the content-sized trigger and opens a hole before send. */
+.bot-composer-runtime .pa-dropdown {
+  min-width: 0;
+  width: auto;
+}
+
 .bot-composer-runtime .bot-locked-runtime .pa-dropdown-trigger {
   min-height: 28px;
   padding-inline: 9px;
@@ -257,6 +264,7 @@
 }
 
 .bot-handoff-origin {
+  position: static;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -268,6 +276,12 @@
   background: var(--control-fill);
   color: var(--graphite-soft);
   font-size: 11.5px;
+}
+
+.bot-thread > .bot-handoff-origin {
+  width: var(--bot-column-width);
+  max-width: calc(100% - 2 * var(--bot-column-gutter));
+  margin: 0 auto 12px;
 }
 
 .bot-handoff-origin strong {

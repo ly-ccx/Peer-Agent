@@ -62,7 +62,16 @@ pub(super) async fn open(
                     .await
                     .map_err(|_| "mcp_connect_failed")?;
                 if !response.status().is_success() {
-                    return Err("mcp_http_rejected");
+                    return Err(
+                        if matches!(
+                            response.status(),
+                            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                        ) {
+                            "mcp_http_unauthorized"
+                        } else {
+                            "mcp_http_rejected"
+                        },
+                    );
                 }
                 let read = sse(
                     response,
@@ -136,7 +145,16 @@ impl HttpPosts {
         }
         let response = request.send().await.map_err(|_| "mcp_connect_failed")?;
         if !response.status().is_success() {
-            return Err("mcp_http_rejected");
+            return Err(
+                if matches!(
+                    response.status(),
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                ) {
+                    "mcp_http_unauthorized"
+                } else {
+                    "mcp_http_rejected"
+                },
+            );
         }
         if let Some(id) = response.headers().get("mcp-session-id") {
             let id = id

@@ -287,7 +287,18 @@ def exercise(binary, output, server, model):
     # Model and history fixtures use a new disposable root. Removing only the
     # execution record here simulates an older writer without a stop receipt.
     metadata.pop('runtimeExecution')
-    index.write_text(json.dumps(metadata) + '\n')
+    def legacy_snapshot(name, messages):
+        # Never replace a frozen baseline after the online index has opened.
+        home = output / name
+        directory = home / 'conversations'
+        directory.mkdir(parents=True)
+        env['PEER_AGENT_HOME'] = str(home)
+        index, body = directory / 'index.jsonl', directory / (sid + '.jsonl')
+        index.write_text(json.dumps(metadata) + '\n')
+        body.write_bytes(messages)
+        return index, body
+
+    index, body = legacy_snapshot('unrecorded', body.read_bytes())
     unrecorded_index, unrecorded_body = index.read_bytes(), body.read_bytes()
     with Terminal(binary, output, env, sid, output / 'unrecorded.ansi') as missing:
         missing.see('Next turn completed')
@@ -302,7 +313,7 @@ def exercise(binary, output, server, model):
         missing.exit()
     older = b''.join((json.dumps({'id': f'older-{i}', 'role': 'user',
         'content': 'ARCHIVE_START_000' if i == 0 else f'Historical page row {i:02d}'}) + '\n').encode() for i in range(18))
-    body.write_bytes(older + unrecorded_body)
+    index, body = legacy_snapshot('paged', older + unrecorded_body)
     with Terminal(binary, output, env, sid, output / 'history.ansi') as history:
         history.see('Next turn completed')
         history.key(b'\x1b[5~')

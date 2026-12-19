@@ -22,14 +22,14 @@ fn fg(color: Color) -> Style {
 pub(crate) fn animation_status(status: &str, tick: usize, p: &TuiPalette) -> (&'static str, Color) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     match status.to_ascii_lowercase().as_str() {
-        "passed" | "completed" | "delivered" | "success" | "succeeded" | "accepted" => {
+        "passed" | "completed" | "delivered" | "success" | "succeeded" | "accepted" | "done" => {
             ("✓", p.success)
         }
         "failed" | "error" | "denied" | "interrupted" => ("✕", p.danger),
-        "doing" | "running" | "in_progress" | "starting" | "verifying" => {
+        "doing" | "running" | "in_progress" | "starting" | "verifying" | "working" => {
             (SPINNER[tick % SPINNER.len()], p.info)
         }
-        "waiting_user" | "waiting_approval" => ("◌", p.warning),
+        "waiting_user" | "waiting_approval" | "waiting_input" | "in_review" => ("◌", p.warning),
         "waiting" | "pending" | "blocked" | "queued" | "waiting_agent" => ("◌", p.subtle),
         "cancelled" | "canceled" => ("○", p.subtle),
         _ => ("·", p.muted),
@@ -44,12 +44,22 @@ fn label(status: &str, zh: bool) -> &str {
         ("accepted", false) => "Accepted",
         ("completed", false) => "Completed",
         ("succeeded", false) => "Succeeded",
+        ("queued", false) => "Queued",
+        ("working", false) => "Working",
+        ("waiting_input", false) => "Waiting",
+        ("in_review", false) => "In review",
+        ("done", false) => "Done",
         (_, false) => status,
+        ("queued", true) => "排队中",
+        ("working", true) => "执行中",
+        ("waiting_input", true) => "等待输入",
+        ("in_review", true) => "待验收",
+        ("done", true) => "已完成",
         ("doing" | "running" | "in_progress" | "starting", true) => "进行中",
         ("waiting" | "waiting_agent", true) => "等待中",
         ("blocked", true) => "隔离受阻",
         ("waiting_user" | "waiting_approval", true) => "等你处理",
-        ("pending" | "queued", true) => "待处理",
+        ("pending", true) => "待处理",
         ("cancelled" | "canceled", true) => "已取消",
         ("failed" | "error", true) => "失败",
         ("denied", true) => "已拒绝",
@@ -705,21 +715,19 @@ pub(crate) fn render_detail(
         let link = if view.ascii { "->" } else { "↳" };
         lines.push(plain(format!("  {link} {item}"), p));
     }
-    lines.push(plain(
-        fit(
-            &format!(
-                "{}  {}",
-                if zh { "Git 血统" } else { "Git lineage" },
-                if detail.git.is_empty() {
-                    "—"
-                } else {
-                    &detail.git
-                }
+    if !detail.git.is_empty() {
+        lines.push(plain(
+            fit(
+                &format!(
+                    "{}  {}",
+                    if zh { "Git 血统" } else { "Git lineage" },
+                    detail.git
+                ),
+                area.width,
             ),
-            area.width,
-        ),
-        p,
-    ));
+            p,
+        ));
+    }
     lines.push(Line::raw(""));
     lines.push(section(
         if zh {
@@ -926,26 +934,25 @@ pub(crate) fn render_run(
     .split(area) else {
         return;
     };
-    frame.render_widget(
-        Paragraph::new(vec![
-            plain(
-                format!(
-                    "{}  {}",
-                    if zh { "Git 血统" } else { "Git lineage" },
-                    run.git
-                ),
-                p,
+    let mut heading_lines = Vec::new();
+    if !run.git.is_empty() {
+        heading_lines.push(plain(
+            format!(
+                "{}  {}",
+                if zh { "Git 血统" } else { "Git lineage" },
+                run.git
             ),
-            Line::from(vec![
-                Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
-                Span::styled(
-                    format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
-                    fg(p.muted),
-                ),
-            ]),
-        ]),
-        heading,
-    );
+            p,
+        ));
+    }
+    heading_lines.push(Line::from(vec![
+        Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
+        Span::styled(
+            format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
+            fg(p.muted),
+        ),
+    ]));
+    frame.render_widget(Paragraph::new(heading_lines), heading);
     let isolation = if zh {
         &run.isolation_zh
     } else {
@@ -1433,6 +1440,11 @@ mod status_label_tests {
             ("accepted", "已签收", "Accepted"),
             ("completed", "已完成", "Completed"),
             ("succeeded", "已完成", "Succeeded"),
+            ("queued", "排队中", "Queued"),
+            ("working", "执行中", "Working"),
+            ("waiting_input", "等待输入", "Waiting"),
+            ("in_review", "待验收", "In review"),
+            ("done", "已完成", "Done"),
         ] {
             assert_eq!(label(status, true), zh);
             assert_eq!(label(status, false), en);

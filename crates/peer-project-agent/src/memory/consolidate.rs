@@ -47,6 +47,42 @@ fn similar(a: &str, b: &str) -> bool {
     !a.is_empty() && a.intersection(&b).count() * 10 >= a.union(&b).count() * 9
 }
 
+fn active_rows(store: &MemoryStore, ws: &str, project: bool) -> Vec<super::MemoryItem> {
+    store.list(&MemoryFilter {
+        scope: Some(if project { "project" } else { "user" }),
+        workspace_id: Some(ws),
+        kind: None,
+        status: Some("active"),
+    })
+}
+
+fn due(count: usize, previous: Option<(i64, usize)>, now: i64) -> bool {
+    count > 0
+        && !previous.is_some_and(|(t, n)| now.saturating_sub(t) < 7 * 86400000 && count < n + 20)
+}
+
+pub(crate) fn has_due_work(
+    home: &Path,
+    policy: &EffectiveMemoryPolicy,
+    now: i64,
+) -> Result<bool, ProjectError> {
+    let ws = &policy.workspace_id;
+    let scope = bot_memory_scope(home, ws)?;
+    let count = if policy.allows_legacy_read() {
+        active_rows(&MemoryStore::new(home), ws, scope.workspace_id().is_some()).len()
+    } else {
+        MemoryMarkdown::existing_topic_count(home, &scope).map_err(err)?
+    };
+    if count == 0 {
+        return Ok(false);
+    }
+    let previous = migration::open_governance_for_read(home)?
+        .map(|db| db.last_consolidation(&scope).map_err(err))
+        .transpose()?
+        .flatten();
+    Ok(due(count, previous, now))
+}
+
 pub fn run(
     home: &Path,
     path: &Path,
@@ -65,16 +101,7 @@ pub fn run(
     let source = MemoryMarkdown::open(home, scope.clone(), scope.workspace_id().map(|_| path), &db)
         .map_err(err)?;
     let rows = if legacy {
-        store.list(&MemoryFilter {
-            scope: Some(if scope.workspace_id().is_some() {
-                "project"
-            } else {
-                "user"
-            }),
-            workspace_id: Some(ws),
-            kind: None,
-            status: Some("active"),
-        })
+        active_rows(&store, ws, scope.workspace_id().is_some())
     } else {
         vec![]
     };
@@ -85,11 +112,7 @@ pub fn run(
     };
     let count = rows.len() + topics.len();
     let previous = db.last_consolidation(&scope).map_err(err)?;
-    if !manual
-        && (count == 0
-            || previous
-                .is_some_and(|(t, n)| now.saturating_sub(t) < 7 * 86400000 && count < n + 20))
-    {
+    if !manual && !due(count, previous, now) {
         return Ok(json!({"ok":true,"skipped":"not_due"}));
     }
     let batch = format!("sleep-{}", uuid::Uuid::new_v4());

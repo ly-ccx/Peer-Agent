@@ -21,6 +21,23 @@ import time
 import unicodedata
 
 
+def assert_no_user_state(home):
+    # Core can initialize the disposable projection even on a read-only visit.
+    allowed = {'.store-index.lease', 'store-index.sqlite', 'store-index.sqlite-wal', 'store-index.sqlite-shm'}
+    for entry in home.iterdir():
+        assert entry.name in allowed and not entry.is_symlink() and entry.is_file(), entry
+    index = home / 'store-index.sqlite'
+    if index.exists():
+        # Match peer-store's SqliteReadSnapshot::Checkpointed rule: cleanly closed WAL databases
+        # have no -wal/-shm sidecars and require immutable=1 under mode=ro on SQLite 3.54+.
+        has_sidecars = (home / 'store-index.sqlite-wal').exists() or (home / 'store-index.sqlite-shm').exists()
+        query = '?mode=ro' if has_sidecars else '?mode=ro&immutable=1'
+        with sqlite3.connect(index.as_uri() + query, uri=True) as db:
+            for table in ('conversations_index', 'goals_index', 'approvals_index', 'input_settlement',
+                          'conversation_usage_totals', 'usage_dedup', 'conversation_segments', 'conversation_tail_index'):
+                assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone(), table
+
+
 def frame(delta, stop=None):
     return {'choices': [{'index': 0, 'delta': delta, 'finish_reason': stop}]}
 
@@ -114,15 +131,16 @@ class MockModelServer:
                     if responder or parent.queued_responses:
                         delta = responder(body) if responder else parent.queued_responses.pop(0)
                         emit(frame(delta, 'tool_calls' if 'tool_calls' in delta else 'stop'))
-                    elif 'Project Agent Role Rules' in sys_msg:
+                    elif 'Project lead rules:' in sys_msg:
                         context = next((
                             m['content'] for m in body['messages']
-                            if m['role'] == 'user' and m['content'].startswith('Host turn context.')
+                            if m['role'] == 'user' and isinstance(m['content'], str) and m['content'].startswith('Host turn context.')
                         ), '')
                         prefix = 'Current input anchors: '
                         anchors = next((
-                            json.loads(line.removeprefix(prefix))
-                            for line in context.splitlines() if line.startswith(prefix)
+                            json.loads(line.strip().removeprefix(prefix))
+                            for line in f'{sys_msg}\n{context}'.splitlines()
+                            if line.strip().startswith(prefix)
                         ), [])
                         creation = next((
                             parent.projects[m['content']] for m in reversed(body['messages'])
@@ -337,7 +355,7 @@ def seed_matter(binary, home, workspace, project):
             'updatedAt': '2026-11-30T12:00:00.000Z', 'createdAt': '2026-11-30T12:00:00.000Z',
             'delegationOrigin': {
                 'workspaceId': workspace, 'sessionId': 'ac03e57c-frost-implementation',
-                'parentConversationId': parent, 'workerConversationId': 'pty-worker-thread',
+                'parentConversationId': parent, 'workerConversationId': 'pty-worker-thread', 'anchorMessageId': 'pty-anchor',
                 'phase': 'completed', 'followUpEpoch': 2, 'lastWorkerOutput': 'Worker output from the saved Run.',
                 'modelSelection': {'worker': {'modelId': 'gpt-6.2-sol', 'reasoningEffort': 'high'}},
             },
@@ -479,7 +497,7 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.close()
 
     with sqlite3.connect(c1_home / 'project-runtime/matters.sqlite') as db:
-        document = json.loads(db.execute('SELECT document FROM matters WHERE matter_id = ?', (scope['matterId'],)).fetchone()[0])
+        document = json.loads(db.execute('SELECT brief_json FROM matters WHERE matter_id = ?', (scope['matterId'],)).fetchone()[0])
         assert document['needsYou'] is False, document
         assert document['lastDecisionReceipt']['answerOptionId'] == 'keep', document
         activities = db.execute(
@@ -647,7 +665,7 @@ def run_all(binary: Path, output: Path):
             r3.send(b'\x03')
             code = r3.wait_exit()
             assert code == 0, f'case3 exit={code}'
-            assert not list(c3_home.rglob('*')), 'F2 switch created unexpected persistent files'
+            assert_no_user_state(c3_home)
             results.append({'case': 'f2-bot-picker-and-classic-command-roundtrip', 'passed': True})
         finally:
             r3.close()
@@ -755,7 +773,7 @@ def run_all(binary: Path, output: Path):
             r5a.send(b'\x03')
             code = r5a.wait_exit()
             assert code == 0, f'case5a exit={code}'
-            assert not list(c5a_home.rglob('*')), 'Bind refusal via No wrote unexpected persistent files'
+            assert_no_user_state(c5a_home)
         finally:
             r5a.close()
 
@@ -774,7 +792,7 @@ def run_all(binary: Path, output: Path):
             r5b.send(b'\x03')
             code = r5b.wait_exit()
             assert code == 0, f'case5b exit={code}'
-            assert not list(c5b_home.rglob('*')), 'Bind refusal via Esc wrote unexpected persistent files'
+            assert_no_user_state(c5b_home)
         finally:
             r5b.close()
         results.append({'case': 'bind-refusal-returns-to-roster-without-writing', 'passed': True})

@@ -2,13 +2,13 @@ import './overflow-menu.css';
 import { MotionSurface } from './MotionSurface';
 import { isImeKey } from '../../chat/state/compositionGuard';
 import { PeerIcon } from '../../ui/icons';
-import { useId, useRef, useState } from 'react';
+import { Fragment, useId, useRef, useState } from 'react';
 import { useInteractionLayer } from '../hooks/useInteractionLayer';
 import { selectionNavigation } from './selectionNavigation';
 
 export interface OverflowMenuItem {
   readonly key: string; readonly label: string; readonly danger?: boolean;
-  readonly disabled?: boolean; readonly onSelect: () => void;
+  readonly disabled?: boolean; readonly separatorBefore?: boolean; readonly onSelect: () => void;
 }
 
 /** A menu owns navigation until Escape, Tab, selection or a genuine outside pointer. */
@@ -35,9 +35,12 @@ export function OverflowMenu({ items, zh, label }: { items: readonly OverflowMen
         event.preventDefault(); setActive(next);
         menu.current?.querySelector<HTMLElement>(`[data-menu-index="${next}"]`)?.focus({ preventScroll: true });
       }}>
-      {items.map((item, index) => <button key={item.key} type="button" role="menuitem" data-menu-index={index}
+      {items.map((item, index) => <Fragment key={item.key}>
+        {item.separatorBefore && <div role="separator" />}
+        <button type="button" role="menuitem" data-menu-index={index}
         tabIndex={index === active ? 0 : -1} className={item.danger ? 'danger' : undefined} disabled={item.disabled}
-        onFocus={() => setActive(index)} onClick={() => { setOpen(false); item.onSelect(); }}>{item.label}</button>)}
+        onFocus={() => setActive(index)} onClick={() => { setOpen(false); item.onSelect(); }}>{item.label}</button>
+      </Fragment>)}
     </div> : null}</MotionSurface>
   </div>;
 }

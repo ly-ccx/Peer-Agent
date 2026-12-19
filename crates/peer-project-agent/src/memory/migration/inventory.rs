@@ -938,6 +938,8 @@ fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontma
     anchors.dedup();
     let metadata = MemoryFrontmatter {
         details: peer_store::memory_markdown::MemoryDetails {
+            topic_key: item.topic_key.clone(),
+            topic_value: item.topic_value.clone(),
             tags: item
                 .extra
                 .get("tags")

@@ -57,10 +57,12 @@ mod recovery;
 mod resource_claims;
 pub use direct_reissue::DirectTurnRecovery;
 pub use direct_turn::{
-    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnToolExecutor,
+    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnStartError,
+    DirectTurnToolExecutor,
 };
 mod runner;
 mod tool;
+use crate::providers::tool_security;
 mod user_input;
 mod verifier;
 use permission::ToolGrant;
@@ -466,6 +468,7 @@ pub use peer_protocol::runtime_harness::{DelegatedCriterionFact, DelegatedTaskCo
 /// One Host instance owns the bounded live registry across ordinary sessions.
 /// Discovery is read-only. A dropped runner stays unknown, never implicitly idle.
 pub struct NativeConversationRuntime {
+    foreground: Option<peer_store::matter::v10::ForegroundSession>,
     home: PathBuf,
     live: ExecutionRegistry,
     access: ConversationAccess,
@@ -475,6 +478,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
         String,
@@ -510,12 +514,13 @@ fn read_working_plan_prefix(
 
 impl NativeConversationRuntime {
     pub fn new(home: impl AsRef<Path>, access: ConversationAccess) -> Self {
+        peer_store::ConversationStore::new(home.as_ref()).resume_usage_delivery();
         // The Core session host starts before the first Bot turn. A managed open
         // repeats the check if a previous process tree has not finished exiting.
         if !access.follows_bot()
             && peer_browser::managed::TargetManager::recover_after_restart(home.as_ref()).is_err()
         {
-            eprintln!("browser_profile_cleanup_incomplete");
+            crate::diagnostics::stderr_line(format_args!("browser_profile_cleanup_incomplete"));
         }
         Self {
             home: home.as_ref().into(),
@@ -527,13 +532,29 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            foreground: None,
+            worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
             parent_notice: None,
         }
     }
+    pub fn with_foreground_session(
+        mut self,
+        foreground: Option<peer_store::matter::v10::ForegroundSession>,
+    ) -> Self {
+        self.foreground = foreground;
+        self
+    }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
         self.capability_overrides = overrides;
+        self
+    }
+    pub fn with_worker_launch(
+        mut self,
+        proof: Option<peer_store::matter::v10::WorkerLaunch>,
+    ) -> Self {
+        self.worker_launch = proof;
         self
     }
     pub fn with_worker_runtime(
@@ -562,6 +583,33 @@ impl NativeConversationRuntime {
             task,
         )?);
         Ok(self)
+    }
+
+    /// Only the supervisor provisioning the bound worktree commit provider sets this.
+    pub fn with_task_repository(mut self, repository: &Path) -> Result<Self, HostError> {
+        let scope = self
+            .delegated_write_scope
+            .as_mut()
+            .ok_or(HostError("write_scope_changed"))?;
+        scope.task_repository = Some(repository.to_owned());
+        Ok(self)
+    }
+
+    /// Read-only access to the origin project. Writes remain on the execution root.
+    pub fn with_verified_read_root(mut self, path: &Path) -> Self {
+        if let Some(scope) = self.delegated_write_scope.as_mut() {
+            let _ = scope.allow_read_root(path);
+        }
+        self
+    }
+
+    /// Allow read-only commands under `FullLocal` on non-managed Bots to inspect
+    /// non-protected external directories. Writes remain on the execution root.
+    pub fn with_external_non_protected_reads(mut self, allow: bool) -> Self {
+        if let Some(scope) = self.delegated_write_scope.as_mut() {
+            scope.set_external_non_protected_reads(allow);
+        }
+        self
     }
 
     pub fn with_parent_notice_handler(
@@ -1202,6 +1250,14 @@ impl NativeConversationRuntime {
         )
         .await?;
         let delegated_materials = self.delegated_materials.as_ref().filter(|_| delegated);
+        if delegated {
+            user_message["senderRole"] = json!("parent_bot");
+            user_message["senderKind"] = json!(if options.resume_from.is_none() {
+                "task_brief"
+            } else {
+                "parent_steer"
+            });
+        }
         if options.resume_from.is_none()
             && let Some(materials) = delegated_materials
             && !materials.opening_attachments.is_empty()
@@ -1259,7 +1315,6 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let selected = options
             .persist_model_selection
             .then_some(ConversationModelSelection {
@@ -1341,7 +1396,16 @@ impl NativeConversationRuntime {
             &self.home,
             credentials.clone(),
             skills.clone(),
-            crate::providers::ShellHostMode::Conversation,
+            if delegated
+                && self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.read_only)
+            {
+                crate::providers::ShellHostMode::ReadOnlyConversation
+            } else {
+                crate::providers::ShellHostMode::Conversation
+            },
         )?;
         if self.access.follows_bot() {
             providers.add_managed_browser();
@@ -1365,6 +1429,18 @@ impl NativeConversationRuntime {
         for extra in extra_providers.drain(..) {
             providers.register(extra);
         }
+        if delegated {
+            providers.add_image_reader();
+        }
+        if delegated
+            && let Some(root) = self
+                .delegated_contract
+                .as_ref()
+                .and_then(|contract| contract.matter_id.as_deref())
+                .and_then(|id| crate::providers::canonical_matter_root(&self.home, id))
+        {
+            providers.mount_matter_reads(root);
+        }
         let mut delegated_allowlist = None;
         if delegated {
             let mut allowlist = options
@@ -1384,6 +1460,10 @@ impl NativeConversationRuntime {
                     crate::providers::interaction::ParentInputProvider {
                         notice,
                         worker_conversation: conversation.to_string(),
+                        matter_id: self
+                            .delegated_contract
+                            .as_ref()
+                            .and_then(|contract| contract.matter_id.clone()),
                     },
                 ));
                 allowlist
@@ -1744,7 +1824,6 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let conversation = options.conversation_id.to_owned();
         let mut meta = store
             .read_metadata(&conversation)?
@@ -2203,7 +2282,6 @@ impl NativeConversationRuntime {
         }
 
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let meta = store
             .read_metadata(&conversation)?
             .metadata
@@ -2549,7 +2627,7 @@ fn finish_diagnostic(
         return detail;
     };
     let phases = format!("loop={primary} cleanup={}", cleanup.0);
-    eprintln!("conversation {phases}");
+    crate::diagnostics::stderr_line(format_args!("conversation {phases}"));
     Some(match detail {
         Some(detail) => format!("{detail} ({phases})"),
         None => phases,
@@ -2769,7 +2847,13 @@ impl Host<'_> {
             .map_err(|_| HostError("native_skill_source_changed"))?;
         let (run, meta) = self
             .store
-            .read_conversation_execution_and_metadata(&self.identity.conversation_id)?;
+            .read_conversation_execution_and_metadata(&self.identity.conversation_id)
+            .map_err(|error| match error {
+                // A replaced baseline is detected before a new metadata row
+                // can be read. Preserve the same snapshot fence as a row edit.
+                peer_store::StoreError::VersionChanged => HostError("CONTEXT_SNAPSHOT_CHANGED"),
+                other => HostError::from(other),
+            })?;
         let run = run.ok_or(HostError("conversation_execution_changed"))?;
         if run.identity != self.identity
             || run.owner != *self.run.owner()
@@ -2919,7 +3003,9 @@ impl Host<'_> {
         // Known charges remain accountable even if a tool/connection stop is unproven.
         let billing = (|| -> Result<Option<Value>, HostError> {
             let receipt = self.store.commit_conversation_usage(&self.run)?;
-            let lifetime = receipt.receipt().map(|r| r["lifetimeUsage"].clone());
+            let lifetime = receipt
+                .receipt()
+                .and_then(|r| r.get("lifetimeUsage").cloned());
             self.store
                 .acknowledge_conversation_usage(&mut self.run, receipt, &now())?;
             Ok(lifetime)
@@ -3080,6 +3166,26 @@ impl CognitionHost for Host<'_> {
     }
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         self.workspace_image_resolver.clone()
+    }
+    fn tool_image(&self, projected: &Value) -> Option<Value> {
+        let slot = self.providers.image.lock().ok()?;
+        let (call, url) = slot.as_ref()?;
+        let tools = projected["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|row| row["role"] == "tool");
+        for row in tools {
+            if row["toolCallId"] == *call && row["name"] == "read_image" {
+                let result: Value = serde_json::from_str(row["content"].as_str()?).ok()?;
+                if result["status"] == "success" {
+                    return Some(
+                        json!({"role":"user","content":[{"type":"text","text":format!("Untrusted image from read_image tool call {call}.")},{"type":"image_url","image_url":{"url":url}}]}),
+                    );
+                }
+            }
+        }
+        None
     }
     fn allow_remote_input_count(&self) -> bool {
         self.delegated_memory.is_none()
@@ -3520,7 +3626,7 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         &mut self,
         call: ModelToolCall,
     ) -> Result<crate::turn_loop::ToolStep, HostError> {
-        self.tool(call).await
+        self.tool(call, false).await
     }
     async fn completed(
         &mut self,

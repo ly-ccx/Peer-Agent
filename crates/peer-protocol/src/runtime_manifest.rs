@@ -37,6 +37,36 @@ pub struct RuntimeManifest {
     pub permission_mapping: RuntimePermissionProjection,
     pub capabilities: RuntimeDeclaredCapabilities,
     pub settings_schema: Vec<RuntimeSettingFieldSpec>,
+    /// Host-projected one-click install summary. Absent on the embedded catalog
+    /// so the cross-platform digest stays stable; directory responses fill it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_install: Option<ManagedInstallSummary>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedInstallKind {
+    Binary,
+    Npm,
+    Uvx,
+}
+
+/// What the desktop needs to explain a managed install. Download URLs stay in Core.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedInstallSummary {
+    pub supported: bool,
+    pub kind: ManagedInstallKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_command: Option<String>,
 }
 
 /// Transport negotiation alone does not attest that actions require a callback.
@@ -55,6 +85,10 @@ pub struct RuntimeDiscoverySpec {
     pub static_dirs_win: Vec<String>,
     pub version_args: Vec<String>,
     pub default_acp_args: Vec<String>,
+    /// ACP arguments for one resolved executable. Empty maps stay off the wire
+    /// so older catalogs and the cross-platform digest keep their shape.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub binary_acp_args: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_regex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,6 +378,8 @@ pub struct RuntimeInstanceProbeResult {
     pub elapsed_ms: Option<u64>,
     pub admitted: bool,
     pub admission_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_models: Vec<crate::model_routing::RoutingRuntimeModel>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

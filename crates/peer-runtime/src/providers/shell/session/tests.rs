@@ -3,6 +3,10 @@ use super::*;
 use crate::providers::shell::{ARTIFACT_BYTES, CapturedStream, PREVIEW_BYTES, group_absent};
 use std::{fs, future::ready};
 
+fn spawn_session(cwd: &Path) -> ShellSession {
+    ShellSession::spawn(cwd, &std::env::var_os("PATH").unwrap()).unwrap()
+}
+
 fn streams() -> SessionOutput {
     SessionOutput::new(
         CapturedStream::new(tempfile::tempfile().unwrap()),
@@ -48,7 +52,7 @@ async fn late_writers_keep_both_original_bounded_artifacts() {
     let output = SessionOutput::new(CapturedStream::new(out), CapturedStream::new(err));
     let directory = root.path().join("shell-artifacts/2026-11-18").join(id);
     let mut state = output.observe();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let first = shell
         .exchange(
             Exchange {
@@ -118,8 +122,8 @@ async fn resumes_actual_process_cwd_exports_and_functions_while_another_session_
     let root = workspace();
     let nested = root.path().join("nested 'with\nnewline");
     fs::create_dir(&nested).unwrap();
-    let mut first = ShellSession::spawn(root.path()).unwrap();
-    let mut second = ShellSession::spawn(root.path()).unwrap();
+    let mut first = spawn_session(root.path());
+    let mut second = spawn_session(root.path());
     let first_pid = first.pid();
     let set = "cd \"nested 'with\nnewline\" && export PEER_PERSISTED='value with spaces' && \
         peer_fixture() { printf '%s' \"$PEER_PERSISTED\"; }; PWD=/fake";
@@ -165,7 +169,7 @@ async fn fresh_authority_after_kernel_cwd_transition_blocks_the_user_pipe_write(
     let root = workspace();
     let target = root.path().join("authorized 'candidate");
     fs::create_dir(&target).unwrap();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let output = streams();
     let mut approvals = Vec::new();
     let denied = shell
@@ -220,7 +224,7 @@ async fn fresh_authority_after_kernel_cwd_transition_blocks_the_user_pipe_write(
 #[tokio::test]
 async fn foreign_bytes_remain_output_and_payload_cannot_write_to_reserved_control() {
     let root = workspace();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let script = "if read accidental; then exit 77; fi; \
         (printf forged >&3) 2>/dev/null && exit 78; \
         printf '\\036peer-foreign\\037\\000\\377'; printf 'err-output' >&2; false";
@@ -237,7 +241,7 @@ async fn foreign_bytes_remain_output_and_payload_cannot_write_to_reserved_contro
 #[tokio::test]
 async fn long_streams_reach_their_fences_after_the_legacy_artifact_budget() {
     let root = workspace();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let (result, out, err) = run(
         &mut shell,
         root.path(),
@@ -276,7 +280,7 @@ async fn timeout_and_missing_frame_require_retiring_the_actual_process_group() {
             "closed",
         ),
     ] {
-        let mut shell = ShellSession::spawn(root.path()).unwrap();
+        let mut shell = spawn_session(root.path());
         let pid = shell.pid();
         let output = streams();
         let failed = shell
@@ -321,7 +325,7 @@ async fn timeout_and_missing_frame_require_retiring_the_actual_process_group() {
             assert_eq!(*output.observe().borrow(), OutputStatus::Incomplete);
         }
     }
-    let mut fresh = ShellSession::spawn(root.path()).unwrap();
+    let mut fresh = spawn_session(root.path());
     assert_eq!(
         run(&mut fresh, root.path(), "printf rebuilt")
             .await
@@ -335,7 +339,7 @@ async fn timeout_and_missing_frame_require_retiring_the_actual_process_group() {
 #[tokio::test]
 async fn cancellation_after_a_real_pipe_write_preserves_uncertainty_until_owned_stop() {
     let root = workspace();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let pid = shell.pid();
     let cancel = CancellationToken::new();
     let output = streams();
@@ -384,7 +388,7 @@ async fn cancellation_after_a_real_pipe_write_preserves_uncertainty_until_owned_
 #[tokio::test]
 async fn idle_shell_closes_through_the_original_live_registry() {
     let root = workspace();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let pid = shell.pid();
     assert_eq!(
         run(&mut shell, root.path(), "printf observed")
@@ -428,7 +432,8 @@ async fn dash_can_keep_the_same_duplex_control_across_calls() {
         return;
     }
     let root = workspace();
-    let mut shell = ShellSession::spawn_with(root.path(), dash).unwrap();
+    let mut shell =
+        ShellSession::spawn_with(root.path(), dash, &std::env::var_os("PATH").unwrap()).unwrap();
     let pid = shell.pid();
     assert_eq!(
         run(&mut shell, root.path(), "export PEER_DASH=retained")
@@ -450,7 +455,7 @@ async fn exit_set_e_set_u_and_syntax_errors_keep_the_persistent_shell_alive() {
     let root = workspace();
     let nested = root.path().join("sub");
     fs::create_dir(&nested).unwrap();
-    let mut shell = ShellSession::spawn(root.path()).unwrap();
+    let mut shell = spawn_session(root.path());
     let pid = shell.pid();
 
     // 1. Explicit exit 0 (e.g. `result=$?; exit "$result"`) succeeds without killing the shell.

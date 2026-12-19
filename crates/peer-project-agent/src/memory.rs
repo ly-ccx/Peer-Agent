@@ -63,6 +63,16 @@ pub use maintenance::{MaintenanceOutcome, MemoryMaintenance};
 pub(crate) mod worker;
 pub use snapshot::{FrozenMemoryItem, MemorySnapshot, create_snapshot, read_snapshots};
 
+pub(crate) fn has_maintenance_sources(home: &Path, ws: &str) -> bool {
+    [
+        home.join("memory"),
+        home.join("projects").join(ws).join("memory"),
+        home.join("project-runtime/memory-governance.sqlite"),
+    ]
+    .iter()
+    .any(|path| path.try_exists().unwrap_or(true))
+}
+
 const TEXT_MAX: usize = 2000;
 const REASON_MAX: usize = 500;
 const REF_MAX: usize = 200;

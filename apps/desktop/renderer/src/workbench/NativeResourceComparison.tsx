@@ -1,6 +1,8 @@
 import { PeerIcon } from '../ui/icons';
 import { ResourceSelectionFeedback } from './feedback/ResourceSelectionFeedback';
+import { createPortal } from 'react-dom';
 import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
+import { useNativeResourceChrome } from './nativeResourceChrome';
 import type { ResourceWindowContext } from '@peer-agent/protocol';
 import { useNativeRead, ReadingNotice } from './NativeResourceRead';
 import { useNativeNavigation } from './NativeNavigation';
@@ -31,11 +33,13 @@ export function NativeResourceComparison({ context, isZh }: { readonly context: 
     return dispose;
   }, [navigation, selected, canRestore]);
   const choose = (key: string | null) => { reading.capture(); setSelected(key); };
+  const chrome = useNativeResourceChrome();
+  const label = documentComparisonLabel(context.resource, isZh);
   return <section className="resource-native-reading" aria-busy={read.loading}>
     <ReadingNotice read={read} isZh={isZh} />
+    {chrome.center ? createPortal(<span className="resource-native-center-label">{label}</span>, chrome.center) : null}
     <ResourceSelectionFeedback container={reading.ref} resource={context.resource} isZh={isZh} active={!read.loading && !!read.value?.diff}
       digestText={read.value?.diff ? JSON.stringify(read.value.diff) : undefined} discussionPath={file?.path} />
-    <p className="resource-source-label">{context.resource.kind === 'comparison' ? documentComparisonLabel(context.resource, isZh) : ''}</p>
     {files.length ? <nav className="resource-native-comparison-index" aria-label={isZh ? '比较文件' : 'Comparison files'}>
       <button className="ui-button is-compact" type="button" aria-pressed={selected === null} onClick={() => choose(null)}>{isZh ? '全部差异' : 'All differences'}</button>
       {files.map(file => <button className="ui-button is-compact" key={file.key} type="button" aria-pressed={selected === file.key} onClick={() => choose(file.key)}>{file.path}</button>)}

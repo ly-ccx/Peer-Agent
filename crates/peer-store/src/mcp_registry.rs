@@ -289,7 +289,7 @@ pub fn to_renderer_view(server: &Value) -> Value {
         String::new()
     };
 
-    let url_preview = if transport == "streamable_http" {
+    let url_preview = if transport != "stdio" {
         server["url"]
             .as_str()
             .or_else(|| server["serverUrl"].as_str())
@@ -445,6 +445,28 @@ impl McpRegistryStore {
     pub fn list_installed(&self) -> Result<Value, StoreError> {
         let servers = self.read_raw_servers()?;
         Ok(Value::Array(servers.iter().map(to_renderer_view).collect()))
+    }
+
+    pub fn get_server(&self, server_id: &str) -> Result<Option<Value>, StoreError> {
+        let id = server_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let servers = self.read_raw_servers()?;
+        Ok(servers
+            .into_iter()
+            .find(|s| s["id"] == id || s["mcpId"] == id))
+    }
+
+    pub fn has_credential_reference(&self, credential_ref: &str) -> Result<bool, StoreError> {
+        let target = credential_ref.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let servers = self.read_raw_servers()?;
+        Ok(servers
+            .iter()
+            .any(|s| s["auth"]["credentialRef"].as_str() == Some(target)))
     }
 
     pub fn list_capability_manifests(&self) -> Result<Value, StoreError> {
@@ -678,6 +700,122 @@ impl McpRegistryStore {
         self.write_servers(&servers)?;
         Ok(to_renderer_view(&updated))
     }
+
+    pub fn update_manifest(&self, server_id: &str, manifest: &Value) -> Result<Value, StoreError> {
+        let parent = self.file.parent().ok_or(StoreError::InvalidInput)?;
+        let _ = log::directory(parent)?;
+        let _lock = DirectoryLock::acquire(&self.file, Duration::from_millis(200), None)?;
+        let mut servers = self.read_raw_servers()?;
+        let Some(pos) = servers
+            .iter()
+            .position(|s| s["id"] == server_id || s["mcpId"] == server_id)
+        else {
+            return Err(StoreError::NotFound);
+        };
+        let now = now_iso()?;
+        let reported_name = manifest["serverInfo"]["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reported_title = manifest["serverInfo"]["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reported_version = manifest["serverInfo"]["version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let current_display = servers[pos]["displayName"]
+            .as_str()
+            .unwrap_or(server_id)
+            .to_owned();
+        let next_display = reported_title
+            .as_deref()
+            .or(reported_name.as_deref())
+            .unwrap_or(&current_display)
+            .to_owned();
+        servers[pos]["displayName"] = json!(next_display);
+        servers[pos]["name"] = json!(next_display);
+        if let Some(rn) = reported_name {
+            servers[pos]["reportedName"] = json!(rn);
+        }
+        if let Some(rt) = reported_title {
+            servers[pos]["reportedTitle"] = json!(rt);
+        }
+        if let Some(rv) = reported_version {
+            servers[pos]["reportedVersion"] = json!(rv);
+        }
+        servers[pos]["tools"] = if manifest["tools"].is_array() {
+            manifest["tools"].clone()
+        } else {
+            json!([])
+        };
+        servers[pos]["resources"] = if manifest["resources"].is_array() {
+            manifest["resources"].clone()
+        } else {
+            json!([])
+        };
+        servers[pos]["prompts"] = if manifest["prompts"].is_array() {
+            manifest["prompts"].clone()
+        } else {
+            json!([])
+        };
+        servers[pos]["health"] = if manifest["health"].is_object() {
+            manifest["health"].clone()
+        } else {
+            json!({ "status": "ok", "checkedAt": now, "message": "" })
+        };
+        servers[pos]["manifestUpdatedAt"] = json!(now);
+        servers[pos]["lastError"] = Value::Null;
+        servers[pos]["updatedAt"] = json!(now);
+        let updated = normalize_server(&servers[pos], &now)?;
+        servers[pos] = updated.clone();
+        self.write_servers(&servers)?;
+        Ok(to_renderer_view(&updated))
+    }
+
+    pub fn update_health(&self, server_id: &str, health: &Value) -> Result<Value, StoreError> {
+        let parent = self.file.parent().ok_or(StoreError::InvalidInput)?;
+        let _ = log::directory(parent)?;
+        let _lock = DirectoryLock::acquire(&self.file, Duration::from_millis(200), None)?;
+        let mut servers = self.read_raw_servers()?;
+        let Some(pos) = servers
+            .iter()
+            .position(|s| s["id"] == server_id || s["mcpId"] == server_id)
+        else {
+            return Err(StoreError::NotFound);
+        };
+        let now = now_iso()?;
+        let status = health["status"].as_str().unwrap_or("unknown");
+        let checked_at = health
+            .get("checkedAt")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!(now));
+        let message = health["message"].as_str().unwrap_or("");
+        servers[pos]["health"] = json!({
+            "status": status,
+            "checkedAt": checked_at,
+            "message": message,
+        });
+        servers[pos]["lastError"] = if status == "failed" {
+            json!(if message.is_empty() {
+                "MCP health check failed"
+            } else {
+                message
+            })
+        } else {
+            Value::Null
+        };
+        servers[pos]["updatedAt"] = json!(now);
+        let updated = normalize_server(&servers[pos], &now)?;
+        servers[pos] = updated.clone();
+        self.write_servers(&servers)?;
+        Ok(to_renderer_view(&updated))
+    }
 }
 
 #[cfg(test)]
@@ -731,5 +869,51 @@ mod tests {
         let (remaining, bound_ref) = store.uninstall(&id).unwrap();
         assert_eq!(remaining, json!([]));
         assert_eq!(bound_ref.as_deref(), Some("mcp-cred:github-pat"));
+    }
+
+    #[test]
+    fn get_server_update_manifest_and_update_health_persist_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpRegistryStore::new(dir.path());
+        let installed = store
+            .upsert_server(&json!({
+                "displayName": "SSE MCP",
+                "transport": "sse",
+                "url": "https://sse.example.com/events",
+                "auth": { "mode": "http_bearer", "credentialRef": "sse-tok" }
+            }))
+            .unwrap();
+        let id = installed["id"].as_str().unwrap().to_owned();
+        assert_eq!(installed["serverUrl"], "https://sse.example.com/events");
+        assert!(store.has_credential_reference("mcp-cred:sse-tok").unwrap());
+
+        let raw = store.get_server(&id).unwrap().expect("server exists");
+        assert_eq!(raw["id"], id);
+
+        let updated = store
+            .update_manifest(
+                &id,
+                &json!({
+                    "serverInfo": { "name": "sse-srv", "title": "SSE Live", "version": "2.0.0" },
+                    "tools": [{ "name": "ping", "description": "Ping" }],
+                    "resources": [{ "uri": "memo://a", "name": "A" }],
+                    "prompts": [{ "name": "greet" }],
+                    "health": { "status": "ok", "checkedAt": "2026-12-18T00:00:00Z", "message": "healthy" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(updated["displayName"], "SSE Live");
+        assert_eq!(updated["toolsCount"], 1);
+        assert_eq!(updated["resourcesCount"], 1);
+        assert_eq!(updated["promptsCount"], 1);
+
+        let failed = store
+            .update_health(
+                &id,
+                &json!({ "status": "failed", "message": "connect refused" }),
+            )
+            .unwrap();
+        assert_eq!(failed["health"]["status"], "failed");
+        assert_eq!(failed["lastError"], "connect refused");
     }
 }

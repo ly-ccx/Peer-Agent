@@ -1,8 +1,16 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createDesignPicker } from './browser-selection-feedback.mjs';
+import { bindBrowserSelectionFeedback, createDesignPicker } from './browser-selection-feedback.mjs';
 import { allowedGuestCommand } from './embedded-browser-commands.mjs';
+import { createBrowserCoreApplicationService } from './browser-core-application-service.mjs';
+import { createBrowserWindowController } from './browser-window-controller.mjs';
+import { createBrowserPanelRevealCoordinator } from './runtime-gateway/browser-panel-reveal-coordinator.mjs';
+import {
+  getActiveBrowserEntry, getBrowserEntry, registerBrowserWebContents,
+  unregisterBrowserWebContents, getActiveWebContentsId,
+} from './runtime-gateway/browser-control-registry.mjs';
 
 const ownerKey = (o) => JSON.stringify([o.connection, o.bot, o.conversation, o.targetKey]);
 const bounded = (v) => typeof v === 'string' && v.length > 0 && v.length <= 256;
@@ -64,7 +72,7 @@ export function createEmbeddedBrowserHost({
   }
   function changed(r, action) {
     if (!r.goalActive) return;
-    invalidateGoal(r.source.conversation, r.lease.generation, action);
+    invalidateGoal?.(r.source.conversation, r.lease.generation, action);
     r.goalActive = false;
   }
   function close(r) {
@@ -236,7 +244,7 @@ export function createEmbeddedBrowserHost({
               isCurrent,
             }),
           notice: (phase) => {
-            if (current(r)) {
+            if (current(r) && isUiSenderReady(source.sender)) {
               source.sender.send('resource-feedback:notice', {
                 webContentsId: wc.id,
                 conversationId: lease.conversation,
@@ -596,6 +604,145 @@ export function createEmbeddedBrowserHost({
         return { ok: true, phase: r.phase };
       }
       return { ok: false };
+    },
+  };
+}
+
+/** Class A optional L1 embedded-browser subsystem for Electron desktop shell. */
+export function createDesktopEmbeddedBrowserSubsystem({
+  app, BrowserWindow, WebContentsView, dialog, nativeTheme, session, shell, webContents,
+  dataHome, preloadPath, rendererLocation, trustedWindowRegistry, classicCoreBridge,
+  getPeerCoreClient, getPeerAgentMainWindow, getOrdinaryBrowserContents, broadcastToAllWindows,
+  rebuildAppMenu, feedbackRecipientForConversation, resourceFeedbackPreparation, popupResourceFeedback,
+  getLocale, getAppearance, getViewingBotWorkspaceId, getActiveConversationId, getProjectAgentDirectory,
+}) {
+  const partitionCache = new Map();
+  async function resolvePartitionFromCore(conversationId) {
+    if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200 || !classicCoreBridge.isAvailable()) return null;
+    try {
+      const res = await classicCoreBridge.conversationBrowserPartition(conversationId);
+      if (res?.owner && res?.partition) {
+        const entry = { owner: res.owner, partition: res.partition };
+        partitionCache.set(conversationId, entry);
+        return entry;
+      }
+      partitionCache.delete(conversationId);
+    } catch { /* ignore */ }
+    return null;
+  }
+  const browserOwner = (id) => (typeof id === 'string' && id && id.length <= 200 ? (partitionCache.get(id)?.owner ?? null) : null);
+  const browserPartition = (id) => partitionCache.get(id)?.partition ?? null;
+  function isBrowserForeground(conversationId) {
+    const win = getPeerAgentMainWindow();
+    const owner = browserOwner(conversationId);
+    if (!owner || !win?.isVisible() || win.isMinimized()) return false;
+    return owner.startsWith('@classic-')
+      ? (!getViewingBotWorkspaceId() && getActiveConversationId() === conversationId)
+      : getViewingBotWorkspaceId() === owner;
+  }
+  const activeBrowserSession = () => {
+    const wc = getOrdinaryBrowserContents(getActiveWebContentsId());
+    if (!wc || wc.isDestroyed()) throw Error('browser_guest_unregistered');
+    return wc.session;
+  };
+  const browserCoreApplicationService = createBrowserCoreApplicationService({
+    matchesPartition: (wc, reg) => { const p = browserPartition(reg.conversationId); return Boolean(p && wc.session === session.fromPartition(p)); },
+    bindSelectionFeedback: ({ contents, getRegistration, sourceSender }) => bindBrowserSelectionFeedback({
+      contents,
+      getBinding: () => {
+        const owned = getRegistration(), reg = owned?.registration;
+        const recipient = reg ? feedbackRecipientForConversation(reg.conversationId) : null;
+        return owned?.sender === sourceSender && contents.hostWebContents === sourceSender && recipient
+          ? { sourceSender, recipient, conversationId: reg.conversationId, browserTabId: reg.browserTabId }
+          : null;
+      },
+      prepare: (req) => resourceFeedbackPreparation.prepare(req),
+      isZh: () => getLocale()?.startsWith('zh'),
+      popup: (item) => popupResourceFeedback(BrowserWindow.fromWebContents(sourceSender), item),
+      report: (notice) => { if (isUiSenderReady(sourceSender)) sourceSender.send('resource-feedback:notice', notice); },
+    }),
+    getActiveWebContentsId,
+    registerWebContents: (reg) => (getOrdinaryBrowserContents(Number(reg?.webContentsId)) ? registerBrowserWebContents(reg) : { ok: false, error: 'invalid_web_contents_id' }),
+    unregisterWebContents: unregisterBrowserWebContents,
+    rebuildMenu: rebuildAppMenu,
+    getBrowserSession: activeBrowserSession,
+    getWebContentsById: getOrdinaryBrowserContents,
+    resolveWindowFromSender: (sender) => BrowserWindow.fromWebContents(sender),
+    showSaveDialog: (win, options) => dialog.showSaveDialog(win, options),
+    getDownloadsPath: () => app.getPath('downloads'),
+    joinPath: (...parts) => path.join(...parts),
+    now: () => new Date(), writeFile, openExternal: (url) => shell.openExternal(url),
+  });
+  let browserWindowController = null;
+  const browserPanelRevealCoordinator = createBrowserPanelRevealCoordinator({
+    broadcast: broadcastToAllWindows,
+    visibleGuest: (payload, sender) => {
+      const win = getPeerAgentMainWindow();
+      if (!win?.isVisible() || win.isMinimized() || win.webContents !== sender || !isBrowserForeground(payload.conversationId)) return null;
+      return browserCoreApplicationService.visibleGuest(payload, sender);
+    },
+    revealNative: (req) => browserWindowController?.reveal(req),
+    isBrowserReady: (id) => {
+      const wc = getActiveBrowserEntry(id)?.webContentsId ? webContents.fromId(getActiveBrowserEntry(id).webContentsId) : null;
+      return Boolean(wc && !wc.isDestroyed());
+    },
+  });
+  const embeddedBrowserHost = createEmbeddedBrowserHost({
+    dataHome,
+    recipientFor: feedbackRecipientForConversation,
+    activeGuest: getActiveWebContentsId,
+    prepareFeedback: resourceFeedbackPreparation.prepare,
+    revokeObservation: async (req) => (await getPeerCoreClient()?.request('browser.host.revokeObservation', req))?.revoked === true,
+    checkObservation: async (req) => (await getPeerCoreClient()?.request('browser.host.checkObservation', req))?.current === true,
+    isForeground: (owner) => browserOwner(owner.conversation) === owner.bot && isBrowserForeground(owner.conversation),
+    ensureGuest: async (owner, signal) => {
+      const resolved = browserOwner(owner.conversation) || (await resolvePartitionFromCore(owner.conversation))?.owner || null;
+      if (resolved !== owner.bot) throw Error('BROWSER_OWNER_MISMATCH');
+      const guest = await browserPanelRevealCoordinator.ensureBrowserReady({ conversationId: owner.conversation, requireVisible: true, signal });
+      return { ...guest, bot: owner.bot };
+    },
+    isOwned: (source, wc) => {
+      const rec = browserCoreApplicationService.getOwnedGuest(wc.id);
+      return rec?.wc === wc && rec.sender === source.sender && wc.hostWebContents === source.sender
+        && rec.registration.conversationId === source.conversation && rec.registration.browserTabId === source.tab
+        && browserOwner(source.conversation) === source.bot;
+    },
+    publish: (source, phase) => { if (isUiSenderReady(source.sender)) source.sender.send('browser:control-state', { tab: source.tab, phase }); },
+  });
+  browserWindowController = createBrowserWindowController({
+    restoreSource(sender, id, conversationId, tab) {
+      const rec = browserCoreApplicationService.getOwnedGuest(id);
+      if (!rec || rec.sender !== sender || rec.wc.isDestroyed() || rec.wc.isCrashed()
+        || rec.registration.conversationId !== conversationId || rec.registration.browserTabId !== tab
+        || !rec.registration.claimForeground || !isBrowserForeground(conversationId) || getActiveWebContentsId() != null) return;
+      browserCoreApplicationService.registerWebContents({ ...rec.registration, metadataOnly: false, active: true, claimForeground: true }, sender);
+    },
+    getFeedbackRecipient: feedbackRecipientForConversation,
+    prepareFeedback: (req) => resourceFeedbackPreparation.prepare(req),
+    popupFeedback: popupResourceFeedback,
+    isZh: () => getLocale()?.startsWith('zh'),
+    BrowserWindow, WebContentsView, trustedWindows: trustedWindowRegistry, rendererLocation, preloadPath,
+    getWebContents: getOrdinaryBrowserContents,
+    getEntry: (conversationId, tabId) => (tabId ? getBrowserEntry(conversationId, tabId) : getActiveBrowserEntry(conversationId)),
+    register: registerBrowserWebContents, unregister: unregisterBrowserWebContents, rebuildMenu: rebuildAppMenu,
+    getOwner: (conversationId) => {
+      const meta = classicCoreBridge.getCachedConversationMeta(conversationId);
+      if (meta?.archivedAt) return null;
+      const workspaceId = getProjectAgentDirectory().workspaceIdForConversation(conversationId);
+      return (meta || workspaceId || browserOwner(conversationId)) ? { conversationId, ...(workspaceId ? { workspaceId } : {}) } : null;
+    },
+    canFocus: (id) => Boolean(getViewingBotWorkspaceId() && getProjectAgentDirectory().workspaceIdForConversation(id) === getViewingBotWorkspaceId()),
+    getAppearance, getLocale, nativeTheme,
+  });
+  return {
+    browserCoreApplicationService,
+    browserPanelRevealCoordinator,
+    embeddedBrowserHost,
+    browserWindowController,
+    getActiveWebContentsId,
+    preparePartition: async (sender, { conversationId }) => {
+      if (trustedWindowRegistry.getRole(sender) !== 'main') return { partition: null };
+      return { partition: (await resolvePartitionFromCore(conversationId))?.partition ?? null };
     },
   };
 }

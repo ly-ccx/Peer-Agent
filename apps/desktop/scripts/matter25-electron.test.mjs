@@ -13,6 +13,9 @@ function installApi() {
   window.peerAgent = {
     onProjectAgentChanged: () => () => {}, onProjectAgentConversationChanged: () => () => {},
     projectAgentListApprovals: async () => ({ ok: true, directCards: [] }),
+    projectAgentVerifySession: async () => new Promise(resolve => {
+      window.finishVerification = () => { window.passed = true; resolve({ ok: true }); };
+    }),
     projectAgentCancelSession: async request => {
       window.calls.push(request);
       return { ok: true };
@@ -79,6 +82,7 @@ const matter = { matterId:'release', number:172, title:'全产品界面质感审
   review:{ briefRevision:1, candidate:{ sessionId:'run-1', followUpEpoch:0, resultRevision:'frozen-review' },
     criteria:[{ criterionId:'0', status:'met', evidenceRefs:['proof-review'], summary:'核对原执行记录' }] },
   deliverables:[
+    deliver('review','evidence','验收记录.md',{evidenceRef:'proof-review'},1),
     deliver('report','file','静默启动回归报告.md',{bytes:14541,evidenceRef:'proof-report'},1),
     deliver('patch','diff','craft-wave2-workbench.diff',{bytes:58240},1),
     deliver('log','file','desktop-full-verify.log',{bytes:8964},0),
@@ -101,6 +105,11 @@ function IconSheet(){
 function Fixture(){
   const icons = params.get('view')==='icons';
   const [stopped,setStopped] = useState(false);
+  const [verified, setVerified] = useState(false);
+  runs[1].deliveryValidity = 'valid';
+  runs[1].hostStatus = verified ? 'result_ready' : 'verification_failed';
+  runs[1].verificationV2 = { revision:'candidate', execution_status:'completed', delivery_validity:'valid',
+    deterministic_gate:{state:'passed'}, semantic_verification:verified ? {state:'passed'} : {state:'infra_unavailable',retryable:true} };
   const activeRuns = stopped ? runs.map((r,i)=>i ? r : {...r,state:'settled',hostStatus:'cancelled'}) : runs;
   return <ConfirmProvider><TaskCancellationProvider workspaceId="desktop" onRefresh={async()=>setStopped(true)}>
     <style>{\`
@@ -120,7 +129,7 @@ function Fixture(){
       items={[bot]} openedId="desktop" highlightedId="desktop" expandedBots={{desktop:true}} onToggleExpand={noop}
       onOpenTask={noop} onOpen={noop} onHighlight={noop} onAttention={noop} i18n={i18n}/></aside>
       <main className="frame"><header className="bot-main-head is-matter">{icons ? <strong>Peer · 对象图标检视</strong> : <MatterBreadcrumb workspaceId="desktop" botName="Peer-Agent" matter={matter} isZh={zh} titleId="crumb" onBot={noop} onMatter={noop}/>}</header>
-      {icons ? <IconSheet/> : <MatterDetailView workspaceId="desktop" matterId="release" hidden={false} read={{...read,value:{...read.value,runs:activeRuns}}} workIndex={workIndex} i18n={i18n} isZh={zh}
+      {icons ? <IconSheet/> : <MatterDetailView workspaceId="desktop" matterId="release" hidden={false} read={{...read,reload:async()=>setVerified(!!window.passed),value:{...read.value,runs:activeRuns}}} workIndex={workIndex} i18n={i18n} isZh={zh}
         onRun={run=>window.calls.push({openRun:run.sessionId,epoch:run.followUpEpoch})} onEvidence={(ref, _turnId, task)=>window.calls.push({openEvidence:ref, task})}/>}</main></div>
   </TaskCancellationProvider></ConfirmProvider>;
 }
@@ -128,7 +137,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
 `;
 
 test('Matter dossier dock, governed previews and image gallery in both Electron themes', { timeout: 100_000 }, async t => {
-  const { page, open, capture } = await openCraftFixture(t, fixture, installApi, { width: 1200, height: 920 });
+  const { app, page, open, capture } = await openCraftFixture(t, fixture, installApi, { width: 1200, height: 920, focusable: false, env: { PEER_ELECTRON_SHOW_WINDOW: '0' } });
   page.on("pageerror", e => t.diagnostic(e.stack));
   const cdp = await page.context().newCDPSession(page);
   const resize = (width, height) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false });
@@ -137,7 +146,11 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
   await resize(1200, 1060);
   await open('icons');
   await page.locator('.spec').first().waitFor();
-  const fallback = await page.locator('.spec').first().screenshot();
+  // A valid 1×1 PNG keeps gallery setup independent of hidden-window frame timing.
+  const fallback = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
   const photos = await Promise.all(photoFiles.map(async name => 'data:image/png;base64,' + (process.env.PEER_CRAFT_GALLERY_INPUT
     ? await readFile(path.join(process.env.PEER_CRAFT_GALLERY_INPUT, name)) : fallback).toString('base64')));
   await page.addInitScript(photos => { window.photos = photos; }, photos);
@@ -160,16 +173,84 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await capture('crafted-icons-real-' + theme + '.png');
     await resize(1200, theme === 'light' ? 760 : 880);
     await open('matter', theme);
+    const detailsTab = page.locator('[data-dossier-tab="details"]');
+    if (await detailsTab.count()) await detailsTab.click();
+    await page.locator('[data-matter-details]').getByText('运行信息与外链', { exact: true }).waitFor();
     const gallery = page.locator('.matter-gallery');
     await gallery.getByRole('button').nth(3).waitFor();
     assert.equal(await gallery.locator('img').count(), 4);
     assert.equal(await gallery.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 4);
     await page.waitForFunction(() => [...document.querySelectorAll('.matter-gallery img')].every(img => img.complete && img.naturalWidth));
     assert.equal(await page.locator('.matter-ledger-run [data-matter-run]').count(), 6);
-    assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 4);
+    assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 5);
     if (theme === 'light') await capture('matter25-real-light.png');
     if (theme === 'dark') await capture('matter25-real-expanded-dark.png');
-    await page.locator('.matter-ledger-criteria').getByRole('button', { name: '证据', exact: true }).click();
+    const native = await app.evaluate(({ BrowserWindow }) => {
+      const [win] = BrowserWindow.getAllWindows();
+      return { windowVisible: win.isVisible(), windowFocused: win.isFocused() };
+    });
+    assert.deepEqual(native, { windowVisible: false, windowFocused: false });
+    const suffix = theme === 'light' ? 'paper' : 'obsidian';
+    const status = page.locator('.matter-verification');
+    const retry = status.getByRole('button');
+    await status.evaluate(el => el.scrollIntoView({block:'center'}));
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.keyboard.press('Tab');
+    await retry.focus();
+    await status.evaluate(el => el.scrollIntoView({block:'center'}));
+    const metrics = await status.evaluate(el => {
+      const style = node => getComputedStyle(node);
+      const rgb = value => value.match(/[0-9.]+/g).slice(0,3).map(Number);
+      const luminance = value => rgb(value).map(n => n / 255).map(n => n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4)
+        .reduce((sum,n,i) => sum + n * [.2126,.7152,.0722][i],0);
+      let parent = el;
+      while (parent.parentElement && style(parent).backgroundColor === 'rgba(0, 0, 0, 0)') parent = parent.parentElement;
+      const bg = luminance(style(parent).backgroundColor);
+      const contrast = ['strong','small','button'].map(q => {
+        const fg = luminance(style(el.querySelector(q)).color);
+        return (Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05);
+      });
+      const button = el.querySelector('button');
+      return { contrast, focus: button.matches(':focus-visible'), outline: style(button).outlineColor,
+        radius: style(button).borderRadius, padding: style(button).paddingLeft, dot: getComputedStyle(el.querySelector("strong"),"::before").backgroundColor, height: button.offsetHeight, border: style(el).borderLeftWidth, motion: style(button).transitionDuration,
+        top: el.getBoundingClientRect().top };
+    });
+    t.diagnostic(JSON.stringify({ theme, ...native, ...metrics }));
+    assert.ok(Math.min(...metrics.contrast) >= 4.5);
+    assert.equal(metrics.height,28);
+    assert.equal(metrics.radius,"6px");
+    assert.equal(metrics.padding,"10px");
+    assert.equal(metrics.border,'0px');
+    assert.ok(parseFloat(metrics.motion) <= .001);
+    assert.ok(metrics.focus);
+    const [r,g,b] = metrics.outline.match(/\d+/g).map(Number);
+    assert.ok(Math.max(r,g,b)-Math.min(r,g,b) < 12);
+    await status.getByText('核对未执行（系统异常）').waitFor();
+    assert.equal(await retry.innerText(), '一键重验');
+    await capture('infra-unavailable-' + suffix + '.png');
+    if (theme === 'light') await retry.click();
+    else await retry.press('Enter');
+    await status.getByText('正在重验…').waitFor();
+    assert.ok(await retry.isDisabled());
+    await capture('reverifying-' + suffix + '.png');
+    await page.evaluate(() => window.finishVerification());
+    await status.getByText('核对通过').waitFor();
+    assert.ok(await status.evaluate(el => document.activeElement === el));
+    assert.ok(Math.abs(await status.evaluate(el => el.getBoundingClientRect().top) - metrics.top) < 2);
+    const passed = await status.evaluate(el => ({
+      row: getComputedStyle(el).outlineWidth, label: getComputedStyle(el.querySelector("strong")).outlineWidth,
+      dot: getComputedStyle(el.querySelector("strong"),"::before").backgroundColor,
+    }));
+    t.diagnostic(JSON.stringify({theme,passed}));
+    assert.equal(passed.row, '0px');
+    assert.equal(passed.label, theme === 'light' ? '0px' : '1px');
+    assert.notEqual(passed.dot, metrics.dot);
+    await capture('verified-passed-' + suffix + '.png');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const criteria = page.locator('.matter-ledger-criteria');
+    assert.equal(await criteria.locator('li').count(), 4);
+    assert.equal(await criteria.getByRole('button', { name: '证据', exact: true, includeHidden: true }).count(), 0);
+    await page.locator('.matter-object-section .matter-evidence').filter({ hasText: '验收记录.md' }).click();
     assert.deepEqual(await page.evaluate(() => window.calls.at(-1)),
       { openEvidence: 'proof-review', task: { sessionId: 'run-1', planId: 'plan-1', followUpEpoch: 0 } });
     await page.locator('.matter-ledger-run [data-matter-run]').last().click();
@@ -190,7 +271,8 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await lightbox.waitFor({ state:'detached' });
     await page.locator('.matter-ledger-run .bot-task-cancel button').click();
     assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), { workspaceId:'desktop',sessionId:'run-0',reason:'user_cancelled' });
-    assert.equal(await page.locator('.matter-ledger-run [data-status="running"]').count(), 5);
+    assert.equal(await page.locator('.matter-ledger-run [data-status="running"]').count(), 4);
+    assert.equal(await page.locator('.matter-ledger-run [data-status="review"]').count(), 1);
     for (const width of [600, 360]) {
       await resize(width, 820);
       assert.ok(await page.locator('.matter-detail-scroll').evaluate(el => el.scrollWidth <= el.clientWidth));

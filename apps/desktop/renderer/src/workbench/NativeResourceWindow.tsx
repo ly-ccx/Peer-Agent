@@ -2,17 +2,21 @@ import { resourceEditRegistry } from './editing/resourceEditRegistry';
 import { ResourceFeedbackProvider } from './feedback/ResourceFeedbackContext';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ResourceWindowContext } from '@peer-agent/protocol';
-import { PeerIcon } from '../ui/icons';
+import { PeerIcon, type PeerIconName } from '../ui/icons';
 import { useConfirm } from '../app/components/ConfirmProvider';
+import { DocumentCopyButton } from './file-preview/DocumentCopyButton';
 import { NativeResourceDirectory, NativeResourceDocument } from './NativeResourceRead';
 import { NativeResourceComparison } from './NativeResourceComparison';
 import { NativeNavigationProvider, useNativeNavigation } from './NativeNavigation';
 import { NativeInteractiveResource } from './interactive/InteractiveResource';
 import { interactiveSessionRegistry } from './interactive/interactiveSessionRegistry';
+import { NativeResourceChromeProvider, useChromeSlot, useNativeWindowFrame } from './nativeResourceChrome';
 import './resource-workspace.css';
+import './document-reading.css';
 import './resource-native-window.css';
 
 export function NativeResourceWindow() {
+  useNativeWindowFrame(window.peerResource);
   const [context, setContext] = useState<ResourceWindowContext | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -36,13 +40,79 @@ export function NativeResourceWindow() {
     {failure ? <button type="button" className="ui-button" onClick={() => setRetry(value => value + 1)}>{isZh ? '重试' : 'Retry'}</button> : null}</main>;
 }
 
+function nativeResourceIcon(kind: ResourceWindowContext['resource']['kind']): PeerIconName {
+  if (kind === 'directory') return 'folder';
+  if (kind === 'interactive') return 'blocks';
+  return 'fileText';
+}
+
+function splitResourceTitle(path: string | null, fallback: string) {
+  if (!path) return { parent: null as string | null, name: fallback };
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  const name = parts.pop() || fallback;
+  return { parent: parts.length > 0 ? parts[parts.length - 1]! : null, name };
+}
+
+function ResourceTitle({ path, title, icon, isZh }: {
+  readonly path: string | null;
+  readonly title: string;
+  readonly icon: PeerIconName;
+  readonly isZh: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const identity = splitResourceTitle(path, title);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
+    const onPointer = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointer);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointer);
+    };
+  }, [open]);
+  const label = <>
+    <PeerIcon name={icon} size={14} />
+    {identity.parent ? <span className="resource-native-parent">{identity.parent} /</span> : null}
+    <h1 className="resource-native-title" title={path ?? title}>{identity.name}</h1>
+    {path ? <PeerIcon className={`resource-native-caret${open ? ' is-open' : ''}`} name="chevronDown" size={12} /> : null}
+  </>;
+  return <div className="resource-native-header-start" ref={root}>
+    {path ? <button type="button" className="resource-native-title-trigger" aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(value => !value)}>{label}</button>
+      : <div className="resource-native-title-trigger is-static">{label}</div>}
+    {open && path ? <div className="resource-native-path-popover" role="dialog" aria-label={isZh ? '本地文件路径' : 'Local file path'}>
+      <div className="resource-native-path-popover-head">
+        <span>{isZh ? '本地文件路径' : 'Local file path'}</span>
+        <DocumentCopyButton content={path} className="resource-native-path-copy" label={isZh ? '复制路径' : 'Copy path'} copiedLabel={isZh ? '已复制' : 'Copied'} failedLabel={isZh ? '复制失败' : 'Copy failed'} />
+      </div>
+      <code>{path}</code>
+    </div> : null}
+  </div>;
+}
+
 function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWindowContext; readonly isZh: boolean }) {
   const [failure, setFailure] = useState<string | null>(null), [returning, setReturning] = useState(false);
   const [discardingReading, setDiscardingReading] = useState(false);
+  const [hasActions, setHasActions] = useState(false);
   const confirm = useConfirm();
   const navigation = useNativeNavigation()!;
   const saving = useSyncExternalStore(navigation.subscribe, navigation.snapshot, navigation.snapshot);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const [centerEl, bindCenter] = useChromeSlot();
+  const [actionsEl, bindActions] = useChromeSlot();
+  const [noticesEl, bindNotices] = useChromeSlot();
+  useEffect(() => {
+    if (!actionsEl) return undefined;
+    const sync = () => setHasActions(actionsEl.childElementCount > 0);
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(actionsEl, { childList: true });
+    return () => observer.disconnect();
+  }, [actionsEl]);
   useLayoutEffect(() => { if (saving.abandoned) closeButton.current?.focus({ preventScroll: true }); }, [saving.abandoned]);
   const identity = { viewId: context.viewId, windowId: context.windowId, generation: context.generation };
   const flush = async () => {
@@ -65,6 +135,12 @@ function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWi
     catch { setFailure(isZh ? '暂时无法返回原会话，可重试。' : 'Unable to return to the source conversation. Retry.'); }
     finally { setReturning(false); }
   };
+  const closeWindow = async () => {
+    try {
+      if (!await flush()) { setFailure(isZh ? '输入或阅读位置尚未保存，当前窗口保留。' : 'Input or reading position is not saved. This window is preserved.'); return; }
+      await window.peerResource!.close(identity);
+    } catch { setFailure(isZh ? '暂时无法关闭，请使用窗口关闭按钮重试。' : 'Unable to close. Retry with the native window close button.'); }
+  };
   const discardReading = async () => {
     setDiscardingReading(true);
     try {
@@ -78,12 +154,17 @@ function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWi
   const title = context.resource.kind === 'interactive' ? context.title || (isZh ? '交互结果' : 'Interactive result') : path?.split(/[\\/]/).pop() || (isZh ? '只读视图' : 'Read-only view');
   return <main className="resource-native-shell">
     <header className="resource-native-header">
-      <PeerIcon name={context.resource.kind === 'directory' ? 'folder' : 'fileText'} size={16} />
-      <h1 title={path ?? title}>{title}</h1>
-      <span className="resource-source-label">{isZh ? '独立视图' : 'Separate view'}</span>
-      <button type="button" className="ui-button resource-native-icon" disabled={returning} aria-label={isZh ? '返回原会话' : 'Return to source conversation'} title={isZh ? '返回原会话' : 'Return to source conversation'} onClick={() => void returnToSource()}><PeerIcon name="back" size={16} /></button>
-      <button ref={closeButton} type="button" className="ui-button resource-native-icon" aria-label={isZh ? '关闭此窗口' : 'Close this window'} onClick={() => { void flush().then(saved => { if (saved) return window.peerResource!.close(identity); setFailure(isZh ? '输入或阅读位置尚未保存，当前窗口保留。' : 'Input or reading position is not saved. This window is preserved.'); }).catch(() => setFailure(isZh ? '暂时无法关闭，请使用窗口关闭按钮重试。' : 'Unable to close. Retry with the native window close button.')); }}><PeerIcon name="close" size={16} /></button>
+      <ResourceTitle path={path} title={title} icon={nativeResourceIcon(context.resource.kind)} isZh={isZh} />
+      <div className="resource-native-header-center" ref={bindCenter} />
+      <div className="resource-native-header-end">
+        <div className="resource-native-header-actions" ref={bindActions} />
+        {hasActions ? <span className="resource-native-divider" aria-hidden="true" /> : null}
+        <button type="button" className="resource-native-return-btn" disabled={returning} aria-label={isZh ? '返回原会话' : 'Return to source conversation'} title={isZh ? '返回原会话' : 'Return to source conversation'} onClick={() => void returnToSource()}>
+          <PeerIcon name="back" size={13} /><span>{isZh ? '返回会话' : 'Return'}</span>
+        </button>
+      </div>
     </header>
+    <div className="resource-native-notices" ref={bindNotices} />
     {failure ? <p className="resource-native-notice" role="alert">{failure}</p> : null}
     {!saving.persisted && !saving.abandoned ? <p className="resource-native-notice" role="status">
       {saving.error === 'owner_replaced'
@@ -93,6 +174,12 @@ function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWi
         ? <button type="button" className="ui-button is-compact" disabled={discardingReading} onClick={() => void discardReading()}>{isZh ? '放弃本地读位' : 'Discard local reading position'}</button>
         : <button type="button" className="ui-button is-compact" onClick={() => void navigation.retry()}>{isZh ? '重试保存' : 'Retry save'}</button>}
     </p> : null}
-    {path ? <p className="resource-native-path">{path}</p> : null}<div className="resource-native-content">{context.resource.kind === 'interactive' ? <NativeInteractiveResource context={context} isZh={isZh} /> : context.resource.kind === 'directory' ? <NativeResourceDirectory context={context} isZh={isZh} /> : context.resource.kind === 'comparison' ? <NativeResourceComparison context={context} isZh={isZh} /> : <NativeResourceDocument context={context} isZh={isZh} />}</div>
+    {saving.abandoned ? <p className="resource-native-notice" role="status">
+      <span>{isZh ? '已放弃未保存的阅读位置。' : 'The unsaved reading position was discarded.'}</span>
+      <button ref={closeButton} type="button" className="ui-button is-compact" aria-label={isZh ? '关闭此窗口' : 'Close this window'} onClick={() => { void closeWindow(); }}>{isZh ? '关闭窗口' : 'Close window'}</button>
+    </p> : null}
+    <NativeResourceChromeProvider center={centerEl} actions={actionsEl} notices={noticesEl}>
+      <div className="resource-native-content">{context.resource.kind === 'interactive' ? <NativeInteractiveResource context={context} isZh={isZh} /> : context.resource.kind === 'directory' ? <NativeResourceDirectory context={context} isZh={isZh} /> : context.resource.kind === 'comparison' ? <NativeResourceComparison context={context} isZh={isZh} /> : <NativeResourceDocument context={context} isZh={isZh} />}</div>
+    </NativeResourceChromeProvider>
   </main>;
 }

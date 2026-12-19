@@ -16,7 +16,7 @@ use crate::{
     quote_scope::{QuoteScope, diagnostic_id, visible_session},
     reply::{
         ComposeReplyInput, SessionStatusFact, StatusClaim, Surfacing, SurfacingEvent,
-        compose_reply, decide_surfacing, normalize_proactivity, resolve_user_anchors,
+        decide_surfacing, normalize_proactivity, resolve_user_anchors,
     },
     skill_packs::{
         ACTIVATE_SKILL_PACK_CAPABILITY, ACTIVATE_SKILL_PACK_TOOL, all_skill_pack_ids,
@@ -44,12 +44,14 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnExecutionState {
+    pub(crate) logical: Option<crate::runner::logical::LogicalTurn>,
     pub workspace_id: String,
     pub workspace_path: PathBuf,
     pub conversation_id: String,
     pub turn_id: String,
     pub kind: String,
     pub(crate) allow_quiet: bool,
+    pub(crate) autonomous_wake: bool,
     pub(crate) bus_parent: Option<String>,
     pub current_input_anchors: Vec<String>,
     pub current_input_id: String,
@@ -87,6 +89,7 @@ pub struct TurnExecutionState {
     pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
     pub(crate) matter_changes: Vec<Value>,
     pub(crate) pending_handoff: Option<(String, DelegationHandoff)>,
+    pub(crate) turn_action: crate::turn_action::TurnActionFacts,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +115,7 @@ pub struct ProjectCapabilityProvider {
     supervisor: Arc<SessionSupervisor>,
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
+    reply_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
@@ -147,6 +151,7 @@ impl ProjectCapabilityProvider {
             supervisor,
             coordination,
             verifier_model: None,
+            reply_model: None,
             state,
             memory_epoch: None,
             lease_epoch,
@@ -164,8 +169,13 @@ impl ProjectCapabilityProvider {
         self
     }
 
-    pub(crate) fn with_verifier_model(mut self, model: NativeModel) -> Self {
-        self.verifier_model = Some(model);
+    pub(crate) fn with_reply_model(mut self, model: NativeModel) -> Self {
+        self.reply_model = Some(model);
+        self
+    }
+
+    pub(crate) fn with_verifier_model(mut self, model: Option<NativeModel>) -> Self {
+        self.verifier_model = model;
         self
     }
 
@@ -208,7 +218,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "capabilityPreset": {
                             "type": "string",
                             "enum": ["read_only", "code_edit", "code_edit_and_shell", "web_research"],
-                            "description": "High-level capability intent preset (preferred over raw requiredCapabilities). `web_research` grants built-in read-only `local.web.search` and `local.web.fetch` even when readOnly=true; write/shell presets remain ignored when readOnly=true."
+                            "description": "Optional capability intent. Workers already have web tools and local diagnostics. Read-only workers cannot write files or run modifying commands."
                         },
                         "resourceTags": {"type":"array","maxItems":16,"items":{"type":"string"},"description":"Declared managed resources, e.g. cargo, gpu or port:3000."},
                         "requiredCapabilities": {
@@ -384,6 +394,8 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "properties": {
                         "sessionId": {"type": "string"},
                         "focus": {"type": "string", "maxLength": 500},
+                        "operationId":{"type":"string","minLength":1,"maxLength":128},
+                        "expectedVersion":{"type":"integer","minimum":1},
                         "force": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -811,7 +823,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "request_obligation_authorization",
                 "local.delegation.request_obligation_authorization",
-                "Request a user-confirmed authorization grant to retire/restore execution follow-up or close an unsettled claim.",
+                "Request host authorization to retire/restore execution follow-up or close an unsettled claim. Proven-dead legacy close_claim may be host-issued without a user card.",
                 json!({
                     "type": "object",
                     "required": ["items"],
@@ -967,19 +979,43 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             ));
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
-        manifests.extend(crate::matter::tools::manifests());
+        let bound = self
+            .state
+            .lock()
+            .is_ok_and(|state| state.logical.as_ref().is_some_and(|t| t.task.is_some()));
+        manifests.extend(crate::matter::tools::projected_manifests(bound));
+        manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
-        manifests.extend(crate::bot_bus::tools::manifests());
+        // host_lease_status already has a shared ADR 160 manifest.
+        manifests.extend(
+            crate::bot_bus::tools::manifests()
+                .into_iter()
+                .filter(|(name, _)| name != "host_lease_status"),
+        );
         manifests
     }
 
     fn prepare(
         &mut self,
         capability: &str,
-        args: Value,
+        mut args: Value,
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        if let Some(t) = &self
+            .state
+            .lock()
+            .map_err(|_| HostError("turn_state_unavailable"))?
+            .logical
+        {
+            t.check()
+                .map_err(|_| HostError("foreground_attempt_fenced"))?;
+            if let Some((id, _)) = &t.task
+                && !crate::matter::tools::bound_arguments(id, capability, &args)
+            {
+                return Err(HostError("MATTER_TARGET_FROZEN"));
+            }
+        }
         if crate::routine_tools::CAPABILITIES.contains(&capability) {
             return crate::routine_tools::RoutineEffect::prepare(
                 capability,
@@ -991,7 +1027,10 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 self.lease_epoch.clone(),
             );
         }
-        if !capability.starts_with("local.delegation.")
+        if let Some(tool) = crate::orchestration::services::tool_for(capability) {
+            tool.validate_orchestration(&args)
+                .map_err(|_| HostError("INVALID_INPUT"))?;
+        } else if !capability.starts_with("local.delegation.")
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
             && !capability.starts_with("local.continuity.")
@@ -1001,30 +1040,55 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         {
             return Err(HostError("tool_not_projected"));
         }
+        if capability == crate::matter::tools::CANCEL_CAPABILITY {
+            crate::matter::cancel_cleanup_flags(&args)
+                .map_err(|_| HostError("INVALID_ARGUMENTS"))?;
+        }
+        if capability == "local.matter.matter_read" {
+            crate::matter::normalize_matter_read_offsets(&mut args);
+        }
+        let search_root =
+            if capability == "local.bus.project_search" && args["scope"] != "conversations" {
+                Some(
+                    self.state
+                        .lock()
+                        .map_err(|_| HostError("TURN_UNAVAILABLE"))?
+                        .workspace_path
+                        .clone(),
+                )
+            } else {
+                None
+            };
         Ok(Box::new(PreparedProjectEffect {
+            search_root,
             capability: capability.to_owned(),
             args,
             data_home: self.data_home.clone(),
             supervisor: Arc::clone(&self.supervisor),
             coordination: Arc::clone(&self.coordination),
             verifier_model: self.verifier_model.clone(),
+            reply_model: self.reply_model.clone(),
             state: Arc::clone(&self.state),
             memory_epoch: self.memory_epoch,
             lease_epoch: self.lease_epoch.clone(),
+            admission: None,
         }))
     }
 }
 
 struct PreparedProjectEffect {
+    search_root: Option<PathBuf>,
     capability: String,
     args: Value,
     data_home: PathBuf,
     supervisor: Arc<SessionSupervisor>,
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
+    reply_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
+    admission: Option<peer_runtime::providers::EffectAdmission>,
 }
 
 impl PreparedEffect for PreparedProjectEffect {
@@ -1032,9 +1096,24 @@ impl PreparedEffect for PreparedProjectEffect {
         &self.args
     }
 
+    fn admission(&mut self, port: peer_runtime::providers::EffectAdmission) {
+        self.admission = Some(port);
+    }
+
+    fn destructive_review(&self) -> Option<&'static str> {
+        (self.capability == crate::matter::tools::CANCEL_CAPABILITY && self.args["force"] == true)
+            .then_some(crate::matter::tools::FORCE_CLEANUP_REVIEW)
+    }
+
+    fn requires_scoped_approval(&self) -> bool {
+        self.capability == crate::matter::tools::CANCEL_CAPABILITY
+    }
+
     fn requires_once_approval(&self) -> bool {
-        self.capability == "local.host.lease.request"
-            && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
+        self.capability == "local.bus.host_lease_request"
+            && self.args["ttl_ms"].as_u64().is_some_and(|ms| ms > 900_000)
+            || self.capability == "local.host.lease.request"
+                && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
     }
 
     fn output_kind(&self) -> ToolOutputKind {
@@ -1051,8 +1130,18 @@ impl PreparedEffect for PreparedProjectEffect {
         }
     }
 
+    fn read_scope(&self) -> Result<Option<&std::path::Path>, HostError> {
+        Ok(self.search_root.as_deref())
+    }
+
     fn permission(&self) -> ProviderPermission {
-        ProviderPermission::ProjectControl
+        if crate::orchestration::services::tool_for(&self.capability)
+            .is_some_and(|t| t.is_read_only())
+        {
+            ProviderPermission::Read
+        } else {
+            ProviderPermission::ProjectControl
+        }
     }
 
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
@@ -1065,6 +1154,30 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|s| s.logical.as_ref().is_none_or(|t| t.check().is_ok()))
+            {
+                return EffectOutcome::not_dispatched("foreground_attempt_fenced");
+            }
+            if self.destructive_review().is_some()
+                || matches!(
+                    self.capability.as_str(),
+                    "local.worktree.worktree_handoff_resolve"
+                        | "local.matter.matter_spec_write"
+                        | "local.bus.bus_broadcast"
+                        | "local.bus.host_lease_request"
+                        | "local.bus.host_lease_release"
+                )
+            {
+                let Some(gate) = &self.admission else {
+                    return EffectOutcome::not_dispatched("runtime_approval_unavailable");
+                };
+                if let Err(error) = gate.check().await {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+            }
             if cancel.is_cancelled() {
                 return EffectOutcome {
                     status: "cancelled",
@@ -1077,6 +1190,30 @@ impl PreparedEffect for PreparedProjectEffect {
                     not_dispatched: true,
                 };
             }
+            let files = if let Some(root) = &self.search_root {
+                let Some(port) = self.admission.clone() else {
+                    return EffectOutcome::not_dispatched("PERMISSION_DENIED");
+                };
+                let ws = match self.state.lock() {
+                    Ok(s) => s.workspace_id.clone(),
+                    Err(_) => return EffectOutcome::not_dispatched("TURN_UNAVAILABLE"),
+                };
+                match crate::orchestration::services::file_matches(
+                    &self.data_home,
+                    &ws,
+                    root,
+                    self.args["query"].as_str().unwrap_or_default(),
+                    port,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return EffectOutcome::failed(e.code),
+                }
+            } else {
+                Default::default()
+            };
             let lease_changed = self.capability.starts_with("local.matter.")
                 && self.lease_epoch.as_deref().is_some_and(|epoch| {
                     self.state.lock().map_or(true, |state| {
@@ -1087,6 +1224,34 @@ impl PreparedEffect for PreparedProjectEffect {
                 });
             let res = if lease_changed {
                 Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if let Some(tool) = crate::orchestration::services::tool_for(&self.capability) {
+                (|| -> Result<_, ProjectError> {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                    if state.conversation_id != call.conversation_id()
+                        || self.lease_epoch.as_deref().is_none_or(|epoch| {
+                            !self
+                                .coordination
+                                .holds_generation(&state.workspace_id, epoch)
+                        })
+                    {
+                        return Err(ProjectError::code("LEASE_REQUIRED"));
+                    }
+                    crate::orchestration::services::execute(
+                        &self.data_home,
+                        &self.supervisor,
+                        &mut state,
+                        tool,
+                        &self.args,
+                        files,
+                        self.lease_epoch
+                            .as_deref()
+                            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?,
+                    )
+                })()
+                .map_err(Into::into)
             } else if crate::bot_bus::tools::CAPABILITIES.contains(&self.capability.as_str()) {
                 (|| -> Result<_, ProjectError> {
                     let state = self
@@ -1116,6 +1281,8 @@ impl PreparedEffect for PreparedProjectEffect {
                     }))
             {
                 self.execute_memory(call.tool_call_id())
+            } else if self.capability == "local.delegation.post_reply" {
+                self.post_checked_reply(call.tool_call_id(), &cancel).await
             } else if self.capability == "local.delegation.verify_session" {
                 self.verify_session(&cancel).await
             } else if matches!(
@@ -1239,6 +1406,68 @@ impl PreparedProjectEffect {
         )
     }
 
+    async fn post_checked_reply(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value, CapFailure> {
+        use crate::reply::repair::{Pass, repair_once};
+        let commit = |pass: Pass<'_>| {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+            if !state.holds_lease
+                || state.reply_committed_id.is_some()
+                || self.lease_epoch.as_deref().is_some_and(|epoch| {
+                    !self
+                        .coordination
+                        .holds_generation(&state.workspace_id, epoch)
+                })
+            {
+                return Err(ProjectError::code("LEASE_REQUIRED").into());
+            }
+            commit_reply_pass(
+                &self.args,
+                &self.data_home,
+                &self.supervisor,
+                &mut state,
+                id,
+                ReplyOrigin::Structured,
+                pass,
+            )
+        };
+        let mut pending = None;
+        let initial = commit(Pass::Inspect(&mut pending));
+        let result = if let Some(input) = pending {
+            let scope = self
+                .state
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?
+                .workspace_id
+                .clone();
+            let repaired = repair_once(
+                &self.data_home,
+                &scope,
+                &input,
+                self.reply_model.as_ref(),
+                cancel,
+                std::time::Duration::from_secs(8),
+            )
+            .await;
+            // Rebuild facts and ownership from the host after releasing the lock across HTTP.
+            commit(Pass::Finish(repaired))
+        } else {
+            initial
+        };
+        if result.is_err()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.post_reply_rejected = true;
+        }
+        result
+    }
+
     async fn verify_session(&self, cancel: &CancellationToken) -> Result<Value, CapFailure> {
         let sid = self.args["sessionId"]
             .as_str()
@@ -1265,6 +1494,12 @@ impl PreparedProjectEffect {
             (state.workspace_id.clone(), plan)
         };
         let origin = &plan["delegationOrigin"];
+        let operation = self.args["operationId"].as_str().map(str::to_owned);
+        let version = self.args["expectedVersion"].as_i64();
+        let bound = origin["matterId"].is_string();
+        if bound && (operation.is_none() || version.is_none()) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED").into());
+        }
         let force = self.args["force"] == true || focus.is_some();
         // A session whose evidence the verifier cannot read needs no check until
         // one is forced; its recorded host errors stay visible (ADR 137 D2).
@@ -1274,9 +1509,7 @@ impl PreparedProjectEffect {
                 || origin["independentVerifier"] == "missing"
                 || origin["independentVerifier"].is_null()
                 || plan["verificationReport"]["passed"] == false);
-        if (force || missing_or_failed)
-            && let Some(model) = &self.verifier_model
-        {
+        if bound || ((force || missing_or_failed) && self.verifier_model.is_some()) {
             // Ordinary conversation execution is local-thread only. Keep it on a
             // blocking-pool thread while the provider effect stays Send.
             let epoch = self
@@ -1287,16 +1520,18 @@ impl PreparedProjectEffect {
             let runtime = tokio::runtime::Handle::current();
             let supervisor = Arc::clone(&self.supervisor);
             let focus = focus.map(str::to_owned);
-            let model = model.clone();
+            let model = self.verifier_model.clone();
             let child = cancel.child_token();
             let _cancel_on_drop = child.clone().drop_guard();
             return Ok(tokio::task::spawn_blocking(move || {
-                runtime.block_on(supervisor.reverify_session(
+                runtime.block_on(supervisor.verify_requested_session(
                     plan,
                     focus.as_deref(),
-                    &model,
+                    model.as_ref(),
                     &child,
                     || coordination.holds_generation(&workspace, &epoch),
+                    operation.as_deref(),
+                    version,
                 ))
             })
             .await
@@ -1464,6 +1699,26 @@ pub(crate) fn commit_composed_reply(
     state: &mut TurnExecutionState,
     tool_call_id: &str,
     origin: ReplyOrigin,
+) -> Result<Value, CapFailure> {
+    commit_reply_pass(
+        args,
+        data_home,
+        supervisor,
+        state,
+        tool_call_id,
+        origin,
+        crate::reply::repair::Pass::Host,
+    )
+}
+
+fn commit_reply_pass(
+    args: &Value,
+    data_home: &Path,
+    supervisor: &SessionSupervisor,
+    state: &mut TurnExecutionState,
+    tool_call_id: &str,
+    origin: ReplyOrigin,
+    pass: crate::reply::repair::Pass<'_>,
 ) -> Result<Value, CapFailure> {
     let natural = origin != ReplyOrigin::Structured;
     let fallback = origin == ReplyOrigin::FailureNotice;
@@ -1635,7 +1890,13 @@ pub(crate) fn commit_composed_reply(
             }
         }
     }
-    let reports: Vec<_> = sources
+    let mut fact_ids = sources.clone();
+    for (anchor, id) in &unreported_anchor_sessions {
+        if reply_to.contains(anchor) && project_session_ids.contains(id) && !fact_ids.contains(id) {
+            fact_ids.push(id.clone())
+        }
+    }
+    let reports: Vec<_> = fact_ids
         .iter()
         .map(|sid| {
             state
@@ -1651,7 +1912,7 @@ pub(crate) fn commit_composed_reply(
                 .or_else(|| supervisor.read_report(&state.workspace_id, sid).ok())
         })
         .collect();
-    let session_facts: Vec<SessionStatusFact> = sources
+    let session_facts: Vec<SessionStatusFact> = fact_ids
         .iter()
         .zip(&reports)
         .filter_map(|(sid, rep)| {
@@ -1670,16 +1931,22 @@ pub(crate) fn commit_composed_reply(
             })
         })
         .collect();
-    if session_facts
-        .iter()
-        .any(|fact| fact.status == "result_ready" && fact.verdict_outcome.is_none())
+    if !matches!(pass, crate::reply::repair::Pass::Finish(_))
+        && session_facts
+            .iter()
+            .any(|fact| fact.status == "result_ready" && fact.verdict_outcome.is_none())
     {
         return Err(ProjectError::code("session_state_changed").into());
     }
     let explicit_claim_ids: HashSet<String> =
         status_claims.iter().map(|c| c.session_id.clone()).collect();
     for fact in &session_facts {
-        if !explicit_claim_ids.contains(&fact.session_id) {
+        if (natural
+            || args.get("statusClaims").is_none()
+            || matches!(pass, crate::reply::repair::Pass::Host))
+            && sources.contains(&fact.session_id)
+            && !explicit_claim_ids.contains(&fact.session_id)
+        {
             status_claims.push(StatusClaim {
                 session_id: fact.session_id.clone(),
                 status: fact.status.clone(),
@@ -1785,26 +2052,29 @@ pub(crate) fn commit_composed_reply(
     ev_refs.truncate(20);
 
     let reply_id = format!("reply-{tool_call_id}");
-    let composed = compose_reply(ComposeReplyInput {
-        message_id: reply_id.clone(),
-        turn_id: Some(state.turn_id.clone()),
-        kind: state.kind.clone(),
-        text: text.to_owned(),
-        reply_to,
-        sources: sources.clone(),
-        status_claims,
-        proactive,
-        question,
-        valid_user_message_ids: state.valid_user_message_ids.clone(),
-        project_session_ids,
-        session_facts,
-        memory_used: state.memory_used.clone(),
-        memory_learned: state.memory_learned.clone(),
-        evidence_refs: ev_refs,
-        surfacing,
-        prior_report_fact_keys: state.prior_report_fact_keys.clone(),
-        unreported_anchor_sessions,
-    })?;
+    let composed = crate::reply::repair::compose(
+        ComposeReplyInput {
+            message_id: reply_id.clone(),
+            turn_id: Some(state.turn_id.clone()),
+            kind: state.kind.clone(),
+            text: text.to_owned(),
+            reply_to,
+            sources: sources.clone(),
+            status_claims,
+            proactive,
+            question,
+            valid_user_message_ids: state.valid_user_message_ids.clone(),
+            project_session_ids,
+            session_facts,
+            memory_used: state.memory_used.clone(),
+            memory_learned: state.memory_learned.clone(),
+            evidence_refs: ev_refs,
+            surfacing,
+            prior_report_fact_keys: state.prior_report_fact_keys.clone(),
+            unreported_anchor_sessions,
+        },
+        pass,
+    )?;
 
     if composed.suppressed_duplicate {
         state.reply_committed_id = Some("suppressed".into());
@@ -1829,6 +2099,7 @@ pub(crate) fn commit_composed_reply(
 
     let at = crate::now_iso();
     let mut msg = composed.message;
+    let fallback = fallback || msg["fallback"] == true;
     msg["createdAt"] = json!(at);
     if !fallback {
         capture_explicit_requests(data_home, state);
@@ -1878,12 +2149,17 @@ pub(crate) fn commit_composed_reply(
     if fallback {
         msg["meta"]["fallback"] = json!(true);
     }
+    crate::turn_action::stamp_reply(&mut msg, &state.turn_action);
+    if msg["fallback"] == true {
+        crate::reply::repair::append_confirmed_actions(&mut msg);
+    }
 
     if surfacing == Surfacing::Digest {
+        let committed = msg["content"].as_str().unwrap_or_default().to_owned();
         DigestQueue::new(data_home).hold(
             &state.workspace_id,
             Some(&reply_id),
-            text,
+            &committed,
             Some(msg),
             Some(&at),
         )?;
@@ -1901,12 +2177,17 @@ pub(crate) fn commit_composed_reply(
         }));
     }
 
-    ConversationStore::new(data_home)
-        .append_message_idempotent(&state.conversation_id, &msg, &at, None)
-        .map_err(ProjectError::from)?;
+    let reply_id = if let Some(t) = &state.logical {
+        t.seal(&msg)?
+    } else {
+        ConversationStore::new(data_home)
+            .append_message_idempotent(&state.conversation_id, &msg, &at, None)
+            .map_err(ProjectError::from)?;
+        reply_id
+    };
 
     // Policy auto-acceptance for any cited `result_ready` sessions after reply is durably posted.
-    for (sid, revision) in &ready_sessions {
+    for (sid, revision) in ready_sessions.iter().filter(|_| msg["fallback"] != true) {
         // The durable reply is also the recovery receipt if settlement fails.
         if let Err(error) = supervisor.settle_reported_revision(
             &state.workspace_id,
@@ -1928,9 +2209,36 @@ pub(crate) fn commit_composed_reply(
     Ok(json!({
         "ok": true,
         "messageId": reply_id,
+        "committedContent": if natural {msg["content"].clone()}else{Value::Null},
         "surfacing": surfacing.as_str(),
         "control": { "terminal": true, "reason": "project_agent_reply" }
     }))
+}
+
+fn search_messages(
+    data_home: &Path,
+    state: &TurnExecutionState,
+    conversation: &str,
+) -> Result<Vec<Value>, CapFailure> {
+    if let Some(turn) = &state.logical {
+        if conversation != turn.logical {
+            return Err(ProjectError::code("working_context_unavailable").into());
+        }
+        let mut rows = turn.search_history()?;
+        // The current admitted input can precede the segment writer. Never
+        // include later queued inputs that this execution hasn't seen.
+        if let Some(text) = state.memory_inputs.get(&turn.input_ref)
+            && !rows.iter().any(|row| row["id"] == turn.input_ref)
+        {
+            rows.push(
+                json!({"id":turn.input_ref,"kind":"user_input","role":"user","content":text}),
+            );
+        }
+        Ok(rows)
+    } else {
+        crate::read_full_conversation_messages(&ConversationStore::new(data_home), conversation)
+            .map_err(|e| ProjectError::from(e).into())
+    }
 }
 
 fn execute_search_conversation(
@@ -1950,12 +2258,7 @@ fn execute_search_conversation(
             .map(str::to_owned)
             .collect()
     });
-    let messages = crate::read_full_conversation_messages(
-        &ConversationStore::new(data_home),
-        &state.conversation_id,
-    )
-    .map_err(ProjectError::from)?;
-
+    let messages = search_messages(data_home, state, &state.conversation_id)?;
     let mut docs = Vec::new();
     let mut row_by_id: std::collections::HashMap<String, (&str, Value)> =
         std::collections::HashMap::new();
@@ -2333,7 +2636,8 @@ fn spawn_from_args(
             ProjectError::new("invalid_input", format!("invalid successCriteria: {err}"))
         })?
     };
-    let anchor_text = supervisor.anchor_text_for_ids(&state.conversation_id, &anchors);
+    let anchor_text =
+        supervisor.anchor_text_for_ids(&state.workspace_id, &state.conversation_id, &anchors);
     let user_requested_manual = crate::acceptance::anchor_requests_review(&anchor_text);
     for c in &mut criteria {
         // Model-generated criteria must not invent human-blocking `manual` gates unless
@@ -2424,16 +2728,8 @@ fn spawn_from_args(
                     .filter_map(Value::as_str)
                     .filter(|cap| {
                         !read_only
-                            || !matches!(
-                                cap.trim().to_ascii_lowercase().as_str(),
-                                "local.file.write"
-                                    | "local.file.edit"
-                                    | "write_file"
-                                    | "edit_file"
-                                    | "local.shell.exec"
-                                    | "local.shell.stop"
-                                    | "run_command"
-                            )
+                            || !crate::verifier::expand_requested_capabilities(cap)
+                                .contains(&"local.file.write")
                     })
                     .map(str::to_owned)
                     .collect()
@@ -2694,9 +2990,7 @@ fn execute_continuity_capability(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-            let messages =
-                crate::read_full_conversation_messages(&ConversationStore::new(data_home), conv_id)
-                    .map_err(ProjectError::from)?;
+            let messages = search_messages(data_home, state, conv_id)?;
             let mut matches = Vec::new();
             let mut seen_before = before.is_none();
             for m in messages.iter().rev() {
@@ -2869,6 +3163,8 @@ fn execute_send_agent_message(
                 "id": msg_id,
                 "role": "user",
                 "kind": "agent_message",
+                "senderRole": "parent_bot",
+                "senderKind": "parent_steer",
                 "content": text,
                 "agentMessage": msg,
                 "createdAt": at,
@@ -2890,7 +3186,7 @@ fn execute_send_agent_message(
             "accepted" | "cancelled" | "failed" | "superseded"
         )
     {
-        let _ = supervisor.message_session(
+        let _ = supervisor.message_session_as_parent(
             &state.workspace_id,
             sid,
             text,
@@ -3057,8 +3353,13 @@ fn execute_coordinate_work(
             } else {
                 "amend"
             };
-            let updated =
-                supervisor.message_session(&state.workspace_id, sid, text, intent, true)?;
+            let updated = supervisor.message_session_as_parent(
+                &state.workspace_id,
+                sid,
+                text,
+                intent,
+                true,
+            )?;
             extra_session = json!(updated);
         }
         "handoff" => {
@@ -3141,6 +3442,70 @@ fn project_isolation_receipt(out: &mut Value, plan: &Value) {
     }
 }
 
+fn matter_tool_failure(capability: &str, error: crate::matter::MatterError) -> CapFailure {
+    let collaboration = matches!(
+        capability,
+        "local.matter.matter_dispatch"
+            | "local.matter.matter_read"
+            | "local.matter.matter_post"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve"
+            | "local.matter.handoff_run"
+            | crate::matter::tools::CANCEL_CAPABILITY
+    );
+    let code = match error {
+        crate::matter::MatterError::RuntimeRejected(error) => {
+            let admission = serde_json::from_str::<Value>(&error.detail).ok();
+            return CapFailure {
+                err: error,
+                extra: admission.map(|value| json!({"runtimeAdmission":value})),
+            };
+        }
+        crate::matter::MatterError::ClosingBlocked(blockers) => {
+            return ProjectError::new(
+                "MATTER_CLOSING_BLOCKED",
+                json!({"closingBlockers":blockers}).to_string(),
+            )
+            .into();
+        }
+        crate::matter::MatterError::ArtifactTooLarge {
+            field,
+            bytes,
+            limit,
+        } => {
+            return CapFailure {
+                err: ProjectError::new(
+                    "matter_artifact_too_large",
+                    format!("{field} is {bytes} bytes; limit is {limit}"),
+                ),
+                extra: Some(json!({
+                    "recoverable": true,
+                    "field": field,
+                    "bytes": bytes,
+                    "limit": limit,
+                })),
+            };
+        }
+        crate::matter::MatterError::Rejected(code) => code,
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::RevisionConflict { .. },
+        ) => "REVISION_CONFLICT",
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::OperationConflict,
+        ) if collaboration => "OPERATION_CONFLICT",
+        _ => "MATTER_UNAVAILABLE",
+    };
+    let failure = ProjectError::code(code);
+    if collaboration {
+        CapFailure {
+            err: failure,
+            extra: Some(json!({"recoverable": true, "code": code})),
+        }
+    } else {
+        failure.into()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_project_capability(
     capability: &str,
@@ -3174,7 +3539,6 @@ fn execute_project_capability(
         && let Some(session) = args["sessionId"].as_str()
         && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
         && plan["delegationOrigin"]["matterBriefRevision"].is_number()
-        && plan["delegationOrigin"]["matterThreadConversationId"] != state.conversation_id
     {
         check_quote_scope(&state, supervisor, session)?;
         return Err(ProjectError::code("out_of_scope").into());
@@ -3188,30 +3552,7 @@ fn execute_project_capability(
             }
             crate::matter::MatterService::new(data_home)
                 .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
-                .map_err(|error| {
-                    let code = match error {
-                        crate::matter::MatterError::RuntimeRejected(error) => {
-                            let admission = serde_json::from_str::<Value>(&error.detail).ok();
-                            return CapFailure {
-                                err: error,
-                                extra: admission.map(|value| json!({"runtimeAdmission":value})),
-                            };
-                        }
-                        crate::matter::MatterError::ClosingBlocked(blockers) => {
-                            return ProjectError::new(
-                                "MATTER_CLOSING_BLOCKED",
-                                json!({"closingBlockers":blockers}).to_string(),
-                            )
-                            .into();
-                        }
-                        crate::matter::MatterError::Rejected(code) => code,
-                        crate::matter::MatterError::Store(
-                            peer_store::matter::MatterStoreError::RevisionConflict { .. },
-                        ) => "REVISION_CONFLICT",
-                        _ => "MATTER_UNAVAILABLE",
-                    };
-                    ProjectError::code(code).into()
-                })
+                .map_err(|error| matter_tool_failure(cap, error))
         }
         "local.delegation.spawn_session" => {
             if state.matter.target.is_some() {
@@ -3315,10 +3656,9 @@ fn execute_project_capability(
                 let plan =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
                 let origin = &plan["delegationOrigin"];
-                if origin["matterThreadConversationId"]
-                    .as_str()
-                    .or_else(|| origin["parentConversationId"].as_str())
-                    != Some(state.conversation_id.as_str())
+                if !origin["matterId"].is_null()
+                    || origin["parentConversationId"].as_str()
+                        != Some(state.conversation_id.as_str())
                 {
                     return Err(ProjectError::code("out_of_scope").into());
                 }
@@ -3361,14 +3701,32 @@ fn execute_project_capability(
                 };
                 let ev_total = report.evidence_refs.len();
                 let ev_refs: Vec<&String> = report.evidence_refs.iter().take(12).collect();
-                let worker_out: String = if report.worker_output.chars().count() > 3800 {
-                    let head: String = report.worker_output.chars().take(3800).collect();
-                    format!(
-                        "{head}\n…[truncated; total {} chars]",
-                        report.worker_output.chars().count()
+                let report_detail = args["detail"].as_str() == Some("report");
+                let (worker_out, output_page) = if report_detail {
+                    let offset = args["offset"].as_u64().unwrap_or(0);
+                    let max_chars = args["maxChars"].as_u64().unwrap_or(8_000);
+                    let (text, total, truncated) =
+                        crate::matter::page_report(&report.worker_output, offset, max_chars);
+                    (
+                        text,
+                        Some(json!({
+                            "offset": offset,
+                            "maxChars": max_chars.clamp(1, 32_000),
+                            "totalChars": total,
+                            "truncated": truncated,
+                        })),
+                    )
+                } else if report.worker_output.chars().count() > 3_800 {
+                    let head: String = report.worker_output.chars().take(3_800).collect();
+                    let path = report.report_path.as_deref().unwrap_or("report.md");
+                    (
+                        format!(
+                            "{head}\n…[preview only, not the complete worker output. Read `{path}` with get_session detail=report, offset, and maxChars.]"
+                        ),
+                        None,
                     )
                 } else {
-                    report.worker_output.clone()
+                    (report.worker_output.clone(), None)
                 };
                 let mut compact_report = json!({
                     "taskBrief": brief_preview,
@@ -3377,7 +3735,14 @@ fn execute_project_capability(
                     "verdictOutcome": report.verdict_outcome,
                     "independentVerifier": report.independent_verifier,
                     "workerOutput": worker_out,
+                    "reportPath": report.report_path,
+                    "reportBytes": report.report_bytes,
+                    "diffPath": report.diff_path,
+                    "diffSummary": report.diff_summary,
                 });
+                if let Some(page) = output_page {
+                    compact_report["outputPage"] = page;
+                }
                 if let Ok(plan) =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)
                 {
@@ -4113,7 +4478,7 @@ mod isolation_tool_tests {
         let state = Mutex::new(TurnExecutionState {
             workspace_id: entry.workspace_id,
             workspace_path: workspace.path().to_owned(),
-            conversation_id: profile.agent_conversation_id.unwrap(),
+            conversation_id: host.logical_main(&profile).unwrap(),
             kind: "user".into(),
             current_input_anchors: vec!["anchor".into()],
             valid_user_message_ids: HashSet::from(["anchor".into()]),
@@ -4163,10 +4528,10 @@ mod isolation_tool_tests {
             .unwrap_or_else(|failure| panic!("{}", failure.err.code))
         };
         let blocked = call(json!({
-            "title":"Test auto", "brief":"Work on Repo-B from origin/not-authorized",
-            "kind":"code", "readOnly":false, "successCriteria":[{"kind":"model_review","description":"Check the outcome"}],
+            "title":"Test worktree", "brief":"Work on Repo-B from origin/not-authorized",
+            "kind":"code", "readOnly":false, "isolation":"worktree", "successCriteria":[{"kind":"model_review","description":"Check the outcome"}],
         }));
-        assert_eq!(blocked["requestedIsolation"], "auto");
+        assert_eq!(blocked["requestedIsolation"], "worktree");
         assert_eq!(blocked["status"], "blocked");
         assert!(
             blocked

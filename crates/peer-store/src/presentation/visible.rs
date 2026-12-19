@@ -5,7 +5,6 @@ use peer_protocol::{
     project_json_selected_reader,
 };
 use std::{
-    fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
@@ -60,8 +59,11 @@ impl DisplaySource {
         Ok(())
     }
 
-    fn open(&self, max: u64) -> Result<Option<(File, files::FileIdentity)>, StoreError> {
-        let read = files::open(&self.path, max)?;
+    fn open(
+        &self,
+        max: u64,
+    ) -> Result<Option<(crate::segments::Reader, files::FileIdentity)>, StoreError> {
+        let read = files::open_logical(&self.path, max)?;
         if read.as_ref().map(|(_, version)| version) != self.version.as_ref() {
             return Err(StoreError::VersionChanged);
         }
@@ -142,7 +144,7 @@ fn read_patch(
     Ok(Some(result.value))
 }
 fn line_end(
-    reader: &mut BufReader<File>,
+    reader: &mut BufReader<crate::segments::Reader>,
     end: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<(u64, u64, bool)>, StoreError> {
@@ -186,7 +188,7 @@ fn line_end(
     }
 }
 fn row(
-    reader: &mut BufReader<File>,
+    reader: &mut BufReader<crate::segments::Reader>,
     start: u64,
     length: u64,
     fields: &[&str],

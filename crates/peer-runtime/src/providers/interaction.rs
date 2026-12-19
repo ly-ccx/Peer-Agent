@@ -166,6 +166,7 @@ pub(crate) type ParentNoticeHandler = Arc<
 pub(crate) struct ParentInputProvider {
     pub notice: Option<ParentNoticeHandler>,
     pub worker_conversation: String,
+    pub matter_id: Option<String>,
 }
 
 fn parent_manifest(notice: bool) -> (String, Value) {
@@ -203,7 +204,7 @@ fn parent_manifest(notice: bool) -> (String, Value) {
             "Ask the parent project Agent an in-scope question. A successful request stops this episode until the parent answers.",
             json!(["question"]),
             json!({
-                "question":{"type":"string","minLength":1,"maxLength":1000},
+                "question":{"type":"string","minLength":1,"maxLength":262144},
                 "kind":{"type":"string","enum":["clarification","decision","blocker"]},
                 "context":{"type":"string","maxLength":2000},
                 "blockingImpact":{"type":"string","maxLength":300}
@@ -222,6 +223,33 @@ fn parent_manifest(notice: bool) -> (String, Value) {
             "inputSchema": {"type":"object","properties":properties,"required":required,"additionalProperties":false}
         }),
     )
+}
+
+fn spill_parent_question(
+    home: &std::path::Path,
+    matter_id: &str,
+    input: &mut peer_protocol::ParentQuestionPayload,
+) -> Result<(), HostError> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(input.question.as_bytes());
+    let mut attachment_id = String::with_capacity(32);
+    for byte in hasher.finalize().iter().take(16) {
+        attachment_id.push_str(&format!("{byte:02x}"));
+    }
+    let written = peer_store::MatterFiles::new(home)
+        .write_context_file(matter_id, &attachment_id, &input.question)
+        .map_err(|error| match error {
+            peer_store::MatterFileError::Secret(_) => {
+                HostError(crate::parent_coordination::SENSITIVE)
+            }
+            peer_store::MatterFileError::TooLarge { .. } => HostError("matter_artifact_too_large"),
+            _ => HostError("matter_artifact_rejected"),
+        })?;
+    let head: String = input.question.chars().take(500).collect();
+    input.context_path = Some(written.relative_path.clone());
+    input.question = format!("{head}\n\nFull question: {}", written.relative_path);
+    Ok(())
 }
 
 impl CapabilityProvider for ParentInputProvider {
@@ -245,7 +273,16 @@ impl CapabilityProvider for ParentInputProvider {
         };
         let (args, notice, refs) = match capability {
             PARENT_QUESTION_CAPABILITY => {
-                let input = validate_parent_question(args).map_err(HostError)?;
+                let question_bytes = args["question"].as_str().map(str::len).unwrap_or(0);
+                if question_bytes > peer_store::MAX_MATTER_ARTIFACT_BYTES as usize {
+                    return Err(HostError("matter_artifact_too_large"));
+                }
+                let mut input = validate_parent_question(args).map_err(HostError)?;
+                if let Some(matter_id) = self.matter_id.as_deref()
+                    && input.question.chars().count() > 1_000
+                {
+                    spill_parent_question(home, matter_id, &mut input)?;
+                }
                 let args = json!(input);
                 (args, None, input.artifact_refs)
             }

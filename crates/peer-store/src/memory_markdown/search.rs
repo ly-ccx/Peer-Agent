@@ -37,6 +37,7 @@ fn topic_id(bytes: &[u8]) -> Option<String> {
 }
 
 impl MemoryMarkdown<'_> {
+    #[cfg(unix)]
     fn topic_directory(&self, name: &str) -> &crate::platform::MemoryDirectory {
         if name == "MEMORY.md" {
             &self.directory

@@ -121,7 +121,7 @@ impl GoalStore {
         }
         let index = self.directory.join("index.jsonl");
         let index_before = files::identity(&index)?;
-        let rows = crate::durable_jsonl::read(&index, cancel)?;
+        let rows = super::conversation_rows(&index, cancel, conversation, plan_id)?;
         let mut ids = HashSet::new();
         let mut source_bytes = 0_u64;
         let mut revisions = Vec::new();

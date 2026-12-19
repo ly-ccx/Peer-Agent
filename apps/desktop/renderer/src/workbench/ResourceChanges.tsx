@@ -19,10 +19,9 @@ function TaskComparison({ workspaceId, active, isZh }: { readonly workspaceId: s
   const latest = useRef(selection); latest.current = selection;
   const source = useResourceRead(`${workspaceId}:${sessionId}`, async () => {
     const result = await clientApi.projectAgentGetSession({ sessionId, detail: 'report' });
-    const detail = result.session as { report?: { planId?: string } } | undefined;
-    if (!result.ok || !detail?.report?.planId) return null;
-    const plan = await clientApi.goalPlansGet({ planId: detail.report.planId });
-    return taskComparisonBinding(detail, plan, workspaceId, sessionId);
+    const detail = result.session as { report?: { planId?: string }; taskPlan?: unknown } | undefined;
+    if (!result.ok || !detail?.report?.planId || !detail.taskPlan) return null;
+    return taskComparisonBinding(detail, detail.taskPlan, workspaceId, sessionId);
   }, active && !!sessionId && selectedExists);
   const refreshSources = async () => {
     if (!await sessions.reload() || latest.current !== selection || !active || !sessionId) return;

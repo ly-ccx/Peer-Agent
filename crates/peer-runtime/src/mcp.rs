@@ -111,6 +111,9 @@ impl McpState {
     pub(crate) fn prepare_result(&self, raw: Value, config: &Value) -> Result<Value, &'static str> {
         result::prepare_result(raw, config, &self.transport_secrets.lock().unwrap())
     }
+    pub(crate) fn redact_value(&self, raw: Value, config: &Value) -> Value {
+        result::redact_value(raw, config, &self.transport_secrets.lock().unwrap())
+    }
     fn begin(&self, v: &Value) {
         if v["method"] == "initialize" {
             self.inner.lock().unwrap().initialize_id = v["id"].clone();
@@ -122,6 +125,10 @@ impl McpState {
             s.id = v["id"].clone();
             s.result = None;
             self.sent.store(false, Ordering::Release);
+        } else if !v["id"].is_null() && v.get("method").and_then(Value::as_str).is_some() {
+            let mut s = self.inner.lock().unwrap();
+            s.bytes = 0;
+            s.frames = 0;
         }
     }
     fn incoming(
@@ -213,6 +220,148 @@ impl McpPeer {
             .take()
             .ok_or("mcp_result_missing")
     }
+
+    pub fn server_info(&self) -> Option<Value> {
+        let info = self.peer.peer_info()?;
+        let server = info.server_info.as_ref()?;
+        let name = server.name.trim();
+        let title = server.title.as_deref().map(str::trim).unwrap_or("");
+        let version = server.version.trim();
+        if name.is_empty() && title.is_empty() && version.is_empty() {
+            return None;
+        }
+        let mut out = serde_json::Map::new();
+        if !name.is_empty() {
+            out.insert("name".into(), json!(name));
+        }
+        if !title.is_empty() {
+            out.insert("title".into(), json!(title));
+        }
+        if !version.is_empty() {
+            out.insert("version".into(), json!(version));
+        }
+        Some(Value::Object(out))
+    }
+
+    pub async fn list_tools(&self, cancel: &CancellationToken) -> Result<Vec<Value>, String> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(self.state.error().unwrap_or("mcp_connection_closed").into());
+        }
+        let timeout = Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap());
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("CANCELLED".into()),
+            r = tokio::time::timeout(timeout, self.peer.list_all_tools()) => {
+                r.map_err(|_| "mcp_timeout".to_owned())?
+            }
+        };
+        let tools = res.map_err(|e| match e {
+            rmcp::service::ServiceError::McpError(err) => err.message.to_string(),
+            _ => self.state.error().unwrap_or("mcp_rpc_failed").into(),
+        })?;
+        Ok(tools
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect())
+    }
+
+    pub async fn list_resources(&self, cancel: &CancellationToken) -> Result<Vec<Value>, String> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(self.state.error().unwrap_or("mcp_connection_closed").into());
+        }
+        let timeout = Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap());
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("CANCELLED".into()),
+            r = tokio::time::timeout(timeout, self.peer.list_all_resources()) => {
+                r.map_err(|_| "mcp_timeout".to_owned())?
+            }
+        };
+        let resources = res.map_err(|e| match e {
+            rmcp::service::ServiceError::McpError(err) => err.message.to_string(),
+            _ => self.state.error().unwrap_or("mcp_rpc_failed").into(),
+        })?;
+        Ok(resources
+            .into_iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect())
+    }
+
+    pub async fn list_prompts(&self, cancel: &CancellationToken) -> Result<Vec<Value>, String> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(self.state.error().unwrap_or("mcp_connection_closed").into());
+        }
+        let timeout = Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap());
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("CANCELLED".into()),
+            r = tokio::time::timeout(timeout, self.peer.list_all_prompts()) => {
+                r.map_err(|_| "mcp_timeout".to_owned())?
+            }
+        };
+        let prompts = res.map_err(|e| match e {
+            rmcp::service::ServiceError::McpError(err) => err.message.to_string(),
+            _ => self.state.error().unwrap_or("mcp_rpc_failed").into(),
+        })?;
+        Ok(prompts
+            .into_iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect())
+    }
+
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(self.state.error().unwrap_or("mcp_connection_closed").into());
+        }
+        let timeout = Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap());
+        let params = rmcp::model::ReadResourceRequestParams::new(uri.to_owned());
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("CANCELLED".into()),
+            r = tokio::time::timeout(timeout, self.peer.read_resource(params)) => {
+                r.map_err(|_| "mcp_timeout".to_owned())?
+            }
+        };
+        let body = res.map_err(|e| match e {
+            rmcp::service::ServiceError::McpError(err) => err.message.to_string(),
+            _ => self.state.error().unwrap_or("mcp_rpc_failed").into(),
+        })?;
+        serde_json::to_value(body).map_err(|_| "mcp_result_invalid".to_owned())
+    }
+
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        args: Option<serde_json::Map<String, Value>>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(self.state.error().unwrap_or("mcp_connection_closed").into());
+        }
+        let timeout = Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap());
+        let mut params = rmcp::model::GetPromptRequestParams::new(name.to_owned());
+        if let Some(map) = args
+            && !map.is_empty()
+        {
+            params = params.with_arguments(map);
+        }
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("CANCELLED".into()),
+            r = tokio::time::timeout(timeout, self.peer.get_prompt(params)) => {
+                r.map_err(|_| "mcp_timeout".to_owned())?
+            }
+        };
+        let body = res.map_err(|e| match e {
+            rmcp::service::ServiceError::McpError(err) => err.message.to_string(),
+            _ => self.state.error().unwrap_or("mcp_rpc_failed").into(),
+        })?;
+        serde_json::to_value(body).map_err(|_| "mcp_result_invalid".to_owned())
+    }
 }
 pub(crate) struct Connection {
     service: RunningService<RoleClient, ClientConfig>,
@@ -288,6 +437,64 @@ impl Connection {
             }
         }
     }
+    /// Open a short-lived bounded MCP connection for management/inspection RPCs
+    /// (test_connection, refresh_manifest, read_resource, get_prompt). Never
+    /// dispatches `tools/call` and cleans up child process trees on close/error.
+    pub async fn open_inspect(
+        config: &Value,
+        owned: &CancellationToken,
+    ) -> Result<(McpPeer, Self), &'static str> {
+        let stop = owned.child_token();
+        let state = McpState::new();
+        let (transport, worker, child, stderr) =
+            transport::open(config, stop.clone(), state.clone()).await?;
+        let info: ClientConfig = serde_json::from_value(json!({
+            "protocolVersion": LIMITS["protocolVersion"],
+            "capabilities": {},
+            "clientInfo": LIMITS["clientInfo"],
+        }))
+        .map_err(|_| "mcp_config_invalid")?;
+        let connected = tokio::select! {
+            biased;
+            _ = owned.cancelled() => Err("CANCELLED"),
+            result = tokio::time::timeout(
+                Duration::from_millis(LIMITS["timeoutMs"].as_u64().unwrap()),
+                info.serve(transport),
+            ) => result
+                .map_err(|_| "mcp_initialize_timeout")
+                .and_then(|v| v.map_err(|_| state.error().unwrap_or("mcp_initialize_failed"))),
+        };
+        match connected {
+            Ok(service) => {
+                let peer = McpPeer {
+                    peer: service.peer().clone(),
+                    state,
+                };
+                Ok((
+                    peer,
+                    Self {
+                        service,
+                        worker,
+                        child,
+                        stderr,
+                        cancel: stop,
+                    },
+                ))
+            }
+            Err(error) => {
+                stop.cancel();
+                let parts = FailedConnection {
+                    worker,
+                    child,
+                    stderr,
+                    cancel: stop,
+                };
+                let _ = parts.cleanup().await;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn close(mut self) -> Result<(), ()> {
         self.cancel.cancel();
         let service = self
@@ -352,6 +559,9 @@ impl FailedConnection {
     }
 }
 mod result;
+pub(crate) fn result_redact(value: Value, config: &Value) -> Value {
+    result::redact_value(value, config, &[])
+}
 
 #[cfg(test)]
 mod protection_tests {

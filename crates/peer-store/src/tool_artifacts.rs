@@ -109,6 +109,7 @@ pub struct ToolArtifactWindow {
     pub complete: bool,
 }
 pub struct ToolArtifactStore {
+    private: Option<String>,
     home: PathBuf,
 }
 fn check(cancel: &impl Fn() -> bool) -> Result<(), Error> {
@@ -122,6 +123,13 @@ impl ToolArtifactStore {
     pub fn new(home: impl AsRef<Path>) -> Self {
         Self {
             home: home.as_ref().into(),
+            private: None,
+        }
+    }
+    pub(crate) fn private(home: &Path, id: String) -> Self {
+        Self {
+            home: home.into(),
+            private: Some(id),
         }
     }
     pub fn path(&self, conversation: &str, reference: &ToolArtifactRef) -> Result<PathBuf, Error> {
@@ -213,7 +221,13 @@ impl ToolArtifactStore {
     ) -> Result<ToolArtifactRef, Error> {
         let reference = Self::describe(conversation, format, cancel, &mut emit)?;
         let bytes = reference.bytes;
-        let dir = storage::Directory::open(&self.home, conversation, true, cancel)?;
+        let dir = storage::Directory::scoped(
+            &self.home,
+            conversation,
+            true,
+            cancel,
+            self.private.as_deref(),
+        )?;
         if dir.exists(&reference.name())? {
             self.verify(&dir, conversation, &reference, cancel)?;
             dir.sync().map_err(|_| Error::CommitUnknown)?;
@@ -323,7 +337,13 @@ impl ToolArtifactStore {
         {
             return Err(Error::Invalid);
         }
-        let dir = storage::Directory::open(&self.home, conversation, false, cancel)?;
+        let dir = storage::Directory::scoped(
+            &self.home,
+            conversation,
+            false,
+            cancel,
+            self.private.as_deref(),
+        )?;
         let verified = self.verify(&dir, conversation, reference, cancel)?;
         verified_window(&dir, reference, verified, (offset, length), cancel)
     }

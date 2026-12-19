@@ -1,6 +1,11 @@
 /** ADR 143 native Core RPC contract. Sequences are unsigned decimal strings. */
 export const PARENT_COORDINATION_VERSION = 1
 
+export interface CoordinationWakeFailure {
+  readonly code: string
+  readonly retryAtMs: number | null
+}
+
 export interface CoordinationOption {
   id: string
   label: string

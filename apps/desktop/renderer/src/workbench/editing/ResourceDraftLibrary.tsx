@@ -41,11 +41,14 @@ export function ResourceDraftLibrary({ scope, active, isZh, onOpen }: { readonly
     } catch { setError(resourceEditMessage('RESOURCE_EDIT_SOURCE_UNAVAILABLE', isZh)); }
     finally { setPending(false); }
   };
-  return <section className="resource-edit-library" aria-label={isZh ? '本机草稿与修改历史' : 'Local drafts and edit history'}>
-    <header className="resource-library-heading">
+  return <section className="resource-launcher-card resource-edit-library" aria-label={isZh ? '本机草稿与修改历史' : 'Local drafts and edit history'}>
+    <header className="resource-launcher-card-head resource-library-heading">
       <h2>{isZh ? '文档草稿' : 'Document drafts'}</h2>
-      <button type="button" className="ui-button resource-library-refresh" disabled={index.loading} aria-busy={index.loading}
-        aria-label={isZh ? '刷新草稿' : 'Refresh drafts'} title={isZh ? '刷新草稿' : 'Refresh drafts'} onClick={() => void index.reload()}><PeerIcon name="repeat" size={16} /></button>
+      <div className="resource-library-head-meta">
+        {drafts.length ? <span className="resource-launcher-card-count">{isZh ? `${drafts.length} 项` : `${drafts.length}`}</span> : null}
+        <button type="button" className="ui-button resource-library-refresh" disabled={index.loading} aria-busy={index.loading}
+          aria-label={isZh ? '刷新草稿' : 'Refresh drafts'} title={isZh ? '刷新草稿' : 'Refresh drafts'} onClick={() => void index.reload()}><PeerIcon name="repeat" size={14} /></button>
+      </div>
     </header>
     {drafts.length ? <ul>{drafts.map(draft => <li key={draft.id}>
       <button type="button" className="resource-tool resource-library-open" onClick={() => onOpen(draft)}>

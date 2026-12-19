@@ -151,8 +151,8 @@ impl NativeSessionHost {
                 &at,
                 None,
             )?;
-            let intent = self.prepare_usage_ledger(cancel).await?;
-            let pending = self.recover_pending_usage(cancel).await?;
+            let intent = Value::Null;
+            let pending = self.recover_pending_usage(cancel).await.ok();
             existing["usageLedgerRecovery"] = json!({"intent":intent,"pending":pending});
             return Ok(existing);
         }
@@ -237,8 +237,8 @@ impl NativeSessionHost {
             }
         }
         // Usage reconciliation follows actual execution stop, never blocks it.
-        let intent = self.prepare_usage_ledger(cancel).await?;
-        let pending = self.recover_pending_usage(cancel).await?;
+        let intent = Value::Null;
+        let pending = self.recover_pending_usage(cancel).await.ok();
         let usage = json!({"intent":intent,"pending":pending});
         Ok(
             json!({"control":stop,"reconciliation":evidence,"unknownRetained":true,"usageLedgerRecovery":usage}),

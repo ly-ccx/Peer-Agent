@@ -33,7 +33,7 @@ fn available_anchor_diagnostics(candidates: &[UserAnchorCandidate]) -> Vec<Value
         .collect()
 }
 
-/// Resolve supplied user anchor references (`messageId` or raw `inputId` -> `"input-<id>"`),
+/// Resolve scoped user references to the stored message ID,
 /// returning structured `availableReplyAnchors` diagnostics on miss or ambiguity.
 pub fn resolve_user_anchors(
     supplied: &[String],
@@ -58,6 +58,14 @@ pub fn resolve_user_anchors(
             matches = candidates
                 .iter()
                 .filter(|c| c.input_id.as_deref() == Some(id))
+                .collect();
+        }
+        if matches.is_empty()
+            && let Some(input) = id.strip_prefix("input-")
+        {
+            matches = candidates
+                .iter()
+                .filter(|c| c.input_id.as_deref() == Some(input))
                 .collect();
         }
         if matches.is_empty() {
@@ -283,7 +291,8 @@ pub struct SessionStatusFact {
     pub verdict_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StatusClaim {
     pub session_id: String,
     pub status: String,
@@ -406,6 +415,50 @@ fn validate_question(raw: &Value) -> Result<Value, ProjectError> {
     Ok(Value::Object(out))
 }
 
+fn claim_diagnostics(input: &ComposeReplyInput) -> Vec<Value> {
+    let mut problems = vec![];
+    for (index, (anchor, id)) in input.unreported_anchor_sessions.iter().enumerate() {
+        if input.reply_to.contains(anchor) && !input.sources.contains(id) {
+            problems.push(json!({"code":"missing_source","field":format!("sources[{index}]"),"revision":0,"retryable":true}));
+        }
+    }
+    let mut seen = HashSet::new();
+    for (index, id) in input.sources.iter().enumerate() {
+        if !input.project_session_ids.contains(id) {
+            problems.push(json!({"code":"forged_source","field":format!("sources[{index}]"),"revision":0,"retryable":false}));
+            continue;
+        }
+        let fact = input.session_facts.iter().find(|f| &f.session_id == id);
+        let claim = input.status_claims.iter().find(|c| &c.session_id == id);
+        let expected = fact.map(|f| &f.status);
+        let actual = claim
+            .map(|c| &c.status)
+            .filter(|v| WORK_SESSION_STATUSES.contains(&v.as_str()));
+        let code = if !seen.insert(id) || fact.is_none() {
+            "missing_source"
+        } else if claim.is_none() {
+            "missing_claim"
+        } else if actual.is_none() {
+            "invalid_state"
+        } else if expected != actual {
+            "fact_mismatch"
+        } else {
+            continue;
+        };
+        problems.push(json!({"code":code,"field":"statusClaims","source_id":id,"expected_state":expected,"actual_state":actual,"revision":fact.and_then(|f|f.source_revision.as_ref()),"retryable":true}));
+    }
+    let mut ids = HashSet::new();
+    for (i, c) in input.status_claims.iter().enumerate() {
+        if !seen.contains(&c.session_id) || !ids.insert(&c.session_id) {
+            let safe = input.project_session_ids.contains(&c.session_id);
+            problems.push(json!({"code":if safe{"missing_source"}else{"forged_source"},"field":format!("statusClaims[{i}]"),"revision":0,"retryable":safe}));
+        }
+    }
+    problems
+}
+
+pub(crate) mod repair;
+
 /// Validates and assembles a canonical `agent_reply` message.
 ///
 /// Rejects forged source IDs, missing/mismatched `statusClaims`, unverified `result_ready`
@@ -444,75 +497,24 @@ pub fn compose_reply(input: ComposeReplyInput) -> Result<ComposedReply, ProjectE
         if input.reply_to.contains(anchor) && !input.sources.contains(sid) {
             return Err(ProjectError::new(
                 "result_source_required",
-                format!(
-                    "Cite unreported session {sid} for anchor {anchor} before reporting results."
-                ),
+                json!(claim_diagnostics(&input)).to_string(),
             ));
         }
     }
-    for source in &input.sources {
-        if !input.project_session_ids.contains(source) {
-            return Err(ProjectError::new(
-                "forged_sources",
-                format!(
-                    "sources must contain only raw delegated sessionIds belonging to this project (not file paths or prefixed refs); invalid entry: {source}"
-                ),
-            ));
-        }
-    }
-
     let facts_by_id: HashMap<&str, &SessionStatusFact> = input
         .session_facts
         .iter()
         .map(|f| (f.session_id.as_str(), f))
         .collect();
-
-    if !input.sources.is_empty() || !input.status_claims.is_empty() {
-        if input.status_claims.len() != input.sources.len() {
-            return Err(ProjectError::new(
-                "status_claim_required",
-                format!(
-                    "sources ({}) and statusClaims ({}) must match 1:1; cite every claimed sessionId in sources and include one statusClaim per source",
-                    input.sources.len(),
-                    input.status_claims.len()
-                ),
-            ));
-        }
-        let mut seen = HashSet::new();
-        for claim in &input.status_claims {
-            if !seen.insert(claim.session_id.as_str())
-                || !input.sources.contains(&claim.session_id)
-                || !WORK_SESSION_STATUSES.contains(&claim.status.as_str())
-            {
-                return Err(ProjectError::new(
-                    "status_claim_required",
-                    format!(
-                        "invalid statusClaim for sessionId={} status={}; every claim must appear in sources and use an exact host session status",
-                        claim.session_id, claim.status
-                    ),
-                ));
-            }
-            let Some(actual) = facts_by_id.get(claim.session_id.as_str()) else {
-                return Err(ProjectError::new(
-                    "status_claim_required",
-                    format!(
-                        "missing host session status fact for sessionId={}",
-                        claim.session_id
-                    ),
-                ));
-            };
-            if actual.status != claim.status {
-                return Err(ProjectError::new(
-                    "status_claim_mismatch",
-                    format!(
-                        "session {} is {}, not {}",
-                        claim.session_id, actual.status, claim.status
-                    ),
-                ));
-            }
-        }
+    let diagnostics = claim_diagnostics(&input);
+    if !diagnostics.is_empty() {
+        let code = if diagnostics[0]["code"] == "fact_mismatch" {
+            "status_claim_mismatch"
+        } else {
+            "invalid_status_reference"
+        };
+        return Err(ProjectError::new(code, json!(diagnostics).to_string()));
     }
-
     for source in &input.sources {
         if let Some(fact) = facts_by_id.get(source.as_str())
             && fact.status == "result_ready"
@@ -628,6 +630,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_interactive_replies_match_the_native_composer() {
+        let messages: [Value; 2] =
+            serde_json::from_str(include_str!("../tests/fixtures/desktop-replies.json")).unwrap();
+        for (expected, label) in messages.into_iter().zip(["result", "text"]) {
+            let cited = label == "result";
+            let anchor = format!("fixture-{label}-anchor");
+            let session = "session".to_owned();
+            let input = ComposeReplyInput {
+                message_id: format!("reply-{label}"),
+                turn_id: Some(format!("fixture-{label}")),
+                kind: "user".into(),
+                text: expected["content"].as_str().unwrap().to_owned(),
+                reply_to: vec![anchor.clone()],
+                sources: cited.then_some(session.clone()).into_iter().collect(),
+                status_claims: cited
+                    .then_some(StatusClaim {
+                        session_id: session.clone(),
+                        status: "failed".into(),
+                    })
+                    .into_iter()
+                    .collect(),
+                proactive: false,
+                question: None,
+                valid_user_message_ids: [anchor].into(),
+                project_session_ids: [session].into(),
+                session_facts: vec![
+                    serde_json::from_value(json!({"sessionId":"session","status":"failed"}))
+                        .unwrap(),
+                ],
+                memory_used: vec![],
+                memory_learned: vec![],
+                evidence_refs: cited
+                    .then_some("$publication".to_owned())
+                    .into_iter()
+                    .collect(),
+                surfacing: Surfacing::Message,
+                prior_report_fact_keys: HashSet::new(),
+                unreported_anchor_sessions: vec![],
+            };
+            let reply = compose_reply(input).unwrap();
+            assert!(!reply.suppressed_duplicate);
+            assert_eq!(reply.message, expected);
+        }
+    }
+
+    #[test]
     fn surfacing_and_status_claim_guard_enforce_contract() {
         let dec = decide_surfacing(
             &SurfacingEvent {
@@ -643,7 +691,7 @@ mod tests {
         );
         assert_eq!(dec.decision, Surfacing::Silent);
 
-        let err = compose_reply(ComposeReplyInput {
+        let mut input = ComposeReplyInput {
             message_id: "r1".into(),
             turn_id: Some("t1".into()),
             kind: "user".into(),
@@ -673,8 +721,23 @@ mod tests {
             surfacing: Surfacing::Message,
             prior_report_fact_keys: HashSet::new(),
             unreported_anchor_sessions: vec![],
-        })
-        .unwrap_err();
+        };
+        let err = compose_reply(input.clone()).unwrap_err();
+        assert!(err.detail.contains("fact_mismatch"));
+        input.status_claims.clear();
+        let mut pending = None;
+        assert!(repair::compose(input.clone(), repair::Pass::Inspect(&mut pending)).is_err());
+        assert!(pending.is_some());
+        input.sources.push("secret.invalid".into());
+        let error = compose_reply(input.clone()).unwrap_err();
+        assert!(!error.detail.contains("secret.invalid"));
+        let summary = repair::compose(input, repair::Pass::Host).unwrap();
+        assert!(
+            summary.message["content"]
+                .as_str()
+                .unwrap()
+                .contains("以下为已确认记录")
+        );
         assert_eq!(err.code, "status_claim_mismatch");
     }
 

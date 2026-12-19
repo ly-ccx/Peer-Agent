@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { pickExistingTrayIconPath, resolveTrayIconPaths } from './tray-icon-paths.mjs';
+import { pickExistingTrayIconPath, pickTrayIconSlot, resolveTrayIconPaths } from './tray-icon-paths.mjs';
+import { trayMenuLabels } from './tray-copy.mjs';
+import { createTrayPopoverController } from './tray-popover-window.mjs';
+import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
+import { sendWhenReady } from './main-window-recovery.mjs';
 
 export const TRAY_RECENT_LIMIT = 5;
 /** 托盘「更多」二级菜单最多展示到第 N 条（含一级已展示的前 TRAY_RECENT_LIMIT 条）。 */
@@ -19,6 +23,74 @@ export const TRAY_SUBSCRIPTION_REFRESH_DELAY_MS = 5_000;
 export const TRAY_MENU_INPUT_CACHE_TTL_MS = 5_000;
 /** Bound presentation-only badge work without postponing it during event storms. */
 export const TRAY_BADGE_REFRESH_DELAY_MS = 100;
+/** Working-cat frame time. Idle, needs-you, reduced motion, and sleep clear this timer. */
+export const TRAY_WORKING_FRAME_MS = 450;
+
+export function resolveTrayIconMode({
+  needsYouCount = 0,
+  workingCount = 0,
+  reducedMotion = false,
+  screenAsleep = false,
+} = {}) {
+  if (Number(needsYouCount) > 0) return 'needsYou';
+  if (Number(workingCount) > 0 && !reducedMotion && !screenAsleep) return 'working';
+  if (Number(workingCount) > 0) return 'working-paused';
+  return 'idle';
+}
+
+export function createTrayIconAnimator({
+  setImage,
+  images,
+  frameMs = TRAY_WORKING_FRAME_MS,
+  scheduleInterval = setInterval,
+  clear = clearInterval,
+} = {}) {
+  let timer = null;
+  let frame = 0;
+  let shown = '';
+
+  function stop() {
+    if (timer === null) return;
+    clear(timer);
+    timer = null;
+  }
+
+  function paint(key, image) {
+    if (!image || shown === key) return;
+    shown = key;
+    setImage?.(image);
+  }
+
+  function apply(state = {}) {
+    const mode = resolveTrayIconMode(state);
+    if (mode !== 'working') stop();
+    if (mode === 'needsYou') paint('needsYou', images?.needsYou || images?.idle);
+    else if (mode === 'working' || mode === 'working-paused') {
+      const frames = Array.isArray(images?.working) ? images.working : [];
+      const current = frames[mode === 'working' ? frame % Math.max(frames.length, 1) : 0] || images?.idle;
+      if (mode === 'working-paused') paint('working-paused', current);
+      else if (timer === null) {
+        frame = 0;
+        paint('working-0', frames[0] || images?.idle);
+        if (frames.length > 1) {
+          timer = scheduleInterval(() => {
+            frame = (frame + 1) % frames.length;
+            shown = '';
+            paint(`working-${frame}`, frames[frame] || images?.idle);
+          }, frameMs);
+          timer?.unref?.();
+        }
+      }
+    } else paint('idle', images?.idle);
+    return { mode, timerActive: timer !== null };
+  }
+
+  return {
+    apply,
+    stop,
+    isRunning: () => timer !== null,
+  };
+}
 
 /** 菜单栏角标。开关关闭或没有「需要你」时为空，调用方据此保持 beta.1 不写 title。 */
 export function trayBadgeTitle(count) {
@@ -79,7 +151,18 @@ export function buildTrayMenuFingerprint({
  * Pure menu template builder (testable without Electron).
  * Labels intentionally bilingual-capable; default Chinese product copy for MVP.
  */
+export function buildTrayContextMenuTemplate({ locale, labels, handlers = {} } = {}) {
+  const copy = { ...trayMenuLabels(locale), ...labels };
+  return [
+    { label: copy.open, id: 'tray-open', click: () => handlers.onOpenApp?.() },
+    { label: copy.settings, id: 'tray-settings', click: () => handlers.onOpenSettings?.() },
+    { type: 'separator' },
+    { label: copy.quit, id: 'tray-quit', click: () => handlers.onQuit?.() },
+  ];
+}
+
 export function buildTrayMenuTemplate({
+  locale,
   labels = {},
   handlers = {},
   collapsedLimit = TRAY_RECENT_LIMIT,
@@ -88,13 +171,14 @@ export function buildTrayMenuTemplate({
   recentAutomationRuns = [],
   needsYou = [],
 } = {}) {
+  const copy = { ...trayMenuLabels(locale), ...labels };
   const L = {
-    recent: labels.needsYou ?? '需要你',
-    empty: labels.needsYouEmpty ?? '没有需要你的机器人',
-    more: labels.more ?? '更多',
-    newChat: labels.newChat ?? '新任务',
-    open: labels.open ?? '打开 Peer Agent',
-    quit: labels.quit ?? '退出 Peer Agent',
+    recent: copy.needsYou,
+    empty: copy.needsYouEmpty,
+    more: copy.more,
+    newChat: copy.newChat,
+    open: copy.open,
+    quit: copy.quit,
   };
 
   const items = [];
@@ -135,23 +219,26 @@ export function buildTrayMenuTemplate({
 
   items.push({ type: 'separator' });
   if (automationRuntime) {
-    items.push({ label: `Automations · ${automationRuntime.activeCount ?? 0} active`, enabled: false });
+    const activeCount = Number(automationRuntime.activeCount) || 0;
+    items.push({ label: copy.automations(activeCount), enabled: false });
     const recentRuns = Array.isArray(recentAutomationRuns) ? recentAutomationRuns.slice(0, 3) : [];
     for (const run of recentRuns) {
-      const summary = truncateTrayTitle(run.summary || run.status || 'Result');
+      const summary = truncateTrayTitle(run.summary || run.status || '结果');
       items.push({
-        label: truncateTrayTitle(run.automationName || 'Automation'),
+        label: truncateTrayTitle(run.automationName || '自动化'),
         sublabel: `${run.status || 'completed'} · ${summary}`,
         id: `tray-automation-run-${run.runId}`,
         click: () => handlers.onOpenAutomationRun?.({ automationId: run.automationId, runId: run.runId }),
       });
     }
-    items.push({
-      label: automationRuntime.globallyPaused ? 'Resume all automations' : 'Pause all automations',
-      id: 'tray-automations-toggle',
-      click: () => handlers.onToggleAutomations?.(!automationRuntime.globallyPaused),
-    });
-    items.push({ label: 'Open Automations', id: 'tray-automations-open', click: () => handlers.onOpenAutomations?.() });
+    if (activeCount > 0) {
+      items.push({
+        label: automationRuntime.globallyPaused ? copy.resume : copy.pause,
+        id: 'tray-automations-toggle',
+        click: () => handlers.onToggleAutomations?.(!automationRuntime.globallyPaused),
+      });
+    }
+    items.push({ label: copy.openAutomations, id: 'tray-automations-open', click: () => handlers.onOpenAutomations?.() });
     items.push({ type: 'separator' });
   }
   items.push({
@@ -200,8 +287,10 @@ function loadTrayImage(nativeImage, iconPath) {
       const size = image.getSize();
       const w = Number(size?.width) || 0;
       const h = Number(size?.height) || 0;
-      // Oversized non-@2x fallback only (e.g. 64 favicon) → 16pt.
-      if (!is2xName && (w > 18 || h > 18) && !(w >= 30 && w <= 34 && h >= 30 && h <= 34)) {
+      // Menu-bar templates are 20×18 logical px. Only crush an oversized non-template fallback.
+      const menuBarTemplate = w <= 22 && h <= 20;
+      const legacy32 = w >= 30 && w <= 34 && h >= 30 && h <= 34;
+      if (!is2xName && !menuBarTemplate && (w > 18 || h > 18) && !legacy32) {
         image = image.resize({ width: 16, height: 16 });
       }
     }
@@ -214,6 +303,17 @@ function loadTrayImage(nativeImage, iconPath) {
   } catch {
     return null;
   }
+}
+
+function loadTrayIconSet(nativeImage, paths) {
+  const loadSlot = (slot) => loadTrayImage(nativeImage, pickTrayIconSlot(slot, { existsSync }));
+  const idle = loadSlot(paths.idle) || loadTrayImage(nativeImage, pickExistingTrayIconPath(paths, { existsSync }));
+  const working = (Array.isArray(paths.working) ? paths.working : []).map((slot) => loadSlot(slot) || idle);
+  return {
+    idle,
+    working: working.length === 4 ? working : [idle, idle, idle, idle],
+    needsYou: loadSlot(paths.needsYou) || idle,
+  };
 }
 
 /**
@@ -237,7 +337,15 @@ export function createTrayController({
   platform = process.platform,
   isProjectAgentEnabled = () => false,
   getNeedsYouCount = () => 0,
+  getWorkingCount = () => 0,
   listNeedsYouBots = async () => [],
+  getLocale = () => 'zh-CN',
+  popover = null,
+  powerMonitor = null,
+  systemPreferences = null,
+  prefersReducedMotion = null,
+  scheduleInterval = setInterval,
+  clearScheduledInterval = clearInterval,
 } = {}) {
   if (typeof Tray !== 'function' || typeof Menu?.buildFromTemplate !== 'function') {
     return {
@@ -249,10 +357,10 @@ export function createTrayController({
   }
 
   const paths = resolveTrayIconPaths({ isPackaged, workspaceRoot, resourcesRoot });
-  const iconPath = pickExistingTrayIconPath(paths, { existsSync });
-  const image = loadTrayImage(nativeImage, iconPath);
+  const icons = loadTrayIconSet(nativeImage, paths);
+  const image = icons.idle;
   if (!image) {
-    console.warn('[tray] icon missing or empty, tray disabled:', iconPath);
+    console.warn('[tray] icon missing or empty, tray disabled:', paths.template);
     return {
       isActive: () => false,
       refresh: async () => {},
@@ -274,33 +382,74 @@ export function createTrayController({
     onToggleAutomations: (paused) => handlers.onToggleAutomations?.(paused),
     onQuit: () => handlers.onQuit?.(),
     onOpenBot: (payload) => handlers.onOpenBot?.(payload),
+    onOpenSettings: () => handlers.onOpenSettings?.(),
   };
 
   let lastMenuFingerprint = null;
   let cachedMenuInputs = null;
   let cachedMenuInputsAt = 0;
   let badgeTitle = '';
+  let workingCount = 0;
+  let screenAsleep = false;
+  let releasePower = () => {};
 
   let badgeRevision = 0;
   let badgeCount = 0;
   let badgeRead = null;
   let badgeReadingRevision = -1;
 
+  const animator = createTrayIconAnimator({
+    setImage: (next) => tray?.setImage?.(next),
+    images: icons,
+    scheduleInterval,
+    clear: clearScheduledInterval,
+  });
+
   function badgeEnabled() {
     try { return isProjectAgentEnabled() !== false; }
     catch { return false; }
+  }
+
+  function motionReduced() {
+    try {
+      if (typeof prefersReducedMotion === 'function') return prefersReducedMotion() === true;
+      return systemPreferences?.getAnimationSettings?.().shouldRenderRichAnimation === false;
+    } catch {
+      return false;
+    }
+  }
+
+  function applyIcon() {
+    const enabled = badgeEnabled();
+    animator.apply({
+      needsYouCount: enabled ? badgeCount : 0,
+      workingCount: enabled ? workingCount : 0,
+      reducedMotion: motionReduced(),
+      screenAsleep,
+    });
   }
 
   function updateBadge() {
     if (destroyed || !tray) return;
     const enabled = badgeEnabled();
     badgeTitle = applyTrayBadge(tray, { enabled, count: badgeCount, previous: badgeTitle });
-    if (!enabled || badgeRead) return badgeRead;
+    if (!enabled) {
+      applyIcon();
+      return badgeRead;
+    }
+    if (badgeRead) return badgeRead;
     badgeReadingRevision = badgeRevision;
-    badgeRead = Promise.resolve().then(getNeedsYouCount).then(count => {
+    badgeRead = Promise.resolve().then(getNeedsYouCount).then(async (count) => {
+      if (destroyed || !tray) return;
+      let working = workingCount;
+      try { working = await getWorkingCount(); } catch (error) {
+        console.warn('[tray] working count failed:', error);
+      }
       if (destroyed || !tray) return;
       badgeCount = count;
+      workingCount = Number(working) || 0;
       badgeTitle = applyTrayBadge(tray, { enabled: badgeEnabled(), count, previous: badgeTitle });
+      applyIcon();
     }).catch(error => {
       console.warn('[tray] badge refresh failed:', error);
     }).finally(() => {
@@ -364,6 +513,11 @@ export function createTrayController({
       badgeRefreshTimer = null;
     }
     const badge = updateBadge();
+    if (popover) {
+      await badge;
+      void popover.publish?.();
+      return;
+    }
     try {
       const inputs = await loadTrayMenuInputs({ force });
       const fingerprint = buildTrayMenuFingerprint(inputs);
@@ -372,6 +526,7 @@ export function createTrayController({
         return;
       }
       const template = buildTrayMenuTemplate({
+        locale: getLocale(),
         recentAutomationRuns: inputs.recentAutomationRuns,
         handlers: boundHandlers,
         collapsedLimit: TRAY_RECENT_LIMIT,
@@ -391,7 +546,7 @@ export function createTrayController({
   // 性能治理：订阅驱动刷新抬到 5s 退避；TTL 内复用输入，跳过 listConversations/listRuns。
   // 点击/右键路径仍调用 refresh({ force: true }) 即时刷新。
   function scheduleRefresh(delayMs = TRAY_SUBSCRIPTION_REFRESH_DELAY_MS) {
-    if (destroyed) return;
+    if (destroyed || popover) return;
     if (refreshTimer) return; // 已有排队刷新：不提前、不重置（风暴退避）
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
@@ -405,24 +560,59 @@ export function createTrayController({
     tray.setIgnoreDoubleClickEvents(true);
   }
 
-  // Rebuild on open-ish interactions so Recent stays fresh without polling.
-  tray.on?.('click', () => {
-    void refresh({ force: true }).then(() => {
-      // On some platforms left-click does not auto-open context menu.
-      if (platform !== 'darwin' && tray && !destroyed) {
-        try {
-          tray.popUpContextMenu?.();
-        } catch {
-          // ignore
-        }
+  function bindPower() {
+    if (!powerMonitor?.on) return;
+    const sleep = () => { screenAsleep = true; applyIcon(); };
+    const wake = () => { screenAsleep = false; applyIcon(); };
+    const pairs = [
+      ['suspend', sleep],
+      ['lock-screen', sleep],
+      ['resume', wake],
+      ['unlock-screen', wake],
+    ];
+    for (const [event, listener] of pairs) powerMonitor.on(event, listener);
+    const onMotion = () => applyIcon();
+    try { systemPreferences?.on?.('accessibility-display-options-changed', onMotion); } catch { /* older Electron */ }
+    releasePower = () => {
+      for (const [event, listener] of pairs) powerMonitor.removeListener?.(event, listener);
+      try { systemPreferences?.removeListener?.('accessibility-display-options-changed', onMotion); } catch { /* ignore */ }
+    };
+  }
+
+  // Left click opens the lazy popover. Right click keeps a short native menu.
+  // Without a popover, the full menu remains the context menu.
+  if (popover) {
+    tray.on?.('click', (_event, bounds) => {
+      void updateBadge();
+      popover.toggle?.(bounds || tray.getBounds?.());
+    });
+    tray.on?.('right-click', () => {
+      popover.hide?.();
+      try {
+        const menu = Menu.buildFromTemplate(buildTrayContextMenuTemplate({
+          locale: getLocale(),
+          handlers: boundHandlers,
+        }));
+        tray.popUpContextMenu?.(menu);
+      } catch {
+        // ignore
       }
     });
-  });
-  tray.on?.('right-click', () => {
+    void updateBadge();
+  } else {
+    tray.on?.('click', () => {
+      void refresh({ force: true }).then(() => {
+        if (platform !== 'darwin' && tray && !destroyed) {
+          try { tray.popUpContextMenu?.(); } catch { /* ignore */ }
+        }
+      });
+    });
+    tray.on?.('right-click', () => {
+      void refresh({ force: true });
+    });
     void refresh({ force: true });
-  });
-
-  void refresh({ force: true });
+  }
+  bindPower();
 
   return {
     isActive: () => Boolean(tray) && !destroyed,
@@ -431,6 +621,9 @@ export function createTrayController({
     scheduleRefresh,
     destroy: () => {
       destroyed = true;
+      animator.stop();
+      releasePower();
+      popover?.destroy?.();
       if (badgeRefreshTimer !== null) {
         clearTimeout(badgeRefreshTimer);
         badgeRefreshTimer = null;
@@ -449,4 +642,75 @@ export function createTrayController({
       }
     },
   };
+}
+
+/** Class A desktop tray + popover composition backed by Core RPC snapshots. */
+export function createDesktopTraySubsystem({
+  app, BrowserWindow, Menu, nativeImage, powerMonitor, screen, systemPreferences, Tray,
+  isPackaged, workspaceRoot, resourcesRoot, preloadPath, rendererLocation, trustedWindowRegistry,
+  classicCoreBridge, getSettings, getProjectAgentDirectory, showOrCreateMainWindow, openNotificationRoute,
+}) {
+  const readAutomationRuntime = async () => {
+    const [rt, active] = await Promise.all([
+      classicCoreBridge.routineRuntimeState().catch(() => ({ globallyPaused: false })),
+      classicCoreBridge.routineList({ statuses: ['active'] }).catch(() => []),
+    ]);
+    return { ...(rt || {}), activeCount: Array.isArray(active) ? active.length : 0 };
+  };
+  const listTrayBots = async () => {
+    try { const rows = await getProjectAgentDirectory().listTrayBots?.(); return Array.isArray(rows) ? rows : []; }
+    catch { return []; }
+  };
+  const popover = createTrayPopoverController({
+    BrowserWindow, screen, preloadPath, rendererLocation,
+    registerWindow: (record) => trustedWindowRegistry.registerWindow(record),
+    getSnapshot: async () => buildTrayPopoverSnapshot({
+      bots: await listTrayBots(),
+      automationRuntime: await readAutomationRuntime(),
+      locale: getSettings()?.locale || 'zh-CN',
+    }),
+    onAction: async (action) => {
+      const sendNav = (kind) => sendWhenReady(showOrCreateMainWindow(), 'tray:navigate', { kind });
+      if (action?.action === 'open-main') { showOrCreateMainWindow(); return { ok: true }; }
+      if (action?.action === 'open-bot') { openNotificationRoute({ workspaceId: action.workspaceId, source: 'project-agent-notification' }); return { ok: Boolean(action.workspaceId) }; }
+      if (action?.action === 'open-automations') { openNotificationRoute({ automationId: '' }); return { ok: true }; }
+      if (action?.action === 'toggle-automations') { await classicCoreBridge.routineSetPaused({ paused: action.paused !== false }); return { ok: true }; }
+      if (action?.action === 'ask-peer') {
+        const globalBot = (await listTrayBots()).find((b) => b?.profile?.kind === 'global');
+        if (globalBot?.workspaceId) openNotificationRoute({ workspaceId: globalBot.workspaceId, source: 'project-agent-notification' });
+        else showOrCreateMainWindow();
+        return { ok: true };
+      }
+      if (action?.action === 'quota' || action?.action === 'settings') { sendNav(action.action); return { ok: true }; }
+      if (action?.action === 'quit') { app.quit(); return { ok: true }; }
+      return { ok: false };
+    },
+  });
+  const controller = createTrayController({
+    popover, powerMonitor, systemPreferences, Tray, Menu, nativeImage, app, isPackaged, workspaceRoot, resourcesRoot,
+    getLocale: () => getSettings()?.locale || 'zh-CN',
+    getWorkingCount: async () => countWorkingBots(await listTrayBots()),
+    listRecentAutomationRuns: async ({ limit = 3 } = {}) => {
+      const runs = await classicCoreBridge.routineListRuns({ limit }).catch(() => []);
+      return (Array.isArray(runs) ? runs : [])
+        .filter((r) => r.receipt?.summary || r.failureReason || r.blockedReason)
+        .map((r) => ({ automationId: r.automationId, runId: r.runId, automationName: r.snapshot?.name, status: r.status, summary: r.receipt?.summary || r.failureReason || r.blockedReason }));
+    },
+    getAutomationRuntime: readAutomationRuntime,
+    handlers: {
+      onNewChat: () => sendWhenReady(showOrCreateMainWindow(), 'shortcuts:action', 'newConversation'),
+      onOpenApp: () => showOrCreateMainWindow(),
+      onOpenAutomations: () => openNotificationRoute({ automationId: '' }),
+      onOpenAutomationRun: (target) => openNotificationRoute(target),
+      onToggleAutomations: (paused) => { void classicCoreBridge.routineSetPaused({ paused }).catch(() => {}); },
+      onOpenBot: (payload) => openNotificationRoute({ ...payload, source: 'project-agent-notification' }),
+      onOpenSettings: () => sendWhenReady(showOrCreateMainWindow(), 'tray:navigate', { kind: 'settings' }),
+      onQuit: () => app.quit(),
+    },
+    isProjectAgentEnabled: () => true,
+    listNeedsYouBots: () => getProjectAgentDirectory().listNeedsYouBots?.(),
+    getNeedsYouCount: () => getProjectAgentDirectory().readNeedsYouCount?.() ?? 0,
+  });
+  if (!controller.isActive()) { popover.destroy(); return { controller, popover: null }; }
+  return { controller, popover };
 }

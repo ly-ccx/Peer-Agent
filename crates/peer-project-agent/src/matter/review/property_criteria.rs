@@ -6,7 +6,8 @@ fn property_criterion_evidence_and_waiver_scope() {
     // Cases only read. Seed both decisions once, then select the real receipt
     // and scope for each generated review (including shrink attempts).
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::new(home.path());
+    MatterService::fixture(home.path(), "b");
+    let service = MatterService::fixture(home.path(), "a");
     let criterion = json!({"id":"c","text":"Check"});
     let doc = service
         .create_user(

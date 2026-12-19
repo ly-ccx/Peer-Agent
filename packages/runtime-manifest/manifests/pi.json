@@ -8,7 +8,7 @@
   "transport": "acp_stdio",
   "discovery": {
     "binaryNames": [
-      "pi"
+      "pi-acp"
     ],
     "staticDirsUnix": [
       "~/.local/bin",
@@ -49,7 +49,7 @@
     ],
     "defaultAcpArgs": [],
     "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
-    "installHint": "Install Pi and its standalone ACP adapter from their official distributions.",
+    "installHint": "npm install -g pi-acp, or use Peer one-click install for the managed pi-acp adapter.",
     "loginHint": "Use the agent\u2019s native sign-in flow."
   },
   "authModes": [
