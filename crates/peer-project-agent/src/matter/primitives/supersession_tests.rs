@@ -8,6 +8,7 @@ struct Fixture {
     workspace: TempDir,
     service: MatterService,
     scope: String,
+    lease_epoch: String,
     parent: String,
     matter: String,
     run: String,
@@ -21,6 +22,7 @@ impl Fixture {
         let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
         let scope = entry.workspace_id;
         host.ensure_lease(&scope).unwrap();
+        let lease_epoch = host.lease_epoch(&scope).expect("fixture host lease epoch");
         let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
         let opened = service
@@ -44,10 +46,42 @@ impl Fixture {
             workspace,
             service,
             scope,
+            lease_epoch,
             parent,
             matter: opened["matterId"].as_str().unwrap().to_owned(),
             run: opened["runId"].as_str().unwrap().to_owned(),
         }
+    }
+
+    /// Fail-closed heartbeat for long multi-`git` synchronous tests that do not run
+    /// the daemon's 5s background heartbeat loop. Only renews an active writer lease
+    /// still owned by this host's original lease generation; never acquires an unheld
+    /// lease, steals another writer's row, or unpauses a paused workspace.
+    fn try_refresh_lease(&self) -> std::result::Result<(), crate::ProjectError> {
+        if !self
+            .host
+            .holds_lease_generation(&self.scope, &self.lease_epoch)
+        {
+            return Err(crate::ProjectError::code("LEASE_REQUIRED"));
+        }
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(self.home.path())
+            .map_err(|_| crate::ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        let state = k
+            .workspace_writer_state(&self.scope)
+            .map_err(|_| crate::ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+            .ok_or_else(|| crate::ProjectError::code("LEASE_REQUIRED"))?;
+        if state.mode != peer_store::matter::v10::WorkspaceMode::Active
+            || state.owner != self.host.host_id()
+        {
+            return Err(crate::ProjectError::code("LEASE_REQUIRED"));
+        }
+        drop(k);
+        self.host
+            .heartbeat_logical_input(&self.scope, &self.lease_epoch)
+    }
+
+    fn refresh_lease(&self) {
+        self.try_refresh_lease().unwrap();
     }
 
     fn supervisor(&self) -> &SessionSupervisor {
@@ -1255,6 +1289,7 @@ fn upgrade_requires_owner_fresh_diff_and_new_root() {
                 .success()
         );
     }
+    f.refresh_lease();
     let turn = LiveDispatch {
         scope: &f.scope,
         workspace: root,
@@ -1296,6 +1331,7 @@ fn upgrade_requires_owner_fresh_diff_and_new_root() {
             .is_err()
     );
     assert_ne!(f.plan(old)["status"], "cancelled");
+    f.refresh_lease();
     let approved = f.service.upgrade_request(&f.host, &f.scope, &args).unwrap();
     let next = approved["runId"].as_str().unwrap();
     assert_eq!(contract(old), original);
@@ -1357,6 +1393,7 @@ fn ambiguous_upgrade_leaves_old_lease_meta_and_plan_untouched() {
             );
         }
     }
+    f.refresh_lease();
     let args = json!({"operationId":"ambiguous","matterId":id,"brief":"Apply approved edits.","upgrade_request":{"executionMode":"write","isolation":"worktree"}});
     let Err(MatterError::RuntimeRejected(err)) =
         f.service.upgrade_request(&f.host, &f.scope, &args)
@@ -1691,6 +1728,7 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
                     .success()
             );
         }
+        f.refresh_lease();
         let turn = f.retry_turn();
         let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"deliveryContract":parent,"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
         let old = opened["runId"].as_str().unwrap();
@@ -1730,6 +1768,7 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             Err(MatterError::Rejected("delivery_contract_frozen"))
         ));
         assert_ne!(f.plan(old)["status"], "cancelled");
+        f.refresh_lease();
         let result = call(&args).unwrap();
         let new = result["runId"].as_str().unwrap();
         let contract = f
@@ -2042,6 +2081,7 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
      -> (Fixture, String, String) {
         let f = Fixture::new();
         init_git(f.workspace.path());
+        f.refresh_lease();
         let brief: Brief = serde_json::from_value(json!({
             "title": "Migrated Legacy Matter #58",
             "goal": "Resume migrated v9 task without losing governance.",
@@ -2160,6 +2200,7 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         );
 
         // Replay returns deduped receipt.
+        f.refresh_lease();
         let replay = f
             .service
             .handoff_supervised(f.supervisor(), &turn, &handoff)
@@ -2223,6 +2264,7 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         }
 
         // Plain resume without upgradeToWrite preserves read_only_research / research_report.
+        f.refresh_lease();
         let resumed_ro = f
             .service
             .handoff_supervised(
@@ -2347,6 +2389,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     let c_old = git(f.workspace.path(), &["rev-parse", "HEAD"]);
 
     // 2. Dispatch worktree write Run 1 (freezes ExecutionContract.base_ref = C_old).
+    f.refresh_lease();
     let turn = f.retry_turn();
     let opened = f
         .service
@@ -2421,6 +2464,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
 
     // 5. Negative T6: uncommitted dirty file in Run 1 worktree MUST be rejected (never silently lost),
     // and MUST NOT leave pendingHandoff wedged in handoff_conflict for the next retry.
+    f.refresh_lease();
     std::fs::write(wt1.join("uncommitted.txt"), "dirty-unsaved-edit\n").unwrap();
     let dirty_err = f.service.handoff_supervised(
         f.supervisor(),
@@ -2441,6 +2485,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     std::fs::remove_file(wt1.join("uncommitted.txt")).unwrap();
 
     // 6. Clean handoff with a brand-new operationId MUST succeed despite main HEAD advancing to C_new!
+    f.refresh_lease();
     let handed = f
         .service
         .handoff_supervised(
@@ -2487,6 +2532,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     assert!(diff2.contains("worker_work.txt"), "{diff2}");
 
     // 7. Read-only / in-place handoff also succeeds after main HEAD advances (no base_changed).
+    f.refresh_lease();
     let ro_opened = f
         .service
         .dispatch_supervised(
@@ -2520,6 +2566,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
             "main advanced again",
         ],
     );
+    f.refresh_lease();
     let ro_handoff = f
         .service
         .handoff_supervised(
@@ -2535,6 +2582,7 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     assert_ne!(ro_handoff["runId"], ro_opened["runId"]);
 
     // 8. Negative T6: illegal privilege escalation without approval is still rejected.
+    f.refresh_lease();
     let policy_snap = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
     peer_store::PolicyStore::new(f.home.path())
         .update_existing(
@@ -2561,6 +2609,197 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
         ),
         "expected independent_approval_required, got {escal_err:?}"
     );
+}
+
+#[test]
+fn fixture_refresh_lease_renews_own_expired_lease_and_never_bypasses_fences() {
+    let open_db = |f: &Fixture| {
+        rusqlite::Connection::open(f.home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap()
+    };
+
+    // 1. Reproduce the exact Windows CI failure (`workspace_writer.lease_until` expiring
+    //    on our own held lease after >15s of `git` subprocesses):
+    //    - Raw `dispatch_supervised` and `handoff_supervised` MUST fail closed with
+    //      `MatterError::Store(MatterStoreError::Unavailable)` (from `v10::Error::Fenced`).
+    //    - `Fixture::try_refresh_lease` MUST renew our own held lease, after which both
+    //      `dispatch_supervised` and `handoff_supervised` succeed cleanly.
+    {
+        let f = Fixture::new();
+        let turn = f.retry_turn();
+        let db = open_db(&f);
+        db.execute(
+            "UPDATE workspace_writer SET lease_until = 1 WHERE workspace_id = ?",
+            [&f.scope],
+        )
+        .unwrap();
+        drop(db);
+
+        let raw_dispatch = f.service.dispatch_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "operationId": "fenced-dispatch",
+                "title": "Fenced Dispatch",
+                "goal": "Confirm expired lease fails closed",
+                "doneMeans": "Fence blocks write",
+                "deliveryContract": "research_report",
+                "isolation": "read_only",
+                "specBody": "Expired writer lease must fence."
+            }),
+        );
+        assert!(
+            matches!(
+                raw_dispatch,
+                Err(MatterError::Store(MatterStoreError::Unavailable))
+            ),
+            "expired own lease must fail closed on dispatch_supervised: {raw_dispatch:?}"
+        );
+
+        let raw_handoff = f.service.handoff_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({
+                "matterId": f.matter,
+                "operationId": "fenced-handoff",
+                "brief": "Expired writer lease must fence."
+            }),
+        );
+        assert!(
+            matches!(
+                raw_handoff,
+                Err(MatterError::Store(MatterStoreError::Unavailable))
+            ),
+            "expired own lease must fail closed on handoff_supervised: {raw_handoff:?}"
+        );
+
+        f.try_refresh_lease()
+            .expect("refreshing own still-held lease must succeed");
+
+        let ok_dispatch = f
+            .service
+            .dispatch_supervised(
+                f.supervisor(),
+                &turn,
+                &json!({
+                    "operationId": "refreshed-dispatch",
+                    "title": "Refreshed Dispatch",
+                    "goal": "Confirm refreshed lease succeeds",
+                    "doneMeans": "Dispatch succeeds",
+                    "deliveryContract": "research_report",
+                    "isolation": "read_only",
+                    "specBody": "Refreshed writer lease succeeds."
+                }),
+            )
+            .expect("dispatch_supervised must succeed after refreshing own lease");
+        let ok_handoff = f
+            .service
+            .handoff_supervised(
+                f.supervisor(),
+                &turn,
+                &json!({
+                    "matterId": ok_dispatch["matterId"],
+                    "operationId": "refreshed-handoff",
+                    "brief": "Refreshed writer lease allows handoff."
+                }),
+            )
+            .expect("handoff_supervised must succeed after refreshing own lease");
+        assert_ne!(ok_handoff["runId"], ok_dispatch["runId"]);
+    }
+
+    // 2. Competing active writer (`owner = 'other-host'`, `lease_until > now`):
+    //    `try_refresh_lease` MUST fail closed (`LEASE_REQUIRED`) and preserve the fence.
+    {
+        let f = Fixture::new();
+        let far_future = now_ms() + 60_000;
+        let db = open_db(&f);
+        db.execute(
+            "UPDATE workspace_writer SET owner = 'other-host', lease_until = ?1 WHERE workspace_id = ?2",
+            rusqlite::params![far_future, &f.scope],
+        )
+        .unwrap();
+        drop(db);
+
+        let err = f.try_refresh_lease().unwrap_err();
+        assert_eq!(err.code, "LEASE_REQUIRED");
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(f.home.path()).unwrap();
+        assert_eq!(
+            k.workspace_writer_state(&f.scope).unwrap().unwrap().owner,
+            "other-host"
+        );
+        let fenced = f.service.handoff_supervised(
+            f.supervisor(),
+            &f.retry_turn(),
+            &json!({
+                "matterId": f.matter,
+                "operationId": "other-owner-active-handoff",
+                "brief": "Must remain fenced."
+            }),
+        );
+        assert!(
+            matches!(
+                fenced,
+                Err(MatterError::Store(MatterStoreError::Unavailable))
+            ),
+            "competing active writer must stay fenced: {fenced:?}"
+        );
+    }
+
+    // 3. Competing expired writer (`owner = 'other-host'`, `lease_until = 1`):
+    //    `try_refresh_lease` MUST still fail closed and never steal another owner's row.
+    {
+        let f = Fixture::new();
+        let db = open_db(&f);
+        db.execute(
+            "UPDATE workspace_writer SET owner = 'other-host', lease_until = 1 WHERE workspace_id = ?",
+            [&f.scope],
+        )
+        .unwrap();
+        drop(db);
+
+        let err = f.try_refresh_lease().unwrap_err();
+        assert_eq!(err.code, "LEASE_REQUIRED");
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(f.home.path()).unwrap();
+        assert_eq!(
+            k.workspace_writer_state(&f.scope).unwrap().unwrap().owner,
+            "other-host"
+        );
+    }
+
+    // 4. Paused workspace (`mode = 'paused'`):
+    //    `try_refresh_lease` MUST fail closed and never bypass paused mode.
+    {
+        let f = Fixture::new();
+        let db = open_db(&f);
+        db.execute(
+            "UPDATE workspace_writer SET mode = 'paused' WHERE workspace_id = ?",
+            [&f.scope],
+        )
+        .unwrap();
+        drop(db);
+
+        let err = f.try_refresh_lease().unwrap_err();
+        assert_eq!(err.code, "LEASE_REQUIRED");
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(f.home.path()).unwrap();
+        assert_eq!(
+            k.workspace_writer_state(&f.scope).unwrap().unwrap().mode,
+            peer_store::matter::v10::WorkspaceMode::Paused
+        );
+    }
+
+    // 5. Released / unheld host lease:
+    //    `try_refresh_lease` MUST fail closed without silently re-acquiring the lease.
+    {
+        let f = Fixture::new();
+        f.host.release_lease(&f.scope).unwrap();
+        assert!(!f.host.holds_lease(&f.scope));
+
+        let err = f.try_refresh_lease().unwrap_err();
+        assert_eq!(err.code, "LEASE_REQUIRED");
+        assert!(
+            !f.host.holds_lease(&f.scope),
+            "try_refresh_lease must never silently re-acquire a released lease"
+        );
+    }
 }
 
 #[test]

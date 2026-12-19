@@ -225,6 +225,8 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             });
         let receipt = if operation.ends_with("-handoff") {
             let old = receipt["sessionId"].as_str().unwrap();
+            let epoch = host.lease_epoch(scope).unwrap();
+            host.heartbeat_logical_input(scope, &epoch).unwrap();
             let next = service
                 .handoff_supervised(
                     host.supervisor(),
@@ -398,6 +400,9 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         }
         // This fixture drives the worker directly without the daemon heartbeat.
         let epoch = host.lease_epoch(scope).unwrap();
+        if failure != Some(WorkerCheckoutFailure::LeaseChanged) {
+            host.heartbeat_logical_input(scope, &epoch).unwrap();
+        }
         let result = {
             let cancel = CancellationToken::new();
             let mut approve = Approve;

@@ -2581,6 +2581,7 @@ mod tests {
         let (entry, profile) = host.bind_workspace(&root, None).unwrap();
         let scope = &entry.workspace_id;
         host.ensure_lease(scope).unwrap();
+        let lease_epoch = host.lease_epoch(scope).expect("host lease epoch");
         let turn = LiveDispatch {
             scope,
             workspace: &root,
@@ -2631,6 +2632,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), root.join("linked-outside")).unwrap();
 
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let error = reject(dispatch("choose", "worktree", None), "TARGET_REPO_REQUIRED");
         assert_eq!(
             error["candidateRepos"],
@@ -2699,6 +2701,7 @@ mod tests {
         );
         std::fs::remove_file(&worktrees).unwrap();
 
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let opened = dispatch("choose", "worktree", Some("Peer-Agent")).unwrap();
         let path = Path::new(opened["worktree"].as_str().unwrap());
         assert_eq!(opened["ok"], true, "{opened}");
@@ -2706,6 +2709,7 @@ mod tests {
         assert_ne!(path, Path::new(&expected));
         assert!(path.starts_with(worktrees.canonicalize().unwrap()) && path.is_dir());
         assert_eq!(opened["baseSha"].as_str().unwrap().len(), 40);
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let cancelled = service
             .cancel_supervised(
                 host.supervisor(),

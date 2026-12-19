@@ -4297,6 +4297,7 @@ mod tests {
         let (workspace, profile) = host.bind_workspace(repo.path(), None).unwrap();
         let scope = &workspace.workspace_id;
         host.ensure_lease(scope).unwrap();
+        let lease_epoch = host.lease_epoch(scope).expect("host lease epoch");
         let parent = host.logical_main(&profile).unwrap();
         let supervisor = host.supervisor();
         let service = MatterService::fixture(home.path(), SCOPE);
@@ -4423,6 +4424,7 @@ mod tests {
                 #[cfg(not(unix))]
                 continue;
             }
+            host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
             cancel["force"] = json!(true);
             let result = service
                 .cancel_supervised(supervisor, scope, true, &cancel)

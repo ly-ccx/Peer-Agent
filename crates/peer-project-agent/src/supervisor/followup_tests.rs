@@ -49,6 +49,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         let (entry, _) = host.bind_workspace(ws.path(), Some("Review")).unwrap();
         let scope = &entry.workspace_id;
         host.ensure_lease(scope).unwrap();
+        let lease_epoch = host.lease_epoch(scope).expect("host lease epoch");
         let supervisor = host.supervisor();
         let (matter_id, session) =
             crate::matter::tests::frozen_review(&host, scope, ws.path(), &before);
@@ -65,6 +66,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         )
         .await
         .unwrap();
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let service = crate::matter::MatterService::new(home.path());
         service
             .pump(
@@ -100,6 +102,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         )
         .unwrap();
         let (result,version,rv):(String,i64,i64)=c.query_row("SELECT t.result_id,t.version,r.version FROM matter_runs r JOIN matter_results t USING(run_id) WHERE r.session_id=? AND r.state='settled' AND t.finalization_status='pending'",[&session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
         let writer = k.workspace_writer_state(scope).unwrap().unwrap();
         let fence = db::Fence {
