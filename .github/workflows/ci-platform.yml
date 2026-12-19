@@ -241,7 +241,7 @@ jobs:
     name: native-${{ matrix.phase }}
     if: inputs.rust || inputs.l2
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

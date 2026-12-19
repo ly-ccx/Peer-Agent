@@ -880,7 +880,8 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
         .unwrap();
     rt.wake_workspace_for_user_input(&workspace);
 
-    // Wait for the 3rd no-progress settlement to trip the breaker and open `autonomous_chain_limit` gate.
+    // Wait for the 3rd no-progress settlement to trip the breaker, open the
+    // `autonomous_chain_limit` gate, and commit+ack the breaker pause reply on the timeline.
     let gate_action = timeout(E2E_DEADLINE, async {
         loop {
             let view = rpc_call(
@@ -899,13 +900,24 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
                 .as_array()
                 .and_then(|arr| arr.iter().find(|a| a["kind"] == "decision_gate"))
             {
-                break action.clone();
+                let k = MatterKernelV10::open_live(home.path()).unwrap();
+                let snap = k
+                    .read_bot_projection_snapshot(&workspace, &bot_id, &logical, None, 32)
+                    .unwrap();
+                if snap.results.len() == 3
+                    && snap.results.iter().any(|r| {
+                        r.finalization_status == "completed"
+                            && r.timeline_delivery_status == "acked"
+                    })
+                {
+                    break action.clone();
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("3rd consecutive no-progress hop must open autonomous_chain_limit decision gate");
+    .expect("3rd consecutive no-progress hop must open autonomous_chain_limit decision gate and ack pause reply");
 
     let k = MatterKernelV10::open_live(home.path()).unwrap();
     let snap = k
@@ -1163,19 +1175,26 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
         .unwrap();
     rt.wake_workspace_for_user_input(&workspace);
 
-    // Wait until 7 matters settle and the 7th triggers TotalChainLimit breaker (6 prior hops).
-    timeout(Duration::from_secs(45), async {
+    // Wait until 7 matters settle, the 7th triggers TotalChainLimit breaker (6 prior hops),
+    // and the breaker pause reply has been committed and acked on the logical timeline.
+    timeout(E2E_DEADLINE, async {
         loop {
             let k = MatterKernelV10::open_live(home.path()).unwrap();
             let snap = k
                 .read_bot_projection_snapshot(&workspace, &bot_id, &logical, None, 32)
                 .unwrap();
+            let breaker_gate = snap.gates.iter().find(|g| {
+                g.status == "open"
+                    && g.context_md != "autonomous_chain_limit"
+                    && k.is_autonomous_chain_limit_gate(&workspace, &g.gate_id)
+                        .unwrap_or(false)
+            });
             if snap.results.len() == 7
-                && snap.gates.iter().any(|g| {
-                    g.status == "open"
-                        && g.context_md != "autonomous_chain_limit"
-                        && k.is_autonomous_chain_limit_gate(&workspace, &g.gate_id)
-                            .unwrap_or(false)
+                && let Some(gate) = breaker_gate
+                && snap.results.iter().any(|r| {
+                    r.matter_id == gate.matter_id
+                        && r.finalization_status == "completed"
+                        && r.timeline_delivery_status == "acked"
                 })
             {
                 break;
@@ -1184,16 +1203,21 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
         }
     })
     .await
-    .expect("6 autonomous hops must succeed and 7th settlement must trip TotalChainLimit breaker");
+    .expect(
+        "6 autonomous hops must succeed, 7th settlement must trip TotalChainLimit breaker, and pause reply must ack",
+    );
 
     assert_eq!(autonomous_wakes_seen.load(Ordering::SeqCst), 6);
     let halt_window = read_chat_window(home.path(), &workspace, &bot_id, &logical);
-    assert!(halt_window["messages"].as_array().unwrap().iter().any(|m| {
-        m["kind"] == "agent_reply"
-            && m["content"]
-                .as_str()
-                .is_some_and(|c| c.contains("连续 6 轮自主推进上限"))
-    }));
+    assert!(
+        halt_window["messages"].as_array().unwrap().iter().any(|m| {
+            m["kind"] == "agent_reply"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("连续 6 轮自主推进上限"))
+        }),
+        "expected TotalChainLimit breaker pause reply in chat window: {halt_window}"
+    );
 
     // Owner sends a new real message -> resets watermark to 0/6 -> Step 8 settles and wakes Main Bot!
     rt.host
