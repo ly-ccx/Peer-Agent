@@ -15,7 +15,6 @@ use peer_protocol::{
     },
     verification::{DeliveryValidity, DeterministicGate},
 };
-use peer_runtime::manifest::RuntimeInstanceStore;
 use peer_store::PolicyStore;
 use std::{fs, path::Path, process::Command};
 
@@ -54,7 +53,11 @@ fn init_git_repo(repo: &Path) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
+#[cfg(unix)]
 fn seed_five_engines(home: &Path, bin_dir: &Path) -> Vec<(&'static str, Option<Value>)> {
+    use peer_runtime::manifest::RuntimeInstanceStore;
+    use std::os::unix::fs::PermissionsExt;
+
     fs::create_dir_all(bin_dir).unwrap();
     let codex_script = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -133,18 +136,9 @@ print(json.dumps({
     ];
     let store = RuntimeInstanceStore::new(home);
     for (id, manifest, name, bin, script) in specs {
-        let exe_name = if cfg!(windows) {
-            format!("{bin}.exe")
-        } else {
-            bin.to_owned()
-        };
-        let exe = bin_dir.join(exe_name);
+        let exe = bin_dir.join(bin);
         fs::write(&exe, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         let mut instance = json!({
             "instanceId": id,
             "manifestId": manifest,
@@ -169,6 +163,13 @@ print(json.dumps({
         ("opencode", Some(json!({"instanceId": "opencode-test"}))),
         ("acp", Some(json!({"instanceId": "acp-test"}))),
     ]
+}
+
+#[cfg(not(unix))]
+fn seed_five_engines(_home: &Path, _bin_dir: &Path) -> Vec<(&'static str, Option<Value>)> {
+    // External fixture CLIs are Unix shebang scripts (`#!/usr/bin/env python3` / `sh`) that
+    // cannot be spawned directly as PE `.exe` binaries on Windows; run builtin PeerCore instead.
+    vec![("peer_core", None)]
 }
 
 fn set_access(home: &Path, scope: &str, _conv_id: &str, level: LocalAccessLevel) {
@@ -297,30 +298,33 @@ fn r07v2_s1_non_git_empty_and_over_4096_files_five_engines_in_place_zero_discove
                 .unwrap();
         }
         // Also verify Codex write-worker still hits ADR 154 permission fence, NOT worktree lock.
-        let codex_write_err = service
-            .dispatch_supervised(
-                host.supervisor(),
-                &LiveDispatch {
-                    scope,
-                    workspace: ws_path,
-                    conversation_id: &parent,
-                    anchors: &["u-codex-write".to_owned()],
-                    holds_lease: true,
-                },
-                &json!({
-                    "operationId": format!("s1-{ws_label}-codex-write-fence"),
-                    "title": "Codex write fence check",
-                    "goal": "Ensure ADR 154 fence stays intact.",
-                    "doneMeans": ["Fence verified."],
-                    "specBody": "Verify permission fence.",
-                    "accessMode": "workspace_write",
-                    "workspaceBinding": "in_place",
-                    "runtimeSpec": {"instanceId": "codex-test"},
-                }),
-            )
-            .unwrap_err()
-            .project_error();
-        assert_eq!(codex_write_err.code, "runtime_worker_permission_unverified");
+        #[cfg(unix)]
+        {
+            let codex_write_err = service
+                .dispatch_supervised(
+                    host.supervisor(),
+                    &LiveDispatch {
+                        scope,
+                        workspace: ws_path,
+                        conversation_id: &parent,
+                        anchors: &["u-codex-write".to_owned()],
+                        holds_lease: true,
+                    },
+                    &json!({
+                        "operationId": format!("s1-{ws_label}-codex-write-fence"),
+                        "title": "Codex write fence check",
+                        "goal": "Ensure ADR 154 fence stays intact.",
+                        "doneMeans": ["Fence verified."],
+                        "specBody": "Verify permission fence.",
+                        "accessMode": "workspace_write",
+                        "workspaceBinding": "in_place",
+                        "runtimeSpec": {"instanceId": "codex-test"},
+                    }),
+                )
+                .unwrap_err()
+                .project_error();
+            assert_eq!(codex_write_err.code, "runtime_worker_permission_unverified");
+        }
     }
 }
 
@@ -351,24 +355,30 @@ fn r07v2_s2_multi_repo_parent_and_global_bot_in_place_admission() {
     set_access(&home, scope, &parent, LocalAccessLevel::FullLocal);
     host.ensure_lease(scope).unwrap();
 
-    for (op_id, access, runtime_spec) in [
-        ("multi-write-peer", "workspace_write", None),
+    let multi_cases = [
+        ("multi-write-peer", "workspace_write", None::<Value>),
+        #[cfg(not(unix))]
+        ("multi-ro-peer", "read_only", None::<Value>),
+        #[cfg(unix)]
         (
             "multi-write-claude",
             "workspace_write",
             Some(json!({"instanceId": "claude-test"})),
         ),
+        #[cfg(unix)]
         (
             "multi-write-acp",
             "workspace_write",
             Some(json!({"instanceId": "acp-test"})),
         ),
+        #[cfg(unix)]
         (
             "multi-ro-codex",
             "read_only",
             Some(json!({"instanceId": "codex-test"})),
         ),
-    ] {
+    ];
+    for (op_id, access, runtime_spec) in multi_cases {
         let before = crate::worktree::discover_call_count_for(&parent_dir);
         let mut args = json!({
             "operationId": op_id,
@@ -419,24 +429,30 @@ fn r07v2_s2_multi_repo_parent_and_global_bot_in_place_admission() {
     set_access(&home, g_scope, &g_parent, LocalAccessLevel::FullLocal);
     host.ensure_lease(g_scope).unwrap();
 
-    for (op_id, access, runtime_spec) in [
-        ("global-write-peer", "workspace_write", None),
+    let global_cases = [
+        ("global-write-peer", "workspace_write", None::<Value>),
+        #[cfg(not(unix))]
+        ("global-ro-peer", "read_only", None::<Value>),
+        #[cfg(unix)]
         (
             "global-write-claude",
             "workspace_write",
             Some(json!({"instanceId": "claude-test"})),
         ),
+        #[cfg(unix)]
         (
             "global-write-opencode",
             "workspace_write",
             Some(json!({"instanceId": "opencode-test"})),
         ),
+        #[cfg(unix)]
         (
             "global-ro-codex",
             "read_only",
             Some(json!({"instanceId": "codex-test"})),
         ),
-    ] {
+    ];
+    for (op_id, access, runtime_spec) in global_cases {
         let mut args = json!({
             "operationId": op_id,
             "title": format!("Global {op_id}"),
@@ -487,7 +503,6 @@ fn r07v2_s2_multi_repo_parent_and_global_bot_in_place_admission() {
 fn r07v2_s3_read_only_on_dirty_git_repo_external_four_engines_in_place() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let bins = temp.path().join("bins");
     let repo = temp.path().join("dirty-repo");
     init_git_repo(&repo);
     // Dirty the repo with staged, unstaged, and untracked changes.
@@ -496,7 +511,13 @@ fn r07v2_s3_read_only_on_dirty_git_repo_external_four_engines_in_place() {
     fs::write(repo.join("README.md"), "unstaged\n").unwrap();
     fs::write(repo.join("untracked.tmp"), "dirty\n").unwrap();
 
-    let engines = seed_five_engines(&home, &bins);
+    #[cfg(unix)]
+    let engines = seed_five_engines(&home, &temp.path().join("bins"));
+    #[cfg(unix)]
+    let targets: &[(&str, Option<Value>)] = &engines[1..];
+    #[cfg(not(unix))]
+    let targets: &[(&str, Option<Value>)] = &[("peer_core_1", None), ("peer_core_2", None)];
+
     let host = crate::NativeProjectHost::new(&home, "test-host", Some(4)).unwrap();
     let (entry, profile) = host.bind_workspace(&repo, Some("Dirty Repo")).unwrap();
     let scope = &entry.workspace_id;
@@ -507,7 +528,18 @@ fn r07v2_s3_read_only_on_dirty_git_repo_external_four_engines_in_place() {
 
     let before_discover = crate::worktree::discover_call_count_for(&repo);
     let mut run_ids = Vec::new();
-    for (engine_name, runtime_spec) in engines.iter().skip(1) {
+    for (engine_name, runtime_spec) in targets {
+        let mut args = json!({
+            "operationId": format!("s3-ro-{engine_name}"),
+            "title": format!("Read-only audit via {engine_name}"),
+            "goal": "Read repo structure without modifying anything.",
+            "doneMeans": ["Deliver markdown analysis."],
+            "specBody": "Inspect files read-only.",
+            "accessMode": "read_only",
+        });
+        if let Some(spec) = runtime_spec {
+            args["runtimeSpec"] = spec.clone();
+        }
         let receipt = service
             .dispatch_supervised(
                 host.supervisor(),
@@ -518,17 +550,9 @@ fn r07v2_s3_read_only_on_dirty_git_repo_external_four_engines_in_place() {
                     anchors: &[format!("ro-{engine_name}")],
                     holds_lease: true,
                 },
-                &json!({
-                    "operationId": format!("s3-ro-{engine_name}"),
-                    "title": format!("Read-only audit via {engine_name}"),
-                    "goal": "Read repo structure without modifying anything.",
-                    "doneMeans": ["Deliver markdown analysis."],
-                    "specBody": "Inspect files read-only.",
-                    "accessMode": "read_only",
-                    "runtimeSpec": runtime_spec.clone().unwrap(),
-                }),
+                &args,
             )
-            .unwrap_or_else(|e| panic!("external read_only {engine_name} must succeed: {e:?}"));
+            .unwrap_or_else(|e| panic!("read_only {engine_name} must succeed: {e:?}"));
         assert_eq!(receipt["ok"], true);
         let run_id = receipt["runId"].as_str().unwrap().to_owned();
         let plan = host
@@ -539,8 +563,12 @@ fn r07v2_s3_read_only_on_dirty_git_repo_external_four_engines_in_place() {
         assert!(plan["deliveryBinding"]["worktreePath"].is_null());
         run_ids.push(run_id);
     }
-    // All 4 external read-only runs ran concurrently with zero worktree creation & zero discover!
+    // Concurrent read-only runs succeeded with zero worktree creation & zero discover!
+    assert_eq!(run_ids.len(), targets.len());
+    #[cfg(unix)]
     assert_eq!(run_ids.len(), 4);
+    #[cfg(not(unix))]
+    assert_eq!(run_ids.len(), 2);
     assert_eq!(
         crate::worktree::discover_call_count_for(&repo),
         before_discover

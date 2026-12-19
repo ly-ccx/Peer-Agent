@@ -849,7 +849,20 @@ mod tests {
         assert!(mounted_read(&root, &image, "local.file.read").is_none());
         assert!(read_image(&spec).is_none());
         assert!(read_image(&other).is_none());
-        assert!(read_image(&root.join("../bound/shot.png")).is_none());
+        // Rust 1.100+ on Windows collapses `..` during `Path::join` on `\\?\` verbatim
+        // paths before `mounted_read` sees them. Construct raw paths that preserve `..`
+        // segments directly across relative, forward-slash, backslash, and plain forms.
+        assert!(read_image(Path::new("../bound/shot.png")).is_none());
+        let slash_traversal = PathBuf::from(format!("{}/../bound/shot.png", root.display()));
+        let backslash_traversal = PathBuf::from(format!(r"{}\..\bound\shot.png", root.display()));
+        assert!(read_image(&slash_traversal).is_none());
+        assert!(read_image(&backslash_traversal).is_none());
+        if let Some(stripped) = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            let plain_slash = PathBuf::from(format!("{stripped}/../bound/shot.png"));
+            let plain_backslash = PathBuf::from(format!(r"{stripped}\..\bound\shot.png"));
+            assert!(read_image(&plain_slash).is_none());
+            assert!(read_image(&plain_backslash).is_none());
+        }
         #[cfg(unix)]
         {
             let link = root.join("link.png");
@@ -860,6 +873,9 @@ mod tests {
 
     #[test]
     fn verbatim_parent_dir_segments_are_rejected_cross_platform() {
+        assert!(has_parent_dir_segment(Path::new(
+            r"\\?\C:\Users\runner\bound/../bound/shot.png"
+        )));
         assert!(has_parent_dir_segment(Path::new(
             r"\\?\C:\Users\runner\bound\../bound/shot.png"
         )));
