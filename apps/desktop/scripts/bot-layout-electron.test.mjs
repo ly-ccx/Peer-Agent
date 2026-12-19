@@ -32,7 +32,7 @@ test('BotListShell preserves the reading stage, composer controls and drawer foc
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const resize = async width => {
     await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 720), width);
-    await page.waitForFunction(w => innerWidth === w, width);
+    await page.waitForFunction(w => innerWidth === w, width, { polling: 50 });
   };
   const check = async () => {
     const geometry = await page.evaluate(composerGeometry);
@@ -55,7 +55,7 @@ test('BotListShell preserves the reading stage, composer controls and drawer foc
     for (const dismissal of ['Escape', 'outside']) {
       await identity.click();
       await panel.waitFor();
-      await page.waitForFunction(() => document.activeElement.closest('.bot-drawer-panel'));
+      await page.waitForFunction(() => document.activeElement.closest('.bot-drawer-panel'), undefined, { polling: 50 });
       assert.equal(await page.locator('[role="dialog"], [aria-modal="true"]').count(), 0);
       assert.equal((await check()).stage, before.stage);
       assert.ok(await panel.evaluate(node => node.getBoundingClientRect().bottom
@@ -63,7 +63,7 @@ test('BotListShell preserves the reading stage, composer controls and drawer foc
       if (dismissal === 'Escape') await page.keyboard.press('Escape');
       else await page.mouse.click(sidebar === 240 ? 100 : sidebar + 50, 200);
       await panel.waitFor({ state: 'detached' });
-      await page.waitForFunction(() => document.activeElement.matches('.bot-main-identity'));
+      await page.waitForFunction(() => document.activeElement.matches('.bot-main-identity'), undefined, { polling: 50 });
     }
   }
   const chrome = await page.evaluate(() => innerWidth - document.querySelector('.bot-main-thread').getBoundingClientRect().width);
@@ -95,7 +95,7 @@ test('entity links reclaim the work panel after reply details and navigation', a
   const heading = '.resource-detail-heading';
   const verify = async id => {
     await page.locator('.matter-ledger-bar nav').filter({ hasText: '#' + id }).waitFor();
-    await page.waitForFunction(() => !document.querySelector('.bot-work-panel').getAnimations().length);
+    await page.waitForFunction(() => !document.querySelector('.bot-work-panel').getAnimations().length, undefined, { polling: 50 });
     const metrics = await page.evaluate(() => {
       const chat = document.querySelector('.bot-work-primary');
       const work = document.querySelector('.bot-work-panel');
@@ -143,7 +143,7 @@ test('entity links reclaim the work panel after reply details and navigation', a
       await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 840), width);
       await open('reclick', theme);
       await page.getByText('peer-dev', { exact: true }).first().evaluate(b => b.click());
-      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme, { polling: 50 });
       await link(58);
       await click(back);
       await link(58);
@@ -204,7 +204,7 @@ test('post-decision handoff keeps acked conclusion in natural chronological orde
       const el = document.querySelector('#bot-msg-reply-final');
       const rect = el.getBoundingClientRect();
       return el.contains(document.elementFromPoint(rect.left + 10, rect.top + 10)) && !document.getAnimations().some(a => a.effect?.getTiming().iterations !== Infinity && a.playState === 'running');
-    });
+    }, undefined, { polling: 50 });
     await capture('item-523-post-decision-' + theme + '.png');
     assert.ok(await page.evaluate(() => window.reads.length && !window.reads.some(p => p.includeQuietFeed)));
     assert.equal(await page.locator('.bot-thread .projection-entry[data-result]').count(), 0);

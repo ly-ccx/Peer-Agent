@@ -1,7 +1,6 @@
 use super::*;
 use std::collections::HashMap;
 
-#[cfg(unix)]
 async fn wait_for_worker_review(home: &Path, scope: &str, matter: &str) {
     let db = rusqlite::Connection::open_with_flags(
         home.join(peer_store::matter::MATTER_DATABASE),
@@ -20,6 +19,7 @@ async fn wait_for_worker_review(home: &Path, scope: &str, matter: &str) {
     });
 }
 
+#[cfg(unix)]
 fn bound_plan(home: &Path, run: &Value) -> Value {
     let plan_id = run["planId"].as_str().unwrap();
     assert!(
@@ -2750,5 +2750,6 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
 #[path = "delivered_cleanup.rs"]
 mod delivered_cleanup;
 
+#[cfg(unix)]
 #[path = "../../../peer-store/tests/support/pending.rs"]
 mod pending;

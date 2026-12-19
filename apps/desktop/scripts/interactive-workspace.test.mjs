@@ -64,15 +64,39 @@ async function renderer(output) {
 }
 
 async function reloadSavedWorkspace(electron, page) {
-  const saved = page.getByText('You can close or reload again.', { exact: true });
+  const savedText = 'You can close or reload again.';
+  const protectedText = 'Conditions or layout are not confirmed saved. This window is preserved. Finish input or resolve saving before closing or reloading.';
+  const saved = page.getByText(savedText, { exact: true });
   for (let attempt = 0; attempt < 3; attempt++) {
     const keepWorking = page.getByRole('button', { name: 'Keep working', exact: true });
     if (await keepWorking.isVisible()) await keepWorking.click();
-    const loaded = page.waitForEvent('domcontentloaded').then(() => 'loaded');
-    const settled = saved.waitFor().then(() => 'saved');
-    const protectedView = page.getByText('Conditions or layout are not confirmed saved. This window is preserved. Finish input or resolve saving before closing or reloading.', { exact: true }).waitFor().then(() => 'protected');
-    await electron.evaluate(() => globalThis.workspaceFixture.reloadSource());
-    const outcome = await Promise.race([loaded, settled, protectedView]);
+    let onLoad;
+    const loaded = new Promise(resolve => {
+      onLoad = () => resolve('loaded');
+      page.once('domcontentloaded', onLoad);
+    });
+    const recovery = page.waitForFunction(
+      ([s, p]) => {
+        const text = document.body?.innerText ?? '';
+        if (text.includes(s)) return 'saved';
+        if (text.includes(p)) return 'protected';
+        return false;
+      },
+      [savedText, protectedText],
+      { polling: 50, timeout: 15_000 },
+    ).then(handle => handle.jsonValue()).catch(err => {
+      if (/Execution context was destroyed|Target page, context or browser has been closed/.test(String(err?.message ?? err))) {
+        return new Promise(() => {});
+      }
+      throw err;
+    });
+    let outcome;
+    try {
+      await electron.evaluate(() => globalThis.workspaceFixture.reloadSource());
+      outcome = await Promise.race([loaded, recovery]);
+    } finally {
+      page.off('domcontentloaded', onLoad);
+    }
     if (outcome === 'loaded') return;
     if (outcome === 'protected') {
       await page.getByRole('button', { name: 'Retry saving', exact: true }).click(); await saved.waitFor();
@@ -81,7 +105,7 @@ async function reloadSavedWorkspace(electron, page) {
   throw Error('The saved workspace did not accept the explicit reload retry');
 }
 
-test('the main workspace opens canonical interactive deliveries, restores result tabs and hands off the exact fixed result', { timeout: 150_000 }, async () => {
+test('the main workspace opens canonical interactive deliveries, restores result tabs and hands off the exact fixed result', { timeout: 150_000 }, async t => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-interactive-workspace-')), output = path.join(root, 'renderer');
   await renderer(output);
   const location = pathToFileURL(path.join(output, 'index.html')).href, mainFile = path.join(root, 'main.mjs');
@@ -126,7 +150,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
       +Array.from({length:32},(_,i)=>'Text("Saved model observation '+i+'. Fixed content preserves the reading position while changing local conditions.")').join(',')+'])';
     const draft={publication:{kind:'create'},title:'Workspace trial',textFallback:'Unverified saved model trial.',program,inputs:[]};
     const receipt=resultStore.commitPublication({owner,source:{conversationId:'worker',sessionId:'session',planId:'plan',executionEpoch:'epoch',toolCallId:'publication'},draft,content:await validateDraft(draft),provenance:[],dataLevel:'D3_private',grant:{toolCallId:'publication',grantId:'fixture-grant',granted:true}},()=>true);resultStore.markIndexed(receipt.callRef,receipt.indexEntry);
-    const windows=createTrustedWindowRegistry(),source=createWindow({show:process.platform==='linux',width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
+    const keepVisible = process.env.PEER_ELECTRON_SHOW_WINDOW === '1' || (process.env.PEER_ELECTRON_SHOW_WINDOW !== '0' && process.env.CI === 'true');
+    const windows=createTrustedWindowRegistry(),source=createWindow({show:process.platform==='linux',focusable:keepVisible,width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
     if (process.env.CI === 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') source.show=()=>{};
     windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
     let host,activeOwner=owner,settingsWrites=[],fileReads=0,legacyHistoryWrites=0,blockedCloses=0,closeAttempts=0,navigations=0;
@@ -157,7 +182,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     };
     const nativeWindows=[];
     function FixtureWindow(options) {
-      const win=createWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
+      const win=createWindow({...options,focusable:keepVisible,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
       if (process.env.CI === 'true' && process.platform !== 'linux' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') win.show=()=>{};
       nativeWindows.push(win);return win;
     }
@@ -229,6 +254,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);
   const electron = await launchElectronTest({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } }, process.platform === 'linux' ? 'inactive' : 'hidden');
+  const killElectron = () => { try { electron.process()?.kill('SIGKILL'); } catch {} };
+  t.signal.addEventListener('abort', killElectron, { once: true });
   const errors = [], external = [];
   const observe = page => { page.on('pageerror', error => errors.push(error.message)); page.on('console', event => { if (event.type() === 'error') errors.push(event.text()); }); page.on('websocket', socket => external.push(socket.url()));
     page.on('dialog', dialog => { void dialog.dismiss().catch(error => { if (!error.message.includes('No dialog is showing')) errors.push(error.message); }); }); };
@@ -294,15 +321,15 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.equal((await electron.evaluate(() => globalThis.workspaceFixture.inputs())).messages.length, 0, 'preparation cannot submit');
     await page.screenshot({ path: path.join(root, 'workspace-draft-prepared.png'), animations: 'disabled' });
     await page.locator('.resource-interactive-body').evaluate(node => { node.scrollTop = 440; node.dispatchEvent(new Event('scroll')); });
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
-    await page.waitForFunction(async () => { const { fixture } = await window.peerAgent.getBootstrap(); const { workspaceId, conversationId } = fixture.owner; const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } }); return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top >= 400; });
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
+    await page.waitForFunction(async () => { const { fixture } = await window.peerAgent.getBootstrap(); const { workspaceId, conversationId } = fixture.owner; const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } }); return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top >= 400; }, undefined, { polling: 50 });
     await page.screenshot({ path: path.join(root, 'workspace-saved-light.png'), animations: 'disabled' });
     await page.getByRole('button', { name: 'Close tab: Workspace trial', exact: true }).click();
     await page.getByLabel('Divisor', { exact: true }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Open interactive result', exact: true }).click();
     await page.getByLabel('Divisor', { exact: true }).waitFor();
     assert.equal(await page.getByLabel('Divisor', { exact: true }).inputValue(), '5');
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
     const position = page.locator('.resource-interactive-body');
     const retryLoading = page.getByRole('button', { name: 'Retry loading layout', exact: true });
     const reopenAfterTimeout = async () => {
@@ -317,7 +344,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await reopenAfterTimeout();
     const content = await position.elementHandle();
     await retryLoading.click();
-    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400);
+    await page.waitForFunction(() => document.querySelector('.resource-interactive-body').scrollTop >= 400, undefined, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.releaseLayoutRead());
     assert.equal(await position.evaluate((node, original) => node === original, content), true, 'layout recovery restores reading without remounting the result');
     await content.dispose();
@@ -335,7 +362,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       const { workspaceId, conversationId } = fixture.owner;
       const reply = await window.peerAgent.resourcePresentation.readLayout({ owner: { workspaceId, conversationId } });
       return reply.ok && reply.snapshot?.interactive.tabs[0]?.navigation?.top === top;
-    }, localReading);
+    }, localReading, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.releaseLayoutRead());
     assert.equal(await position.evaluate(node => node.scrollTop), localReading, 'late layout receipts cannot overwrite active reading');
     await page.screenshot({ path: path.join(root, 'workspace-layout-reading-recovered.png'), animations: 'disabled' });
@@ -358,10 +385,10 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await native.screenshot({ path: path.join(root, 'native-draft-prepared.png'), animations: 'disabled' });
     await native.getByRole('button', { name: 'Return to source conversation', exact: true }).click();
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await page.waitForFunction(() => document.querySelector('.interactive-field input')?.disabled === true);
+    await page.waitForFunction(() => document.querySelector('.interactive-field input')?.disabled === true, undefined, { polling: 50 });
     assert.equal(await page.locator('.bot-composer textarea').inputValue(), 'Keep this draft');
     await page.locator('.bot-composer button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector('.bot-composer textarea')?.value === '');
+    await page.waitForFunction(() => document.querySelector('.bot-composer textarea')?.value === '', undefined, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.consume());
     const sent = await electron.evaluate(() => globalThis.workspaceFixture.inputs());
     assert.equal(sent.messages.length, 1); assert.equal(sent.messages[0].content, 'Keep this draft');
@@ -370,7 +397,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.deepEqual(sent.messages[0].selected.map(row => row.version.values.$x), [5, 4]);
     await page.locator('.bot-composer textarea').fill('Keep this draft');
     await page.getByRole('button', { name: 'Continue calculation here', exact: true }).click();
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '4'));
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '4'), undefined, { polling: 50 });
     for (const [kind, local, remote] of [['committed', '6', '7'], ['uncommitted', '8', '9']]) {
       await electron.evaluate((_electron, kind) => globalThis.workspaceFixture.failSave(kind), kind);
       await page.getByLabel('Divisor', { exact: true }).fill(local);
@@ -393,7 +420,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await page.getByRole('button', { name: 'Use saved layout', exact: true }).waitFor();
     await page.locator('.resource-interactive-body').evaluate(node => { node.scrollTop = 900; node.dispatchEvent(new Event('scroll')); });
     await page.getByRole('button', { name: 'Use saved layout', exact: true }).click();
-    await page.waitForFunction(() => { const top = document.querySelector('.resource-interactive-body')?.scrollTop; return top >= 100 && top < 200; });
+    await page.waitForFunction(() => { const top = document.querySelector('.resource-interactive-body')?.scrollTop; return top >= 100 && top < 200; }, undefined, { polling: 50 });
     await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
     await page.screenshot({ path: path.join(root, 'workspace-restored-dark.png'), animations: 'disabled' });
     const layout = await electron.evaluate(() => globalThis.workspaceFixture.layout());
@@ -453,7 +480,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await page.getByRole('button', { name: 'Open newer version', exact: true }).click();
     await page.getByRole('tab', { name: 'Workspace trial updated', exact: true }).waitFor();
     assert.equal(await page.getByRole('tab', { name: 'Workspace trial updated', exact: true }).evaluate(node => node === document.activeElement), true, 'explicit navigation keeps focus on the selected resource tab');
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '9'));
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('label')).some(label => label.textContent === 'Divisor' && label.control?.value === '9'), undefined, { polling: 50 });
     assert.equal((await electron.evaluate((_electron, reference) => globalThis.workspaceFixture.snapshot(reference), next)).values.$x, 9);
     const shownSurface = page.locator('.resource-interactive-view[data-active="true"] .interactive-surface');
     const hiddenView = page.locator('.resource-interactive-view[data-active="false"]');
@@ -510,7 +537,18 @@ test('the main workspace opens canonical interactive deliveries, restores result
     }, raw);
     // Establish both fixed views and their saved layout before creating an
     // unsaved layout change alongside the unfinished condition edit.
-    await page.bringToFront();
+    const keepVisible = process.env.PEER_ELECTRON_SHOW_WINDOW === '1' || (process.env.PEER_ELECTRON_SHOW_WINDOW !== '0' && process.env.CI === 'true');
+    if (keepVisible) await page.bringToFront();
+    else {
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      assert.equal(
+        await electron.evaluate(
+          ({ BrowserWindow }, requireHidden) => BrowserWindow.getAllWindows().some(w => (requireHidden && w.isVisible()) || w.isFocused()),
+          process.platform !== 'linux',
+        ),
+        false,
+      );
+    }
     await compose(revised.getByLabel('Trial name', { exact: true }), 'Native local recovery');
     await compose(page.getByLabel('Trial name', { exact: true }), 'Main local recovery');
     await page.waitForFunction(async version => {
@@ -522,7 +560,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       return !!active && active.reference.contentVersion !== version
         && layout.tabs.some(tab => tab.reference.contentVersion === version)
         && !document.querySelector('.resource-layout-notice');
-    }, next.contentVersion);
+    }, next.contentVersion, { polling: 50 });
     await electron.evaluate(() => globalThis.workspaceFixture.rejectLayoutWrites());
     const readingChanged = await page.locator('.resource-interactive-view[data-active="true"] .resource-interactive-body').evaluate(node => {
       const previous = node.scrollTop;
@@ -551,7 +589,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await revised.waitForFunction(() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Check previous save');
       return !!btn && !btn.disabled;
-    });
+    }, undefined, { polling: 50 });
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
     await electron.evaluate(() => globalThis.workspaceFixture.allowOutcome());
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).click();
@@ -668,6 +706,17 @@ test('the main workspace opens canonical interactive deliveries, restores result
     }).catch(() => null) : null;
     if (page && !page.isClosed()) { console.log('Workspace fixture diagnostics:', JSON.stringify({ text: (await page.locator('body').innerText()).slice(0, 2600), nativeReading, errors, root })); await page.screenshot({ path: path.join(root, 'workspace-failed.png'), animations: 'disabled' }); }
     throw error;
-  } finally { await electron.evaluate(({BrowserWindow})=>{for(const window of BrowserWindow.getAllWindows())window.destroy()}).catch(()=>{}); await electron.close(); }
+  } finally {
+    t.signal.removeEventListener('abort', killElectron);
+    let closeTimer;
+    await Promise.race([
+      (async () => {
+        await electron.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+        await electron.close().catch(() => {});
+      })(),
+      new Promise(resolve => { closeTimer = setTimeout(() => { killElectron(); resolve(); }, 10_000); }),
+    ]);
+    clearTimeout(closeTimer);
+  }
   console.log(`Interactive workspace screenshots: ${root}`);
 });
