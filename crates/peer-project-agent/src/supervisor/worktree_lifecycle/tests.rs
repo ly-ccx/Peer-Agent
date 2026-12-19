@@ -362,6 +362,7 @@ async fn adr144_restart_reconciles_preparation_and_retains_unknown_write_scope()
     supervisor.save_plan_json(&old).unwrap();
     let reopened = SessionSupervisor::new(&supervisor.data_home, None);
     for _ in 0..2 {
+        f.renew_lease();
         reopened
             .recover_workspace(&f.scope, &CancellationToken::new(), true)
             .await
@@ -458,6 +459,7 @@ async fn adr144_restart_finalizes_applied_merge_and_targeted_partial_cleanup() {
     assert!(git(repo, &["worktree", "list", "--porcelain"]).contains("prunable"));
     let reopened = SessionSupervisor::new(&supervisor.data_home, None);
     for _ in 0..2 {
+        f.renew_lease();
         reopened
             .recover_workspace(&f.scope, &CancellationToken::new(), true)
             .await
@@ -518,6 +520,7 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
     let spawn = || {
         let mut request = f.request("auto", None, None);
         request.required_capabilities = vec!["file-write".to_owned(), "shell".to_owned()];
+        f.renew_lease();
         let summary = supervisor.spawn_session(request, true).unwrap();
         let plan = supervisor.read_plan(&summary.plan_id).unwrap();
         (summary, plan)
@@ -910,6 +913,7 @@ async fn adr144_restart_preserves_in_progress_merge_and_claims_until_rollback_is
     assert!(repo.join(".git/MERGE_HEAD").is_file());
 
     let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    f.renew_lease();
     reopened
         .recover_workspace(&f.scope, &CancellationToken::new(), true)
         .await
@@ -937,6 +941,7 @@ async fn adr144_restart_preserves_in_progress_merge_and_claims_until_rollback_is
     held["worktreeOperation"]["mergeProcessStopped"] = json!(true);
     reopened.save_plan_json(&held).unwrap();
     git(repo, &["merge", "--abort"]);
+    f.renew_lease();
     reopened
         .recover_workspace(&f.scope, &CancellationToken::new(), true)
         .await
@@ -983,6 +988,7 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
         interrupted.push((summary, root));
     }
     let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    f.renew_lease();
     reopened
         .recover_workspace(&f.scope, &CancellationToken::new(), true)
         .await
@@ -1037,6 +1043,7 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
     };
     assert_eq!(resume().unwrap_err().code, WORKTREE_WRITE_RECONCILIATION);
     resources.finish_owned(&claim, &now_iso()).unwrap();
+    f.renew_lease();
     assert_eq!(resume().unwrap()["status"], "queued");
     assert_eq!(resume().unwrap()["status"], "queued");
     let mut recovered = reopened.read_plan(&writer.plan_id).unwrap();
@@ -1065,6 +1072,7 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
     assert_eq!(plan["worktreeWriteRecovery"]["disposition"], "discard");
     assert_eq!(plan["worktreeCleanup"]["status"], "cleaned");
 
+    f.renew_lease();
     f.host.supervisor().promote_queued(&f.scope, true).unwrap();
     let promoted = reopened.read_plan(&writer.plan_id).unwrap();
     assert_eq!(promoted["delegationOrigin"]["phase"], "running");
@@ -1126,6 +1134,7 @@ async fn repaired_handoff(tip_changed: bool) {
         commit(repo, "target");
         request.base_ref = Some(baseline);
     }
+    f.renew_lease();
     let summary = supervisor.spawn_session(request, true).unwrap();
     let mut plan = supervisor.read_plan(&summary.plan_id).unwrap();
     let bound_tip = plan["deliveryBinding"]["expectedTargetTip"].clone();
@@ -1153,6 +1162,7 @@ async fn repaired_handoff(tip_changed: bool) {
         format!("card:question:{}:{question}", summary.session_id)
     };
     let answer = |id: &str, action: &str| {
+        f.renew_lease();
         let request = serde_json::from_value(json!({
             "workspaceId":f.scope,"sessionId":summary.session_id,
             "questionId":id.rsplit(':').next().unwrap(),"cardId":id,
@@ -1248,6 +1258,7 @@ async fn repaired_handoff(tip_changed: bool) {
     assert_eq!(repaired["deliveryReview"]["snapshot"]["targetTip"], target);
     assert_eq!(repaired["deliveryBinding"]["expectedTargetTip"], target);
 
+    f.renew_lease();
     let decision = f
         .host
         .confirm_session_result(&f.scope, &summary.session_id, Some("passed"))
@@ -2900,6 +2911,7 @@ fn sweep_reclaimable_worktrees_reclaims_idle_terminal_and_trims_only_ignored_tar
     tracked_target_plan["updatedAt"] = json!(&stale_at);
     sup.save_plan_json(&tracked_target_plan).unwrap();
 
+    f.renew_lease();
     let report = sup.sweep_reclaimable_worktrees(ws, true, 30 * 60).unwrap();
     assert_eq!(report.errors, 0, "{report:?}");
 
@@ -3142,6 +3154,7 @@ fn merge_to_base_branch_auto_refreshes_advanced_base_tip_without_target_mismatch
     SessionSupervisor::complete_worker_plan(&mut p1, refs1);
     p1["resultAcceptance"] =
         json!({"acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user"});
+    f.renew_lease();
     sup.save_plan_json(&p1).unwrap();
 
     let wt2 = tree(&p2["deliveryBinding"]).to_owned();
@@ -3158,6 +3171,7 @@ fn merge_to_base_branch_auto_refreshes_advanced_base_tip_without_target_mismatch
     SessionSupervisor::complete_worker_plan(&mut p2, refs2);
     p2["resultAcceptance"] =
         json!({"acceptedAt": crate::now_iso_offset_ms(2), "acceptedBy": "user"});
+    f.renew_lease();
     sup.save_plan_json(&p2).unwrap();
 
     // Snapshot BOTH cards BEFORE either merges (both carry stale targetTip and baseBranchTip = train_t0).
@@ -3183,6 +3197,7 @@ fn merge_to_base_branch_auto_refreshes_advanced_base_tip_without_target_mismatch
         "expectedTargetTip": other_t0,
     }))
     .unwrap();
+    f.renew_lease();
     let res1 = f.host.act_handoff_card(&req1);
     assert_eq!(res1["ok"], true, "{res1}");
     assert_eq!(res1["status"], "delivered", "{res1}");
@@ -3203,6 +3218,7 @@ fn merge_to_base_branch_auto_refreshes_advanced_base_tip_without_target_mismatch
         "expectedTargetTip": other_t0,
     }))
     .unwrap();
+    f.renew_lease();
     let res2 = f.host.act_handoff_card(&req2);
     assert_eq!(res2["ok"], true, "{res2}");
     assert_eq!(res2["status"], "delivered", "{res2}");
@@ -3248,6 +3264,7 @@ fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
     SessionSupervisor::complete_worker_plan(&mut p1, refs1);
     p1["resultAcceptance"] =
         json!({"acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user"});
+    f.renew_lease();
     sup.save_plan_json(&p1).unwrap();
 
     let wt2 = tree(&p2["deliveryBinding"]).to_owned();
@@ -3264,6 +3281,7 @@ fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
     SessionSupervisor::complete_worker_plan(&mut p2, refs2);
     p2["resultAcceptance"] =
         json!({"acceptedAt": crate::now_iso_offset_ms(2), "acceptedBy": "user"});
+    f.renew_lease();
     sup.save_plan_json(&p2).unwrap();
 
     // Land Task 1 onto `train` first so `train` advances.
@@ -3279,6 +3297,7 @@ fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
         "expectedTargetTip": other_t0,
     }))
     .unwrap();
+    f.renew_lease();
     assert_eq!(f.host.act_handoff_card(&req1)["status"], "delivered");
     let train_t1 = git(repo, &["rev-parse", "refs/heads/train"]);
 
@@ -3297,6 +3316,7 @@ fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
         "expectedTargetTip": other_t0,
     }))
     .unwrap();
+    f.renew_lease();
     let conflict = f.host.act_handoff_card(&req2);
     assert_eq!(conflict["ok"], false, "{conflict}");
     assert_eq!(conflict["handled"], true, "{conflict}");

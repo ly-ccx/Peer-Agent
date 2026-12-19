@@ -1772,6 +1772,7 @@ mod tests {
             .unwrap();
         let scope = &entry.workspace_id;
         host.ensure_lease(scope).unwrap();
+        let lease_epoch = host.lease_epoch(scope).expect("host lease epoch");
         let mut heads = Vec::new();
         for name in ["Peer-Agent", "Peer-Knowledge"] {
             let repo = workspace.path().join(name);
@@ -1805,6 +1806,7 @@ mod tests {
             heads.push(git(&["rev-parse", "HEAD"]));
         }
 
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let service = MatterService::new(home.path());
         let opened = service
             .create_user(
@@ -1965,6 +1967,7 @@ mod tests {
                 .is_empty()
         );
 
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let write = dispatch(
             id,
             "correct",
@@ -2006,6 +2009,7 @@ mod tests {
         assert_eq!(start.len(), 2);
         assert!(start.contains(&write["run"]["sessionId"].as_str().unwrap().to_owned()));
         assert!(start.contains(&review["run"]["sessionId"].as_str().unwrap().to_owned()));
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         use peer_store::matter::v10 as db;
         let now = chrono::Utc::now().timestamp_millis();
         let sessions =

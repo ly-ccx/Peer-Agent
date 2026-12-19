@@ -766,6 +766,7 @@ fn r07v2_s5_and_s6_zero_commit_and_dirty_worktree_settle_pass_and_l4_merge_guard
         let parent = host.logical_main(&profile).unwrap();
         set_access(&home, scope, &parent, LocalAccessLevel::FullLocal);
         host.ensure_lease(scope).unwrap();
+        let lease_epoch = host.lease_epoch(scope).expect("host lease epoch");
         let service = MatterService::new(&home);
 
         // --- Scenario 5: 0-commit settlement ---
@@ -865,6 +866,7 @@ fn r07v2_s5_and_s6_zero_commit_and_dirty_worktree_settle_pass_and_l4_merge_guard
         assert_eq!(handoff, HandoffOutcome::NothingToMerge);
 
         // --- Scenario 6: Dirty worktree settlement ---
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let dirty_opened = service
             .dispatch_supervised(
                 host.supervisor(),
@@ -948,6 +950,7 @@ fn r07v2_s5_and_s6_zero_commit_and_dirty_worktree_settle_pass_and_l4_merge_guard
         );
 
         // L4 Merge guard MUST hard-refuse with worktree_dirty + uncommitted file list.
+        host.heartbeat_logical_input(scope, &lease_epoch).unwrap();
         let settled_dirty_plan = host
             .supervisor()
             .find_plan_by_session(scope, dirty_session)

@@ -8,6 +8,7 @@ pub(super) struct Fixture {
     pub(super) workspace: TempDir,
     pub(super) host: NativeProjectHost,
     pub(super) scope: String,
+    lease_epoch: String,
     parent: String,
 }
 
@@ -20,12 +21,16 @@ impl Fixture {
             .bind_workspace(workspace.path(), Some("Worktrees"))
             .unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
+        let lease_epoch = host
+            .lease_epoch(&entry.workspace_id)
+            .expect("fixture host lease epoch");
         let parent = host.logical_main(&profile).unwrap();
         Self {
             _home: home,
             workspace,
             host,
             scope: entry.workspace_id,
+            lease_epoch,
             parent,
         }
     }
@@ -71,7 +76,9 @@ impl Fixture {
     }
 
     pub(super) fn renew_lease(&self) {
-        self.host.ensure_lease(&self.scope).unwrap();
+        self.host
+            .heartbeat_logical_input(&self.scope, &self.lease_epoch)
+            .unwrap();
     }
 
     pub(super) fn spawn(
@@ -95,6 +102,7 @@ impl Fixture {
         revision: u64,
         target: Option<&str>,
     ) -> (WorkSessionSummary, bool) {
+        self.renew_lease();
         self.host
             .supervisor()
             .retry_bot_isolation(

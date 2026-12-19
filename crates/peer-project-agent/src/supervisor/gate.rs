@@ -1108,6 +1108,7 @@ fn research_report_passes_on_dirty_main_repo_with_plain_markdown_and_blocks_erro
         .host
         .logical_main(&f.host.profiles().read(&f.scope).unwrap())
         .unwrap();
+    f.renew_lease();
     let opened = service
         .dispatch_supervised(
             sup,
@@ -1233,6 +1234,7 @@ fn default_research_and_code_patch_settle_without_independent_verifier() {
     ));
 
     // 2. Clean code_patch commit in managed worktree without Peer ToolProvenance (like external engine) passes L1!
+    f.renew_lease();
     let opened_code = service
         .dispatch_supervised(
             sup,

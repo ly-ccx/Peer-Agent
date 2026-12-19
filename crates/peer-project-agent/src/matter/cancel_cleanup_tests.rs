@@ -41,6 +41,16 @@ impl Fixture {
         }
     }
 
+    fn refresh_lease(&self) {
+        let epoch = self
+            .host
+            .lease_epoch(&self.scope)
+            .expect("fixture must still hold host lease");
+        self.host
+            .heartbeat_logical_input(&self.scope, &epoch)
+            .unwrap();
+    }
+
     fn turn(&self) -> LiveDispatch<'_> {
         LiveDispatch {
             scope: &self.scope,
@@ -52,6 +62,7 @@ impl Fixture {
     }
 
     fn dispatch(&self, mode: &str, isolation: &str, base_ref: Option<&str>) -> Value {
+        self.refresh_lease();
         let mut args = json!({
             "operationId":"dispatch", "title":"Cleanup Matter", "goal":"Exercise managed cleanup.",
             "doneMeans":["Check real Git state."], "specBody":"Specification.\n",
@@ -84,6 +95,7 @@ impl Fixture {
     }
 
     fn fail_with_code(&self, opened: &Value, code: &str) {
+        self.refresh_lease();
         let run = self.run(opened);
         let matter = matter_id(opened).unwrap();
         assert!(
@@ -127,6 +139,7 @@ impl Fixture {
     }
 
     fn cancel(&self, opened: &Value, operation: &str, cleanup: bool, force: bool) -> Value {
+        self.refresh_lease();
         let receipt = self.service
             .cancel_supervised(self.host.supervisor(), &self.scope, true, &json!({
                 "matterId":opened["matterId"], "operationId":operation, "reason":"Discard this Matter.",
@@ -665,6 +678,7 @@ fn matter_cancel_retries_all_runs_of_a_matter_after_dirty_stop() {
     let fixture = Fixture::new(true);
     let first = fixture.dispatch("worktree", "worktree", None);
     let (old_tree, old_branch) = fixture.tree(&first);
+    fixture.refresh_lease();
     let second = fixture.service.handoff_supervised(
         fixture.host.supervisor(), &fixture.turn(), &json!({
             "matterId":first["matterId"], "operationId":"handoff", "brief":"Continue in a new tree.\n",
