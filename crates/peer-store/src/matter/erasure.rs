@@ -242,14 +242,14 @@ fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
                 |r| r.get(0),
             )?;
             let expected = "CREATE TRIGGER immutable_activity BEFORE UPDATE ON matter_activities\n BEGIN SELECT RAISE(ABORT,'immutable_activity'); END";
-            if trigger != expected {
+            if trigger.replace("\r\n", "\n") != expected {
                 return Err(MatterStoreError::Unavailable);
             }
             tx.execute_batch("DROP TRIGGER immutable_activity")?;
             for key in pending {
                 scrub(&tx, &key)?;
             }
-            tx.execute_batch(expected)?;
+            tx.execute_batch(&trigger)?;
         }
         tx.commit()?;
         let (busy, pages, checkpointed): (i64, i64, i64) =
@@ -594,5 +594,49 @@ mod tests {
             b"shared snapshot"
         );
         assert_eq!(fs::read(archive.join("catalog.json")).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn finish_erasures_accepts_crlf_immutable_activity_trigger_and_preserves_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::tests::live(dir.path(), &["test"]);
+        let scope = MemoryScopeKey::project("test").unwrap();
+        let reference = MemoryRef {
+            scope_key: scope.clone(),
+            id: "crlf-mem-1".into(),
+            revision: MemoryRevision::from_bytes(b"v1"),
+        };
+        store
+            .write("test", |tx| -> MatterStoreResult<()> {
+                tx.create("matter", super::super::tests::document("crlf-secret"))?;
+                tx.link_memory("matter", std::slice::from_ref(&reference))
+            })
+            .unwrap();
+        let crlf_trigger = "CREATE TRIGGER immutable_activity BEFORE UPDATE ON matter_activities\r\n BEGIN SELECT RAISE(ABORT,'immutable_activity'); END";
+        let mut k = store.kernel().unwrap();
+        let conn = k.erasure_connection();
+        conn.execute_batch("DROP TRIGGER immutable_activity;")
+            .unwrap();
+        conn.execute_batch(crlf_trigger).unwrap();
+        let key = token(&scope, &reference.id);
+        begin_erasure(conn, &key).unwrap();
+        finish_erasures(conn).unwrap();
+        let (affected_count, settled): (i64, bool) = conn
+            .query_row(
+                "SELECT affected_count, state='settled' FROM matter_memory_erasures WHERE memory_token=?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(settled);
+        assert_eq!(affected_count, 1);
+        let restored: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='immutable_activity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored, crlf_trigger);
     }
 }

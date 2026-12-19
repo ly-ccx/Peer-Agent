@@ -718,30 +718,7 @@ pub fn handle_bot_get_session(ctx: &ServerContext, params: Value) -> Result<Valu
         .unwrap_or("");
     let detail = params.get("detail").and_then(Value::as_str);
     match get_session_projected(&ctx.config.data_home, session_id, detail) {
-        Some(mut session) => {
-            if let Some(plan_id) = session["report"]["planId"]
-                .as_str()
-                .or_else(|| session["planId"].as_str())
-                .filter(|s| !s.is_empty())
-                && let Ok(Some(plan)) =
-                    peer_store::GoalStore::new(&ctx.config.data_home).read_plan_snapshot(plan_id)
-            {
-                let task_plan = json!({
-                    "planId": plan["planId"],
-                    "conversationId": plan["conversationId"],
-                    "title": plan["title"],
-                    "goal": plan["goal"],
-                    "tasks": plan["tasks"],
-                    "boundaries": plan["boundaries"],
-                    "targetWorkspacePath": plan["targetWorkspacePath"],
-                    "delegationOrigin": plan["delegationOrigin"],
-                    "baseCommit": plan["baseCommit"],
-                    "deliveryBinding": plan["deliveryBinding"],
-                });
-                session["taskPlan"] = task_plan;
-            }
-            Ok(json!({ "ok": true, "session": session }))
-        }
+        Some(session) => Ok(json!({ "ok": true, "session": session })),
         None => Ok(json!({ "ok": false, "code": "NOT_FOUND" })),
     }
 }

@@ -722,7 +722,10 @@ const checkTypography = async () => {
     renameSync(workCommand + '.next', workCommand);
   };
   try { await checkConversationTypography({ page, until, report, captureDirectory: root, send }); }
-  finally { send(initial.conversationMessages); }
+  finally {
+    send(initial.conversationMessages);
+    await page.locator('[data-card-id="typography-worker-shell"]').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+  }
 };
 let updaterSequence = 0;
 const emitUpdaterEvent = async (event, { afterDownloadCall, operation, snapshot } = {}) => {
@@ -1094,8 +1097,14 @@ const fullSuites = [
 
 async function runFullSuites() {
   ranFullSuites = true;
+  let chunkOpen = tracing;
   for (const { id, enabled = true, run } of fullSuites) {
     if (!enabled || l2Shard && !mode.suites.includes(id)) continue;
+    if (tracing) {
+      if (chunkOpen) await app.context().tracing.stopChunk().catch(() => {});
+      await app.context().tracing.startChunk({ title: id }).catch(() => {});
+      chunkOpen = true;
+    }
     console.log(`[bot-shell] ${id}`);
     await run();
     if (l2Shard) report.completedSuites.push(id);
@@ -1184,7 +1193,7 @@ async function runL1Smoke() {
 }
 
 try {
-  app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
+  app = await launchElectronTest({ args: [...(offscreen ? ['--disable-dev-shm-usage'] : []), entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: async () => {
     // A dirty draft's beforeunload can leave Electron's close handshake pending.
@@ -1492,15 +1501,19 @@ try {
   report.ok = true;
 } catch (error) {
   report.error = error.stack; process.exitCode = 1;
-  if (page) report.interactionAfter = await page.evaluate(() => ({ frames: globalThis.rcShellFrameCount, at: Date.now(), hidden: document.hidden, focused: document.hasFocus(), search: [...document.querySelectorAll('.bot-search')].map(node => ({ value: node.value, width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height, visibility: getComputedStyle(node).visibility, display: getComputedStyle(node).display })), composers: document.querySelectorAll('.bot-composer textarea').length })).catch(() => null);
-  if (page && app && !sharedUiOnly) await tracePaging('failure').catch(() => {});
-  if (page) await page.screenshot({ path: path.join(root, 'failure.png') }).catch(() => {});
-  if (page && artifactDirectory) await page.screenshot({ path: path.join(artifactDirectory, 'bot-shell-failure.png') }).catch(() => {});
+  const bounded = (promise, ms = 10000) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(Error('diagnostic timeout')), ms))]);
+  if (page) report.interactionAfter = await bounded(page.evaluate(() => ({ frames: globalThis.rcShellFrameCount, at: Date.now(), hidden: document.hidden, focused: document.hasFocus(), search: [...document.querySelectorAll('.bot-search')].map(node => ({ value: node.value, width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height, visibility: getComputedStyle(node).visibility, display: getComputedStyle(node).display })), composers: document.querySelectorAll('.bot-composer textarea').length }))).catch(() => null);
+  if (page && app && !sharedUiOnly) await bounded(tracePaging('failure')).catch(() => {});
+  if (page) await bounded(page.screenshot({ path: path.join(root, 'failure.png') })).catch(() => {});
+  if (page && artifactDirectory) await bounded(page.screenshot({ path: path.join(artifactDirectory, 'bot-shell-failure.png') })).catch(() => {});
 } finally {
   report.modelFixture = { requests: model.requests, errors: model.errors };
   model.close();
   if (tracing) {
-    await app.context().tracing.stop({ path: path.join(artifactDirectory ?? root, 'bot-shell-trace.zip') }).catch(() => {});
+    await Promise.race([
+      app.context().tracing.stop({ path: path.join(artifactDirectory ?? root, 'bot-shell-trace.zip') }),
+      new Promise(resolve => setTimeout(resolve, 15000)),
+    ]).catch(() => {});
   }
   if (handle) report.ownedStop = await owned.stop({ handleId: handle, reason: 'owned' });
   if (l1Smoke && report.ok && (!report.ownedStop?.exited || child.exitCode !== 0 || report.pageErrors.length
@@ -1529,6 +1542,7 @@ try {
   report.finishedAt = new Date().toISOString();
   report.mainAuthorizationErrors = logs.filter(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED'));
   writeFileSync(path.join(root, 'main.log'), logs.join(''));
+  if (!report.ok && artifactDirectory) writeFileSync(path.join(artifactDirectory, 'bot-shell-main.log'), logs.join(''));
   writeFileSync(path.join(root, 'report.json'), JSON.stringify(report, null, 2));
   if (outputFile) writeFileSync(outputFile, JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ root, ...report }));

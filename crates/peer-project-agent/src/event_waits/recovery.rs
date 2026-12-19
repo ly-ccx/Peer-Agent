@@ -239,10 +239,7 @@ pub(crate) fn recheck(
                             })
                             && !seen.contains(e["eventId"].as_str().unwrap_or_default());
                     }
-                    if e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string() {
-                        return false;
-                    }
-                    true
+                    !(e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string())
                 });
                 Ok(())
             },

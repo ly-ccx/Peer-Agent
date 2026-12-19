@@ -99,7 +99,10 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     // The fixture observes the command before the next genuine UI read.
     await until(() => page.evaluate(() => window.peerAgent.projectAgentListHistory({ unscoped: true })), result => mode === 'unavailable' ? !result.ok : mode === 'empty' ? result.history?.length === 0 : result.history?.length === 48);
   };
-  await page.locator('.bot-settings-button').click();
+  const settingsButton = page.locator('.bot-settings-button');
+  await settingsButton.waitFor({ state: 'visible' });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await settingsButton.click();
   await page.locator('.settings-nav').waitFor();
   assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);
   await page.locator('.settings-nav-header button').click();

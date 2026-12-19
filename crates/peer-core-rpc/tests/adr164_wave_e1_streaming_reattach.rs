@@ -573,26 +573,27 @@ async fn run_one_engine_streaming_reattach(
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("workspace");
     let bin_dir = temp.path().join("bin");
+    let config_dir = temp.path().join("runtime-config");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
     seed_dummy_providers(&home);
     let binary = install_script(&bin_dir, &format!("fixture-{engine_label}"), &script);
 
     let (mut client, shutdown, server_handle) = spawn_server(&home).await;
+    let mut instance = json!({
+        "instanceId": instance_id,
+        "manifestId": manifest_id,
+        "displayName": format!("E1 {engine_label}"),
+        "enabled": true,
+        "authMode": "byos",
+        "binaryPath": binary,
+    });
+    if matches!(manifest_id, "codex" | "claude_code" | "opencode") {
+        instance["configDir"] = json!(config_dir);
+    }
     let reg = client
-        .call(
-            "runtime.instances.upsert",
-            json!({
-                "instance": {
-                    "instanceId": instance_id,
-                    "manifestId": manifest_id,
-                    "displayName": format!("E1 {engine_label}"),
-                    "enabled": true,
-                    "authMode": "byos",
-                    "binaryPath": binary,
-                }
-            }),
-        )
+        .call("runtime.instances.upsert", json!({ "instance": instance }))
         .await;
     assert!(
         reg["error"].is_null(),
@@ -969,9 +970,11 @@ async fn e03_e1_midstream_cancel_and_crash_effect_unknown_settle_stream_without_
         let ws_dir = temp.path().join("ws");
         let bin_dir = temp.path().join("bin");
         let gate_dir = temp.path().join("gates");
+        let config_dir = temp.path().join("runtime-config");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&ws_dir).unwrap();
         fs::create_dir_all(&gate_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
         seed_dummy_providers(&home);
         let binary = install_script(
             &bin_dir,
@@ -989,6 +992,7 @@ async fn e03_e1_midstream_cancel_and_crash_effect_unknown_settle_stream_without_
                         "displayName": "E1 Cancel",
                         "enabled": true,
                         "authMode": "byos",
+                        "configDir": config_dir,
                         "binaryPath": binary,
                     }
                 }),
@@ -1106,9 +1110,11 @@ async fn e03_e1_midstream_cancel_and_crash_effect_unknown_settle_stream_without_
         let ws_dir = temp.path().join("ws");
         let bin_dir = temp.path().join("bin");
         let gate_dir = temp.path().join("gates");
+        let config_dir = temp.path().join("runtime-config");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&ws_dir).unwrap();
         fs::create_dir_all(&gate_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
         seed_dummy_providers(&home);
         let binary = install_script(
             &bin_dir,
@@ -1126,6 +1132,7 @@ async fn e03_e1_midstream_cancel_and_crash_effect_unknown_settle_stream_without_
                         "displayName": "E1 Crash",
                         "enabled": true,
                         "authMode": "byos",
+                        "configDir": config_dir,
                         "binaryPath": binary,
                     }
                 }),
@@ -1258,9 +1265,11 @@ async fn e03_e1_oversize_stream_stays_utf8_bounded_while_preserving_wave_c_overf
     let ws_dir = temp.path().join("ws");
     let bin_dir = temp.path().join("bin");
     let gate_dir = temp.path().join("gates");
+    let config_dir = temp.path().join("runtime-config");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
     fs::create_dir_all(&gate_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
     seed_dummy_providers(&home);
     let binary = install_script(
         &bin_dir,
@@ -1279,6 +1288,7 @@ async fn e03_e1_oversize_stream_stays_utf8_bounded_while_preserving_wave_c_overf
                     "displayName": "E1 Oversize",
                     "enabled": true,
                     "authMode": "byos",
+                    "configDir": config_dir,
                     "binaryPath": binary,
                 }
             }),

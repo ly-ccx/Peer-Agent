@@ -495,7 +495,15 @@ test('explicit user send increments followRequestId and prefers logicalConversat
   await harness.current().send('滴滴滴 还活着吗');
   await harness.flush();
   assert.ok(harness.current().followRequestId > beforeFollow, 'send() must increment followRequestId to pin viewport to bottom');
-  assert.equal(sent.length, 1);
+  const afterSendFollow = harness.current().followRequestId;
+  await harness.current().answer('其它工具里的工作记录', 'card:question:reply:r1');
+  await harness.flush();
+  assert.equal(
+    harness.current().followRequestId,
+    afterSendFollow,
+    'answer() must preserve a reader scroll position instead of forcing auto-scroll',
+  );
+  assert.equal(sent.length, 2);
   assert.notEqual(reads.at(-1)?.conversationId, 'handoff-94c05c5f-stale');
   // Live streaming activity on the authoritative logical conversation L must be accepted,
   // while stale handoff-* activity must not hijack the main conversation.

@@ -189,6 +189,11 @@ pub fn run(
         }
     }
     md.erase_topic(id, now).map_err(err)?;
+    // Release any cached FTS connection before unlinking backing files so Windows
+    // never blocks removal with a sharing violation.
+    if let Some(slot) = super::ADMITTED_FTS.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     // The compatibility index can contain both scopes. It is a disposable
     // cache; discard every backing file while the Legacy writer gate is held.
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -200,9 +205,6 @@ pub fn run(
             fs::remove_file(&path).map_err(|_| blocked())?;
             sync_memory_directory(path.parent().ok_or_else(blocked)?).map_err(|_| blocked())?;
         }
-    }
-    if let Some(slot) = super::ADMITTED_FTS.get() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     lock.check(&directory)?;
     db.finish_purge(&scope, id).map_err(err)?;
