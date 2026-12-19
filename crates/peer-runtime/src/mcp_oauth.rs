@@ -149,13 +149,35 @@ impl Flow {
         let mut manager = AuthorizationManager::new_with_oauth_http_client(raw, client)
             .await
             .map_err(|_| "mcp_oauth_config_invalid")?;
-        let resolution = bounded(
+        let resolution = match bounded(
             cancel,
             manager.resolve_metadata_from_challenge(challenge.as_deref()),
             30,
         )
         .await?
-        .map_err(|_| "mcp_oauth_discovery_failed")?;
+        {
+            Ok(res) => res,
+            Err(_) => {
+                let explicit_auth_url = payload.0["oauth"]["authorizationServerUrl"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(auth_raw) = explicit_auth_url else {
+                    return Err("mcp_oauth_discovery_failed");
+                };
+                let auth_url = Url::parse(auth_raw).map_err(|_| "mcp_oauth_issuer_invalid")?;
+                let auth_client = Arc::new(
+                    http::BoundedHttp::new(&auth_url, cancel)?.with_admission(admission.cloned()),
+                );
+                let fallback_mgr =
+                    AuthorizationManager::new_with_oauth_http_client(auth_raw, auth_client)
+                        .await
+                        .map_err(|_| "mcp_oauth_config_invalid")?;
+                bounded(cancel, fallback_mgr.resolve_metadata(), 30)
+                    .await?
+                    .map_err(|_| "mcp_oauth_discovery_failed")?
+            }
+        };
         let issuer = resolution
             .metadata
             .issuer
@@ -466,6 +488,251 @@ pub async fn authorize(
         .await?
         .map_err(|_| "mcp_oauth_callback_rejected")?;
     flow.commit.save(home, cancel).await.map(|_| ())
+}
+
+/// Active shell-agnostic MCP OAuth2 PKCE session prepared by `peer-native`.
+/// Holds the bound loopback listener and `DirectoryLock` until callback, manual
+/// finish, timeout, or cancellation drops them cleanly.
+pub struct InteractiveOAuthSession {
+    authorization_url: String,
+    state: String,
+    redirect: String,
+    listener: tokio::net::TcpListener,
+    session: AuthorizationSession,
+    commit: Commit,
+}
+
+impl InteractiveOAuthSession {
+    pub fn authorization_url(&self) -> &str {
+        &self.authorization_url
+    }
+
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+}
+
+/// Detached manual-completion handle retained after a loopback timeout so the
+/// user can still paste a callback URL or raw authorization code via
+/// `classic.mcp.oauth_finish` without holding the directory lock or TCP port.
+pub struct DeferredManualOAuth {
+    session: AuthorizationSession,
+    memory: InMemoryCredentialStore,
+    registry_revision: String,
+    binding: McpCredentialBinding,
+    payload: SensitiveConfig,
+    state: String,
+}
+
+impl DeferredManualOAuth {
+    pub async fn complete(
+        self,
+        home: &Path,
+        input: zeroize::Zeroizing<String>,
+        cancel: &CancellationToken,
+    ) -> Result<(), &'static str> {
+        let transaction = McpCredentialStore::new(home)
+            .transaction(&self.binding)
+            .map_err(|e| e.code())?;
+        exchange_manual_or_callback(&self.session, &input, &self.state, cancel).await?;
+        let commit = Commit {
+            registry_revision: self.registry_revision,
+            binding: self.binding,
+            transaction,
+            payload: self.payload,
+            memory: self.memory,
+            epoch: None,
+            refresh: false,
+        };
+        commit.save(home, cancel).await.map(|_| ())
+    }
+}
+
+fn extract_state_param(authorization_url: &str) -> Result<String, &'static str> {
+    let parsed = Url::parse(authorization_url).map_err(|_| "mcp_oauth_url_invalid")?;
+    let states: Vec<_> = parsed.query_pairs().filter(|(k, _)| k == "state").collect();
+    if states.len() != 1 || states[0].1.is_empty() {
+        return Err("mcp_oauth_state_missing");
+    }
+    Ok(states[0].1.as_ref().to_owned())
+}
+
+async fn exchange_manual_or_callback(
+    session: &AuthorizationSession,
+    input: &zeroize::Zeroizing<String>,
+    expected_state: &str,
+    cancel: &CancellationToken,
+) -> Result<(), &'static str> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("mcp_oauth_code_required");
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        bounded(cancel, session.handle_callback_url(trimmed), 30)
+            .await?
+            .map_err(|_| "mcp_oauth_callback_rejected")?;
+    } else {
+        bounded(cancel, session.handle_callback(trimmed, expected_state), 30)
+            .await?
+            .map_err(|_| "mcp_oauth_callback_rejected")?;
+    }
+    Ok(())
+}
+
+/// Prepare an interactive MCP OAuth2 PKCE flow: validates server config,
+/// performs discovery/DCR, binds the loopback HTTP callback listener, and
+/// returns the authorization URL without depending on any desktop shell.
+pub async fn prepare_interactive(
+    home: &Path,
+    server: &str,
+    cancel: &CancellationToken,
+) -> Result<InteractiveOAuthSession, &'static str> {
+    let Some(config) = McpRegistryStore::new(home)
+        .get_server(server)
+        .map_err(|e| e.code())?
+    else {
+        return Err("mcp_server_not_found");
+    };
+    if config["transport"] == "stdio" {
+        return Err("MCP_OAUTH_UNSUPPORTED_TRANSPORT");
+    }
+    if config["auth"]["mode"] != "oauth2" {
+        return Err("MCP_OAUTH_NOT_CONFIGURED");
+    }
+    let mut flow = Flow::load(home, server, cancel, true, None, None)
+        .await
+        .map_err(|code| match code {
+            "mcp_oauth_binding_required" | "mcp_credential_missing" => "MCP_OAUTH_NOT_CONFIGURED",
+            "mcp_oauth_discovery_failed" => "MCP_OAUTH_DISCOVERY_FAILED",
+            other => other,
+        })?;
+    let oauth = &flow.commit.payload.0["oauth"];
+    let has_client = [&oauth["clientId"], &oauth["clientInformation"]["client_id"]]
+        .iter()
+        .any(|v| v.as_str().is_some_and(|v| !v.is_empty()));
+    let configured = oauth["redirectUrl"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(if has_client {
+            "http://127.0.0.1:33418/mcp/oauth/callback"
+        } else {
+            ""
+        });
+    let (listener, redirect) = callback::listen(configured).await?;
+    let client_cfg = flow.client(&redirect, cancel).await?;
+    let mut request = AuthorizationRequest::new(&redirect)
+        .with_initial_scope_selection()
+        .with_preregistered_client(&client_cfg.client_id)
+        .with_scopes(client_cfg.scopes.iter().map(String::as_str));
+    if let Some(secret) = client_cfg.client_secret {
+        request = request.with_client_secret(secret);
+    }
+    let session = bounded(cancel, AuthorizationSession::new(flow.manager, request), 30)
+        .await?
+        .map_err(|_| "mcp_oauth_authorization_failed")?;
+    let authorization_url = session.get_authorization_url().to_owned();
+    let state = extract_state_param(&authorization_url)?;
+    Ok(InteractiveOAuthSession {
+        authorization_url,
+        state,
+        redirect,
+        listener,
+        session,
+        commit: flow.commit,
+    })
+}
+
+/// Complete an interactive MCP OAuth2 session by racing the loopback HTTP
+/// callback against a manual code/URL channel (`classic.mcp.oauth_finish`) and
+/// cancellation. Drops the TCP listener immediately upon settlement.
+pub async fn complete_interactive(
+    interactive: InteractiveOAuthSession,
+    home: &Path,
+    mut manual_rx: tokio::sync::oneshot::Receiver<zeroize::Zeroizing<String>>,
+    cancel: &CancellationToken,
+) -> Result<(), (Option<Box<DeferredManualOAuth>>, &'static str)> {
+    let InteractiveOAuthSession {
+        authorization_url,
+        state,
+        redirect,
+        listener,
+        session,
+        commit,
+    } = interactive;
+
+    enum Input {
+        Callback(Result<zeroize::Zeroizing<String>, &'static str>),
+        Manual(zeroize::Zeroizing<String>),
+        Cancelled,
+    }
+
+    let input = {
+        let cb = callback::wait_interactive(listener, &redirect, &authorization_url, cancel);
+        tokio::pin!(cb);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Input::Cancelled,
+            manual = &mut manual_rx => match manual {
+                Ok(val) => Input::Manual(val),
+                Err(_) => Input::Callback(cb.await),
+            },
+            res = &mut cb => Input::Callback(res),
+        }
+    };
+    // `listener` has been moved into `cb` and dropped here, releasing the port.
+
+    match input {
+        Input::Cancelled => Err((None, "CANCELLED")),
+        Input::Callback(Err("mcp_oauth_timeout")) => {
+            // Release directory lock while preserving the PKCE session for manual finish.
+            let Commit {
+                registry_revision,
+                binding,
+                transaction,
+                payload,
+                memory,
+                ..
+            } = commit;
+            drop(transaction);
+            Err((
+                Some(Box::new(DeferredManualOAuth {
+                    session,
+                    memory,
+                    registry_revision,
+                    binding,
+                    payload,
+                    state,
+                })),
+                "mcp_oauth_timeout",
+            ))
+        }
+        Input::Callback(Err(code)) => Err((None, code)),
+        Input::Callback(Ok(callback_url)) => {
+            if let Err(code) = bounded(cancel, session.handle_callback_url(&callback_url), 30)
+                .await
+                .and_then(|r| r.map_err(|_| "mcp_oauth_callback_rejected"))
+            {
+                return Err((None, code));
+            }
+            commit
+                .save(home, cancel)
+                .await
+                .map(|_| ())
+                .map_err(|code| (None, code))
+        }
+        Input::Manual(manual_input) => {
+            if let Err(code) =
+                exchange_manual_or_callback(&session, &manual_input, &state, cancel).await
+            {
+                return Err((None, code));
+            }
+            commit
+                .save(home, cancel)
+                .await
+                .map(|_| ())
+                .map_err(|code| (None, code))
+        }
+    }
 }
 
 /// Explicit refresh never replays a tool, initialize, or authorization code.

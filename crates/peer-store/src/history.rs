@@ -12,6 +12,7 @@ const MAX_HISTORY_NODES: usize = 65_536;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 pub struct ConversationStore {
+    pub(crate) foreground: Option<crate::matter::v10::ForegroundSession>,
     pub(crate) directory: PathBuf,
 }
 #[derive(Debug)]
@@ -406,13 +407,27 @@ impl ConversationStore {
     ) -> Result<ConversationMetadataSnapshot, StoreError> {
         let path = self.directory.join("index.jsonl");
         let before = identity(&path)?.ok_or(StoreError::NotFound)?;
+        if let Some(mut row) = crate::conversation_records::indexed(&path, conversation_id) {
+            if let Some(home) = self.directory.parent() {
+                crate::usage_ledger::monthly::apply(home, &mut row.metadata)
+            }
+            return Ok(ConversationMetadataSnapshot {
+                metadata: Some(row.metadata),
+                source_revision: files::fingerprint(&[row.version]),
+            });
+        }
         let snapshot = self.read_index_snapshot()?;
         snapshot.check(&path)?;
         if identity(&path)?.as_ref() != Some(&before) {
             return Err(StoreError::VersionChanged);
         }
         Ok(ConversationMetadataSnapshot {
-            metadata: snapshot.metadata(conversation_id).cloned(),
+            metadata: snapshot.metadata(conversation_id).cloned().map(|mut meta| {
+                if let Some(home) = self.directory.parent() {
+                    crate::usage_ledger::monthly::apply(home, &mut meta)
+                }
+                meta
+            }),
             source_revision: files::fingerprint(&[Some(before)]),
         })
     }
@@ -424,9 +439,17 @@ impl ConversationStore {
     }
 
     /// Construction performs no migration, mkdir or write.
+    pub fn with_foreground(mut self, foreground: crate::matter::v10::ForegroundSession) -> Self {
+        self.foreground = Some(foreground);
+        self
+    }
+    pub fn foreground(&self) -> Option<&crate::matter::v10::ForegroundSession> {
+        self.foreground.as_ref()
+    }
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self {
             directory: data_home.as_ref().join("conversations"),
+            foreground: None,
         }
     }
 
@@ -514,6 +537,21 @@ impl ConversationStore {
         id: &str,
         prior: Option<&BrowserHistoryPrefix>,
     ) -> Result<(HistorySnapshot, BrowserHistoryPrefix), StoreError> {
+        if let Some(f) = &self.foreground {
+            let snapshot = f.view(id)?.0;
+            let revision = snapshot.history.content_revision;
+            let digest = Sha256::digest(snapshot.source_revision.as_bytes()).into();
+            return Ok((
+                snapshot,
+                BrowserHistoryPrefix {
+                    conversation: id.into(),
+                    revision,
+                    rows: revision,
+                    digest,
+                },
+            ));
+        }
+
         if !valid_id(id, false) || prior.is_some_and(|p| p.conversation != id) {
             return Err(StoreError::InvalidInput);
         }
@@ -591,12 +629,22 @@ impl ConversationStore {
     /// Recheck a previously admitted Core snapshot for an in-flight browser Grant.
     /// Initial admission and recovery must obtain their snapshot from a full read.
     pub fn browser_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
+        if let Some(f) = &self.foreground {
+            return Ok(f.view(&expected.history.conversation_id)?.0.source_revision
+                == expected.source_revision);
+        }
+
         self.execution_source_matches(expected)
     }
 
     /// Revalidate the exact admitted execution source. Unchanged, previously
     /// validated files need only a fixed number of metadata observations.
     pub fn execution_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
+        if let Some(f) = &self.foreground {
+            return Ok(f.view(&expected.history.conversation_id)?.0.source_revision
+                == expected.source_revision);
+        }
+
         self.check_execution_source(expected, true)
     }
 
@@ -639,6 +687,10 @@ impl ConversationStore {
     /// Read a bounded execution window. If the window crosses a compaction
     /// boundary, retain the marker and resolve its exact selected origins.
     pub fn read_execution_history(&self, id: &str) -> Result<HistorySnapshot, StoreError> {
+        if let Some(f) = &self.foreground {
+            return Ok(f.view(id)?.0);
+        }
+
         self.execution_history(id, false)
     }
 
@@ -756,6 +808,13 @@ impl ConversationStore {
         id: &str,
         message_id: &str,
     ) -> Result<HistorySnapshot, StoreError> {
+        if self.foreground.is_some() {
+            return Ok(self.read_tool_intent(id, message_id)?.0);
+        }
+
+        if let Ok(snapshot) = crate::store_index::tail::exact(self, id, message_id) {
+            return Ok(snapshot);
+        }
         let (message, mut snapshot) = self.fold_committed(
             id,
             || None,
@@ -778,6 +837,18 @@ impl ConversationStore {
         id: &str,
         message_id: &str,
     ) -> Result<(HistorySnapshot, [u8; 32]), StoreError> {
+        if let Some(f) = &self.foreground {
+            let mut snapshot = f.view(id)?.0;
+            let mut digest = Sha256::new();
+            for m in &snapshot.history.messages {
+                if m["id"] != message_id {
+                    digest.update(m.to_string().as_bytes());
+                }
+            }
+            snapshot.history.messages.retain(|m| m["id"] == message_id);
+            return Ok((snapshot, digest.finalize().into()));
+        }
+
         let ((target, digest), mut snapshot, _) = self.fold_history(
             id,
             false,
@@ -809,6 +880,9 @@ impl ConversationStore {
     ) -> Result<Vec<Value>, StoreError> {
         if limit == 0 || budget == 0 || budget > MAX_HISTORY_BYTES {
             return Err(StoreError::InvalidInput);
+        }
+        if let Ok(rows) = crate::store_index::tail::kind(self, id, kind, limit, budget) {
+            return Ok(rows);
         }
         let (recent, _) = self.fold_committed(
             id,
@@ -862,7 +936,16 @@ impl ConversationStore {
             depth: 64,
             string_bytes: budget,
         });
-        let index = files::read(&files[0], remaining)?.ok_or(StoreError::NotFound)?;
+        let index = if let Some((raw, version)) =
+            crate::store_index::metadata(&files[0], conversation_id)
+        {
+            if version != before[0] {
+                return Err(StoreError::VersionChanged);
+            }
+            raw
+        } else {
+            files::read(&files[0], remaining)?.ok_or(StoreError::NotFound)?
+        };
         remaining = remaining
             .checked_sub(index.len())
             .ok_or(StoreError::HistoryLimit)?;

@@ -9,12 +9,16 @@ import {
   TRAY_RECENT_LIMIT,
   TRAY_SUBSCRIPTION_REFRESH_DELAY_MS,
   applyTrayBadge,
+  buildTrayContextMenuTemplate,
   buildTrayMenuFingerprint,
   buildTrayMenuTemplate,
   createTrayController,
+  createTrayIconAnimator,
   trayBadgeTitle,
   truncateTrayTitle,
 } from './tray-controller.mjs';
+import { createTrayPopoverController, TRAY_POPOVER_IDLE_DESTROY_MS } from './tray-popover-window.mjs';
+import { projectTrayActivity, resolveTrayPopoverBounds } from './tray-popover-model.mjs';
 
 function liveTrayHarness(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -163,10 +167,20 @@ describe('buildTrayMenuTemplate', () => {
         onOpenAutomations: () => calls.push('open'),
       },
     });
-    assert.ok(template.some((item) => item.label === 'Automations · 3 active'));
+    assert.ok(template.some((item) => item.label === '自动化 · 3 项运行中'));
+    assert.equal(template.find((item) => item.id === 'tray-automations-toggle').label, '暂停全部自动化');
     template.find((item) => item.id === 'tray-automations-toggle').click();
     template.find((item) => item.id === 'tray-automations-open').click();
     assert.deepEqual(calls, [true, 'open']);
+  });
+
+  it('hides the pause control when no automation is running', () => {
+    const template = buildTrayMenuTemplate({
+      automationRuntime: { activeCount: 0, globallyPaused: true },
+    });
+    assert.ok(template.some((item) => item.label === '自动化 · 0 项运行中'));
+    assert.equal(template.some((item) => item.id === 'tray-automations-toggle'), false);
+    assert.equal(template.find((item) => item.id === 'tray-automations-open').label, '打开自动化');
   });
 
   it('keeps primary recent items to TRAY_RECENT_LIMIT and puts overflow in more submenu', () => {
@@ -262,5 +276,252 @@ describe('buildTrayMenuFingerprint', () => {
   it('uses a longer subscription refresh delay than the previous 2s storm window', () => {
     assert.ok(TRAY_SUBSCRIPTION_REFRESH_DELAY_MS >= 5_000);
     assert.ok(TRAY_MENU_INPUT_CACHE_TTL_MS >= 5_000);
+  });
+});
+
+describe('tray icon animator', () => {
+  it('keeps needs-you ahead of working and drops the timer when idle, asleep, or reduced motion', () => {
+    const images = {
+      idle: { id: 'idle' },
+      needsYou: { id: 'needs' },
+      working: [{ id: '0' }, { id: '1' }, { id: '2' }, { id: '3' }],
+    };
+    const shown = [];
+    let timers = 0;
+    const animator = createTrayIconAnimator({
+      setImage: (image) => shown.push(image.id),
+      images,
+      scheduleInterval: () => {
+        timers += 1;
+        return { unref() {} };
+      },
+      clear: () => { timers -= 1; },
+    });
+    assert.equal(animator.apply({ needsYouCount: 2, workingCount: 4 }).mode, 'needsYou');
+    assert.equal(timers, 0);
+    assert.equal(shown.at(-1), 'needs');
+    assert.equal(animator.apply({ workingCount: 2 }).timerActive, true);
+    assert.equal(timers, 1);
+    assert.equal(animator.apply({ workingCount: 2, screenAsleep: true }).timerActive, false);
+    assert.equal(timers, 0);
+    assert.equal(animator.apply({ workingCount: 2 }).timerActive, true);
+    assert.equal(animator.apply({ workingCount: 2, reducedMotion: true }).timerActive, false);
+    assert.equal(animator.apply({}).mode, 'idle');
+    assert.equal(timers, 0);
+    assert.equal(shown.at(-1), 'idle');
+  });
+});
+
+describe('tray popover host', () => {
+  it('projects waiting and working bots and clamps the panel under the menu bar', () => {
+    const activity = projectTrayActivity([
+      { workspaceId: 'archived', profile: { displayName: '旧', status: 'archived' }, state: { needsYou: 4, running: 1 } },
+      { workspaceId: 'b', profile: { displayName: '乙' }, state: { needsYou: 2 }, preview: '待确认' },
+      { workspaceId: 'c', profile: { displayName: '丙' }, state: { agentStatus: 'thinking' }, activeSessions: [{ title: '写测试', status: 'running' }] },
+    ]);
+    assert.equal(activity.needsYouCount, 2);
+    assert.equal(activity.workingCount, 1);
+    assert.equal(activity.needsYou[0].summary, '待确认');
+    assert.equal(activity.working[0].summary, '写测试');
+    const bounds = resolveTrayPopoverBounds({
+      trayBounds: { x: 1400, y: 0, width: 20, height: 24 },
+      workArea: { x: 0, y: 0, width: 1440, height: 900 },
+      width: 316,
+      height: 200,
+    });
+    assert.equal(bounds.width, 316);
+    assert.equal(bounds.x, 1440 - 316);
+    assert.equal(bounds.y, 30);
+  });
+
+  it('creates the popover on the first click, shows it only after layout, and destroys it after an idle minute', () => {
+    let constructed = 0;
+    let shows = 0;
+    let destroyed = 0;
+    const timers = [];
+    let clock = 1_000;
+    class BrowserWindow {
+      constructor(options) {
+        constructed += 1;
+        this.options = options;
+        this.visible = false;
+        this.handlers = {};
+      }
+      on(event, fn) { this.handlers[event] = fn; }
+      loadURL() {}
+      setAlwaysOnTop() {}
+      setBounds(bounds) { this.bounds = bounds; }
+      getBounds() { return { width: 316, height: 120, ...(this.bounds ?? {}) }; }
+      isDestroyed() { return this.destroyed === true; }
+      isVisible() { return this.visible === true; }
+      show() { shows += 1; this.visible = true; }
+      hide() { this.visible = false; }
+      focus() {}
+      destroy() { destroyed += 1; this.destroyed = true; }
+      webContents = { send() {} };
+    }
+    const popover = createTrayPopoverController({
+      BrowserWindow,
+      screen: { getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
+      preloadPath: '/preload.cjs',
+      rendererLocation: 'http://127.0.0.1:5173/index.html',
+      getSnapshot: async () => ({ locale: 'zh-CN', needsYou: [], working: [], needsYouCount: 0, workingCount: 0, automation: { activeCount: 0, globallyPaused: false } }),
+      mayShow: true,
+      platform: 'darwin',
+      now: () => clock,
+      schedule: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearSchedule: (id) => { timers[id - 1] = null; },
+    });
+    assert.equal(constructed, 0);
+    assert.equal(popover.isCreated(), false);
+    const anchor = { x: 200, y: 0, width: 20, height: 24 };
+    assert.equal(popover.toggle(anchor), true);
+    assert.equal(constructed, 1);
+    assert.equal(shows, 0);
+    popover.layout({ height: 900 });
+    assert.equal(shows, 1);
+    assert.equal(popover.isOpen(), true);
+    popover.toggle(anchor);
+    assert.equal(popover.isOpen(), false);
+    clock = 1_100;
+    assert.equal(popover.toggle(anchor), false);
+    clock = 2_000;
+    assert.equal(popover.toggle(anchor), true);
+    popover.layout({ height: 220 });
+    const window = popover.show(anchor);
+    window.handlers.blur();
+    assert.equal(popover.isOpen(), false);
+    const pending = timers.filter(Boolean);
+    assert.equal(pending.at(-1).ms, TRAY_POPOVER_IDLE_DESTROY_MS);
+    pending.at(-1).fn();
+    assert.equal(destroyed, 1);
+    assert.equal(popover.isCreated(), false);
+    assert.equal(popover.wasCreated(), true);
+  });
+
+  it('stays hidden and tears the window down when the desktop test must not show a window', () => {
+    let shows = 0;
+    const timers = [];
+    class BrowserWindow {
+      constructor() { this.visible = false; }
+      on() {}
+      loadURL() {}
+      setAlwaysOnTop() {}
+      setBounds() {}
+      getBounds() { return { height: 120 }; }
+      isDestroyed() { return this.destroyed === true; }
+      isVisible() { return this.visible; }
+      show() { shows += 1; this.visible = true; }
+      hide() {}
+      focus() {}
+      destroy() { this.destroyed = true; }
+      webContents = { send() {} };
+    }
+    const popover = createTrayPopoverController({
+      BrowserWindow,
+      preloadPath: '/preload.cjs',
+      rendererLocation: 'http://127.0.0.1:5173/',
+      mayShow: false,
+      now: () => 0,
+      schedule: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearSchedule: () => {},
+    });
+    popover.toggle({ x: 0, y: 0, width: 20, height: 22 });
+    popover.layout({ height: 180 });
+    assert.equal(shows, 0);
+    assert.equal(timers[0].ms, TRAY_POPOVER_IDLE_DESTROY_MS);
+    timers[0].fn();
+    assert.equal(popover.isCreated(), false);
+  });
+});
+
+describe('tray click opens the popover and a Chinese context menu', () => {
+  it('does not install the long menu, and the right click stays in Chinese', async () => {
+    const events = {};
+    let popup = null;
+    let toggled = null;
+    let hidden = 0;
+    let contextMenus = 0;
+    class Tray {
+      setToolTip() {}
+      setIgnoreDoubleClickEvents() {}
+      setImage() {}
+      setTitle() {}
+      setContextMenu() { contextMenus += 1; }
+      popUpContextMenu(menu) { popup = menu; }
+      getBounds() { return { x: 4, y: 0, width: 20, height: 22 }; }
+      on(event, fn) { events[event] = fn; }
+      destroy() {}
+    }
+    const controller = createTrayController({
+      Tray,
+      Menu: { buildFromTemplate: (rows) => rows },
+      nativeImage: { createFromBuffer: () => ({ isEmpty: () => false, setTemplateImage() {} }) },
+      workspaceRoot: fileURLToPath(new URL('../../../../', import.meta.url)),
+      isPackaged: false,
+      isProjectAgentEnabled: () => true,
+      getNeedsYouCount: async () => 0,
+      getWorkingCount: async () => 0,
+      popover: {
+        toggle: (bounds) => { toggled = bounds; },
+        hide: () => { hidden += 1; },
+        publish: async () => {},
+        destroy: () => {},
+      },
+    });
+    events.click(null, { x: 12, y: 0, width: 20, height: 22 });
+    assert.deepEqual(toggled, { x: 12, y: 0, width: 20, height: 22 });
+    events['right-click']();
+    assert.equal(hidden, 1);
+    assert.equal(contextMenus, 0);
+    assert.deepEqual(popup.map((item) => item.label).filter(Boolean), ['打开 Peer Agent', '设置', '退出 Peer Agent']);
+    const labels = buildTrayContextMenuTemplate().map((item) => item.label).filter(Boolean);
+    assert.deepEqual(labels, ['打开 Peer Agent', '设置', '退出 Peer Agent']);
+    controller.destroy();
+  });
+
+  it('stops the working animation on sleep and resumes it on wake', async () => {
+    const listeners = new Map();
+    let timers = 0;
+    const powerMonitor = {
+      on(event, fn) {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+      removeListener(event, fn) {
+        listeners.set(event, (listeners.get(event) ?? []).filter((item) => item !== fn));
+      },
+    };
+    const controller = createTrayController({
+      Tray: class {
+        setToolTip() {}
+        setIgnoreDoubleClickEvents() {}
+        setImage() {}
+        setContextMenu() {}
+        on() {}
+        destroy() {}
+      },
+      Menu: { buildFromTemplate: (rows) => rows },
+      nativeImage: { createFromBuffer: () => ({ isEmpty: () => false, setTemplateImage() {} }) },
+      workspaceRoot: fileURLToPath(new URL('../../../../', import.meta.url)),
+      isPackaged: false,
+      isProjectAgentEnabled: () => true,
+      getNeedsYouCount: async () => 0,
+      getWorkingCount: async () => 2,
+      scheduleInterval: () => { timers += 1; return { unref() {} }; },
+      clearScheduledInterval: () => { timers -= 1; },
+      powerMonitor,
+    });
+    await controller.refresh({ force: true });
+    assert.equal(timers, 1);
+    listeners.get('lock-screen')[0]();
+    assert.equal(timers, 0);
+    listeners.get('unlock-screen')[0]();
+    assert.equal(timers, 1);
+    listeners.get('suspend')[0]();
+    assert.equal(timers, 0);
+    controller.destroy();
+    assert.equal(timers, 0);
   });
 });

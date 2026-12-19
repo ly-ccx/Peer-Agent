@@ -139,7 +139,7 @@ impl LoopOutcome {
         if self.stop != LoopStop::MaxTurns {
             return None;
         }
-        self.input_rejection.map(|input| {
+        self.input_rejection.as_ref().map(|input| {
             format!(
                 "The turn reached its tool-turn limit after an input rejection. {}",
                 input.message()
@@ -210,6 +210,7 @@ pub(crate) async fn run(
                 input_rejection: None,
             });
         }
+        crate::model::notify_phase(crate::model::RequestPhase::ExecutingTool);
         let mut ids = Vec::with_capacity(turn.calls.len());
         let mut observations = Vec::new();
         input_rejection = None;

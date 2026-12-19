@@ -4,17 +4,17 @@ import { clientApi } from '../../clientApi';
 import { createProviderRefreshOrder } from './providerRefreshOrder';
 
 /** A catalogue read failure preserves the last real list; it never becomes an empty success. */
-export function useProviderCollection(onLoaded: (providers: readonly LlmProviderConfigView[]) => void) {
+export function useProviderCollection() {
   const [providers, setProviders] = useState<readonly LlmProviderConfigView[]>([]);
   const [loading, setLoading] = useState(true), [error, setError] = useState(false);
-  const latest = useRef(onLoaded), rows = useRef(providers), order = useRef(createProviderRefreshOrder());
-  latest.current = onLoaded; rows.current = providers;
+  const rows = useRef(providers), order = useRef(createProviderRefreshOrder());
+  rows.current = providers;
   const refresh = useCallback(async () => {
     const ticket = order.current.begin();
     if (order.current.isAlive()) { setLoading(true); setError(false); }
     try {
       const list = await clientApi.llmListProviderGroups();
-      if (order.current.canApply(ticket)) { setProviders(list); latest.current(list); }
+      if (order.current.canApply(ticket)) setProviders(list);
       return list;
     } catch { if (order.current.isLatest(ticket)) setError(true); return rows.current; }
     finally { if (order.current.isLatest(ticket)) setLoading(false); }
@@ -25,5 +25,5 @@ export function useProviderCollection(onLoaded: (providers: readonly LlmProvider
     void refresh();
     return () => { tracker.unmount(); };
   }, [refresh]);
-  return { providers, setProviders, loading, error, refresh };
+  return { providers, loading, error, refresh };
 }

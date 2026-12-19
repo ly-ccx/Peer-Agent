@@ -7,7 +7,19 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createProviderConfigurationIpcRegistrations({ providers } = {}) {
+export function createProviderConfigurationIpcRegistrations({ providers, bridge } = {}) {
+  if (!providers && bridge) {
+    providers = {
+      listChannels: bridge.listLlmChannels, listServiceTemplates: bridge.listLlmServiceTemplates,
+      listGroups: bridge.listLlmGroups, listProviders: bridge.listLlmProviders,
+      listChatProviders: bridge.listLlmProviders, add: bridge.addLlmProvider,
+      update: bridge.updateLlmProvider, duplicate: bridge.duplicateLlmProvider,
+      duplicateModel: bridge.duplicateLlmModel, addModel: bridge.addLlmModel,
+      remove: bridge.removeLlmProvider, removeGroup: bridge.removeLlmGroup,
+      setDefault: bridge.setDefaultLlmProvider, test: bridge.testLlmProvider,
+      complete: bridge.completeLlmPrompt,
+    };
+  }
   const ports = {
     listChannels: assertFunction(providers?.listChannels, 'providers.listChannels'),
     listServiceTemplates: assertFunction(
@@ -26,6 +38,7 @@ export function createProviderConfigurationIpcRegistrations({ providers } = {}) 
     removeGroup: assertFunction(providers?.removeGroup, 'providers.removeGroup'),
     setDefault: assertFunction(providers?.setDefault, 'providers.setDefault'),
     test: assertFunction(providers?.test, 'providers.test'),
+    complete: assertFunction(providers?.complete || (() => ({ success: false, error: 'unavailable', text: '' })), 'providers.complete'),
   };
 
   return Object.freeze([

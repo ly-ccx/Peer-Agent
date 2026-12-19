@@ -49,6 +49,9 @@ pub(crate) trait CognitionHost {
     fn is_inherited_input(&self, _content: &str) -> bool {
         false
     }
+    fn tool_image(&self, _projected: &Value) -> Option<Value> {
+        None
+    }
     fn request_input(&self, _projected: &Value) -> Option<(usize, &str)> {
         None
     }
@@ -286,6 +289,7 @@ impl ContextPipeline {
             let encoding = self.result_views(host, f, &history, &projected).await?;
             // Host continuation input is scoped to the wire request. The
             // compactor and durable history retain only authentic messages.
+            let image = host.tool_image(&projected);
             let inserted = host.request_input(&projected).map(|(index, content)| {
                 let messages = projected["messages"]
                     .as_array_mut()
@@ -294,6 +298,13 @@ impl ContextPipeline {
                 messages.insert(index, json!({"role":"user","content":content}));
                 (index, host.is_inherited_input(content))
             });
+            let attached = image.is_some();
+            if let Some(image) = image {
+                projected["messages"]
+                    .as_array_mut()
+                    .expect("canonical history")
+                    .push(image);
+            }
             let mut prepared = f
                 .model
                 .prepare_request_with_tool_results(
@@ -304,6 +315,12 @@ impl ContextPipeline {
                     &encoding,
                 )
                 .map_err(|e| HostError(e.code))?;
+            if attached {
+                projected["messages"]
+                    .as_array_mut()
+                    .expect("canonical history")
+                    .pop();
+            }
             if let Some((index, inherited)) = inserted {
                 prepared.inherited_memory = inherited;
                 projected["messages"]

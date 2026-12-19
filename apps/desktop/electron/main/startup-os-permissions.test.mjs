@@ -3,7 +3,9 @@ import test from 'node:test';
 import {
   buildStartupOsPermissions,
   listFullDiskAccessProbePaths,
+  openFullDiskAccessSettings,
   probeProtectedDirectory,
+  resolveFullDiskAccessDragTarget,
 } from './startup-os-permissions.mjs';
 
 test('probeProtectedDirectory maps EPERM to blocked', () => {
@@ -73,4 +75,43 @@ test('FDA ok when a protected path is readable', () => {
   });
   assert.equal(res.blocked, false);
   assert.ok(res.checks.some((c) => c.id === 'full-disk-access' && c.status === 'ok'));
+});
+
+test('resolveFullDiskAccessDragTarget resolves packaged Peer Agent.app bundle', () => {
+  const execPath = '/Applications/Peer Agent.app/Contents/MacOS/Peer Agent';
+  const res = resolveFullDiskAccessDragTarget({
+    platform: 'darwin',
+    execPath,
+    appGetPath: () => execPath,
+    existsSync: (p) => p === '/Applications/Peer Agent.app',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.appPath, '/Applications/Peer Agent.app');
+  assert.equal(res.displayName, 'Peer Agent');
+  assert.equal(res.isPackagedApp, true);
+});
+
+test('resolveFullDiskAccessDragTarget supports Electron.dev app bundle', () => {
+  const execPath = '/Users/me/app/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron';
+  const res = resolveFullDiskAccessDragTarget({
+    platform: 'darwin',
+    execPath,
+    appGetPath: () => execPath,
+    existsSync: (p) => p.endsWith('Electron.app'),
+  });
+  assert.equal(res.ok, true);
+  assert.ok(String(res.appPath).endsWith('Electron.app'));
+  assert.equal(res.displayName, 'Electron');
+});
+
+test('openFullDiskAccessSettings falls back across macOS preference URLs', async () => {
+  const tried = [];
+  const res = await openFullDiskAccessSettings({
+    shellOpenExternal: async (url) => {
+      tried.push(url);
+      if (tried.length === 1) throw new Error('first_failed');
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(tried.length, 2);
 });

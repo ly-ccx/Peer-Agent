@@ -29,9 +29,17 @@ pub(crate) async fn listen(configured: &str) -> Result<(TcpListener, String), Er
     {
         return Err(Error::Redirect);
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, redirect.port().unwrap_or(80)))
-        .await
-        .map_err(|_| Error::Unavailable)?;
+    let port = redirect.port().unwrap_or(80);
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .await
+                .map_err(|_| Error::Unavailable)?
+        }
+        Err(_) => return Err(Error::Unavailable),
+    };
     redirect
         .set_port(Some(
             listener
@@ -140,16 +148,13 @@ pub(crate) async fn wait(
                 .await
                 .ok()
                 .flatten();
-            let (status, body) = if callback.is_some() {
-                (
-                    "200 OK",
-                    "Authorization response received. Return to Peer CLI for the verified result.",
-                )
-            } else {
-                ("400 Bad Request", "Invalid authorization callback.")
+            let (status, body) = match &callback {
+                Some(Ok(_)) => ("200 OK", callback_html(true, false)),
+                Some(Err(Error::Denied)) => ("200 OK", callback_html(false, true)),
+                _ => ("400 Bad Request", callback_html(false, false)),
             };
             let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = tokio::time::timeout(
@@ -164,4 +169,14 @@ pub(crate) async fn wait(
         Err(Error::Limit)
     };
     tokio::select! {biased;_=cancel.cancelled()=>Err(Error::Cancelled), result=tokio::time::timeout(timeout,wait)=>result.unwrap_or(Err(Error::Timeout))}
+}
+
+fn callback_html(success: bool, denied: bool) -> &'static str {
+    if success {
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Peer Agent · 授权完成</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:#f5f5f7;color:#1d1d1f}@media(prefers-color-scheme:dark){body{background:#111214;color:#f5f5f7}.card{background:rgba(28,30,34,.92);border-color:rgba(255,255,255,.1)}}.card{max-width:420px;margin:24px;padding:28px 32px;border-radius:16px;background:rgba(255,255,255,.92);border:1px solid rgba(0,0,0,.08);box-shadow:0 12px 32px rgba(0,0,0,.08)}h1{margin:0 0 10px;font-size:18px;font-weight:600}p{margin:0 0 8px;font-size:14px;line-height:1.55;opacity:.8}.en{font-size:13px;opacity:.65}</style></head><body><main class="card"><h1>授权已完成 · Authorization Complete</h1><p>已收到授权回调，请返回 Peer Agent 查看验证结果，可关闭此标签页。</p><p class="en">Authorization response received. You may close this tab and return to Peer Agent.</p></main></body></html>"#
+    } else if denied {
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Peer Agent · 授权已取消</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:#f5f5f7;color:#1d1d1f}@media(prefers-color-scheme:dark){body{background:#111214;color:#f5f5f7}.card{background:rgba(28,30,34,.92);border-color:rgba(255,255,255,.1)}}.card{max-width:420px;margin:24px;padding:28px 32px;border-radius:16px;background:rgba(255,255,255,.92);border:1px solid rgba(0,0,0,.08);box-shadow:0 12px 32px rgba(0,0,0,.08)}h1{margin:0 0 10px;font-size:18px;font-weight:600}p{margin:0 0 8px;font-size:14px;line-height:1.55;opacity:.8}.en{font-size:13px;opacity:.65}</style></head><body><main class="card"><h1>授权已取消 · Authorization Cancelled</h1><p>授权未完成，请返回 Peer Agent 重试或关闭此标签页。</p><p class="en">Authorization was denied or cancelled. You may close this tab and return to Peer Agent.</p></main></body></html>"#
+    } else {
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Peer Agent · 无效回调</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:#f5f5f7;color:#1d1d1f}@media(prefers-color-scheme:dark){body{background:#111214;color:#f5f5f7}.card{background:rgba(28,30,34,.92);border-color:rgba(255,255,255,.1)}}.card{max-width:420px;margin:24px;padding:28px 32px;border-radius:16px;background:rgba(255,255,255,.92);border:1px solid rgba(0,0,0,.08);box-shadow:0 12px 32px rgba(0,0,0,.08)}h1{margin:0 0 10px;font-size:18px;font-weight:600}p{margin:0 0 8px;font-size:14px;line-height:1.55;opacity:.8}.en{font-size:13px;opacity:.65}</style></head><body><main class="card"><h1>无效授权回调 · Invalid Callback</h1><p>回调参数不完整或状态不匹配，请返回 Peer Agent 重新发起登录。</p><p class="en">Invalid authorization callback. Return to Peer Agent and start login again.</p></main></body></html>"#
+    }
 }

@@ -32,6 +32,8 @@ struct BotText {
 }
 
 pub(crate) struct DirectorySearch {
+    #[cfg(test)]
+    pub(crate) history_reads: Vec<String>,
     profiles: SearchSourceCache<String, SourceRevision, BotProfile>,
     index: SearchSourceCache<(), SourceRevision, ConversationHistoryIndex>,
     histories: SearchSourceCache<String, HistoryStamp, History>,
@@ -42,6 +44,8 @@ impl Default for DirectorySearch {
     fn default() -> Self {
         const MIB: usize = 1024 * 1024;
         Self {
+            #[cfg(test)]
+            history_reads: Vec::new(),
             profiles: SearchSourceCache::new(4 * MIB),
             index: SearchSourceCache::new(MIB),
             histories: SearchSourceCache::new(64 * MIB),
@@ -51,6 +55,38 @@ impl Default for DirectorySearch {
 }
 
 impl DirectorySearch {
+    // Message hits do not depend on session attention, previews or Bot rows.
+    // Recheck membership and active profile on every request before any history read.
+    pub(crate) fn messages(
+        &mut self,
+        directory: &BotDirectory,
+        workspace: &str,
+    ) -> Vec<(String, Arc<SearchPartition>)> {
+        let mut parts = Vec::new();
+        if directory
+            .profiles
+            .list_workspace_ids()
+            .iter()
+            .any(|id| id == workspace)
+            && let Some(profile) = directory.profiles.read(workspace)
+            && profile.is_active()
+            && let Some(id) = profile
+                .agent_conversation_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+        {
+            let index = self.history_index(directory);
+            let history = self.history(directory, index.as_deref(), workspace, id, false, true);
+            parts.push((
+                format!("messages:{workspace}"),
+                Arc::clone(&history.partition),
+            ));
+        }
+        self.histories.finish_pass();
+        self.index.finish_pass();
+        parts
+    }
+
     pub(crate) fn collect(
         &mut self,
         directory: &BotDirectory,
@@ -77,7 +113,8 @@ impl DirectorySearch {
                     .any(|session| session.status == "waiting_user")
             });
             let row = if let Some(id) = read {
-                let history = self.history(directory, index.as_deref(), &workspace, id, waiting);
+                let history =
+                    self.history(directory, index.as_deref(), &workspace, id, waiting, false);
                 partitions.push((
                     format!("messages:{workspace}"),
                     Arc::clone(&history.partition),
@@ -178,6 +215,7 @@ impl DirectorySearch {
         workspace: &str,
         id: &str,
         waiting: bool,
+        messages_only: bool,
     ) -> Arc<History> {
         let store = &directory.conversations;
         // In the indexed path only membership matters. Unrelated index row
@@ -197,6 +235,8 @@ impl DirectorySearch {
             return history;
         }
 
+        #[cfg(test)]
+        self.history_reads.push(workspace.to_owned());
         let indexed = index.and_then(|index| index.read(store, id).ok().flatten());
         let observed_indexed = indexed
             .as_ref()
@@ -215,10 +255,11 @@ impl DirectorySearch {
             SearchPartition::new(collect_conversation_search_documents(&[], &refs, &[], &[]));
         let history = Arc::new(History {
             last_message: last_summary_message(&messages),
-            attention_messages: (waiting
-                || messages
-                    .iter()
-                    .any(|message| message["question"].is_object()))
+            attention_messages: (!messages_only
+                && (waiting
+                    || messages
+                        .iter()
+                        .any(|message| message["question"].is_object())))
             .then_some(messages),
             partition,
         });

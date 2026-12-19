@@ -84,7 +84,7 @@ impl<'a> PlanWrite<'a> {
         at: &str,
         admit: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<(String, Option<files::FileIdentity>), GoalError> {
-        let mut index = log::read(&self.index, None)?;
+        let mut index = super::index_rows(&self.index, None, |row| row["planId"] == id)?;
         let mut rows = index.iter_mut().filter(|row| row["planId"] == id);
         let row = rows.next().ok_or(GoalError::Changed)?;
         if rows.next().is_some() || row["conversationId"] != plan["conversationId"] {
@@ -92,7 +92,7 @@ impl<'a> PlanWrite<'a> {
         }
         row["updatedAt"] = json!(at);
         row["status"] = plan["status"].clone();
-        let index = log::encode(&index)?;
+        let index = super::stage_plan(&self.index, None, row)?;
         let bytes = serde_json::to_vec(plan).map_err(|_| GoalError::Invalid)?;
         if bytes.len() > PLAN_BYTES {
             return Err(GoalError::Limit);
@@ -103,9 +103,11 @@ impl<'a> PlanWrite<'a> {
             .map_err(|_| GoalError::Invalid)?
             .unix_timestamp_nanos()
             / 1_000_000;
-        let notification = log::encode(&[json!({"reason":"persist","changeKind":"runner-state",
+        let notification = log::encode_record(
+            &json!({"reason":"persist","changeKind":"runner-state",
             "planId":id,"conversationId":plan["conversationId"],"revision":format!("{time}-{}", uuid::Uuid::new_v4()),
-            "changedAt":at,"writerPid":std::process::id()})])?;
+            "changedAt":at,"writerPid":std::process::id()}),
+        )?;
         admit().map_err(GoalError::Projection)?;
         if files::identity(&self.index)? != self.before || self.store.revision(id)? != revision {
             return Err(GoalError::Changed);
@@ -113,7 +115,7 @@ impl<'a> PlanWrite<'a> {
         self.lock.check_owned()?;
         log::replace(&self.directory.join(format!("{id}.json")), &bytes, None)?;
         let uncertain = |_| GoalError::Store(StoreError::CommitUncertain);
-        log::replace(&self.index, &index, None).map_err(uncertain)?;
+        index.publish(None).map_err(uncertain)?;
         log::append_to_limit(&journal, &notification, u64::MAX, None).map_err(uncertain)?;
         let revision = self
             .store
@@ -325,10 +327,9 @@ impl GoalStore {
         let index = self.directory.join("index.jsonl");
         let before = files::identity(&index)?;
         let mut owned = None;
-        for entry in log::read(&index, None)?
-            .iter()
-            .filter(|entry| entry["conversationId"] == run.identity.conversation_id)
-        {
+        for entry in super::index_rows(&index, None, |entry| {
+            entry["conversationId"] == run.identity.conversation_id
+        })? {
             let id = entry["planId"].as_str().ok_or(GoalError::Invalid)?;
             let revision = self.revision(id)?;
             let plan = self.read_context(id, &revision)?;

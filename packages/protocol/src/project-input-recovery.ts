@@ -32,6 +32,22 @@ export interface UnconfirmedProjectInput {
 }
 const RUNTIME_KINDS: ReadonlySet<string> = new Set<RuntimeKind>(['peer', 'codex', 'claude_code', 'acp']);
 const RUNTIME_BINDING_FIELDS = ['model', 'effort', 'profileOverride', 'acpProductId'] as const;
+const RUNTIME_TOKEN_EXTRA = '.:_-/';
+const RUNTIME_MODEL_EXTRA = '[]=,/:._-@+';
+
+function asciiAlnum(code: number) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/** Mirrors Rust `runtime_token`: ASCII, bounded length, no empty or relative path segments. */
+function runtimeToken(value: string, extra: string) {
+  if (value.length === 0 || value.length > 256 || !asciiAlnum(value.charCodeAt(0))) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code > 127 || (!asciiAlnum(code) && !extra.includes(value[index]!))) return false;
+  }
+  return !value.split('/').some(part => part.length === 0 || part === '.' || part === '..');
+}
 
 /** Mirrors Rust RuntimeBinding validation for the compatibility draft and input stores. */
 export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBinding | undefined {
@@ -51,9 +67,9 @@ export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBin
   for (const field of RUNTIME_BINDING_FIELDS) {
     const id = record[field];
     if (id == null) continue;
-    if (typeof id !== 'string' || id.length > 256 || !/^[A-Za-z0-9]/.test(id)
-      || /[^A-Za-z0-9.:_/-]/.test(id) || id.split('/').some(part => !part || part === '.' || part === '..')
-      || (field === 'profileOverride' && /[/:]/.test(id))) throw invalid;
+    if (typeof id !== 'string') throw invalid;
+    const accepted = field === 'model' ? runtimeToken(id, RUNTIME_MODEL_EXTRA) : runtimeToken(id, RUNTIME_TOKEN_EXTRA);
+    if (!accepted || (field === 'profileOverride' && /[/:]/.test(id))) throw invalid;
     fields[field] = id;
   }
   if ((kind === 'acp') !== (fields.acpProductId !== undefined)) throw invalid;
@@ -87,21 +103,43 @@ export type ProjectInputMutationResult =
   | { readonly ok: false; readonly code: string };
 export const DEFINITE_PROJECT_INPUT_REJECTION_CODES: ReadonlySet<string> = new Set([
   'QUESTION_CLOSED',
+  'EMPTY_INPUT',
+  'INPUT_TOO_LARGE',
   'INVALID_INPUT',
   'INVALID_INPUT_ID',
+  'ATTACHMENT_LIMIT',
+  'INVALID_ATTACHMENT',
   'RUNTIME_BINDING_REJECTED',
   'RUNTIME_ADMISSION_BLOCKED',
   'CONVERSATION_RUNTIME_LOCKED',
   'CONVERSATION_RUNTIME_UNAVAILABLE',
   'CONVERSATION_RUNTIME_REJECTED',
+  'CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED',
+  'CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED',
+  'CONVERSATION_ATTACHMENT_TOO_LARGE',
+  'CONVERSATION_ATTACHMENT_UNSUPPORTED',
+  'RUNTIME_ATTACHMENT_UNSUPPORTED',
   'CONVERSATION_LEGACY_READONLY',
   'CONVERSATION_HANDED_OFF_READONLY',
   'INPUT_THREAD_CONFLICT',
+  'input_runtime_conflict',
+  'runtime_scope_mismatch',
   'invalid_runtime_binding',
   'INVALID_RESOURCE_FEEDBACK',
   'RESOURCE_FEEDBACK_RECIPIENT_CHANGED',
   'RESOURCE_FEEDBACK_ATTACHMENT_LIMIT',
+  'RESOURCE_FEEDBACK_SOURCE_CHANGED',
   'INTERACTIVE_FEEDBACK_UNAVAILABLE',
+  'MATTER_RUN_UNAVAILABLE',
+  'MATTER_UNAVAILABLE',
+  'MATTER_NOT_AVAILABLE',
+  'MATTER_ERASURE_PENDING',
+  'MATTER_SCHEMA_UNSUPPORTED',
+  'MATTER_CLOSING_BLOCKED',
+  'MATTER_THREAD_CONFLICT',
+  'BROWSER_SELECTION_REQUIRED',
+  'BROWSER_ATTACH_SCOPE_CHANGED',
+  'BROWSER_ATTACH_SELECTION_EXPIRED',
   'NOT_FOUND',
   'WORKSPACE_NOT_FOUND',
 ]);

@@ -4,7 +4,9 @@
  */
 
 import { controlPhasesForOrigin } from './session-control.ts';
+import type { HandoffSnapshot } from './handoff-card.ts';
 import type { GoalDeliveryBinding } from './goal.ts';
+import type { MatterRunFailure } from './project-matter.ts';
 import type { ModelSelectionSnapshot } from './model-routing.ts';
 import {
   decideLifecycle,
@@ -12,6 +14,12 @@ import {
   type GoalPlanProjectionSnapshot,
   type TaskOverviewItem,
 } from './task-overview.ts';
+
+export type WorkSessionFailure = Pick<MatterRunFailure, 'failureStage' | 'failureReasonCode' | 'deliveryReasonCode' | 'deliveryReportBytes' | 'failureSummary' | 'workerDenial'> & {
+  readonly code: string;
+  readonly message?: string;
+  readonly at?: string;
+};
 
 export type WorkSessionStatus =
   | 'paused'
@@ -101,7 +109,8 @@ export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'exec
     readonly mainTreeDirty?: boolean | null;
     readonly isolationDiagnostic?: WorkSessionIsolationDiagnostic;
     readonly worktreeCleanup?: { readonly status: 'cleaned' | 'reconciling'; readonly reason?: string };
-    readonly deliveryHandoff?: { readonly status: 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
+    readonly deliveryHandoff?: Pick<HandoffSnapshot, 'landedRef' | 'landedCommit' | 'matchKind' | 'worktreeCleaned' | 'updatedAt'>
+      & { readonly status: 'already_landed' | 'published_branch' | 'closed_external' | 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
   };
 
 function projectWorktreeReceipt<T extends string>(value: unknown, allowed: readonly T[]) {
@@ -109,6 +118,17 @@ function projectWorktreeReceipt<T extends string>(value: unknown, allowed: reado
   const { status, reason } = value as Record<string, unknown>;
   const match = allowed.find(candidate => candidate === status);
   if (match) return { status: match, ...(typeof reason === 'string' && reason ? { reason } : {}) };
+}
+
+function externalDeliveryFacts(value: unknown): HandoffSnapshot {
+  const { landedRef, landedCommit, matchKind, worktreeCleaned, updatedAt } = value as Record<string, unknown>;
+  return {
+    ...(typeof landedRef === 'string' ? { landedRef } : {}),
+    ...(typeof landedCommit === 'string' ? { landedCommit } : {}),
+    ...(matchKind === 'ancestor' || matchKind === 'patch_equivalent' ? { matchKind } : {}),
+    ...(typeof worktreeCleaned === 'boolean' ? { worktreeCleaned } : {}),
+    ...(typeof updatedAt === 'string' ? { updatedAt } : {}),
+  };
 }
 
 export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDeliveryBinding | undefined {
@@ -135,7 +155,7 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
     }
   }
   const worktreeCleanup = projectWorktreeReceipt(raw.worktreeCleanup, ['cleaned', 'reconciling'] as const);
-  const deliveryHandoff = projectWorktreeReceipt(raw.deliveryHandoff, ['delivered', 'nothing_to_merge', 'stopped', 'reconciling'] as const);
+  const deliveryHandoff = projectWorktreeReceipt(raw.deliveryHandoff, ['already_landed', 'published_branch', 'closed_external', 'delivered', 'nothing_to_merge', 'stopped', 'reconciling'] as const);
   const projected: WorkSessionDeliveryBinding = {
     ...facts,
     ...((typeof targetBranch === 'string' && targetBranch.trim()) || (targetBranch === null && typeof requestedIsolation === 'string') ? { targetBranch } : {}),
@@ -145,7 +165,8 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
     ...(typeof mainTreeDirty === 'boolean' || mainTreeDirty === null ? { mainTreeDirty } : {}),
     ...(isolationDiagnostic ? { isolationDiagnostic } : {}),
     ...(worktreeCleanup ? { worktreeCleanup } : {}),
-    ...(deliveryHandoff ? { deliveryHandoff } : {}),
+    ...(deliveryHandoff ? { deliveryHandoff: deliveryHandoff.status === 'closed_external'
+      ? { ...externalDeliveryFacts(raw.deliveryHandoff), ...deliveryHandoff } : deliveryHandoff } : {}),
   };
   return Object.keys(projected).length ? projected : undefined;
 }
@@ -172,7 +193,13 @@ export interface WorkSessionConversationMeta extends SessionQueueFacts {
   readonly obligationDisposition?: 'indexed' | 'suspended' | 'current';
 }
 
+export type WorkerPhase =
+  | { phase: 'waiting_headers' | 'executing_tool' | 'settling' }
+  | { phase: 'retrying_backoff'; attempt: number; delayMs: number; timeout: boolean }
+  | { phase: 'streaming'; chars: number; elapsedMs: number };
+
 export interface WorkSession extends SessionQueueFacts {
+  readonly workerPhase?: WorkerPhase;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly executionOwnership?: ExecutionOwnership;
@@ -198,6 +225,8 @@ export interface WorkSession extends SessionQueueFacts {
   readonly conversationId?: string;
   readonly origin: DelegationOrigin;
   readonly supersededBy?: string;
+  readonly presentation?: import('./projection.ts').MatterPresentationV1;
+  readonly workspaceBinding?: 'in_place' | 'git_worktree';
 }
 
 export interface SessionReport {
@@ -212,7 +241,7 @@ export interface SessionReport {
   readonly keyFindings: readonly string[];
   readonly changedFiles: readonly { readonly path: string; readonly summary: string }[];
   readonly evidenceRefs: readonly string[];
-  readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
+  readonly failure?: WorkSessionFailure;
   /** Persisted worker output is a claim; verification still comes from host Evidence. */
   readonly contentSource?: {
     readonly kind: 'worker_message' | 'task_results';

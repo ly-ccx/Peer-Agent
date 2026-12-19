@@ -1363,6 +1363,16 @@ h3 { font-size: 19px; font-weight: 600; margin: 0 0 10px; }
 .release-card .button { align-self: flex-start; margin-top: auto; }
 .release-card .fine { margin: 16px 0 0; font-size: 12px; color: var(--muted); }
 
+.mobile-download { margin-top: 22px; }
+.mobile-download-head { max-width: 720px; margin-bottom: 16px; }
+.mobile-download-head h3 { margin: 0 0 6px; font-size: 22px; }
+.mobile-download-head p:not(.eyebrow) { margin: 0; color: var(--ink-soft); font-size: 14px; }
+.mobile-download-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
 .cli-install {
   display: grid;
   grid-template-columns: minmax(0, .72fr) minmax(0, 1.28fr);
@@ -1570,7 +1580,7 @@ h3 { font-size: 19px; font-weight: 600; margin: 0 0 10px; }
   .sim-layout, .cli-grid { grid-template-columns: 1fr; }
   .sim-sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
   .cli-pane-left { border-right: 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
-  .walkthrough, .download-grid, .boundary-grid, .cli-install, .case-grid { grid-template-columns: 1fr; }
+  .walkthrough, .download-grid, .mobile-download-grid, .boundary-grid, .cli-install, .case-grid { grid-template-columns: 1fr; }
   .cli-install { grid-template-columns: minmax(0, 1fr); padding-inline: 18px; }
   .bento-span-7, .bento-span-5, .bento-span-4, .bento-span-12 { grid-column: span 12; }
   .chain-rail { grid-template-columns: repeat(2, 1fr); }

@@ -28,9 +28,9 @@
   flex-direction: column;
   gap: var(--space-3);
   padding: var(--space-4);
-  border: 1px solid var(--chrome-hairline);
+  border: 0;
   border-radius: var(--ui-radius-panel);
-  background: var(--paper-raised);
+  background: transparent;
 }
 
 .settings-grid--two {
@@ -96,9 +96,9 @@
   justify-content: center;
   gap: 6px;
   padding: 8px 14px;
-  border: 1px solid var(--chrome-hairline-strong);
+  border: 0;
   border-radius: var(--ui-radius-control);
-  background: var(--paper-raised);
+  background: var(--control-fill);
   color: var(--graphite-base);
   font-size: 0.82rem;
   font-weight: 600;
@@ -110,8 +110,7 @@
 
 .settings-actions button:hover:not(:disabled),
 .settings-actions--wrap button:hover:not(:disabled) {
-  border-color: var(--chrome-hairline-strong);
-  background: var(--paper-hover);
+  background: var(--control-fill-hover);
 }
 
 .settings-actions button:disabled,

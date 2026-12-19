@@ -25,6 +25,10 @@ function mountSheet() {
       onProjectAgentChanged: () => () => {}, onProjectAgentConversationChanged: () => () => {},
     } },
     '../app/components/Overlay': {}, '../ui/icons': {}, './conversation/CardView': {}, './styles/bot-attention.css': {},
+    './state/projectionAttentionStore': {
+      mergeAttentionWithProjection: (_ws: string | undefined, items: unknown[]) => ({ projected: [], legacy: items }),
+      subscribeProjectionAttention: () => () => {},
+    },
   };
   const exports: any = {};
   class Clock extends Date { static now() { return now; } }

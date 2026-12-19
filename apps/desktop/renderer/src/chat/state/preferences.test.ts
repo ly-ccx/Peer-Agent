@@ -1,9 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ACCESS_LEVELS,
   BASE_EFFORT_LEVELS,
   LAST_MODEL_PROVIDER_KEY,
+  accessLevelMenuDescription,
+  accessLevelTitle,
   effortLabel,
+  effortShortLabel,
   hasTunableEffortLevels,
   normalizeEffortLevels,
   readLastModelProviderId,
@@ -17,11 +21,27 @@ import {
 
 describe('effortLabel', () => {
   it('uses distinct labels for xhigh and max', () => {
-    assert.equal(effortLabel('xhigh', false), 'Extra-high reasoning');
-    assert.equal(effortLabel('max', false), 'Max reasoning');
-    assert.equal(effortLabel('xhigh', true), '超高强度思考');
-    assert.equal(effortLabel('max', true), '最大强度思考');
+    assert.equal(effortLabel('xhigh', false), 'Extra high');
+    assert.equal(effortLabel('max', false), 'Max');
+    assert.equal(effortLabel('xhigh', true), '超高');
+    assert.equal(effortLabel('max', true), '最大');
+    assert.equal(effortLabel('none', true), '无');
+    assert.equal(effortLabel('minimal', false), 'Minimal');
+    assert.equal(effortLabel('ultra', true), '极高');
+    assert.equal(effortLabel('extended', false), 'extended');
     assert.notEqual(effortLabel('xhigh', false), effortLabel('max', false));
+  });
+});
+
+describe('effortShortLabel', () => {
+  it('distinguishes the engine default from a standard intensity', () => {
+    assert.equal(effortShortLabel('default', true, true), '默认');
+    assert.equal(effortShortLabel('default', false, true), 'Default');
+    assert.equal(effortShortLabel('default', true), '默认');
+    assert.equal(effortShortLabel('off', true), '关闭');
+    assert.equal(effortShortLabel('none', false), 'None');
+    assert.equal(effortShortLabel('xhigh', true), '超高');
+    assert.equal(effortShortLabel('ultra', false), 'Ultra');
   });
 });
 
@@ -59,13 +79,21 @@ describe('normalizeEffortLevels', () => {
     assert.deepEqual(result, ['low', 'medium', 'default', 'high', 'xhigh']);
   });
 
-  it('drops invalid values; falls back to BASE when nothing valid remains', () => {
-    assert.deepEqual(normalizeEffortLevels(['bogus', 'nope']), BASE_EFFORT_LEVELS);
+  it('keeps factory ids and falls back only when nothing legal remains', () => {
+    assert.deepEqual(normalizeEffortLevels(['bogus', 'nope']), ['bogus', 'nope']);
+    assert.deepEqual(normalizeEffortLevels(['bad effort', '']), BASE_EFFORT_LEVELS);
   });
 
-  it('drops invalid values but keeps valid ones without inventing off', () => {
-    const result = normalizeEffortLevels(['low', 'bogus', 'high']);
-    assert.deepEqual(result, ['low', 'high']);
+  it('keeps factory ids beside known levels without inventing off', () => {
+    const result = normalizeEffortLevels(['low', 'bogus', 'high', 'ultra']);
+    assert.deepEqual(result, ['low', 'high', 'bogus', 'ultra']);
+  });
+
+  it('orders the nine known ranks and keeps unknown factory ids after them', () => {
+    assert.deepEqual(
+      normalizeEffortLevels(['max', 'none', 'ultra', 'minimal', 'off']),
+      ['off', 'none', 'minimal', 'max', 'ultra'],
+    );
   });
 
   it('keeps the model-native max level after normalization', () => {
@@ -83,15 +111,18 @@ describe('hasTunableEffortLevels', () => {
     assert.equal(hasTunableEffortLevels([]), false);
   });
 
-  it('returns false when the only level is off (degenerate channel)', () => {
-    // supportsReasoning=true but effortLevels=['off']
+  it('returns false when the only levels are off or none', () => {
     assert.equal(hasTunableEffortLevels(['off']), false);
+    assert.equal(hasTunableEffortLevels(['none']), false);
+    assert.equal(hasTunableEffortLevels(['off', 'none']), false);
   });
 
-  it('returns true when there is at least one non-off level', () => {
+  it('returns true when there is at least one thinking level', () => {
     assert.equal(hasTunableEffortLevels(['off', 'default']), true);
     assert.equal(hasTunableEffortLevels(['low', 'medium', 'high']), true);
     assert.equal(hasTunableEffortLevels(['high']), true);
+    assert.equal(hasTunableEffortLevels(['none', 'minimal']), true);
+    assert.equal(hasTunableEffortLevels(['ultra']), true);
   });
 });
 
@@ -235,5 +266,32 @@ describe('resolveProviderById / resolveDraftModelProviderId', () => {
     );
     assert.equal(resolveDraftModelProviderId(providers, 'uuid-disabled'), null);
     assert.equal(resolveDraftModelProviderId(providers, null), null);
+  });
+});
+
+describe('accessLevelMenuDescription / accessLevelTitle', () => {
+  it('uses a compact menu description for full_local while preserving the OS isolation warning and full title disclosure', () => {
+    const zhMenu = accessLevelMenuDescription('full_local', true);
+    const enMenu = accessLevelMenuDescription('full_local', false);
+    const zhTitle = accessLevelTitle('full_local', true);
+    const enTitle = accessLevelTitle('full_local', false);
+
+    assert.match(zhMenu, /无系统级隔离/);
+    assert.match(zhMenu, /越界仍拦截/);
+    assert.ok(zhMenu.length < zhTitle.length && zhMenu.length <= 36, `zh menu description too long: ${zhMenu.length}`);
+
+    assert.match(enMenu, /no OS isolation/i);
+    assert.ok(enMenu.length < enTitle.length && enMenu.length <= 72, `en menu description too long: ${enMenu.length}`);
+
+    assert.match(zhTitle, /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
+    assert.match(enTitle, /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
+  });
+
+  it('keeps other access level menu descriptions identical to accessLevelTitle', () => {
+    for (const level of [...ACCESS_LEVELS, 'restricted_local'] as const) {
+      if (level === 'full_local') continue;
+      assert.equal(accessLevelMenuDescription(level, true), accessLevelTitle(level, true));
+      assert.equal(accessLevelMenuDescription(level, false), accessLevelTitle(level, false));
+    }
   });
 });

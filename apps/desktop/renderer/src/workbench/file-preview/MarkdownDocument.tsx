@@ -2,7 +2,7 @@ import { LocalDocumentRenderingContext } from '../../chat/components/markdown/Do
 import { boundedPresentation, MARKDOWN_BUDGET } from './presentationBudget';
 import { SourceViewer } from './SourceViewer';
 import { DocumentCopyButton } from './DocumentCopyButton';
-import { useMemo, type ReactNode } from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import { renderInlineLines } from '../../chat/components/markdown/InlineMarkdown';
 import { parseMarkdownBlocks, type MarkdownBlock } from '../../chat/components/markdown/markdownParser';
 
@@ -125,7 +125,7 @@ function renderBlock(
   }
 }
 
-export function MarkdownDocument({ content, emptyLabel, copyLabel, copiedLabel, isZh = false }: MarkdownDocumentProps) {
+export const MarkdownDocument = memo(function MarkdownDocument({ content, emptyLabel, copyLabel, copiedLabel, isZh = false }: MarkdownDocumentProps) {
   const bounded = useMemo(() => boundedPresentation(content, MARKDOWN_BUDGET), [content]);
   const sourceOnly = bounded.truncated || bounded.maxLineLength > 16_000;
   const blocks = useMemo(() => sourceOnly ? [] : parseMarkdownBlocks(content), [content, sourceOnly]);
@@ -141,4 +141,4 @@ export function MarkdownDocument({ content, emptyLabel, copyLabel, copiedLabel, 
       {blocks.map((block, index) => renderBlock(block, index, { copyLabel, copiedLabel, isZh }))}
     </article></LocalDocumentRenderingContext.Provider>
   );
-}
+});

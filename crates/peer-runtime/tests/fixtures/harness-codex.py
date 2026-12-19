@@ -34,10 +34,10 @@ if msg["method"] == "model/list":
             {"reasoningEffort": effort, "description": "fixture"} for effort in efforts
         ]}
 
-    ack(msg, {"data": [model("codex-b", "medium", "high"), model("hidden", hidden=True)], "nextCursor": "page-2"})
+    ack(msg, {"data": [model("codex-b", "xhigh", "high", "low", "medium"), model("hidden", hidden=True)], "nextCursor": "page-2"})
     msg = request("model/list")
     assert msg["params"]["cursor"] == "page-2"
-    ack(msg, {"data": [model("codex-a", "low", "medium")], "extraField": "allowed"})
+    ack(msg, {"data": [model("codex-a", "low", "medium", "high", "max", "xhigh")], "extraField": "allowed"})
     sys.exit(0)
 
 assert msg["method"] in ["thread/start", "thread/resume"]

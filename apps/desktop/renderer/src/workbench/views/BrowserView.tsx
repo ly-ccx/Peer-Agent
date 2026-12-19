@@ -33,8 +33,6 @@ import {
   buildBrowserOverflowMenu,
   type BrowserMenuActionId,
 } from '../browserMenuModel';
-import { SessionImportWizard } from './SessionImportWizard';
-import { PasswordManagerPanel } from './PasswordManagerPanel';
 
 interface BrowserViewProps {
   readonly hideTabStrip?: boolean;
@@ -168,8 +166,6 @@ export function BrowserView({
   const [copying, setCopying] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuNotice, setMenuNotice] = useState<string | null>(null);
-  const [importWizardOpen, setImportWizardOpen] = useState(false);
-  const [passwordManagerOpen, setPasswordManagerOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   const t = useMemo(
@@ -191,8 +187,8 @@ export function BrowserView({
       more: isZh ? '更多' : 'More',
       menu: isZh ? '浏览器菜单' : 'Browser menu',
       clearConfirm: isZh
-        ? '清除当前站点在 Peer Browser 中的 Cookie 与本地数据？不会删除密码库。'
-        : 'Clear cookies and site data for this origin in Peer Browser? Password vault is not affected.',
+        ? '清除当前站点在 Peer Browser 中的 Cookie 与本地数据？'
+        : 'Clear cookies and site data for this origin in Peer Browser?',
       clearOk: isZh ? '已清除此站点数据' : 'Site data cleared',
       clearFail: isZh ? '清除失败' : 'Failed to clear site data',
       shotOk: isZh ? '截图已保存' : 'Screenshot saved',
@@ -285,14 +281,6 @@ export function BrowserView({
     async (id: BrowserMenuActionId) => {
       setMenuOpen(false);
       setMenuNotice(null);
-      if (id === 'import_site_session') {
-        setImportWizardOpen(true);
-        return;
-      }
-      if (id === 'password_manager') {
-        setPasswordManagerOpen(true);
-        return;
-      }
       if (id === 'clear_site_data') {
         const url = activeRuntime.currentUrl || '';
         if (!url || url === 'about:blank') {
@@ -651,31 +639,6 @@ export function BrowserView({
               : activeTab.title || displayUrl(activeRuntime.currentUrl)}
         </span>
       </div>
-
-      <SessionImportWizard
-        open={importWizardOpen}
-        isZh={isZh}
-        onClose={() => setImportWizardOpen(false)}
-        onImported={(result) => {
-          if (result.ok) {
-            setMenuNotice(
-              isZh
-                ? `已导入 ${result.added ?? 0} 条 Cookie`
-                : `Imported ${result.added ?? 0} cookies`,
-            );
-            activeWebview()?.reload();
-          }
-        }}
-      />
-
-      <PasswordManagerPanel
-        open={passwordManagerOpen}
-        isZh={isZh}
-        pageUrl={activeRuntime.currentUrl}
-        webContentsId={activeRuntime.webContentsId}
-        onClose={() => setPasswordManagerOpen(false)}
-        onStatus={(message) => setMenuNotice(message)}
-      />
     </div>
   );
 }

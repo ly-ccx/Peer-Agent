@@ -1,9 +1,9 @@
 //! Classification requires an official Gemini response and specific upstream evidence.
 use serde_json::Value;
 
-pub(super) const RATE: &str = "gemini_rate_limited";
-pub(super) const SPEND: &str = "gemini_spend_or_quota_exhausted";
-pub(super) const UNKNOWN: &str = "gemini_usage_limit_unknown";
+pub(crate) const RATE: &str = "gemini_rate_limited";
+pub(crate) const SPEND: &str = "gemini_spend_or_quota_exhausted";
+pub(crate) const UNKNOWN: &str = "gemini_usage_limit_unknown";
 
 #[derive(Default)]
 struct Evidence {
@@ -52,7 +52,7 @@ impl Evidence {
     }
 }
 
-pub(super) fn classify(error: &Value) -> (&'static str, Option<u64>) {
+pub(crate) fn classify(error: &Value) -> (&'static str, Option<u64>) {
     let mut evidence = Evidence::default();
     let mut retry = None;
     for detail in error["details"].as_array().into_iter().flatten().take(32) {

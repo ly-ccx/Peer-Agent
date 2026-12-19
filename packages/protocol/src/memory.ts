@@ -269,7 +269,7 @@ export type MemoryAdmission =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
 
-const SECRET = /sk-[A-Za-z0-9]{8,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._\-]{8,}/i;
+const SECRET = /\bsk-[A-Za-z0-9_-]{8,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._\-]{8,}/i;
 const LOOSENING = /不用确认|跳过批准|跳过审批|always allow|skip approval|full_local|不用我批/i;
 const STANDING_ORDER = /以后都|下次都|always do this/i;
 

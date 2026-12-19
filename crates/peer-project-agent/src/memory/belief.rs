@@ -332,6 +332,8 @@ fn apply_markdown(
             .map(|a| a.path.clone())
             .collect(),
         details: MemoryDetails {
+            topic_key: req.topic_key.map(str::to_owned),
+            topic_value: req.topic_value.map(str::to_owned),
             created_at: Some(at),
             scope: Some(scope.as_str().into()),
             importance: Some(3),

@@ -81,6 +81,11 @@ pub enum StopReceipt {
     rename_all_fields = "camelCase"
 )]
 pub enum RemoteRequest {
+    LogicalSnapshotV2 {
+        workspace_id: String,
+        sources: Vec<crate::LegacySource>,
+        cursor: Option<String>,
+    },
     Sync {
         after_seq: u64,
     },
@@ -127,6 +132,7 @@ pub enum RemoteRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum RemoteResponse {
+    LogicalSnapshotV2(Box<crate::LogicalSnapshotV2>),
     Sync { events: Vec<Event>, more: bool },
     Dispatch(DispatchReceipt),
     Approval(ApprovalReceipt),
@@ -741,5 +747,86 @@ async fn request(paired: &mut PairedHost, request: RemoteRequest) -> Result<Remo
 impl OfflineMirror {
     pub(crate) fn pending_mutations(&self, host_id: &str) -> Result<Vec<Uuid>> {
         self.mutations(host_id, &MutationState::PendingSend)
+    }
+}
+
+use crate::{D3Entity, LegacySource, LogicalSnapshotV2};
+impl HostConnectionPool {
+    pub async fn sync_logical(
+        &self,
+        host: &str,
+        w: &str,
+        mut sources: Vec<LegacySource>,
+    ) -> Result<LogicalSnapshotV2> {
+        let mut all: Option<LogicalSnapshotV2> = None;
+        if sources.len() > 1024 {
+            return Err(Error::Invalid);
+        }
+        let requested = sources.clone();
+        let mut cursor = None;
+        for round in 0..128 {
+            let batch = sources.drain(..sources.len().min(32)).collect();
+            let request = RemoteRequest::LogicalSnapshotV2 {
+                workspace_id: w.into(),
+                sources: batch,
+                cursor: cursor.clone(),
+            };
+            let RemoteResponse::LogicalSnapshotV2(mut page) =
+                self.request_d3(host, request).await?
+            else {
+                return Err(Error::Invalid);
+            };
+            if page.workspace_id != w {
+                return Err(Error::Conflict);
+            }
+            let next = page.projection.next_cursor.take();
+            if let Some(s) = &mut all {
+                let a = &mut s.projection;
+                let b = &mut page.projection;
+                if a.logical_conversation_id != b.logical_conversation_id
+                    || a.generation != b.generation
+                    || a.snapshot_seq != b.snapshot_seq
+                    || a.source_watermarks != b.source_watermarks
+                    || b.reset_required
+                {
+                    return Err(Error::Conflict);
+                }
+                if cursor.is_some() {
+                    a.items.append(&mut b.items);
+                    a.rail.append(&mut b.rail);
+                    a.attempts.append(&mut b.attempts);
+                }
+                s.legacy_map.extend(page.legacy_map.into_iter().filter(|m| {
+                    cursor.is_some() || matches!(m.source, LegacySource::Message { .. })
+                }));
+            } else {
+                // Only physical histories need migration. Current logical messages
+                // already have timeline identities and must not consume link batches.
+                for row in self.mirror.structured_projection(Some(host))? {
+                    if let D3Entity::Message(m) = row.value
+                        && m.message.bot_id == w
+                        && m.conversation_id != page.projection.logical_conversation_id
+                    {
+                        let source = LegacySource::Message {
+                            conversation_id: m.conversation_id,
+                            message_id: m.message.message_id,
+                        };
+                        if !requested.contains(&source) && !sources.contains(&source) {
+                            sources.push(source)
+                        }
+                    }
+                }
+                all = Some(*page)
+            }
+            if cursor.is_some() || round == 0 {
+                cursor = next;
+            }
+            if cursor.is_none() && sources.is_empty() {
+                let s = all.ok_or(Error::Invalid)?;
+                self.mirror.apply_logical_snapshot(host, &s)?;
+                return Ok(s);
+            }
+        }
+        Err(Error::Conflict)
     }
 }

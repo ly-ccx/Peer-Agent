@@ -262,3 +262,63 @@ fn current_optional(
         source: row.5,
     }))
 }
+
+impl PolicyStore {
+    /// Resolve the current Bot principal independently of physical conversation history.
+    /// Only profiles predating registration use the legacy metadata lookup.
+    pub fn registered_bot_metadata(
+        &self,
+        w: &str,
+        locator: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        if self.profile(w)? != locator {
+            return Err(StoreError::OutOfScope);
+        }
+        let root = self.home.join("projects");
+        let path = root.join(w).join("profile.json");
+        let before = files::identity(&path)?.ok_or(StoreError::NotFound)?;
+        let profile: serde_json::Value =
+            serde_json::from_slice(&files::read(&path, 1_048_576)?.ok_or(StoreError::NotFound)?)
+                .map_err(|_| StoreError::PolicyUnavailable)?;
+        if profile["registrationId"].is_null() {
+            return Ok(None);
+        }
+        let bot = profile["registrationId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(StoreError::OutOfScope)?;
+        let l = crate::matter::MatterStore::new(&self.home)
+            .read(w, |r| {
+                r.ok_or(crate::matter::MatterStoreError::NotFound)?
+                    .registered_logical(bot)
+            })
+            .map_err(|_| StoreError::OutOfScope)?;
+        let registry = root.join("registry.json");
+        let id = files::identity(&registry)?.ok_or(StoreError::NotFound)?;
+        let data: serde_json::Value = serde_json::from_slice(
+            &files::read(&registry, 16 * 1024 * 1024)?.ok_or(StoreError::NotFound)?,
+        )
+        .map_err(|_| StoreError::PolicyUnavailable)?;
+        let mut rows = data["projects"]
+            .as_array()
+            .ok_or(StoreError::OutOfScope)?
+            .iter()
+            .filter(|row| row["workspaceId"] == w);
+        let row = rows.next().ok_or(StoreError::OutOfScope)?;
+        let folder = row["path"].as_str().ok_or(StoreError::OutOfScope)?;
+        let real = row["realPath"].as_str().ok_or(StoreError::OutOfScope)?;
+        if rows.next().is_some()
+            || !Path::new(folder).is_absolute()
+            || !Path::new(folder).is_dir()
+            || std::fs::canonicalize(folder).ok().as_deref() != Some(Path::new(real))
+            || files::identity(&registry)?.as_ref() != Some(&id)
+            || files::identity(&path)?.as_ref() != Some(&before)
+            || self.profile(w)? != locator
+        {
+            return Err(StoreError::OutOfScope);
+        }
+        Ok(Some(
+            serde_json::json!({"id":l,"workspaceId":w,"role":"project_agent","mode":"project_agent","workspacePath":folder,"registrationId":bot,"registrationLocator":locator}),
+        ))
+    }
+}

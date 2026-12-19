@@ -101,13 +101,19 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
       assert.doesNotMatch(visible, /需要你处理|查看并处理/);
     }
     assert.doesNotMatch(visible, /internal-source-message-id|tool-result:\/\/|冻结的模型|锚点|打开现场/);
-    const ended = status === 'accepted' || status === 'cancelled';
-    if (ended) {
-      assert.match(visible, /继续追问[\s\S]*询问结果[\s\S]*由你确认发送/);
-      assert.ok(!visible.includes(`下一步由 ${botName} 跟进`));
+    // The task workspace names the bot on the follow-up composer. The old drawer
+    // headings ("下一步由…跟进" / "继续追问") are not repeated in the details inspector.
+    assert.equal(await detail.locator('.bot-task-followup-hint').innerText(), `围绕当前任务发送给 ${botName}`);
+    assert.doesNotMatch(visible, /下一步由 .+ 跟进|继续追问|由你确认发送/);
+    const touchBarEnded = ['accepted', 'cancelled', 'paused', 'failed'].includes(status);
+    if (touchBarEnded) {
+      const rerun = detail.getByRole('button', { name: '起草重跑请求', exact: true });
+      assert.equal(await rerun.count(), 1);
+      assert.equal(await rerun.getAttribute('title'), '将在对话中生成草稿，待你发送');
+      assert.equal(await detail.getByRole('button', { name: '@ 引用回对话', exact: true }).count(), 1);
     } else {
-      assert.ok(visible.includes(`下一步由 ${botName} 跟进`));
-      assert.match(visible, /提出具体问题[\s\S]*由你确认发送/);
+      assert.equal(await detail.getByRole('button', { name: '起草重跑请求', exact: true }).count(), 0);
+      assert.equal(await detail.getByRole('button', { name: '@ 引用回对话', exact: true }).count(), 0);
     }
     assert.ok(visible.includes(noteHeadline));
     const preview = inspector.locator('.bot-task-update-preview');
@@ -132,13 +138,16 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     assert.equal(await scope.getAttribute('aria-selected'), 'false');
   }
   const beforeEndedFollowUp = readTurns();
-  await detail.getByRole('button', { name: `向 ${botName} 追问`, exact: true }).click();
+  await inspector.getByRole('button', { name: '关闭详情抽屉', exact: true }).click();
+  await inspector.waitFor({ state: 'hidden' });
+  await detail.getByRole('button', { name: '起草重跑请求', exact: true }).click();
   const endedComposer = page.locator('.bot-composer textarea');
-  await until(() => endedComposer.inputValue(), text => text.includes('结果和判断依据'));
+  await until(() => endedComposer.inputValue(), text => text.includes(task.title) && text.includes('重新执行'));
   assert.doesNotMatch(await endedComposer.inputValue(), /卡住|下一步/);
   assert.equal(readTurns(), beforeEndedFollowUp, 'following up on an ended task prepares a result question without execution');
   await endedComposer.fill('');
-  await page.getByRole('button', { name: '取消引用', exact: true }).click();
+  await closeCompactWorkPanel(page);
+  await page.getByRole('button', { name: `移除引用 ${task.title}`, exact: true }).click();
   await open('history');
   // Establish that the panel has the authorized session before failing its refresh.
   await workPanelSessionEntry(page, task, { source: 'history' });
@@ -217,21 +226,31 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.doesNotMatch(await workRow.textContent(), /waiting_user|internal-execution-model-id/);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'task-main-note.png') });
   await open('active');
-  const composer = page.locator('.bot-composer textarea');
-  await detail.getByRole('button', { name: `询问 ${botName} 进展`, exact: true }).click();
-  await until(() => composer.inputValue(), text => text.includes(task.title));
-  assert.equal(await composer.evaluate(node => document.activeElement === node), true);
+  const taskComposer = detail.getByRole('textbox', { name: '围绕当前任务追问', exact: true });
+  await taskComposer.fill(`请说明「${task.title}」的进展`);
+  assert.equal(await taskComposer.evaluate(node => document.activeElement === node), true);
   assert.equal(readTurns(), beforeNavigation, 'follow-up is a draft, never automatically submitted');
-  assert.match(await page.locator('.bot-composer').innerText(), /逐条核对本项目/);
-  await until(() => detail.count(), count => count === 0);
+  assert.match(await taskComposer.inputValue(), /逐条核对本项目/);
+  assert.equal(await detail.count(), 1, 'typing a task follow-up stays on the task');
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'task-follow-up-draft.png') });
-  await page.getByRole('button', { name: '取消引用', exact: true }).click();
+  await taskComposer.fill('');
+  await parent.click();
+  const composer = page.locator('.bot-composer textarea');
   await composer.fill('保留我正在写的消息');
-  await open('active'); await detail.getByRole('button', { name: `询问 ${botName} 进展`, exact: true }).click();
-  assert.equal(await composer.inputValue(), '保留我正在写的消息');
-  assert.equal(await page.getByRole('button', { name: '取消引用', exact: true }).count(), 0, 'existing draft is not silently associated with another task');
+  await open('active');
+  change('cancelled');
+  await until(() => detail.getAttribute('data-status'), value => value === 'cancelled');
+  if (await inspector.isVisible()) {
+    await inspector.getByRole('button', { name: '关闭详情抽屉', exact: true }).click();
+    await inspector.waitFor({ state: 'hidden' });
+  }
+  await detail.getByRole('button', { name: '@ 引用回对话', exact: true }).click();
+  await until(() => composer.inputValue(), text => text === '保留我正在写的消息');
+  assert.equal(await page.getByRole('button', { name: `移除引用 ${task.title}`, exact: true }).count(), 1,
+    'citing an ended task keeps the written draft and shows the task reference');
   await composer.fill('');
-  const quoteRemove = page.getByRole('button', { name: '取消引用', exact: true });
+  await closeCompactWorkPanel(page);
+  const quoteRemove = page.getByRole('button', { name: `移除引用 ${task.title}`, exact: true });
   if (await quoteRemove.count()) await quoteRemove.click();
   conversationMessages = [note, question]; change('waiting_user');
   const answer = page.locator('#bot-msg-rc-task-question .bot-question button').first();
@@ -244,9 +263,9 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.equal(readTurns(), beforeNavigation, 'opening the decision does not submit an answer');
   await open('active');
   await until(() => detail.locator('.bot-task-question').innerText(), text => text === question.cards[0].content);
-  assert.equal(await detail.getByRole('button', { name: `询问 ${botName} 进展`, exact: true }).count(), 0);
+  assert.equal(await detail.getByRole('button', { name: '去回复', exact: true }).count(), 1);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'task-decision.png') });
-  await detail.getByRole('button', { name: '在对话中回答', exact: true }).focus(); await page.keyboard.press('Enter');
+  await detail.getByRole('button', { name: '去回复', exact: true }).focus(); await page.keyboard.press('Enter');
   await until(() => answer.evaluate(node => document.activeElement === node), Boolean);
   await until(() => detail.count(), count => count === 0);
   assert.equal(await answer.isVisible(), true);

@@ -8,7 +8,7 @@ use peer_client_core::{
 };
 use peer_protocol::{DecimalAmount, model_pricing::CostBasis, runtime_manifest::RuntimePoolState};
 use peer_store::{
-    ApprovalStore, ConversationListQuery, ConversationStore,
+    ApprovalStore,
     usage_index::{Filter, Source, UsageIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -280,20 +280,13 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
     let mut insert = |entity: D3Entity| {
         entities.insert(entity.key(), entity);
     };
-    let history = ConversationStore::new(home);
-    let conversations = history
-        .list_conversations_view(&ConversationListQuery {
-            roles: Some(vec!["project_agent".to_owned()]),
-            ..Default::default()
-        })
-        .map_err(|_| Error::Offline)?;
     let approvals = ApprovalStore::new(home);
     for bot in rows(&bots["items"]) {
         let Some(workspace) = bot["workspaceId"].as_str() else {
             continue;
         };
         let profile = &bot["profile"];
-        let conversation = owned_text(&profile["agentConversationId"]);
+        let conversation = owned_text(&bot["logicalConversationId"]);
         insert(D3Entity::Bot(BotProjection {
             workspace_id: workspace.into(),
             name: text(&profile["displayName"]).to_owned(),
@@ -304,55 +297,37 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
             .runner()
             .activity_for(workspace)
             .filter(|active| active.finished_at.is_none());
-        let mut remaining_history = 500;
-        for row in rows(&conversations).filter(|row| {
-            row["botWorkspaceId"] == workspace
-                || row["workspaceId"] == workspace
-                || row["id"].as_str() == conversation.as_deref()
-        }) {
-            let Some(id) = row["id"].as_str() else {
-                continue;
-            };
-            if let Ok(thread) = host.direct_thread_projection(workspace, Some(id)) {
-                insert(D3Entity::Conversation(ConversationProjection {
-                    workspace_id: workspace.into(),
-                    conversation_id: id.into(),
-                    title: text(&row["title"]).to_owned(),
-                    runtime_state: text(&thread["runtimeState"]).to_owned(),
-                    locked_runtime: serde_json::from_value(thread["lockedRuntime"].clone()).ok(),
-                    handoff_destination_id: owned_text(&thread["handoffDestinationId"]),
-                    active_turn_id: activity
-                        .as_ref()
-                        .filter(|active| active.conversation_id == id)
-                        .map(|active| active.turn_id.clone()),
-                    active_run_id: activity
-                        .as_ref()
-                        .filter(|active| active.conversation_id == id)
-                        .map(|active| {
-                            active
-                                .work_id
-                                .clone()
-                                .unwrap_or_else(|| active.turn_id.clone())
-                        }),
-                }));
-                if remaining_history > 0 {
-                    let page = history
-                        .read_public_conversation_window(id, Some(remaining_history), None, false)
-                        .map_err(|_| Error::Offline)?;
-                    for row in page
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|page| rows(&page["window"]))
-                    {
-                        if remaining_history == 0 {
-                            break;
-                        }
-                        let Some(message) = public_message(row, id, workspace) else {
-                            continue;
-                        };
-                        insert(D3Entity::Message(message));
-                        remaining_history -= 1;
-                    }
+        if let Some(id) = conversation.as_deref()
+            && let Ok(thread) = host.direct_thread_projection(workspace, Some(id))
+        {
+            insert(D3Entity::Conversation(ConversationProjection {
+                workspace_id: workspace.into(),
+                conversation_id: id.into(),
+                title: text(&profile["displayName"]).to_owned(),
+                runtime_state: text(&thread["runtimeState"]).to_owned(),
+                locked_runtime: serde_json::from_value(thread["lockedRuntime"].clone()).ok(),
+                handoff_destination_id: owned_text(&thread["handoffDestinationId"]),
+                active_turn_id: activity
+                    .as_ref()
+                    .filter(|active| active.conversation_id == id)
+                    .map(|active| active.turn_id.clone()),
+                active_run_id: activity
+                    .as_ref()
+                    .filter(|active| active.conversation_id == id)
+                    .map(|active| {
+                        active
+                            .work_id
+                            .clone()
+                            .unwrap_or_else(|| active.turn_id.clone())
+                    }),
+            }));
+            let page = host
+                .directory()
+                .read_interactions(workspace, 500, None)
+                .map_err(|_| Error::Offline)?;
+            for row in page.messages.iter().filter(|r| r["conversationId"] == id) {
+                if let Some(message) = public_message(row, id, workspace) {
+                    insert(D3Entity::Message(message));
                 }
             }
         }
@@ -360,6 +335,25 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
             .list(Some(workspace), None)
             .map_err(|_| Error::Offline)?
         {
+            // The approval store can publish before the host has fenced the
+            // prepared tool. Only advertise a live, actionable foreground ticket.
+            if ApprovalStore::is_project_turn(&row)
+                && let Some(l) = conversation.as_deref()
+                && row["conversationId"] == l
+                && !peer_store::matter::v10::MatterKernelV10::open_live(home)
+                    .and_then(|k| {
+                        k.approval_live(
+                            workspace,
+                            l,
+                            text(&row["turnId"]),
+                            text(&row["approvalId"]),
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                    })
+                    .map_err(|_| Error::Offline)?
+            {
+                continue;
+            }
             if let Some(row) = approval_projection(&row, now) {
                 insert(D3Entity::Approval(row));
             }
@@ -528,6 +522,14 @@ fn matters(home: &Path, workspace: &str) -> Result<Vec<MatterProjection>> {
                         .collect(),
                     active_session_id: active_run.and_then(|run| owned_text(&run["sessionId"])),
                     active_attempt_id: active_run.and_then(|run| owned_text(&run["attemptId"])),
+                    lifecycle_state: owned_text(&row["lifecycleState"]),
+                    waiting_on: owned_text(&row["waitingOn"]),
+                    latest_report_path: owned_text(&row["latestReportArtifact"]["relativePath"]),
+                    diff_summary: (!row["diffSummary"].is_null())
+                        .then(|| row["diffSummary"].to_string()),
+                    presentation: serde_json::from_value(doc["presentation"].clone())
+                        .ok()
+                        .or_else(|| serde_json::from_value(row["presentation"].clone()).ok()),
                 },
             );
         }
@@ -627,4 +629,93 @@ fn text(value: &Value) -> &str {
 }
 fn owned_text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
+}
+
+/// The paired device names only its workspace. Resolve registration and L
+/// locally, then use the same authorized read paths as the desktop.
+pub(super) fn logical_snapshot(
+    ctx: &ServerContext,
+    workspace: String,
+    sources: Vec<peer_client_core::LegacySource>,
+    cursor: Option<String>,
+) -> std::result::Result<peer_client_core::LogicalSnapshotV2, crate::RpcError> {
+    use crate::{RpcError, vnext_projection::live};
+    use peer_client_core::{
+        LegacyAnchor, LegacyIdMapping, LegacySource, LogicalConversationProjectionV2,
+        LogicalSnapshotV2,
+    };
+    let invalid = || RpcError::invalid_params("Invalid logical snapshot request");
+    if !peer_project_agent::is_valid_workspace_id(&workspace)
+        || sources.len() > 32
+        || cursor.as_ref().is_some_and(|s| s.len() > 128)
+    {
+        return Err(invalid());
+    }
+    let host = ctx.project_host.host();
+    let bot = host
+        .profiles()
+        .read(&workspace)
+        .filter(|p| p.is_active() && p.workspace_id == workspace)
+        .and_then(|p| p.registration_id)
+        .ok_or_else(invalid)?;
+    let home = &ctx.config.data_home;
+    let kernel = peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .map_err(|_| RpcError::internal_error("Projection unavailable"))?;
+    let logical = kernel
+        .logical_for_bot(&workspace, &bot)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    let mut query = json!({"workspaceId":workspace,"logicalConversationId":logical,"botId":bot,"locale":"en","limit":64});
+    if let Some(cursor) = cursor {
+        query["cursor"] = cursor.into();
+    }
+    let projection: LogicalConversationProjectionV2 =
+        serde_json::from_value(live::read(ctx, query)?).map_err(|_| invalid())?;
+    let mut legacy_map = projection
+        .items
+        .iter()
+        .map(|m| LegacyIdMapping {
+            source: LegacySource::Matter {
+                matter_id: m.matter_id.clone(),
+            },
+            target: LegacyAnchor::Matter {
+                matter_id: m.matter_id.clone(),
+            },
+        })
+        .collect::<Vec<_>>();
+    for source in sources {
+        let LegacySource::Message {
+            conversation_id,
+            message_id,
+        } = &source
+        else {
+            continue;
+        };
+        let p = json!({"workspaceId":workspace,"botId":bot,"logicalConversationId":logical,"sourceConversationId":conversation_id,"matterId":conversation_id,"messageId":message_id,"limit":1});
+        let target = match live::history(ctx, p.clone(), false) {
+            Ok(v) if v["logicalConversationId"] == logical => LegacyAnchor::Timeline {
+                seq: v["seq"].as_u64().ok_or_else(invalid)?,
+                anchor: v["messageId"].as_str().ok_or_else(invalid)?.into(),
+            },
+            Err(e) if e.code == -32004 => {
+                let Ok(v) = live::history(ctx, p, true) else {
+                    continue;
+                };
+                if !rows(&v["messages"]).any(|m| m["id"] == *message_id) {
+                    continue;
+                }
+                LegacyAnchor::Archive {
+                    matter_id: conversation_id.clone(),
+                }
+            }
+            Err(e) => return Err(e),
+            _ => continue,
+        };
+        legacy_map.push(LegacyIdMapping { source, target });
+    }
+    Ok(LogicalSnapshotV2 {
+        workspace_id: workspace,
+        projection,
+        legacy_map,
+    })
 }

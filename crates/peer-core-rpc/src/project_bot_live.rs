@@ -160,6 +160,25 @@ fn approval_terminal_state(state: &str) -> bool {
     matches!(state, "approved" | "denied" | "expired" | "cancelled")
 }
 
+// The worker mirror can observe the same drift and expire the request
+// between the RPC read and the compare-and-set. Report only durable state.
+fn expire_drifted_approval(store: &ApprovalStore, row: &Value) -> Option<Value> {
+    match store.decide(
+        row,
+        ApprovalState::Expired,
+        ApprovalDecision::Policy,
+        &now_iso(),
+        Some("permission_policy_changed"),
+        None,
+    ) {
+        Ok(saved) => Some(saved),
+        Err(_) => store
+            .find_project_approval(row["workspaceId"].as_str()?, row["approvalId"].as_str()?)
+            .ok()?
+            .filter(|latest| approval_terminal_state(latest["state"].as_str().unwrap_or(""))),
+    }
+}
+
 fn find_approval(data_home: &Path, workspace_id: &str, approval_id: &str) -> Option<Value> {
     ApprovalStore::new(data_home)
         .find_project_approval(workspace_id, approval_id)
@@ -258,22 +277,13 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };
     if params["separateThread"] == true {
-        let target = match params.get("targetInstanceId") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_str() {
-                Some(id) => Some(id),
-                None => return Ok(ok_fail("INVALID_INPUT")),
-            },
-        };
-        return Ok(ctx
-            .project_host
-            .host()
-            .create_direct_thread(workspace, target)
-            .unwrap_or_else(conversation_runtime_error));
+        // A caller expecting an independent transcript must not reset the live L.
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
     }
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {
             if result.created {
+                ctx.project_host.emit_changed(vec![workspace.to_owned()]);
                 ctx.project_host.emit_conversation_changed(workspace, None);
             }
             let mut reply = json!(result);
@@ -295,6 +305,50 @@ fn conversation_runtime_error(error: peer_project_agent::ProjectError) -> Value 
             .extend(detail);
     }
     response
+}
+
+pub fn handle_set_conversation_runtime(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let workspace_id = params
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_valid_workspace_id(workspace_id) {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
+    let conversation_id = match params.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim()),
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
+    let Some(raw_binding) = params.get("runtimeBinding") else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    let Ok(binding) = serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
+        raw_binding.clone(),
+    ) else {
+        return Ok(ok_fail("invalid_runtime_binding"));
+    };
+    if let Err(code) = binding.validate() {
+        return Ok(ok_fail(code));
+    }
+    let result = ctx
+        .project_host
+        .host()
+        .set_direct_thread_runtime(workspace_id, conversation_id, &binding)
+        .unwrap_or_else(conversation_runtime_error);
+    if result["ok"] == true {
+        let host = ctx.project_host.host();
+        host.runner().reset_circuit_breaker_for(workspace_id);
+        ctx.project_host
+            .on_conversation_runtime_changed(workspace_id);
+        ctx.project_host
+            .emit_conversation_changed(workspace_id, None);
+        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+    }
+    Ok(result)
 }
 
 pub fn handle_conversation_handoff_preview(
@@ -330,6 +384,8 @@ pub fn handle_conversation_handoff_commit(
     if result["ok"] == true {
         ctx.project_host
             .emit_conversation_changed(&request.workspace_id, None);
+        ctx.project_host
+            .emit_changed(vec![request.workspace_id.clone()]);
     }
     Ok(result)
 }
@@ -698,7 +754,84 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
 // 5. project.bot.submitInput
 // ---------------------------------------------------------------------------
 
+fn submit_input_error_code(code: &'static str) -> &'static str {
+    match code {
+        "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        | "runtime_attachment_unsupported"
+        | "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED" => "RUNTIME_ATTACHMENT_UNSUPPORTED",
+        "EMPTY_INPUT"
+        | "INPUT_TOO_LARGE"
+        | "INVALID_INPUT_ID"
+        | "INVALID_INPUT"
+        | "INPUT_THREAD_CONFLICT"
+        | "input_runtime_conflict"
+        | "runtime_scope_mismatch"
+        | "RUNTIME_BINDING_REJECTED"
+        | "RUNTIME_ADMISSION_BLOCKED"
+        | "invalid_runtime_binding"
+        | "NOT_FOUND"
+        | "WORKSPACE_NOT_FOUND"
+        | "ATTACHMENT_LIMIT"
+        | "ATTACHMENT_TOO_LARGE"
+        | "PATH_DENIED"
+        | "INVALID_ATTACHMENT"
+        | "INVALID_RESOURCE_FEEDBACK"
+        | "INTERACTIVE_FEEDBACK_UNAVAILABLE" => code,
+        other
+            if other.starts_with("CONVERSATION_")
+                || other.starts_with("HANDOFF_")
+                || other.starts_with("RESOURCE_FEEDBACK_")
+                || other.starts_with("MATTER_")
+                || other.starts_with("BROWSER_") =>
+        {
+            other
+        }
+        _ => "INPUT_SUBMISSION_FAILED",
+    }
+}
+
+pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Ok(request) = serde_json::from_value::<peer_protocol::handoff::HandoffCardRequest>(params)
+    else {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"INVALID_INPUT"}),
+        );
+    };
+    if !is_valid_workspace_id(&request.workspace_id) || !is_valid_workspace_id(&request.session_id)
+    {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"INVALID_INPUT"}),
+        );
+    }
+    let result = ctx.project_host.host().act_handoff_card(&request);
+    if result["status"] == "repairing"
+        && result["replayed"] != true
+        && result["promoted"] == true
+        && ctx
+            .project_host
+            .host()
+            .supervisor()
+            .find_plan_by_session(&request.workspace_id, &request.session_id)
+            .is_some_and(|plan| plan["delegationOrigin"]["phase"] == "running")
+    {
+        ctx.project_host
+            .spawn_worker_session(&request.workspace_id, &request.session_id);
+    }
+    ctx.project_host
+        .emit_conversation_changed(&request.workspace_id, None);
+    ctx.project_host.emit_changed(vec![request.workspace_id]);
+    Ok(result)
+}
+
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    if params["answerTo"]
+        .as_str()
+        .is_some_and(peer_project_agent::input_queue::is_handoff_answer)
+    {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"HANDOFF_ACTION_REQUIRED","code":"HANDOFF_ACTION_REQUIRED"}),
+        );
+    }
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -706,14 +839,25 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     if !is_valid_workspace_id(workspace_id) {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    if let Some(id) = params["conversationId"].as_str()
+        && (params["matterId"].is_string()
+            || crate::project_bot_read::is_physical_matter(ctx, workspace_id, id))
+    {
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
+    }
     let runtime_override = match params.get("runtimeOverride") {
         None => None,
         Some(value) => {
             match serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
                 value.clone(),
             ) {
-                Ok(binding) if binding.validate().is_ok() => Some(binding),
-                _ => return Ok(ok_fail("INVALID_INPUT")),
+                Ok(binding) => {
+                    if let Err(code) = binding.validate() {
+                        return Ok(ok_fail(code));
+                    }
+                    Some(binding)
+                }
+                Err(_) => return Ok(ok_fail("invalid_runtime_binding")),
             }
         }
     };
@@ -771,37 +915,20 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         .unwrap_or_default();
     let mut attachments = Vec::with_capacity(raw_attachments.len());
     for item in raw_attachments {
-        let missing_data_url = item
-            .get("dataUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_none_or(str::is_empty);
-        if missing_data_url
-            && let Some(digest) = item.get("draftBlobDigest").and_then(Value::as_str)
-        {
-            match host.drafts().read_blob_by_digest(workspace_id, digest) {
-                Ok(hydrated) => {
-                    if let Some(expected_id) = item.get("id").and_then(Value::as_str)
-                        && hydrated.get("id").and_then(Value::as_str) != Some(expected_id)
-                    {
-                        return Ok(json!({
-                            "ok": false,
-                            "code": "INVALID_INPUT",
-                            "message": "INVALID_ATTACHMENT",
-                        }));
-                    }
-                    attachments.push(hydrated);
-                }
-                Err(err) => {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "INVALID_INPUT",
-                        "message": err.detail,
-                    }));
-                }
+        match crate::project_attachments_rpc::resolve_incoming_attachment(
+            ctx,
+            workspace_id,
+            Some(surface),
+            item,
+        ) {
+            Ok(hydrated) => attachments.push(hydrated),
+            Err(code) => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": submit_input_error_code(code),
+                    "message": code,
+                }));
             }
-        } else {
-            attachments.push(item);
         }
     }
 
@@ -906,16 +1033,35 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
-    let input_result = match matter_id {
-        Some(id) => {
-            host.submit_matter_input_with_runtime(&input_request, id, runtime_override.as_ref())
+    if let Some(id) = matter_id {
+        if params["inputId"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            return Ok(ok_fail("INVALID_INPUT_ID"));
         }
-        None => host.submit_conversation_input(
+        let expected = match &params["expectedVersion"] {
+            Value::Null => None,
+            v if v.is_i64() => v.as_i64(),
+            _ => return Ok(ok_fail("INVALID_INPUT")),
+        };
+        return match host.submit_bound_input(
             &input_request,
-            conversation_id,
+            id,
             runtime_override.as_ref(),
-        ),
-    };
+            expected,
+        ) {
+            Ok(input) => {
+                ctx.project_host
+                    .emit_conversation_changed(workspace_id, None);
+                ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+                Ok(json!({"ok":true,"input":input,"delivery":"queued"}))
+            }
+            Err(err) => Ok(ok_fail(err.code)),
+        };
+    }
+    let input_result =
+        host.submit_conversation_input(&input_request, conversation_id, runtime_override.as_ref());
     let input = match input_result {
         Ok(i) => i,
         Err(err) => {
@@ -935,17 +1081,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 // identity. Keep the caller's receipt uncertain and retryable.
                 return Ok(ok_fail("INPUT_QUEUE_UNAVAILABLE"));
             }
-            if err.code.starts_with("CONVERSATION_") || err.code.starts_with("HANDOFF_") {
+            let code = submit_input_error_code(err.code);
+            if code.starts_with("CONVERSATION_") || code.starts_with("HANDOFF_") {
                 return Ok(conversation_runtime_error(err));
             }
-            let code = if matches!(
-                err.code,
-                "RESOURCE_FEEDBACK_RECIPIENT_CHANGED" | "INVALID_RESOURCE_FEEDBACK"
-            ) {
-                err.code
-            } else {
-                "INVALID_INPUT"
-            };
             return Ok(json!({
                 "ok": false,
                 "code": code,
@@ -956,47 +1095,14 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
 
     let answer_str = answer_to.as_deref().unwrap_or("");
     let sid = session_id_from_answer(answer_str);
-    let handoff = if !answer_str.is_empty() && !sid.is_empty() {
-        host.handle_handoff_answer(workspace_id, sid, answer_str, &input.text)
-            .ok()
-    } else {
-        None
-    };
-
     let mut delivery = "queued";
-    let handoff_handled = handoff
-        .as_ref()
-        .is_some_and(|h| h["handled"].as_bool() == Some(true));
-    if let Some(err_str) = handoff
-        .as_ref()
-        .and_then(|h| h["error"].as_str())
-        .filter(|s| !s.is_empty())
+    if ctx.project_host.is_enabled()
+        && (host.holds_lease(workspace_id)
+            || (!ctx.project_host.is_yield_cooled_down(workspace_id)
+                && host.leases_status_readonly(workspace_id).is_none()))
     {
-        ctx.project_host
-            .emit_conversation_changed(workspace_id, None);
-        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-        return Ok(json!({
-            "ok": false,
-            "code": "HANDOFF_FAILED",
-            "input": input,
-            "message": format!("未能清理任务工作区，改动仍已保留，请重试 ({err_str})。"),
-        }));
-    }
-
-    if ctx.project_host.is_enabled() && host.holds_lease(workspace_id) {
-        if handoff_handled && handoff.as_ref().is_some_and(|h| h["repairing"] == true) {
-            ctx.project_host.spawn_worker_session(workspace_id, sid);
-        }
         ctx.project_host.wake_workspace_for_user_input(workspace_id);
-    } else if ctx.project_host.is_enabled()
-        && !ctx.project_host.is_yield_cooled_down(workspace_id)
-        && host.leases_status_readonly(workspace_id).is_none()
-    {
-        if handoff_handled && handoff.as_ref().is_some_and(|h| h["repairing"] == true) {
-            ctx.project_host.spawn_worker_session(workspace_id, sid);
-        }
-        ctx.project_host.wake_workspace_for_user_input(workspace_id);
-    } else if !handoff_handled && !answer_str.is_empty() && !sid.is_empty() {
+    } else if !answer_str.is_empty() && !sid.is_empty() {
         match host.deliver_offline_answer(workspace_id, sid, &input.text) {
             Ok(res) if res["error"] == "workspace_mismatch" => {
                 return Ok(json!({
@@ -1177,7 +1283,13 @@ pub async fn handle_verify_session(ctx: &ServerContext, params: Value) -> Result
     }
     match ctx
         .project_host
-        .verify_session_now(workspace_id, session_id, focus)
+        .verify_session_now(
+            workspace_id,
+            session_id,
+            focus,
+            params["operationId"].as_str(),
+            params["expectedVersion"].as_i64(),
+        )
         .await
     {
         Ok(result) => Ok(json!({
@@ -1232,15 +1344,40 @@ pub async fn handle_decide_obligation(
         .and_then(Value::as_str)
         .unwrap_or("confirm");
     let svc = host.obligation_service();
+    let log_decide = |ok: bool, code: Option<&str>, result_opt: Option<&Value>| {
+        let legacy = result_opt
+            .and_then(|r| r.get("legacy"))
+            .filter(|v| v.is_object());
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "decide",
+                "workspaceId": workspace_id,
+                "grantId": grant_id,
+                "ok": ok,
+                "code": code,
+                "check": legacy.and_then(|l| l.get("check")),
+                "seal": legacy.and_then(|l| l.get("seal")),
+                "change": legacy.and_then(|l| l.get("change")),
+                "file": legacy.and_then(|l| l.get("file")),
+            }),
+        );
+    };
     let result = if decision == "revoke" {
         match svc.revoke_grant(workspace_id, grant_id) {
             Ok(res) => res,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                log_decide(false, Some(err.code), None);
+                return Ok(ok_fail(err.code));
+            }
         }
     } else {
         let confirmed = match svc.confirm_grant(workspace_id, Some(&parent_conv_id), grant_id) {
             Ok(c) => c,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                log_decide(false, Some(err.code), None);
+                return Ok(ok_fail(err.code));
+            }
         };
         let items = confirmed["grant"]["items"]
             .as_array()
@@ -1272,10 +1409,24 @@ pub async fn handle_decide_obligation(
                 .await
             {
                 Ok(resolved) => resolved,
-                Err(err) => return Ok(ok_fail(err.code)),
+                Err(err) => {
+                    log_decide(false, Some(err.code), None);
+                    return Ok(ok_fail(err.code));
+                }
             }
         }
     };
+
+    let ok = result["ok"] == true;
+    let err_code = if ok {
+        None
+    } else {
+        result["error"]
+            .as_str()
+            .or_else(|| result["code"].as_str())
+            .or(Some("failed"))
+    };
+    log_decide(ok, err_code, Some(&result));
 
     ctx.project_host.emit_obligation_grants(json!({
         "workspaceId": workspace_id,
@@ -1326,17 +1477,41 @@ pub async fn handle_request_claim_closure(
     }
 
     let svc = host.obligation_service();
+    let Ok(parent_conv_id) = host.logical_main(&profile) else {
+        return Ok(ok_fail("obligation_unavailable"));
+    };
     if let Some(claim_id) = claim_id {
-        let Some(parent) = profile.agent_conversation_id.as_deref() else {
-            return Ok(ok_fail("obligation_unavailable"));
-        };
         let requested = match svc
-            .request_legacy_claim_closure(workspace_id, parent, claim_id)
+            .request_legacy_claim_closure(workspace_id, &parent_conv_id, claim_id)
             .await
         {
             Ok(value) => value,
-            Err(err) => return Ok(ok_fail(err.code)),
+            Err(err) => {
+                crate::obligation_log::append_obligation_log(
+                    &ctx.config.data_home,
+                    &json!({
+                        "event": "request_claim_closure",
+                        "workspaceId": workspace_id,
+                        "claimId": claim_id,
+                        "ok": false,
+                        "code": err.code,
+                        "grantId": Value::Null,
+                    }),
+                );
+                return Ok(ok_fail(err.code));
+            }
         };
+        crate::obligation_log::append_obligation_log(
+            &ctx.config.data_home,
+            &json!({
+                "event": "request_claim_closure",
+                "workspaceId": workspace_id,
+                "claimId": claim_id,
+                "ok": requested["ok"] == true,
+                "code": if requested["ok"] == true { Value::Null } else { requested.get("error").or_else(|| requested.get("code")).cloned().unwrap_or_else(|| json!("request_failed")) },
+                "grantId": requested.get("grantId").cloned().unwrap_or(Value::Null),
+            }),
+        );
         if requested["ok"] == true {
             ctx.project_host.emit_obligation_grants(json!({
                 "workspaceId": workspace_id,
@@ -1345,6 +1520,17 @@ pub async fn handle_request_claim_closure(
             ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
         }
         return Ok(requested);
+    }
+    match host
+        .supervisor()
+        .reconcile_worker_fence(workspace_id, session_id)
+    {
+        Ok(Some(receipt)) => {
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+            return Ok(receipt);
+        }
+        Err(err) => return Ok(ok_fail(err.code)),
+        Ok(None) => {}
     }
     let inspected = match svc
         .inspect_async(workspace_id, None, &[session_id.to_owned()], &[])
@@ -1378,20 +1564,6 @@ pub async fn handle_request_claim_closure(
     if allowed.contains(&"acknowledge_unknown") {
         actions.push(json!("acknowledge_unknown"));
     }
-    let parent_conv_id = item["parentConversationId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            host.profiles()
-                .read(workspace_id)
-                .and_then(|p| p.agent_conversation_id)
-        })
-        .unwrap_or_default();
-    if parent_conv_id.is_empty() {
-        return Ok(ok_fail("obligation_unavailable"));
-    }
-
     let requested = match svc
         .request_authorization(
             workspace_id,
@@ -1410,6 +1582,17 @@ pub async fn handle_request_claim_closure(
         Err(err) => return Ok(ok_fail(err.code)),
     };
 
+    crate::obligation_log::append_obligation_log(
+        &ctx.config.data_home,
+        &json!({
+            "event": "request_claim_closure",
+            "workspaceId": workspace_id,
+            "sessionId": session_id,
+            "ok": requested["ok"] == true,
+            "code": if requested["ok"] == true { Value::Null } else { requested.get("error").or_else(|| requested.get("code")).cloned().unwrap_or_else(|| json!("request_failed")) },
+            "grantId": requested.get("grantId").cloned().unwrap_or(Value::Null),
+        }),
+    );
     ctx.project_host.emit_obligation_grants(json!({
         "workspaceId": workspace_id,
         "grantId": requested["grantId"],
@@ -1546,12 +1729,50 @@ async fn decide_approval_legacy(
     }
     let direct = ApprovalStore::is_project_turn(&current);
     if direct
+        && let Some(l) = current["conversationId"].as_str()
+        && let Some(bot) = peer_project_agent::BotProfileStore::new(data_home)
+            .read(workspace_id)
+            .and_then(|p| p.registration_id)
+    {
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(data_home) else {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        };
+        if k.logical_for_bot(workspace_id, &bot)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(l)
+            && !k
+                .approval_live(
+                    workspace_id,
+                    l,
+                    current["turnId"].as_str().unwrap_or_default(),
+                    approval_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .unwrap_or(false)
+        {
+            return Ok(ok_fail("APPROVAL_STALE"));
+        }
+    }
+    if direct
         && current["capabilityId"] == "local.project.concierge.create"
         && (params["decision"] == "reject"
             || (decision == "approved" && params["duration"] != "once")
             || (!params["duration"].is_null() && params["duration"] != "once"))
     {
         return Ok(ok_fail("INVALID_INPUT"));
+    }
+    // Direct cards send "denied" on reject/cancel. It must never grant approval.
+    if direct
+        && params.get("duration").is_some_and(|value| {
+            !value.is_null()
+                && value != "once"
+                && value != "task"
+                && (value != "denied" || decision == "approved")
+        })
+    {
+        return Ok(ok_fail("INVALID_APPROVAL_DURATION"));
     }
     if direct && duration == "task" {
         return Ok(ok_fail("INVALID_INPUT"));
@@ -1641,40 +1862,18 @@ async fn decide_approval_legacy(
                     break;
                 }
             }
-            settled.unwrap_or_else(|| {
-                let latest = find_approval(data_home, workspace_id, approval_id).unwrap_or(current);
-                if matches!(latest["state"].as_str(), Some("open" | "stale")) {
-                    store
-                        .decide(
-                            &latest,
-                            ApprovalState::Expired,
-                            ApprovalDecision::Policy,
-                            &now_iso(),
-                            Some("permission_policy_changed"),
-                            None,
-                        )
-                        .unwrap_or(latest)
-                } else {
-                    latest
-                }
-            })
+            settled.or_else(|| expire_drifted_approval(&store, &current))
         } else {
-            let saved = store
-                .decide(
-                    &current,
-                    ApprovalState::Expired,
-                    ApprovalDecision::Policy,
-                    &now_iso(),
-                    Some("permission_policy_changed"),
-                    None,
-                )
-                .unwrap_or(current);
+            let saved = expire_drifted_approval(&store, &current);
             let _ = ctx
                 .project_host
                 .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
             saved
         };
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+        let Some(saved) = saved else {
+            return Ok(ok_fail("APPROVAL_STALE_REVISION"));
+        };
         return Ok(json!({ "ok": true, "approval": saved }));
     }
 
@@ -2137,6 +2336,14 @@ pub async fn handle_retry(ctx: &ServerContext, params: Value) -> Result<Value, R
     ctx.project_host.finish_retry(workspace_id, turn_id);
     match result {
         Ok(res) => {
+            if let Some(claimed) = res["claimed"].as_bool() {
+                if claimed {
+                    ctx.project_host.finalization_claimed(workspace_id, &res);
+                    ctx.project_host
+                        .emit_conversation_changed(workspace_id, res["matterId"].as_str());
+                }
+                return Ok(res);
+            }
             if res["ok"] == true {
                 if ctx.project_host.is_enabled() {
                     ctx.project_host.resume_workspace(workspace_id);
@@ -2349,5 +2556,157 @@ pub fn handle_submit_coordination_decision(
             Ok(json!({"ok":true,"receipt":receipt}))
         }
         Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig};
+    use peer_runtime::CancellationToken;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_policy_expiration_returns_the_committed_worker_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::new(home.path());
+        let row = store
+            .open(
+                &peer_store::HostApproval {
+                    approval_id: "drift",
+                    workspace_id: Some("workspace"),
+                    conversation_id: "conversation",
+                    stream_id: "stream",
+                    plan_id: Some("plan"),
+                    session_id: Some("worker"),
+                    capability_id: "local.file.write",
+                    args_digest: &"0".repeat(64),
+                    policy_revision: "bot:workspace:conversation:1",
+                    created_at: "2026-01-01T00:00:00.000Z",
+                    deadline_at: None,
+                },
+                None,
+            )
+            .unwrap();
+        let committed = store
+            .decide(
+                &row,
+                ApprovalState::Expired,
+                ApprovalDecision::Policy,
+                "2026-01-01T00:00:01.000Z",
+                Some("permission_policy_changed"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(expire_drifted_approval(&store, &row), Some(committed));
+        let mut missing = row;
+        missing["approvalId"] = json!("missing");
+        assert!(expire_drifted_approval(&store, &missing).is_none());
+    }
+
+    #[test]
+    fn submit_input_error_code_preserves_controlled_domain_codes_without_swallowing() {
+        for code in [
+            "EMPTY_INPUT",
+            "INPUT_TOO_LARGE",
+            "INVALID_INPUT_ID",
+            "INPUT_THREAD_CONFLICT",
+            "input_runtime_conflict",
+            "runtime_scope_mismatch",
+            "RUNTIME_BINDING_REJECTED",
+            "RUNTIME_ADMISSION_BLOCKED",
+            "invalid_runtime_binding",
+            "NOT_FOUND",
+            "WORKSPACE_NOT_FOUND",
+            "ATTACHMENT_LIMIT",
+            "INVALID_ATTACHMENT",
+            "RESOURCE_FEEDBACK_RECIPIENT_CHANGED",
+            "RESOURCE_FEEDBACK_ATTACHMENT_LIMIT",
+            "RESOURCE_FEEDBACK_SOURCE_CHANGED",
+            "INVALID_RESOURCE_FEEDBACK",
+            "INTERACTIVE_FEEDBACK_UNAVAILABLE",
+            "MATTER_UNAVAILABLE",
+            "MATTER_RUN_UNAVAILABLE",
+            "MATTER_ERASURE_PENDING",
+            "MATTER_SCHEMA_UNSUPPORTED",
+            "MATTER_CLOSING_BLOCKED",
+            "BROWSER_SELECTION_REQUIRED",
+            "BROWSER_ATTACH_SCOPE_CHANGED",
+            "BROWSER_ATTACH_SELECTION_EXPIRED",
+            "CONVERSATION_RUNTIME_LOCKED",
+            "HANDOFF_FAILED",
+        ] {
+            assert_eq!(submit_input_error_code(code), code, "code={code}");
+        }
+        assert_eq!(
+            submit_input_error_code("runtime_attachment_unsupported"),
+            "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        );
+        assert_eq!(
+            submit_input_error_code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"),
+            "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        );
+        assert_eq!(
+            submit_input_error_code("unclassified_internal_panic"),
+            "INPUT_SUBMISSION_FAILED"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_handlers_return_exact_validation_and_domain_codes() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let cancel = CancellationToken::new();
+        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
+        let ctx = engine.context_for_client(1);
+
+        let created = handle_create(
+            &ctx,
+            json!({ "path": workspace.path().to_string_lossy(), "displayName": "Item331" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        let ws = created["workspaceId"].as_str().unwrap();
+
+        // Invalid runtimeBinding in setConversationRuntime returns invalid_runtime_binding (not INVALID_INPUT)
+        let bad_binding = handle_set_conversation_runtime(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "runtimeBinding": { "kind": "acp", "model": "bad;shell" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_binding["ok"], false);
+        assert_eq!(bad_binding["code"], "invalid_runtime_binding");
+
+        // Invalid runtimeOverride in submitInput returns invalid_runtime_binding (not INVALID_INPUT)
+        let bad_override = handle_submit_input(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "text": "hello",
+                "runtimeOverride": { "kind": "codex", "model": "a/../b" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_override["ok"], false);
+        assert_eq!(bad_override["code"], "invalid_runtime_binding");
+
+        // Empty text in submitInput preserves EMPTY_INPUT (not swallowed into INVALID_INPUT)
+        let empty = handle_submit_input(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "text": "   ",
+            }),
+        )
+        .unwrap();
+        assert_eq!(empty["ok"], false);
+        assert_eq!(empty["code"], "EMPTY_INPUT");
+
+        cancel.cancel();
     }
 }

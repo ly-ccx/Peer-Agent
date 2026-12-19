@@ -1,13 +1,13 @@
 use super::*;
 use peer_core_rpc::{DaemonClient, DaemonOptions, serve_daemon};
 
-struct WorkspaceDaemon {
+pub(super) struct WorkspaceDaemon {
     client: DaemonClient,
     handle: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl WorkspaceDaemon {
-    async fn start(home: &Path, model_loader: Option<ModelLoader>) -> Self {
+    pub(super) async fn start(home: &Path, model_loader: Option<ModelLoader>) -> Self {
         let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
         config.model_loader = model_loader;
         Self::start_config(config).await
@@ -15,6 +15,7 @@ impl WorkspaceDaemon {
 
     async fn start_config(config: CoreServerConfig) -> Self {
         let home = config.data_home.clone();
+        seed_live_catalog(&home, &config.model_loader);
         let (ready, wait) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(serve_daemon(
             config,
@@ -35,7 +36,7 @@ impl WorkspaceDaemon {
         Self { client, handle }
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.client
             .request(method, params)
             .await
@@ -77,7 +78,7 @@ impl WorkspaceDaemon {
         panic!("missing notification {method} after {seen:?}");
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         assert_eq!(
             self.client.shutdown_daemon().await.unwrap()["daemonShutdown"],
             true
@@ -89,7 +90,7 @@ impl WorkspaceDaemon {
             .unwrap();
     }
 
-    async fn create_bot(&mut self, path: &Path, name: &str) -> String {
+    pub(super) async fn create_bot(&mut self, path: &Path, name: &str) -> String {
         let response = self
             .rpc(
                 "project.bot.create",
@@ -103,7 +104,7 @@ impl WorkspaceDaemon {
             .to_owned()
     }
 
-    async fn start_host(&mut self) {
+    pub(super) async fn start_host(&mut self) {
         assert_eq!(
             self.rpc(
                 "project.bot.hostConfigure",
@@ -780,7 +781,15 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
         WorkspaceDaemon::start(home.path(), Some(make_test_loader(model.endpoint.clone()))).await;
     let written = daemon.rpc("vault.global_rules.set",json!({"expectedRevision":"missing","operationId":"isolated-rules","content":"Use HYACINTH-SHARED-PREFERENCE for reports."})).await;
     assert_eq!(written["ok"], true, "{written}");
+    // A concurrent initializer may hold the project-runtime directory lock.
+    // Reading an already published index must not require that write lock.
+    #[cfg(unix)]
+    let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+    #[cfg(unix)]
+    fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
     let summary = daemon.rpc("vault.summary", json!({})).await;
+    #[cfg(unix)]
+    drop(initializer);
     assert!(
         summary["memoryIndexes"]
             .as_array()
@@ -837,6 +846,15 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
 
 #[tokio::test]
 async fn phase1a_daemon_file_directory_and_git_rules() {
+    async fn expect_completion(daemon: &mut WorkspaceDaemon, bot: &str, tool: &str) {
+        // An idle notification between tools is not the terminal receipt.
+        let completion = Duration::from_secs(if tool == "git_query" { 90 } else { 15 });
+        daemon
+            .wait_until("presence.changed", completion, |params| {
+                params["entityId"] == bot && params["state"] == "done_recent"
+            })
+            .await;
+    }
     let home = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
     init_committed_task_repo(repo.path());
@@ -893,19 +911,11 @@ async fn phase1a_daemon_file_directory_and_git_rules() {
         );
         let decided = daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"allow_always","operationId":input,"expectedPolicyRevision":card["policyRevision"]})).await;
         assert!(decided["ruleId"].is_string(), "{tool}: {decided}");
-        daemon
-            .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "done_recent"
-            })
-            .await;
+        expect_completion(&mut daemon, &bot, tool).await;
         let next = format!("next-{tool}");
         model.tool(&next, tool, json!({"path":path})).await;
         daemon.submit(&bot, &next).await;
-        daemon
-            .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "done_recent"
-            })
-            .await;
+        expect_completion(&mut daemon, &bot, tool).await;
         assert!(
             model.requests.lock().await.iter().any(|request| {
                 let payload = request.to_string();
@@ -1094,10 +1104,26 @@ async fn phase1a_daemon_blocks_destructive_command_before_approval() {
             params["entityId"] == bot && params["state"] == "idle"
         })
         .await;
+    // The denial belongs to the private tool journal. Public history can
+    // include its safe summary, but must never expose the execution record.
+    let logical = anchor_main(home.path(), &bot);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let records = logical_fixture::private_records(home.path(), &logical);
+            if records.iter().any(|row| {
+                row["kind"] == "direct_tool_step" && row.to_string().contains("destructive_command")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("missing governed destructive command denial");
     let conversation = daemon
         .rpc("project.bot.readConversation", json!({"workspaceId":bot}))
         .await;
-    assert!(conversation.to_string().contains("destructive_command"));
+    assert!(!conversation.to_string().contains("direct_tool_step"));
     let refused = daemon.rpc("vault.rules.upsert",json!({"operationId":"delete-for-ever","rule":{"botScope":{"kind":"bot","botId":bot},"capability":"local.shell.exec","scopeConstraint":{"kind":"exact_path","path":sentinel.canonicalize().unwrap()},"decision":"allow_always"}})).await;
     assert_eq!(refused["code"], "PERSISTENT_RULE_NOT_ALLOWED");
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "approved content");

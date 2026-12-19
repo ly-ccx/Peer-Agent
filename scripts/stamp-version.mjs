@@ -46,17 +46,11 @@ const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
   'apps/gateway/package.json',
-  'packages/conversation-store/package.json',
-  'packages/credential-helper/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
   'packages/protocol/package.json',
   'packages/runtime-manifest/package.json',
-  'packages/runtime-core/package.json',
-  'packages/runtime-sdk/package.json',
-  'packages/runtime-node/package.json',
-  'packages/system-context/package.json',
   'packages/interactive-content/package.json',
   'packages/ui/package.json',
 ];

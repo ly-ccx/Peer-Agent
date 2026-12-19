@@ -1,6 +1,6 @@
 import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket, UsageCurrencyTotals } from '@peer-agent/protocol';
 
-export const activitySources = ['peer', 'codex', 'claude_code'] as const;
+export const activitySources = ['peer', 'codex', 'claude_code', 'antigravity'] as const;
 export type ActivitySource = typeof activitySources[number];
 export type UsageScope = 'overview' | ActivitySource | 'vendor';
 export type UsagePeriod = '30d' | '7d' | 'daily';
@@ -14,6 +14,7 @@ export type ChannelUsage = {
 
 export type QuotaItem = {
   readonly id: string;
+  readonly groupId: string;
   readonly scope: Exclude<UsageScope, 'overview'>;
   readonly channel: string;
   readonly kind: 'window' | 'budget' | 'balance' | 'spend';
@@ -56,9 +57,10 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Record<string, unknown>>): 'codex' | 'claude_code' | 'vendor' {
+function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Record<string, unknown>>): 'codex' | 'claude_code' | 'antigravity' | 'vendor' {
   if (fields.runtimeKind === 'claude_code' || provider.channelId === 'claude-code') return 'claude_code';
   if (fields.runtimeKind === 'codex' || provider.authMethod === 'oauth_chatgpt' || provider.channelId === 'codex') return 'codex';
+  if (fields.runtimeKind === 'antigravity' || provider.channelId === 'antigravity' || provider.channelId === 'antigravity-acp') return 'antigravity';
   return 'vendor';
 }
 
@@ -69,8 +71,10 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
     const channel = provider.name;
     const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt, stale: boolean) => {
       for (const [index, item] of windows.entries()) {
-        const window = typeof item.window === 'object' ? asFields(item.window) : item;
+        const nested = item.window;
+        const window = nested !== null && typeof nested === 'object' && !Array.isArray(nested) ? asFields(nested) : item;
         const name = string(window.window) ?? string(window.id);
+        // This window's own reset only. A sibling window's reset must not be copied here.
         const resetValue = window.resetsAt ?? window.reset;
         const reset = string(resetValue) ?? (typeof resetValue === 'number' ? String(resetValue) : undefined);
         const resetAt = timestamp(reset);
@@ -83,7 +87,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
         const remainingUnits = numeric(window.remaining);
         const unit = string(window.unit);
         result.push({
-          id: JSON.stringify([groupId, 'window', name, index]),
+          id: JSON.stringify([groupId, 'window', name, index]), groupId,
           scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt, stale, fast: fast && !stale,
           metadata: remainingUnits === undefined || !unit ? undefined : `${remainingUnits.toLocaleString()} ${unit}`,
         });
@@ -101,7 +105,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       const remaining = limit !== undefined && limit > 0 && budget?.percentUsed != null
         ? percent(100 - budget.percentUsed) : undefined;
       result.push({
-        id: JSON.stringify([groupId, 'budget']), scope: 'peer', channel, kind: 'budget',
+        id: JSON.stringify([groupId, 'budget']), groupId, scope: 'peer', channel, kind: 'budget',
         currency: 'USD', amount, limit, remaining,
         reset: budget?.nextResetAtUtc, partial: Boolean(budget && budget.coverage !== 'complete'),
         unavailable: budgetUnavailable,
@@ -111,7 +115,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       for (const [index, balance] of (l4.vendor.balances ?? []).entries()) {
         const amount = numeric(balance.total);
         if (amount !== undefined) result.push({
-          id: JSON.stringify([groupId, 'balance', index]), scope: 'vendor', channel, kind: 'balance', amount,
+          id: JSON.stringify([groupId, 'balance', index]), groupId, scope: 'vendor', channel, kind: 'balance', amount,
           observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: balance.currency ?? undefined,
         });
@@ -119,7 +123,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       for (const [index, spend] of (l4.vendor.spend ?? []).entries()) {
         const amount = numeric(spend.amount);
         if (amount !== undefined) result.push({
-          id: JSON.stringify([groupId, 'spend', index]), scope: 'vendor', channel, kind: 'spend', amount,
+          id: JSON.stringify([groupId, 'spend', index]), groupId, scope: 'vendor', channel, kind: 'spend', amount,
           observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: spend.currency, metadata: spend.period,
         });
@@ -135,8 +139,8 @@ export function hasQuotaAlert(snapshot: UnifiedUsageSnapshot | undefined, channe
       value?.l4.warning === 'local_budget_warning' || Boolean(value?.interruptions.length));
 }
 
-export function localLogOff(source: UsageScope, logs: readonly ActivitySource[]): source is 'codex' | 'claude_code' {
-  return (source === 'codex' || source === 'claude_code') && !logs.includes(source);
+export function localLogOff(source: UsageScope, logs: readonly ActivitySource[]): source is 'codex' | 'claude_code' | 'antigravity' {
+  return (source === 'codex' || source === 'claude_code' || source === 'antigravity') && !logs.includes(source);
 }
 
 export function balanceTotals(items: readonly QuotaItem[]): ReadonlyMap<string, number> {
@@ -190,7 +194,7 @@ export function activityTotals(days: readonly UsageDailyBucket[], source?: Activ
       cacheRead += row?.cacheReadTokens ?? 0;
     }
     const legacy = entry.estimatedCostUsd == null ? {} : { USD: entry.estimatedCostUsd };
-    const cli = source === 'codex' || source === 'claude_code';
+    const cli = source === 'codex' || source === 'claude_code' || source === 'antigravity';
     add(apiActual, entry.apiActualByCurrency ?? (cli ? {} : legacy));
     add(subscriptionEquivalent, entry.subscriptionEquivalentByCurrency ?? (cli ? legacy : {}));
   }

@@ -351,7 +351,7 @@ fn publication_is_continuous_metadata_only_and_cannot_span_external_history_or_m
     );
 }
 #[test]
-fn actual_ledger_receipt_deduplicates_final_aggregate_and_only_then_allows_next_run() {
+fn terminal_receipt_deduplicates_final_aggregate_without_synchronous_projection() {
     let (root, store, id) = seed();
     let mut token = claim(&store, &id, "stream");
     store
@@ -385,8 +385,8 @@ fn actual_ledger_receipt_deduplicates_final_aggregate_and_only_then_allows_next_
     assert!(!root.path().join("usage/requests.jsonl").exists());
     let receipt = store.commit_conversation_usage(&token).unwrap();
     assert_eq!(receipt.receipt().unwrap()["ledgerRow"]["totalTokens"], 20);
-    let bytes = fs::read(root.path().join("usage/requests.jsonl")).unwrap();
-    // Reopen and repeat before the acknowledgment: the real ledger is the dedupe authority.
+    let bytes = pending::pending_rows(root.path());
+    // Reopen and repeat before the acknowledgment: the frozen source is the dedupe authority.
     let reopened = ConversationStore::new(root.path());
     let again = reopened.commit_conversation_usage(&token).unwrap();
     assert_eq!(
@@ -395,13 +395,10 @@ fn actual_ledger_receipt_deduplicates_final_aggregate_and_only_then_allows_next_
     );
     // The durable JS-compatible encoding represents numeric 0.0 as 0.
     assert_eq!(
-        approval_args_digest(&again.receipt().unwrap()["lifetimeUsage"]).unwrap(),
-        approval_args_digest(&receipt.receipt().unwrap()["lifetimeUsage"]).unwrap()
+        approval_args_digest(&again.receipt().unwrap()["ledgerRow"]).unwrap(),
+        approval_args_digest(&receipt.receipt().unwrap()["ledgerRow"]).unwrap()
     );
-    assert_eq!(
-        bytes,
-        fs::read(root.path().join("usage/requests.jsonl")).unwrap()
-    );
+    assert_eq!(bytes, pending::pending_rows(root.path()));
     reopened
         .acknowledge_conversation_usage(&mut token, again, AT)
         .unwrap();
@@ -412,17 +409,12 @@ fn actual_ledger_receipt_deduplicates_final_aggregate_and_only_then_allows_next_
             .unwrap()
             .permits_new_run()
     );
-    assert_eq!(index(root.path())["runtimeTurnCount"], 1);
-    assert_eq!(index(root.path())["lifetimeUsage"]["inputTokens"], 17);
-    assert_eq!(index(root.path())["lifetimeUsage"]["outputTokens"], 3);
+    assert!(index(root.path())["runtimeTurnCount"].is_null());
+    assert!(!root.path().join("usage/requests.jsonl").exists());
+    assert_eq!(receipt.receipt().unwrap()["ledgerRow"]["inputTokens"], 17);
+    assert_eq!(receipt.receipt().unwrap()["ledgerRow"]["outputTokens"], 3);
     let _next = claim(&reopened, &id, "next-stream");
-    assert_eq!(
-        fs::read_to_string(root.path().join("usage/requests.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(pending::pending_rows(root.path()).lines().count(), 1);
 }
 #[test]
 fn known_charges_commit_after_cognition_closes_even_while_tool_stop_remains_unproven() {
@@ -458,24 +450,12 @@ fn known_charges_commit_after_cognition_closes_even_while_tool_stop_remains_unpr
     assert_eq!(run.handles.len(), 1);
     assert_eq!(run.pending_tools[0].phase, Dispatch::Dispatching);
     assert!(!run.permits_new_run());
-    assert_eq!(
-        fs::read_to_string(root.path().join("usage/requests.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(pending::pending_rows(root.path()).lines().count(), 1);
     let again = store.commit_conversation_usage(&token).unwrap();
     store
         .acknowledge_conversation_usage(&mut token, again, AT)
         .unwrap();
-    assert_eq!(
-        fs::read_to_string(root.path().join("usage/requests.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(pending::pending_rows(root.path()).lines().count(), 1);
 }
 
 #[test]
@@ -1082,3 +1062,6 @@ fn update_ordinary_mode_and_model_reject_busy_conversations() {
     );
     stop(&store, &mut run);
 }
+
+#[path = "support/pending.rs"]
+mod pending;

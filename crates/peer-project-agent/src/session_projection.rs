@@ -84,13 +84,7 @@ fn is_digestible_handoff_verdict(verdict: Option<&str>) -> bool {
 fn is_non_cancelable_status(status: &str) -> bool {
     matches!(
         status,
-        "accepted"
-            | "failed"
-            | "cancelled"
-            | "superseded"
-            | "result_ready"
-            | "stopping"
-            | "awaiting_outcome"
+        "accepted" | "failed" | "cancelled" | "superseded" | "result_ready" | "stopping"
     )
 }
 
@@ -198,9 +192,9 @@ fn decide_goal_plan(
 
     if status == "completed" {
         if let Some(hs) = handoff_status
-            && hs != "delivered"
+            && !matches!(hs, "delivered" | "published_branch" | "closed_external")
         {
-            if hs == "stopped" {
+            if hs == "stopped" || hs == "already_landed" {
                 if is_digestible_handoff_verdict(handoff_verdict) {
                     return ProjectionDecision {
                         action_right: "terminal",
@@ -214,7 +208,13 @@ fn decide_goal_plan(
                     action_right: "needs_you",
                     needs_you_reason: Some("decision"),
                     next_action: "decide_blocked",
-                    status_label: "合不进源头",
+                    status_label: if hs == "already_landed" {
+                        "改动已合入"
+                    } else if crate::is_handoff_conflict(&plan["deliveryHandoff"]) {
+                        "存在合并冲突"
+                    } else {
+                        "合回已暂停"
+                    },
                     action_label: "查看进度",
                 };
             }
@@ -223,7 +223,7 @@ fn decide_goal_plan(
                     action_right: "peer_advancing",
                     needs_you_reason: None,
                     next_action: "none",
-                    status_label: "正在合进源头",
+                    status_label: "正在合回",
                     action_label: "查看 →",
                 };
             }
@@ -459,12 +459,12 @@ fn lifecycle_presentation(
             status_label: "工作树准入受阻",
             action_label: "诊断 →",
         },
-        "awaiting_outcome" => ProjectionDecision {
-            action_right: "peer_advancing",
+        "awaiting_outcome" | "interrupted" => ProjectionDecision {
+            action_right: "paused",
             needs_you_reason: None,
-            next_action: "none",
-            status_label: "执行结果待核实",
-            action_label: "查看 →",
+            next_action: "resume",
+            status_label: "执行中断",
+            action_label: "继续 →",
         },
         "waiting_agent" => {
             if legacy.action_right == "needs_you" || (delegated && legacy.action_right == "paused")
@@ -598,6 +598,22 @@ fn decide_follow_up(
         return make("none", "settled");
     }
     make("bot", "unknown_facts")
+}
+
+pub(crate) fn plan_verification_failed(plan: &Value) -> bool {
+    let origin = &plan["delegationOrigin"];
+    let accepted = plan["resultAcceptance"]["acceptedAt"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let verifying = origin["phase"].as_str() == Some("verifying");
+    !accepted
+        && !verifying
+        && (matches!(
+            origin["independentVerifier"].as_str(),
+            Some("failed" | "infra_unavailable" | "blocked")
+        ) || plan["verificationV2"]["deterministic_gate"]["state"] == "blocked"
+            || plan["verificationReport"]["error"].is_string()
+            || plan["verificationReport"]["passed"].as_bool() == Some(false))
 }
 
 /// Canonical lifecycle + followUp projection matching `packages/protocol/src/task-overview.ts#decideLifecycle`.
@@ -750,9 +766,7 @@ pub fn decide_lifecycle(
         takeover_phase.as_deref() == Some("stopping"),
         runner_status == Some("budget_exhausted") && !live_execution,
     );
-    let verification_failed = !verification_active
-        && (opt_str(&origin["independentVerifier"]) == Some("failed")
-            || plan["verificationReport"]["passed"].as_bool() == Some(false));
+    let verification_failed = !verification_active && plan_verification_failed(plan);
     let follow_up = decide_follow_up(
         status,
         pres.needs_you_reason,
@@ -879,10 +893,13 @@ pub fn build_session_report(
     );
     out.insert("status".into(), json!(status));
     out.insert("summary".into(), json!(summary));
-    out.insert(
-        "taskBrief".into(),
-        json!(crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim()),
-    );
+    let assignment = crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim();
+    let assignment = if plan["delegationOrigin"]["matterId"].is_string() {
+        crate::matter::spec_files::specification_assignment(assignment)
+    } else {
+        std::borrow::Cow::Borrowed(assignment)
+    };
+    out.insert("taskBrief".into(), json!(assignment));
     out.insert("keyFindings".into(), json!(findings));
     out.insert("changedFiles".into(), json!(changed_files));
     out.insert("evidenceRefs".into(), json!(evidence_refs));
@@ -898,6 +915,32 @@ pub fn build_session_report(
         }
         if let Some(at) = opt_str(&plan["failure"]["at"]) {
             fail.insert("at".into(), json!(at));
+        }
+        if let Ok(diagnostic) = serde_json::from_value::<
+            peer_protocol::project_matter::MatterRunFailure,
+        >(plan["failure"]["diagnostic"].clone())
+        {
+            if let Some(stage) = diagnostic.failure_stage {
+                fail.insert("failureStage".into(), json!(stage));
+            }
+            if let Some(reason) = diagnostic.failure_reason_code {
+                fail.insert("failureReasonCode".into(), json!(reason));
+            }
+            if let Some(reason) = diagnostic.delivery_reason_code {
+                fail.insert("deliveryReasonCode".into(), json!(reason));
+            }
+            if let Some(bytes) = diagnostic.delivery_report_bytes {
+                fail.insert("deliveryReportBytes".into(), json!(bytes));
+            }
+            if let Some(denial) = diagnostic.worker_denial {
+                fail.insert("workerDenial".into(), json!(denial));
+            }
+            if let Some(summary) = diagnostic.failure_summary {
+                fail.insert(
+                    "failureSummary".into(),
+                    json!(crate::runner::redact_continuity_text(&summary, 240)),
+                );
+            }
         }
         out.insert("failure".into(), Value::Object(fail));
     }
@@ -1016,6 +1059,9 @@ pub fn session_observation_revision(plan: &Value, source_revision: &str) -> Stri
 
 /// Mirror `packages/runtime-node/src/project-agent/session-completion.mjs#projectCompletionReview`.
 pub fn project_completion_review_for_plan(plan: &Value, report: &Value) -> Option<Value> {
+    if crate::matter::is_matter_owned_plan(plan) {
+        return None;
+    }
     let phase = opt_str(&plan["delegationOrigin"]["phase"]);
     let plan_status = opt_str(&plan["status"]).unwrap_or("");
     if !plan["delegationOrigin"].is_object()
@@ -1755,9 +1801,17 @@ pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
     for key in ["worktreeCleanup", "deliveryHandoff"] {
         if plan[key].is_object() {
             let receipt = &plan[key];
-            facts.insert(key.to_owned(), json!({
+            let mut projected = json!({
                 "status":receipt["status"], "reason":receipt["reason"], "updatedAt":receipt["updatedAt"],
-            }));
+            });
+            if key == "deliveryHandoff" && receipt["status"] == "closed_external" {
+                for field in ["landedRef", "landedCommit", "matchKind", "worktreeCleaned"] {
+                    if let Some(value) = receipt.get(field) {
+                        projected[field] = value.clone();
+                    }
+                }
+            }
+            facts.insert(key.to_owned(), projected);
         }
     }
     if binding["isolationDiagnostic"].is_object() {
@@ -1847,6 +1901,132 @@ pub(crate) fn approval_runtime_identity<'a>(
     frozen_runtime_identity(plan)
 }
 
+fn placeholder_model_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+}
+
+fn recorded_model_token(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !placeholder_model_name(text))
+        .map(str::to_owned)
+}
+
+struct RecordedWorkerModel {
+    model: String,
+    provider: Option<String>,
+    effort: Option<String>,
+}
+
+fn recorded_provider(value: &Value) -> Option<String> {
+    recorded_model_token(value).filter(|id| !id.eq_ignore_ascii_case("native"))
+}
+
+fn model_from_conversation(meta: &Value) -> Option<RecordedWorkerModel> {
+    let attribution = &meta["runtimeExecution"]["attribution"];
+    let model = recorded_model_token(&meta["model"])
+        .or_else(|| recorded_model_token(&attribution["model"]))?;
+    Some(RecordedWorkerModel {
+        model,
+        provider: recorded_provider(&meta["modelProviderId"])
+            .or_else(|| recorded_provider(&attribution["modelProviderId"])),
+        effort: recorded_model_token(&meta["effort"]),
+    })
+}
+
+fn model_from_admission(origin: &Map<String, Value>) -> Option<RecordedWorkerModel> {
+    let identity = origin.get("runtimeAdmission")?.get("identity")?;
+    Some(RecordedWorkerModel {
+        model: recorded_model_token(&identity["model"])?,
+        provider: recorded_provider(&identity["modelProviderId"]),
+        effort: recorded_model_token(&identity["effort"]),
+    })
+}
+
+fn worker_model_needs_fact(selection: Option<&Value>) -> bool {
+    let Some(worker) = selection.and_then(|value| value.get("worker")) else {
+        return true;
+    };
+    if let Some(text) = worker.as_str() {
+        return placeholder_model_name(text);
+    }
+    worker
+        .get("modelId")
+        .and_then(Value::as_str)
+        .is_none_or(placeholder_model_name)
+}
+
+fn split_recorded_model(value: &str) -> (Option<&str>, &str) {
+    match value.rsplit_once("::") {
+        Some((provider, model))
+            if !placeholder_model_name(provider) && !placeholder_model_name(model) =>
+        {
+            (Some(provider), model)
+        }
+        _ => (None, value),
+    }
+}
+
+/// Historical plans can still say `worker.modelId = "default"`. The public
+/// snapshot borrows the bound conversation or admission identity and does not
+/// rewrite the plan file.
+fn hydrate_projected_worker_model(
+    origin: &mut Map<String, Value>,
+    index: Option<&peer_store::ConversationIndexSnapshot>,
+    conversation_ids: &[&str],
+) {
+    if !worker_model_needs_fact(origin.get("modelSelection")) {
+        return;
+    }
+    let fact = conversation_ids
+        .iter()
+        .find_map(|id| {
+            index
+                .and_then(|snapshot| snapshot.metadata(id))
+                .and_then(model_from_conversation)
+        })
+        .or_else(|| model_from_admission(origin));
+    let Some(fact) = fact else {
+        return;
+    };
+    let (_, model_id) = split_recorded_model(&fact.model);
+    if placeholder_model_name(model_id) {
+        return;
+    }
+    let model_id = model_id.to_owned();
+    let existing_effort = origin
+        .get("modelSelection")
+        .and_then(|selection| selection.get("worker"))
+        .and_then(|worker| worker.get("reasoningEffort"))
+        .and_then(recorded_model_token);
+    let mut slot = origin
+        .get("modelSelection")
+        .and_then(|selection| selection.get("worker"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    slot.insert("modelId".into(), json!(model_id));
+    if let Some(raw) = fact.provider.clone() {
+        let provider_id = split_recorded_model(&raw).0.unwrap_or(raw.as_str());
+        if !placeholder_model_name(provider_id) && !provider_id.eq_ignore_ascii_case("native") {
+            slot.insert("providerId".into(), json!(provider_id));
+        }
+        slot.insert("modelProviderId".into(), json!(raw));
+    }
+    if let Some(effort) = existing_effort.or(fact.effort) {
+        slot.insert("reasoningEffort".into(), json!(effort));
+    }
+    let selection = origin
+        .entry("modelSelection".to_owned())
+        .or_insert_with(|| json!({}));
+    if !selection.is_object() {
+        *selection = json!({});
+    }
+    selection["worker"] = Value::Object(slot);
+}
+
 fn project_session_value(
     supervisor: &SessionSupervisor,
     plan: &Value,
@@ -1866,10 +2046,12 @@ fn project_session_value(
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
     let workspace_id = summary.workspace_id.as_str();
+    let matter_owner = supervisor.project_matter_owner(summary, Some(plan));
+    let matter_owned = crate::matter::is_matter_owned_plan(plan) || matter_owner.is_some();
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
-    let human_gate = if verification_active {
+    let human_gate = if verification_active || matter_owned {
         false
     } else {
         supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors)
@@ -1901,10 +2083,24 @@ fn project_session_value(
         .unwrap_or("");
 
     let mut session = Map::new();
-    if let Some(owner) = supervisor.project_matter_owner(summary, Some(plan))
-        && let Value::Object(owner) = json!(owner)
-    {
-        session.extend(owner);
+    if let Some(owner) = matter_owner {
+        let matter_id = owner.matter_id.clone();
+        if let Value::Object(owner) = json!(owner) {
+            session.extend(owner);
+        }
+        if let Ok(Some(bundle)) = crate::matter::MatterService::new(supervisor.data_home())
+            .presentation_bundle(workspace_id, &matter_id)
+        {
+            session.insert("presentation".into(), json!(bundle.presentation));
+            session.insert(
+                "workspaceBinding".into(),
+                json!(if bundle.is_git_worktree {
+                    "git_worktree"
+                } else {
+                    "in_place"
+                }),
+            );
+        }
     }
     session.insert("sessionId".into(), json!(session_id));
     session.insert("workspaceId".into(), json!(workspace_id));
@@ -1914,6 +2110,12 @@ fn project_session_value(
         session.insert("runtimeIdentity".into(), identity.clone());
     }
     session.insert("status".into(), json!(lc.status));
+    if lc.status == "running"
+        && let Ok(live) = LIVE_PHASES.lock()
+        && let Some(phase) = live.get(&phase_key(workspace_id, session_id, origin))
+    {
+        session.insert("workerPhase".into(), phase.clone());
+    }
     session.insert("actionRight".into(), json!(lc.action_right));
     session.insert("nextAction".into(), json!(lc.next_action));
     session.insert("statusLabel".into(), json!(lc.status_label));
@@ -1926,6 +2128,14 @@ fn project_session_value(
         && lc.blocked_reason.as_deref() == Some(reason)
     {
         session.insert("blockedReason".into(), json!(reason));
+        if let Some(row) = coordination_request
+            && row["coordinationWakeFailure"].is_object()
+        {
+            session.insert(
+                "coordinationWakeFailure".into(),
+                row["coordinationWakeFailure"].clone(),
+            );
+        }
     }
     session.insert(
         "executionOwnership".into(),
@@ -1972,6 +2182,16 @@ fn project_session_value(
         {
             *prompt = json!(brief);
         }
+        let mut conversation_ids = Vec::new();
+        if !summary.conversation_id.is_empty() {
+            conversation_ids.push(summary.conversation_id.as_str());
+        }
+        if let Some(plan_conversation) = opt_str(&plan["conversationId"])
+            && !conversation_ids.contains(&plan_conversation)
+        {
+            conversation_ids.push(plan_conversation);
+        }
+        hydrate_projected_worker_model(fields, index, &conversation_ids);
     }
     session.insert("origin".into(), public_origin);
     if let Some(binding) = session_delivery_binding(plan) {
@@ -2019,16 +2239,23 @@ fn project_session_value(
     if let Some(vp) = verification_progress_from_plan(plan) {
         session.insert("verificationProgress".into(), vp);
     }
-    if let Some(review) = project_completion_review_for_plan(plan, &report)
+    if !matter_owned
+        && let Some(review) = project_completion_review_for_plan(plan, &report)
         && review["confirmed"].as_bool() != Some(true)
     {
         session.insert("completionReviewRequired".into(), json!(true));
     }
     if lc.status == "result_ready" {
-        session.insert("resultConfirmationRequired".into(), json!(human_gate));
+        session.insert(
+            "resultConfirmationRequired".into(),
+            json!(!matter_owned && human_gate),
+        );
     }
     session.insert("sourceRevision".into(), json!(source_rev));
     session.insert("observationRevision".into(), json!(obs_rev));
+    if plan["verificationV2"].is_object() {
+        session.insert("verificationV2".into(), plan["verificationV2"].clone());
+    }
 
     let interventions: Vec<Value> = child_messages
         .iter()
@@ -2093,12 +2320,14 @@ pub(crate) fn compute_bot_list_session_lifecycle(
     let plan = projected.as_ref();
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
+    let matter_owned = crate::matter::is_matter_owned_plan(plan);
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
     let accepted = opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_some();
     let human_gate = !verification_active
         && !accepted
+        && !matter_owned
         && supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors);
     let coord_facts = buckets.and_then(|b| coordination_facts_for_session(b, session_id));
     let coord_phase = coord_facts.as_ref().and_then(|cf| opt_str(&cf["phase"]));
@@ -2168,6 +2397,7 @@ pub(crate) fn project_card_sessions(
         .iter()
         .take(50)
         .map(|(summary, plan, _)| {
+            let matter_owned = crate::matter::is_matter_owned_plan(plan);
             let (lifecycle, gate) = compute_bot_list_session_lifecycle(
                 supervisor,
                 plan,
@@ -2181,7 +2411,7 @@ pub(crate) fn project_card_sessions(
             json!({
                 "sessionId": summary.session_id, "title": summary.title,
                 "status": lifecycle.status, "conversationId": summary.conversation_id,
-                "resultConfirmationRequired": lifecycle.status == "result_ready" && gate,
+                "resultConfirmationRequired": !matter_owned && lifecycle.status == "result_ready" && gate,
                 "queueReason": queue,
             })
         })
@@ -2588,7 +2818,50 @@ pub fn get_session_projected(
         session["report"] = report;
     }
 
+    session["taskPlan"] = json!({
+        "planId": plan["planId"],
+        "conversationId": plan["conversationId"],
+        "title": plan["title"],
+        "goal": plan["goal"],
+        "tasks": plan["tasks"],
+        "boundaries": plan["boundaries"],
+        "targetWorkspacePath": plan["targetWorkspacePath"],
+        "delegationOrigin": plan["delegationOrigin"],
+        "baseCommit": plan["baseCommit"],
+        "deliveryBinding": plan["deliveryBinding"],
+    });
+
     Some(session)
+}
+
+// Ephemeral snapshots only. No message, log or plan revision is written.
+type LiveKey = (String, String, String);
+static LIVE_PHASES: std::sync::LazyLock<std::sync::Mutex<HashMap<LiveKey, Value>>> =
+    std::sync::LazyLock::new(Default::default);
+fn phase_key(ws: &str, sid: &str, origin: &Value) -> LiveKey {
+    (
+        ws.into(),
+        sid.into(),
+        origin["executionGeneration"].to_string(),
+    )
+}
+pub struct WorkerPhase(LiveKey);
+impl WorkerPhase {
+    pub fn new(ws: &str, sid: &str, plan: &Value) -> Self {
+        Self(phase_key(ws, sid, &plan["delegationOrigin"]))
+    }
+    pub fn publish(&self, phase: peer_runtime::model::RequestPhase) {
+        if let Ok(mut live) = LIVE_PHASES.lock() {
+            live.insert(self.0.clone(), json!(phase));
+        }
+    }
+}
+impl Drop for WorkerPhase {
+    fn drop(&mut self) {
+        if let Ok(mut live) = LIVE_PHASES.lock() {
+            live.remove(&self.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3223,6 +3496,8 @@ mod tests {
                 &json!({
                     "id": format!("brief-{stub_id}"),
                     "role": "user",
+                    "senderRole": "parent_bot",
+                    "senderKind": "task_brief",
                     "content": "Brief only",
                     "createdAt": "2026-11-25T02:01:00.000Z",
                 }),
@@ -3314,5 +3589,520 @@ mod tests {
             detail["report"]["contentSource"]["conversationId"],
             worker_id
         );
+    }
+
+    #[test]
+    fn projected_worker_model_replaces_default_from_execution_facts() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let ws_dir = dir.path().join("repo");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let reg = ProjectRegistry::new(home)
+            .register(&ws_dir.to_string_lossy(), None)
+            .unwrap();
+        let ws_id = reg.workspace_id;
+        let store = ConversationStore::new(home);
+        let parent = store
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: None,
+                    title: "Bot",
+                    workspace_id: &ws_id,
+                    workspace_path: Some(&reg.path),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: "2026-12-09T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let parent_id = parent["id"].as_str().unwrap();
+
+        let write_plan = |plan_id: &str,
+                          session_id: &str,
+                          worker_id: &str,
+                          worker: Value,
+                          admission: Option<Value>| {
+            let plan_dir = home.join("goal-plans");
+            fs::create_dir_all(&plan_dir).unwrap();
+            let mut origin = json!({
+                "workspaceId": ws_id,
+                "sessionId": session_id,
+                "parentConversationId": parent_id,
+                "workerConversationId": worker_id,
+                "phase": "completed",
+                "modelSelection": { "worker": worker },
+            });
+            if let Some(identity) = admission {
+                origin["runtimeAdmission"] = json!({ "identity": identity });
+            }
+            let plan = json!({
+                "planId": plan_id,
+                "conversationId": worker_id,
+                "title": plan_id,
+                "goal": "Show the real model",
+                "status": "completed",
+                "createdAt": "2026-12-09T00:00:00.000Z",
+                "updatedAt": "2026-12-09T00:01:00.000Z",
+                "tasks": [{ "taskId": "task-1", "title": plan_id, "status": "completed", "evidenceRefs": [] }],
+                "delegationOrigin": origin,
+            });
+            fs::write(plan_dir.join(format!("{plan_id}.json")), plan.to_string()).unwrap();
+            let index = plan_dir.join("index.jsonl");
+            let mut lines = fs::read_to_string(&index).unwrap_or_default();
+            lines.push_str(&format!("{{\"planId\":\"{plan_id}\"}}\n"));
+            fs::write(index, lines).unwrap();
+        };
+        let placeholder = json!({
+            "providerId": "native",
+            "modelProviderId": "native",
+            "modelId": "default",
+            "family": "openai",
+        });
+
+        let modeled = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "modeled",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:01.000Z",
+                },
+                Some(&peer_store::ConversationModelSelection {
+                    provider_id: "glm-coding-plan-cn",
+                    model: "glm-5.4",
+                    effort: "high",
+                }),
+                None,
+            )
+            .unwrap();
+        let modeled_id = modeled["id"].as_str().unwrap().to_owned();
+        write_plan(
+            "plan-modeled",
+            "session-modeled",
+            &modeled_id,
+            placeholder.clone(),
+            None,
+        );
+        let modeled_detail = get_session_projected(home, "session-modeled", None).unwrap();
+        let modeled_worker = &modeled_detail["origin"]["modelSelection"]["worker"];
+        assert_eq!(modeled_worker["modelId"], "glm-5.4");
+        assert_eq!(modeled_worker["modelProviderId"], "glm-coding-plan-cn");
+        assert_eq!(modeled_worker["providerId"], "glm-coding-plan-cn");
+        assert_eq!(modeled_worker["reasoningEffort"], "high");
+        let stored_plan: Value = serde_json::from_str(
+            &fs::read_to_string(home.join("goal-plans/plan-modeled.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_plan["delegationOrigin"]["modelSelection"]["worker"]["modelId"],
+            "default"
+        );
+
+        let attributed = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "attributed",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:02.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let attributed_id = attributed["id"].as_str().unwrap().to_owned();
+        let index_path = home.join("conversations/index.jsonl");
+        let mut rewritten = String::new();
+        for line in fs::read_to_string(&index_path).unwrap().lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["id"] == attributed_id {
+                row["runtimeExecution"] = json!({
+                    "attribution": {
+                        "model": "glm-5.4",
+                        "modelProviderId": "glm-coding-plan-cn::glm-5.4",
+                    }
+                });
+            }
+            rewritten.push_str(&row.to_string());
+            rewritten.push('\n');
+        }
+        fs::write(&index_path, rewritten).unwrap();
+        write_plan(
+            "plan-attributed",
+            "session-attributed",
+            &attributed_id,
+            json!({ "modelId": "Default", "modelProviderId": "native" }),
+            None,
+        );
+        let attributed_worker = &get_session_projected(home, "session-attributed", None).unwrap()["origin"]
+            ["modelSelection"]["worker"];
+        assert_eq!(attributed_worker["modelId"], "glm-5.4");
+        assert_eq!(
+            attributed_worker["modelProviderId"],
+            "glm-coding-plan-cn::glm-5.4"
+        );
+        assert_eq!(attributed_worker["providerId"], "glm-coding-plan-cn");
+
+        let admitted = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "admitted",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:03.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let admitted_id = admitted["id"].as_str().unwrap().to_owned();
+        write_plan(
+            "plan-admitted",
+            "session-admitted",
+            &admitted_id,
+            placeholder,
+            Some(json!({
+                "model": "glm-5.4",
+                "modelProviderId": "glm-coding-plan-cn",
+                "effort": "high",
+            })),
+        );
+        let admitted_worker = &get_session_projected(home, "session-admitted", None).unwrap()["origin"]
+            ["modelSelection"]["worker"];
+        assert_eq!(admitted_worker["modelId"], "glm-5.4");
+        assert_eq!(admitted_worker["modelProviderId"], "glm-coding-plan-cn");
+        assert_eq!(admitted_worker["reasoningEffort"], "high");
+
+        let kept = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "kept",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:04.000Z",
+                },
+                Some(&peer_store::ConversationModelSelection {
+                    provider_id: "other",
+                    model: "other-model",
+                    effort: "low",
+                }),
+                None,
+            )
+            .unwrap();
+        write_plan(
+            "plan-kept",
+            "session-kept",
+            kept["id"].as_str().unwrap(),
+            json!({
+                "providerId": "glm-coding-plan-cn",
+                "modelProviderId": "glm-coding-plan-cn",
+                "modelId": "glm-5.4",
+                "reasoningEffort": "high",
+            }),
+            None,
+        );
+        let kept_worker = &get_session_projected(home, "session-kept", None).unwrap()["origin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(kept_worker["modelId"], "glm-5.4");
+        assert_eq!(kept_worker["reasoningEffort"], "high");
+    }
+
+    #[test]
+    fn awaiting_outcome_and_interrupted_sessions_remain_resumable_and_cancelable() {
+        let awaiting = json!({
+            "planId": "plan-awaiting",
+            "status": "paused",
+            "delegationOrigin": {
+                "phase": "awaiting_outcome",
+                "runtimeOutcome": "unknown",
+            },
+            "runner": {
+                "status": "blocked",
+                "blockedReason": "execution_outcome_unknown",
+            }
+        });
+        let decision = decide_lifecycle(&awaiting, false, false, None, None);
+        assert_eq!(decision.status, "awaiting_outcome");
+        assert_eq!(decision.action_right, "paused");
+        assert_eq!(decision.next_action, "resume");
+        assert!(decision.cancelable);
+    }
+
+    #[test]
+    fn matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let workspace = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home, "projection", Some(2)).unwrap();
+        let (entry, mut profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let ws = entry.workspace_id.as_str();
+        profile.acceptance_policy = Some("confirm".into());
+        host.profiles().save(profile).unwrap();
+        let service = crate::matter::MatterService::new(home);
+        let (matter_id, ready) =
+            crate::matter::tests::reserved(&host, ws, workspace.path(), "ready");
+        crate::matter::tests::finish_fixture(&service, ws, &matter_id, &ready, 0, "finalized");
+        let (_, dod) = crate::matter::tests::reserved(&host, ws, workspace.path(), "dod");
+        let mut plan = host.supervisor().find_plan_by_session(ws, &dod).unwrap();
+        plan["runner"]["status"] = json!("blocked");
+        plan["runner"]["blockedReason"] = json!("manual_dod_confirmation_required");
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        let convs = peer_store::ConversationStore::new(home);
+        let make_child = |title: &str, body: &str| {
+            let meta = convs
+                .create_classic_conversation(&json!({ "title": title, "workspaceId": ws }))
+                .unwrap();
+            let cid = meta["id"].as_str().unwrap().to_owned();
+            convs
+                .append_classic_message(
+                    &cid,
+                    &json!({
+                        "id": format!("msg-{cid}"),
+                        "role": "assistant",
+                        "content": body,
+                        "createdAt": "2026-12-14T00:00:10Z",
+                    }),
+                )
+                .unwrap();
+            cid
+        };
+        let matter_dod_conv = make_child("Matter DoD", "Matter manual check ready");
+        let plain_dod_conv = make_child("Plain DoD", "Plain manual check ready");
+
+        let plan_dir = home.join("goal-plans");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let matter_ready_plan = json!({
+            "planId": "plan-m-ready",
+            "title": "Matter Ready Run",
+            "status": "completed",
+            "updatedAt": "2026-12-14T00:01:00Z",
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-m-ready",
+                "parentConversationId": "p-conv",
+                "phase": "completed",
+                "matterId": matter_id,
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            },
+            "runner": { "enabled": true, "status": "completed" },
+            "tasks": [],
+        });
+        let matter_dod_plan = json!({
+            "planId": "plan-m-dod",
+            "title": "Matter Manual DoD Run",
+            "status": "executing",
+            "updatedAt": "2026-12-14T00:02:00Z",
+            "conversationId": matter_dod_conv,
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-m-dod",
+                "parentConversationId": "p-conv",
+                "phase": "running",
+                "matterId": matter_id,
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            },
+            "runner": {
+                "enabled": true,
+                "status": "blocked",
+                "blockedReason": "manual_dod_confirmation_required",
+            },
+            "successCriteria": [
+                { "id": "m-c1", "kind": "manual", "description": "Manual review" }
+            ],
+            "tasks": [],
+        });
+        let plain_ready_plan = json!({
+            "planId": "plan-p-ready",
+            "title": "Plain Ready Session",
+            "status": "completed",
+            "updatedAt": "2026-12-14T00:03:00Z",
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-p-ready",
+                "parentConversationId": "p-conv",
+                "phase": "completed",
+            },
+            "runner": { "enabled": true, "status": "completed" },
+            "tasks": [],
+        });
+        let plain_dod_plan = json!({
+            "planId": "plan-p-dod",
+            "title": "Plain Manual DoD Session",
+            "status": "executing",
+            "updatedAt": "2026-12-14T00:04:00Z",
+            "conversationId": plain_dod_conv,
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-p-dod",
+                "parentConversationId": "p-conv",
+                "phase": "running",
+            },
+            "runner": {
+                "enabled": true,
+                "status": "blocked",
+                "blockedReason": "manual_dod_confirmation_required",
+            },
+            "successCriteria": [
+                { "id": "p-c1", "kind": "manual", "description": "Manual review" }
+            ],
+            "tasks": [],
+        });
+
+        let mut index = String::new();
+        for plan in [
+            &matter_ready_plan,
+            &matter_dod_plan,
+            &plain_ready_plan,
+            &plain_dod_plan,
+        ] {
+            let pid = plan["planId"].as_str().unwrap();
+            let line = serde_json::to_string(plan).unwrap();
+            fs::write(plan_dir.join(format!("{pid}.json")), &line).unwrap();
+            index.push_str(&line);
+            index.push('\n');
+        }
+        fs::write(plan_dir.join("index.jsonl"), index).unwrap();
+
+        // Stale bound goal files cannot appear even when their legacy index survives.
+        let rows = host.supervisor().list_bot_sessions(ws);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r.session_id.as_str(), "sess-m-ready" | "sess-m-dod"))
+        );
+        for id in [&ready, &dod] {
+            let row = rows.iter().find(|r| &r.session_id == id).unwrap();
+            assert!(row.matter_owner.is_some());
+            assert!(!row.completion_review_required);
+            assert_ne!(row.result_confirmation_required, Some(true));
+        }
+        // 1. project_card_sessions
+        let sup = SessionSupervisor::new(home, None);
+        let all = sup.projected_delegated_summaries();
+        let plans = sup.list_delegated_plans(&all, Some(ws));
+        let card_sessions = project_card_sessions(&sup, &all, &plans, None);
+        let card_by_id: HashMap<&str, &Value> = card_sessions
+            .iter()
+            .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
+            .collect();
+        assert_eq!(card_by_id[ready.as_str()]["status"], "result_ready");
+        assert_eq!(
+            card_by_id[ready.as_str()]["resultConfirmationRequired"],
+            false
+        );
+        assert_eq!(
+            card_by_id[dod.as_str()]["resultConfirmationRequired"],
+            false
+        );
+        assert_eq!(card_by_id["sess-p-ready"]["status"], "result_ready");
+        assert_eq!(
+            card_by_id["sess-p-ready"]["resultConfirmationRequired"],
+            true
+        );
+
+        // 2. list_sessions_projected
+        let listed = list_sessions_projected(home, Some(ws), None, None, None, Some(20));
+        let list_by_id: HashMap<&str, &Value> = listed
+            .iter()
+            .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
+            .collect();
+        assert_eq!(list_by_id[ready.as_str()]["status"], "result_ready");
+        assert_eq!(
+            list_by_id[ready.as_str()]["resultConfirmationRequired"],
+            false
+        );
+        assert!(
+            list_by_id[ready.as_str()]
+                .get("completionReviewRequired")
+                .is_none()
+        );
+        assert_eq!(list_by_id[ready.as_str()]["followUp"]["owner"], "bot");
+        assert!(
+            list_by_id[dod.as_str()]
+                .get("completionReviewRequired")
+                .is_none()
+        );
+        assert_ne!(list_by_id[dod.as_str()]["resultConfirmationRequired"], true);
+
+        assert_eq!(list_by_id["sess-p-ready"]["status"], "result_ready");
+        assert_eq!(
+            list_by_id["sess-p-ready"]["resultConfirmationRequired"],
+            true
+        );
+        assert_eq!(list_by_id["sess-p-ready"]["followUp"]["owner"], "user");
+        assert_eq!(list_by_id["sess-p-dod"]["completionReviewRequired"], true);
+
+        // 3. get_session_projected & project_completion_review_for_plan
+        let m_ready_detail = get_session_projected(home, ready.as_str(), None).unwrap();
+        assert_eq!(m_ready_detail["resultConfirmationRequired"], false);
+        let m_dod_detail = get_session_projected(home, dod.as_str(), Some("report")).unwrap();
+        assert!(m_dod_detail.get("completionReviewRequired").is_none());
+        assert!(
+            project_completion_review_for_plan(&matter_dod_plan, &m_dod_detail["report"]).is_none()
+        );
+
+        let p_ready_detail = get_session_projected(home, "sess-p-ready", None).unwrap();
+        assert_eq!(p_ready_detail["resultConfirmationRequired"], true);
+        let p_dod_detail = get_session_projected(home, "sess-p-dod", Some("report")).unwrap();
+        assert_eq!(p_dod_detail["completionReviewRequired"], true);
+        assert!(
+            project_completion_review_for_plan(&plain_dod_plan, &p_dod_detail["report"]).is_some()
+        );
+    }
+}
+
+#[test]
+fn blocked_null_report_and_legacy_failure_share_the_same_follow_up() {
+    for status in [
+        "blocked",
+        "failed",
+        "infra_unavailable",
+        "report_error",
+        "report_failed",
+        "deterministic",
+    ] {
+        let mut plan = json!({"status":"completed","runner":{"status":"completed"},"delegationOrigin":{"phase":"completed","independentVerifier":status}});
+        match status {
+            "report_error" => plan["verificationReport"] = json!({"error":"timeout"}),
+            "report_failed" => plan["verificationReport"] = json!({"passed":false}),
+            "deterministic" => {
+                plan["verificationV2"] =
+                    json!({"deterministic_gate":{"state":"blocked","codes":["no_code_changes"]}})
+            }
+            _ => {}
+        }
+        assert!(plan_verification_failed(&plan));
+        assert_eq!(
+            decide_lifecycle(&plan, false, false, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        assert_ne!(
+            decide_lifecycle(&plan, true, false, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        assert_ne!(
+            decide_lifecycle(&plan, false, true, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        plan["delegationOrigin"]["phase"] = json!("verifying");
+        assert!(!plan_verification_failed(&plan));
+        plan["delegationOrigin"]["phase"] = json!("completed");
+        plan["resultAcceptance"] = json!({"acceptedAt":"2026-12-15T12:00:00Z"});
+        assert!(!plan_verification_failed(&plan));
     }
 }

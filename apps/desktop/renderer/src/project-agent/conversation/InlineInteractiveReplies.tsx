@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { EvidenceDelivery, InteractiveResultReference } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions, useResourceWorkspaceReady } from '../../workbench/ResourceWorkspaceContext';
 import { InteractiveResource } from '../../workbench/interactive/InteractiveResource';
 import './InlineInteractiveReplies.css';
 
@@ -48,7 +48,8 @@ export function InlineInteractiveReplies({
   readonly evidenceRefs: readonly string[];
   readonly isZh: boolean;
 }) {
-  const workspace = useResourceWorkspace();
+  const actions = useResourceWorkspaceActions();
+  const ready = useResourceWorkspaceReady();
   const interactiveRefs = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -122,8 +123,8 @@ export function InlineInteractiveReplies({
   if (interactiveRefs.length === 0 || items.length === 0) return null;
 
   const openInPanel = (reference: InteractiveResultReference, title?: string) => {
-    if (!workspace?.ready) return false;
-    workspace.openInteractive(reference, title);
+    if (!ready || !actions) return false;
+    actions.openInteractive(reference, title);
     return true;
   };
 
@@ -176,12 +177,12 @@ export function InlineInteractiveReplies({
                   <PeerIcon name={collapsed ? 'chevronDown' : 'chevronUp'} size={13} />
                   {collapsed ? (isZh ? '展开' : 'Expand') : (isZh ? '收起' : 'Collapse')}
                 </button>
-                {workspace ? (
+                {actions ? (
                   <button
                     type="button"
                     className="ui-button is-compact bot-inline-interactive-expand"
-                    disabled={!workspace.ready}
-                    onClick={() => workspace.openDelivery(delivery)}
+                    disabled={!ready}
+                    onClick={() => actions.openDelivery(delivery)}
                   >
                     <PeerIcon name="panelRight" size={13} />
                     {isZh ? '在右侧展开' : 'Open in panel'}

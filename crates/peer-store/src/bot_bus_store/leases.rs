@@ -110,6 +110,15 @@ impl BusTransaction<'_> {
             .query_map([], lease)?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Public queue order without exposing process or host identities.
+    pub fn coordination_waiters(&self) -> Result<Vec<(HostResourceKind, String)>> {
+        let mut q = self
+            .sql
+            .prepare_cached("SELECT resource,holder FROM lease_waiters ORDER BY seq")?;
+        let rows = q.query_map([], |row| Ok((sql_json(row, 0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn coordination_leases(&self) -> Result<Vec<StoredLease>> {
         Ok(self
             .active_leases()?

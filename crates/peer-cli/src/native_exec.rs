@@ -8,7 +8,6 @@ use std::{
     future::Future,
     io::{self, IsTerminal, Write},
     pin::Pin,
-    time::Duration,
 };
 pub(crate) struct TerminalPermission;
 impl PermissionInput for TerminalPermission {
@@ -34,7 +33,7 @@ impl PermissionInput for TerminalPermission {
                 let mut bytes = Vec::new();
                 loop {
                     let mut b = [0u8; 1];
-                    let wait = tokio::select! {biased;_=cancel.cancelled()=>return LocalPermissionDecision::Cancel,_=tokio::time::sleep(Duration::from_millis(20))=>true};
+                    let wait = tokio::select! {biased;_=cancel.cancelled()=>return LocalPermissionDecision::Cancel,_=tokio::time::sleep(std::time::Duration::from_millis(20))=>true};
                     let mut poll = [rustix::event::PollFd::new(
                         &input,
                         rustix::event::PollFlags::IN,

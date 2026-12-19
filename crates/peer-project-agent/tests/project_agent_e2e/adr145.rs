@@ -11,62 +11,69 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "activate_skill_pack",
         "bash",
         "batch_search",
-        "broadcast_to_bots",
-        "comment_matter",
-        "create_matter",
         "create_page",
         "create_routine",
         "delete_routine",
-        "dispatch_matter_run",
         "edit_file",
-        "get_session",
         "git_query",
-        "host_lease_status",
         "list_files",
-        "list_local_bots",
-        "list_matters",
         "list_pages",
         "list_routines",
-        "list_sessions",
-        "memory_search",
+        "bus_list_bots",
+        "mail_send",
+        "mail_inbox",
+        "mail_reply",
+        "project_search",
+        "matter_ask",
+        "matter_create",
+        "matter_cancel",
+        "matter_dispatch",
+        "matter_handoff_run",
+        "matter_post",
+        "matter_read",
+        "matter_resolve",
         "memory_propose",
         "memory_read_topic",
+        "memory_search",
         "post_reply",
         "read_file",
-        "read_matter",
         "read_page",
         "read_tool_result",
-        "release_host_lease",
-        "reply_to_bot",
-        "request_host_lease",
         "run_routine_now",
         "search_conversation",
         "search_files",
-        "send_bot_mail",
         "shell_stop",
-        "spawn_session",
         "toggle_routine",
-        "update_matter",
         "update_page",
         "update_routine",
-        "wait_for_sessions",
         "web_fetch",
         "web_search",
         "write_file",
+        "wait_create",
+        "wait_cancel",
+        "wait_show",
+        "wait_list",
+        "worker_abandon",
+        "worker_list",
+        "worker_read",
+        "worker_show",
+        "worker_start",
+        "worker_stop",
+        "worktree_cleanup_preview",
+        "worktree_cleanup_run",
+        "worktree_list",
+        "worktree_ports",
+        "worktree_ps",
+        "worktree_ref_add",
+        "worktree_ref_rm",
+        "worktree_show",
+        "matter_spec_write",
+        "worktree_handoff_resolve",
+        "host_lease_request",
+        "host_lease_release",
+        "host_lease_status",
+        "bus_broadcast",
     ];
-    if peer_runtime::providers::browser::BrowserProvider::available() {
-        expected.extend([
-            "browser_session",
-            "browser_observe",
-            "browser_navigate",
-            "browser_scroll",
-            "browser_hover",
-            "browser_wait",
-            "browser_interact",
-            "browser_dialog",
-            "browser_transfer",
-        ]);
-    }
     let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
     actual.sort_unstable();
     expected.sort_unstable();
@@ -116,6 +123,7 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
     ] {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (entry, _) = host
             .bind_workspace(workspace.path(), Some("Parity"))
@@ -156,21 +164,74 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
             thread.last_turn.unwrap().end,
             TurnEndKind::ReplyCommitted { .. }
         ));
-        assert!(
-            host.conversations()
-                .read_conversation_execution(&matter)
-                .unwrap()
-                .is_some()
+        let logical = host
+            .logical_main(&host.profiles().read(workspace_id).unwrap())
+            .unwrap();
+        let facts = private_records(home.path(), &logical);
+        assert_eq!(
+            facts.iter().filter(|r| r["kind"] == "agent_turn").count(),
+            2
         );
+        assert!(matches!(
+            host.conversations().read_conversation_execution(&matter),
+            Err(peer_store::StoreError::NotFound)
+        ));
+        assert!(matches!(
+            host.conversations().read_conversation_execution(&logical),
+            Err(peer_store::StoreError::NotFound)
+        ));
 
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "{level:?}");
         let first = &requests[0];
         let second = &requests[1];
-        assert_eq!(first["tools"].to_string(), second["tools"].to_string());
-        let stable = request_text_for_role(first, "system");
-        assert_eq!(stable, request_text_for_role(second, "system"));
         let names = tool_names_from_request(first);
+        let matter_names = tool_names_from_request(second);
+        assert!(matter_names.iter().any(|n| n == "update_matter"));
+        assert!(matter_names.iter().any(|n| n == "matter_start_run"));
+        assert!(!names.iter().any(|n| n == "matter_start_run"));
+        assert!(names.iter().any(|n| n == "matter_create"));
+        for excluded in [
+            "create_matter",
+            "read_matter",
+            "matter_create",
+            "matter_dispatch",
+            "dispatch_matter_run",
+            "list_matters",
+            "search_history",
+        ] {
+            assert!(!matter_names.iter().any(|n| n == excluded), "{excluded}");
+        }
+        for tool in [
+            "read_file",
+            "write_file",
+            "bash",
+            "matter_read",
+            "matter_ask",
+        ] {
+            let find = |list: &[String]| {
+                list.iter()
+                    .position(|n| n == tool)
+                    .unwrap_or_else(|| panic!("{tool} absent from {list:?}"))
+            };
+            assert_eq!(
+                first["tools"][find(&names)],
+                second["tools"][find(&matter_names)]
+            );
+        }
+        assert!(
+            second
+                .to_string()
+                .contains("Verify the real Matter entry point")
+        );
+        assert!(!second.to_string().contains("Main chat checked."));
+        assert!(!second.to_string().contains("main-parity-input"));
+        let stable = request_text_for_role(first, "system");
+        let thread_system = request_text_for_role(second, "system");
+        let syntax = "\n\nAvailable control syntax includes ";
+        let base = stable.split(syntax).next().unwrap();
+        assert!(thread_system.starts_with(base));
+        assert!(!thread_system.contains("peer matter create"));
         for name in [
             "read_file",
             "list_files",
@@ -184,8 +245,7 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
             "shell_stop",
             "web_fetch",
             "web_search",
-            "spawn_session",
-            "update_matter",
+            "matter_dispatch",
         ] {
             assert!(
                 names.iter().any(|item| item == name),
@@ -235,12 +295,13 @@ async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
     for file in ["criteria.txt", "reference.txt", "rollout.txt"] {
         fs::write(workspace.path().join(file), format!("Review {file}")).unwrap();
     }
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Direct"))
         .unwrap();
     let workspace_id = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     host.runner()
         .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     host.submit_user_input(
@@ -298,9 +359,19 @@ async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
     let stable = request_text_for_role(&requests[0], "system");
     for (i, request) in requests.iter().enumerate() {
         assert_eq!(request_text_for_role(request, "system"), stable);
+        let user = request_text_for_role(request, "user");
+        assert!(
+            !user.contains("context-tail"),
+            "request {i} still wraps the hint"
+        );
+        assert!(
+            !user.contains("sha256"),
+            "request {i} still carries a checksum shell"
+        );
         assert_eq!(
-            request_text_for_role(request, "user").contains("project-agent.foreground-cost"),
-            i == 4
+            user.contains("[Runtime pacing notice]"),
+            i == 5,
+            "request {i}"
         );
     }
 }
@@ -339,12 +410,13 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
     ]);
     let head = git(&["rev-parse", "HEAD"]);
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Handoff"))
         .unwrap();
     let workspace_id = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     host.runner()
         .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     host.submit_user_input(
@@ -429,10 +501,7 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         peer_project_agent::get_session_projected(home.path(), session, Some("report")).unwrap();
     assert_eq!(projected["report"]["taskBrief"], brief);
     assert!(projected["origin"].get("directHandoff").is_none());
-    let rows = host
-        .conversations()
-        .read_recent_committed_by_kind(&conversation, "direct_tool_step", 30, 512 * 1024)
-        .unwrap();
+    let rows = private_records(home.path(), &conversation);
     let receipt = rows
         .iter()
         .find(|row| row["directHandoff"].is_object())
@@ -452,10 +521,9 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         receipt["directHandoff"]["settled"]
     );
     let parent = host
-        .conversations()
-        .read_public_conversation_window(&conversation, None, None, true)
-        .unwrap()
-        .unwrap();
+        .directory()
+        .read_conversation(workspace_id, &ReadConversationOptions::default());
+    assert!(!parent["messages"].as_array().unwrap().is_empty());
     assert!(!parent.to_string().contains("directHandoff"));
 
     // A fresh host loads the promoted Worker from disk before making its first
@@ -498,6 +566,7 @@ async fn adr145_mounted_skill_runs_with_shared_effect_evidence_and_records_encod
     let skill = home.path().join("skills/fixture-skill");
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "---\nname: Fixture Skill\ndescription: Read the fixture guide\n---\nThe mounted guide is available.\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
         .bind_workspace(workspace.path(), Some("Mounted"))
@@ -582,6 +651,7 @@ async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, _) = host
         .bind_workspace(checkout.path(), Some("Mounted capacity"))
@@ -666,4 +736,67 @@ async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
         request_text_for_role(&requests[0], "system"),
         request_text_for_role(&requests[1], "system")
     );
+}
+
+#[tokio::test]
+async fn bound_start_run_checks_revision_and_replays_only_the_original_receipt() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(workspace.path(), Some("First Worker"))
+        .unwrap();
+    let w = &entry.workspace_id;
+    PolicyStore::new(home.path())
+        .initialize(
+            LocalAccessLevel::FullLocal,
+            &peer_project_agent::now_iso(),
+            None,
+        )
+        .unwrap();
+    host.ensure_lease(w).unwrap();
+    let id = new_matter(&host, home.path(), w);
+    let service = MatterService::new(home.path());
+    let read = || service.get(w, &id, &Default::default()).unwrap();
+    let revision = read()["matter"]["revision"].as_u64().unwrap();
+    let request = json!({"matterId":id,"expectedRevision":revision,"operationId":"initial-run","run":{"instruction":"Inspect the project","isolation":"none","executionMode":"read_only_research","deliveryContract":"research_report"}});
+    let mut invalid = request.clone();
+    invalid["expectedRevision"] = json!(revision + 1);
+    let mut another = request.clone();
+    another["operationId"] = json!("another-run");
+    let mut script: Vec<ScriptHandler> = vec![];
+    for (call, args) in [
+        ("bad-version", invalid),
+        ("initial", request.clone()),
+        ("duplicate", request),
+        ("another", another),
+    ] {
+        script.push(Box::new(move |_| {
+            sse_tool_call(call, "matter_start_run", &args)
+        }));
+    }
+    script.push(Box::new(|_| sse_text("Reviewed.")));
+    let mock = start_mock_server(script);
+    host.tick_foreground(
+        w,
+        &mock_model(&mock.endpoint),
+        json!({}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = mock.requests.lock().unwrap();
+    let results: Vec<_> = requests.iter().skip(1).map(last_tool_result_json).collect();
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(read()["runs"].as_array().unwrap().len(), 1, "{results:?}");
+    let first = results[1].as_ref().unwrap();
+    assert!(first["run"].is_object(), "{results:?}");
+    assert_eq!(results[1], results[2]);
+    for i in [0, 3] {
+        assert!(
+            results[i].as_ref().is_none_or(|v| v["run"].is_null()),
+            "{results:?}"
+        );
+    }
 }

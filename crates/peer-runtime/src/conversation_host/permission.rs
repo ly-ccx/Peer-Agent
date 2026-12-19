@@ -3,6 +3,7 @@ use super::goal_intake::GoalIntake;
 use super::*;
 use crate::{
     capability::{ProviderPermission, ShellRisk},
+    hook_policy::HookDecision,
     read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
 use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
@@ -25,6 +26,7 @@ pub(super) struct PermissionCall<'a> {
     pub requires_process_approval: bool,
     pub requires_once_approval: bool,
     pub requires_scoped_approval: bool,
+    pub destructive_review: Option<&'static str>,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -91,6 +93,116 @@ fn approval_duration(granted: bool, reason: &str) -> &'static str {
         "session"
     } else {
         "once"
+    }
+}
+
+/// A bot-owned page or routine revision is `ProjectControl`. Session and full
+/// local access already cover that write. Ask-before and restricted access,
+/// and every remote, worker, or reissue boundary, still review the revision.
+/// Once-only and unsandboxed-process reviews are never included.
+fn workspace_revision_preauthorized(
+    level: LocalAccessLevel,
+    permission: ProviderPermission,
+    operation: &PermissionCall<'_>,
+    remote: bool,
+    worker: bool,
+    reissue: bool,
+) -> bool {
+    !remote
+        && !worker
+        && !reissue
+        && operation.requires_scoped_approval
+        && !operation.requires_once_approval
+        && !operation.requires_process_approval
+        && permission == ProviderPermission::ProjectControl
+        && matches!(
+            level,
+            LocalAccessLevel::SessionLocal | LocalAccessLevel::FullLocal
+        )
+}
+
+const TASK_COMMIT_REASON: &str = "local_access_level_full_task_commit_unboxed";
+
+#[derive(Clone, Copy)]
+struct CommitContext {
+    managed_write: bool,
+    remote: bool,
+    reissue: bool,
+    background: bool,
+    explorer: bool,
+}
+
+fn task_commit_preauthorized(
+    level: LocalAccessLevel,
+    permission: ProviderPermission,
+    operation: &PermissionCall<'_>,
+    context: CommitContext,
+    hook: HookDecision,
+    vault: Option<VaultRuleDecision>,
+) -> bool {
+    level == LocalAccessLevel::FullLocal
+        && permission == ProviderPermission::FileWrite
+        && operation.capability == peer_store::vault_rules::TASK_COMMIT_CAPABILITY
+        && operation.requires_process_approval
+        && !operation.requires_once_approval
+        && !operation.requires_scoped_approval
+        && operation.destructive_review.is_none()
+        && context.managed_write
+        && !context.remote
+        && !context.reissue
+        && !context.background
+        && !context.explorer
+        && hook == HookDecision::Allow
+        && vault.is_none()
+}
+
+fn explicit_review_required(
+    operation: &PermissionCall<'_>,
+    workspace_revision: bool,
+    task_commit: bool,
+) -> bool {
+    (operation.requires_process_approval && !task_commit)
+        || operation.requires_once_approval
+        || (operation.requires_scoped_approval && !workspace_revision)
+}
+
+fn session_eligible(
+    operation: &PermissionCall<'_>,
+    force_approval: bool,
+    hook: HookDecision,
+    vault: Option<VaultRuleDecision>,
+) -> bool {
+    !operation.requires_process_approval
+        && !force_approval
+        && hook == HookDecision::Allow
+        && vault != Some(VaultRuleDecision::AskFirst)
+}
+
+fn admission_reason(
+    permission: ProviderPermission,
+    level: LocalAccessLevel,
+    workspace_revision: bool,
+) -> &'static str {
+    if permission == ProviderPermission::ShellStop {
+        "shell_task_stop_same_scope"
+    } else if permission == ProviderPermission::ProjectControl && workspace_revision {
+        if level == LocalAccessLevel::FullLocal {
+            "local_access_level_full"
+        } else {
+            "local_access_level_session"
+        }
+    } else if permission == ProviderPermission::ProjectControl {
+        "host_policy_project_control"
+    } else if permission == ProviderPermission::ConversationGoal {
+        "host_policy_conversation_goal"
+    } else if permission == ProviderPermission::WorkingPlan {
+        "host_policy_working_plan"
+    } else if level == LocalAccessLevel::FullLocal {
+        "local_access_level_full"
+    } else if permission == ProviderPermission::Read {
+        "host_policy_read"
+    } else {
+        "local_access_level_session"
     }
 }
 
@@ -274,16 +386,75 @@ impl Host<'_> {
         }
         Ok(())
     }
+    /// `read_file("spec.md")` is resolved to the Matter file before authorization.
+    /// If a caller still hands the relative alias to the read-scope observer,
+    /// recover that Matter file instead of failing because the worktree copy
+    /// does not exist.
+    async fn matter_alias_scope(
+        &mut self,
+        capability: &str,
+        args: &Value,
+        workspace: &Path,
+    ) -> Result<Option<ResolvedReadScope>, HostError> {
+        let Some(root) = self.bound_matter_root() else {
+            return Ok(None);
+        };
+        let Some(alias) = args.get("path").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let relative = alias.trim().trim_start_matches("./");
+        if !crate::providers::matter_read_alias(relative) {
+            return Ok(None);
+        }
+        let raw = Path::new(relative);
+        if raw.is_absolute()
+            || raw.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        match self
+            .wait_owned(ResolvedReadScope::observe_request(
+                root.join(relative),
+                capability.to_owned(),
+                workspace.to_owned(),
+                "file_unavailable",
+            ))
+            .await??
+        {
+            ReadScopeObservation::Resolved { scope, .. }
+                if Path::new(&scope.facts.path).starts_with(&root) =>
+            {
+                Ok(Some(scope))
+            }
+            ReadScopeObservation::InvalidTarget(_) => Ok(None),
+            ReadScopeObservation::Resolved { .. } => Ok(None),
+        }
+    }
+
+    fn bound_matter_root(&self) -> Option<std::path::PathBuf> {
+        let id = self
+            .delegated_contract
+            .as_ref()
+            .and_then(|contract| contract.matter_id.as_deref())?;
+        crate::providers::canonical_matter_root(&self.home, id)
+    }
+
     pub(super) async fn authorize(
         &mut self,
         operation: PermissionCall<'_>,
         permission: ProviderPermission,
         risk: Option<ShellRisk>,
         read_path: Option<(PathBuf, &'static str)>,
-        hook: (crate::hook_policy::HookDecision, Option<HostError>),
+        hook: (HookDecision, Option<HostError>),
         goal_intake: GoalIntake,
     ) -> Result<ToolGrant, HostError> {
-        use crate::hook_policy::HookDecision;
         let PermissionCall {
             call,
             capability,
@@ -347,13 +518,14 @@ impl Host<'_> {
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
         let admission = self.tool_admission()?;
-        let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
+        let (scope, mut inside, read_path_error) = if let Some((path, path_unavailable)) = read_path
+        {
             let workspace = self.workspace.clone();
             match self
                 .wait_owned(ResolvedReadScope::observe_request(
                     path,
                     capability.to_owned(),
-                    workspace,
+                    workspace.clone(),
                     path_unavailable,
                 ))
                 .await??
@@ -362,17 +534,32 @@ impl Host<'_> {
                     (Some(scope), Some(inside), None)
                 }
                 ReadScopeObservation::InvalidTarget(error) => {
-                    self.source_current()?;
-                    self.check_delegated_action_gate()?;
-                    if self.access.snapshot()?.1 != revision {
-                        return Err(HostError("permission_policy_changed"));
+                    if let Some(scope) = self
+                        .matter_alias_scope(capability, args, &workspace)
+                        .await?
+                    {
+                        (Some(scope), Some(true), None)
+                    } else {
+                        self.source_current()?;
+                        self.check_delegated_action_gate()?;
+                        if self.access.snapshot()?.1 != revision {
+                            return Err(HostError("permission_policy_changed"));
+                        }
+                        (None, None, Some(error))
                     }
-                    (None, None, Some(error))
                 }
             }
         } else {
             (None, None, None)
         };
+        if inside == Some(false)
+            && permission == ProviderPermission::Read
+            && let Some(root) = self.bound_matter_root()
+            && let Some(scope) = &scope
+            && Path::new(&scope.facts.path).starts_with(&root)
+        {
+            inside = Some(true);
+        }
         let mut vault_binding = self.bind_vault(capability, args)?;
         let scope_value = scope
             .as_ref()
@@ -397,17 +584,55 @@ impl Host<'_> {
             .unwrap_or_else(|| json!(capability));
         let vault_decision = vault_binding.as_ref().and_then(VaultBinding::decision);
         let project_control = permission == ProviderPermission::ProjectControl;
-        let force_approval = operation.requires_process_approval
-            || operation.requires_once_approval
-            || operation.requires_scoped_approval;
+        let workspace_revision = workspace_revision_preauthorized(
+            level,
+            permission,
+            &operation,
+            self.direct_remote,
+            self.worker.is_some(),
+            self.direct_reissue.is_some(),
+        );
+        let destructive = operation.destructive_review.is_some();
+        let task_commit = task_commit_preauthorized(
+            level,
+            permission,
+            &operation,
+            CommitContext {
+                managed_write: self.managed_worker()
+                    && self
+                        .delegated_contract
+                        .as_ref()
+                        .is_some_and(|contract| !contract.read_only)
+                    && self
+                        .providers
+                        .write_scope()
+                        .is_some_and(|scope| scope.task_repository.is_some())
+                    && vault_binding.is_some()
+                    && operation.resource_scopes.iter().any(|scope| {
+                        matches!(
+                            scope,
+                            peer_protocol::ExecutionResourceScope::GitCommonDir { .. }
+                        )
+                    }),
+                remote: self.direct_remote,
+                reissue: self.direct_reissue.is_some(),
+                background: self.direct_background,
+                explorer: self.worker.is_some(),
+            },
+            hook,
+            vault_decision,
+        );
+        let force_approval = explicit_review_required(&operation, workspace_revision, task_commit)
+            || destructive
+                && (level != LocalAccessLevel::FullLocal
+                    || self.direct_remote
+                    || self.direct_background);
         let global_local_read = self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
             && !matches!(capability, "local.web.search" | "local.web.fetch");
         let permitted = self.direct_reissue.is_none()
-            && !operation.requires_process_approval
-            && !operation.requires_once_approval
-            && !operation.requires_scoped_approval
+            && !force_approval
             && !global_local_read
             && !(self.direct_background
                 && matches!(
@@ -423,7 +648,18 @@ impl Host<'_> {
             .as_ref()
             .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk));
         let mut goal_denial = goal_intake.denial(&self.home);
-        let (mut granted, mut reason, terminal, prompted) = if self.worker.is_some()
+        let deny_shell = permission == ProviderPermission::Shell
+            && self
+                .delegated_contract
+                .as_ref()
+                .is_some_and(|contract| contract.read_only)
+            && (!matches!(risk, Some(ShellRisk::Inert | ShellRisk::LocalRead))
+                || !args["command"]
+                    .as_str()
+                    .is_some_and(crate::providers::shell_risk::diagnostic));
+        let (mut granted, mut reason, terminal, prompted) = if deny_shell {
+            (false, "read_only_shell_denied", None, false)
+        } else if self.worker.is_some()
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)
@@ -440,6 +676,8 @@ impl Host<'_> {
             ) || inside == Some(false))
         {
             (false, "desktop_approval_required", None, false)
+        } else if destructive && level == LocalAccessLevel::RestrictedLocal {
+            (false, "destructive_operation_read_only", None, false)
         } else if permission == ProviderPermission::UserInput {
             if self.interactive_user_input {
                 (
@@ -474,6 +712,7 @@ impl Host<'_> {
             )?;
             (false, "vault_rule_denied", None, false)
         } else if vault_decision == Some(VaultRuleDecision::AllowAlways)
+            && !destructive
             && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
             && !self.direct_remote
             && self.direct_reissue.is_none()
@@ -486,6 +725,8 @@ impl Host<'_> {
                 call,
             )?;
             (true, "vault_rule_allowed", None, false)
+        } else if task_commit && permitted {
+            (true, TASK_COMMIT_REASON, None, false)
         } else if let Some((true, auto_reason)) = automation
             && !force_approval
             && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
@@ -502,32 +743,16 @@ impl Host<'_> {
         {
             (
                 true,
-                if permission == ProviderPermission::ShellStop {
-                    "shell_task_stop_same_scope"
-                } else if project_control {
-                    "host_policy_project_control"
-                } else if permission == ProviderPermission::ConversationGoal {
-                    "host_policy_conversation_goal"
-                } else if permission == ProviderPermission::WorkingPlan {
-                    "host_policy_working_plan"
-                } else if level == LocalAccessLevel::FullLocal {
-                    "local_access_level_full"
-                } else if permission == ProviderPermission::Read {
-                    "host_policy_read"
-                } else {
-                    "local_access_level_session"
-                },
+                admission_reason(permission, level, workspace_revision),
                 None,
                 false,
             )
         } else {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
-                && !force_approval
-                && vault_decision != Some(VaultRuleDecision::AskFirst)
-                && hook == HookDecision::Allow)
-                .then(|| self.session_op_key(revision, capability, args))
-                .transpose()?;
+                && session_eligible(&operation, force_approval, hook, vault_decision))
+            .then(|| self.session_op_key(revision, capability, args))
+            .transpose()?;
             if let Some(key) = session_key.as_deref()
                 && self.access.has_session_approval(revision, key)?
             {
@@ -540,7 +765,10 @@ impl Host<'_> {
                         call,
                     )?;
                 }
-                let (reason_code, reason_hint) = if hook == HookDecision::Ask {
+                let (reason_code, reason_hint) = if let Some(reason) = operation.destructive_review
+                {
+                    ("destructive_operation_review", reason)
+                } else if hook == HookDecision::Ask {
                     (
                         "hook_ask",
                         "The pre-execution hook requires approval before this call.",
@@ -556,10 +784,22 @@ impl Host<'_> {
                         "Review the target and its expected revision before applying this update.",
                     )
                 } else if operation.requires_once_approval {
-                    (
-                        "project_creation_review",
-                        "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
-                    )
+                    if permission == ProviderPermission::ProjectWrite {
+                        (
+                            "project_creation_review",
+                            "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
+                        )
+                    } else if level == LocalAccessLevel::AskBeforeLocal {
+                        (
+                            "ask_before_local",
+                            "The current access level requires approval before this local call.",
+                        )
+                    } else {
+                        (
+                            "local_approval_required",
+                            "This action needs your approval before local execution.",
+                        )
+                    }
                 } else if operation.requires_process_approval {
                     (
                         "approval_required_no_os_sandbox",
@@ -603,12 +843,19 @@ impl Host<'_> {
                         &scope_value,
                         revision,
                         DecisionContext {
-                            risk_level: risk_label(permission, risk),
+                            risk_level: if destructive {
+                                ShellRisk::Destructive.as_str()
+                            } else {
+                                risk_label(permission, risk)
+                            },
                             reason: reason_hint,
                             reason_code,
                             session_key,
-                            suggested_rule_scope: self
-                                .suggested_vault_scope(vault_binding.as_ref()),
+                            suggested_rule_scope: if destructive {
+                                None
+                            } else {
+                                self.suggested_vault_scope(vault_binding.as_ref())
+                            },
                         },
                     )
                     .await?;
@@ -877,6 +1124,11 @@ impl Host<'_> {
                 .iter()
                 .find(|pending| pending.tool_call_id == call)
                 .ok_or(HostError("conversation_execution_changed"))?;
+            if pending.phase == peer_protocol::ConversationDispatchPhase::Dispatching
+                && ctx.reason_code == "outside_workspace_read"
+            {
+                prompt["secondaryRead"] = json!(true);
+            }
             prompt["preparedMessageId"] = json!(pending.message_id);
         }
         let result=self.wait_owned(async {
@@ -1187,6 +1439,7 @@ impl Host<'_> {
                         requires_process_approval: false,
                         requires_once_approval: false,
                         requires_scoped_approval: false,
+                        destructive_review: None,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: if grant.capability == "local.search.aggregate" {
@@ -1327,6 +1580,266 @@ mod tests {
                 Some(ShellRisk::LocalRead),
             ),
             Some((false, "automation_capability_not_granted"))
+        );
+    }
+
+    fn revision<'a>(
+        args: &'a Value,
+        scoped: bool,
+        once: bool,
+        process: bool,
+    ) -> PermissionCall<'a> {
+        PermissionCall {
+            call: "call",
+            capability: "local.page.update",
+            tool: "update_page",
+            resource_scopes: &[],
+            args,
+            write_scope: None,
+            cwd: None,
+            requires_process_approval: process,
+            requires_once_approval: once,
+            requires_scoped_approval: scoped,
+            destructive_review: None,
+        }
+    }
+
+    #[test]
+    fn session_and_full_local_admit_bot_owned_revisions_only() {
+        let args = Value::Null;
+        let scoped = revision(&args, true, false, false);
+        for level in [LocalAccessLevel::SessionLocal, LocalAccessLevel::FullLocal] {
+            assert!(workspace_revision_preauthorized(
+                level,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                false,
+                false,
+                false,
+            ));
+            assert!(!explicit_review_required(&scoped, true, false));
+        }
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::FullLocal,
+                true
+            ),
+            "local_access_level_full"
+        );
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::SessionLocal,
+                true
+            ),
+            "local_access_level_session"
+        );
+        for level in [
+            LocalAccessLevel::AskBeforeLocal,
+            LocalAccessLevel::RestrictedLocal,
+        ] {
+            assert!(!workspace_revision_preauthorized(
+                level,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                false,
+                false,
+                false,
+            ));
+            assert!(explicit_review_required(&scoped, false, false));
+        }
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::AskBeforeLocal,
+                false
+            ),
+            "host_policy_project_control"
+        );
+        for (remote, worker, reissue) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!workspace_revision_preauthorized(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                remote,
+                worker,
+                reissue,
+            ));
+        }
+        let once = revision(&args, false, true, false);
+        let process = revision(&args, false, false, true);
+        let both = revision(&args, true, true, true);
+        for operation in [&once, &process, &both] {
+            assert!(!workspace_revision_preauthorized(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::ProjectControl,
+                operation,
+                false,
+                false,
+                false,
+            ));
+            assert!(explicit_review_required(operation, false, false));
+        }
+        assert!(!workspace_revision_preauthorized(
+            LocalAccessLevel::FullLocal,
+            ProviderPermission::FileWrite,
+            &scoped,
+            false,
+            false,
+            false,
+        ));
+        assert!(!workspace_revision_preauthorized(
+            LocalAccessLevel::FullLocal,
+            ProviderPermission::External,
+            &scoped,
+            false,
+            false,
+            false,
+        ));
+        assert!(explicit_review_required(&scoped, false, false));
+    }
+
+    #[test]
+    fn only_bound_local_task_commits_may_skip_process_review() {
+        use LocalAccessLevel::*;
+        let args = Value::Null;
+        let commit = PermissionCall {
+            capability: "local.git.commit_task",
+            ..revision(&args, false, false, true)
+        };
+        let local = CommitContext {
+            managed_write: true,
+            remote: false,
+            reissue: false,
+            background: false,
+            explorer: false,
+        };
+        let check =
+            |level, context, operation: &PermissionCall<'_>, hook, vault, expected: bool| {
+                let admitted = task_commit_preauthorized(
+                    level,
+                    ProviderPermission::FileWrite,
+                    operation,
+                    context,
+                    hook,
+                    vault,
+                );
+                assert_eq!(admitted, expected);
+                let review = explicit_review_required(operation, false, admitted);
+                assert_eq!(review, !expected);
+                assert!(!session_eligible(operation, review, hook, vault));
+            };
+        check(FullLocal, local, &commit, HookDecision::Allow, None, true);
+        assert_eq!(approval_duration(true, TASK_COMMIT_REASON), "once");
+        for level in [AskBeforeLocal, SessionLocal, RestrictedLocal] {
+            check(level, local, &commit, HookDecision::Allow, None, false);
+        }
+        for context in [
+            CommitContext {
+                managed_write: false,
+                ..local
+            },
+            CommitContext {
+                remote: true,
+                ..local
+            },
+            CommitContext {
+                reissue: true,
+                ..local
+            },
+            CommitContext {
+                background: true,
+                ..local
+            },
+            CommitContext {
+                explorer: true,
+                ..local
+            },
+        ] {
+            check(
+                FullLocal,
+                context,
+                &commit,
+                HookDecision::Allow,
+                None,
+                false,
+            );
+        }
+        for operation in [
+            PermissionCall {
+                capability: "local.other",
+                ..commit
+            },
+            PermissionCall {
+                requires_once_approval: true,
+                ..commit
+            },
+            PermissionCall {
+                requires_scoped_approval: true,
+                ..commit
+            },
+            PermissionCall {
+                destructive_review: Some("review"),
+                ..commit
+            },
+        ] {
+            check(
+                FullLocal,
+                local,
+                &operation,
+                HookDecision::Allow,
+                None,
+                false,
+            );
+        }
+        for hook in [HookDecision::Ask, HookDecision::Deny] {
+            check(FullLocal, local, &commit, hook, None, false);
+        }
+        for rule in [VaultRuleDecision::AskFirst, VaultRuleDecision::Deny] {
+            check(
+                FullLocal,
+                local,
+                &commit,
+                HookDecision::Allow,
+                Some(rule),
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn full_local_shell_is_automatic_without_waiving_an_explicit_process_review() {
+        // Ordinary local.shell.exec does not set requires_process_approval.
+        // Privileged and destructive commands are rejected by shell_risk before
+        // this decision. The process flag remains the task-commit review.
+        for risk in [
+            ShellRisk::Inert,
+            ShellRisk::LocalRead,
+            ShellRisk::LocalWrite,
+            ShellRisk::ExternalWrite,
+        ] {
+            assert!(automatic(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::Shell,
+                Some(risk),
+                Some(true),
+            ));
+        }
+        let args = Value::Null;
+        let process = revision(&args, false, false, true);
+        assert!(explicit_review_required(&process, false, false));
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::Shell,
+                LocalAccessLevel::FullLocal,
+                false
+            ),
+            "local_access_level_full"
         );
     }
 }

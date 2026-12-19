@@ -1,0 +1,1064 @@
+//! Zero-schema-change autonomous progression bridge, circuit breaker, quiet
+//! settlement, and finalization reply back-link on top of the ADR 163 v10 kernel.
+use super::*;
+
+pub const AUTONOMOUS_IDLE_LIMIT: u32 = 3;
+pub const AUTONOMOUS_TOTAL_LIMIT: u32 = 6;
+const MAX_LINKED_SUMMARY_BYTES: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutonomousWakeEligibility {
+    pub has_real_history: bool,
+    pub has_prior_finalization_failure: bool,
+    pub matter_cancelled: bool,
+    pub has_open_gate: bool,
+    pub has_effect_unknown: bool,
+}
+
+impl AutonomousWakeEligibility {
+    pub fn eligible(&self) -> bool {
+        self.has_real_history
+            && !self.has_prior_finalization_failure
+            && !self.matter_cancelled
+            && !self.has_open_gate
+            && !self.has_effect_unknown
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum AutonomousBreakerReason {
+    ConsecutiveNoProgress,
+    TotalChainLimit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSiblingMatter {
+    pub matter_id: String,
+    pub number: i64,
+    pub status: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutonomousChainState {
+    pub chain_total: u32,
+    pub trailing_idle: u32,
+    pub current_progress: bool,
+    pub effective_idle: u32,
+    pub matter_retry_idle: u32,
+    pub matter_retry_total: u32,
+    pub breaker_reason: Option<AutonomousBreakerReason>,
+    pub other_active_count: usize,
+    pub other_active_matters: Vec<ActiveSiblingMatter>,
+}
+
+pub struct AutonomousWakeHandoff<'a> {
+    pub bot: &'a str,
+    pub logical: &'a str,
+    pub run: Run<'a>,
+    pub lease: Lease<'a>,
+    pub result_id: &'a str,
+    pub result_version: i64,
+    pub input_id: &'a str,
+    pub prompt_text: &'a str,
+    pub evidence_digest: &'a str,
+    pub source_progress: bool,
+    pub admission: &'a InputAdmission,
+}
+
+pub struct AutonomousBreakerTrip<'a> {
+    pub bot: &'a str,
+    pub logical: &'a str,
+    pub run: Run<'a>,
+    pub lease: Lease<'a>,
+    pub result_id: &'a str,
+    pub result_version: i64,
+    pub reason: AutonomousBreakerReason,
+    pub summary: &'a str,
+}
+
+fn parse_timestamp_ms(raw: &str) -> i64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt.timestamp_millis();
+    }
+    trimmed.parse::<i64>().unwrap_or(0)
+}
+
+fn has_no_progress_attention_flag(verification_json: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(verification_json) else {
+        return false;
+    };
+    parsed["attentionFlags"].as_array().is_some_and(|flags| {
+        flags.iter().any(|flag| {
+            matches!(
+                flag.as_str(),
+                Some("zero_tool_execution" | "partial_execution_with_denials")
+            )
+        })
+    })
+}
+
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(super) fn query_hidden_internal_input_refs(
+    db: &Connection,
+    logical: &str,
+    refs: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    if refs.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT t.deterministic_message_id
+         FROM timeline_outbox t
+         JOIN json_each(?2) r ON r.value = t.deterministic_message_id
+         WHERE t.target_logical_conversation_id = ?1
+           AND t.entity_kind = 'input'
+           AND coalesce(t.payload_json->>'surface', '') IN ('decision_gate', 'autonomous_wake')",
+    )?;
+    for row in stmt.query_map(params![logical, json!(refs).to_string()], |r| {
+        r.get::<_, String>(0)
+    })? {
+        out.insert(row?);
+    }
+    Ok(out)
+}
+
+fn breaker_context_md(reason: AutonomousBreakerReason) -> &'static str {
+    match reason {
+        AutonomousBreakerReason::ConsecutiveNoProgress => {
+            "连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+        }
+        AutonomousBreakerReason::TotalChainLimit => {
+            "无人工介入下已连续自主推进 6 轮达到上限，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+        }
+    }
+}
+
+fn breaker_questions(reason: AutonomousBreakerReason) -> Value {
+    let prompt = match reason {
+        AutonomousBreakerReason::ConsecutiveNoProgress => {
+            "连续 3 轮自主推进未取得实质进展，已暂停自动派发，是否继续？"
+        }
+        AutonomousBreakerReason::TotalChainLimit => {
+            "已连续自主推进 6 轮达到上限，已暂停自动派发，是否继续？"
+        }
+    };
+    json!([{
+        "questionId": "autonomous_chain_continue",
+        "prompt": prompt,
+        "options": [
+            {
+                "id": "continue_autonomous",
+                "label": "继续自主推进（清零计数）",
+                "recommended": true
+            },
+            {
+                "id": "pause_for_review",
+                "label": "先停下，由我查看当前进展",
+                "recommended": false
+            }
+        ],
+        "allowFreeText": true
+    }])
+}
+
+impl MatterKernelV10 {
+    /// Deterministic host check for whether a settled Worker run on `L` may
+    /// upgrade to full-tool autonomous progression instead of isolated receipt-only mode.
+    pub fn autonomous_wake_eligibility(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+        matter_id: &str,
+        result_id: &str,
+    ) -> Result<AutonomousWakeEligibility> {
+        let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        if !tx
+            .prepare(
+                "SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND bot_id=?2 AND logical_conversation_id=?3",
+            )?
+            .exists(params![workspace, bot, logical])?
+        {
+            return Err(Error::Fenced);
+        }
+        let has_real_history: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM turn_attempts a
+               JOIN timeline_outbox t
+                 ON t.target_logical_conversation_id=a.logical_conversation_id
+                AND t.deterministic_message_id=a.input_ref
+               WHERE a.logical_conversation_id=?1
+                 AND a.attempt_kind='foreground'
+                 AND a.input_id NOT LIKE 'auto-wake:%'
+                 AND a.input_id NOT LIKE 'gate-resume:%'
+                 AND a.input_id NOT LIKE 'decision-resume:%'
+                 AND t.entity_kind='input'
+                 AND coalesce(t.payload_json->>'surface','') NOT IN ('decision_gate','autonomous_wake')
+                 AND json_type(t.payload_json,'$.matterId') IS NULL
+             ) OR EXISTS(
+               SELECT 1 FROM timeline_outbox
+               WHERE target_logical_conversation_id=?1
+                 AND entity_kind IN ('input','legacy')
+                 AND coalesce(payload_json->>'surface','') NOT IN ('decision_gate','autonomous_wake')
+                 AND json_type(payload_json,'$.matterId') IS NULL
+             )",
+            params![logical],
+            |r| r.get(0),
+        )?;
+        let has_prior_finalization_failure: bool = tx
+            .prepare("SELECT 1 FROM finalization_failures WHERE result_id=?1")?
+            .exists(params![result_id])?;
+        let matter_status: String = tx
+            .query_row(
+                "SELECT status FROM matters WHERE scope=?1 AND owner_bot_id=?2 AND logical_conversation_id=?3 AND matter_id=?4",
+                params![workspace, bot, logical, matter_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict)?;
+        let has_open_gate: bool = tx
+            .prepare(
+                "SELECT 1 FROM decision_gates WHERE scope=?1 AND matter_id=?2 AND status='open'",
+            )?
+            .exists(params![workspace, matter_id])?;
+        let has_effect_unknown: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state='effect_unknown'
+             ) OR EXISTS(
+               SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?3 AND state='effect_unknown'
+             )",
+            params![workspace, matter_id, logical],
+            |r| r.get(0),
+        )?;
+        Ok(AutonomousWakeEligibility {
+            has_real_history,
+            has_prior_finalization_failure,
+            matter_cancelled: matter_status == "cancelled",
+            has_open_gate,
+            has_effect_unknown,
+        })
+    }
+
+    /// Evaluate the persistent host-level dual-threshold autonomous progression
+    /// circuit breaker (3 consecutive no-progress / 6 total hops since latest owner action).
+    pub fn evaluate_autonomous_chain(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+        result: &ResultRecord,
+    ) -> Result<AutonomousChainState> {
+        let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+
+        // Latest owner intervention watermark on L:
+        // 1. Any non-auto-wake foreground attempt (real user message, gate-resume, decision-resume).
+        let owner_attempt_rowid: i64 = tx.query_row(
+            "SELECT coalesce(max(rowid), 0)
+             FROM turn_attempts
+             WHERE logical_conversation_id=?1
+               AND attempt_kind='foreground'
+               AND input_id NOT LIKE 'auto-wake:%'",
+            params![logical],
+            |r| r.get(0),
+        )?;
+        // 2. Any answered gate timeline event on L.
+        let owner_gate_timeline_seq: i64 = tx.query_row(
+            "SELECT coalesce(max(seq), 0)
+             FROM timeline_outbox
+             WHERE target_logical_conversation_id=?1
+               AND entity_kind='gate'
+               AND purpose LIKE 'answered/v%'",
+            params![logical],
+            |r| r.get(0),
+        )?;
+        // 3. Any answered decision_gate on any Matter belonging to L (also covers worker-question gates).
+        let owner_gate_answered_ms: i64 = {
+            let mut stmt = tx.prepare(
+                "SELECT g.updated_at
+                 FROM decision_gates g
+                 JOIN matters m ON m.scope=g.scope AND m.matter_id=g.matter_id
+                 WHERE m.scope=?1 AND m.logical_conversation_id=?2 AND g.status='answered'",
+            )?;
+            let mut max_ms = 0i64;
+            for raw in stmt.query_map(params![workspace, logical], |r| r.get::<_, String>(0))? {
+                max_ms = max_ms.max(parse_timestamp_ms(&raw?));
+            }
+            max_ms
+        };
+
+        // Prior auto-wake hops on L since the latest owner intervention boundary.
+        let mut prior_hops: Vec<(String, String, bool)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT a.created_at, t.payload_json
+                 FROM turn_attempts a
+                 JOIN timeline_outbox t
+                   ON t.target_logical_conversation_id=a.logical_conversation_id
+                  AND t.deterministic_message_id=a.input_ref
+                 WHERE a.logical_conversation_id=?1
+                   AND a.attempt_kind='foreground'
+                   AND a.parent_attempt_id IS NULL
+                   AND a.input_id LIKE 'auto-wake:%'
+                   AND a.rowid > ?2
+                   AND t.entity_kind='input'
+                   AND t.purpose='input'
+                   AND t.seq > ?3
+                 ORDER BY a.rowid ASC",
+            )?;
+            for row in stmt.query_map(
+                params![logical, owner_attempt_rowid, owner_gate_timeline_seq],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )? {
+                let (created_at, raw) = row?;
+                if owner_gate_answered_ms > 0 && created_at < owner_gate_answered_ms {
+                    continue;
+                }
+                let payload: Value = serde_json::from_str(&raw).unwrap_or_default();
+                let source_matter = payload["sourceMatterId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let source_digest = payload["sourceEvidenceDigest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let source_progress = payload["sourceProgress"].as_bool().unwrap_or(false);
+                prior_hops.push((source_matter, source_digest, source_progress));
+            }
+        }
+
+        let chain_total = prior_hops.len() as u32;
+        let trailing_idle = prior_hops
+            .iter()
+            .rev()
+            .take_while(|(_, _, progress)| !*progress)
+            .count() as u32;
+        let repeated_identical_digest = prior_hops.last().is_some_and(|(m, digest, _)| {
+            m == &result.matter_id && !digest.is_empty() && digest == &result.evidence_digest
+        });
+        let current_progress = result.execution_outcome == "completed"
+            && !matches!(
+                result.verification_status.as_str(),
+                "blocked" | "rejected" | "infra_unavailable"
+            )
+            && !has_no_progress_attention_flag(&result.verification_json)
+            && !repeated_identical_digest;
+        let effective_idle = if current_progress {
+            0
+        } else {
+            trailing_idle.saturating_add(1)
+        };
+
+        let (matter_retry_idle, matter_retry_total): (u32, u32) = tx
+            .query_row(
+                "SELECT retry_idle, retry_total FROM matters WHERE scope=?1 AND matter_id=?2",
+                params![workspace, result.matter_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u32,
+                        r.get::<_, i64>(1)?.max(0) as u32,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+
+        let breaker_reason = if effective_idle >= AUTONOMOUS_IDLE_LIMIT
+            || matter_retry_idle >= AUTONOMOUS_IDLE_LIMIT
+        {
+            Some(AutonomousBreakerReason::ConsecutiveNoProgress)
+        } else if chain_total >= AUTONOMOUS_TOTAL_LIMIT
+            || matter_retry_total >= AUTONOMOUS_TOTAL_LIMIT
+        {
+            Some(AutonomousBreakerReason::TotalChainLimit)
+        } else {
+            None
+        };
+
+        let other_active_count: usize = tx.query_row(
+            "SELECT count(*)
+             FROM matters m
+             WHERE m.scope=?1
+               AND m.owner_bot_id=?2
+               AND m.logical_conversation_id=?3
+               AND m.matter_id<>?4
+               AND m.status IN ('pending','in_progress','waiting')
+               AND EXISTS(
+                 SELECT 1 FROM matter_runs r
+                 WHERE r.matter_id=m.matter_id
+                   AND r.state IN ('reserved','running','waiting','stopping')
+               )",
+            params![workspace, bot, logical, result.matter_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        let other_active_matters: Vec<ActiveSiblingMatter> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.matter_id, m.number, m.status, coalesce(v.title, m.brief_json->>'title', '')
+                 FROM matters m
+                 LEFT JOIN matter_view_meta v USING(matter_id)
+                 WHERE m.scope=?1
+                   AND m.owner_bot_id=?2
+                   AND m.logical_conversation_id=?3
+                   AND m.matter_id<>?4
+                   AND m.status IN ('pending','in_progress','waiting')
+                   AND EXISTS(
+                     SELECT 1 FROM matter_runs r
+                     WHERE r.matter_id=m.matter_id
+                       AND r.state IN ('reserved','running','waiting','stopping')
+                   )
+                 ORDER BY m.changed_at DESC, m.number DESC
+                 LIMIT 8",
+            )?;
+            stmt.query_map(params![workspace, bot, logical, result.matter_id], |r| {
+                Ok(ActiveSiblingMatter {
+                    matter_id: r.get(0)?,
+                    number: r.get(1)?,
+                    status: r.get(2)?,
+                    title: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        Ok(AutonomousChainState {
+            chain_total,
+            trailing_idle,
+            current_progress,
+            effective_idle,
+            matter_retry_idle,
+            matter_retry_total,
+            breaker_reason,
+            other_active_count,
+            other_active_matters,
+        })
+    }
+
+    /// Single-transaction atomic bridge from a leased `settled` mailbox item to an
+    /// admitted `autonomous_wake` foreground input on `L` (with `task = None`).
+    pub fn handoff_settled_to_autonomous_wake(
+        &mut self,
+        op: Operation,
+        req: AutonomousWakeHandoff<'_>,
+    ) -> Result<String> {
+        if req.lease.owner != op.fence.owner {
+            return Err(Error::Fenced);
+        }
+        if req.input_id.trim().is_empty()
+            || req.prompt_text.trim().is_empty()
+            || req.prompt_text.len() > 200_000
+            || req.admission.bot != req.bot
+        {
+            return Err(Error::Invalid);
+        }
+        let args = json!([
+            req.bot,
+            req.logical,
+            req.run,
+            req.lease,
+            req.result_id,
+            req.result_version,
+            req.input_id,
+            req.evidence_digest,
+            req.source_progress
+        ]);
+        self.write_tx(
+            op,
+            "autonomous_wake_handoff",
+            Some(req.run.matter),
+            args,
+            |db| {
+                let f = op.fence;
+                if req.run.check(db, f.workspace)? != "settled" {
+                    return Err(Error::Conflict);
+                }
+                // Re-verify all hard safety fences inside the atomic writer tx.
+                if !db
+                    .prepare(
+                        "SELECT 1 FROM logical_conversations c
+                         JOIN matters m
+                           ON m.scope=c.workspace_id
+                          AND m.owner_bot_id=c.bot_id
+                          AND m.logical_conversation_id=c.logical_conversation_id
+                         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3
+                           AND m.matter_id=?4 AND m.status!='cancelled'
+                           AND coalesce((SELECT max(generation) FROM foreground_boundaries b
+                                         WHERE b.logical_conversation_id=c.logical_conversation_id),0)=?5
+                           AND NOT EXISTS(SELECT 1 FROM decision_gates g WHERE g.scope=?1 AND g.matter_id=?4 AND g.status='open')
+                           AND NOT EXISTS(SELECT 1 FROM matter_runs er WHERE er.scope=?1 AND er.matter_id=?4 AND er.state='effect_unknown')
+                           AND NOT EXISTS(SELECT 1 FROM turn_attempts ta WHERE ta.logical_conversation_id=?3 AND ta.state='effect_unknown')",
+                    )?
+                    .exists(params![
+                        f.workspace,
+                        req.bot,
+                        req.logical,
+                        req.run.matter,
+                        req.admission.generation
+                    ])?
+                {
+                    return Err(Error::Fenced);
+                }
+
+                // 1. Ack the leased `settled` mailbox row and park result as `no_reply` so no half-way receipt leaks.
+                req.run.ack(db, f.now, req.lease, "settled")?;
+                one(db.execute(
+                    "UPDATE matter_results
+                     SET finalization_status='no_reply',
+                         timeline_delivery_status='none',
+                         version=version+1
+                     WHERE workspace_id=?1 AND result_id=?2 AND run_id=?3
+                       AND version=?4 AND finalization_status='running'",
+                    params![f.workspace, req.result_id, req.run.run, req.result_version],
+                )?)?;
+
+                // 2. Idempotently enqueue the internal autonomous_wake input on L (task = None).
+                if let Some(existing) = db
+                    .query_row(
+                        "SELECT attempt_id FROM turn_attempts
+                         WHERE logical_conversation_id=?1 AND input_id=?2 AND parent_attempt_id IS NULL",
+                        params![req.logical, req.input_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    return Ok(existing);
+                }
+                let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+                let body = json!({
+                    "input": req.input_id,
+                    "text": req.prompt_text,
+                    "createdAt": at,
+                    "surface": "autonomous_wake",
+                    "sourceMatterId": req.run.matter,
+                    "sourceRunId": req.run.run,
+                    "sourceResultId": req.result_id,
+                    "sourceEvidenceDigest": req.evidence_digest,
+                    "sourceProgress": req.source_progress,
+                });
+                let entity = hash(json!([req.logical, req.input_id]).to_string().as_bytes());
+                let message = v10_timeline::enqueue(
+                    db,
+                    f,
+                    req.logical,
+                    "input",
+                    &entity,
+                    "input",
+                    &body,
+                )?;
+                let attempt = id();
+                let attempt_key = hash(
+                    json!(["autonomous_wake", f.workspace, req.logical, req.input_id])
+                        .to_string()
+                        .as_bytes(),
+                );
+                db.execute(
+                    "INSERT INTO turn_attempts(
+                       attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at
+                     ) VALUES(?,?,?,?,?,?,'queued',?,?)",
+                    params![
+                        attempt,
+                        req.logical,
+                        req.input_id,
+                        message,
+                        attempt_key,
+                        hash(req.prompt_text.as_bytes()),
+                        f.now,
+                        f.now
+                    ],
+                )?;
+                attempts::save_admission(db, &attempt, Some(req.admission))?;
+                Ok(attempt)
+            },
+        )
+    }
+
+    /// Single-transaction atomic circuit-breaker halt: opens an idempotent
+    /// `autonomous_chain_limit` Decision Gate, switches Matter to `waiting`,
+    /// enqueues the gate card + honest pause summary, acks `settled` mail, and
+    /// marks `matter_results` as `completed`.
+    pub fn trip_autonomous_chain_breaker(
+        &mut self,
+        op: Operation,
+        req: AutonomousBreakerTrip<'_>,
+    ) -> Result<String> {
+        if req.lease.owner != op.fence.owner {
+            return Err(Error::Fenced);
+        }
+        if req.summary.trim().is_empty() || req.summary.len() > 200_000 {
+            return Err(Error::Invalid);
+        }
+        let args = json!([
+            req.bot,
+            req.logical,
+            req.run,
+            req.lease,
+            req.result_id,
+            req.result_version,
+            req.reason,
+            req.summary
+        ]);
+        self.write_tx(
+            op,
+            "autonomous_chain_breaker",
+            Some(req.run.matter),
+            args,
+            |db| {
+                let f = op.fence;
+                if req.run.check(db, f.workspace)? != "settled" {
+                    return Err(Error::Conflict);
+                }
+                let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+
+                // 1. Open idempotent Decision Gate if no open gate exists and Matter is not cancelled.
+                let (status, revision): (String, i64) = db
+                    .query_row(
+                        "SELECT status, revision FROM matters
+                         WHERE scope=?1 AND owner_bot_id=?2 AND logical_conversation_id=?3 AND matter_id=?4",
+                        params![f.workspace, req.bot, req.logical, req.run.matter],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(Error::Conflict)?;
+                if status == "cancelled" {
+                    return Err(Error::Conflict);
+                }
+                let existing_gate: Option<String> = db
+                    .query_row(
+                        "SELECT gate_id FROM decision_gates WHERE scope=?1 AND matter_id=?2 AND status='open'",
+                        params![f.workspace, req.run.matter],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let gate_id = if let Some(existing) = existing_gate {
+                    existing
+                } else {
+                    let gate = id();
+                    let new_revision = revision + 1;
+                    let waiting_json = json!({
+                        "reason": "autonomous_chain_limit",
+                        "gateId": gate,
+                        "resultId": req.result_id,
+                        "source": {
+                            "kind": "user_decision",
+                            "ref": gate,
+                        }
+                    })
+                    .to_string();
+                    one(db.execute(
+                        "UPDATE matters
+                         SET status='waiting',
+                             waiting_json=?1,
+                             revision=?2,
+                             activity_seq=activity_seq+1,
+                             changed_at=?3,
+                             brief_json=json_set(
+                               brief_json,
+                               '$.status','waiting',
+                               '$.revision',?2,
+                               '$.waiting',json(?1),
+                               '$.needsYou',json('true'),
+                               '$.openGateId',?4,
+                               '$.lastEffectiveChangeAt',?5
+                             )
+                         WHERE scope=?6 AND owner_bot_id=?7 AND logical_conversation_id=?8
+                           AND matter_id=?9 AND revision=?10",
+                        params![
+                            waiting_json,
+                            new_revision,
+                            f.now,
+                            gate,
+                            at,
+                            f.workspace,
+                            req.bot,
+                            req.logical,
+                            req.run.matter,
+                            revision
+                        ],
+                    )?)?;
+                    let context_md = breaker_context_md(req.reason);
+                    let questions = breaker_questions(req.reason);
+                    db.execute(
+                        "INSERT INTO decision_gates(
+                           gate_id,scope,matter_id,expected_matter_version,context_md,questions_json,
+                           status,answers_json,created_by_run_id,created_at,updated_at,version
+                         ) VALUES(?1,?2,?3,?4,?5,?6,'open',NULL,NULL,?7,?7,1)",
+                        params![
+                            gate,
+                            f.workspace,
+                            req.run.matter,
+                            new_revision,
+                            context_md,
+                            questions.to_string(),
+                            at
+                        ],
+                    )?;
+                    let activity_id = id();
+                    let prompt = questions[0]["prompt"].as_str().unwrap_or_default();
+                    db.execute(
+                        "INSERT INTO matter_activities(
+                           activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind
+                         ) SELECT ?1,matter_id,activity_seq,'decision_asked','host',?2,?3,?4,?5,NULL
+                           FROM matters WHERE matter_id=?6",
+                        params![
+                            activity_id,
+                            prompt,
+                            json!({"gateId": gate, "reason": "autonomous_chain_limit"}).to_string(),
+                            format!("breaker-gate:{gate}"),
+                            at,
+                            req.run.matter
+                        ],
+                    )?;
+                    let card_payload = json!({
+                        "matterId": req.run.matter,
+                        "activityId": activity_id,
+                        "kind": "decision_gate",
+                        "card": {
+                            "gateId": gate,
+                            "contextMd": context_md,
+                            "createdAt": at
+                        },
+                        "createdAt": at
+                    });
+                    v10_timeline::enqueue(
+                        db,
+                        f,
+                        req.logical,
+                        "decision_gate",
+                        &activity_id,
+                        "card",
+                        &card_payload,
+                    )?;
+                    gate
+                };
+
+                // 2. Ack `settled` mailbox and finalize `matter_results` with honest explanation.
+                req.run.ack(db, f.now, req.lease, "settled")?;
+                let reply = v10_timeline::enqueue(
+                    db,
+                    f,
+                    req.logical,
+                    "result",
+                    req.result_id,
+                    "reply",
+                    &json!({"summary": req.summary, "createdAt": at}),
+                )?;
+                one(db.execute(
+                    "UPDATE matter_results
+                     SET finalization_status='completed',
+                         finalization_reply_message_id=?1,
+                         finalization_summary=?2,
+                         finalization_error_json=NULL,
+                         needs_user_action_kind=NULL,
+                         needs_user_action_json=NULL,
+                         timeline_delivery_status='pending',
+                         version=version+1
+                     WHERE workspace_id=?3 AND result_id=?4 AND run_id=?5
+                       AND version=?6 AND finalization_status='running'",
+                    params![
+                        reply,
+                        req.summary,
+                        f.workspace,
+                        req.result_id,
+                        req.run.run,
+                        req.result_version
+                    ],
+                )?)?;
+                Ok(gate_id)
+            },
+        )
+    }
+
+    /// Cleanly settle a quiet (`NO_REPLY`) `autonomous_wake` foreground attempt
+    /// as `answered` without emitting any visible chat bubble. Strictly fenced
+    /// to `surface = 'autonomous_wake'`, zero pending artifacts/approvals,
+    /// closed execution state (if opened), and persisted private `agent_turn`.
+    pub fn finish_quiet_autonomous_turn(&mut self, c: ForegroundExecution) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        c.check(&tx, false)?;
+        let is_autonomous_wake = tx
+            .prepare(
+                "SELECT 1 FROM turn_attempts a
+                 JOIN timeline_outbox t
+                   ON t.deterministic_message_id=a.input_ref
+                  AND t.target_logical_conversation_id=a.logical_conversation_id
+                 WHERE a.attempt_id=?1 AND a.attempt_kind='foreground'
+                   AND t.entity_kind='input' AND t.purpose='input'
+                   AND t.payload_json->>'surface'='autonomous_wake'",
+            )?
+            .exists([c.attempt])?;
+        if !is_autonomous_wake {
+            return Err(Error::Fenced);
+        }
+        let has_unresolved = tx
+            .prepare(
+                "SELECT 1 FROM foreground_artifacts WHERE attempt_id=?1 AND turn_id=?2 AND commit_state IN ('pending','pending_revoked')
+                 UNION ALL SELECT 1 FROM foreground_approvals WHERE attempt_id=?1 AND phase!='closed'
+                 UNION ALL SELECT 1 FROM external_protocol_approvals WHERE attempt_id=?1 AND phase!='closed'
+                 UNION ALL SELECT 1 FROM secondary_read_approvals WHERE attempt_id=?1 AND phase!='closed'",
+            )?
+            .exists(params![c.attempt, c.turn])?;
+        if has_unresolved {
+            return Err(Error::Fenced);
+        }
+        if foreground_state::state(&tx, c)?.is_some() && !foreground_state::stopped(&tx, c)? {
+            return Err(Error::Fenced);
+        }
+        let has_private_turn = tx
+            .prepare(
+                "SELECT 1 FROM foreground_execution_records
+                 WHERE logical_conversation_id=?1 AND generation=?2 AND attempt_id=?3
+                   AND turn_id=?4 AND record_id=?4 AND record_json IS NOT NULL
+                   AND record_json->>'kind'='agent_turn'",
+            )?
+            .exists(params![c.logical, c.generation, c.attempt, c.turn])?;
+        if !has_private_turn {
+            return Err(Error::Fenced);
+        }
+        one(tx.execute(
+            "UPDATE turn_attempts
+             SET state='answered',
+                 version=version+1,
+                 updated_at=?1,
+                 lease_owner=NULL,
+                 lease_until=NULL
+             WHERE attempt_id=?2 AND state='running' AND timeline_message_id IS NULL
+               AND lease_generation=?3 AND model_turn_id=?4",
+            params![c.fence.now, c.attempt, c.lease_generation, c.turn],
+        )?)?;
+        c.fence.advance(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Check whether a gate was created by the host autonomous chain circuit breaker.
+    /// Identifies breaker gates structurally without schema changes while staying
+    /// compatible with historical rows that stored `'autonomous_chain_limit'` in `context_md`.
+    pub fn is_autonomous_chain_limit_gate(&self, workspace: &str, gate_id: &str) -> Result<bool> {
+        let matched: bool = self.db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM decision_gates
+               WHERE scope=?1 AND gate_id=?2
+                 AND (
+                   json_extract(questions_json, '$[0].questionId')='autonomous_chain_continue'
+                   OR context_md='autonomous_chain_limit'
+                 )
+             ) OR EXISTS(
+               SELECT 1 FROM matter_activities a
+               JOIN matters m ON m.matter_id=a.matter_id
+               WHERE m.scope=?1
+                 AND a.payload_json->>'gateId'=?2
+                 AND a.payload_json->>'reason'='autonomous_chain_limit'
+             ) OR EXISTS(
+               SELECT 1 FROM matters
+               WHERE scope=?1
+                 AND waiting_json->>'gateId'=?2
+                 AND waiting_json->>'reason'='autonomous_chain_limit'
+             )",
+            params![workspace, gate_id],
+            |r| r.get(0),
+        )?;
+        Ok(matched)
+    }
+
+    /// Return the subset of `refs` that resolve to hidden internal wake inputs
+    /// (`entity_kind = 'input'` with `surface IN ('decision_gate', 'autonomous_wake')`)
+    /// so public conversation projections can strip dangling reply anchors without
+    /// altering SQLite audit lineage.
+    pub fn hidden_internal_input_refs(
+        &self,
+        logical: &str,
+        refs: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        query_hidden_internal_input_refs(&self.db, logical, refs)
+    }
+
+    /// Idempotently enqueue an unscoped `surface = "decision_gate"` wake on `L`
+    /// after the owner answers an `autonomous_chain_limit` breaker gate, so Main Bot
+    /// regains full `L` history and can either dispatch the next Matter or hand off
+    /// the prior Matter without `MATTER_TARGET_FROZEN`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_autonomous_gate_resume(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        logical: &str,
+        matter_id: &str,
+        input_id: &str,
+        text: &str,
+        admission: &InputAdmission,
+    ) -> Result<String> {
+        if input_id.trim().is_empty()
+            || text.trim().is_empty()
+            || text.len() > 200_000
+            || admission.bot != bot
+        {
+            return Err(Error::Invalid);
+        }
+        let args = json!([bot, logical, matter_id, input_id]);
+        self.write_tx(
+            op,
+            "autonomous_gate_resume",
+            Some(matter_id),
+            args,
+            |db| {
+                let f = op.fence;
+                if !db
+                    .prepare(
+                        "SELECT 1 FROM logical_conversations c
+                         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3
+                           AND coalesce((SELECT max(generation) FROM foreground_boundaries b
+                                         WHERE b.logical_conversation_id=c.logical_conversation_id),0)=?4
+                           AND NOT EXISTS(SELECT 1 FROM matter_runs er WHERE er.scope=?1 AND er.matter_id=?5 AND er.state='effect_unknown')
+                           AND NOT EXISTS(SELECT 1 FROM turn_attempts ta WHERE ta.logical_conversation_id=?3 AND ta.state='effect_unknown')",
+                    )?
+                    .exists(params![f.workspace, bot, logical, admission.generation, matter_id])?
+                {
+                    return Err(Error::Fenced);
+                }
+                if let Some(existing) = db
+                    .query_row(
+                        "SELECT attempt_id FROM turn_attempts
+                         WHERE logical_conversation_id=?1 AND input_id=?2 AND parent_attempt_id IS NULL",
+                        params![logical, input_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    return Ok(existing);
+                }
+                let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+                let body = json!({
+                    "input": input_id,
+                    "text": text,
+                    "createdAt": at,
+                    "surface": "decision_gate",
+                    "sourceMatterId": matter_id,
+                });
+                let entity = hash(json!([logical, input_id]).to_string().as_bytes());
+                let message = v10_timeline::enqueue(
+                    db,
+                    f,
+                    logical,
+                    "input",
+                    &entity,
+                    "input",
+                    &body,
+                )?;
+                let attempt = id();
+                let attempt_key = hash(
+                    json!(["autonomous_gate_resume", f.workspace, logical, input_id])
+                        .to_string()
+                        .as_bytes(),
+                );
+                db.execute(
+                    "INSERT INTO turn_attempts(
+                       attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at
+                     ) VALUES(?,?,?,?,?,?,'queued',?,?)",
+                    params![
+                        attempt,
+                        logical,
+                        input_id,
+                        message,
+                        attempt_key,
+                        hash(text.as_bytes()),
+                        f.now,
+                        f.now
+                    ],
+                )?;
+                attempts::save_admission(db, &attempt, Some(admission))?;
+                Ok(attempt)
+            },
+        )
+    }
+
+    /// Idempotently back-link a visible `autonomous_wake` final reply onto its
+    /// originating `matter_results` row without writing a second timeline message.
+    pub fn link_autonomous_finalization_reply(
+        &mut self,
+        f: Fence,
+        logical: &str,
+        attempt_id: &str,
+        source_result_id: &str,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT a.timeline_message_id, t.state, t.payload_json->>'text'
+                 FROM turn_attempts a
+                 JOIN timeline_outbox t
+                   ON t.deterministic_message_id=a.timeline_message_id
+                  AND t.target_logical_conversation_id=a.logical_conversation_id
+                 WHERE a.logical_conversation_id=?1
+                   AND a.attempt_id=?2
+                   AND a.state='answered'
+                   AND a.timeline_message_id IS NOT NULL
+                   AND t.entity_kind='attempt'
+                   AND t.purpose='answer'",
+                params![logical, attempt_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((message_id, outbox_state, reply_text)) = row else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let summary_owned = reply_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip_utf8_bytes(s, MAX_LINKED_SUMMARY_BYTES).to_owned());
+        let (delivery_status, timeline_message_id) = match outbox_state.as_str() {
+            "acked" => ("acked", Some(message_id.as_str())),
+            "dead_letter" => ("dead_letter", None),
+            _ => ("pending", None),
+        };
+        let changed = tx.execute(
+            "UPDATE matter_results
+             SET finalization_status='completed',
+                 finalization_reply_message_id=?1,
+                 finalization_summary=?2,
+                 timeline_delivery_status=?3,
+                 timeline_message_id=?4,
+                 version=version+1
+             WHERE workspace_id=?5
+               AND result_id=?6
+               AND finalization_status='no_reply'",
+            params![
+                message_id,
+                summary_owned,
+                delivery_status,
+                timeline_message_id,
+                f.workspace,
+                source_result_id
+            ],
+        )?;
+        if changed > 0 {
+            f.advance(&tx)?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+}

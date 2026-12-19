@@ -81,8 +81,7 @@ fn read_intent(path: &Path, id: &str) -> Result<Option<Intent>, StoreError> {
     if intent.version != 1
         || intent.conversation != id
         || intent.selection.as_ref().is_some_and(|selected| {
-            selected.plans.len() > 4096
-                || selected.plans.iter().any(|id| !valid_id(id, false))
+            selected.plans.iter().any(|id| !valid_id(id, false))
                 || uuid::Uuid::parse_str(&selected.revision).is_err()
                 || !crate::conversation_write::timestamp(&selected.recorded_at)
         })
@@ -155,18 +154,43 @@ pub fn delete_session(home: &Path, id: &str) -> Result<(), StoreError> {
     ];
     #[cfg(feature = "test-fixtures")]
     fault(home, "after_locks");
-    let mut conversations = log::read(&files[0], None)?;
-    let mut goals = log::read(&files[2], None)?;
-    let mut target = conversations.iter().filter(|row| row["id"] == id);
-    match target.next() {
-        Some(meta) => check_conversation(&stores, id, meta)?,
-        None if intent.selection.is_none() => return Err(StoreError::NotFound),
-        None => (),
+    let mut found = false;
+    let conversation_index = log::stage_edit(&files[0], None, |row| {
+        if row["id"] != id {
+            return Ok(true);
+        }
+        if found {
+            return Err(StoreError::HistoryCorrupt);
+        }
+        check_conversation(&stores, id, row)?;
+        found = true;
+        Ok(false)
+    })?;
+    if !found && intent.selection.is_none() {
+        return Err(StoreError::NotFound);
     }
-    if target.next().is_some() {
-        return Err(StoreError::HistoryCorrupt);
-    }
-    let plans = owned_plans(&goals, id)?;
+    let mut plans = BTreeSet::new();
+    let goal_index = log::stage_edit(&files[2], None, |row| {
+        if row["conversationId"] != id {
+            if let Some(selection) = &intent.selection
+                && row["planId"]
+                    .as_str()
+                    .is_some_and(|plan| selection.plans.contains(plan))
+            {
+                return Err(StoreError::GoalChanged);
+            }
+            return Ok(true);
+        }
+        let plan = row["planId"]
+            .as_str()
+            .filter(|p| valid_id(p, false))
+            .ok_or(StoreError::GoalCorrupt)?;
+        if !plans.insert(plan.to_owned()) {
+            return Err(StoreError::GoalCorrupt);
+        }
+        Ok(false)
+    })?;
+    let goals_changed = !plans.is_empty();
     let changes = stores.goals.join(".changes.jsonl");
     if let Some(selection) = &intent.selection {
         if !plans.is_subset(&selection.plans) {
@@ -195,14 +219,18 @@ pub fn delete_session(home: &Path, id: &str) -> Result<(), StoreError> {
         .selection
         .as_ref()
         .expect("persisted delete selection");
-    for row in &goals {
-        if row["planId"]
-            .as_str()
-            .is_some_and(|plan| selected.plans.contains(plan))
-            && row["conversationId"] != id
-        {
-            return Err(StoreError::GoalChanged);
-        }
+    if !selected.plans.is_empty() {
+        log::scan_records(&files[2], None, |_, row| {
+            if let Some(row) = row
+                && row["conversationId"] != id
+                && row["planId"]
+                    .as_str()
+                    .is_some_and(|plan| selected.plans.contains(plan))
+            {
+                return Err(StoreError::GoalChanged);
+            }
+            Ok(())
+        })?;
     }
     for plan in &selected.plans {
         check_plan(&stores.goals, plan, id, false)?;
@@ -235,23 +263,13 @@ pub fn delete_session(home: &Path, id: &str) -> Result<(), StoreError> {
     for body in &remove {
         check_regular(body)?;
     }
-    let before = conversations.len();
-    conversations.retain(|row| row["id"] != id);
-    let conversation_index = (conversations.len() != before)
-        .then(|| log::encode(&conversations))
-        .transpose()?;
-    let before = goals.len();
-    goals.retain(|row| row["conversationId"] != id);
-    let goal_index = (goals.len() != before)
-        .then(|| log::encode(&goals))
-        .transpose()?;
-    if let Some(index) = conversation_index {
-        log::replace(&files[0], &index, None)?;
+    if found {
+        conversation_index.publish(None)?;
     }
     #[cfg(feature = "test-fixtures")]
     fault(home, "after_conversation");
-    if let Some(index) = goal_index {
-        log::replace(&files[2], &index, None)?;
+    if goals_changed {
+        goal_index.publish(None)?;
     }
     #[cfg(feature = "test-fixtures")]
     fault(home, "after_goals");
@@ -273,20 +291,6 @@ pub fn delete_session(home: &Path, id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn owned_plans(rows: &[Value], id: &str) -> Result<BTreeSet<String>, StoreError> {
-    let mut selected = BTreeSet::new();
-    for row in rows.iter().filter(|row| row["conversationId"] == id) {
-        let plan = row["planId"]
-            .as_str()
-            .filter(|plan| valid_id(plan, false))
-            .ok_or(StoreError::GoalCorrupt)?;
-        if !selected.insert(plan.to_owned()) {
-            return Err(StoreError::GoalCorrupt);
-        }
-    }
-    Ok(selected)
-}
-
 fn check_conversation(stores: &Stores, id: &str, meta: &Value) -> Result<(), StoreError> {
     if files::identity(&stores.conversations.join(format!("{id}.stream.json")))?.is_some() {
         return Err(StoreError::StreamStateInvalid);
@@ -304,7 +308,7 @@ fn check_conversation(stores: &Stores, id: &str, meta: &Value) -> Result<(), Sto
 }
 
 fn check_history_settled(path: &Path) -> Result<(), StoreError> {
-    let Some((file, prior)) = files::open(path, u64::MAX)? else {
+    let Some((file, prior)) = files::open_logical(path, u64::MAX)? else {
         return Ok(());
     };
     let mut reader = BufReader::new(file.take(prior.size));
@@ -510,7 +514,7 @@ fn publish_change(path: &Path, id: &str, selected: &Selection) -> Result<(), Sto
     }
     let event = json!({"reason":"delete","changeKind":"delete","planId":null,"conversationId":id,
         "revision":selected.revision,"changedAt":selected.recorded_at,"writerPid":std::process::id()});
-    log::append_to_limit(path, &log::encode(&[event])?, u64::MAX, None)
+    log::append_to_limit(path, &log::encode_record(&event)?, u64::MAX, None)
 }
 
 #[cfg(feature = "test-fixtures")]

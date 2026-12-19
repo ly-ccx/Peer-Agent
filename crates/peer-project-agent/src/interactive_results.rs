@@ -1900,7 +1900,7 @@ pub fn build_cleanup_expected_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BotProfileStore, CreateBotProfile};
+
     use peer_protocol::interactive_result::InteractiveAvailability;
     use peer_store::{
         InteractiveCleanupRequest, read_interactive_cleanup_receipt, read_interactive_result,
@@ -1910,21 +1910,16 @@ mod tests {
     #[test]
     fn commit_reconcile_inspect_and_cleanup_roundtrip_with_peer_store_reader() {
         let dir = tempdir().unwrap();
-        let profiles = BotProfileStore::new(dir.path());
-        profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-ir-1",
-                display_name: "Result Bot",
-                agent_conversation_id: "conv-bot-1",
-                managed: true,
-                avatar_salt: "ws-ir-1",
-            })
+        let checkout = tempdir().unwrap();
+        let host =
+            crate::NativeProjectHost::new(dir.path(), "interactive-result", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(checkout.path(), Some("Result Bot"))
             .unwrap();
-
         let store = InteractiveResultStore::new(dir.path());
         let owner = InteractiveOwner {
-            workspace_id: "ws-ir-1".into(),
-            conversation_id: "conv-bot-1".into(),
+            workspace_id: entry.workspace_id,
+            conversation_id: host.logical_main(&profile).unwrap(),
         };
         let obs = store
             .capture_tool_observation(

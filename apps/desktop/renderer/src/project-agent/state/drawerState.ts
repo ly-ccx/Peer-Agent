@@ -1,3 +1,4 @@
+import { readMatterFailureDiagnostic } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
@@ -5,18 +6,15 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
-import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import type { GoalPlan, MatterGit, MatterPresentationV1, MatterRun, VerificationV2, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import { isMatterPresentationV1, isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding, worktreeGateReason } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
 import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
 
-export const DRAWER_WIDTH = 380;
-export const DRAWER_PUSH_MIN_WIDTH = 960;
-
-/** 档案抽屉可拖拽宽度的上下限。
- *  下限保证设置/任务表单不被挤成两行；上限在 960 最小 push 窗口下仍给中间
- *  会话区留下可用宽度（960 - 520 = 440px），不把会话压没。 */
+// Matches the default --pa-drawer-width. A resized panel uses its stored width.
+export const DRAWER_WIDTH = 414;
+const MIN_CHAT_WIDTH = 460;
 export const DRAWER_MIN_WIDTH = 320;
 export const DRAWER_MAX_WIDTH = 520;
 
@@ -45,23 +43,41 @@ export interface DrawerStore {
   set(key: string, value: string): void;
 }
 
+type WorkerPhase = import('@peer-agent/protocol').WorkSession['workerPhase'];
+function readPhase(value: unknown): WorkerPhase {
+  const row = value as WorkerPhase;
+  if (!row) return;
+  switch (row.phase) {
+    case 'waiting_headers': case 'executing_tool': case 'settling': return { phase: row.phase };
+    case 'streaming': return Number.isSafeInteger(row.chars) && row.chars >= 0 && Number.isFinite(row.elapsedMs) && row.elapsedMs >= 0 ? row : undefined;
+    case 'retrying_backoff': return Number.isSafeInteger(row.attempt) && row.attempt >= 2 && Number.isFinite(row.delayMs) && typeof row.timeout === 'boolean' ? row : undefined;
+  }
+}
+
 export interface DrawerSession {
+  readonly workerPhase?: WorkerPhase;
+  readonly presentation?: MatterPresentationV1;
+  readonly workspaceBinding?: 'git_worktree' | 'in_place';
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
+  readonly resultRevision?: string;
   readonly matterId?: string | null;
   readonly workingPlan?: WorkingPlanView;
+  readonly taskPlan?: GoalPlan;
   readonly parentSessionId?: string;
   readonly followUp?: import('@peer-agent/protocol').FollowUpProjection;
   readonly planId?: string;
   readonly sourceRevision?: string;
   readonly observationRevision?: string;
   readonly verification?: SessionVerificationDetail;
+  readonly verificationV2?: VerificationV2;
   readonly verificationActive?: boolean;
   readonly verificationProgress?: VerificationProgress;
   readonly coordination?: CoordinationSessionFacts;
   readonly coordinationDecision?: CoordinationDecisionCard;
   readonly blockedReason?: ParentCoordinationWait;
+  readonly coordinationWakeFailure?: CoordinationWakeFailure;
   readonly withdrawalUnknownCallIds?: readonly string[];
   readonly sessionId: string;
   readonly title: string;
@@ -82,7 +98,7 @@ export interface DrawerSession {
   readonly modelEffort?: ModelReasoningEffort;
   readonly summary: string;
   readonly workerOutput?: string;
-  readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
+  readonly failure?: WorkSessionFailure;
   readonly evidenceRefs: readonly string[];
   readonly progress: string;
   readonly resourceBlocker?: ExecutionResourceBlocker;
@@ -138,8 +154,8 @@ export function closedDrawer(): DrawerMemory {
   return { open: false, tab: 'general', sessionId: null };
 }
 
-export function drawerLayout(windowWidth: number): DrawerLayout {
-  return windowWidth >= DRAWER_PUSH_MIN_WIDTH ? 'push' : 'cover';
+export function drawerLayout(windowWidth: number, sidebarWidth: number, drawerWidth = DRAWER_WIDTH): DrawerLayout {
+  return windowWidth - sidebarWidth - drawerWidth >= MIN_CHAT_WIDTH ? 'push' : 'cover';
 }
 
 /** 档案列表里的时间：当天只显示时分，同年带月日，跨年再带年份。不展示原始 ISO。 */
@@ -247,16 +263,85 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
   return groups;
 }
 
-export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason'> & { readonly status: string | null };
+export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason' | 'verificationV2' | 'presentation'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
-  return session.status === 'result_ready' && session.followUp?.reason === 'verification_failed';
+  return session.status === 'verification_failed'
+    || (session.status === 'result_ready' && session.followUp?.reason === 'verification_failed');
+}
+
+export function deterministicGateBlockedCode(
+  verificationV2?: VerificationV2,
+  git?: MatterGit | null,
+): string | undefined {
+  const gate = verificationV2?.deterministic_gate;
+  if (gate?.state !== 'blocked') return undefined;
+  const raw = gate.codes?.[0];
+  if (!raw) return 'blocked';
+  return worktreeGateReason(raw, git) ?? raw;
+}
+
+export function formatDeterministicGateFact(code: string, isZh: boolean): string {
+  const zh: Record<string, string> = {
+    dirty_worktree: '工作树有未提交改动',
+    no_code_changes: '本次未产生代码提交',
+    invalid_or_dirty_commit: '提交记录异常或工作树未清理',
+    invalid_worktree_binding: '托管工作树绑定异常',
+    invalid_report: '报告未完整保存',
+    commit_mismatch: '声明提交与工作树不一致',
+    host_diff_mismatch: '代码差异与提交不一致',
+    baseline_mismatch: '工作树基线不一致',
+    upgrade_required: '只读任务无法交付代码改动',
+    unexpected_changes: '调研工作树出现未预期改动',
+  };
+  const en: Record<string, string> = {
+    dirty_worktree: 'Worktree has uncommitted changes',
+    no_code_changes: 'No code commit created',
+    invalid_or_dirty_commit: 'Invalid commit or dirty worktree',
+    invalid_worktree_binding: 'Managed worktree binding invalid',
+    invalid_report: 'Report missing or incomplete',
+    commit_mismatch: 'Declared commit does not match HEAD',
+    host_diff_mismatch: 'Host diff does not match commit',
+    baseline_mismatch: 'Worktree baseline mismatch',
+    upgrade_required: 'Read-only task cannot deliver code',
+    unexpected_changes: 'Unexpected changes in research worktree',
+  };
+  return (isZh ? zh[code] : en[code]) ?? (isZh ? '交付事实待确认' : 'Delivery facts need attention');
+}
+
+/**
+ * Only sessions that genuinely ran an independent LLM verifier (and were not blocked
+ * by objective L1 worktree/report facts) may expose the "Re-verify (n/3)" action.
+ */
+export function canReverifySession(
+  session: Pick<DrawerSession, 'status' | 'followUp' | 'verification' | 'verificationV2'>,
+  verificationV2?: VerificationV2,
+): boolean {
+  const v2 = verificationV2 ?? session.verificationV2;
+  if (v2?.deterministic_gate?.state === 'blocked') return false;
+  if (!isVerificationFailed(session)) return false;
+  const attempts = session.verification?.reviewAttempts.length ?? 0;
+  if (attempts >= 3) return false;
+  const semantic = v2?.semantic_verification?.state;
+  return attempts > 0 || semantic === 'rejected' || semantic === 'infra_unavailable';
 }
 
 export function isActivelyVerifying(session: TaskStatusFacts): boolean {
   // The desktop session and lightweight directory projections can omit the boolean.
   // Their canonical lifecycle status already encodes active verification.
   return !isVerificationFailed(session) && (session.verificationActive ?? session.status === 'verifying');
+}
+
+export function matchesVerificationReceipt(session: DrawerSession, receipt: import('@peer-agent/protocol').MatterVerificationReceipt) {
+  return session.matterId === receipt.matterId && session.sessionId === receipt.sessionId
+    && (session.followUpEpoch ?? 0) === receipt.followUpEpoch && session.resultRevision === receipt.resultRevision;
+}
+
+export function hasCompletedReport(session: DrawerSession, run?: MatterRun): boolean {
+  return run?.finalizationState?.kind === 'completed'
+    && run.sessionId === session.sessionId
+    && (run.followUpEpoch ?? 0) === (session.followUpEpoch ?? 0)
+    && (!run.resultRevision || !session.resultRevision || run.resultRevision === session.resultRevision);
 }
 
 export function isAwaitingBotReport(session: TaskStatusFacts): boolean {
@@ -268,12 +353,40 @@ export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
   return isActivelyVerifying(session) || session.status === 'starting' || session.status === 'running' || session.status === 'queued';
 }
 
+const STALLED_RUNNING_HOST_LABELS = new Set(['推进中断']);
+
+/**
+ * Legacy goal projection emits `"推进中断"` when `plan.status === 'executing'` while
+ * `runner.status === 'idle'`, even when canonical session status is still actively
+ * `'running'` / `'starting'`. Surface calm, honest running copy instead of alarming
+ * interruption wording until execution has actually stopped or failed.
+ */
+export function isStalledRunningStatusLabel(status: string, statusLabel?: string | null): boolean {
+  return (status === 'running' || status === 'starting')
+    && typeof statusLabel === 'string'
+    && STALLED_RUNNING_HOST_LABELS.has(statusLabel.trim());
+}
+
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
-  fallback?: string): string {
+  fallback?: string, parentActive = false, verificationV2?: VerificationV2, matterGit?: MatterGit | null): string {
+  const isZh = i18n.locale.startsWith('zh');
+  // ADR 164 §5.2: Backend MatterPresentationV1 is the single source of truth when present.
+  if (session.presentation) {
+    return session.presentation.badgeLabel[isZh ? 'zh' : 'en'];
+  }
   const known = WORK_SESSION_STATUSES.find(status => status === session.status);
+  const blockedCode = deterministicGateBlockedCode(verificationV2 ?? session.verificationV2, matterGit);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
-  if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason);
+  if (session.blockedReason && session.coordinationWakeFailure && !parentActive) {
+    const { code, retryAtMs } = session.coordinationWakeFailure;
+    const key = retryAtMs === null ? 'projectAgent.coordination.wakeFailed' : 'projectAgent.coordination.wakeRetry';
+    const reason = code === 'model_timeout' ? i18n.t('projectAgent.matterFailure.model_timeout')
+      : code === 'model_transport_failed' ? i18n.t('projectAgent.matterFailure.model_transport_failed') : code;
+    return coordinationText(i18n, key).replace('{code}', reason);
+  }
+  if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason, parentActive);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
+  if (blockedCode) return formatDeterministicGateFact(blockedCode, isZh);
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
   if (session.status === 'blocked') return i18n.t('projectAgent.lineage.blocked');
@@ -285,11 +398,16 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   if (session.queueReason === 'dependency_missing') return i18n.t('projectAgent.drawer.dependencyMissing');
   if (session.queueReason === 'disk_space') return i18n.t('projectAgent.drawer.diskSpace');
   if (session.queueReason === 'isolation_failed') return i18n.t('projectAgent.drawer.isolationFailed');
-  return session.queuedBehind?.length
-    ? i18n.t(session.queueReason === 'dependency_failed'
+  if (session.queuedBehind?.length) {
+    return i18n.t(session.queueReason === 'dependency_failed'
       ? 'projectAgent.drawer.dependencyFailed' : 'projectAgent.drawer.queuedBehind',
-      { tasks: session.queuedBehind.map(item => item.title).join(', ') })
-    : fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
+      { tasks: session.queuedBehind.map(item => item.title).join(', ') });
+  }
+  if (isStalledRunningStatusLabel(session.status, session.statusLabel)
+    || isStalledRunningStatusLabel(session.status, fallback)) {
+    return i18n.t('projectAgent.chat.sessionState.runningAwaitingOutput');
+  }
+  return fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
 }
 
 function planInteger(value: unknown, minimum: number): value is number {
@@ -356,6 +474,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ? record.report as Record<string, unknown>
     : {};
   const verification = readVerification(report.verification, sessionId);
+  const verificationV2 = readVerificationV2(record.verificationV2);
   const progress = record.verificationProgress as VerificationProgress | undefined;
   const validProgress = progress && typeof progress.continuationId === 'string'
     && Number.isSafeInteger(progress.observationCount) && progress.observationCount >= 0
@@ -364,24 +483,43 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
   const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
+  const rawTaskPlan = record.taskPlan && typeof record.taskPlan === 'object'
+    ? record.taskPlan as Record<string, unknown>
+    : null;
+  const taskPlan = rawTaskPlan && readString(rawTaskPlan.planId) && readString(rawTaskPlan.conversationId)
+    ? rawTaskPlan as unknown as GoalPlan
+    : undefined;
   const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
+  const presentation = isMatterPresentationV1(record.presentation) ? record.presentation : undefined;
+  const workspaceBinding = record.workspaceBinding === 'git_worktree' || record.workspaceBinding === 'in_place'
+    ? record.workspaceBinding
+    : undefined;
   return {
     sessionId,
+    ...(presentation ? { presentation } : {}),
+    ...(workspaceBinding ? { workspaceBinding } : {}),
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),
+    ...(taskPlan ? { taskPlan } : {}),
+    workerPhase: record.status === 'running' ? readPhase(record.workerPhase) : undefined,
     ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),
     ...(readString(origin.parentSessionId) ? { parentSessionId: readString(origin.parentSessionId) } : {}),
     ...(readString(report.planId) || readString(record.planId) ? { planId: readString(report.planId) || readString(record.planId) } : {}),
+    ...(readString(record.resultRevision) ? { resultRevision: readString(record.resultRevision) } : {}),
     sourceRevision: readString(record.sourceRevision),
     observationRevision: readString(record.observationRevision),
     ...(verification ? { verification } : {}),
+    ...(verificationV2 ? { verificationV2 } : {}),
     ...(typeof record.verificationActive === 'boolean' ? { verificationActive: record.verificationActive } : {}),
     ...(validProgress ? { verificationProgress: progress } : {}),
     ...(readFollowUpProjection(record.followUp) ? { followUp: readFollowUpProjection(record.followUp) } : {}),
     ...(record.status === 'waiting_user' ? { coordinationDecision: readCoordinationDecision(record.coordinationDecision) } : {}),
-    ...(record.status === 'waiting_agent' ? { blockedReason: readParentCoordinationWait(record.blockedReason) } : {}),
+    ...(record.status === 'waiting_agent' ? {
+      blockedReason: readParentCoordinationWait(record.blockedReason),
+      coordinationWakeFailure: readWakeFailure(record.coordinationWakeFailure),
+    } : {}),
     ...(readCoordination(record.coordination) ? {coordination:readCoordination(record.coordination)} : {}),
     ...(withdrawalUnknownCallIds.length ? { withdrawalUnknownCallIds } : {}),
     title: readString(record.title) || sessionId,
@@ -488,18 +626,32 @@ export function briefFromMemories(items: readonly DrawerMemoryItem[]): string {
   return pinned?.text ?? '';
 }
 
+function isPlaceholderModelToken(value: string) {
+  return value.trim().toLowerCase() === 'default';
+}
+
 function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLabel' | 'modelProviderId' | 'modelId' | 'modelEffort'> {
   const worker = (selection as { worker?: unknown } | null)?.worker;
   const record = worker && typeof worker === 'object' ? worker as Record<string, unknown> : {};
   const modelId = readString(record.modelId);
   const modelProviderId = readString(record.modelProviderId);
+  const usableId = isPlaceholderModelToken(modelId) ? '' : modelId;
+  const usableProvider = isPlaceholderModelToken(modelProviderId) || modelProviderId.toLowerCase() === 'native' ? '' : modelProviderId;
+  const usableLiteral = isPlaceholderModelToken(readString(worker)) ? '' : readString(worker);
   const modelEffort = record.reasoningEffort;
   return {
-    modelLabel: modelId || modelProviderId || readString(worker),
-    ...(modelId ? { modelId } : {}),
-    ...(modelProviderId ? { modelProviderId } : {}),
+    modelLabel: usableId || usableProvider || usableLiteral,
+    ...(usableId ? { modelId: usableId } : {}),
+    ...(usableProvider ? { modelProviderId: usableProvider } : {}),
     ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
   };
+}
+
+function readWakeFailure(value: unknown): CoordinationWakeFailure | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { code, retryAtMs } = value as Record<string, unknown>;
+  if (typeof code !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(code)) return;
+  if (retryAtMs === null || (typeof retryAtMs === 'number' && Number.isFinite(retryAtMs))) return { code, retryAtMs };
 }
 
 function readStringList(value: unknown): string[] {
@@ -514,7 +666,7 @@ function readString(value: unknown): string {
 function readSessionFailure(
   rawFailure: unknown,
   originError: unknown,
-): { readonly code: string; readonly message?: string; readonly at?: string } | undefined {
+): WorkSessionFailure | undefined {
   if (rawFailure && typeof rawFailure === 'object') {
     const rec = rawFailure as Record<string, unknown>;
     const code = readString(rec.code) || readString(originError);
@@ -525,11 +677,47 @@ function readSessionFailure(
         code,
         ...(message && message !== code ? { message } : {}),
         ...(at ? { at } : {}),
+        ...readMatterFailureDiagnostic(rec),
+        ...(typeof rec.failureSummary === 'string' && rec.failureSummary.trim()
+          ? { failureSummary: rec.failureSummary.trim().slice(0, 240) } : {}),
       };
     }
   }
   const fallback = readString(originError);
   return fallback ? { code: fallback } : undefined;
+}
+
+function readVerificationV2(value: unknown): VerificationV2 | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as Record<string, unknown>;
+  const gate = row.deterministic_gate;
+  if (!gate || typeof gate !== 'object') return undefined;
+  const gateRecord = gate as Record<string, unknown>;
+  const state = gateRecord.state;
+  if (state !== 'passed' && state !== 'pending' && state !== 'blocked') return undefined;
+  const codes = state === 'blocked'
+    ? (Array.isArray(gateRecord.codes) ? gateRecord.codes.filter((c): c is string => typeof c === 'string' && c.trim() !== '') : [])
+    : undefined;
+  const deterministic_gate: VerificationV2['deterministic_gate'] = state === 'blocked'
+    ? { state: 'blocked', codes: codes ?? [] }
+    : { state };
+  const semRaw = row.semantic_verification;
+  let semantic_verification: VerificationV2['semantic_verification'] = null;
+  if (semRaw && typeof semRaw === 'object') {
+    const sem = semRaw as Record<string, unknown>;
+    if (sem.state === 'passed' || sem.state === 'rejected' || sem.state === 'infra_unavailable' || sem.state === 'skipped') {
+      semantic_verification = sem as VerificationV2['semantic_verification'];
+    }
+  }
+  const execStatus = typeof row.execution_status === 'string' ? row.execution_status : 'completed';
+  const validity = typeof row.delivery_validity === 'string' ? row.delivery_validity : 'valid';
+  return {
+    revision: typeof row.revision === 'string' ? row.revision : '',
+    execution_status: execStatus as VerificationV2['execution_status'],
+    delivery_validity: validity as VerificationV2['delivery_validity'],
+    deterministic_gate,
+    semantic_verification,
+  };
 }
 
 function readVerification(value: unknown, sessionId: string): SessionVerificationDetail | undefined {

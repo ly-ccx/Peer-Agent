@@ -1,9 +1,16 @@
 import type { BotAccessPolicyResult } from '@peer-agent/protocol';
-import { botSwitchViewCache, type BotSwitchSlot } from './botSwitchViewCache.ts';
+import { botSwitchViewCache, directConversationViewCache, type BotSwitchSlot } from './botSwitchViewCache.ts';
 
-const accessRank = { restricted_local: 0, ask_before_local: 1, session_local: 2, full_local: 3 };
+const accessRank = { restricted_local: 0, ask_before_local: 1, session_local: 2, full_local: 3 } as const;
+
+function rankOf(level: string | undefined): number {
+  if (typeof level !== 'string' || !Object.hasOwn(accessRank, level)) return -1;
+  return accessRank[level as keyof typeof accessRank];
+}
 
 export function beginBotSwitchAccessRead(slot: BotSwitchSlot, isSelected?: () => boolean) {
+  const isDirectSlot = directConversationViewCache.lookup(slot) === slot;
+  const ownerCache = isDirectSlot ? directConversationViewCache : botSwitchViewCache;
   const previous = slot.read('access')?.value?.policy;
   const ticket = slot.begin('access');
   return {
@@ -16,12 +23,13 @@ export function beginBotSwitchAccessRead(slot: BotSwitchSlot, isSelected?: () =>
         botSwitchViewCache.evict(slot.workspaceId);
         return;
       }
-      if (previous && policy && accessRank[policy.accessLevel] < accessRank[previous.accessLevel]) {
+      if (previous && policy && rankOf(policy.accessLevel) < rankOf(previous.accessLevel)) {
         botSwitchViewCache.evict(slot.workspaceId);
         // The selected view can start a cold generation under the confirmed
         // lower policy. Eviction fences all reads from the prior policy.
+        // Always re-visit into the slot's own cache (never cross-contaminate primary & direct caches).
         if (isSelected?.()) {
-          botSwitchViewCache.visit(slot);
+          ownerCache.visit(slot);
           slot.begin('access').commit(result);
         }
         return;

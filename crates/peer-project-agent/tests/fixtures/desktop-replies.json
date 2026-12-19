@@ -1,0 +1,62 @@
+[
+  {
+    "id": "reply-result",
+    "role": "assistant",
+    "kind": "agent_reply",
+    "content": "The saved trial is available; remaining analysis is incomplete and unverified.",
+    "replyTo": [
+      "fixture-result-anchor"
+    ],
+    "sources": [
+      "session"
+    ],
+    "fallback": false,
+    "meta": {
+      "replyTo": [
+        "fixture-result-anchor"
+      ],
+      "sources": [
+        "session"
+      ],
+      "memoryUsed": [],
+      "memoryLearned": [],
+      "surfacing": "message",
+      "sessionStates": [
+        {
+          "sessionId": "session",
+          "status": "failed"
+        }
+      ],
+      "reportFactKeys": [
+        "session:session:failed:0"
+      ],
+      "evidenceRefs": [
+        "$publication"
+      ]
+    },
+    "marks": [],
+    "turnId": "fixture-result"
+  },
+  {
+    "id": "reply-text",
+    "role": "assistant",
+    "kind": "agent_reply",
+    "content": "Uncited program:\n\nroot=Col([Title(\"Uncited trial\"),Metric(\"Uncited metric\",7)])\n\n```openui\nroot=Col([Title(\"Uncited trial\"),Metric(\"Uncited metric\",7)])\n```\n\n$publication",
+    "replyTo": [
+      "fixture-text-anchor"
+    ],
+    "sources": [],
+    "fallback": false,
+    "meta": {
+      "replyTo": [
+        "fixture-text-anchor"
+      ],
+      "sources": [],
+      "memoryUsed": [],
+      "memoryLearned": [],
+      "surfacing": "message"
+    },
+    "marks": [],
+    "turnId": "fixture-text"
+  }
+]

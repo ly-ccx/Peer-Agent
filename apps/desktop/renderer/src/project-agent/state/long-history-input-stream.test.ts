@@ -298,10 +298,15 @@ test('real composer and markdown components keep long-history state local for ke
       name: 'long-history-stubs',
       setup(build: { onResolve: Function; onLoad: Function }) {
         build.onResolve({ filter: /\?raw$/ }, (args: { path: string }) => ({ path: args.path, namespace: 'raw-empty' }));
+        build.onResolve({ filter: /codeHighlightWorkerEntry/ }, () => ({ path: 'codeHighlightWorkerEntry', namespace: 'worker-stub' }));
         build.onResolve({ filter: /ResourceWorkspaceContext$/ }, () => ({ path: contextStub, namespace: 'workspace-stub' }));
+        build.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({
+          contents: 'export function createHighlightWorker(){ return null; }',
+          loader: 'js',
+        }));
         build.onLoad({ filter: /.*/, namespace: 'raw-empty' }, () => ({ contents: 'export default "";', loader: 'js' }));
         build.onLoad({ filter: /.*/, namespace: 'workspace-stub' }, () => ({
-          contents: 'export const useResourceWorkspace = () => null; export function useBotResourceOwner() {}',
+          contents: 'export const useResourceWorkspace = () => null; export const useResourceWorkspaceActions = () => null; export const useResourceNavigationCollapsed = () => false; export const useResourceDetailsVisible = () => null; export const useResourcePreviewAccess = () => false; export const useResourceWorkspaceReady = () => false; export const useResourceWorkspaceOwner = () => null; export function useBotResourceOwner() {} export function ResourceWorkspaceOpenMirror() { return null; }',
           loader: 'js',
         }));
       },
@@ -311,7 +316,7 @@ test('real composer and markdown components keep long-history state local for ke
     history: number; window: number; domRows: number; historyRendersAtRest: number; historyRendersAfterKeys: number;
     fullScans: number; tailUpdates: number; markdownAtRest: number; markdownAfterChunks: number;
     keyMs: number; chunkMs: number; draft: string; tail: string;
-    closedStable: boolean; writes: number; submits: number;
+    closedStable: boolean; paragraphKept: boolean; writes: number; submits: number;
     composition: { draftDuring: string; writesDuring: number; committed: string; writesAfter: number; commits: number; afterCancel: string };
   }> } };
   const sandbox = {
@@ -351,6 +356,7 @@ test('real composer and markdown components keep long-history state local for ke
   assert.equal(calls.some(name => name.startsWith('llm')), false);
   assert.equal(result.tail.endsWith('一点'), true);
   assert.equal(result.closedStable, true);
+  assert.equal(result.paragraphKept, true);
   assert.ok(result.chunkMs < 800, `small chunks ${result.chunkMs.toFixed(1)}ms`);
   assert.ok(result.writes >= 1);
 });

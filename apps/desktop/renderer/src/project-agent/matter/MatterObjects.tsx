@@ -7,6 +7,7 @@ import { formatBytes } from '../../chat/state/format';
 import { PeerIcon, resolveCraftedObjectKind } from '../../ui/icons';
 import { useResourceRead } from '../../ui/resources/useResourceState';
 import { MatterObjectCard, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
+import { filterHumanTimelineEvidenceRefs } from './timelineEvidence';
 import { MatterGallery } from './MatterGallery';
 import { useMatterPictures } from './matterPictures';
 import { MatterRunDock } from './MatterRunDock';
@@ -16,8 +17,8 @@ import type { BotWorkIndex } from '../state/botWorkState';
 function stringValue(value: unknown) { return typeof value === 'string' ? value : ''; }
 function evidenceRef(item: MatterDeliverable) { return stringValue(item.sourceRef.evidenceRef); }
 
-export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onEvidence, activityRefs, loadMore, i18n }: {
-  activityRefs: readonly string[]; matter: Matter; workspaceId: string; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
+export function MatterObjects({ matter, workspaceId, reload, runs, workIndex, onRun, onEvidence, activityRefs, loadMore, i18n }: {
+  reload: () => void; activityRefs: readonly string[]; matter: Matter; workspaceId: string; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence; loadMore?: () => void; i18n: I18nRuntime;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -30,15 +31,15 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
   }
   const items = [...indexed.values()].filter(item => item.validity === 'available');
   const typedRefs = new Set(items.filter(item => item.kind !== 'evidence').map(evidenceRef).filter(Boolean));
-  const cards = items.filter(item => item.kind !== 'evidence' || !typedRefs.has(evidenceRef(item)));
-  const refs = new Set([...deliveries.flatMap(row => row.evidenceRefs ?? []), ...runs.flatMap(run => run.evidenceRefs ?? [])]);
+  const cards = items.filter(item => item.kind !== 'evidence' || (!typedRefs.has(evidenceRef(item)) && filterHumanTimelineEvidenceRefs([evidenceRef(item)]).length === 1));
+  const refs = new Set(filterHumanTimelineEvidenceRefs([...deliveries.flatMap(row => row.evidenceRefs ?? []), ...runs.flatMap(run => run.evidenceRefs ?? [])]));
   const artifacts = deliveries.flatMap(row => row.artifacts ?? []);
   const indexedRefs = new Set([...indexed.values()].map(evidenceRef));
   const legacy = [...refs].filter(ref => !indexedRefs.has(ref));
   const candidates = cards.filter(item => resolveCraftedObjectKind(item.label, item.kind) === 'screenshot');
   const fallbackRefs = [...new Set([...legacy, ...cards.filter(item => item.kind === 'evidence').map(evidenceRef)].filter(Boolean))];
   const pictures = useMatterPictures(workspaceId, matterId, matter.revision, candidates,
-    [...new Set([...fallbackRefs, ...activityRefs.filter(ref => !typedRefs.has(ref))])]);
+    filterHumanTimelineEvidenceRefs([...fallbackRefs, ...activityRefs.filter(ref => !typedRefs.has(ref))]));
   const shots = pictures.value ?? [];
   const listed = cards.filter(item => !shots.some(shot => shot.id === item.deliverableId));
   const uncited = artifacts.filter(item => !refs.has(item.ref ?? '') && !items.some(delivery =>
@@ -73,7 +74,7 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
       stringValue(source.observedState), stringValue(source.commit).slice(0, 8), (run && runSession(run, workIndex)?.title) || matter.title].filter(Boolean).join(' · ');
   }
   return <>
-    <MatterRunDock runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
+    <MatterRunDock workspaceId={workspaceId} reload={reload} runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
     {count > 0 && <section className="matter-object-section">
       <div className="matter-object-grid">
         {listed.map(item => <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}

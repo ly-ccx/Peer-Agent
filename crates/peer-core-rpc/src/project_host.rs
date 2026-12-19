@@ -6,21 +6,22 @@
 //! delegated worker episodes with live `PermissionInput` gating (`BotApprovalPermissionInput`),
 //! periodic maintenance, and graceful shutdown draining.
 
+mod activity;
 mod bot_bus;
+mod due;
 mod foreground_slice;
 mod groups;
+mod logical_input;
 pub(crate) mod presence;
 mod routines;
+mod store_wake;
+mod task_turn;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
-use crate::{
-    RpcPeer,
-    classic::{self, ModelLoader},
-    server::LocalBackgroundSpawner,
-};
+use crate::{RpcPeer, classic::ModelLoader, server::LocalBackgroundSpawner};
 use peer_project_agent::{
-    BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
-    NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
+    BotProfile, LeaseStatus, NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
+    host::CandidateReviewPermit,
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage, account_admission_code},
     is_valid_workspace_id, needs_recovery_attention, now_iso,
     supervisor::frozen_worker_selection,
@@ -31,41 +32,38 @@ use peer_runtime::{
     diagnostics::stderr_line,
     model::NativeModel,
     model_catalog::{has_role_model_config, resolve_desktop_model, resolve_role_model},
-    model_config::load_model,
+    model_config::load_model_diagnosed,
     session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::{
     ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, WorkerApproval,
 };
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 const MODEL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const MAINTENANCE_TICKS: u64 = 12; // 12 * 5s = 60s
 const DEFAULT_PERMISSION_WAIT: Duration = Duration::from_secs(300);
 const HOST_LEASE_YIELD_COOLDOWN: Duration = Duration::from_secs(20);
-const INTERACTIVE_VALIDATION_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct RpcInteractiveContentBridge {
-    peer: RpcPeer,
-    catalog_prompt: Arc<RwLock<Option<String>>>,
-}
-
+use peer_protocol::projection::{CauseCode as Cause, FailureFacts, FailureStage as Stage};
 #[derive(Debug)]
 enum RoleLoadFailure {
-    Model(String),
+    Model(FailureFacts),
     Runtime(peer_runtime::harness::RuntimeDenied),
 }
 impl RoleLoadFailure {
@@ -75,92 +73,18 @@ impl RoleLoadFailure {
             Self::Model(_) => "MODEL_UNAVAILABLE",
         }
     }
-}
-impl From<String> for RoleLoadFailure {
-    fn from(detail: String) -> Self {
-        Self::Model(detail)
+    fn at(stage: Stage, cause: Cause) -> Self {
+        Self::Model(FailureFacts::new(stage, cause))
     }
-}
-impl RpcInteractiveContentBridge {
-    async fn call_validate(
-        peer: RpcPeer,
-        params: Value,
-        cancel: CancellationToken,
-    ) -> Result<Value, InteractiveValidationError> {
-        match peer
-            .call_host_with_timeout(
-                "host.interactive.validate",
-                params,
-                INTERACTIVE_VALIDATION_RPC_TIMEOUT,
-                &cancel,
-            )
-            .await
-        {
-            Ok(val) => {
-                if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                    Ok(val["result"].clone())
-                } else {
-                    Err(InteractiveValidationError::new(
-                        val.get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("interactive_validation_failed"),
-                        val.get("path").and_then(Value::as_str).unwrap_or(""),
-                        val.get("details").and_then(Value::as_str).unwrap_or(""),
-                    ))
-                }
+    fn selection(error: peer_runtime::model_catalog::ExecSelectionError) -> Self {
+        match error.kind {
+            peer_runtime::model_catalog::ExecSelectionErrorKind::ConfigurationUnavailable => {
+                Self::at(Stage::Config, Cause::ConfigReadFailed)
             }
-            Err(rpc_err) => Err(InteractiveValidationError::new(
-                if cancel.is_cancelled() {
-                    "interactive_cancelled"
-                } else {
-                    "interactive_worker_failed"
-                },
-                "",
-                rpc_err.message,
-            )),
+            peer_runtime::model_catalog::ExecSelectionErrorKind::InvalidSelection => {
+                Self::at(Stage::Selection, Cause::BindingInvalid)
+            }
         }
-    }
-}
-
-impl InteractiveContentBridge for RpcInteractiveContentBridge {
-    fn validate_draft(
-        &self,
-        draft: Value,
-        bindings: Value,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, InteractiveValidationError>> + Send>> {
-        let peer = self.peer.clone();
-        Box::pin(Self::call_validate(
-            peer,
-            json!({
-                "operation": "validate",
-                "draft": draft,
-                "bindings": bindings,
-            }),
-            cancel,
-        ))
-    }
-
-    fn evaluate_content(
-        &self,
-        content: Value,
-        values: Value,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, InteractiveValidationError>> + Send>> {
-        let peer = self.peer.clone();
-        Box::pin(Self::call_validate(
-            peer,
-            json!({
-                "operation": "evaluate",
-                "content": content,
-                "values": values,
-            }),
-            cancel,
-        ))
-    }
-
-    fn catalog_prompt(&self) -> Option<String> {
-        self.catalog_prompt.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -295,10 +219,38 @@ impl Drop for ActiveTurnGuard<'_> {
     }
 }
 
+struct TaskTurnGuard {
+    runtime: Arc<ProjectHostRuntime>,
+    permit: Option<CandidateReviewPermit>,
+}
+impl Drop for TaskTurnGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            let workspace = permit.workspace_id().to_owned();
+            let preempted = permit.was_preempted();
+            permit.cancel_token().cancel();
+            drop(permit);
+            self.runtime.candidate_reviews_changed.notify_waiters();
+            if preempted && self.runtime.is_enabled() && self.runtime.host.holds_lease(&workspace) {
+                self.runtime.wake_workspace(&workspace);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum OrphanSignal {
+    Restore(String),
+    Changed(String, String),
+    TurnSettled(String),
+}
+
 pub struct ProjectHostRuntime {
     data_home: PathBuf,
     host: Arc<NativeProjectHost>,
+    webhook_sources: Vec<peer_runtime::credentials::WebhookSource>,
     peer: RpcPeer,
+    streams: crate::classic_streams::ClassicStreamRegistry,
     spawner: LocalBackgroundSpawner,
     model_loader: Option<ModelLoader>,
     enabled: AtomicBool,
@@ -311,19 +263,27 @@ pub struct ProjectHostRuntime {
     parked_turns: ParkedTurns,
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
+    candidate_reviews_changed: Arc<Notify>,
+    due_work: Arc<Notify>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
+    pub(crate) orphan_changes: tokio::sync::broadcast::Sender<OrphanSignal>,
     observed_leases: Mutex<HashMap<String, peer_protocol::HostLeaseRecord>>,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     wakes: Mutex<WorkspaceWakes>,
-    heartbeat_paused_inputs: Mutex<HashMap<String, Option<String>>>,
+    heartbeat_paused_inputs: Mutex<HashSet<String>>,
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
-    interactive_catalog: Arc<RwLock<Option<String>>>,
     presence: presence::Presence,
     presence_observation: Mutex<()>,
+    interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
+    attention_expiries: Mutex<HashMap<String, (String, CancellationToken)>>,
+    #[cfg(test)]
+    model_publish_notices: AtomicUsize,
+    #[cfg(test)]
+    single_tick_count: AtomicUsize,
 }
 
 impl ProjectHostRuntime {
@@ -331,20 +291,24 @@ impl ProjectHostRuntime {
         data_home: PathBuf,
         app_version: &str,
         peer: RpcPeer,
+        streams: crate::classic_streams::ClassicStreamRegistry,
         spawner: LocalBackgroundSpawner,
         model_loader: Option<ModelLoader>,
+        daemon: bool,
     ) -> Result<Self, ProjectError> {
+        let webhook_sources = daemon
+            .then(|| peer_runtime::credentials::webhook_sources(&data_home))
+            .flatten()
+            .unwrap_or_default();
         let host = Arc::new(NativeProjectHost::new_for_surface(
             &data_home,
             HostSurface::Desktop,
             app_version,
             None,
         )?);
-        let interactive_catalog = Arc::new(RwLock::new(None));
-        host.set_interactive_bridge(Some(Arc::new(RpcInteractiveContentBridge {
-            peer: peer.clone(),
-            catalog_prompt: Arc::clone(&interactive_catalog),
-        })));
+        host.set_interactive_bridge(Some(Arc::new(
+            crate::interactive_rpc::openui::NativeInteractiveContentBridge,
+        )));
         let live_approvals = Arc::new(Mutex::new(HashMap::new()));
         host.runner().set_page_changed_listener(Arc::new({
             let peer = peer.clone();
@@ -358,12 +322,15 @@ impl ProjectHostRuntime {
                 });
             }
         }));
+        let due_work = Arc::new(Notify::new());
         host.runner().set_direct_permission_factory(Arc::new({
+            let due = due_work.clone();
             let approvals = Arc::clone(&live_approvals);
             let peer = peer.clone();
             let home = data_home.clone();
             move |workspace_id| {
                 Box::new(DirectApprovalPermissionInput {
+                    due: due.clone(),
                     data_home: home.clone(),
                     workspace_id: workspace_id.to_owned(),
                     approvals: Arc::clone(&approvals),
@@ -375,6 +342,7 @@ impl ProjectHostRuntime {
             data_home,
             host,
             peer,
+            streams,
             spawner,
             model_loader,
             enabled: AtomicBool::new(false),
@@ -387,20 +355,57 @@ impl ProjectHostRuntime {
             parked_turns: ParkedTurns::default(),
             active_workers: Mutex::new(HashMap::new()),
             active_maintenance: Mutex::new(HashMap::new()),
+            candidate_reviews_changed: Arc::new(Notify::new()),
+            due_work,
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
+            orphan_changes: tokio::sync::broadcast::channel(1024).0,
             observed_leases: Mutex::new(HashMap::new()),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
             wakes: Mutex::new(WorkspaceWakes::default()),
-            heartbeat_paused_inputs: Mutex::new(HashMap::new()),
+            heartbeat_paused_inputs: Mutex::new(HashSet::new()),
             yielded_until: Mutex::new(HashMap::new()),
+            webhook_sources,
             loop_cancel: Mutex::new(None),
-            interactive_catalog,
             presence: presence::Presence::new(),
             presence_observation: Mutex::new(()),
+            interaction_models: Mutex::new(None),
+            attention_expiries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            model_publish_notices: AtomicUsize::new(0),
+            #[cfg(test)]
+            single_tick_count: AtomicUsize::new(0),
         })
+    }
+
+    /// One lightweight conversation refresh after a durable index publish.
+    /// The callback runs on the index thread and must not read the model.
+    pub(crate) fn watch_published_interaction_models(self: &Arc<Self>) {
+        let runtime = Arc::downgrade(self);
+        let subscription =
+            peer_store::subscribe_interaction_model_published(move |workspace, _version| {
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                if runtime.host.profiles().read(workspace).is_none() {
+                    return;
+                }
+                #[cfg(test)]
+                runtime
+                    .model_publish_notices
+                    .fetch_add(1, Ordering::Relaxed);
+                runtime.emit_conversation_changed(workspace, None);
+            });
+        *self
+            .interaction_models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(subscription);
+    }
+
+    pub(crate) fn watch_memory_policy_files(self: &Arc<Self>, shutdown: CancellationToken) {
+        store_wake::spawn_memory_policy_watcher(Arc::clone(self), shutdown);
     }
 
     pub(crate) fn is_yield_cooled_down(&self, workspace_id: &str) -> bool {
@@ -550,6 +555,14 @@ impl ProjectHostRuntime {
         let Ok(current) = self.host.active_lease(workspace_id) else {
             return;
         };
+        self.observe_lease_record(workspace_id, current);
+    }
+
+    fn observe_lease_record(
+        &self,
+        workspace_id: &str,
+        current: Option<peer_protocol::HostLeaseRecord>,
+    ) {
         let mut observed = self
             .observed_leases
             .lock()
@@ -571,6 +584,11 @@ impl ProjectHostRuntime {
         }
         drop(observed);
         if changed {
+            // Readiness belongs to one writer generation. Reacquisition must
+            // replay the wait outboxes even if the old owner was ready.
+            if let Ok(mut status) = self.recovery_status.lock() {
+                status.remove(workspace_id);
+            }
             self.emit_changed(vec![workspace_id.to_owned()]);
         }
         if let Some(owner) = current.filter(|owner| owner.host_id != self.host.host_id()) {
@@ -594,7 +612,17 @@ impl ProjectHostRuntime {
 
     pub fn set_recovery_ready(&self, workspace_id: &str) {
         if let Ok(mut g) = self.recovery_status.lock() {
-            g.insert(workspace_id.to_owned(), json!({ "status": "ready" }));
+            let previous = g.insert(workspace_id.to_owned(), json!({ "status": "ready" }));
+            if previous.is_none_or(|v| v["status"] != "ready") {
+                peer_project_agent::orchestration::services::event_waits::recovery::ready(
+                    self.host.data_home(),
+                    workspace_id,
+                );
+                let _ = self
+                    .orphan_changes
+                    .send(OrphanSignal::Restore(workspace_id.to_owned()));
+                self.due_work.notify_one();
+            }
         }
     }
 
@@ -623,11 +651,117 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_changed(&self, workspace_ids: Vec<String>) {
+        self.due_work.notify_one();
         self.emit_workspace_changes(workspace_ids, false);
     }
 
     pub fn emit_memory_policy_changed(&self, workspace_ids: Vec<String>) {
         self.emit_workspace_changes(workspace_ids, true);
+    }
+
+    pub(crate) fn read_recovery_status(&self, workspace_id: &str) -> Option<Value> {
+        self.recovery_status
+            .lock()
+            .ok()
+            .and_then(|g| g.get(workspace_id).cloned())
+    }
+
+    /// Schedule a lightweight push notification when a workspace's attention item
+    /// expires (replaces Electron `project-agent/attention-expiry.mjs`).
+    pub(crate) fn observe_attention_expiry(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        expires_at: Option<&str>,
+    ) {
+        if workspace_id.is_empty() {
+            return;
+        }
+        let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
+        let mut emit_now = false;
+        let next_cancel = {
+            let mut map = self
+                .attention_expiries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((prev_exp, _)) = map.get(workspace_id)
+                && expires_at == Some(prev_exp.as_str())
+            {
+                return;
+            }
+            if let Some((prev_exp, prev_tok)) = map.remove(workspace_id) {
+                prev_tok.cancel();
+                if peer_project_agent::parse_iso_ms(&prev_exp).is_some_and(|at| at <= now_ms) {
+                    emit_now = true;
+                }
+            }
+            if let Some(exp) = expires_at
+                && let Some(at_ms) = peer_project_agent::parse_iso_ms(exp)
+                && at_ms > now_ms
+            {
+                let delay_ms = (at_ms - now_ms).min(i32::MAX as i64) as u64;
+                let tok = self.peer.shutdown_child_token();
+                map.insert(workspace_id.to_owned(), (exp.to_owned(), tok.clone()));
+                Some((exp.to_owned(), delay_ms, tok))
+            } else {
+                None
+            }
+        };
+        if emit_now {
+            self.emit_changed(vec![workspace_id.to_owned()]);
+            self.emit_conversation_changed(workspace_id, None);
+        }
+        if let Some((expected_exp, delay_ms, tok)) = next_cancel {
+            let weak = Arc::downgrade(self);
+            let ws = workspace_id.to_owned();
+            self.spawner.spawn_send(async move {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let still_current = {
+                    let mut map = rt
+                        .attention_expiries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if map.get(&ws).is_some_and(|(cur, _)| cur == &expected_exp) {
+                        map.remove(&ws);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_current {
+                    let cur_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
+                    let target_ms = peer_project_agent::parse_iso_ms(&expected_exp).unwrap_or(0);
+                    if cur_ms < target_ms {
+                        rt.observe_attention_expiry(&ws, Some(&expected_exp));
+                    } else {
+                        rt.emit_changed(vec![ws.clone()]);
+                        rt.emit_conversation_changed(&ws, None);
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn retain_attention_expiries(&self, active_workspace_ids: &[String]) {
+        let keep: HashSet<&str> = active_workspace_ids.iter().map(String::as_str).collect();
+        let mut map = self
+            .attention_expiries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|ws, (_, tok)| {
+            if keep.contains(ws.as_str()) {
+                true
+            } else {
+                tok.cancel();
+                false
+            }
+        });
     }
 
     fn emit_workspace_changes(&self, workspace_ids: Vec<String>, memory_policy_changed: bool) {
@@ -644,7 +778,63 @@ impl ProjectHostRuntime {
         });
     }
 
+    pub(crate) fn wake_after_answered_gate(&self, workspace_id: &str, gate_id: &str) {
+        if gate_id.is_empty() {
+            return;
+        }
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home) else {
+            return;
+        };
+        let Ok(Some(target)) = k.read_answered_gate_wake_target(workspace_id, gate_id) else {
+            return;
+        };
+        drop(k);
+        let _ = self
+            .host
+            .wake_main_bot_for_gate(workspace_id, &target, false);
+    }
+
+    pub(crate) fn wake_after_answered_decision(&self, workspace_id: &str, receipt: &Value) {
+        let Some(matter_id) = receipt["matterId"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(receipt_id) = receipt["answerReceiptId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let request_id = receipt["activity"]["payload"]["requestId"]
+            .as_str()
+            .unwrap_or("decision");
+        let summary = receipt["activity"]["body"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Owner responded to decision.");
+        let _ = self.host.wake_main_bot_for_decision(
+            workspace_id,
+            matter_id,
+            request_id,
+            receipt_id,
+            summary,
+        );
+    }
+
+    pub(crate) fn finalization_claimed(self: &Arc<Self>, workspace: &str, receipt: &Value) {
+        self.emit_matter_changed(
+            workspace,
+            receipt["matterId"].as_str().unwrap_or_default(),
+            receipt["revision"].as_u64().unwrap_or_default(),
+        );
+        self.emit_changed(vec![workspace.to_owned()]);
+        self.resume_workspace(workspace);
+    }
+
     pub fn emit_matter_changed(&self, workspace: &str, matter: &str, revision: u64) {
+        let _ = self.orphan_changes.send(OrphanSignal::Changed(
+            workspace.to_owned(),
+            matter.to_owned(),
+        ));
         let peer = self.peer.clone();
         let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
         self.spawner.spawn_send(async move {
@@ -716,14 +906,6 @@ impl ProjectHostRuntime {
         }
         if let Some(ir_enabled) = params.get("interactiveResults").and_then(Value::as_bool) {
             self.host.set_interactive_enabled_override(Some(ir_enabled));
-        }
-        if let Some(ir_ctx) = params
-            .get("interactiveContext")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            && let Ok(mut guard) = self.interactive_catalog.write()
-        {
-            *guard = Some(ir_ctx.to_owned());
         }
 
         if let Some(workspaces) = params.get("workspaces").and_then(Value::as_array) {
@@ -868,14 +1050,31 @@ impl ProjectHostRuntime {
         })
     }
 
-    fn start_loops(self: &Arc<Self>, cancel: CancellationToken) {
-        // Activity forwarder channel -> `project.bot.activity`
-        let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(ProjectAgentActivity, String)>();
-        self.host.runner().set_activity_listener(Some(Arc::new(
-            move |activity: ProjectAgentActivity, status: String| {
-                let _ = act_tx.send((activity, status));
+    fn install_matter_listener(self: &Arc<Self>) {
+        let rt_matter = Arc::downgrade(self);
+        self.host.set_matter_changed_listener(Some(Arc::new(
+            move |workspace, matter, revision| {
+                if let Some(runtime) = rt_matter.upgrade() {
+                    runtime.emit_matter_changed(workspace, matter, revision);
+                    runtime.emit_changed(vec![workspace.to_owned()]);
+                    runtime.due_work.notify_one();
+                    runtime.emit_conversation_changed(workspace, None);
+                }
             },
         )));
+    }
+
+    fn start_loops(self: &Arc<Self>, cancel: CancellationToken) {
+        crate::control::start_domains(self, &cancel);
+        let (forwarder, rx) = activity::Forwarder::new();
+        let producer = forwarder.clone();
+        self.host
+            .runner()
+            .set_activity_listener(Some(Arc::new(move |activity, status| {
+                producer.submit(activity, status)
+            })));
+        self.spawner
+            .spawn_send(forwarder.run(rx, self.peer.clone(), cancel.clone()));
         let rt_consumed = Arc::downgrade(self);
         self.host.set_inputs_consumed_listener(Some(Arc::new(
             move |workspace_id: &str, conv_id: &str, _count: usize| {
@@ -885,34 +1084,8 @@ impl ProjectHostRuntime {
                 }
             },
         )));
-        let rt_matter = Arc::downgrade(self);
-        self.host.set_matter_changed_listener(Some(Arc::new(
-            move |workspace, matter, revision| {
-                if let Some(runtime) = rt_matter.upgrade() {
-                    runtime.emit_matter_changed(workspace, matter, revision);
-                    runtime.emit_conversation_changed(workspace, Some(matter));
-                }
-            },
-        )));
-        let peer_act = self.peer.clone();
-        let cancel_act = cancel.clone();
-        self.spawner.spawn_send(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_act.cancelled() => break,
-                    msg = act_rx.recv() => {
-                        let Some((act, status)) = msg else { break; };
-                        let _ = peer_act.notify("project.bot.activity", json!({
-                            "workspaceId": act.workspace_id,
-                            "activity": act,
-                            "status": status,
-                        })).await;
-                    }
-                }
-            }
-        });
-
+        self.install_matter_listener();
+        self.start_due_work(cancel.clone());
         // Heartbeat / yield monitor + periodic maintenance loop
         let rt_hb = Arc::clone(self);
         let cancel_hb = cancel;
@@ -927,6 +1100,7 @@ impl ProjectHostRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 let mut tick_count: u64 = 0;
+                let mut heartbeat = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -936,9 +1110,9 @@ impl ProjectHostRuntime {
                                 break;
                             }
                             tick_count += 1;
-                            rt_hb.heartbeat_and_check_takeovers().await;
+                            rt_hb.heartbeat_pass(&mut heartbeat).await;
                             if tick_count.is_multiple_of(MAINTENANCE_TICKS) {
-                                rt_hb.run_maintenance_pass(&cancel_hb);
+                                rt_hb.run_maintenance_pass(&cancel_hb, &now_iso(), heartbeat.as_mut());
                             }
                         }
                     }
@@ -963,6 +1137,8 @@ impl ProjectHostRuntime {
                 .unwrap_or_else(|| self.peer.shutdown_child_token());
             if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 changed_ws.push(ws_id.clone());
+                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                self.due_work.notify_one();
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace(&ws_id);
                 }
@@ -991,6 +1167,18 @@ impl ProjectHostRuntime {
         };
         if !acquired {
             return false;
+        }
+        if !self.webhook_sources.is_empty() {
+            let token = self.loop_cancel.lock().ok().and_then(|slot| slot.clone());
+            if let Some(token) = token {
+                peer_project_agent::orchestration::services::event_waits::webhook::activate(
+                    &self.host,
+                    &self.webhook_sources,
+                    workspace_id,
+                    &token,
+                )
+                .await;
+            }
         }
         self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Lease]);
         if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(workspace_id) {
@@ -1026,7 +1214,15 @@ impl ProjectHostRuntime {
         true
     }
 
+    #[cfg(test)]
     async fn heartbeat_and_check_takeovers(self: &Arc<Self>) {
+        self.heartbeat_pass(&mut None).await;
+    }
+
+    async fn heartbeat_pass(
+        self: &Arc<Self>,
+        heartbeat: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) {
         let profiles = self.active_profiles();
         let cancel = self
             .loop_cancel
@@ -1034,19 +1230,65 @@ impl ProjectHostRuntime {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.peer.shutdown_child_token());
+        let mut candidates = Vec::new();
+        for profile in &profiles {
+            if !self.is_enabled() || cancel.is_cancelled() {
+                return;
+            }
+            let ws = &profile.workspace_id;
+            if self.host.holds_lease(ws)
+                && !self.host.takeover_requested(ws)
+                && !self
+                    .wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending
+                    .contains(ws)
+            {
+                candidates.push(profile);
+            }
+        }
+        let renewed = self.host.heartbeat_idle_batch(&candidates, heartbeat);
+        // Use the on-disk record just verified by the lease owner.
+        // Re-read the file only for scopes falling back to normal recovery.
+        for profile in &profiles {
+            let ws = &profile.workspace_id;
+            if let Some(record) = renewed.get(ws) {
+                self.observe_lease_record(ws, Some(record.clone()));
+                self.clear_delivery_blocker(ws, &[InputDeliveryStage::Queue]);
+            } else {
+                self.observe_delivery_lease(ws);
+            }
+        }
         for profile in profiles {
             if !self.is_enabled() || cancel.is_cancelled() {
                 break;
             }
             let ws_id = profile.workspace_id;
-            self.observe_delivery_lease(&ws_id);
+            if renewed.contains_key(&ws_id) {
+                continue;
+            }
             if self.host.holds_lease(&ws_id) {
+                // Never pin an idle connection across active recovery or replay.
+                // Last-close checkpointing must remain available to live writers.
+                *heartbeat = None;
                 if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(&ws_id) {
                     self.block_delivery(&ws_id, InputDeliveryStage::Queue, code);
                 } else {
                     self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
                 }
                 if self.host.takeover_requested(&ws_id) {
+                    use peer_store::matter::v10::{Fence, MatterKernelV10};
+                    if let Ok(mut k) = MatterKernelV10::open_live(&self.data_home)
+                        && let Ok(Some(writer)) = k.workspace_writer_state(&ws_id)
+                    {
+                        let _ = k.yield_approvals(Fence {
+                            workspace: &ws_id,
+                            owner: self.host.host_id(),
+                            generation: writer.generation,
+                            now: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
                     self.quiesce_workspace(&ws_id).await;
                     let _ = self.host.release_lease(&ws_id);
                     let _ = std::fs::remove_file(
@@ -1061,6 +1303,12 @@ impl ProjectHostRuntime {
                 }
                 match self.host.ensure_lease(&ws_id) {
                     Ok(LeaseStatus::Acquired { .. }) => {
+                        // Renewal shares the local reactor with review turns. A full
+                        // Matter pump synchronously verifies every Git worktree and
+                        // can outlast the heartbeat itself. Worker completion, lease
+                        // recovery, foreground ticks and maintenance already pump.
+                        // Only admit due work from the durable queue here.
+                        self.due_work.notify_one();
                         if self.has_pending_wake(&ws_id) {
                             self.wake_workspace_from_heartbeat(&ws_id);
                         }
@@ -1076,6 +1324,8 @@ impl ProjectHostRuntime {
                 }
             } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 self.emit_changed(vec![ws_id.clone()]);
+                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                self.due_work.notify_one();
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace_from_heartbeat(&ws_id);
                 }
@@ -1083,7 +1333,12 @@ impl ProjectHostRuntime {
         }
     }
 
-    fn run_maintenance_pass(self: &Arc<Self>, cancel: &CancellationToken) {
+    fn run_maintenance_pass(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        at: &str,
+        mut heartbeat: Option<&mut peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) {
         let owned = self.host.owned_workspaces();
         for ws_id in owned {
             if !self.is_enabled() || cancel.is_cancelled() {
@@ -1099,6 +1354,21 @@ impl ProjectHostRuntime {
             let Ok(guard) = lock.try_lock() else {
                 continue;
             };
+            drop(guard);
+            let need = self
+                .host
+                .maintenance_preflight(&ws_id, at, heartbeat.as_deref_mut());
+            if !need.needs_run
+                || !self.is_enabled()
+                || !self.is_workspace_ready(&ws_id)
+                || cancel.is_cancelled()
+                || !self.host.holds_lease(&ws_id)
+                || self.host.takeover_requested(&ws_id)
+            {
+                continue;
+            }
+            let Ok(guard) = lock.try_lock() else { continue };
+            let at = at.to_owned();
             let maint_cancel = cancel.child_token();
             {
                 let mut active = self
@@ -1117,7 +1387,7 @@ impl ProjectHostRuntime {
             if !self.spawner.spawn_isolated_local(
                 &format!("peer-maint-{ws_id}"),
                 move || async move {
-                    let model_opt = if rt.host().memory_policy(&ws).allows_curation() {
+                    let model_opt = if need.needs_model {
                         rt.load_model_for_role(&ws, "memory_curator", &maint_cancel)
                             .await
                             .ok()
@@ -1125,7 +1395,6 @@ impl ProjectHostRuntime {
                     } else {
                         None
                     };
-                    let at = now_iso();
                     if !maint_cancel.is_cancelled()
                         && rt.host.holds_lease(&ws)
                         && let Ok(report) = rt
@@ -1136,6 +1405,7 @@ impl ProjectHostRuntime {
                         if report.flushed_digest
                             || report.recovered_verifications > 0
                             || report.settled_deliveries > 0
+                            || report.reclaimed_worktrees > 0
                         {
                             rt.emit_conversation_changed(&ws, None);
                             rt.emit_changed(vec![ws.clone()]);
@@ -1163,21 +1433,19 @@ impl ProjectHostRuntime {
             return;
         }
         self.host.preempt_active_wake(workspace_id);
+        self.host
+            .preempt_candidate_reviews_for_pending_inputs(workspace_id);
         self.wake_workspace(workspace_id);
     }
 
-    fn is_paused_after_failure(&self, workspace_id: &str) -> bool {
+    pub(crate) fn is_paused_after_failure(&self, workspace_id: &str) -> bool {
         if let Ok(paused) = self.heartbeat_paused_inputs.lock()
-            && let Some(paused_cursor) = paused.get(workspace_id)
+            && paused.contains(workspace_id)
         {
-            let has_new_unread = self.host.inputs().pending_probe(workspace_id);
-            let has_new_unread =
-                matches!(has_new_unread, PendingProbe::Pending { unread: 1.., .. })
-                    || self
-                        .host
-                        .inputs()
-                        .read_cursor(workspace_id)
-                        .is_ok_and(|cursor| &cursor != paused_cursor);
+            let has_new_unread = matches!(
+                self.host.inputs().pending_probe(workspace_id),
+                PendingProbe::Pending { unread: 1.., .. }
+            );
             let has_queued_sessions = self
                 .host
                 .supervisor()
@@ -1186,7 +1454,11 @@ impl ProjectHostRuntime {
                 .any(|s| s.status == "queued");
             let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
             let wake_trial_due = self.host.any_failure_trial_due(workspace_id, now_ms);
-            return !has_new_unread && !has_queued_sessions && !wake_trial_due;
+            let has_pending_wakes = self.host.has_pending_wake_work(workspace_id);
+            return !has_new_unread
+                && !has_queued_sessions
+                && !wake_trial_due
+                && !has_pending_wakes;
         }
         false
     }
@@ -1214,14 +1486,36 @@ impl ProjectHostRuntime {
         {
             return true;
         }
-        self.host.has_pending_work(workspace_id)
+        self.host.has_pending_foreground_work(workspace_id)
     }
 
     pub fn resume_workspace(self: &Arc<Self>, workspace_id: &str) {
         if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
             paused.remove(workspace_id);
         }
+        let _ = self
+            .orphan_changes
+            .send(OrphanSignal::Restore(workspace_id.to_owned()));
         self.wake_workspace(workspace_id);
+    }
+
+    /// Clear runtime-scoped holds, failure pauses, and model delivery blockers after
+    /// the user switches the conversation's runtime or model.
+    pub fn on_conversation_runtime_changed(self: &Arc<Self>, workspace_id: &str) {
+        self.host.clear_workspace_failure_holds(workspace_id);
+        self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Model]);
+        if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
+            paused.remove(workspace_id);
+        }
+        let _ = self
+            .orphan_changes
+            .send(OrphanSignal::Restore(workspace_id.to_owned()));
+        if self.is_enabled()
+            && (self.host.has_pending_work(workspace_id)
+                || self.host.has_pending_wake_work(workspace_id))
+        {
+            self.wake_workspace(workspace_id);
+        }
     }
 
     pub fn wake_workspace(self: &Arc<Self>, workspace_id: &str) {
@@ -1230,6 +1524,8 @@ impl ProjectHostRuntime {
         }
         if self.host.inputs().has_pending(workspace_id) {
             self.host.preempt_active_wake(workspace_id);
+            self.host
+                .preempt_candidate_reviews_for_pending_inputs(workspace_id);
         }
         let Some(wake) = self.claim_wake(workspace_id) else {
             return;
@@ -1283,17 +1579,40 @@ impl ProjectHostRuntime {
         loop_cancel: &CancellationToken,
         wake_generation: Option<u64>,
     ) {
+        #[cfg(test)]
+        self.single_tick_count.fetch_add(1, Ordering::SeqCst);
+        if !loop_cancel.is_cancelled() && self.is_enabled() && self.is_workspace_ready(workspace_id)
+        {
+            self.due_work.notify_one();
+        }
+        let should_dispatch_reviews = self
+            .run_single_tick_locked(workspace_id, loop_cancel, wake_generation)
+            .await;
+        if should_dispatch_reviews && !loop_cancel.is_cancelled() && self.is_enabled() {
+            self.due_work.notify_one();
+        }
+    }
+
+    async fn run_single_tick_locked(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        loop_cancel: &CancellationToken,
+        wake_generation: Option<u64>,
+    ) -> bool {
         let Some(profile) = self
             .host
             .profiles()
             .read(workspace_id)
             .filter(BotProfile::is_active)
         else {
-            return;
+            return false;
         };
-        let conv_id = profile.agent_conversation_id;
+        let Ok(logical) = self.host.logical_main(&profile) else {
+            return false;
+        };
+        let conv_id = Some(logical);
         if loop_cancel.is_cancelled() || !self.is_enabled() {
-            return;
+            return false;
         }
 
         let lock = self.workspace_lock(workspace_id);
@@ -1309,25 +1628,49 @@ impl ProjectHostRuntime {
         ));
 
         if !self.is_enabled() || loop_cancel.is_cancelled() {
-            return;
+            return false;
         }
-        // A wake queued while the current turn was running can outlive its failure.
-        if self.is_paused_after_failure(workspace_id) {
-            if let Some(parent) = conv_id.as_deref()
-                && self
-                    .host
-                    .settle_held_coordination(workspace_id, parent)
-                    .unwrap_or(false)
-            {
-                self.emit_changed(vec![workspace_id.to_owned()]);
+        // Prepare durable question targets before idle admission and settle wakes
+        // that outlived a failed turn, even on a cold start with no inbox input.
+        if let Some(parent) = conv_id.as_deref()
+            && {
+                let host = self.host.clone();
+                let ws = workspace_id.to_owned();
+                let parent = parent.to_owned();
+                let cancel = loop_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    !cancel.is_cancelled()
+                        && host
+                            .settle_held_coordination(&ws, &parent)
+                            .unwrap_or_else(|error| {
+                                stderr_line(format_args!(
+                                    "coordination wake preparation: {}",
+                                    error.code
+                                ));
+                                false
+                            })
+                })
+                .await
+                .unwrap_or(false)
             }
-            return;
+        {
+            self.emit_changed(vec![workspace_id.to_owned()]);
+        }
+        if self.is_paused_after_failure(workspace_id) {
+            return false;
         }
         if !self.ensure_workspace_ready(workspace_id, loop_cancel).await {
             self.emit_changed(vec![workspace_id.to_owned()]);
-            return;
+            return false;
         }
-        if !self.host.has_pending_work(workspace_id)
+        // Reconcile durable Matter receipts before provider admission. A
+        // recovered reply can produce its card even with no model available.
+        // Candidate review wakes are dispatched off `workspace_lock` once this
+        // locked foreground tick returns.
+        self.host
+            .settle_worker_matter_async(workspace_id, loop_cancel)
+            .await;
+        if !self.host.has_pending_foreground_work(workspace_id)
             && !self
                 .host
                 .supervisor()
@@ -1335,33 +1678,8 @@ impl ProjectHostRuntime {
                 .iter()
                 .any(|s| s.status == "queued")
         {
-            return;
+            return true;
         }
-
-        let mut prepared = match self.host.prepare_input_delivery(workspace_id) {
-            Ok(delivery) => {
-                self.clear_delivery_blocker(
-                    workspace_id,
-                    &[InputDeliveryStage::Consume, InputDeliveryStage::Commit],
-                );
-                Some(delivery)
-            }
-            Err(error) => {
-                let stage = match error.code {
-                    "INPUT_COMMIT_FAILED"
-                    | "BACKGROUND_HISTORY_CORRUPT"
-                    | "BACKGROUND_HISTORY_LIMIT"
-                    | "BACKGROUND_VERSION_CHANGED" => InputDeliveryStage::Commit,
-                    "CORRUPT_INPUT_CURSOR"
-                    | "CORRUPT_INPUT_QUEUE"
-                    | "INVALID_QUEUED_INPUT"
-                    | "INPUT_QUEUE_LIMIT" => InputDeliveryStage::Queue,
-                    _ => InputDeliveryStage::Consume,
-                };
-                self.block_delivery(workspace_id, stage, error.code);
-                return;
-            }
-        };
 
         let turn_cancel = loop_cancel.child_token();
         if let Ok(mut turns) = self.active_turns.lock() {
@@ -1383,10 +1701,10 @@ impl ProjectHostRuntime {
         self.presence.invalidate([workspace_id.to_owned()]);
         let model_result = tokio::select! {
             biased;
-            _ = turn_cancel.cancelled() => return,
+            _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
             result = tokio::time::timeout(
                 MODEL_PREPARATION_TIMEOUT,
-                self.prepare_direct_model(workspace_id,conv_id.as_deref(),prepared.as_ref(),&turn_cancel),
+                self.prepare_direct_model(workspace_id,conv_id.as_deref(),&turn_cancel),
             ) => result,
         };
         let bot_model = match model_result {
@@ -1396,31 +1714,20 @@ impl ProjectHostRuntime {
             }
             result => {
                 turn_cancel.cancel();
-                if prepared
-                    .as_ref()
-                    .is_some_and(|delivery| delivery.has_pending_execution())
+                let code = match &result {
+                    Err(_) => "MODEL_PREPARATION_TIMEOUT",
+                    Ok(Err(e)) => e.code(),
+                    Ok(Ok(_)) => unreachable!(),
+                };
                 {
-                    let denied = match &result {
-                        Ok(Err(RoleLoadFailure::Runtime(denied))) => Some(denied),
-                        _ => None,
-                    };
-                    let code = if result.is_err() {
-                        "MODEL_PREPARATION_TIMEOUT"
-                    } else {
-                        denied.map_or("MODEL_UNAVAILABLE", |d| d.code)
-                    };
-                    stderr_line(format_args!(
-                        "project-host tick failed for {workspace_id}: {code}"
-                    ));
-                    self.block_delivery(workspace_id, InputDeliveryStage::Model, code);
-                    self.pause_after_failure(workspace_id);
-                    if self
-                        .host
-                        .record_host_input_failure_with_runtime(workspace_id, code, denied)
-                        .unwrap_or(false)
-                    {
-                        self.emit_conversation_changed(workspace_id, conv_id.as_deref());
+                    if let Err(error) = self.host.defer_coordination_after_model_failure(
+                        workspace_id,
+                        conv_id.as_deref(),
+                        code,
+                    ) {
+                        stderr_line(format_args!("coordination wake failure: {}", error.code));
                     }
+                    self.emit_changed(vec![workspace_id.to_owned()]);
                 }
                 if let Ok(promoted) = self
                     .host
@@ -1433,30 +1740,33 @@ impl ProjectHostRuntime {
                     }
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 }
-                return;
+                return true;
             }
         };
 
         let (worker_sel, verifier_model) = if let Some(bot_model) = bot_model.as_ref() {
             tokio::select! {
                 biased;
-                _ = turn_cancel.cancelled() => return,
+                _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
                 result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
                     let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
                     let profile = self.host.profiles().read(workspace_id);
                     let verifier = if has_role_model_config(
                         &self.data_home, "verifier", profile.as_ref().and_then(|p| p.model_policy.as_ref()),
                     ) {
-                        self.load_model_for_role(workspace_id, "verifier", &turn_cancel).await.ok().map(|(model, _)| model)
-                    } else { None };
+                        self.verifier_model(workspace_id,&turn_cancel).await
+                    } else { Some(bot_model.clone()) };
                     (worker, verifier)
                 }) => match result {
-                    Ok((worker, verifier)) => (worker, Some(verifier.unwrap_or_else(|| bot_model.clone()))),
+                    Ok(pair) => pair,
                     Err(_) => {
                         turn_cancel.cancel();
                         self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
+                        {
+                            let _ = self.host.defer_coordination_after_model_failure(workspace_id,conv_id.as_deref(),"MODEL_PREPARATION_TIMEOUT");
+                        }
                         self.pause_after_failure(workspace_id);
-                        return;
+                        return true;
                     }
                 },
             }
@@ -1471,12 +1781,11 @@ impl ProjectHostRuntime {
             let tick_res = FOREGROUND_SLICE
                 .scope(
                     Arc::clone(&slice),
-                    Box::pin(self.host.tick_foreground_after_delivery(
+                    Box::pin(self.host.tick_retained_domains(
                         workspace_id,
                         (bot_model.as_ref(), verifier_model.as_ref()),
                         worker_sel.clone(),
                         &turn_cancel,
-                        prepared.take(),
                     )),
                 )
                 .await;
@@ -1511,12 +1820,12 @@ impl ProjectHostRuntime {
                 break;
             }
         }
+        true
     }
 
     fn pause_after_failure(&self, workspace_id: &str) {
-        let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
         if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-            paused.insert(workspace_id.to_owned(), cursor);
+            paused.insert(workspace_id.to_owned());
         }
     }
 
@@ -1550,10 +1859,9 @@ impl ProjectHostRuntime {
                         InputDeliveryStage::Commit,
                         "INPUT_COMMIT_FAILED",
                     );
-                } else if ended_in_failure
-                    && !held
-                    && report.bot_turns_run > 0
-                    && self.host.inputs().has_pending(workspace_id)
+                } else if peer_project_agent::input_delivery::should_stack_execution_failure_banner(
+                    &report,
+                ) && self.host.inputs().has_pending(workspace_id)
                 {
                     self.block_delivery(
                         workspace_id,
@@ -1567,19 +1875,14 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
-                let matter_wake_pending = report
-                    .last_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.has_pending_matter_wake());
                 if ended_in_failure
+                    && self.host.inputs().has_pending(workspace_id)
                     && !held
                     && !delivery_retry_scheduled
-                    && !matter_wake_pending
                     && !report.continue_user_inputs
                 {
-                    let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-                        paused.insert(workspace_id.to_owned(), cursor);
+                        paused.insert(workspace_id.to_owned());
                     }
                 } else if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                     paused.remove(workspace_id);
@@ -1604,6 +1907,9 @@ impl ProjectHostRuntime {
                     || report.wake_turns_run > 0
                     || !report.promoted_session_ids.is_empty()
                 {
+                    let _ = self
+                        .orphan_changes
+                        .send(OrphanSignal::TurnSettled(workspace_id.to_owned()));
                     self.emit_conversation_changed(workspace_id, conv_id);
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 } else if inbox_advanced {
@@ -1613,6 +1919,14 @@ impl ProjectHostRuntime {
             }
             Err(err) => {
                 if self.host.holds_lease(workspace_id) {
+                    if !turn_cancel.is_cancelled()
+                        && let Ok(promoted) =
+                            self.host.supervisor().promote_queued(workspace_id, true)
+                    {
+                        for sid in promoted.start {
+                            self.spawn_worker_session(workspace_id, &sid);
+                        }
+                    }
                     for session in self
                         .host
                         .supervisor()
@@ -1628,34 +1942,30 @@ impl ProjectHostRuntime {
                     self.emit_changed(vec![workspace_id.to_owned()]);
                     return;
                 }
-                if !turn_cancel.is_cancelled()
-                    && !matches!(
-                        err.code,
-                        "LEASE_REQUIRED" | "LEASE_HELD_BY_OTHER" | "BOT_NOT_BOUND"
-                    )
-                    && self.host.inputs().has_pending(workspace_id)
-                {
-                    let stage = if err.code == "INPUT_COMMIT_FAILED" {
-                        InputDeliveryStage::Commit
-                    } else {
-                        InputDeliveryStage::Execution
-                    };
-                    self.block_delivery(workspace_id, stage, err.code);
-                    self.pause_after_failure(workspace_id);
-                    if self
-                        .host
-                        .record_host_input_failure(workspace_id, err.code)
-                        .unwrap_or(false)
-                    {
-                        self.emit_conversation_changed(workspace_id, conv_id);
-                    }
-                }
                 self.emit_changed(vec![workspace_id.to_owned()]);
                 stderr_line(format_args!(
                     "project-host tick failed for {workspace_id}: {}",
                     err.code
                 ));
             }
+        }
+    }
+
+    pub(crate) fn promote_and_spawn_queued_workers(self: &Arc<Self>, workspace_id: &str) {
+        if !self.is_enabled() || !self.host.holds_lease(workspace_id) {
+            return;
+        }
+        if let Ok(promoted) = self.host.supervisor().promote_queued(workspace_id, true) {
+            for sid in promoted.start {
+                self.spawn_worker_session(workspace_id, &sid);
+            }
+        }
+        for session in self
+            .host
+            .supervisor()
+            .pending_external_worker_launches(workspace_id)
+        {
+            self.spawn_worker_session(workspace_id, &session);
         }
     }
 
@@ -1695,14 +2005,50 @@ impl ProjectHostRuntime {
                 let worker_ws = ws.clone();
                 let worker_sid = sid.clone();
                 let worker_cancel = cancel.clone();
-                let joined = tokio::task::spawn_local(async move {
-                    worker
-                        .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
-                        .await;
-                })
+                let expected = rt.host.supervisor().find_plan_by_session(&ws, &sid);
+                let lease = rt.host.lease_epoch(&ws);
+                let live = peer_project_agent::session_projection::WorkerPhase::new(
+                    &ws,
+                    &sid,
+                    expected.as_ref().unwrap_or(&Value::Null),
+                );
+                let notify = Arc::clone(&rt);
+                let target = ws.clone();
+                let joined = tokio::task::spawn_local(peer_runtime::model::REQUEST_PHASE.scope(
+                    Box::new(move |phase| {
+                        live.publish(phase);
+                        notify.emit_changed(vec![target.clone()]);
+                    }),
+                    async move {
+                        worker
+                            .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
+                            .await;
+                    },
+                ))
                 .await;
+                if joined.is_ok() && !cancel.is_cancelled() {
+                    rt.host.settle_worker_matter_async(&ws, &cancel).await;
+                    rt.due_work.notify_one();
+                }
                 if let Err(error) = joined {
                     stderr_line(format_args!("project worker task {sid} exited: {error}"));
+                    if let Some(plan) = expected
+                        && plan["delegationOrigin"]["executionGeneration"].is_string()
+                    {
+                        match rt.host.supervisor().fail_worker_episode(
+                            &plan,
+                            &peer_project_agent::ProjectError::code("worker_runtime_aborted"),
+                            lease
+                                .as_deref()
+                                .is_some_and(|l| rt.host.holds_lease_generation(&ws, l)),
+                        ) {
+                            Ok(true) => rt.host.settle_worker_matter_async(&ws, &cancel).await,
+                            Ok(false) => {}
+                            Err(err) => {
+                                stderr_line(format_args!("worker settlement {sid}: {}", err.code))
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);
@@ -1724,6 +2070,8 @@ impl ProjectHostRuntime {
         workspace_id: &str,
         session_id: &str,
         focus: Option<&str>,
+        operation: Option<&str>,
+        version: Option<i64>,
     ) -> Result<Value, peer_project_agent::ProjectError> {
         let notify = VerificationNotification {
             runtime: Arc::clone(self),
@@ -1743,6 +2091,12 @@ impl ProjectHostRuntime {
         else {
             return Err(peer_project_agent::ProjectError::code("NOT_FOUND"));
         };
+        let operation = operation.map(str::to_owned);
+        if plan["delegationOrigin"]["matterId"].is_string()
+            && (operation.is_none() || version.is_none())
+        {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let cancel = self
             .loop_cancel
             .lock()
@@ -1752,27 +2106,20 @@ impl ProjectHostRuntime {
             .child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let profile = self.host.profiles().read(workspace_id);
-        let model = if has_role_model_config(
+        let configured = has_role_model_config(
             &self.data_home,
             "verifier",
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
-        ) {
-            match self
-                .load_model_for_role(workspace_id, "verifier", &cancel)
-                .await
-            {
-                Ok((m, _)) => m,
-                Err(_) => self
-                    .prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
-                    .await
-                    .map(|(m, _)| m)
-                    .map_err(|_| peer_project_agent::ProjectError::code("MODEL_UNAVAILABLE"))?,
-            }
+        );
+        let model = if configured {
+            self.verifier_model(workspace_id, &cancel).await
         } else {
-            self.prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
-                .await
-                .map(|(m, _)| m)
-                .map_err(|_| peer_project_agent::ProjectError::code("MODEL_UNAVAILABLE"))?
+            Some(
+                self.prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
+                    .await
+                    .map_err(|_| ProjectError::code("MODEL_UNAVAILABLE"))?
+                    .0,
+            )
         };
         let host = Arc::clone(&self.host);
         let ws = workspace_id.to_owned();
@@ -1781,12 +2128,14 @@ impl ProjectHostRuntime {
         self.emit_changed(vec![workspace_id.to_owned()]);
         let result = tokio::task::spawn_blocking(move || {
             let _notify = notify;
-            runtime.block_on(host.supervisor().reverify_session(
+            runtime.block_on(host.supervisor().verify_requested_session(
                 plan,
                 focus_owned.as_deref(),
-                &model,
+                model.as_ref(),
                 &cancel,
                 || host.holds_lease_generation(&ws, &epoch),
+                operation.as_deref(),
+                version,
             ))
         })
         .await
@@ -1811,6 +2160,7 @@ impl ProjectHostRuntime {
         session_id: &str,
         cancel: &CancellationToken,
     ) {
+        let worker_lease = self.host.lease_epoch(workspace_id);
         let Some(plan) = self
             .host
             .supervisor()
@@ -1831,18 +2181,20 @@ impl ProjectHostRuntime {
         };
         match loaded {
             Ok(worker_model) => {
-                let verifier_model = self
-                    .load_model_for_role(workspace_id, "verifier", cancel)
-                    .await
-                    .ok()
-                    .map(|(m, _)| m);
+                let verifier_model = self.verifier_model(workspace_id, cancel).await;
                 let rebound = plan["delegationOrigin"]["runtimeOverride"].is_object()
                     || self
                         .host
                         .profiles()
                         .read(workspace_id)
                         .is_some_and(|p| p.runtime_binding.is_some());
+                let profile = self.host.profiles().read(workspace_id);
                 if verifier_model.is_none()
+                    && !has_role_model_config(
+                        &self.data_home,
+                        "verifier",
+                        profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                    )
                     && rebound
                     && !plan["delegationOrigin"]["coordinationBinding"].is_object()
                 {
@@ -1872,33 +2224,55 @@ impl ProjectHostRuntime {
                     live_approvals: Arc::clone(&self.live_approvals),
                     shutdown: cancel.clone(),
                 };
+                let mut output = crate::classic::WorkerConversationOutput::new(
+                    self.peer.clone(),
+                    self.streams.clone(),
+                    cancel.clone(),
+                );
                 let result = if let Some(worker_model) = worker_model {
-                    Box::pin(self.host.run_promoted_session(
+                    Box::pin(self.host.run_promoted_session_with_output(
                         workspace_id,
                         session_id,
                         &worker_model,
                         verifier_model.as_ref(),
                         &mut permission,
+                        Some(&mut output),
                         peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
                         cancel,
                     ))
                     .await
                 } else {
                     let mut permission = DirectApprovalPermissionInput {
+                        due: self.due_work.clone(),
                         data_home: self.data_home.clone(),
                         workspace_id: workspace_id.to_owned(),
                         approvals: Arc::clone(&self.live_approvals),
                         peer: self.peer.clone(),
                     };
-                    Box::pin(self.host.run_promoted_external_worker(
+                    Box::pin(self.host.run_promoted_external_worker_with_output(
                         workspace_id,
                         session_id,
                         verifier_model.as_ref(),
                         &mut permission,
+                        Some(&mut output),
                         cancel,
                     ))
                     .await
                 };
+                let error = match &result {
+                    Err(err) => Some(err.code),
+                    Ok(out) if out.status == "cancelled" => Some("CANCELLED"),
+                    Ok(out) if out.status == "awaiting_outcome" => Some(
+                        out.stop["error"]
+                            .as_str()
+                            .unwrap_or("execution_outcome_unknown"),
+                    ),
+                    Ok(out) if out.status == "failed" => {
+                        Some(out.stop["error"].as_str().unwrap_or("worker_failed"))
+                    }
+                    _ => None,
+                };
+                output.finish(error).await;
                 if let Err(err) = result
                     && !cancel.is_cancelled()
                     && !matches!(
@@ -1909,19 +2283,21 @@ impl ProjectHostRuntime {
                             | "coordination_projection_pending"
                     )
                 {
-                    let _ = self.host.supervisor().fail_session(
-                        workspace_id,
-                        session_id,
-                        err.code,
-                        &err.detail,
-                        self.host.holds_lease(workspace_id),
+                    let _ = self.host.supervisor().fail_worker_episode(
+                        &plan,
+                        &err,
+                        worker_lease.as_deref().is_some_and(|lease| {
+                            self.host.holds_lease_generation(workspace_id, lease)
+                        }),
                     );
                 }
             }
             Err(failure) => {
                 if !cancel.is_cancelled() {
                     let supervisor = self.host.supervisor();
-                    let lease = self.host.holds_lease(workspace_id);
+                    let lease = worker_lease
+                        .as_deref()
+                        .is_some_and(|lease| self.host.holds_lease_generation(workspace_id, lease));
                     let _ = match failure {
                         RoleLoadFailure::Runtime(denied) => supervisor.fail_runtime_admission(
                             workspace_id,
@@ -1929,11 +2305,10 @@ impl ProjectHostRuntime {
                             &denied,
                             lease,
                         ),
-                        RoleLoadFailure::Model(detail) => supervisor.fail_session(
+                        RoleLoadFailure::Model(facts) => supervisor.fail_worker_preparation(
                             workspace_id,
                             session_id,
-                            "WORKER_MODEL_UNAVAILABLE",
-                            &detail,
+                            facts,
                             lease,
                         ),
                     };
@@ -1946,91 +2321,24 @@ impl ProjectHostRuntime {
         &self,
         workspace: &str,
         conversation: Option<&str>,
-        prepared: Option<&peer_project_agent::host::PreparedInputDelivery>,
         cancel: &CancellationToken,
     ) -> Result<Option<NativeModel>, RoleLoadFailure> {
         use peer_protocol::runtime_harness::RuntimeKind;
-        let profile = self
+        let profile = self.host.profiles().read_strict(workspace).map_err(|_| {
+            RoleLoadFailure::Model(FailureFacts::new(Stage::Profile, Cause::ProfileMissing))
+        })?;
+        if profile.is_none() {
+            return Err(RoleLoadFailure::at(Stage::Profile, Cause::ProfileMissing));
+        }
+        if let Some(selected) = self
             .host
-            .profiles()
-            .read_strict(workspace)
-            .map_err(|e| e.code.to_owned())?;
-        let frozen = if let (Some(delivery), Some(cid)) = (prepared, conversation) {
-            delivery
-                .frozen_input_runtime(self.host.conversations(), cid)
-                .map_err(|error| error.code.to_owned())?
-        } else {
-            None
-        };
-        if let Some(frozen) = &frozen {
+            .resolve_pending_wake_runtime(workspace, conversation)
+        {
             if matches!(
-                frozen.run_runtime_kind,
+                selected.binding.kind,
                 RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
             ) {
                 return Ok(None);
-            }
-            if frozen.run_runtime_kind != RuntimeKind::Peer {
-                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
-            }
-            let id = frozen
-                .model_provider_id
-                .clone()
-                .ok_or_else(|| RoleLoadFailure::Model("frozen_model_unavailable".into()))?;
-            let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
-            let model = if let Some(loader) = &self.model_loader {
-                loader(
-                    self.data_home.clone(),
-                    Some(id.clone()),
-                    frozen.effort.clone(),
-                    false,
-                    cancel.clone(),
-                )
-                .await
-                .map_err(|e| e.message)?
-                .model
-            } else {
-                load_model(&self.data_home, &selection, cancel)
-                    .await
-                    .map_err(|e| e.code.to_owned())?
-            };
-            return Ok(Some(model));
-        }
-        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
-            match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
-                Ok(Some(selected))
-                    if matches!(
-                        selected.binding.kind,
-                        RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
-                    return Err(RoleLoadFailure::Runtime(
-                        peer_runtime::harness::RuntimeDenied {
-                            code: "runtime_execution_driver_pending",
-                            role: peer_runtime::harness::HarnessRole::Direct,
-                            kind: selected.binding.kind,
-                            version: None,
-                            blockers: vec![],
-                        },
-                    ));
-                }
-                Err(error) => {
-                    return Err(RoleLoadFailure::Runtime(
-                        peer_runtime::harness::RuntimeDenied {
-                            code: error.code,
-                            role: peer_runtime::harness::HarnessRole::Direct,
-                            kind: delivery
-                                .first_runtime_override()
-                                .or(profile.runtime_binding.as_ref())
-                                .map_or(RuntimeKind::Peer, |binding| binding.kind),
-                            version: None,
-                            blockers: vec![],
-                        },
-                    ));
-                }
-                _ => {}
             }
         } else if profile
             .as_ref()
@@ -2044,15 +2352,52 @@ impl ProjectHostRuntime {
         {
             return Ok(None);
         }
-        self.prepare_role_model(
-            workspace,
-            "project_agent",
-            prepared.and_then(|p| p.first_runtime_override()),
-            true,
-            cancel,
-        )
-        .await
-        .map(|(model, _)| Some(model))
+        self.prepare_role_model(workspace, "project_agent", None, true, cancel)
+            .await
+            .map(|(model, _)| Some(model))
+    }
+
+    fn recover_worker_selection(
+        &self,
+        origin: &Value,
+        saved: Option<&Value>,
+    ) -> Result<Value, RoleLoadFailure> {
+        let admission = &origin["runtimeAdmission"];
+        let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
+            serde_json::from_value(admission["identity"].clone())
+                .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
+        if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+            return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
+        }
+        let raw = &origin["modelSelection"]["worker"];
+        let mut selection = saved
+            .or_else(|| raw["modelProviderId"].is_string().then_some(raw))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        for (key, value) in [
+            ("modelProviderId", identity.model_provider_id),
+            ("modelId", identity.model),
+            ("reasoningEffort", identity.effort),
+        ] {
+            if let Some(value) = value {
+                if !selection[key].is_null() && selection[key] != value {
+                    return Err(RoleLoadFailure::at(Stage::Frozen, Cause::ModelMismatch));
+                }
+                selection[key] = value.into();
+            }
+        }
+        if !selection["modelProviderId"].is_string() || !selection["modelId"].is_string() {
+            return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
+        }
+        peer_runtime::model_config::complete_frozen_selection(&self.data_home, &mut selection)
+            .map_err(|e| {
+                if e.code.starts_with("model_config_") {
+                    RoleLoadFailure::at(Stage::Config, Cause::ConfigReadFailed)
+                } else {
+                    RoleLoadFailure::at(Stage::Frozen, Cause::ModelMismatch)
+                }
+            })?;
+        Ok(selection)
     }
 
     async fn load_worker_model(
@@ -2064,7 +2409,7 @@ impl ProjectHostRuntime {
         let legacy = origin["coordinationBinding"].is_object();
         let admission = &origin["runtimeAdmission"];
         let epoch = origin["followUpEpoch"].as_u64().unwrap_or(0);
-        let has_identity = admission["identity"].is_object()
+        let has_identity = admission.is_object()
             && admission["epoch"] == epoch
             && origin["executionGeneration"]
                 .as_str()
@@ -2073,32 +2418,18 @@ impl ProjectHostRuntime {
             .get("runtimeOverride")
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
-            .map_err(|_| RoleLoadFailure::Model("invalid_runtime_binding".into()))?;
+            .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
         let saved = frozen_worker_selection(origin);
-        let recovered;
-        let frozen = if !legacy && has_identity {
-            let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
-                serde_json::from_value(admission["identity"].clone())
-                    .map_err(|_| RoleLoadFailure::Model("invalid_runtime_identity".into()))?;
-            if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
-                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
-            }
-            if let Some(id) = identity.model_provider_id {
-                recovered = json!({"modelProviderId":id,"modelId":identity.model,
-                    "reasoningEffort":identity.effort,"fastMode":saved.is_some_and(|s|s["fastMode"] == true)});
-                Some(&recovered)
-            } else {
-                saved
-            }
-        } else {
-            saved
-        };
+        let recovered = (!legacy && has_identity)
+            .then(|| self.recover_worker_selection(origin, saved))
+            .transpose()?;
+        let frozen = recovered.as_ref().or(saved);
         if !legacy && !has_identity && !origin["workerRuntimeSelection"].is_object() {
             let profile = self
                 .host
                 .profiles()
                 .read_strict(workspace_id)
-                .map_err(|e| e.code.to_owned())?;
+                .map_err(|_| RoleLoadFailure::at(Stage::Profile, Cause::ProfileMissing))?;
             let binding = single
                 .as_ref()
                 .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
@@ -2115,23 +2446,73 @@ impl ProjectHostRuntime {
                 .await
                 .map(|(model, _)| model);
         };
-        if let Some(loader) = &self.model_loader {
-            return loader(
+        self.load_frozen(frozen, cancel).await
+    }
+    async fn load_frozen(
+        &self,
+        frozen: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<NativeModel, RoleLoadFailure> {
+        let id = frozen["modelProviderId"].as_str().ok_or_else(|| {
+            RoleLoadFailure::Model(FailureFacts::new(Stage::Frozen, Cause::BindingInvalid))
+        })?;
+        let (model, provider) = if let Some(loader) = &self.model_loader {
+            let loaded = loader(
                 self.data_home.clone(),
-                frozen["modelProviderId"].as_str().map(str::to_owned),
+                Some(id.to_owned()),
                 frozen["reasoningEffort"].as_str().map(str::to_owned),
                 frozen["fastMode"] == true,
                 cancel.clone(),
             )
             .await
-            .map(|loaded| loaded.model)
-            .map_err(|e| RoleLoadFailure::Model(e.message));
+            .map_err(|_| {
+                RoleLoadFailure::Model(FailureFacts::new(Stage::ModelLoad, Cause::ModelLoadFailed))
+            })?;
+            (loaded.model, loaded.provider_id)
+        } else {
+            let model = load_model_diagnosed(&self.data_home, frozen, cancel)
+                .await
+                .map_err(|mut facts| {
+                    if facts.stage == Stage::Selection {
+                        facts.stage = Stage::Frozen;
+                        facts.cause = Cause::ModelMismatch;
+                    }
+                    RoleLoadFailure::Model(facts)
+                })?;
+            let provider = model.provider_id().to_owned();
+            (model, provider)
+        };
+        if provider != id
+            || frozen["modelId"]
+                .as_str()
+                .is_some_and(|expected| model.model_id() != expected)
+        {
+            return Err(RoleLoadFailure::Model(FailureFacts::new(
+                Stage::Frozen,
+                Cause::ModelMismatch,
+            )));
         }
-        load_model(&self.data_home, frozen, cancel)
-            .await
-            .map_err(|e| RoleLoadFailure::Model(e.code.to_owned()))
+        Ok(model)
     }
-
+    async fn verifier_model(
+        &self,
+        workspace: &str,
+        cancel: &CancellationToken,
+    ) -> Option<NativeModel> {
+        match self
+            .load_model_for_role(workspace, "verifier", cancel)
+            .await
+        {
+            Ok((model, _)) => Some(model),
+            Err(_) => {
+                stderr_line(format_args!(
+                    "verification: {:?}",
+                    FailureFacts::new(Stage::Verification, Cause::VerifierUnavailable)
+                ));
+                None
+            }
+        }
+    }
     async fn load_model_for_role(
         &self,
         workspace_id: &str,
@@ -2154,7 +2535,9 @@ impl ProjectHostRuntime {
             .host
             .profiles()
             .read_strict(workspace_id)
-            .map_err(|err| err.code.to_owned())?;
+            .map_err(|_| {
+                RoleLoadFailure::Model(FailureFacts::new(Stage::Profile, Cause::ProfileMissing))
+            })?;
         let binding = single
             .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()))
             .filter(|_| use_binding && matches!(role, "project_agent" | "session_worker"));
@@ -2171,22 +2554,34 @@ impl ProjectHostRuntime {
         let policy = profile.as_ref().and_then(|p| p.model_policy.as_ref());
         let requested = binding.filter(|b| b.model.is_some() || b.effort.is_some());
         let resolved_role = match requested {
-            Some(binding) => Ok(peer_runtime::model_catalog::resolve_harness_model(
+            Some(binding) => peer_runtime::model_catalog::resolve_harness_model(
                 &self.data_home,
                 role,
                 policy,
                 binding,
-            )
-            .map_err(|e| e.code.to_owned())?),
+            ),
             None => resolve_role_model(&self.data_home, role, policy, None, None, None, false),
+        };
+        let explicit = requested.is_some() || has_role_model_config(&self.data_home, role, policy);
+        let resolved_role = match resolved_role {
+            Ok(selection) => Some(selection),
+            Err(error) => {
+                use peer_runtime::model_catalog::ExecSelectionErrorKind;
+                let missing_config = error.kind == ExecSelectionErrorKind::ConfigurationUnavailable;
+                if explicit || (self.model_loader.is_none() && missing_config) {
+                    return Err(RoleLoadFailure::selection(error));
+                }
+                stderr_line(format_args!("model selection source=policy_default"));
+                None
+            }
         };
         if let Some(loader) = &self.model_loader {
             let (provider_id, effort) = match resolved_role {
-                Ok(sel) => (
+                Some(sel) => (
                     Some(sel.entry.provider_id.clone()),
                     sel.selection["reasoningEffort"].as_str().map(str::to_owned),
                 ),
-                Err(_) => (None, None),
+                None => (None, None),
             };
             let loaded = loader(
                 self.data_home.clone(),
@@ -2196,29 +2591,18 @@ impl ProjectHostRuntime {
                 cancel.clone(),
             )
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|_| RoleLoadFailure::at(Stage::ModelLoad, Cause::ModelLoadFailed))?;
             return Ok((loaded.model, Some(loaded.provider_id)));
         }
-        match resolved_role {
-            Ok(sel) => {
-                let model = load_model(&self.data_home, &sel.selection, cancel)
-                    .await
-                    .map_err(|e| e.code.to_owned())?;
-                Ok((model, Some(sel.entry.provider_id)))
-            }
-            Err(_) => {
-                let resolved = classic::resolve_default_model(
-                    self.data_home.clone(),
-                    None,
-                    None,
-                    false,
-                    cancel.clone(),
-                )
-                .await
-                .map_err(|e| e.message)?;
-                Ok((resolved.model, Some(resolved.provider_id)))
-            }
-        }
+        let selection = match resolved_role {
+            Some(selection) => selection,
+            None => resolve_desktop_model(&self.data_home, None, None, false)
+                .map_err(RoleLoadFailure::selection)?,
+        };
+        let model = load_model_diagnosed(&self.data_home, &selection.selection, cancel)
+            .await
+            .map_err(RoleLoadFailure::Model)?;
+        Ok((model, Some(selection.entry.provider_id)))
     }
 
     async fn worker_selection_json(&self, workspace_id: &str, cancel: &CancellationToken) -> Value {
@@ -2275,10 +2659,20 @@ impl ProjectHostRuntime {
         if self.parked_turns.cancel_turn(workspace_id, turn_id) {
             return json!({ "ok": true, "turnId": turn_id, "stopping": true });
         }
+        if self.host.cancel_scoped_turn(workspace_id, turn_id)
+            || self.host.stop_logical_input(workspace_id, turn_id)
+        {
+            return json!({"ok":true,"turnId":turn_id,"stopping":true});
+        }
+        let matched_turn = self.host.runner().activity_for_turn(workspace_id, turn_id);
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
-            && let Some(active) = self.host.runner().activity_for(workspace_id)
+            && let Some(active) =
+                matched_turn.or_else(|| self.host.runner().activity_for(workspace_id))
             && active.finished_at.is_none()
+            && !self
+                .host
+                .is_candidate_review_active(workspace_id, &active.conversation_id)
             && (active.turn_id == turn_id
                 || entry.yielded_activity.as_ref().is_some_and(|yielded| {
                     yielded.turn_id == turn_id && yielded.work_id == active.work_id
@@ -2342,6 +2736,7 @@ impl ProjectHostRuntime {
 
     pub async fn quiesce_workspace(&self, workspace_id: &str) {
         self.parked_turns.cancel_workspace(Some(workspace_id));
+        self.host.cancel_candidate_reviews(Some(workspace_id));
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
         {
@@ -2382,22 +2777,32 @@ impl ProjectHostRuntime {
     async fn wait_workspace_drained(&self, workspace_id: &str) {
         let lock = self.workspace_lock(workspace_id);
         loop {
+            let review_notified = self.candidate_reviews_changed.notified();
+            tokio::pin!(review_notified);
+            review_notified.as_mut().enable();
             let guard = lock.lock().await;
-            if !self.parked_turns.contains(workspace_id) {
+            let has_parked = self.parked_turns.contains(workspace_id);
+            let has_reviews = self.host.active_candidate_review_count(workspace_id) > 0;
+            if !has_parked && !has_reviews {
                 return;
             }
             drop(guard);
-            self.parked_turns.wait_for_resume(workspace_id).await;
+            if has_parked {
+                self.parked_turns.wait_for_resume(workspace_id).await;
+            } else {
+                review_notified.await;
+            }
         }
     }
 
     async fn disable_and_drain(&self) {
         self.begin_shutdown();
-        let workspaces: Vec<String> = self
+        let mut workspaces: HashSet<String> = self
             .workspace_locks
             .lock()
             .map(|g| g.keys().cloned().collect())
             .unwrap_or_default();
+        workspaces.extend(self.host.active_candidate_review_workspaces());
         for workspace in workspaces {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -2410,6 +2815,7 @@ impl ProjectHostRuntime {
 
     pub fn begin_shutdown(&self) {
         self.parked_turns.cancel_workspace(None);
+        self.host.cancel_candidate_reviews(None);
         {
             let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
             self.enabled.store(false, Ordering::SeqCst);
@@ -2426,6 +2832,10 @@ impl ProjectHostRuntime {
         self.host.runner().set_activity_listener(None);
         self.host.set_inputs_consumed_listener(None);
         self.host.set_matter_changed_listener(None);
+        *self
+            .interaction_models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         if let Ok(turns) = self.active_turns.lock() {
             for entry in turns.values() {
                 entry.cancel.cancel();
@@ -2446,6 +2856,11 @@ impl ProjectHostRuntime {
                 let _ = waiter.tx.send(LocalPermissionDecision::Cancel);
             }
         }
+        if let Ok(mut expiries) = self.attention_expiries.lock() {
+            for (_, (_, tok)) in expiries.drain() {
+                tok.cancel();
+            }
+        }
     }
 
     pub fn release_all_leases(&self) {
@@ -2454,6 +2869,7 @@ impl ProjectHostRuntime {
 }
 
 struct DirectApprovalPermissionInput {
+    due: Arc<Notify>,
     data_home: PathBuf,
     workspace_id: String,
     approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
@@ -2539,6 +2955,7 @@ impl PermissionInput for DirectApprovalPermissionInput {
             {
                 return Unavailable;
             }
+            self.due.notify_one();
             let _ = FOREGROUND_SLICE.try_with(|slice| slice.park(approval));
             let decision = tokio::select! {
                 biased;
@@ -2698,7 +3115,7 @@ impl PermissionInput for BotApprovalPermissionInput {
                 return Cancel;
             }
             let store = ApprovalStore::new(&self.data_home);
-            let Ok(row) = store.open_worker_mirror(
+            let Ok(prepared) = store.prepare_worker_mirror(
                 &HostApproval {
                     approval_id: id,
                     workspace_id: Some(&self.workspace_id),
@@ -2724,13 +3141,8 @@ impl PermissionInput for BotApprovalPermissionInput {
             ) else {
                 return Unavailable;
             };
-            let mut mirror = WorkerApprovalMirror {
-                store,
-                row: Some(row),
-                data_home: &self.data_home,
-                workspace_id: &self.workspace_id,
-            };
-
+            // A reader can act on the first durable LF immediately. Register
+            // the exact challenge first so even that decision reaches rx.
             let (tx, rx) = oneshot::channel();
             {
                 let Ok(mut approvals) = self.live_approvals.lock() else {
@@ -2744,7 +3156,7 @@ impl PermissionInput for BotApprovalPermissionInput {
                     LiveApprovalWaiter {
                         workspace_id: self.workspace_id.clone(),
                         mirrored_in_workspace: true,
-                        mirrored_challenge: mirror.row.clone(),
+                        mirrored_challenge: Some(prepared.challenge().clone()),
                         tx,
                     },
                 );
@@ -2753,6 +3165,16 @@ impl PermissionInput for BotApprovalPermissionInput {
                 approvals: &self.live_approvals,
                 id,
             };
+            let Ok(row) = prepared.publish() else {
+                return Unavailable;
+            };
+            let mut mirror = WorkerApprovalMirror {
+                store,
+                row: Some(row),
+                data_home: &self.data_home,
+                workspace_id: &self.workspace_id,
+            };
+
             let _ = self
                 .peer
                 .notify(
@@ -2783,7 +3205,7 @@ impl PermissionInput for BotApprovalPermissionInput {
 }
 
 #[cfg(test)]
-mod wake_tests;
+pub(crate) mod wake_tests;
 
 #[cfg(test)]
 mod yielded_turn_tests {
@@ -2792,7 +3214,7 @@ mod yielded_turn_tests {
         CoreEngine, CoreServerConfig, ResolvedTurnModel, project_bot_live::handle_stop_response,
     };
     use peer_runtime::model::{ModelConfig, wire::Wire};
-    use std::{future::poll_fn, task::Poll};
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -2855,6 +3277,7 @@ mod yielded_turn_tests {
                 (Some("worker-entry".into()), None, true),
             ]
         );
+        origin["modelSelection"]["worker"]["modelProviderId"] = json!("recovery-entry");
         origin["runtimeAdmission"] = json!({"generation":"g","epoch":0,"identity":{
             "runRuntimeKind":"peer","runtimeInstanceId":"local:peer","modelProviderId":"recovery-entry",
             "model":"test-model","effort":"low","runId":"run","turnId":"turn","attemptId":"attempt"}});
@@ -2867,6 +3290,24 @@ mod yielded_turn_tests {
             calls.lock().unwrap().last(),
             Some(&(Some("recovery-entry".into()), Some("low".into()), true))
         );
+        let calls_before = calls.lock().unwrap().len();
+        origin["runtimeAdmission"]["identity"]["model"] = json!("sk-CANARY-SECRET-999");
+        let error = engine
+            .project_host
+            .load_worker_model("worker-workspace", &origin, &cancel)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            RoleLoadFailure::Model(FailureFacts {
+                stage: Stage::Frozen,
+                cause: Cause::ModelMismatch,
+                ..
+            })
+        ));
+        assert!(!format!("{error:?}").contains("CANARY"));
+        assert_eq!(calls.lock().unwrap().len(), calls_before);
         let blocked = json!({"kind":"acp","acpProductId":"future"});
         let binding = serde_json::from_value(blocked.clone()).unwrap();
         for err in [
@@ -2972,7 +3413,7 @@ mod yielded_turn_tests {
                         Duration::from_secs(5),
                     )
                     .unwrap(),
-                    provider_id: "mock-openai".into(),
+                    provider_id: "mock-provider".into(),
                     effort: "default".into(),
                 })
             })
@@ -2986,67 +3427,161 @@ mod yielded_turn_tests {
             .bind_workspace(workspace.path(), Some("Handoff Bot"))
             .unwrap();
         let ws = &entry.workspace_id;
-        let conv_id = profile.agent_conversation_id.unwrap();
+        wake_tests::catalog(home.path(), "mock-gpt");
+        wake_tests::register_scoped(runtime, ws);
+        let conv_id = runtime.host.logical_main(&profile).unwrap();
+        runtime.host.ensure_lease(ws).unwrap();
+        runtime.set_recovery_ready(ws);
         runtime
             .host
             .submit_user_input(ws, "stop-handoff", "Inspect this project", None)
             .unwrap();
-
-        let cancel = CancellationToken::new();
-        let mut tick = Box::pin(runtime.run_single_tick(ws, &cancel, None));
-        // Observe the real pump at its scheduling boundary, while the first
-        // slice's activity is still live and the next slice has not been polled.
-        let (turn, token) = tokio::time::timeout(
-            Duration::from_secs(30),
-            poll_fn(|cx| {
-                assert!(
-                    tick.as_mut().poll(cx).is_pending(),
-                    "pump ended without yielding"
-                );
-                let turns = runtime.active_turns.lock().unwrap();
-                if let Some(entry) = turns.get(ws)
-                    && let Some(activity) = &entry.yielded_activity
-                {
-                    assert!(activity.finished_at.is_none());
-                    return Poll::Ready((activity.turn_id.clone(), entry.cancel.clone()));
-                }
-                Poll::Pending
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(!token.is_cancelled());
-        let result =
-            handle_stop_response(&ctx, json!({"workspaceId": ws, "turnId": turn})).unwrap();
-        assert_eq!(result["ok"], true, "{result}");
-        assert!(token.is_cancelled());
-
-        let listener = mock.await.unwrap();
-        tokio::select! {
-            biased;
-            _ = listener.accept() => panic!("stopped continuation sent another provider request"),
-            result = tokio::time::timeout(Duration::from_secs(5), tick) => result.unwrap(),
-        }
-        assert!(runtime.active_turns.lock().unwrap().get(ws).is_none());
-        assert!(!runtime.host.inputs().has_pending(ws));
-        let snap = peer_store::ConversationStore::new(home.path())
-            .read_committed(&conv_id, None, 1024 * 1024)
+        use peer_store::matter::v10 as db;
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let now = || chrono::Utc::now().timestamp_millis();
+        let filter = db::DueScheduleFilter {
+            sources: Some(vec![db::DueKind::Input]),
+            ..Default::default()
+        };
+        let item = k
+            .peek_next_due_work(now(), &filter)
+            .unwrap()
+            .ready_items
+            .pop()
             .unwrap();
-        let stopped = snap
-            .history
-            .messages
+        let writer = k.workspace_writer_state(ws).unwrap().unwrap();
+        let job = logical_input::claim(
+            runtime.clone(),
+            &mut k,
+            item,
+            now(),
+            CancellationToken::new(),
+            writer,
+            runtime.host.lease_epoch(ws).unwrap(),
+        )
+        .unwrap();
+        let commit = tokio::time::timeout(Duration::from_secs(30), job)
+            .await
+            .unwrap();
+        commit(&mut k, now()).unwrap();
+        let (state, turn, _) = wake_tests::attempt(home.path(), "stop-handoff");
+        assert_eq!(state, "suspended");
+        let turn = turn.unwrap();
+        let records = logical_fixture::private_records(home.path(), &conv_id);
+        let yielded = records
             .iter()
-            .find(|row| row["meta"]["diagnosticTiming"]["outcome"] == "stopped")
-            .expect("the stopped continuation settles an agent turn");
-        assert_eq!(stopped["meta"]["workTrace"]["previousTurnId"], turn);
-        assert_eq!(stopped["meta"]["workTrace"]["summary"]["steps"], 14);
-        assert_eq!(stopped["meta"]["workTrace"]["summary"]["failures"], 0);
+            .find(|r| r["kind"] == "agent_turn" && r["turnId"] == turn)
+            .unwrap();
+        assert_eq!(yielded["meta"]["traceSummary"]["steps"], 14, "{yielded}");
+        assert_eq!(yielded["meta"]["traceSummary"]["failures"], 0);
+        let result = handle_stop_response(&ctx, json!({"workspaceId":ws,"turnId":turn})).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            wake_tests::attempt(home.path(), "stop-handoff").0,
+            "cancelled"
+        );
+        assert!(
+            k.peek_next_due_work(now() + 120000, &filter)
+                .unwrap()
+                .ready_items
+                .is_empty()
+        );
+        let listener = mock.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
         assert!(
             runtime
                 .host
                 .find_reply_for_input(ws, "stop-handoff")
                 .unwrap()
                 .is_none()
+        );
+        engine.shutdown_and_drain().await;
+    }
+
+    #[tokio::test]
+    async fn publish_tick_result_error_promotes_queued_matter_handoff_run() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = CoreEngine::new(
+            CoreServerConfig::new("0.1.0-test", home.path().to_owned()),
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let ctx = engine.context_for_client(1);
+        let runtime = Arc::clone(&ctx.project_host);
+        let (entry, profile) = runtime
+            .host
+            .bind_workspace(workspace.path(), Some("ErrPromote"))
+            .unwrap();
+        let ws = &entry.workspace_id;
+        let conv_id = profile.agent_conversation_id.unwrap();
+        runtime.host.ensure_lease(ws).unwrap();
+
+        let service = peer_project_agent::matter::MatterService::new(home.path());
+        let turn = peer_project_agent::matter::LiveDispatch {
+            scope: ws,
+            workspace: workspace.path(),
+            conversation_id: &conv_id,
+            anchors: &["anchor-1".into()],
+            holds_lease: true,
+        };
+        let opened = service
+            .dispatch_supervised(
+                runtime.host.supervisor(),
+                &turn,
+                &json!({
+                    "operationId": "op-err-dispatch",
+                    "title": "Queued handoff",
+                    "goal": "Promote even if tick returns Err",
+                    "doneMeans": "Promoted",
+                    "specBody": "Spec\n","deliveryContract":"research_report",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap();
+        let handed = service
+            .handoff_supervised(
+                runtime.host.supervisor(),
+                &turn,
+                &json!({
+                    "matterId": opened["matterId"],
+                    "operationId": "op-err-handoff",
+                    "brief": "Replacement run\n",
+                }),
+            )
+            .unwrap();
+        let next_run = handed["runId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            runtime
+                .host
+                .supervisor()
+                .find_plan_by_session(ws, &next_run)
+                .unwrap()["delegationOrigin"]["phase"],
+            "queued"
+        );
+
+        let turn_cancel = CancellationToken::new();
+        runtime.publish_tick_result(
+            ws,
+            Some(&conv_id),
+            (false, 0),
+            &turn_cancel,
+            Err(peer_project_agent::ProjectError::code(
+                "runtime_acp_request_failed",
+            )),
+        );
+        assert_eq!(
+            runtime
+                .host
+                .supervisor()
+                .find_plan_by_session(ws, &next_run)
+                .unwrap()["delegationOrigin"]["phase"],
+            "running"
         );
         engine.shutdown_and_drain().await;
     }
@@ -3201,3 +3736,13 @@ mod image_approval_tests {
         engine.shutdown_and_drain().await;
     }
 }
+
+#[cfg(test)]
+mod handoff_recovery_tests;
+
+#[cfg(test)]
+mod autonomous_progression_tests;
+
+#[cfg(test)]
+#[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]
+pub(crate) mod logical_fixture;

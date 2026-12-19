@@ -26,7 +26,7 @@ pub(super) fn run(f: &Fixture) -> Command {
     let mut command = f.command("exec", "p");
     command.env(
         "PEER_CREDENTIAL_HELPER_PATH",
-        env!("CARGO_BIN_EXE_mcp-helper-test-fixture"),
+        staged_helper_fixture(f.root.path()),
     );
     command
 }

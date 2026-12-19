@@ -1,0 +1,409 @@
+{
+  "enums": {
+    "DeliveryContract": [
+      "research_report",
+      "conditional_fix",
+      "code_patch"
+    ],
+    "FailureStage": [
+      "profile",
+      "frozen",
+      "admission",
+      "selection",
+      "config",
+      "oauth",
+      "helper_lookup",
+      "helper_spawn",
+      "helper_get",
+      "model_load",
+      "verification",
+      "timeline"
+    ],
+    "CauseCode": [
+      "PROFILE_MISSING",
+      "BINDING_INVALID",
+      "ADMISSION_DENIED",
+      "OAUTH_FAILED",
+      "MODEL_LOAD_FAILED",
+      "VERIFIER_UNAVAILABLE",
+      "TIMELINE_FAILED",
+      "HELPER_INVALID_REPLY",
+      "HELPER_EXIT_FAILED",
+      "CONFIG_READ_FAILED",
+      "MODEL_MISMATCH",
+      "HELPER_NOT_FOUND",
+      "HELPER_DENIED",
+      "HELPER_TIMEOUT",
+      "CREDENTIAL_MISSING",
+      "PREPARATION_TIMEOUT",
+      "UNKNOWN"
+    ],
+    "HelperLookupSource": [
+      "bundle_sibling",
+      "verified_override",
+      "native_sibling",
+      "none"
+    ],
+    "HelperExitKind": [
+      "missing",
+      "denied",
+      "timeout",
+      "signal",
+      "nonzero",
+      "invalid_reply",
+      "empty",
+      "cancelled",
+      "ok"
+    ],
+    "ProjectionOutcome": [
+      "completed",
+      "failed",
+      "cancelled",
+      "interrupted",
+      "unknown"
+    ],
+    "ProjectionStatus": [
+      "pending",
+      "blocked",
+      "passed",
+      "rejected",
+      "infra_unavailable",
+      "skipped",
+      "unknown"
+    ],
+    "ProjectionValidity": [
+      "valid",
+      "incomplete",
+      "error_stub_rejected",
+      "missing"
+    ],
+    "GateState": [
+      "pending",
+      "blocked",
+      "passed"
+    ],
+    "ReviewState": [
+      "passed",
+      "rejected",
+      "infra_unavailable",
+      "skipped"
+    ],
+    "FinalizationState": [
+      "pending",
+      "running",
+      "completed",
+      "no_reply",
+      "failed",
+      "unknown",
+      "superseded"
+    ],
+    "TimelineState": [
+      "none",
+      "pending",
+      "acked",
+      "dead_letter",
+      "unknown"
+    ],
+    "AttemptState": [
+      "queued",
+      "preparing",
+      "running",
+      "answered",
+      "failed",
+      "cancelled",
+      "effect_unknown"
+    ],
+    "MatterPresentationPhase": [
+      "queued",
+      "running",
+      "needs_user",
+      "settling",
+      "done",
+      "failed",
+      "cancelled",
+      "effect_unknown"
+    ],
+    "MatterPresentationTone": [
+      "neutral",
+      "active",
+      "good",
+      "warn",
+      "danger"
+    ],
+    "AttentionFlag": [
+      "zero_tool_execution",
+      "partial_execution_with_denials",
+      "uncommitted_worktree_changes",
+      "report_truncated"
+    ],
+    "PresentationActionKind": [
+      "merge_worktree",
+      "inspect_dirty_worktree",
+      "ask_worker_commit",
+      "discard_worktree",
+      "retry_finalization",
+      "reconcile_unknown",
+      "answer_gate",
+      "rerun_matter",
+      "close_matter",
+      "open_detail",
+      "open_permissions"
+    ]
+  },
+  "request": {
+    "workspaceId": "w",
+    "botId": "b",
+    "logicalConversationId": "l",
+    "limit": 10,
+    "locale": "zh"
+  },
+  "response": {
+    "schemaVersion": 1,
+    "generation": 1,
+    "snapshotSeq": 2,
+    "logicalConversationId": "l",
+    "segmentNo": 1,
+    "sourceWatermarks": {
+      "wait": 1
+    },
+    "items": [
+      {
+        "matterId": "m",
+        "number": 1,
+        "briefRevision": 1,
+        "runId": "run",
+        "epoch": 1,
+        "resultId": "r",
+        "version": 1,
+        "executionOutcome": "completed",
+        "verification": {
+          "status": "blocked",
+          "deliveryValidity": "missing",
+          "l1": "blocked",
+          "l2": null,
+          "reasonCodes": [
+            "missing"
+          ]
+        },
+        "finalization": {
+          "status": "failed",
+          "failure": {
+            "subject": {
+              "kind": "result_mail",
+              "resultId": "r",
+              "mailSeq": 2
+            },
+            "failureStage": "helper_get",
+            "causeCode": "HELPER_DENIED",
+            "helperLookupSource": "native_sibling",
+            "helperExists": null,
+            "helperExitKind": null,
+            "durationMs": 42,
+            "retryable": false,
+            "userSafeMessage": "Helper denied.",
+            "diagnosticId": "d-1"
+          }
+        },
+        "timeline": {
+          "status": "none"
+        },
+        "resourceAvailability": "available",
+        "actionIds": [
+          "id"
+        ],
+        "semanticCode": "blocked",
+        "display": {
+          "zh": "任务",
+          "en": "Task"
+        },
+        "presentation": {
+          "phase": "failed",
+          "tone": "danger",
+          "badgeLabel": {
+            "zh": "执行失败",
+            "en": "Failed"
+          },
+          "detailLine": {
+            "zh": "任务收尾失败",
+            "en": "Finalization failed"
+          },
+          "attentionFlags": [],
+          "durationMs": 4200,
+          "actions": [
+            {
+              "actionId": "retry_finalization-r",
+              "kind": "retry_finalization",
+              "label": {
+                "zh": "重试收尾",
+                "en": "Retry finalization"
+              },
+              "enabled": true,
+              "priority": 5
+            }
+          ]
+        }
+      }
+    ],
+    "attempts": [
+      {
+        "inputId": "i",
+        "attemptId": "a",
+        "state": "failed",
+        "version": 1,
+        "failure": {
+          "subject": {
+            "kind": "attempt",
+            "attemptId": "a"
+          },
+          "failureStage": "helper_get",
+          "causeCode": "HELPER_DENIED",
+          "providerRef": "p-1",
+          "helperLookupSource": "native_sibling",
+          "helperExists": true,
+          "helperExitKind": "denied",
+          "durationMs": 42,
+          "retryable": false,
+          "userSafeMessage": "Helper denied.",
+          "diagnosticId": "d-1"
+        },
+        "retryable": false,
+        "actionIds": []
+      }
+    ],
+    "rail": [
+      {
+        "eventId": "e",
+        "source": "matter",
+        "sortKey": 1,
+        "resultId": "r",
+        "semanticCode": "blocked",
+        "display": {
+          "zh": "任务",
+          "en": "Task"
+        },
+        "actorLabel": "Peer",
+        "deepLink": "m",
+        "pinned": false
+      }
+    ],
+    "actions": [
+      {
+        "actionId": "0",
+        "subject": {
+          "gateId": "id"
+        },
+        "version": 1,
+        "kind": "open",
+        "display": {
+          "zh": "任务",
+          "en": "Task"
+        },
+        "target": "m",
+        "enabled": true,
+        "priority": 0
+      },
+      {
+        "actionId": "1",
+        "subject": {
+          "resultId": "id"
+        },
+        "version": 1,
+        "kind": "open",
+        "display": {
+          "zh": "任务",
+          "en": "Task"
+        },
+        "target": "m",
+        "enabled": true,
+        "priority": 1
+      },
+      {
+        "actionId": "2",
+        "subject": {
+          "attemptId": "id"
+        },
+        "version": 1,
+        "kind": "open",
+        "display": {
+          "zh": "任务",
+          "en": "Task"
+        },
+        "target": "m",
+        "enabled": true,
+        "priority": 2
+      }
+    ],
+    "tombstones": [],
+    "resetRequired": false
+  },
+  "messages": {
+    "PROFILE_MISSING": [
+      "缺少助手配置",
+      "Profile missing."
+    ],
+    "BINDING_INVALID": [
+      "绑定无效",
+      "Binding invalid."
+    ],
+    "ADMISSION_DENIED": [
+      "运行权限不足",
+      "Admission denied."
+    ],
+    "OAUTH_FAILED": [
+      "授权失败",
+      "Oauth failed."
+    ],
+    "MODEL_LOAD_FAILED": [
+      "模型加载失败",
+      "Model load failed."
+    ],
+    "VERIFIER_UNAVAILABLE": [
+      "核验服务暂不可用",
+      "Verifier unavailable."
+    ],
+    "TIMELINE_FAILED": [
+      "消息入轴失败",
+      "Timeline failed."
+    ],
+    "HELPER_INVALID_REPLY": [
+      "凭据助手响应无效",
+      "Helper invalid reply."
+    ],
+    "HELPER_EXIT_FAILED": [
+      "凭据助手执行失败",
+      "Helper exit failed."
+    ],
+    "CONFIG_READ_FAILED": [
+      "未能读取模型配置",
+      "Config read failed."
+    ],
+    "MODEL_MISMATCH": [
+      "模型与绑定不匹配",
+      "Model mismatch."
+    ],
+    "HELPER_NOT_FOUND": [
+      "找不到凭据助手",
+      "Helper not found."
+    ],
+    "HELPER_DENIED": [
+      "凭据助手拒绝访问",
+      "Helper denied."
+    ],
+    "HELPER_TIMEOUT": [
+      "凭据助手超时",
+      "Helper timeout."
+    ],
+    "CREDENTIAL_MISSING": [
+      "缺少凭据",
+      "Credential missing."
+    ],
+    "PREPARATION_TIMEOUT": [
+      "准备超时",
+      "Preparation timeout."
+    ],
+    "UNKNOWN": [
+      "操作未完成",
+      "Unknown."
+    ]
+  }
+}

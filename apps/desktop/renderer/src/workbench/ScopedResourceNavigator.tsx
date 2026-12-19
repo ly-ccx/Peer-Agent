@@ -1,5 +1,6 @@
 import { OpenResourceWindowButton } from './OpenResourceWindowButton';
 import { useCallback, useRef, useState } from 'react';
+import { ChoiceStrip } from '../ui/forms/ChoiceStrip';
 import { useWorkbench } from './WorkbenchContext';
 import { EMPTY_DIRECTORY_SESSION, directoryReadingKey, rememberDirectoryReading, type DirectoryReading } from './directorySessionState';
 import { updateDirectoryTabReference } from './directoryTabSessionState';
@@ -29,6 +30,7 @@ export function ScopedResourceNavigator({ isZh, changes = false, tabbed = false,
   const workspace = useResourceWorkspace();
   const { directorySessions, setDirectorySession, directoryTabs, setDirectoryTabSession } = useWorkbench();
   const capture = useRef<(() => DirectoryReading | undefined) | null>(null);
+  const [actionHost, setActionHost] = useState<HTMLDivElement | null>(null);
   const bindCapture = useCallback((next: () => DirectoryReading | undefined) => { capture.current = next; return () => { if (capture.current === next) capture.current = null; }; }, []);
   const workspaceId = workspace?.owner?.workspaceId ?? '';
   const session = directorySessions[workspaceId] ?? EMPTY_DIRECTORY_SESSION;
@@ -59,23 +61,34 @@ export function ScopedResourceNavigator({ isZh, changes = false, tabbed = false,
   const relative = ready && allowedRoot && ready.replace(/\\/g, '/').startsWith(`${allowedRoot.replace(/\\/g, '/').replace(/\/$/, '')}/`)
     ? ready.replace(/\\/g, '/').slice(allowedRoot.replace(/\\/g, '/').replace(/\/$/, '').length + 1).split('/') : [];
   if (tabbed && !directoryTab) return null;
+  const sourceSegment = !task && (source === '.' || source === 'Peer-Knowledge') ? source : 'custom';
+  const filesLive = !changes && Boolean(ready);
+  const recheckLabel = isZh ? '重新核对来源' : 'Recheck source';
+  const openWindow = filesLive && typeof ready === 'string' ? <OpenResourceWindowButton isZh={isZh} request={() => { const reading = capture.current?.(); return { resource: { kind: 'directory', reference: { workspaceId, path: ready, kind: 'directory', ...(task ? { task } : {}) } },
+    ...(reading ? { navigation: { top: reading.top, left: reading.left, expanded: reading.expanded, ...(reading.selected ? { selected: reading.selected } : {}), filter: reading.filter } } : {}) }; }} /> : null;
   return <div className="resource-navigator">
     <div className="resource-source-picker">
-      <button className="ui-button" type="button" aria-pressed={source === '.' && !task} onClick={() => setSource('.', true)}>{isZh ? '当前项目' : 'Project'}</button>
-      <button className="ui-button" type="button" aria-pressed={source === 'Peer-Knowledge' && !task} onClick={() => setSource('Peer-Knowledge', true)}>{isZh ? '知识库' : 'Knowledge'}</button>
-      <button className="ui-button" type="button" disabled={!!invalidSource} onClick={() => { if (!invalidSource) void metadata.reload(); }}>{isZh ? '重新核对来源' : 'Recheck source'}</button>
-      {!changes && ready ? <OpenResourceWindowButton isZh={isZh} request={() => { const reading = capture.current?.(); return { resource: { kind: 'directory', reference: { workspaceId, path: ready, kind: 'directory', ...(task ? { task } : {}) } },
-        ...(reading ? { navigation: { top: reading.top, left: reading.left, expanded: reading.expanded, ...(reading.selected ? { selected: reading.selected } : {}), filter: reading.filter } } : {}) }; }} /> : null}
+      <ChoiceStrip<'.' | 'Peer-Knowledge' | 'custom'> value={sourceSegment} label={isZh ? '来源' : 'Source'}
+        className="resource-source-segments" itemClassName="resource-source-segment"
+        options={[{ value: '.', label: isZh ? '当前项目' : 'Project' }, { value: 'Peer-Knowledge', label: isZh ? '知识库' : 'Knowledge' }]}
+        onChange={next => { if (next !== 'custom') setSource(next, true); }} />
+      <div className="resource-source-actions" ref={setActionHost}>
+        {!filesLive ? <button type="button" className="workbench-files-toolbar-btn resource-source-icon" disabled={!!invalidSource}
+          aria-label={recheckLabel} title={recheckLabel} onClick={() => { if (!invalidSource) void metadata.reload(); }}>
+          <PeerIcon name="refresh" size={14} />
+        </button> : null}
+      </div>
     </div>
     {!changes && ready && allowedRoot ? <nav className="resource-directory-breadcrumbs" aria-label={isZh ? '目录位置' : 'Directory location'}>
-      <button type="button" onClick={() => setSource(allowedRoot)}>{allowedRoot.split(/[/\\]/).filter(Boolean).at(-1) || allowedRoot}</button>
-      {relative.map((part, index) => <span key={index}><PeerIcon name="chevronRight" size={12} />
+      <button type="button" aria-current={relative.length === 0 ? 'location' : undefined} onClick={() => setSource(allowedRoot)}>{allowedRoot.split(/[/\\]/).filter(Boolean).at(-1) || allowedRoot}</button>
+      {relative.map((part, index) => <span key={index}><PeerIcon name="chevronRight" size={11} />
         <button type="button" aria-current={index === relative.length - 1 ? 'location' : undefined}
           onClick={() => setSource(`${allowedRoot.replace(/[/\\]+$/, '')}/${relative.slice(0, index + 1).join('/')}`)}>{part}</button></span>)}
     </nav> : null}
     {invalidSource ? <p role="alert">{isZh ? '此目录的来源记录已失效。请重新从原处打开，或明确选择其他来源。' : 'The saved directory source is invalid. Reopen it from its origin or choose another source.'}</p> : metadata.loading && !metadata.loaded ? <p role="status">{isZh ? '正在核对来源…' : 'Checking source…'}</p> : ready
       ? changes ? <ResourceChanges key={ready} isZh={isZh} workspaceId={workspaceId} path={source} root={ready} active={active} />
         : <FilesView key={`${workspaceId}:${ready}:${task?.sessionId ?? ''}:${task?.planId ?? ''}`} isZh={isZh} workspacePath={ready} botWorkspaceId={workspaceId} task={task} active={active}
+            embeddedInNavigator navigatorActionHost={actionHost} onRecheckSource={() => { void metadata.reload(); }} navigatorTrailing={openWindow}
             reading={session.readings.find(reading => directoryReadingKey(reading) === directoryReadingKey({ root: ready, task }))} onRememberReading={rememberReading} onReadingReady={bindCapture} />
       : metadata.loaded || metadata.error ? <p role="alert">{source}: {sourceReadError(metadata.value?.status, isZh)}</p> : null}
   </div>;

@@ -239,7 +239,7 @@ fn public_native_git_external_include_requires_its_own_real_pty_scope_decision()
         loop {
             let prompt = scope_prompt(&master);
             let scope = &prompt["scopes"][0];
-            assert_eq!(scope["kind"], "file-read");
+            assert_eq!(scope["kind"], "file-read", "displayed prompt: {prompt}");
             assert_eq!(scope["capabilityId"], "local.git.query");
             if scope["path"] == json!(canonical_outside) {
                 thread::sleep(Duration::from_secs(6));
@@ -295,19 +295,35 @@ fn public_native_git_external_include_requires_its_own_real_pty_scope_decision()
     }
 }
 
+// Background diagnostics also write JSON to stderr. Only the details line
+// immediately preceding the terminal question belongs to this decision.
+fn displayed_scope_prompt(text: &str) -> Option<Value> {
+    let (before, _) = text.split_once("只允许本次调用？[y/N]")?;
+    let details = before.lines().next_back()?.strip_prefix("操作与范围：")?;
+    Some(serde_json::from_str(details).expect("actual scope JSON in terminal prompt"))
+}
+
+#[test]
+fn scope_prompt_ignores_diagnostic_json_before_the_question() {
+    let text = concat!(
+        "{\"key_hash\":\"store-index\",\"stage\":\"terminal\",\"code\":\"BACKGROUND_VERSION_CHANGED\"}\r\n",
+        "需要一次本地授权：git_query\r\n",
+        "操作与范围：{\"arguments\":{\"path\":\".\"},\"scopes\":[{\"kind\":\"file-read\"}]}\r\n",
+        "只允许本次调用？[y/N]"
+    );
+    assert_eq!(
+        displayed_scope_prompt(text).unwrap()["scopes"][0]["kind"],
+        "file-read"
+    );
+}
+
 fn scope_prompt(master: &std::os::fd::OwnedFd) -> Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut bytes = Vec::new();
     loop {
         let text = String::from_utf8_lossy(&bytes);
-        if text.contains("[y/N]") {
-            return text
-                .lines()
-                .find_map(|line| {
-                    line.find('{')
-                        .and_then(|at| serde_json::from_str(&line[at..]).ok())
-                })
-                .expect("actual scope JSON in terminal prompt");
+        if let Some(prompt) = displayed_scope_prompt(&text) {
+            return prompt;
         }
         assert!(Instant::now() < deadline, "scope prompt missing: {text}");
         let mut poll = [rustix::event::PollFd::new(

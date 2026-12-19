@@ -8,6 +8,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+const BYTE_BUDGET: usize = 16 * 1024 * 1024;
 const WRITER_CHANNEL_CAPACITY: usize = 512;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -78,12 +79,13 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
 }
 
 enum WriterMsg {
-    Frame(Vec<u8>),
+    Frame(std::sync::Arc<Vec<u8>>, tokio::sync::OwnedSemaphorePermit),
     Close,
 }
 
 #[derive(Clone)]
 pub(crate) struct FrameWriter {
+    budget: std::sync::Arc<tokio::sync::Semaphore>,
     tx: mpsc::Sender<WriterMsg>,
 }
 
@@ -92,13 +94,21 @@ pub(crate) struct FrameWriterHandle {
     task: JoinHandle<io::Result<()>>,
 }
 
+// Cancelling a connection must also cancel its writer, even while a socket
+// is stalled. Dropping a Tokio JoinHandle by itself would detach the task.
+impl Drop for FrameWriterHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl FrameWriterHandle {
     pub(crate) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> Self {
         let (tx, mut rx) = mpsc::channel::<WriterMsg>(WRITER_CHANNEL_CAPACITY);
         let task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    WriterMsg::Frame(frame) => {
+                    WriterMsg::Frame(frame, _permit) => {
                         let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
                             writer.write_all(&frame).await?;
                             writer.flush().await
@@ -107,10 +117,7 @@ impl FrameWriterHandle {
                         .unwrap_or_else(|_| {
                             Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout"))
                         });
-                        if let Err(err) = write_res {
-                            let _ = writer.shutdown().await;
-                            return Err(err);
-                        }
+                        write_res?;
                     }
                     WriterMsg::Close => break,
                 }
@@ -120,7 +127,10 @@ impl FrameWriterHandle {
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "flush timeout")))
         });
         Self {
-            writer: FrameWriter { tx },
+            writer: FrameWriter {
+                tx,
+                budget: std::sync::Arc::new(tokio::sync::Semaphore::new(BYTE_BUDGET)),
+            },
             task,
         }
     }
@@ -129,10 +139,14 @@ impl FrameWriterHandle {
         self.writer.clone()
     }
 
-    pub(crate) async fn finish(self) -> io::Result<()> {
-        let _ = tokio::time::timeout(WRITE_TIMEOUT, self.writer.tx.send(WriterMsg::Close)).await;
-        drop(self.writer);
-        match self.task.await {
+    pub(crate) async fn finish(mut self) -> io::Result<()> {
+        if tokio::time::timeout(WRITE_TIMEOUT, self.writer.tx.send(WriterMsg::Close))
+            .await
+            .is_err()
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match (&mut self.task).await {
             Ok(result) => result,
             Err(join_err) => Err(io::Error::other(format!("writer task failed: {join_err}"))),
         }
@@ -157,15 +171,65 @@ impl FrameWriter {
         self.tx.closed().await;
     }
 
-    pub(crate) async fn send_preencoded(&self, bytes: Vec<u8>) -> io::Result<()> {
+    pub(crate) async fn send_preencoded(&self, bytes: std::sync::Arc<Vec<u8>>) -> io::Result<()> {
+        if bytes.len() > MAX_FRAME_BYTES + 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // A legal oversized frame owns the entire connection until flush completes.
+        let permit = tokio::select! {
+            _ = self.closed() => return Err(io::ErrorKind::BrokenPipe.into()),
+            result = self.budget.clone().acquire_many_owned(bytes.len().min(BYTE_BUDGET) as u32) => {
+                result.map_err(|_|io::ErrorKind::BrokenPipe)?
+            }
+        };
         self.tx
-            .send(WriterMsg::Frame(bytes))
+            .send(WriterMsg::Frame(bytes, permit))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "JSON-RPC output closed"))
     }
 
     pub(crate) async fn send_value(&self, message: &Value) -> io::Result<()> {
         let bytes = encode_frame(message)?;
-        self.send_preencoded(bytes).await
+        self.send_preencoded(bytes.into()).await
     }
+}
+
+#[tokio::test]
+async fn oversized_frame_is_exclusive_and_connection_local() {
+    let (sink, read) = tokio::io::duplex(32);
+    let slow = FrameWriterHandle::spawn(sink);
+    let w = slow.writer();
+    w.send_preencoded(vec![0; MAX_FRAME_BYTES + 1].into())
+        .await
+        .unwrap();
+    assert_eq!(w.budget.available_permits(), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), w.send_value(&Value::Null))
+            .await
+            .is_err()
+    );
+    let fast = FrameWriterHandle::spawn(tokio::io::sink());
+    fast.writer().send_value(&Value::Null).await.unwrap();
+    fast.finish().await.unwrap();
+    drop(read);
+    assert!(slow.finish().await.is_err());
+    assert_eq!(w.budget.available_permits(), BYTE_BUDGET);
+}
+
+#[tokio::test]
+async fn cancelling_connection_releases_queued_and_inflight_frames() {
+    let (sink, _reader) = tokio::io::duplex(1);
+    let handle = FrameWriterHandle::spawn(sink);
+    let writer = handle.writer();
+    for _ in 0..2 {
+        writer
+            .send_preencoded(vec![0; BYTE_BUDGET / 2].into())
+            .await
+            .unwrap();
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(writer.budget.available_permits(), 0);
+    drop(handle);
+    writer.closed().await;
+    assert_eq!(writer.budget.available_permits(), BYTE_BUDGET);
 }

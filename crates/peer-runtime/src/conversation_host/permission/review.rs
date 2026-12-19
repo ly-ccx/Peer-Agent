@@ -75,6 +75,7 @@ mod tests {
             requires_process_approval: true,
             requires_once_approval: false,
             requires_scoped_approval: false,
+            destructive_review: None,
         };
         let ctx = DecisionContext {
             risk_level: "L1_local_read",

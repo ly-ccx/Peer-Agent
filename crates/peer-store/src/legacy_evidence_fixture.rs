@@ -428,9 +428,10 @@ impl EvidenceIndexStore {
             saved.push(merged);
         }
         if !changes.is_empty() {
-            let encoded = log::encode(&changes)?;
-            log::append_to_limit(&file, &encoded, u64::MAX, cancel)
-                .map_err(|error| error.log_storage_error("evidence", "append"))?;
+            for change in changes {
+                log::append(&file, &log::encode_record(&change)?, cancel)
+                    .map_err(|error| error.log_storage_error("evidence", "append"))?;
+            }
         }
         Ok(saved)
     }

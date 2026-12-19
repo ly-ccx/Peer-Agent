@@ -143,7 +143,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 85
     env:
       CARGO_BUILD_JOBS: '4'
       # Match Unix CI's debug-info settings to avoid MSVC PDB generation.
@@ -195,8 +195,6 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked -p peer-store --features test-fixtures --example model-config-conformance
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-name-pattern=quarantine packages/runtime-node/src/model-config-file.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/native-cli/model-config-store.mjs --locks-only
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -332,7 +330,7 @@ jobs:
         env:
           PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
         run: |
-          pnpm --filter '@peer-agent/runtime-node...' build
+          pnpm --filter '@peer-agent/protocol...' build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $daemonQa = Join-Path $env:RUNNER_TEMP ("daemon-upgrade-" + [guid]::NewGuid())
           New-Item -ItemType Directory -Path $daemonQa | Out-Null

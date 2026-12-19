@@ -2,6 +2,8 @@
 
 //! Native binding with typed snapshots and transport/secure-hardware callbacks.
 mod d3;
+mod logical;
+pub use logical::*;
 mod view;
 
 use peer_client_core as core;

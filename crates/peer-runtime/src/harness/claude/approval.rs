@@ -1,6 +1,6 @@
 //! The Claude driver owns wire execution. The conversation host owns the
 //! permission grant, file claim, and tool settlement.
-use super::{ClaudeObservation, ClaudeStreamJsonDriver, ClaudeToolRequest, hook};
+use super::{ClaudeObservation, ClaudeStreamJsonDriver, ClaudeToolRequest, ClaudeToolTarget, hook};
 use crate::{
     CancellationToken,
     capability::{CapabilityError, CapabilityError as HostError, ProviderPermission},
@@ -21,8 +21,10 @@ use tokio::sync::oneshot;
 
 const READ: &str = "local.file.read";
 const WRITE: &str = "local.file.edit";
+const SHELL: &str = "local.shell.exec";
 const READ_ALIAS: &str = "claude_review_read";
 const WRITE_ALIAS: &str = "claude_review_edit";
+const SHELL_ALIAS: &str = "claude_review_shell";
 
 #[derive(Clone, Default)]
 pub struct ClaudeApprovalBridge(Arc<Mutex<Option<Call>>>);
@@ -37,8 +39,8 @@ struct Call {
 }
 
 impl ClaudeApprovalBridge {
-    pub fn capabilities() -> [String; 2] {
-        [READ.into(), WRITE.into()]
+    pub fn capabilities() -> [String; 3] {
+        [READ.into(), WRITE.into(), SHELL.into()]
     }
 
     pub async fn review(
@@ -50,23 +52,47 @@ impl ClaudeApprovalBridge {
         authority: &(dyn Fn() -> bool + Sync),
         observe: &mut (dyn FnMut(ClaudeObservation) + Send),
     ) -> Result<(), &'static str> {
-        let read = request.tool == "Read";
-        let capability = if read { READ } else { WRITE };
-        let alias = if read { READ_ALIAS } else { WRITE_ALIAS };
         let id = request.id.clone();
-        let args =
-            json!({"path":request.target,"operation":request.tool,"inputDigest":request.digest});
+        let tool_name = request.tool;
+        let tool_input = request.input.clone();
+        let (capability, alias, target, args) = match &request.kind {
+            ClaudeToolTarget::File { target, .. } => {
+                let read = request.tool == "Read";
+                (
+                    if read { READ } else { WRITE },
+                    if read { READ_ALIAS } else { WRITE_ALIAS },
+                    target.clone(),
+                    json!({
+                        "path": target,
+                        "operation": request.tool,
+                        "inputDigest": request.digest,
+                    }),
+                )
+            }
+            ClaudeToolTarget::Shell { command, cwd } => (
+                SHELL,
+                SHELL_ALIAS,
+                cwd.clone(),
+                json!({
+                    "command": command,
+                    "cwd": cwd,
+                    "operation": request.tool,
+                    "inputDigest": request.digest,
+                }),
+            ),
+        };
         let (admitted, admission) = oneshot::channel();
         let (outcome, settlement) = oneshot::channel();
         let projection = host.projection_guard().map_err(|error| error.0)?;
         *self.0.lock().map_err(|_| "runtime_approval_unavailable")? = Some(Call {
             args: args.clone(),
-            target: request.target.clone(),
+            target,
             capability,
             force_approval: request.force_approval,
             admitted,
             settlement,
         });
+        driver.set_review_in_flight(true);
         let effect = host.execute_with_id(
             id.clone(),
             ModelToolCall {
@@ -116,11 +142,24 @@ impl ClaudeApprovalBridge {
                         id: observed,
                         succeeded,
                         name,
+                        input,
+                        output_preview,
+                        exit_code,
                     } if observed == id => {
+                        let mut output = json!({
+                            "status": if succeeded { "success" } else { "failed" },
+                            "tool": name,
+                        });
+                        if let Some(code) = exit_code {
+                            output["exitCode"] = json!(code);
+                        }
+                        if let Some(preview) = output_preview.as_deref() {
+                            output["outputPreview"] = json!(preview);
+                        }
                         let _ = outcome.send(if succeeded {
                             EffectOutcome {
                                 status: "success",
-                                output: json!({"status":"success","tool":name}),
+                                output,
                                 error: None,
                                 input_diagnostic: None,
                                 artifacts: vec![],
@@ -129,12 +168,29 @@ impl ClaudeApprovalBridge {
                                 not_dispatched: false,
                             }
                         } else {
-                            EffectOutcome::failed("claude_tool_failed")
+                            EffectOutcome {
+                                status: "error",
+                                output,
+                                error: Some("claude_tool_failed"),
+                                input_diagnostic: None,
+                                artifacts: vec![],
+                                ended: true,
+                                materialization: None,
+                                not_dispatched: false,
+                            }
+                        });
+                        observe(ClaudeObservation::ToolResult {
+                            id: observed,
+                            name,
+                            succeeded,
+                            input,
+                            output_preview,
+                            exit_code,
                         });
                         return Ok(true);
                     }
                     ClaudeObservation::Approval(other) => {
-                        driver.decide(*other, false).await?;
+                        driver.defer_approval(other).await?;
                     }
                     ClaudeObservation::Completed { .. } => {
                         return Err("runtime_attempt_effect_unknown");
@@ -155,8 +211,19 @@ impl ClaudeApprovalBridge {
             }
             let _ = effect.await;
         }
+        driver.set_review_in_flight(false);
+        let flushed = driver.flush_pending_transcript();
         if let Some(error) = aborted {
             return Err(error);
+        }
+        flushed?;
+        if matches!(wire, Ok(false)) {
+            observe(ClaudeObservation::ToolDenied {
+                id,
+                name: tool_name,
+                input: tool_input,
+                reason: "approval_denied",
+            });
         }
         wire.map(|_| ())
     }
@@ -171,6 +238,12 @@ impl CapabilityProvider for ClaudeApprovalBridge {
                 WRITE,
                 "Review Claude file change",
                 "L2_local_write",
+            ),
+            (
+                SHELL_ALIAS,
+                SHELL,
+                "Review Claude shell command",
+                "L3_external_write",
             ),
         ]
         .into_iter()
@@ -200,6 +273,15 @@ impl CapabilityProvider for ClaudeApprovalBridge {
             .take()
             .filter(|call| call.args == args && call.capability == capability)
             .ok_or(CapabilityError("runtime_approval_missing"))?;
+        if capability == SHELL
+            && (!call.target.is_dir()
+                || !args["command"].as_str().is_some_and(|command| {
+                    !command.is_empty()
+                        && !super::super::permissions::command_accesses_protected_resource(command)
+                }))
+        {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
         Ok(Box::new(Effect { call, gate: None }))
     }
 }
@@ -213,11 +295,15 @@ impl PreparedEffect for Effect {
         &self.call.args
     }
 
+    fn working_directory(&self) -> Option<&Path> {
+        (self.call.capability == SHELL).then_some(self.call.target.as_path())
+    }
+
     fn permission(&self) -> ProviderPermission {
-        if self.call.capability == READ {
-            ProviderPermission::Read
-        } else {
-            ProviderPermission::FileWrite
+        match self.call.capability {
+            READ => ProviderPermission::Read,
+            SHELL => ProviderPermission::Shell,
+            _ => ProviderPermission::FileWrite,
         }
     }
 
@@ -225,8 +311,12 @@ impl PreparedEffect for Effect {
         Ok((self.call.capability == READ).then_some(self.call.target.as_path()))
     }
 
+    fn requires_once_approval(&self) -> bool {
+        self.call.capability == SHELL && self.call.force_approval
+    }
+
     fn requires_scoped_approval(&self) -> bool {
-        self.call.force_approval
+        self.call.capability != SHELL && self.call.force_approval
     }
 
     fn write_scope_facts(&self) -> Option<Value> {

@@ -93,14 +93,26 @@
         },
         "defaultAcpArgs": {
           "type": "array",
+          "maxItems": 8,
           "items": {
-            "enum": [
-              "acp",
-              "--acp",
-              "--experimental-acp"
-            ]
+            "$ref": "#/$defs/acpLaunchArg"
+          }
+        },
+        "binaryAcpArgs": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 8,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
           },
-          "maxItems": 1
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/$defs/acpLaunchArg"
+            }
+          }
         },
         "windowsNpmEntry": {
           "type": "string",
@@ -259,6 +271,20 @@
         "nativeBrowser"
       ]
     },
+    "managedInstall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supported", "kind"],
+      "properties": {
+        "supported": { "type": "boolean" },
+        "kind": { "enum": ["binary", "npm", "uvx"] },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "website": { "type": "string", "pattern": "^https://[^\\s]+$" },
+        "loginHint": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "manualCommand": { "type": "string", "minLength": 1, "maxLength": 400 }
+      }
+    },
     "settingsSchema": {
       "type": "array",
       "items": {
@@ -416,6 +442,14 @@
           }
         ]
       }
+    }
+  },
+  "$defs": {
+    "acpLaunchArg": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!.*(?:dangerously|yolo|no-sandbox|skip-permissions))[A-Za-z0-9@._+:/=,-]+$"
     }
   },
   "required": [

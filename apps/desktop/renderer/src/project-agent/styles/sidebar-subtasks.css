@@ -5,6 +5,7 @@
   --sidebar-subtask-blue-border: color-mix(in srgb, var(--sidebar-subtask-blue) 28%, transparent);
   --sidebar-subtask-tray: color-mix(in srgb, var(--paper-raised) 72%, var(--chrome-canvas));
   --sidebar-subtask-badge-ink: var(--paper-raised);
+  --sidebar-subtask-cutout: var(--chrome-canvas);
 }
 
 [data-theme="dark"] .ws-roster {
@@ -133,6 +134,7 @@
 }
 
 .pin-tray {
+  --sidebar-subtask-cutout: var(--sidebar-subtask-tray);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -250,9 +252,9 @@
 .bot-sidebar-task {
   position: relative;
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr);
+  grid-template-columns: 16px minmax(0, 1fr);
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   width: 100%;
   height: 28px;
   padding: 0 7px;
@@ -272,7 +274,27 @@ button.bot-sidebar-task {
 }
 
 .bot-sidebar-task:has(> .bot-sidebar-task-duration) {
-  grid-template-columns: 8px minmax(0, 1fr) max-content;
+  grid-template-columns: 16px minmax(0, 1fr) max-content;
+}
+
+.bot-sidebar-task > .bot-subtask-glyph,
+.bot-sidebar-task > .bot-sidebar-task-executor {
+  justify-self: center;
+}
+
+.bot-sidebar-task-executor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.bot-sidebar-task-executor > svg {
+  display: block;
+  flex: none;
 }
 
 .bot-sidebar-task:hover:not(.is-selected) {
@@ -280,8 +302,13 @@ button.bot-sidebar-task {
 }
 
 .bot-sidebar-task.is-selected {
+  --sidebar-subtask-cutout: color-mix(in srgb, var(--sidebar-subtask-blue) 13%, var(--chrome-canvas));
   background: var(--sidebar-subtask-blue-soft);
   font-weight: 580;
+}
+
+.pin-tray .bot-sidebar-task.is-selected {
+  --sidebar-subtask-cutout: color-mix(in srgb, var(--sidebar-subtask-blue) 13%, var(--sidebar-subtask-tray));
 }
 
 .bot-sidebar-task-title {
@@ -302,8 +329,9 @@ button.bot-sidebar-task {
 
 .bot-subtask-glyph {
   --peer-corner: round;
-  --bot-subtask-dot: var(--graphite-fade);
+  --bot-subtask-dot: var(--graphite-soft);
   --bot-subtask-glow: transparent;
+  position: relative;
   flex: none;
   width: 8px;
   height: 8px;
@@ -312,13 +340,41 @@ button.bot-sidebar-task {
   box-shadow: 0 0 0 3px var(--bot-subtask-glow);
 }
 
-:is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph,
-.bot-subtask-glyph[data-tone="active"] {
-  --bot-subtask-dot: var(--sidebar-subtask-blue);
-  --bot-subtask-glow: var(--sidebar-subtask-blue-soft);
+.bot-subtask-glyph--badge {
+  position: absolute;
+  inset-inline-end: -1px;
+  inset-block-end: -1px;
+  width: 6px;
+  height: 6px;
+  box-shadow: 0 0 0 1.5px var(--sidebar-subtask-cutout, var(--chrome-canvas)), 0 0 0 3.5px var(--bot-subtask-glow);
 }
 
-:is([data-tone="warn"], [data-task-tone="warn"]) .bot-subtask-glyph {
+:is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph,
+.bot-subtask-glyph[data-tone="active"] {
+  --bot-subtask-dot: var(--state-success);
+  --bot-subtask-glow: var(--state-success-soft);
+  --motion-pulse-floor: 0.72;
+  animation: motion-pulse-soft var(--za-motion-attention-pulse) ease-in-out infinite;
+}
+
+:is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph::after,
+.bot-subtask-glyph[data-tone="active"]::after {
+  --motion-ripple-peak: 0.45;
+  --motion-ripple-scale: 2.2;
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--ui-radius-circle);
+  background: var(--bot-subtask-dot);
+  pointer-events: none;
+  animation: motion-ripple var(--za-motion-attention-pulse) ease-in-out infinite;
+}
+
+:is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph--badge::after {
+  --motion-ripple-scale: 2.4;
+}
+
+:is([data-tone="warn"], [data-task-tone="warn"], [data-task-tone="waiting"]) .bot-subtask-glyph {
   --bot-subtask-dot: var(--state-warning);
   --bot-subtask-glow: var(--state-warning-soft);
 }
@@ -329,7 +385,7 @@ button.bot-sidebar-task {
 
 [data-task-tone="danger"] .bot-subtask-glyph {
   --bot-subtask-dot: var(--state-danger);
-  --bot-subtask-glow: color-mix(in srgb, var(--state-danger) 13%, transparent);
+  --bot-subtask-glow: var(--state-danger-soft);
 }
 
 .bot-subtask-toggle--hero .bot-subtask-glyph,
@@ -363,6 +419,7 @@ button.bot-sidebar-task {
 }
 
 .ws-pop.ws-subtask-peek {
+  --sidebar-subtask-cutout: var(--paper-raised);
   width: min(226px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: hidden;
@@ -376,9 +433,26 @@ button.bot-sidebar-task {
   border-bottom: 1px solid var(--chrome-hairline);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  :is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph,
+  .bot-subtask-glyph[data-tone="active"] {
+    animation: none;
+  }
+
+  :is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph::after,
+  .bot-subtask-glyph[data-tone="active"]::after {
+    display: none;
+    animation: none;
+  }
+}
+
 @media (forced-colors: active) {
   .bot-subtask-glyph {
     forced-color-adjust: none;
+    background: ButtonText;
+  }
+
+  .bot-subtask-glyph::after {
     background: ButtonText;
   }
 }

@@ -1,35 +1,23 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
 import test, { type TestContext } from 'node:test';
 import { prepareEvaluator, validateDraft } from '@peer-agent/interactive-content';
-import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveViewService } from '@peer-agent/runtime-node/interactive-results';
 import type { InteractiveOpenView, InteractiveResultsApi } from '@peer-agent/protocol';
 import { createInteractiveSession } from './interactiveSession.ts';
+import { createInteractiveTestHarness } from './interactiveTestHarness.ts';
 
 const program = '$x=2\n$name="Trial"\n$budget=100\nroot=Col([Input("name","Name",$name),NumberInput("x","Divisor",$x,0,10,1),NumberInput("budget","Budget",$budget,0,1000,1),Metric("Ratio",10/$x),Button("Set divisor",@Set($x,4))])';
 async function fixture(t: TestContext) {
-  const rootDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'interactive-session-')));
-  const results = createInteractiveResultStore({ rootDir, assertCompatibility: () => true });
-  const states = createInteractiveStateStore({ resultStore: results });
   const owner = { workspaceId: 'bot-a', conversationId: 'parent-a' };
   const draft = { publication: { kind: 'create' as const }, title: 'Trial', textFallback: 'Model trial, unverified.', inputs: [], program };
   const content = await validateDraft(draft);
-  const receipt = results.commitPublication({ owner, source: { conversationId: 'worker-a', planId: 'plan-a', sessionId: 'session-a', toolCallId: 'publish-a', executionEpoch: 'epoch-a' },
-    draft, content, provenance: [], dataLevel: 'D3_private', grant: { toolCallId: 'publish-a', grantId: 'grant-a', granted: true } }, () => true);
-  results.markIndexed(receipt.callRef, receipt.indexEntry);
-  const sender = new EventEmitter(), service = createInteractiveViewService({ resultStore: results, stateStore: states,
-    resolveSource: () => ({ owner, assertCurrent: () => true }) });
-  const adapt = (actual: EventEmitter) => Object.fromEntries(['open', 'readState', 'acquire', 'save', 'release', 'prepareFollowup']
-    .map(method => [method, async (request: unknown) => (service as unknown as Record<string, (sender: EventEmitter, request: unknown) => unknown>)[method](actual, request)])) as unknown as InteractiveResultsApi;
-  const api = adapt(sender), opened = await api.open({ reference: receipt.reference, requestId: 'open-a' });
+  const harness = createInteractiveTestHarness({ owner, content, title: draft.title, textFallback: draft.textFallback });
+  const sender = {};
+  const api = harness.adapt(sender), opened = await api.open({ reference: harness.reference, requestId: 'open-a' });
   if (!opened.ok) throw Error(opened.code);
   let sequence = 0;
   const evaluator = await prepareEvaluator(content), session = createInteractiveSession({ api, opened, evaluator, createId: () => `request-${++sequence}` });
-  t.after(() => { service.dispose(); states.close(); results.close(); rmSync(rootDir, { recursive: true, force: true }); });
-  return { api, opened, session, states, results, receipt, service, adapt, evaluator };
+  t.after(() => { harness.dispose(); });
+  return { api, opened, session, states: harness.states, operationsCount: harness.operationsCount, receipt: { reference: harness.reference }, adapt: harness.adapt, evaluator };
 }
 
 test('protected pasted state stays in unsaved memory, cannot reach host or SDK, and can be corrected', async t => {
@@ -142,7 +130,7 @@ test('draft preparation awaits its own receipt, retries the same frozen values a
   const frozen = f.session.snapshot().frozen!; assert.equal(frozen.values.$x, 3);
   f.session.editText('$x', '7'); assert.equal(await f.session.flush(), true);
   acknowledge!(); assert.equal(await preparing, false); assert.equal(f.session.snapshot().draftPreparation, 'failed');
-  const otherApi = f.adapt(new EventEmitter()), other = await otherApi.open({ reference: f.receipt.reference, requestId: 'takeover-view' });
+  const otherApi = f.adapt({}), other = await otherApi.open({ reference: f.receipt.reference, requestId: 'takeover-view' });
   if (!other.ok) throw Error(other.code);
   await otherApi.acquire({ handle: other.handle, expectedRevision: 2, takeover: true });
   assert.equal(await f.session.acquire(), false);
@@ -195,7 +183,7 @@ for (const committed of [false, true]) for (const settleFirst of [false, true]) 
   const newerText = committed ? settleFirst ? '4.' : '4.00' : null;
   const expectedValue = newerText === '4.00' ? 4 : 3;
   if (newerText) f.session.editText('$x', newerText);
-  const otherApi = f.adapt(new EventEmitter()), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
+  const otherApi = f.adapt({}), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
   if (!opened.ok) throw Error(opened.code);
   const other = createInteractiveSession({ api: otherApi, opened, evaluator: f.evaluator });
   assert.equal(await other.acquire(true), true); other.editText('$x', '7'); assert.equal(await other.flush(), true);
@@ -243,7 +231,7 @@ test('an absent save below the actual CAS checkpoint can settle without stealing
 
 test('a clean view without an unresolved save adopts the actual checkpoint when it explicitly takes over', async t => {
   const f = await fixture(t); await f.session.acquire(); f.session.editText('$x', '3'); await f.session.flush();
-  const otherApi = f.adapt(new EventEmitter()), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
+  const otherApi = f.adapt({}), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
   if (!opened.ok) throw Error(opened.code);
   const other = createInteractiveSession({ api: otherApi, opened, evaluator: f.evaluator });
   await other.acquire(true); other.editText('$x', '7'); await other.flush();
@@ -332,7 +320,7 @@ test('lost freeze acknowledgment uses the same confirmed revision even after a n
 
 test('writer takeover preserves the old editor draft and requires explicit reacquisition before it can save', async t => {
   const f = await fixture(t); await f.session.acquire(); f.session.editText('$x', '3');
-  const otherApi = f.adapt(new EventEmitter()), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
+  const otherApi = f.adapt({}), opened = await otherApi.open({ reference: f.receipt.reference, requestId: 'open-b' });
   if (!opened.ok) throw Error(opened.code);
   const other = createInteractiveSession({ api: otherApi, opened: opened as InteractiveOpenView, evaluator: f.evaluator });
   assert.equal(await other.acquire(), false);
@@ -355,7 +343,7 @@ test('local button updates preserve unrelated unfinished input and cannot publis
   assert.equal(f.session.snapshot().inputDrafts.$budget, '-');
   assert.equal(f.session.snapshot().calculationError, 'input_incomplete');
   assert.equal(f.session.applyAction({ steps: [{ type: 'tool' }] }), false);
-  assert.equal(f.results.storage.connect(f.receipt.reference.owner.workspaceId)!.db.prepare('SELECT COUNT(*) AS n FROM operations').get()!.n, 1);
+  assert.equal(f.operationsCount(), 1);
 });
 
 test('failed close keeps the editor; retrying an already-applied release is safe', async t => {

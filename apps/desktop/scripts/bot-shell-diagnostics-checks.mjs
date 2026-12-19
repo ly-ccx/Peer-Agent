@@ -3,11 +3,12 @@ import { readFileSync, existsSync, copyFileSync } from 'node:fs';
 import path from 'node:path';
 
 /** Actual UI, preload, IPC and save adapter; the native destination is controlled in this isolated fixture. */
-export async function checkBotShellDiagnostics({ page, app, report, exportFile, fixture, artifactDirectory }) {
+export async function checkBotShellDiagnostics({ page, app, report, exportFile, fixture, liveBot = null, artifactDirectory }) {
   const before = await page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'read' }));
   const catalog = await page.evaluate(() => window.peerAgent.projectAgentList());
   const projects = catalog.items.filter(item => item.profile.kind !== 'global');
-  assert.deepEqual(projects.map(item => item.workspaceId).sort(), fixture.bots.map(bot => bot.workspaceId).sort());
+  const expectedIds = [...fixture.bots.map(bot => bot.workspaceId), ...(liveBot ? [liveBot.workspaceId] : [])].sort();
+  assert.deepEqual(projects.map(item => item.workspaceId).sort(), expectedIds);
   assert.equal(catalog.items.length, projects.length + 1);
   assert.equal(before.ok, true);
   assert.equal(before.report.bots.length, catalog.items.length);
@@ -38,7 +39,10 @@ export async function checkBotShellDiagnostics({ page, app, report, exportFile, 
   assert.equal(saved.errors.length, 0); assert.ok(saved.bots.every(bot => bot.errors.length === 0));
   assert.ok(saved.bots.some(bot => bot.turns.some(turn => turn.outcome === 'done' && turn.durationMs >= 0)));
   assert.ok(saved.bots.every(bot => bot.inbox.events.length <= 200 && bot.turns.length <= 20 && bot.workspace === '.'));
-  for (const text of ['/Users/', '/private/', 'RC_UI_RECEIPT', 'RC scripted reply', fixture.bots[0].workspaceId, fixture.bots[0].path]) {
+  const privateFields = ['/Users/', '/private/', 'RC_UI_RECEIPT', 'RC scripted reply', fixture.bots[0].workspaceId, fixture.bots[0].path];
+  if (liveBot?.workspaceId) privateFields.push(liveBot.workspaceId);
+  if (liveBot?.path) privateFields.push(liveBot.path);
+  for (const text of privateFields) {
     assert.equal(body.includes(text), false, `private field escaped: ${text}`);
   }
   assert.equal(body.includes('unique-needle'), false);

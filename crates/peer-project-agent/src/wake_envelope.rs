@@ -50,6 +50,12 @@ pub struct InlineWakeItem {
     pub stall_anchor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initiated_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
 }
 
 pub(crate) fn wake_event_session_id(event: &Value) -> Option<&str> {
@@ -242,6 +248,9 @@ fn inline_item(
             .or_else(|| field(payload, "pendingAgentQuestion", 1000)),
         stall_anchor: field(payload, "stallAnchor", 256).or_else(|| field(payload, "stallId", 256)),
         initiated_by: field(payload, "initiatedBy", 64),
+        report_path: report.and_then(|item| item.report_path.clone()),
+        diff_path: report.and_then(|item| item.diff_path.clone()),
+        diff_summary: report.and_then(|item| item.diff_summary.clone()),
     }
 }
 
@@ -337,7 +346,17 @@ fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: us
             &output[..end]
         );
         if truncated {
-            text.push_str("Read the full output with get_session(detail=\"report\") if needed.\n");
+            match item.report_path.as_deref() {
+                Some(path) => {
+                    let _ = writeln!(
+                        text,
+                        "This preview is not the complete worker output. The full report is `{path}`. Page it with get_session(detail=\"report\", offset, maxChars)."
+                    );
+                }
+                None => text.push_str(
+                    "This preview is not the complete worker output. Page it with get_session(detail=\"report\", offset, maxChars).\n",
+                ),
+            }
         }
     }
     text
@@ -357,6 +376,9 @@ fn build_with_reports(
     let count = events.len().min(MAX_ITEMS);
     let chars = MAX_INLINE_WORKER_OUTPUT_CHARS.min((MAX_WAKE_ENVELOPE_BYTES / 2) / count.max(1));
     let mut message = String::from(HEADER);
+    if let Some(guidance) = candidate_review_guidance(events.iter().copied()) {
+        message.push_str(&guidance);
+    }
     let mut omitted = events.len() > count;
     let mut reports = HashMap::new();
     let mut coordination_event_ids = Vec::new();
@@ -390,11 +412,6 @@ fn build_with_reports(
             reports.insert(report.summary.session_id.clone(), report);
         }
         message.push_str(&row);
-        if event["matterOutboxId"].is_number()
-            && let Some(id) = event["eventId"].as_str()
-        {
-            coordination_event_ids.push(id.to_owned());
-        }
     }
     if omitted {
         message.push_str(OMITTED);
@@ -405,6 +422,46 @@ fn build_with_reports(
         reports,
         coordination_event_ids,
     }
+}
+
+fn candidate_verification_passed(candidate: &serde_json::Map<String, Value>) -> bool {
+    [
+        "independentVerification",
+        "verification",
+        "independentVerifier",
+    ]
+    .into_iter()
+    .any(|key| candidate.get(key).and_then(Value::as_str) == Some("passed"))
+}
+
+pub(crate) fn candidate_review_guidance<'a>(
+    events: impl IntoIterator<Item = &'a Value>,
+) -> Option<String> {
+    let candidates: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| event["payload"]["candidateReview"].as_object())
+        .take(4)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let all_passed = candidates
+        .iter()
+        .all(|candidate| candidate_verification_passed(candidate));
+    let any_passed = candidates
+        .iter()
+        .any(|candidate| candidate_verification_passed(candidate));
+    let verification_guidance = if all_passed {
+        "Host independent verification already passed (`passed`). Focus your review on checking the `report.md` evidence chain, Git diff correctness, and `spec.md` completion criteria; unless you spot a suspicious gap, do not re-run the already-passed full test or check suites from scratch."
+    } else if any_passed {
+        "For candidates whose host independent verification already passed (`passed`), focus on checking the `report.md` evidence chain, Git diff correctness, and `spec.md` completion criteria without re-running already-passed full test suites unless you spot a suspicious gap; for candidates without passed host verification, perform full verification against `spec.md` and the recorded evidence."
+    } else {
+        "Host independent verification has not passed. Perform full verification of `report.md`, the Git diff, candidate evidence, and `spec.md` completion criteria (running checks where evidence is missing or unverified)."
+    };
+    Some(format!(
+        "\nHost candidate review facts: {}\n{verification_guidance}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\nWhen calling matter_resolve(outcome=done), put a concise, objective delivery summary in `summary` for the delivery card. Your final natural-language reply in this review turn will be bridged directly into the main chat right after the delivery card for the user: use a brief, natural conversational tone to share key outcomes, remaining risks or unverified items, and recommended next steps (do not repeat the card summary verbatim). If the delivery card is already clear enough and nothing extra needs to be said, output exactly NO_REPLY to stay silent.\n",
+        json!(candidates),
+    ))
 }
 
 pub fn build_inline_wake_message(
@@ -528,5 +585,128 @@ mod tests {
         }
         let message = build_with_reports(&events[..1], |_| Some(report.clone())).message;
         assert!(!message.contains("planProgress:"));
+    }
+
+    #[test]
+    fn candidate_review_guidance_streamlines_when_host_verification_passed() {
+        for field in [
+            "independentVerification",
+            "verification",
+            "independentVerifier",
+        ] {
+            let events = [json!({
+                "eventId": "matter-wake-1",
+                "kind": "session_ended",
+                "payload": {
+                    "status": "result_ready",
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-1", "runId": "r-1"},
+                        field: "passed"
+                    }
+                }
+            })];
+            let guidance = candidate_review_guidance(&events)
+                .expect("candidate review guidance should be emitted");
+            assert!(
+                guidance.contains("Host independent verification already passed (`passed`)"),
+                "field {field}: {guidance}"
+            );
+            assert!(
+                guidance.contains("report.md")
+                    && guidance.contains("Git diff")
+                    && guidance.contains("spec.md")
+                    && guidance.contains("do not re-run the already-passed full test"),
+                "field {field}: {guidance}"
+            );
+            assert!(guidance.contains("matter_resolve(outcome=done)"));
+            assert!(guidance.contains("Review approval does not authorize merging a branch."));
+        }
+    }
+
+    #[test]
+    fn candidate_review_guidance_requires_full_review_when_host_verification_not_passed() {
+        for value in [json!("failed"), json!("not_required"), Value::Null] {
+            let events = [json!({
+                "eventId": "matter-wake-2",
+                "kind": "session_ended",
+                "payload": {
+                    "status": "result_ready",
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-2", "runId": "r-2"},
+                        "independentVerification": value
+                    }
+                }
+            })];
+            let guidance = candidate_review_guidance(&events)
+                .expect("candidate review guidance should be emitted");
+            assert!(
+                guidance.contains("Host independent verification has not passed"),
+                "{guidance}"
+            );
+            assert!(guidance.contains("Perform full verification"), "{guidance}");
+            assert!(
+                !guidance.contains("do not re-run the already-passed full test"),
+                "{guidance}"
+            );
+        }
+
+        // Mixed batch: one passed and one unverified must still require full verification for unverified items.
+        let mixed = [
+            json!({
+                "eventId": "matter-wake-passed",
+                "payload": {
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-a"},
+                        "independentVerification": "passed"
+                    }
+                }
+            }),
+            json!({
+                "eventId": "matter-wake-failed",
+                "payload": {
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-b"},
+                        "independentVerification": "failed"
+                    }
+                }
+            }),
+        ];
+        let mixed_guidance = candidate_review_guidance(&mixed).unwrap();
+        assert!(mixed_guidance.contains("without re-running already-passed full test suites"));
+        assert!(mixed_guidance.contains(
+            "for candidates without passed host verification, perform full verification"
+        ));
+    }
+
+    #[test]
+    fn candidate_review_guidance_specifies_delivery_summary_vs_main_chat_reply_and_no_reply() {
+        let events = [json!({
+            "eventId": "matter-wake-delivery-division",
+            "kind": "session_ended",
+            "payload": {
+                "status": "result_ready",
+                "candidateReview": {
+                    "candidate": {"matterId": "m-3", "runId": "r-3"},
+                    "independentVerification": "passed"
+                }
+            }
+        })];
+        let guidance = candidate_review_guidance(&events)
+            .expect("candidate review guidance should be emitted");
+        assert!(
+            guidance.contains("matter_resolve(outcome=done)")
+                && guidance.contains("`summary`")
+                && guidance.contains("delivery card"),
+            "guidance must assign concise objective summary to delivery card: {guidance}"
+        );
+        assert!(
+            guidance.contains("bridged directly into the main chat right after the delivery card")
+                && guidance.contains("do not repeat the card summary verbatim"),
+            "guidance must explain final reply bridges into main chat after delivery card: {guidance}"
+        );
+        assert!(
+            guidance.contains("output exactly NO_REPLY"),
+            "guidance must offer NO_REPLY when no extra message is needed: {guidance}"
+        );
     }
 }

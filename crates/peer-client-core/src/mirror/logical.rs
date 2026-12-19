@@ -1,0 +1,299 @@
+use super::*;
+use crate::{LegacyAnchor, LegacySource, LogicalSnapshotV2};
+
+pub(super) const SCHEMA:&str="
+CREATE TABLE IF NOT EXISTS logical_snapshots(
+ host_id TEXT,workspace_id TEXT,logical_id TEXT,generation INTEGER NOT NULL,seq INTEGER NOT NULL,body BLOB NOT NULL,
+ PRIMARY KEY(host_id,workspace_id,logical_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS logical_anchors(
+ host_id TEXT,workspace_id TEXT,logical_id TEXT,source BLOB,target BLOB NOT NULL,legacy BLOB,
+ PRIMARY KEY(host_id,workspace_id,logical_id,source)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS logical_source ON logical_anchors(host_id,source);
+CREATE TABLE IF NOT EXISTS logical_operations(
+ host_id TEXT,workspace_id TEXT,logical_id TEXT,operation_id TEXT,body BLOB NOT NULL,
+ PRIMARY KEY(host_id,workspace_id,logical_id,operation_id)) WITHOUT ROWID;";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedLinkV2 {
+    pub workspace_id: String,
+    pub logical_conversation_id: String,
+    pub target: LegacyAnchor,
+    pub cached: Option<D3Entity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OfflineMutationV2 {
+    pub operation_id: String,
+    pub action_id: String,
+    pub expected_version: u64,
+    pub answers: Option<serde_json::Value>,
+}
+
+impl OfflineMirror {
+    pub fn apply_logical_snapshot(&self, host: &str, s: &LogicalSnapshotV2) -> Result<()> {
+        let w = &s.workspace_id;
+        let p = &s.projection;
+        let l = &p.logical_conversation_id;
+        if ![host, w, l].into_iter().all(valid_id) || p.next_cursor.is_some() || p.reset_required {
+            return Err(Error::Invalid);
+        }
+        let mut db = self.db.lock().map_err(|_| Error::Offline)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT INTO logical_snapshots VALUES(?,?,?,?,?,?) ON CONFLICT(host_id,workspace_id,logical_id)
+        DO UPDATE SET generation=excluded.generation,seq=excluded.seq,body=excluded.body
+        WHERE (excluded.generation,excluded.seq)>=(generation,seq)",params![host,w,l,p.generation,p.snapshot_seq,encode(s)?])?!=1{return Err(Error::Conflict)}
+        let matters: Vec<_> = s
+            .legacy_map
+            .iter()
+            .filter_map(|m| match &m.source {
+                LegacySource::Matter { matter_id } => Some(matter_id),
+                _ => None,
+            })
+            .collect();
+        tx.execute("DELETE FROM logical_anchors WHERE host_id=? AND workspace_id=? AND logical_id=?
+           AND json_extract(CAST(source AS TEXT),'$.kind')='matter'
+           AND json_extract(CAST(source AS TEXT),'$.matterId') NOT IN (SELECT value FROM json_each(?))",
+           params![host,w,l,serde_json::to_string(&matters).map_err(|_|Error::Invalid)?])?;
+        for m in &s.legacy_map {
+            let key = match &m.source {
+                LegacySource::Message {
+                    conversation_id,
+                    message_id,
+                } => format!("message/{conversation_id}/{message_id}"),
+                LegacySource::Matter { matter_id } => format!("matter/{w}/{matter_id}"),
+            };
+            let legacy = cached::<D3Entity>(&tx, host, "d3", &key)?
+                .filter(|entity| match (&m.source, entity) {
+                    (
+                        LegacySource::Message {
+                            conversation_id,
+                            message_id,
+                        },
+                        D3Entity::Message(x),
+                    ) => {
+                        x.message.bot_id == *w
+                            && x.conversation_id == *conversation_id
+                            && x.message.message_id == *message_id
+                    }
+                    (LegacySource::Matter { matter_id }, D3Entity::Matter(x)) => {
+                        x.workspace_id == *w && x.matter_id == *matter_id
+                    }
+                    _ => false,
+                })
+                .map(|entity| encode(&entity))
+                .transpose()?;
+            if tx.execute("INSERT INTO logical_anchors VALUES(?,?,?,?,?,?) ON CONFLICT(host_id,workspace_id,logical_id,source)
+            DO UPDATE SET legacy=COALESCE(excluded.legacy,legacy) WHERE target=excluded.target",
+            params![host,w,l,bounded(&m.source)?,bounded(&m.target)?,legacy])?!=1{return Err(Error::Conflict)}
+        }
+        tx.commit()?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn logical_snapshot(
+        &self,
+        host: &str,
+        w: &str,
+        l: &str,
+    ) -> Result<Option<LogicalSnapshotV2>> {
+        let db = self.db.lock().map_err(|_| Error::Offline)?;
+        let bytes=db.query_row("SELECT body FROM logical_snapshots WHERE host_id=? AND workspace_id=? AND logical_id=?",params![host,w,l],|r|r.get::<_,Vec<u8>>(0)).optional()?;
+        bytes.map(|b| decode(&b)).transpose()
+    }
+
+    pub fn resolve_link(
+        &self,
+        host: &str,
+        source: &LegacySource,
+    ) -> Result<Option<ResolvedLinkV2>> {
+        let db = self.db.lock().map_err(|_| Error::Offline)?;
+        let mut q=db.prepare("SELECT workspace_id,logical_id,target,legacy FROM logical_anchors WHERE host_id=? AND source=? LIMIT 2")?;
+        let mut rows = q.query(params![host, bounded(source)?])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let link = ResolvedLinkV2 {
+            workspace_id: row.get(0)?,
+            logical_conversation_id: row.get(1)?,
+            target: decode(&row.get::<_, Vec<u8>>(2)?)?,
+            cached: row
+                .get::<_, Option<Vec<u8>>>(3)?
+                .map(|b| decode(&b))
+                .transpose()?,
+        };
+        if rows.next()?.is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(Some(link))
+    }
+
+    /// Local admission only. A duplicate never authorizes a second send.
+    pub fn enqueue_logical(
+        &self,
+        host: &str,
+        w: &str,
+        l: &str,
+        m: &OfflineMutationV2,
+    ) -> Result<bool> {
+        if ![host, w, l, &m.operation_id].into_iter().all(valid_id)
+            || m.action_id.is_empty()
+            || m.expected_version == 0
+        {
+            return Err(Error::Invalid);
+        }
+        let bytes = bounded(m)?;
+        let mut db = self.db.lock().map_err(|_| Error::Offline)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let added=tx.execute("INSERT INTO logical_operations SELECT host_id,workspace_id,logical_id,?,? FROM logical_snapshots WHERE host_id=? AND workspace_id=? AND logical_id=? ON CONFLICT DO NOTHING",params![m.operation_id,bytes,host,w,l])?==1;
+        if !added&&!tx.prepare("SELECT 1 FROM logical_operations WHERE host_id=? AND workspace_id=? AND logical_id=? AND operation_id=? AND body=?")?.exists(params![host,w,l,m.operation_id,bytes])?{return Err(Error::Conflict)}
+        tx.commit()?;
+        Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConversationMessage, LegacyIdMapping, LogicalConversationProjectionV2, Message};
+    #[test]
+    fn e03_legacy_snapshot_links_replay_and_host_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("old.sqlite");
+        let db = OfflineMirror::open(&path).unwrap();
+        let source = |c: &str| LegacySource::Message {
+            conversation_id: c.into(),
+            message_id: "same".into(),
+        };
+        for (host, seq) in [("host-a", 3), ("host-b", 7)] {
+            let msg = Message {
+                bot_id: "w".into(),
+                message_id: "same".into(),
+                text: host.into(),
+                author: "user".into(),
+            };
+            db.apply_d3_snapshot(host,D3Snapshot{event_seq:1,next_offset:None,entities:vec![D3Entity::Matter(serde_json::from_value(serde_json::json!({"workspaceId":"w","matterId":"m","title":host,"status":"active","revision":1,"blockers":[],"externalLinks":[]})).unwrap()),D3Entity::Message(ConversationMessage{conversation_id:"sibling".into(),created_at_ms:1,message:msg})]},1).unwrap();
+            let before = db.snapshot(Some(host)).unwrap();
+            let mut s = LogicalSnapshotV2 {
+                workspace_id: "w".into(),
+                projection: LogicalConversationProjectionV2 {
+                    schema_version: peer_protocol::projection::VersionOne,
+                    generation: 1,
+                    snapshot_seq: seq,
+                    logical_conversation_id: "L".into(),
+                    segment_no: 1,
+                    source_watermarks: Default::default(),
+                    items: vec![],
+                    actions: vec![],
+                    attempts: vec![],
+                    rail: vec![],
+                    tombstones: vec![],
+                    next_cursor: None,
+                    reset_required: false,
+                    archived_total: None,
+                    has_more_archived: None,
+                    next_archived_cursor: None,
+                },
+                legacy_map: vec![
+                    LegacyIdMapping {
+                        source: source("sibling"),
+                        target: LegacyAnchor::Timeline {
+                            seq,
+                            anchor: host.into(),
+                        },
+                    },
+                    LegacyIdMapping {
+                        source: source("hidden"),
+                        target: LegacyAnchor::Archive {
+                            matter_id: "m".into(),
+                        },
+                    },
+                    LegacyIdMapping {
+                        source: LegacySource::Matter {
+                            matter_id: "m".into(),
+                        },
+                        target: LegacyAnchor::Matter {
+                            matter_id: "m".into(),
+                        },
+                    },
+                ],
+            };
+            db.apply_logical_snapshot(host, &s).unwrap();
+            assert_eq!(before, db.snapshot(Some(host)).unwrap());
+            s.projection.snapshot_seq -= 1;
+            assert!(matches!(
+                db.apply_logical_snapshot(host, &s),
+                Err(Error::Conflict)
+            ));
+        }
+        drop(db);
+        let db = OfflineMirror::open(&path).unwrap();
+        for (host, seq) in [("host-a", 3), ("host-b", 7)] {
+            assert_eq!(
+                db.logical_snapshot(host, "w", "L")
+                    .unwrap()
+                    .unwrap()
+                    .projection
+                    .snapshot_seq,
+                seq
+            );
+            let link = db.resolve_link(host, &source("sibling")).unwrap().unwrap();
+            assert_eq!(
+                link.target,
+                LegacyAnchor::Timeline {
+                    seq,
+                    anchor: host.into()
+                }
+            );
+            assert!(matches!(link.cached,Some(D3Entity::Message(m)) if m.message.text==host));
+            assert!(matches!(
+                db.resolve_link(host, &source("hidden"))
+                    .unwrap()
+                    .unwrap()
+                    .target,
+                LegacyAnchor::Archive { .. }
+            ));
+            assert!(
+                matches!(db.resolve_link(host,&LegacySource::Matter{matter_id:"m".into()}).unwrap().unwrap().cached,Some(D3Entity::Matter(m)) if m.title==host)
+            );
+            assert!(matches!(
+                db.resolve_link(
+                    host,
+                    &LegacySource::Matter {
+                        matter_id: "m".into()
+                    }
+                )
+                .unwrap()
+                .unwrap()
+                .target,
+                LegacyAnchor::Matter { .. }
+            ));
+            for id in ["decision_gate", "retry_attempt"] {
+                let mut m = OfflineMutationV2 {
+                    operation_id: id.into(),
+                    action_id: id.into(),
+                    expected_version: 1,
+                    answers: (id == "decision_gate").then(|| serde_json::json!({"answer":host})),
+                };
+                assert!(db.enqueue_logical(host, "w", "L", &m).unwrap());
+                assert!(
+                    !OfflineMirror::open(&path)
+                        .unwrap()
+                        .enqueue_logical(host, "w", "L", &m)
+                        .unwrap()
+                );
+                m.expected_version += 1;
+                assert!(matches!(
+                    db.enqueue_logical(host, "w", "L", &m),
+                    Err(Error::Conflict)
+                ));
+            }
+        }
+        assert!(
+            db.resolve_link("host-c", &source("sibling"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}

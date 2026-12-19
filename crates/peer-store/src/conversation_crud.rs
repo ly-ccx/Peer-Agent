@@ -438,7 +438,7 @@ fn find_position(index: &[Value], id: &str) -> Option<usize> {
 }
 
 fn decode_jsonl_messages(path: &Path) -> Result<Vec<Value>, StoreError> {
-    let Some((file, _)) = files::open(path, u64::MAX)? else {
+    let Some((file, _)) = files::open_logical(path, u64::MAX)? else {
         return Ok(Vec::new());
     };
     let mut reader = BufReader::new(file);
@@ -527,11 +527,11 @@ fn read_jsonl_byte_window(
     limit: usize,
     before_byte: Option<u64>,
 ) -> Result<(Vec<Value>, Option<String>, bool), StoreError> {
-    let Some((mut file, identity)) = files::open(path, u64::MAX)? else {
+    let Some((mut file, identity)) = files::open_logical(path, u64::MAX)? else {
         return Ok((Vec::new(), None, false));
     };
     let size = identity.size;
-    let mut end = match before_byte {
+    let end = match before_byte {
         Some(0) => return Ok((Vec::new(), None, false)),
         Some(before) => before.min(size),
         None => size,
@@ -547,31 +547,24 @@ fn read_jsonl_byte_window(
     let mut read_older = |position: &mut u64,
                           pieces: &mut Vec<Vec<u8>>,
                           newlines: &mut usize|
-     -> Result<bool, StoreError> {
-        if *position == 0 {
-            return Ok(false);
-        }
+     -> Result<(), StoreError> {
         let read_size = (CHUNK_BYTES as u64).min(*position) as usize;
         let start = *position - read_size as u64;
         file.seek(SeekFrom::Start(start))
             .map_err(|_| StoreError::ReadFailed)?;
         let mut buf = vec![0u8; read_size];
-        let count = file.read(&mut buf).map_err(|_| StoreError::ReadFailed)?;
-        if count == 0 {
-            *position = start;
-            return Ok(false);
-        }
-        buf.truncate(count);
+        // A logical read can stop at a seal. Fill the entire range before
+        // advancing backwards, or the next segment's bytes would be skipped.
+        file.read_exact(&mut buf)
+            .map_err(|_| StoreError::ReadFailed)?;
         *newlines += buf.iter().filter(|&&b| b == b'\n').count();
         pieces.push(buf);
         *position = start;
-        Ok(true)
+        Ok(())
     };
 
     while position > 0 && newlines < limit {
-        if !read_older(&mut position, &mut pieces, &mut newlines)? {
-            break;
-        }
+        read_older(&mut position, &mut pieces, &mut newlines)?;
     }
 
     let join_pieces = |pieces: &[Vec<u8>]| -> Vec<u8> {
@@ -591,9 +584,7 @@ fn read_jsonl_byte_window(
     while line_count < limit && position > 0 {
         let before_newlines = newlines;
         while position > 0 && newlines == before_newlines {
-            if !read_older(&mut position, &mut pieces, &mut newlines)? {
-                break;
-            }
+            read_older(&mut position, &mut pieces, &mut newlines)?;
         }
         combined = join_pieces(&pieces);
         line_count = extract_newest_lines(&combined, position, limit).len();
@@ -628,7 +619,6 @@ fn read_jsonl_byte_window(
     } else {
         None
     };
-    let _ = &mut end;
     Ok((messages, cursor, has_more))
 }
 
@@ -672,7 +662,13 @@ impl ConversationStore {
         if files::identity(&path)?.is_none() {
             return Ok(Vec::new());
         }
-        let rows = log::read_records(&path, None)?;
+        if let Some(rows) = crate::store_index::conversations(&path) {
+            return Ok(rows.into_iter().map(normalize_meta).collect());
+        }
+        let mut rows = log::read_records(&path, None)?;
+        if let Some(root) = self.directory.parent() {
+            crate::usage_ledger::monthly::apply_all(root, &mut rows)
+        }
         Ok(rows.into_iter().map(normalize_meta).collect())
     }
 
@@ -771,12 +767,21 @@ impl ConversationStore {
             None
         };
 
-        Ok(json!({
+        let mut page = json!({
             "items": page_items,
             "nextCursor": next_cursor,
             "hasMore": has_more,
             "total": total,
-        }))
+        });
+        if let Some(root) = self.directory.parent()
+            && root.join(".store-index.lease").is_file()
+            && crate::store_index::open(root).is_err()
+        {
+            page["partial"] = Value::Bool(true);
+            page["watermark"] =
+                Value::String(files::fingerprint(&[files::identity(&self.index_path())?]));
+        }
+        Ok(page)
     }
 
     pub fn list_all_metas_with_counts(&self) -> Result<Vec<Value>, StoreError> {
@@ -1005,11 +1010,13 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let index = self.read_index_snapshot()?;
-        let Some(row) = index.metadata(id) else {
+        if files::identity(&self.index_path())?.is_none() {
+            return Ok(None);
+        }
+        let Some(row) = self.read_metadata(id)?.metadata else {
             return Ok(None);
         };
-        let meta = with_message_count(normalize_meta(row.clone()));
+        let meta = with_message_count(normalize_meta(row));
         let body_path = self.directory.join(format!("{id}.jsonl"));
         let stream_path = self.directory.join(format!("{id}.stream.json"));
 
@@ -1023,6 +1030,19 @@ impl ConversationStore {
             })));
         }
 
+        let before = before.filter(|v| !v.is_empty());
+        if before.is_none_or(|v| !v.bytes().all(|b| b.is_ascii_digit())) {
+            let n = limit.filter(|n| *n > 0).unwrap_or(DEFAULT_OPEN_WINDOW);
+            match crate::store_index::tail::page(self, id, before, n) {
+                Ok((window, cursor)) => {
+                    return Ok(Some(
+                        json!({"meta":meta,"window":window,"cursor":cursor,"hasMore":cursor.is_some()}),
+                    ));
+                }
+                Err(e) if before.is_some_and(|v| v.starts_with("p1.")) => return Err(e),
+                _ => (),
+            }
+        }
         let before_byte = if let Some(raw_before) = before.filter(|s| !s.is_empty()) {
             if !raw_before.bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(Some(json!({
@@ -1108,18 +1128,101 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read_records(&file, None)?;
-        let Some(pos) = find_position(&index, id) else {
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
             return Ok(None);
         };
-        let now = now_iso()?;
-        index[pos]["title"] = json!(title);
-        index[pos]["titleSource"] = json!(
+        let mut row = selected.metadata;
+        row["title"] = json!(title);
+        row["titleSource"] = json!(
             source
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("manual")
         );
+        row["updatedAt"] = json!(now_iso()?);
+        preview(&mut row, &[]);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        self.write_change_event(&updated, "metadata-updated");
+        Ok(Some(updated))
+    }
+
+    /// Refresh the account fingerprint of an existing conversation lock when the
+    /// thread still points at that same engine.
+    pub fn refresh_locked_runtime(
+        &self,
+        id: &str,
+        locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
+    ) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let mut index = log::read_records(&file, None)?;
+        let Some(pos) = find_position(&index, id) else {
+            return Ok(None);
+        };
+        if let Some(existing) = index[pos]
+            .get("lockedRuntime")
+            .filter(|value| !value.is_null())
+        {
+            let existing: peer_protocol::runtime_harness::LockedConversationRuntime =
+                serde_json::from_value(existing.clone()).map_err(|_| StoreError::InvalidInput)?;
+            if existing.instance_id != locked.instance_id
+                || existing.manifest_id != locked.manifest_id
+                || existing.kind != locked.kind
+            {
+                return Ok(Some(with_message_count(normalize_meta(index[pos].clone()))));
+            }
+        }
+        let now = now_iso()?;
+        index[pos]["lockedRuntime"] = json!(locked);
+        index[pos]["updatedAt"] = json!(now);
+        preview(&mut index[pos], &[]);
+        let updated = with_message_count(normalize_meta(index[pos].clone()));
+        log::replace_records(&file, &index, None)?;
+        self.write_change_event(&updated, "metadata-updated");
+        Ok(Some(updated))
+    }
+
+    /// Update a conversation's active runtime selection in place (seamless engine switch).
+    pub fn set_conversation_runtime(
+        &self,
+        id: &str,
+        locked: Option<&peer_protocol::runtime_harness::LockedConversationRuntime>,
+        candidate: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let mut index = log::read_records(&file, None)?;
+        let Some(pos) = find_position(&index, id) else {
+            return Ok(None);
+        };
+        if let Some(locked) = locked {
+            index[pos]["lockedRuntime"] = json!(locked);
+        }
+        if let Some(candidate) = candidate {
+            index[pos]["runtimeCandidate"] = json!(candidate);
+        }
+        let now = now_iso()?;
         index[pos]["updatedAt"] = json!(now);
         preview(&mut index[pos], &[]);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
@@ -1610,6 +1713,230 @@ impl ConversationStore {
         log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(next_usage))
+    }
+
+    pub fn update_automation_create_context(
+        &self,
+        id: &str,
+        context: &Value,
+    ) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(None);
+        };
+        let mut row = selected.metadata;
+        if context.is_null() {
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("automationCreateContext");
+            }
+        } else {
+            row["automationCreateContext"] = context.clone();
+        }
+        row["updatedAt"] = json!(now_iso()?);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        self.write_change_event(&updated, "metadata-updated");
+        Ok(Some(updated))
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(None);
+        };
+        let mut row = selected.metadata;
+        let now = now_iso()?;
+        row["lastReadAt"] = json!(now);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        Ok(Some(updated))
+    }
+
+    pub fn list_selection_children(
+        &self,
+        parent_conversation_id: &str,
+    ) -> Result<Vec<Value>, StoreError> {
+        if !valid_id(parent_conversation_id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let file = self.directory.join("index.jsonl");
+        if files::identity(&file)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows = log::read_records(&file, None)?;
+        let mut out = Vec::new();
+        for row in rows {
+            if row["selectionOrigin"]["parentConversationId"].as_str()
+                != Some(parent_conversation_id)
+            {
+                continue;
+            }
+            let source_ref = row["selectionOrigin"]["reference"].clone();
+            let has_draft = row["selectionDraft"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || row["selectionDraft"]["references"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty());
+            let mut meta = with_message_count(normalize_meta(row));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("selectionOrigin");
+                obj.remove("selectionDraft");
+                obj.insert("parentConversationId".into(), json!(parent_conversation_id));
+                obj.insert("sourceReference".into(), source_ref);
+                obj.insert("hasDraft".into(), json!(has_draft));
+            }
+            out.push(meta);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_selection_child_record(
+        &self,
+        parent_conversation_id: &str,
+        request_id: &str,
+        request_selection: &Value,
+        build_child: impl FnOnce(&Value) -> Result<Value, String>,
+    ) -> Result<Result<Value, String>, StoreError> {
+        if !valid_id(parent_conversation_id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let mut index = if files::identity(&file)?.is_some() {
+            log::read_records(&file, None)?
+        } else {
+            Vec::new()
+        };
+        let Some(parent) = index
+            .iter()
+            .find(|row| row["id"].as_str() == Some(parent_conversation_id))
+            .cloned()
+        else {
+            return Ok(Err("CHILD_PARENT_MISSING".to_owned()));
+        };
+        if let Some(existing) = index.iter().find(|row| {
+            row["selectionOrigin"]["parentConversationId"].as_str() == Some(parent_conversation_id)
+                && row["selectionOrigin"]["requestId"].as_str() == Some(request_id)
+        }) {
+            if &existing["selectionOrigin"]["requestSelection"] != request_selection {
+                return Ok(Err("CHILD_REQUEST_CONFLICT".to_owned()));
+            }
+            return Ok(Ok(with_message_count(normalize_meta(existing.clone()))));
+        }
+        let child = match build_child(&parent) {
+            Ok(child) => child,
+            Err(code) => return Ok(Err(code)),
+        };
+        let mut normalized = normalize_meta(child);
+        preview(&mut normalized, &[]);
+        index.push(normalized.clone());
+        log::replace_records(&file, &index, None)?;
+        let published = with_message_count(normalized);
+        self.write_change_event(&published, "created");
+        Ok(Ok(published))
+    }
+
+    pub fn update_selection_child_draft(
+        &self,
+        id: &str,
+        text: &str,
+        reference_ids: &[String],
+    ) -> Result<Result<Value, String>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
+            return Ok(Err("SESSION_CHILD_MISSING".to_owned()));
+        };
+        let mut row = selected.metadata;
+        if !row.get("selectionOrigin").is_some_and(Value::is_object) {
+            return Ok(Err("SESSION_CHILD_MISSING".to_owned()));
+        }
+        let mut owned: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        if let Some(origin_ref) = row["selectionOrigin"].get("reference")
+            && let Some(ref_id) = origin_ref["id"].as_str()
+        {
+            owned.insert(ref_id.to_owned(), origin_ref.clone());
+        }
+        if let Some(existing_refs) = row["selectionDraft"]["references"].as_array() {
+            for r in existing_refs {
+                if let Some(ref_id) = r["id"].as_str() {
+                    owned.insert(ref_id.to_owned(), r.clone());
+                }
+            }
+        }
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for ref_id in reference_ids {
+            if seen.insert(ref_id.as_str()) {
+                unique_ids.push(ref_id.as_str());
+            }
+        }
+        let mut resolved_refs = Vec::with_capacity(unique_ids.len());
+        for ref_id in unique_ids {
+            let Some(found) = owned.get(ref_id) else {
+                return Ok(Err("CHILD_DRAFT_REFERENCE_INVALID".to_owned()));
+            };
+            resolved_refs.push(found.clone());
+        }
+        let draft = json!({
+            "text": text,
+            "references": resolved_refs,
+        });
+        row["selectionDraft"] = draft.clone();
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
+        Ok(Ok(draft))
     }
 }
 

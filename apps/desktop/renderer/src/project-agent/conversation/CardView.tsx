@@ -1,8 +1,9 @@
+import { HandoffCardView } from './HandoffCardView';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
-import type { GoalTask } from '@peer-agent/protocol';
+import type { GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useContext, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -10,20 +11,19 @@ import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage'
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatCard, BotChatCardAction } from '../state/botConversationState';
 import { readBotCards } from '../state/botConversationState';
-import { agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
+import { acpDenialCardDetail, protocolTimeoutDetail, agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
 import { budgetFailureDetail } from '../state/replyRecoveryState';
 import { cardActionErrorKey } from '../state/cardActionError';
 import { CompletionReview } from './CompletionReview';
 import { BotInputContext } from './BotInputContext';
 import { useQuestionDismissal } from './useQuestionDismissal';
 import { useCardPresence } from './useCardPresence';
-import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
+import { isProjectCreationCapability } from '../state/globalConcierge';
 import { DirectApprovalReview, ProjectCreationReview, projectCreationReview } from './DirectApprovalReview';
 import { ApprovalCardFooter, allowOnceLabel, singleApprovalScope } from './ApprovalCardChrome';
 import { approvalPresentation } from './approvalPresentation';
 import { ApprovalReceipt } from './ApprovalReceipt';
 import type { BotWorkIndex } from '../state/botWorkState';
-import { useResourceRead } from '../../ui/resources/useResourceState';
 import { useTaskReport } from '../state/useTaskReport';
 
 /**
@@ -38,6 +38,7 @@ export function CardView({
   i18n,
   workIndex,
   onOpenWork,
+  onCiteToBot,
   previewPlan = false,
   onDone,
 }: {
@@ -49,6 +50,7 @@ export function CardView({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly previewPlan?: boolean;
   readonly onDone?: () => void;
 }) {
@@ -58,7 +60,7 @@ export function CardView({
     <div className="bot-cards">
       {presence.visible.map((card) => (
         <CardItem actionsReady={actionsReady} creating={creating?.has(card.cardId) ?? false} key={card.cardId} workspaceId={workspaceId} workspacePath={workspacePath} card={card} i18n={i18n}
-          workIndex={workIndex} onOpenWork={onOpenWork} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
+          workIndex={workIndex} onOpenWork={onOpenWork} onCiteToBot={onCiteToBot} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
       ))}
     </div>
   );
@@ -66,10 +68,11 @@ export function CardView({
 
 /** Provider diagnostics are preserved for inspection, separate from actionable cards. */
 export function CardDiagnostics({ cards, i18n }: { readonly cards: readonly BotChatCard[]; readonly i18n: I18nRuntime }) {
-  return <>{cards.filter(card => card.kind === 'agent_unavailable' && card.content).map(card => (
-    <section className="bot-context-error" key={card.cardId}>
+  return <>{cards.filter(card => card.kind === 'agent_unavailable' && card.content
+    && card.meta?.errorCode !== 'acp_permission_interrupted').map(card => (
+    <section className="bot-trace-card bot-context-error" key={card.cardId}>
       <h3>{i18n.t('projectAgent.chat.context.error')}</h3>
-      <pre>{card.content}</pre>
+      <pre>{protocolTimeoutDetail(card, i18n) ?? card.content}</pre>
     </section>
   ))}</>;
 }
@@ -83,6 +86,7 @@ function CardItem({
   i18n,
   workIndex,
   onOpenWork,
+  onCiteToBot,
   previewPlan,
   onDone,
   onClosed,
@@ -95,6 +99,7 @@ function CardItem({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly previewPlan: boolean;
   readonly onDone?: () => void;
   readonly onClosed: () => void;
@@ -105,7 +110,7 @@ function CardItem({
   const [fullPlan, setFullPlan] = useState(false);
   const [receipt, setReceipt] = useState<{ key: string; source: BotChatCard; card: BotChatCard; once?: boolean } | null>(null);
   const [submitted, setSubmitted] = useState<string | null>(null);
-  const [retired, setRetired] = useState<{ key: string; source: BotChatCard } | null>(null);
+
   const key = `${workspaceId}:${cardDecisionKey(sourceCard)}`;
   // A terminal host receipt remains valid for an identical challenge after a refresh.
   // Scope or challenge changes invalidate key; newer terminal source facts win.
@@ -116,12 +121,19 @@ function CardItem({
   const waitingForFacts = submitted === key && card.resolvedState !== 'resolved';
   const sending = useRef(false);
   const submitInput = useContext(BotInputContext);
-  const resolved = card.resolvedState === 'resolved';
+  const resolved = card.resolvedState === 'resolved' && card.handoff?.status !== 'published_branch';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
+  const timeout = failure && !failure.recovering && card.resolvedState !== 'resolved'
+    && (!card.failureStatus || card.failureStatus.phase === 'current') ? protocolTimeoutDetail(card, i18n) : undefined;
+  const failureTitle = failure ? timeout ?? i18n.t(failure.messageKey) : '';
+  const acpDiagnostic = card.meta?.errorCode === 'acp_permission_interrupted' ? card.meta.diagnostic : undefined;
+  const failureDetail = timeout ? null : failure?.detailKey
+    ? acpDiagnostic ? acpDenialCardDetail(acpDiagnostic, i18n) : i18n.t(failure.detailKey)
+    : failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';
-  const projectCreation = card.kind === 'approval' && card.refs?.capabilityId === PROJECT_CREATION_CAPABILITY
-    && Boolean(card.refs.turnId && card.refs.toolCallId);
+  const projectCreation = card.kind === 'approval' && isProjectCreationCapability(card.refs?.capabilityId)
+    && Boolean(card.refs?.turnId && card.refs?.toolCallId);
   const creationReview = projectCreation ? projectCreationReview(card.approvalReview) : null;
   const directApproval = projectCreation || card.kind === 'approval' && Boolean(card.refs?.turnId && card.refs.toolCallId);
   const workerApproval = card.kind === 'approval' && !directApproval && !!card.allowedDecisions;
@@ -133,16 +145,11 @@ function CardItem({
   const session = planReport.detail ?? listedSession;
   const workingPlan = session?.workingPlan;
   const planId = previewPlan && session?.planId;
-  const planRead = useResourceRead(planId ? JSON.stringify([workspaceId, sessionId, planId, session.sourceRevision]) : null,
-    async () => {
-      if (!planId) return null;
-      const plan = await clientApi.goalPlansGet({ planId });
-      return plan?.planId === planId && plan.conversationId === sessionId ? plan : null;
-    }, Boolean(planId && !resolved));
-  const plan = planRead.value;
+  const rawTaskPlan = session?.taskPlan;
+  const plan = planId && !resolved && rawTaskPlan?.planId === planId && rawTaskPlan.conversationId === sessionId ? rawTaskPlan : null;
   const zh = i18n.locale.startsWith('zh');
   const summary = planApproval ? card.content.trim() : '';
-  const planTitle = plan?.title.trim() || session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
+  const planTitle = plan?.title?.trim() || session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
   const planLabel = i18n.t('projectAgent.chat.planApprovalPending');
   const goal = plan?.goal || workingPlan?.summary || session?.summary;
   const steps = plan?.tasks?.map(task => ({ title: task.title }))
@@ -170,9 +177,11 @@ function CardItem({
           .then(result => ({ ok: result.ok, cards: result.directCards }))
         : await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
       if (!latest.ok || !Array.isArray(latest.cards)) throw new Error('unavailable');
-      const current = readBotCards(latest.cards).find(item => item.cardId === sourceCard.cardId);
+      const current = readBotCards(latest.cards).find(item =>
+        item.cardId === sourceCard.cardId
+      );
       if (current) setReceipt({ key, source: sourceCard, card: current });
-      else setRetired({ key, source: sourceCard });
+      else setError(i18n.t('projectAgent.chat.cardsUnavailable'));
       onDone?.();
     } catch { setError(i18n.t('projectAgent.chat.cardsUnavailable')); }
   }
@@ -183,7 +192,19 @@ function CardItem({
   const decisionDisabled = !actionsReady || busy || waitingForFacts || resolved;
   const dismissal = useQuestionDismissal(question && resolved, onClosed, node =>
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
-  if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
+  if (question && !dismissal.present) return null;
+  if (question && (card.handoff || /^card:question:(?!reply:|objective:)[^:]+:handoff/.test(card.cardId))) {
+    if (resolved) return null;
+    const handoffSession = sessionId ? workIndex?.byId.get(sessionId) : undefined;
+    return <HandoffCardView key={key} workspaceId={workspaceId} card={card} i18n={i18n} disabled={decisionDisabled}
+      onOpenWork={onOpenWork} onCiteToBot={onCiteToBot}
+      taskBranch={handoffSession?.deliveryBinding?.taskBranch}
+      taskStatus={handoffSession?.status}
+      anchorMessageId={handoffSession?.anchorMessageId || undefined}
+      presentation={handoffSession?.presentation}
+      workspaceBinding={handoffSession?.workspaceBinding}
+      refresh={refreshFacts} />;
+  }
   if (!projectCreation && directApproval && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {
     return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} workspacePath={workspacePath} ready={actionsReady} i18n={i18n} />;
   }
@@ -284,7 +305,8 @@ function CardItem({
           ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
         <p className="bot-live-status"><PeerIcon name="stop" size={13} />
           {i18n.t(stoppedReplyMessage(card, actionsReady && !busy && !waitingForFacts))}</p>
-      </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{i18n.t(failure.messageKey)}</p>
+      </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{failureTitle}</p>
+        {failureDetail ? <p className="bot-live-status">{failureDetail}</p> : null}
         {budgetDetail ? <p className="bot-live-status">{i18n.t(budgetDetail.key, budgetDetail.params)} {i18n.t(budgetDetail.sourceKey)}</p> : null}
         {card.failureStatus?.activeSessionIds.length ? <p className="bot-live-status">{i18n.t('projectAgent.chat.childWorkContinues', { count: card.failureStatus.activeSessionIds.length })}</p> : null}</>
         : card.kind === 'approval' && card.refs?.decisionReason === 'permission_policy_changed' ? <><p role="status">{i18n.t('projectAgent.access.changed')}</p><p>{card.content}</p></>
@@ -361,15 +383,13 @@ function approvalActionOrder(id: string) {
 // These native answers are also routing values. Keep the submitted payload in its original language.
 const nativeAnswerLabels: Readonly<Record<string, string>> = {
   '取消这个任务': 'Cancel task', '重新安排任务': 'Reschedule task',
-  '让任务自己解决': 'Let the task resolve it', '我来处理': 'I’ll handle it',
-  '放弃这次改动': 'Discard these changes', '合回改动': 'Merge changes', '暂不合回': 'Merge later',
   '开始': 'Start', '暂不': 'Not now',
 };
 
 function actionLabel(action: BotChatCardAction, i18n: I18nRuntime, cardId: string): string {
   const text = typeof action.payload?.text === 'string' ? action.payload.text.trim() : '';
   if (text && i18n.locale === 'en-US' && action.id === 'answer'
-    && (cardId.startsWith('card:question:objective:') || /:(?:dependency|handoff(?:_conflict)?-[a-f0-9]{16})$/.test(cardId))) {
+    && (cardId.startsWith('card:question:objective:') || /:dependency$/.test(cardId))) {
     return nativeAnswerLabels[text] ?? text;
   }
   if (text) return text;

@@ -1,64 +1,17 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
-import { randomUUID } from 'node:crypto';
-import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
-import {
-  createRuntimeProjectionFromToolRegistry,
-  createRuntimeToolRegistry,
-} from './tools/index.mjs';
 
 /**
- * Capability prefixes that remain owned by Desktop (Electron WebView / UI / Preview /
- * Image decoder / Automation scheduler) and are exposed to Rust Peer Core as reverse
- * `ExternalCapabilityManifest` descriptors (`host.capability.execute`).
- *
- * `local.search.aggregate` is intentionally excluded because Rust Core already embeds
- * `BatchSearchProvider`.
+ * ADR 165 Wave 3B: All non-L1-browser tools now execute natively inside Rust
+ * Peer Core. Embedded L1 browser control registers separately via
+ * `browser.host.register` / `host.browser.*`, so no legacy JS external
+ * capabilities are registered.
  */
-export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([
-  'local.web.control.',
-  'local.desktop_preview.',
-  'local.image.',
-  'local.automation.propose',
-]);
+export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([]);
 
-function matchesDesktopExternalPrefix(capabilityId) {
-  return typeof capabilityId === 'string'
-    && DESKTOP_EXTERNAL_CAPABILITY_PREFIXES.some((prefix) => capabilityId.startsWith(prefix));
-}
-
-export function collectDesktopExternalCapabilities({
-  createRegistry = createRuntimeToolRegistry,
-  projectRegistry = createRuntimeProjectionFromToolRegistry,
-} = {}) {
-  const registry = createRegistry();
-  const projection = projectRegistry(registry, { mode: 'chat' });
-  const toolsByName = new Map(registry.listTools().map((tool) => [tool.name, tool]));
-  const collected = [];
-  const seenAliases = new Set();
-
-  for (const manifest of projection.capabilities ?? []) {
-    const capabilityId = manifest?.capabilityId;
-    const alias = manifest?.name;
-    if (!matchesDesktopExternalPrefix(capabilityId) || !alias || seenAliases.has(alias)) {
-      continue;
-    }
-    seenAliases.add(alias);
-    const tool = toolsByName.get(alias);
-    const modeScopes = Array.isArray(tool?.availableInModes) && tool.availableInModes.length > 0
-      ? [...tool.availableInModes]
-      : ['chat', 'plan', 'goal'];
-    collected.push({
-      alias,
-      capabilityId,
-      manifest: {
-        ...manifest,
-        modeScopes,
-      },
-    });
-  }
-
-  return collected;
+export function collectDesktopExternalCapabilities() {
+  return [];
 }
 
 const STREAM_FORWARD_CHANNELS = new Set([
@@ -75,28 +28,6 @@ const STREAM_FORWARD_CHANNELS = new Set([
   'chat:stream:aborted',
 ]);
 
-function normalizeHostToolOutcome(executionResult) {
-  const rawResult = executionResult?.execution?.result ?? executionResult?.result ?? executionResult ?? {};
-  let status = 'success';
-  if (typeof rawResult?.status === 'string') {
-    status = rawResult.status;
-  } else if (executionResult?.ok === false || executionResult?.success === false) {
-    status = 'failed';
-  }
-
-  let output = rawResult?.output ?? rawResult?.modelContext ?? rawResult;
-  if (output === undefined) output = {};
-
-  const error = rawResult?.error ?? executionResult?.error ?? null;
-  const artifacts = Array.isArray(rawResult?.evidence?.artifactRefs)
-    ? rawResult.evidence.artifactRefs
-    : Array.isArray(rawResult?.artifacts)
-      ? rawResult.artifacts
-      : [];
-
-  return { status, output, error, artifacts };
-}
-
 async function writeRuntimeInstance(client, method, params) {
   try {
     return { ok: true, value: await client.request(method, params) };
@@ -108,21 +39,83 @@ async function writeRuntimeInstance(client, method, params) {
 
 export function createClassicCoreBridge({
   getClient,
+  getStartupBlock = () => null,
   computerUseHotkeyStatus = () => false,
-  getLocalToolHost = () => null,
-  broadcast = null,
-  onGoalPlanChanged = null,
+  broadcast: publish = null,
+  hasUi = () => true,
+  onBackgroundChange = null,
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
-  prepareGoalWorkspace = null,
-  runVisualVerification = null,
-  compactionRegistry = null,
+  onConversationsChanged = null,
+  onRoutineChanged = null,
+  onLlmProvidersChanged = null,
+  onSettingsChanged = null,
+  onWorkspacesChanged = null,
+  onFsDirChanged = null,
+  onResourceEditChanged = null,
+  onHostNotificationShow = null,
+  openExternal = null,
+  writeClipboard = null,
+  sendOAuthEvent = null,
   logger = console,
 } = {}) {
+  const broadcast = (channel, payload) => {
+    if (hasUi()) publish?.(channel, payload);
+  };
+
   const activeStreams = new Map();
   const pendingPermissions = new Map();
   const activeGoals = new Set();
   const activeCompactions = new Map();
+  let cachedLlmProviders = [];
+  let cachedLlmProvidersRefreshSeq = 0;
+  const DEFAULT_SETTINGS_SYNC_MIRROR = Object.freeze({
+    appearance: null,
+    locale: 'zh-CN',
+    shortcuts: Object.freeze({}),
+  });
+  let settingsSyncMirror = DEFAULT_SETTINGS_SYNC_MIRROR;
+  let cachedSettings = {};
+  let cachedWorkspaces = [];
+  let cachedActiveWorkspace = null;
+
+  function projectSettingsSyncMirror(settings, explicitMirror = null) {
+    const src = explicitMirror && typeof explicitMirror === 'object' && !Array.isArray(explicitMirror)
+      ? explicitMirror
+      : (settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {});
+    const appearance = src.appearance && typeof src.appearance === 'object' && !Array.isArray(src.appearance)
+      ? structuredClone(src.appearance)
+      : (typeof src.appearance === 'string' && src.appearance.trim() ? src.appearance.trim() : null);
+    return Object.freeze({
+      appearance,
+      locale: typeof src.locale === 'string' && src.locale.trim() ? src.locale.trim() : 'zh-CN',
+      shortcuts: src.shortcuts && typeof src.shortcuts === 'object' && !Array.isArray(src.shortcuts)
+        ? Object.freeze(structuredClone(src.shortcuts))
+        : Object.freeze({}),
+    });
+  }
+
+  function applySettingsSnapshot(settings, explicitMirror = null) {
+    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
+      cachedSettings = structuredClone(settings);
+      if (Array.isArray(settings.workspaces)) {
+        cachedWorkspaces = structuredClone(settings.workspaces);
+      }
+      if (typeof settings.activeWorkspace === 'string' && settings.activeWorkspace.trim()) {
+        cachedActiveWorkspace = settings.activeWorkspace.trim();
+      } else if (settings.activeWorkspace === null) {
+        cachedActiveWorkspace = null;
+      }
+    }
+    settingsSyncMirror = projectSettingsSyncMirror(cachedSettings, explicitMirror);
+    return settingsSyncMirror;
+  }
+  let activeOAuthCaller = null;
+  let activeOAuthPromptUrl = null;
+  const pendingOAuthWaiters = new Map();
+  const earlyOAuthResults = new Map();
+  const pendingMcpOAuthWaiters = new Map();
+  const earlyMcpOAuthResults = new Map();
   let projectBotHostActive = false;
   let projectBotHostDesiredEnabled = false;
   let botHostConfigureSeq = 0;
@@ -225,6 +218,7 @@ export function createClassicCoreBridge({
   let globalPreferencesRevision;
   let globalPreferencesRead = 0;
   async function refreshGlobalBotPreferences({ force = false } = {}) {
+    if (!hasUi()) return;
     const request = ++globalPreferencesRead;
     if (!isAvailable()) return;
     const result = await projectBotGlobalPreferencesGet();
@@ -237,6 +231,7 @@ export function createClassicCoreBridge({
   let botTeamsRevision;
   let botTeamsRead = 0;
   async function refreshBotTeams({ force = false } = {}) {
+    if (!hasUi()) return;
     const request = ++botTeamsRead;
     if (!isAvailable()) return;
     const result = await botTeamsGet();
@@ -261,12 +256,18 @@ export function createClassicCoreBridge({
   }
 
   function pushBotChanges(workspaceIds, memoryPolicyChanged = false) {
+    if (!hasUi()) {
+      if (workspaceIds.length || pendingBotChanges.size) onBackgroundChange?.();
+      pendingBotChanges.clear();
+      pendingMemoryPolicyChange = false;
+      return;
+    }
     for (const id of workspaceIds) pendingBotChanges.add(id);
     pendingMemoryPolicyChange ||= memoryPolicyChanged;
     if (hostStatusRefresh || pendingBotChanges.size === 0) return;
     const generation = hostStatusGeneration;
     hostStatusRefresh = Promise.resolve().then(async () => {
-      while (generation === hostStatusGeneration && pendingBotChanges.size > 0) {
+      while (generation === hostStatusGeneration && pendingBotChanges.size > 0 && hasUi()) {
         const ids = [...pendingBotChanges];
         const memory = pendingMemoryPolicyChange;
         pendingBotChanges.clear();
@@ -343,7 +344,7 @@ export function createClassicCoreBridge({
 
   function sendToStreamSurface(record, method, params) {
     const wc = record?.webContents;
-    if (wc && typeof wc.send === 'function' && !wc.isDestroyed?.()) {
+    if (wc && typeof wc.send === 'function' && isUiSenderReady(wc)) {
       wc.send(method, params);
       return;
     }
@@ -378,6 +379,33 @@ export function createClassicCoreBridge({
     const workspaceChannel = workspaceNotificationChannels.get(method);
     if (workspaceChannel) {
       if (params && typeof params === 'object') broadcast?.(workspaceChannel, params);
+      if (method === 'routine.changed') {
+        onRoutineChanged?.(params ?? {});
+      }
+      return;
+    }
+    if (method === 'fs.dir_changed') {
+      if (typeof onFsDirChanged === 'function') {
+        onFsDirChanged(params ?? {});
+      } else {
+        const dirPath = typeof params?.dirPath === 'string' && params.dirPath
+          ? params.dirPath
+          : (typeof params?.dir === 'string' ? params.dir : '');
+        if (dirPath) broadcast?.('fs:dir-changed', { dirPath });
+      }
+      return;
+    }
+    if (method === 'resource_edit.changed') {
+      if (typeof onResourceEditChanged === 'function') {
+        onResourceEditChanged(params ?? {});
+      } else if (params && typeof params === 'object') {
+        const { senderIds: _senderIds, ...notice } = params;
+        broadcast?.('resource-edit:changed', notice);
+      }
+      return;
+    }
+    if (method === 'classic.conversations.changed') {
+      onConversationsChanged?.(params ?? {});
       return;
     }
     if (method === 'project.matter.changed') {
@@ -443,16 +471,189 @@ export function createClassicCoreBridge({
       return;
     }
 
+    if (method === 'runtime.install.progress') {
+      broadcast?.('runtime:install-progress', params ?? {});
+      return;
+    }
+
     if (method === 'project.bot.obligationGrants') {
       broadcast?.('project-agent:obligation-grants', params ?? {});
       return;
     }
 
-    if (method === 'goalPlans:changed') {
-      if (typeof onGoalPlanChanged === 'function') {
-        onGoalPlanChanged(params);
+    if (method === 'llm.providers.changed') {
+      broadcast?.('llm:providers:changed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      onLlmProvidersChanged?.(params ?? {});
+      return;
+    }
+
+    if (method === 'settings.changed') {
+      const nextSettings = params?.settings && typeof params.settings === 'object' ? params.settings : null;
+      const mirror = applySettingsSnapshot(nextSettings, params?.mirror ?? null);
+      onSettingsChanged?.({
+        partial: params?.partial && typeof params.partial === 'object' ? params.partial : {},
+        settings: getCachedSettings(),
+        mirror,
+      });
+      return;
+    }
+
+    if (method === 'workspaces.changed') {
+      if (Array.isArray(params?.workspaces)) {
+        cachedWorkspaces = structuredClone(params.workspaces);
+      }
+      if (params && Object.prototype.hasOwnProperty.call(params, 'activeWorkspace')) {
+        cachedActiveWorkspace = typeof params.activeWorkspace === 'string' && params.activeWorkspace.trim()
+          ? params.activeWorkspace.trim()
+          : null;
+      }
+      broadcast?.('workspaces:changed', params ?? {});
+      onWorkspacesChanged?.(params ?? {});
+      return;
+    }
+
+    if (method === 'llm.oauth.refreshed') {
+      broadcast?.('llm:oauth:refreshed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      return;
+    }
+
+    if (method === 'llm.oauth.prompt') {
+      const prompt = params && typeof params === 'object' ? params : null;
+      const authUrl = typeof prompt?.authorizationUrl === 'string' ? prompt.authorizationUrl : null;
+      if (authUrl && isAllowedExternalOAuthUrl(authUrl)) {
+        activeOAuthPromptUrl = authUrl;
+        void Promise.resolve(openExternal?.(authUrl)).catch(() => {});
+      }
+      if (prompt?.flow === 'device' && typeof prompt.userCode === 'string' && prompt.userCode) {
+        try { writeClipboard?.(prompt.userCode); } catch { /* best-effort */ }
+        const pendingPayload = {
+          userCode: prompt.userCode,
+          verificationUrl: authUrl,
+          expiresAt: prompt.expiresAt ?? null,
+        };
+        if (sendOAuthEvent && activeOAuthCaller) {
+          sendOAuthEvent(activeOAuthCaller, 'llm:oauth:pending', pendingPayload);
+        } else {
+          broadcast?.('llm:oauth:pending', pendingPayload);
+        }
+      }
+      broadcast?.('llm:oauth:prompt', prompt ?? {});
+      return;
+    }
+
+    if (method === 'llm.oauth.authorized') {
+      if (sendOAuthEvent && activeOAuthCaller) {
+        sendOAuthEvent(activeOAuthCaller, 'llm:oauth:authorized');
       } else {
-        broadcast?.(method, params);
+        broadcast?.('llm:oauth:authorized');
+      }
+      return;
+    }
+
+    if (method === 'llm.oauth.completed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const result = {
+        success: true,
+        provider: params?.provider ?? null,
+        models: Array.isArray(params?.models) ? params.models : null,
+      };
+      activeOAuthPromptUrl = null;
+      broadcast?.('llm:oauth:completed', params ?? {});
+      void warmLlmProvidersCache().catch(() => {});
+      if (sessionId) {
+        const waiter = pendingOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingOAuthWaiters.delete(sessionId);
+          if (waiter.caller === activeOAuthCaller) activeOAuthCaller = null;
+          waiter.resolve(result);
+        } else {
+          earlyOAuthResults.set(sessionId, result);
+        }
+      }
+      return;
+    }
+
+    if (method === 'llm.oauth.failed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const result = {
+        success: false,
+        error: typeof params?.message === 'string' && params.message
+          ? params.message
+          : (typeof params?.code === 'string' && params.code ? params.code : 'oauth_login_failed'),
+      };
+      activeOAuthPromptUrl = null;
+      broadcast?.('llm:oauth:failed', params ?? {});
+      if (sessionId) {
+        const waiter = pendingOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingOAuthWaiters.delete(sessionId);
+          if (waiter.caller === activeOAuthCaller) activeOAuthCaller = null;
+          waiter.resolve(result);
+        } else {
+          earlyOAuthResults.set(sessionId, result);
+        }
+      }
+      return;
+    }
+
+    if (method === 'mcp.oauth.prompt') {
+      const prompt = params && typeof params === 'object' ? params : null;
+      const authUrl = typeof prompt?.authorizationUrl === 'string' ? prompt.authorizationUrl : null;
+      if (authUrl && isAllowedExternalOAuthUrl(authUrl)) {
+        void Promise.resolve(openExternal?.(authUrl)).catch(() => {});
+      }
+      return;
+    }
+
+    if (method === 'mcp.oauth.completed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const payload = params && typeof params === 'object' ? params : { ok: true, oauth: 'connected' };
+      if (sessionId) {
+        const waiter = pendingMcpOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingMcpOAuthWaiters.delete(sessionId);
+          waiter.resolve(payload);
+        } else {
+          earlyMcpOAuthResults.set(sessionId, { ok: true, payload });
+        }
+      }
+      return;
+    }
+
+    if (method === 'mcp.oauth.failed') {
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+      const message = typeof params?.message === 'string' && params.message
+        ? params.message
+        : (typeof params?.code === 'string' && params.code ? params.code : 'mcp_oauth_failed');
+      if (sessionId) {
+        const waiter = pendingMcpOAuthWaiters.get(sessionId);
+        if (waiter) {
+          pendingMcpOAuthWaiters.delete(sessionId);
+          waiter.reject(new Error(message));
+        } else {
+          earlyMcpOAuthResults.set(sessionId, { ok: false, error: message });
+        }
+      }
+      return;
+    }
+
+    if (method === 'task_overview.changed') {
+      broadcast?.('taskOverview:changed', params);
+      return;
+    }
+
+    if (method === 'runtime:event') {
+      broadcast?.('runtime:event', params);
+      return;
+    }
+
+    if (method === 'host.notification.show') {
+      try {
+        onHostNotificationShow?.(params);
+      } catch (error) {
+        logger?.warn?.('[classic-core-bridge] onHostNotificationShow failed:', error?.message || error);
       }
       return;
     }
@@ -511,25 +712,8 @@ export function createClassicCoreBridge({
       if (conversationId && streamId) {
         if (params?.stage === 'start') {
           activeCompactions.set(conversationId, streamId);
-          compactionRegistry?.beginCompaction?.({ conversationId, streamId, manual });
-        } else if (params?.stage === 'progress') {
-          compactionRegistry?.updateCompactionProgress?.({
-            conversationId,
-            streamId,
-            percent: params?.percent ?? null,
-          });
-        } else if (params?.stage === 'failed') {
+        } else if (params?.stage === 'failed' || params?.stage === 'done' || params?.stage === 'idle') {
           activeCompactions.delete(conversationId);
-          compactionRegistry?.failCompaction?.({
-            conversationId,
-            streamId,
-            errorCode: params?.errorCode,
-            message: params?.message,
-            budget: params?.budget ?? null,
-          });
-        } else if (params?.stage === 'done' || params?.stage === 'idle') {
-          activeCompactions.delete(conversationId);
-          compactionRegistry?.endCompaction?.({ conversationId, streamId });
         }
       }
       broadcast?.('chat:compaction', normalizedPayload);
@@ -615,8 +799,23 @@ export function createClassicCoreBridge({
   function handleUnexpectedExit() {
     clearProjectBotHostState('unexpected_exit');
     activeGoals.clear();
-    for (const [conversationId, streamId] of activeCompactions.entries()) {
-      compactionRegistry?.endCompaction?.({ conversationId, streamId });
+    activeOAuthPromptUrl = null;
+    activeOAuthCaller = null;
+    if (pendingOAuthWaiters.size > 0) {
+      const waiters = [...pendingOAuthWaiters.values()];
+      pendingOAuthWaiters.clear();
+      earlyOAuthResults.clear();
+      for (const waiter of waiters) {
+        waiter.resolve({ success: false, error: 'peer_core_exited_unexpectedly' });
+      }
+    }
+    if (pendingMcpOAuthWaiters.size > 0) {
+      const waiters = [...pendingMcpOAuthWaiters.values()];
+      pendingMcpOAuthWaiters.clear();
+      earlyMcpOAuthResults.clear();
+      for (const waiter of waiters) {
+        waiter.reject(new Error('peer_core_exited_unexpectedly'));
+      }
     }
     activeCompactions.clear();
     if (activeStreams.size === 0) return;
@@ -652,81 +851,7 @@ export function createClassicCoreBridge({
   }
 
   function createHostHandlers() {
-    return {
-      'host.capability.execute': async (params = {}) => {
-        const toolHost = typeof getLocalToolHost === 'function'
-          ? getLocalToolHost(params.workspacePath)
-          : null;
-        if (!toolHost || typeof toolHost.execute !== 'function') {
-          return {
-            status: 'failed',
-            output: { error: 'local_tool_host_not_ready' },
-            error: { code: 'local_tool_host_not_ready', message: 'Local tool host is not ready' },
-            artifacts: [],
-          };
-        }
-        const toolCallId = params.toolCallId || `ext-${randomUUID()}`;
-        const localApproval = {
-          grantId: `peer-core-${randomUUID()}`,
-          toolCallId,
-          granted: true,
-          duration: 'once',
-          scope: params.capabilityId || params.alias || 'external',
-          reason: 'peer_core_authorized',
-          decidedAt: new Date().toISOString(),
-        };
-        const executionResult = await toolHost.execute(
-          {
-            call: {
-              id: toolCallId,
-              toolCallId,
-              name: params.alias || params.capabilityId,
-              capabilityId: params.capabilityId,
-              arguments: params.arguments ?? {},
-            },
-          },
-          {
-            conversationId: params.conversationId,
-            workspaceRoot: params.workspacePath,
-            toolContext: {
-              conversationId: params.conversationId,
-              workspacePath: params.workspacePath,
-            },
-            localApproval,
-            requestPermission: async () => ({
-              granted: true,
-              grant: localApproval,
-              reason: 'peer_core_authorized',
-            }),
-            source: 'peer_core_external_provider',
-          },
-        );
-        return normalizeHostToolOutcome(executionResult);
-      },
-      'host.goal.prepareWorkspace': async (params = {}) => (
-        typeof prepareGoalWorkspace === 'function'
-          ? await prepareGoalWorkspace(params)
-          : { workspacePath: null }
-      ),
-      'host.goal.runVisualVerification': async (params = {}) => (
-        typeof runVisualVerification === 'function'
-          ? await runVisualVerification(params)
-          : { required: false, passed: true, report: null }
-      ),
-      'host.interactive.validate': async (params = {}) => {
-        try {
-          const result = await runInteractiveValidation(params);
-          return { ok: true, result };
-        } catch (error) {
-          return {
-            ok: false,
-            code: typeof error?.code === 'string' && error.code ? error.code : 'interactive_validation_failed',
-            path: String(error?.path ?? '').slice(0, 240),
-            details: String(error?.details ?? error?.message ?? '').slice(0, 240),
-          };
-        }
-      },
-    };
+    return {};
   }
 
   async function send(params = {}, webContents = null) {
@@ -992,9 +1117,40 @@ export function createClassicCoreBridge({
     return client;
   }
 
+  const cachedConversationMetas = new Map();
+  function rememberConversationMeta(row) {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id) return;
+    cachedConversationMetas.set(row.id, {
+      id: row.id,
+      parentConversationId: row.parentConversationId ?? null,
+      workspaceId: row.workspaceId ?? null,
+      workspacePath: row.workspacePath ?? null,
+      archivedAt: row.archivedAt ?? null,
+      status: row.status ?? null,
+    });
+  }
+  function getCachedConversationMetas() {
+    return Array.from(cachedConversationMetas.values());
+  }
+  function getCachedConversationMeta(id) {
+    return typeof id === 'string' && id ? (cachedConversationMetas.get(id) ?? null) : null;
+  }
+  async function warmConversationMetaCache() {
+    if (!isAvailable()) return [];
+    try {
+      const list = await listConversations({
+        roles: ['default', 'project_agent', 'work_session'],
+        includeMessageCount: false,
+      });
+      return Array.isArray(list) ? list : (Array.isArray(list?.items) ? list.items : []);
+    } catch {
+      return [];
+    }
+  }
+
   async function listConversations(params = {}) {
     const wantsPage = params?.paginated === true || params?.limit != null || params?.cursor != null;
-    return requireClient().request('classic.conversations.list', {
+    const result = await requireClient().request('classic.conversations.list', {
       ...(params?.workspacePath !== undefined ? { workspacePath: params.workspacePath } : {}),
       ...(params?.status !== undefined ? { status: params.status } : {}),
       ...(Array.isArray(params?.roles) ? { roles: params.roles } : {}),
@@ -1003,6 +1159,9 @@ export function createClassicCoreBridge({
       ...(params?.cursor != null ? { cursor: params.cursor } : {}),
       paginated: wantsPage,
     });
+    const rows = Array.isArray(result) ? result : (Array.isArray(result?.items) ? result.items : []);
+    for (const row of rows) rememberConversationMeta(row);
+    return result;
   }
 
   async function searchConversations(params = {}) {
@@ -1017,16 +1176,20 @@ export function createClassicCoreBridge({
   }
 
   async function createConversation(params = {}) {
-    return requireClient().request('classic.conversations.create', params || {});
+    const result = await requireClient().request('classic.conversations.create', params || {});
+    rememberConversationMeta(result);
+    return result;
   }
 
   async function getConversation({ id, limit, before, full } = {}) {
-    return requireClient().request('classic.conversations.get', {
+    const result = await requireClient().request('classic.conversations.get', {
       id,
       ...(limit != null ? { limit } : {}),
       ...(typeof before === 'string' && before ? { before } : {}),
       ...(full === true ? { full: true } : {}),
     });
+    rememberConversationMeta(result);
+    return result;
   }
 
   async function updateConversationTitle({ id, title, source } = {}) {
@@ -1114,6 +1277,114 @@ export function createClassicCoreBridge({
 
   async function addConversationUsage({ id, usage } = {}) {
     return requireClient().request('classic.conversations.addUsage', { id, usage: usage || {} });
+  }
+
+  async function markConversationRead(conversationId) {
+    if (!isAvailable() || typeof conversationId !== 'string' || !conversationId) return null;
+    return requireClient().request('classic.conversations.markRead', { id: conversationId });
+  }
+
+  async function chatContextRestored(params = {}) {
+    return requireClient().request('classic.chat.context_restored', params || {}, { timeoutMs: 30_000 });
+  }
+
+  async function conversationBrowserPartition(conversationId) {
+    return requireClient().request('conversation.browser_partition', { conversationId });
+  }
+
+  async function routineBootstrap() {
+    return requireClient().request('routine.bootstrap', {});
+  }
+
+  async function routineList(params = {}) {
+    const res = await requireClient().request('routine.list_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_list_failed');
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async function routineGet(params = {}) {
+    const res = await requireClient().request('routine.get_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_get_failed');
+    return res?.item ?? null;
+  }
+
+  async function routineCreate(params = {}) {
+    const req = params && typeof params === 'object' && params.definition && typeof params.definition === 'object'
+      ? params
+      : { definition: params || {} };
+    const res = await requireClient().request('routine.create_compatibility', req);
+    if (res && res.ok === false) throw new Error(res.code || 'automation_create_failed');
+    return res?.definition ?? res;
+  }
+
+  async function routineUpdate(params = {}) {
+    const res = await requireClient().request('routine.update_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_update_failed');
+    return res?.definition ?? res;
+  }
+
+  async function routineListRuns(params = {}) {
+    const res = await requireClient().request('routine.runs_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_runs_list_failed');
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async function routineGetRun(params = {}) {
+    const res = await requireClient().request('routine.get_run_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_get_failed');
+    return res?.item ?? null;
+  }
+
+  async function routineRunNow(params = {}) {
+    const res = await requireClient().request('routine.run_now_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_now_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineRetryRun(params = {}) {
+    const res = await requireClient().request('routine.retry_run_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_retry_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineCancelRun(params = {}) {
+    const res = await requireClient().request('routine.cancel_compatibility', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_run_cancel_failed');
+    return res?.run ?? res;
+  }
+
+  async function routineSetPaused(params = {}) {
+    const res = await requireClient().request('routine.set_runtime_paused', params || {});
+    if (res && res.ok === false) throw new Error(res.code || 'automation_pause_failed');
+    return routineRuntimeState();
+  }
+
+  async function routineRuntimeState() {
+    return requireClient().request('routine.runtime_state', {});
+  }
+
+  async function routineProposalPropose(params = {}) {
+    return requireClient().request('routine.proposal.propose', params || {});
+  }
+
+  async function routineProposalAct(params = {}) {
+    return requireClient().request('routine.proposal.act', params || {});
+  }
+
+  async function projectInlineCanvasRead(params = {}) {
+    return requireClient().request('project.inline_canvas.read', params || {});
+  }
+
+  async function projectBotReadInputImage(params = {}) {
+    return requireClient().request('project.bot.read_input_image', params || {});
+  }
+
+  async function attachmentsIngestPath(params = {}) {
+    return requireClient().request('attachments.ingest_path', params || {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectMemoryExport(params = {}) {
+    return requireClient().request('project.memory.export', params || {});
   }
 
   async function getUsageStats(params = {}) {
@@ -1215,6 +1486,17 @@ export function createClassicCoreBridge({
     return requireClient().request('classic.mcp.listCredentials', {});
   }
 
+  async function putMcpCredential(item) {
+    return requireClient().request('classic.mcp.credential_put', item || {});
+  }
+
+  async function deleteMcpCredential(credentialRef) {
+    const params = typeof credentialRef === 'string'
+      ? { credentialRef }
+      : (credentialRef && typeof credentialRef === 'object' ? credentialRef : {});
+    return requireClient().request('classic.mcp.credential_delete', params);
+  }
+
   async function upsertMcpServer(item) {
     return requireClient().request('classic.mcp.upsertServer', item || {});
   }
@@ -1240,6 +1522,259 @@ export function createClassicCoreBridge({
       toolName,
       visible: Boolean(visible),
     });
+  }
+
+  async function testMcpConnection(params) {
+    return requireClient().request('classic.mcp.test_connection', params || {}, { timeoutMs: 45_000 });
+  }
+
+  async function refreshMcpManifest(serverId) {
+    return requireClient().request('classic.mcp.refresh_manifest', { serverId }, { timeoutMs: 45_000 });
+  }
+
+  async function connectAndRegisterMcp(serverUrl, serverName) {
+    return requireClient().request(
+      'classic.mcp.connect_and_register',
+      { serverUrl, serverName },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function readMcpResource(serverId, uri) {
+    return requireClient().request(
+      'classic.mcp.read_resource',
+      { serverId, uri },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function getMcpPrompt(serverId, name, args = {}) {
+    return requireClient().request(
+      'classic.mcp.get_prompt',
+      { serverId, name, arguments: args || {} },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function startMcpOAuth(serverId) {
+    const started = await requireClient().request(
+      'classic.mcp.oauth_start',
+      { serverId },
+      { timeoutMs: 45_000 },
+    );
+    const sessionId = typeof started?.sessionId === 'string' ? started.sessionId : null;
+    if (!sessionId) {
+      throw new Error('mcp_oauth_session_invalid');
+    }
+    if (earlyMcpOAuthResults.has(sessionId)) {
+      const early = earlyMcpOAuthResults.get(sessionId);
+      earlyMcpOAuthResults.delete(sessionId);
+      if (early.ok) return early.payload;
+      throw new Error(early.error || 'mcp_oauth_failed');
+    }
+    return new Promise((resolve, reject) => {
+      pendingMcpOAuthWaiters.set(sessionId, { resolve, reject });
+    });
+  }
+
+  async function finishMcpOAuth(serverId, authorizationCode) {
+    return requireClient().request(
+      'classic.mcp.oauth_finish',
+      { serverId, authorizationCode },
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  async function cancelMcpOAuth(params = {}) {
+    if (!isAvailable()) return { success: true };
+    try {
+      return await requireClient().request('classic.mcp.oauth_cancel', params || {});
+    } catch {
+      return { success: true };
+    }
+  }
+
+  function isAllowedExternalOAuthUrl(raw) {
+    try {
+      const parsed = new URL(String(raw ?? ''));
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function updateCachedLlmProviders(list) {
+    if (Array.isArray(list)) {
+      cachedLlmProviders = list;
+    }
+    return cachedLlmProviders;
+  }
+
+  function getCachedLlmProviders() {
+    return [...cachedLlmProviders];
+  }
+
+  async function warmLlmProvidersCache() {
+    if (!isAvailable()) return cachedLlmProviders;
+    const seq = ++cachedLlmProvidersRefreshSeq;
+    const list = await requireClient().request('classic.llm.providers.list', {});
+    if (seq === cachedLlmProvidersRefreshSeq && Array.isArray(list)) {
+      cachedLlmProviders = list;
+    }
+    return cachedLlmProviders;
+  }
+
+  async function listLlmChannels() {
+    return requireClient().request('classic.llm.channels.list', {});
+  }
+
+  async function listLlmServiceTemplates() {
+    return requireClient().request('classic.llm.service_templates.list', {});
+  }
+
+  async function listLlmProviders() {
+    const seq = ++cachedLlmProvidersRefreshSeq;
+    const list = await requireClient().request('classic.llm.providers.list', {});
+    if (seq === cachedLlmProvidersRefreshSeq) {
+      updateCachedLlmProviders(list);
+    }
+    return list;
+  }
+
+  async function listLlmGroups() {
+    return requireClient().request('classic.llm.providers.groups', {});
+  }
+
+  async function addLlmProvider(config) {
+    const provider = await requireClient().request('classic.llm.providers.add', config || {});
+    void warmLlmProvidersCache().catch(() => {});
+    return provider;
+  }
+
+  async function updateLlmProvider(id, patch) {
+    const provider = await requireClient().request('classic.llm.providers.update', { id, patch: patch || {} });
+    void warmLlmProvidersCache().catch(() => {});
+    return provider;
+  }
+
+  async function duplicateLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.duplicate', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function addLlmModel(groupId, patch) {
+    const list = await requireClient().request('classic.llm.providers.add_model', { groupId, patch: patch || {} });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function duplicateLlmModel(id) {
+    const list = await requireClient().request('classic.llm.providers.duplicate_model', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function removeLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.remove', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function removeLlmGroup(groupId) {
+    const list = await requireClient().request('classic.llm.providers.remove_group', { groupId });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function setDefaultLlmProvider(id) {
+    const list = await requireClient().request('classic.llm.providers.set_default', { id });
+    return updateCachedLlmProviders(list);
+  }
+
+  async function testLlmProvider(id) {
+    const result = await requireClient().request('classic.llm.providers.test', { id }, { timeoutMs: 30_000 });
+    void warmLlmProvidersCache().catch(() => {});
+    return result;
+  }
+
+  async function listLlmModels(id, force = false) {
+    return requireClient().request('classic.llm.models.list', { id, force: Boolean(force) }, { timeoutMs: 45_000 });
+  }
+
+  async function fetchLlmModels(config) {
+    return requireClient().request('classic.llm.models.fetch', config || {}, { timeoutMs: 45_000 });
+  }
+
+  async function backfillLlmPricing() {
+    const result = await requireClient().request('classic.llm.pricing.backfill', {}, { timeoutMs: 30_000 });
+    if (result?.updated) void warmLlmProvidersCache().catch(() => {});
+    return result;
+  }
+
+  async function fetchLlmAccountUsage(id, force = false) {
+    return requireClient().request('classic.llm.account_usage', { id, force: Boolean(force) }, { timeoutMs: 30_000 });
+  }
+
+  async function startLlmOAuth(caller, params = {}) {
+    activeOAuthCaller = caller ?? null;
+    let started;
+    try {
+      started = await requireClient().request('classic.llm.oauth.start', params || {}, { timeoutMs: 30_000 });
+    } catch (error) {
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return { success: false, error: error?.message || 'oauth_login_failed' };
+    }
+    const sessionId = typeof started?.sessionId === 'string' ? started.sessionId : null;
+    if (!sessionId) {
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return { success: false, error: 'oauth_session_invalid' };
+    }
+    if (typeof started.authorizationUrl === 'string' && isAllowedExternalOAuthUrl(started.authorizationUrl)) {
+      activeOAuthPromptUrl = started.authorizationUrl;
+    }
+    if (earlyOAuthResults.has(sessionId)) {
+      const result = earlyOAuthResults.get(sessionId);
+      earlyOAuthResults.delete(sessionId);
+      if (activeOAuthCaller === caller) activeOAuthCaller = null;
+      return result;
+    }
+    return new Promise((resolve) => {
+      pendingOAuthWaiters.set(sessionId, { caller: caller ?? null, resolve });
+    });
+  }
+
+  async function openPendingLlmOAuth() {
+    let url = activeOAuthPromptUrl;
+    if (!url && isAvailable()) {
+      try {
+        const pending = await requireClient().request('classic.llm.oauth.pending', {});
+        if (typeof pending?.authorizationUrl === 'string') url = pending.authorizationUrl;
+      } catch { /* ignore */ }
+    }
+    if (!url || !isAllowedExternalOAuthUrl(url)) {
+      return { success: false, error: 'oauth_pending_url_unavailable' };
+    }
+    try {
+      await openExternal?.(url);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error?.message || 'oauth_open_browser_failed' };
+    }
+  }
+
+  async function cancelLlmOAuth(sessionId = null) {
+    activeOAuthPromptUrl = null;
+    activeOAuthCaller = null;
+    if (!isAvailable()) return { success: true };
+    try {
+      return await requireClient().request('classic.llm.oauth.cancel', sessionId ? { sessionId } : {});
+    } catch {
+      return { success: true };
+    }
+  }
+
+  async function inferLlm(params = {}) {
+    return requireClient().request('classic.llm.infer', params || {}, { timeoutMs: 120_000 });
+  }
+
+  async function countLlmTokens(params = {}) {
+    return requireClient().request('classic.llm.countTokens', params || {}, { timeoutMs: 20_000 });
   }
 
   async function listLlmCatalog() {
@@ -1408,14 +1943,19 @@ export function createClassicCoreBridge({
     const { method, ...params } = payload;
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
-      case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
+      case 'read_artifact': case 'events': case 'request_revision':
+      case 'ask_gate': case 'answer_gate': case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
       case 'resolve_deliverable': case 'set_waiting': case 'link_external':
-      case 'close_preview': case 'close': case 'force_close':
+      case 'close_preview': case 'close': case 'force_close': case 'retry_finalization':
       case 'handoff_runtime_preview': case 'handoff_runtime':
         return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
       default:
         return { ok: false, code: 'INVALID_INPUT' };
     }
+  }
+
+  async function projectBotReadQuietItemDetail(params = {}) {
+    return requireClient().request('project.bot.readQuietItemDetail', params || {});
   }
 
   async function projectBotReadConversation(params = {}) {
@@ -1489,6 +2029,10 @@ export function createClassicCoreBridge({
     const res = await requireClient().request('project.bot.hostStatus', params || {});
     applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null, requestSeq, generation);
     return res;
+  }
+
+  async function projectConversationSetRuntime(params) {
+    return requireClient().request('project.conversation.setRuntime', params, { timeoutMs: 30_000 });
   }
 
   async function projectConversationHandoffPreview(params) {
@@ -1577,6 +2121,10 @@ export function createClassicCoreBridge({
 
   async function projectBotRebindFolder(params = {}) {
     return requireClient().request('project.bot.rebindFolder', params || {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectBotActHandoffCard(params) {
+    return requireClient().request('project.bot.actHandoffCard', params, { timeoutMs: 60_000 });
   }
 
   async function projectBotSubmitInput(params = {}) {
@@ -1672,8 +2220,308 @@ export function createClassicCoreBridge({
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Wave 2A: Settings / PendingTask / Workspace / ModelRouting / Skills / InputPrediction
+  // -------------------------------------------------------------------------
+
+  function getSettingsSyncMirror() {
+    return settingsSyncMirror;
+  }
+
+  function getCachedSettings() {
+    return structuredClone(cachedSettings);
+  }
+
+  function getCachedWorkspaces() {
+    return structuredClone(cachedWorkspaces);
+  }
+
+  function getCachedActiveWorkspace() {
+    return cachedActiveWorkspace;
+  }
+
+  async function warmSettingsCache() {
+    const client = activeClient();
+    if (!client) return settingsSyncMirror;
+    const [settings, wsList] = await Promise.all([
+      client.request('settings.get', {}).catch(() => null),
+      client.request('workspace.list', {}).catch(() => null),
+    ]);
+    if (settings && typeof settings === 'object') {
+      applySettingsSnapshot(settings);
+    }
+    if (wsList && typeof wsList === 'object') {
+      if (Array.isArray(wsList.workspaces)) cachedWorkspaces = structuredClone(wsList.workspaces);
+      cachedActiveWorkspace = typeof wsList.activeWorkspace === 'string' && wsList.activeWorkspace.trim()
+        ? wsList.activeWorkspace.trim()
+        : null;
+    }
+    return settingsSyncMirror;
+  }
+
+  async function getSettings() {
+    const settings = await requireClient().request('settings.get', {});
+    applySettingsSnapshot(settings);
+    return settings;
+  }
+
+  async function updateSettings(partial) {
+    const next = await requireClient().request('settings.update', { partial: partial ?? {} });
+    applySettingsSnapshot(next);
+    return next;
+  }
+
+  async function exportSettings(targetDirectory) {
+    return requireClient().request('settings.export', { targetDirectory }, { timeoutMs: 60_000 });
+  }
+
+  async function importSettings(sourceDirectory) {
+    const result = await requireClient().request('settings.import', { sourceDirectory }, { timeoutMs: 60_000 });
+    void warmSettingsCache().catch(() => {});
+    return result;
+  }
+
+  async function getDeveloperSettings() {
+    return requireClient().request('developer_settings.get', {});
+  }
+
+  async function updateDeveloperSettings(partial) {
+    return requireClient().request('developer_settings.update', { partial: partial ?? {} });
+  }
+
+  async function resetDeveloperSettings() {
+    return requireClient().request('developer_settings.reset', {});
+  }
+
+  async function getDeveloperDiagnostics(hostMeta = {}) {
+    return requireClient().request('developer_settings.diagnostics', hostMeta ?? {});
+  }
+
+  async function setLocale(payload = {}) {
+    const locale = typeof payload === 'string' ? payload : payload?.locale;
+    return requireClient().request('locale.set', {
+      locale,
+      ...(payload?.resourcesRoot ? { resourcesRoot: payload.resourcesRoot } : {}),
+      ...(payload?.workspaceRoot ? { workspaceRoot: payload.workspaceRoot } : {}),
+    });
+  }
+
+  async function getBootstrap(options = {}) {
+    const result = await requireClient().request('core.bootstrap', options ?? {});
+    if (result?.settings && typeof result.settings === 'object') {
+      applySettingsSnapshot(result.settings, result.settingsMirror ?? null);
+    }
+    if (Array.isArray(result?.llmProviders)) {
+      cachedLlmProviders = result.llmProviders;
+    }
+    return result;
+  }
+
+  async function getSession(options = {}) {
+    return requireClient().request('session.get', options ?? {});
+  }
+
+  async function listCapabilities(options = {}) {
+    return requireClient().request('capabilities.list', options ?? {});
+  }
+
+  async function getRuntimeProjection(options = {}) {
+    return requireClient().request('runtime.projection.get', options ?? {});
+  }
+
+  async function pendingTaskWrite(task = {}, workspaceRoot = undefined) {
+    return requireClient().request('pending_task.write', {
+      task,
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+    });
+  }
+
+  async function pendingTaskConsume(workspaceRoot = undefined) {
+    return requireClient().request('pending_task.consume', workspaceRoot ? { workspaceRoot } : {});
+  }
+
+  async function pendingTaskPeek(workspaceRoot = undefined) {
+    return requireClient().request('pending_task.peek', workspaceRoot ? { workspaceRoot } : {});
+  }
+
+  async function pendingTaskClear() {
+    return requireClient().request('pending_task.clear', {});
+  }
+
+  async function workspaceList() {
+    const result = await requireClient().request('workspace.list', {});
+    if (result && typeof result === 'object') {
+      if (Array.isArray(result.workspaces)) cachedWorkspaces = structuredClone(result.workspaces);
+      cachedActiveWorkspace = typeof result.activeWorkspace === 'string' && result.activeWorkspace.trim()
+        ? result.activeWorkspace.trim()
+        : null;
+    }
+    return result;
+  }
+
+  async function workspaceEnsureDefault() {
+    return requireClient().request('workspace.ensure_default', {});
+  }
+
+  async function workspacePreviewDefault(defaultPath = undefined) {
+    return requireClient().request('workspace.preview_default', defaultPath ? { defaultPath } : {});
+  }
+
+  async function workspaceAdd(dirPath) {
+    return requireClient().request('workspace.add', { path: dirPath });
+  }
+
+  async function workspaceSetActive(dirPath) {
+    return requireClient().request('workspace.set_active', { path: dirPath ?? null });
+  }
+
+  async function workspaceRemove(dirPath) {
+    return requireClient().request('workspace.remove', { path: dirPath });
+  }
+
+  async function workspaceUpdate(payload = {}) {
+    return requireClient().request('workspace.update', payload ?? {});
+  }
+
+  async function workspaceAddLinkedFolder(payload = {}) {
+    return requireClient().request('workspace.add_linked_folder', payload ?? {});
+  }
+
+  async function workspaceRemoveLinkedFolder(payload = {}) {
+    return requireClient().request('workspace.remove_linked_folder', payload ?? {});
+  }
+
+  async function workspaceSetPrimary(payload = {}) {
+    return requireClient().request('workspace.set_primary', payload ?? {});
+  }
+
+  async function workspaceInfo(dirPath) {
+    return requireClient().request('workspace.info', { path: dirPath ?? null });
+  }
+
+  async function workspaceSearchFiles(payload = {}) {
+    return requireClient().request('workspace.search_files', payload ?? {});
+  }
+
+  async function projectsList(options = {}) {
+    return requireClient().request('projects.list', options ?? {});
+  }
+
+  async function modelRoutingGet() {
+    return requireClient().request('model_routing.get', {});
+  }
+
+  async function modelRoutingUpdate(partial = {}) {
+    return requireClient().request('model_routing.update', { partial: partial ?? {} });
+  }
+
+  async function modelRoutingPreview() {
+    return requireClient().request('model_routing.preview', {});
+  }
+
+  async function refreshSkills(workspacePaths = undefined, options = {}) {
+    const params = {};
+    if (Array.isArray(workspacePaths)) params.workspacePaths = workspacePaths;
+    if (options?.activeWorkspace) params.activeWorkspace = options.activeWorkspace;
+    return requireClient().request('classic.skills.refresh', params);
+  }
+
+  async function listSkillInstallTargets(options = {}) {
+    return requireClient().request('classic.skills.install_targets', options ?? {});
+  }
+
+  async function uploadSkillZip(payload = {}) {
+    return requireClient().request('classic.skills.upload_zip', payload ?? {}, { timeoutMs: 60_000 });
+  }
+
+  async function marketplaceList(options = {}) {
+    return requireClient().request('classic.skills.marketplace_list', options ?? {});
+  }
+
+  async function marketplaceGetDetail(catalogId, options = {}) {
+    return requireClient().request('classic.skills.marketplace_detail', { ...(options ?? {}), catalogId });
+  }
+
+  async function marketplaceInstall(catalogId, options = {}) {
+    return requireClient().request('classic.skills.marketplace_install', { ...(options ?? {}), catalogId }, { timeoutMs: 60_000 });
+  }
+
+  async function skillHubQuery(query = {}) {
+    return requireClient().request('classic.skills.skillhub_query', query ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function skillHubGetDetail(identity = {}) {
+    return requireClient().request('classic.skills.skillhub_detail', identity ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function skillHubGetStatus() {
+    return requireClient().request('classic.skills.skillhub_status', {});
+  }
+
+  async function skillHubSync(options = {}) {
+    return requireClient().request('classic.skills.skillhub_sync', options ?? {});
+  }
+
+  async function skillHubInstall(identity = {}) {
+    return requireClient().request('classic.skills.skillhub_install', identity ?? {}, { timeoutMs: 90_000 });
+  }
+
+  async function skillHubListCategories() {
+    return requireClient().request('classic.skills.skillhub_categories', {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderQuery(query = {}) {
+    return requireClient().request('classic.skills.qoder_query', query ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderGetDetail(identity = {}) {
+    return requireClient().request('classic.skills.qoder_detail', identity ?? {}, { timeoutMs: 30_000 });
+  }
+
+  async function qoderInstall(identity = {}) {
+    return requireClient().request('classic.skills.qoder_install', identity ?? {}, { timeoutMs: 90_000 });
+  }
+
+  async function qoderListTaxonomies() {
+    return requireClient().request('classic.skills.qoder_taxonomies', {}, { timeoutMs: 30_000 });
+  }
+
+  async function inputPredictionRequest(request, ownerId = undefined) {
+    return requireClient().request('input_prediction.request', {
+      request,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    }, { timeoutMs: 15_000 });
+  }
+
+  async function inputPredictionCancel(reference = {}, ownerId = undefined) {
+    return requireClient().request('input_prediction.cancel', {
+      reference,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    });
+  }
+
+  async function inputPredictionCancelOwner(ownerId) {
+    if (!isAvailable()) return { kind: 'cancelled' };
+    return requireClient().request('input_prediction.cancel', {
+      cancelOwner: true,
+      ownerId: String(ownerId),
+    });
+  }
+
+  async function inputPredictionValidate(reference = {}, ownerId = undefined) {
+    return requireClient().request('input_prediction.validate', {
+      reference,
+      ...(ownerId !== undefined ? { ownerId: String(ownerId) } : {}),
+    });
+  }
+
+  async function inputPredictionStatus(ownerId = undefined) {
+    return requireClient().request('input_prediction.status', ownerId !== undefined ? { ownerId: String(ownerId) } : {});
+  }
+
   return Object.freeze({
     isAvailable,
+    getStartupBlock,
     isProjectBotHostActive,
     isProjectBotHostOwnedOrPending,
     isProjectBotWorkspaceOnline,
@@ -1720,6 +2568,27 @@ export function createClassicCoreBridge({
     autoArchiveConversations,
     deleteConversation,
     addConversationUsage,
+    markConversationRead,
+    chatContextRestored,
+    conversationBrowserPartition,
+    routineBootstrap,
+    routineList,
+    routineGet,
+    routineCreate,
+    routineUpdate,
+    routineListRuns,
+    routineGetRun,
+    routineRunNow,
+    routineRetryRun,
+    routineCancelRun,
+    routineSetPaused,
+    routineRuntimeState,
+    routineProposalPropose,
+    routineProposalAct,
+    projectInlineCanvasRead,
+    projectBotReadInputImage,
+    attachmentsIngestPath,
+    projectMemoryExport,
     runtimeList: async () => isAvailable()
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
@@ -1735,7 +2604,9 @@ export function createClassicCoreBridge({
     runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
     runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
     runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
+    subscriptionModels: params => requireClient().request('classic.llm.subscriptionModels', params, { timeoutMs: 60_000 }),
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
+    runtimeInstall: async params => requireClient().request('runtime.install', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
     computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
     computerUseHotkeyStatus,
@@ -1770,11 +2641,21 @@ export function createClassicCoreBridge({
     listInstalledMcp,
     listMcpCapabilities,
     listMcpCredentials,
+    putMcpCredential,
+    deleteMcpCredential,
     upsertMcpServer,
     installMcpServer,
     uninstallMcpServer,
     setMcpEnabled,
     setMcpToolVisibility,
+    testMcpConnection,
+    refreshMcpManifest,
+    connectAndRegisterMcp,
+    readMcpResource,
+    getMcpPrompt,
+    startMcpOAuth,
+    finishMcpOAuth,
+    cancelMcpOAuth,
     listLlmCatalog,
     completeLlmPrompt,
     fetchLlmQuota,
@@ -1816,7 +2697,15 @@ export function createClassicCoreBridge({
     projectBotListAttention,
     projectBotGet,
     projectBotListObligationGrants,
+    projectBotReadProjectionV1: params => requireClient().request('project.bot.readProjectionV1', params),
+    projectBotRetryAttempt: params => requireClient().request('project.bot.retryAttempt', params),
+    projectBotReopenFinalization: params => requireClient().request('project.bot.reopenFinalization', params),
+    projectBotAnswerDecisionGate: params => requireClient().request('project.bot.answerDecisionGate', params),
+    projectBotReconcileEffectUnknown: params => requireClient().request('project.bot.reconcileEffectUnknown', params),
+    projectBotResolveLegacyDeepLink: params => requireClient().request('project.bot.resolveLegacyDeepLink', params),
+    projectBotReadArchivedMatter: params => requireClient().request('project.bot.readArchivedMatter', params),
     projectBotReadConversation,
+    projectBotReadQuietItemDetail,
     projectMatter,
     projectBotListSessions,
     projectBotGetSession,
@@ -1827,6 +2716,7 @@ export function createClassicCoreBridge({
     projectBotCreate,
     projectBotEnsureGlobal,
     projectBotNewConversation,
+    projectConversationSetRuntime,
     projectConversationHandoffPreview,
     projectConversationHandoffCommit,
     projectBotGlobalPreferencesGet,
@@ -1839,6 +2729,7 @@ export function createClassicCoreBridge({
     attestAutomationCutover,
     projectBotDelete,
     projectBotRebindFolder,
+    projectBotActHandoffCard,
     projectBotSubmitInput,
     projectBotStopResponse,
     projectBotCancelSession,
@@ -1855,6 +2746,201 @@ export function createClassicCoreBridge({
     projectBotRecovery,
     projectBotWake,
     getDaemonStatus,
+    getSettingsSyncMirror,
+    getCachedSettings,
+    getCachedWorkspaces,
+    getCachedActiveWorkspace,
+    warmSettingsCache,
+    getSettings,
+    updateSettings,
+    exportSettings,
+    importSettings,
+    getDeveloperSettings,
+    updateDeveloperSettings,
+    resetDeveloperSettings,
+    getDeveloperDiagnostics,
+    setLocale,
+    getBootstrap,
+    getSession,
+    listCapabilities,
+    getRuntimeProjection,
+    pendingTaskWrite,
+    pendingTaskConsume,
+    pendingTaskPeek,
+    pendingTaskClear,
+    workspaceList,
+    workspaceEnsureDefault,
+    workspacePreviewDefault,
+    workspaceAdd,
+    workspaceSetActive,
+    workspaceRemove,
+    workspaceUpdate,
+    workspaceAddLinkedFolder,
+    workspaceRemoveLinkedFolder,
+    workspaceSetPrimary,
+    workspaceInfo,
+    workspaceSearchFiles,
+    projectsList,
+    modelRoutingGet,
+    modelRoutingUpdate,
+    modelRoutingPreview,
+    refreshSkills,
+    listSkillInstallTargets,
+    uploadSkillZip,
+    marketplaceList,
+    marketplaceGetDetail,
+    marketplaceInstall,
+    skillHubQuery,
+    skillHubGetDetail,
+    skillHubGetStatus,
+    skillHubSync,
+    skillHubInstall,
+    skillHubListCategories,
+    qoderQuery,
+    qoderGetDetail,
+    qoderInstall,
+    qoderListTaxonomies,
+    inputPredictionRequest,
+    inputPredictionCancel,
+    inputPredictionCancelOwner,
+    inputPredictionValidate,
+    inputPredictionStatus,
+    getCachedLlmProviders,
+    warmLlmProvidersCache,
+    listLlmChannels,
+    listLlmServiceTemplates,
+    listLlmProviders,
+    listLlmGroups,
+    addLlmProvider,
+    updateLlmProvider,
+    duplicateLlmProvider,
+    addLlmModel,
+    duplicateLlmModel,
+    removeLlmProvider,
+    removeLlmGroup,
+    setDefaultLlmProvider,
+    testLlmProvider,
+    listLlmModels,
+    fetchLlmModels,
+    backfillLlmPricing,
+    fetchLlmAccountUsage,
+    startLlmOAuth,
+    openPendingLlmOAuth,
+    cancelLlmOAuth,
+    inferLlm,
+    countLlmTokens,
+    // Wave 3A Pillar 1: FileAccess / FS (`notify`) / Document Preview / Git / Project-Git (21 channels)
+    fileRequestPreview: (params = {}) => requireClient().request('file.request_preview', params),
+    fileRevokePreview: (params = {}) => requireClient().request('file.revoke_preview', params),
+    fileResolveDocument: (params = {}) => requireClient().request('file.resolve_document', params),
+    fileRead: (params = {}) => requireClient().request('file.read', params),
+    fileReadImageDataUrl: (params = {}) => requireClient().request('file.read_image_data_url', params),
+    fileWrite: (params = {}) => requireClient().request('file.write', params),
+    resourceWindowRead: (params = {}) => requireClient().request('resource_window.read', params),
+    fsExists: (params = {}) => requireClient().request('fs.exists', params),
+    fsMkdir: (params = {}) => requireClient().request('fs.mkdir', params),
+    fsReadDir: (params = {}) => requireClient().request('fs.read_dir', params),
+    fsWatchDirs: (params = {}) => requireClient().request('fs.watch_dirs', params),
+    gitDiff: (params = {}) => requireClient().request('git.diff', params),
+    gitDiffRange: (params = {}) => requireClient().request('git.diff_range', params),
+    gitListBranches: (params = {}) => requireClient().request('git.list_branches', params),
+    gitCreateBranch: (params = {}) => requireClient().request('git.create_branch', params),
+    projectGitStatus: (params = {}) => requireClient().request('project.git.status', params),
+    projectGitOverview: (params = {}) => requireClient().request('project.git.overview', params),
+    projectGitBranches: (params = {}) => requireClient().request('project.git.branches', params),
+    projectGitSwitchBranch: (params = {}) => requireClient().request('project.git.switch_branch', params),
+    projectGitCreateBranch: (params = {}) => requireClient().request('project.git.create_branch', params),
+    projectGitSetDefaultBase: (params = {}) => requireClient().request('project.git.set_default_base', params),
+    // Wave 3A Pillar 2: ResourceEdit (22 channels + sender cleanup)
+    resourceEditOpen: (params = {}) => requireClient().request('resource_edit.open', params),
+    resourceEditResume: (params = {}) => requireClient().request('resource_edit.resume', params),
+    resourceEditCancelOpen: (params = {}) => requireClient().request('resource_edit.cancel_open', params),
+    resourceEditRead: (params = {}) => requireClient().request('resource_edit.read', params),
+    resourceEditAcquire: (params = {}) => requireClient().request('resource_edit.acquire', params),
+    resourceEditSave: (params = {}) => requireClient().request('resource_edit.save', params),
+    resourceEditDiscard: (params = {}) => requireClient().request('resource_edit.discard', params),
+    resourceEditClose: (params = {}) => requireClient().request('resource_edit.close', params),
+    resourceEditList: (params = {}) => requireClient().request('resource_edit.list', params),
+    resourceEditHistory: (params = {}) => requireClient().request('resource_edit.history', params),
+    resourceEditSnapshot: (params = {}) => requireClient().request('resource_edit.snapshot', params),
+    resourceEditCleanup: (params = {}) => requireClient().request('resource_edit.cleanup', params),
+    resourceEditArchive: (params = {}) => requireClient().request('resource_edit.archive', params),
+    resourceEditClearDelivery: (params = {}) => requireClient().request('resource_edit.clear_delivery', params),
+    resourceEditSubmit: (params = {}) => requireClient().request('resource_edit.submit', params),
+    resourceEditContinueSubmission: (params = {}) => requireClient().request('resource_edit.continue_submission', params),
+    resourceEditOperationStatus: (params = {}) => requireClient().request('resource_edit.operation_status', params),
+    resourceEditReconcileSubmission: (params = {}) => requireClient().request('resource_edit.reconcile_submission', params),
+    resourceEditCancelSubmission: (params = {}) => requireClient().request('resource_edit.cancel_submission', params),
+    resourceEditDecideSubmissionPermission: (params = {}) => requireClient().request('resource_edit.decide_submission_permission', params),
+    resourceEditExecution: (params = {}) => requireClient().request('resource_edit.execution', params),
+    resourceEditSubmission: (params = {}) => requireClient().request('resource_edit.submission', params),
+    resourceEditReleaseSender: (params = {}) => requireClient().request('resource_edit.release_sender', params),
+    // Wave 3A Pillar 3: InteractiveResults / OpenUI & ResourcePresentation (12 channels + helpers)
+    interactiveResultsOpen: (params = {}) => requireClient().request('interactive_results.open', params),
+    interactiveResultsCancelOpen: (params = {}) => requireClient().request('interactive_results.cancel_open', params),
+    interactiveResultsAcquire: (params = {}) => requireClient().request('interactive_results.acquire', params),
+    interactiveResultsRelease: (params = {}) => requireClient().request('interactive_results.release', params),
+    interactiveResultsReadState: (params = {}) => requireClient().request('interactive_results.read_state', params),
+    interactiveResultsReadVersions: (params = {}) => requireClient().request('interactive_results.read_versions', params),
+    interactiveResultsOpenVersion: (params = {}) => requireClient().request('interactive_results.open_version', params),
+    interactiveResultsPrepareDraft: (params = {}) => requireClient().request('interactive_results.prepare_draft', params),
+    interactiveResultsSave: (params = {}) => requireClient().request('interactive_results.save', params),
+    interactiveResultsPrepareFollowup: (params = {}) => requireClient().request('interactive_results.prepare_followup', params),
+    resourcePresentationReadLayout: (params = {}) => requireClient().request('resource_presentation.read_layout', params),
+    resourcePresentationWriteLayout: (params = {}) => requireClient().request('resource_presentation.write_layout', params),
+    interactiveResultsPrepareResource: (params = {}) => requireClient().request('interactive_results.prepare_resource', params),
+    interactiveResultsWindowHistoryList: (params = {}) => requireClient().request('interactive_results.window_history_list', params),
+    interactiveResultsWindowHistoryFind: (params = {}) => requireClient().request('interactive_results.window_history_find', params),
+    interactiveResultsWindowHistorySave: (params = {}) => requireClient().request('interactive_results.window_history_save', params),
+    interactiveResultsWindowHistoryRemove: (params = {}) => requireClient().request('interactive_results.window_history_remove', params),
+    interactiveResultsReleaseSender: (params = {}) => requireClient().request('interactive_results.release_sender', params),
+    interactiveResultsValidateDraft: (params = {}) => requireClient().request('interactive_results.validate_draft', params),
+    // Wave 3B Pillar 2: TaskOverview, Diagnostics, Selection Side-Chat, Chat/Session, Notifications
+    taskOverviewList: (params = {}) => requireClient().request('task_overview.list', params || {}),
+    taskOverviewMarkRead: (params = {}) => requireClient().request('task_overview.mark_read', params || {}),
+    promptSnapshotsList: (params = {}) => requireClient().request('diagnostics.prompt_snapshots.list', params || {}),
+    promptSnapshotsGet: (id) => requireClient().request('diagnostics.prompt_snapshots.get', { id: typeof id === 'string' ? id : id?.id }),
+    promptContextEpochsList: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.list', params || {}),
+    promptContextEpochEvents: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.events', params || {}),
+    promptContextEpochChain: (params = {}) => requireClient().request('diagnostics.prompt_context_epochs.chain', params || {}),
+    selectionQuote: (params = {}) => requireClient().request('selection.quote', params || {}),
+    selectionCreateChild: (params = {}) => requireClient().request('selection.create_child', params || {}),
+    selectionListChildren: (params = {}) => requireClient().request('selection.list_children', params || {}),
+    selectionReadChild: (params = {}) => requireClient().request('selection.read_child', params || {}),
+    selectionSaveDraft: (params = {}) => requireClient().request('selection.save_draft', params || {}),
+    getCachedConversationMetas,
+    getCachedConversationMeta,
+    warmConversationMetaCache,
+    chatStartTask: async (params = {}, webContents = null) => {
+      const { text, ...rest } = params && typeof params === 'object' ? params : {};
+      const result = await requireClient().request('classic.chat.start_task', {
+        ...rest,
+        prompt: typeof rest.prompt === 'string' ? rest.prompt : String(text ?? ''),
+      });
+      if (result?.streamId && result?.conversationId && !activeStreams.has(result.streamId)) {
+        let resolveOutcome;
+        const outcomePromise = new Promise((resolve) => {
+          resolveOutcome = resolve;
+        });
+        activeStreams.set(result.streamId, {
+          streamId: result.streamId,
+          conversationId: result.conversationId,
+          assistantMessageId: result.assistantMessageId ?? null,
+          webContents,
+          startedAt: Date.now(),
+          accumulatedText: '',
+          evidenceRefs: [],
+          promise: outcomePromise,
+          resolve: resolveOutcome,
+        });
+      }
+      return result;
+    },
+    chatCompactionGet: (params = {}) => requireClient().request('classic.chat.compaction.get', typeof params === 'string' ? { conversationId: params } : (params || {})),
+    conversationSetActive: (params = {}) => requireClient().request('classic.conversations.set_active', typeof params === 'string' ? { conversationId: params } : (params || {})),
+    notificationsSetForeground: (params = {}) => requireClient().request('notifications.set_foreground', params || {}),
+    notificationsMarkRead: (params = {}) => requireClient().request('notifications.mark_read', params || {}),
+    notificationsEvaluate: (params = {}) => requireClient().request('notifications.evaluate', params || {}),
     handleNotification,
     handleUnexpectedExit,
     createHostHandlers,

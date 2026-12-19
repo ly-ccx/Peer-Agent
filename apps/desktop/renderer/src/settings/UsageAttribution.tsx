@@ -16,7 +16,11 @@ import { usageChannelRuntime } from './useUsageSettingsData';
 
 const tabs = ['model', 'bot', 'engine', 'channel', 'role'] as const;
 export type AttributionTab = typeof tabs[number];
-export const usageEngines = ['peer', 'codex', 'claude_code', 'acp'] as const;
+export const usageEngines = ['peer', 'codex', 'claude_code', 'antigravity', 'acp'] as const;
+export type UsageEngine = typeof usageEngines[number];
+export function usageEngineLabel(kind: UsageEngine, zh: boolean): string {
+  return kind === 'antigravity' ? 'Antigravity' : engineLabel(kind, zh);
+}
 
 const usageFields = [
   ['input', 'inputTokens', 'inputPrice'], ['output', 'outputTokens', 'outputPrice'],
@@ -95,7 +99,13 @@ export function UsageGroupTable({ tab, activity, i18n, groupName, botName, provi
       const label = row.key
         ? (tab === 'bot' ? botName(row.key) : roleKey ? i18n.t(roleKey) : row.key)
         : (zh ? '未归属' : 'Unattributed');
-      const source = row.groupId ? groupName(row.groupId) : row.runtimeKind ? engineLabel(row.runtimeKind as RuntimeKind, zh) : '';
+      const source = row.groupId
+        ? groupName(row.groupId)
+        : row.runtimeKind
+          ? (row.runtimeKind === 'antigravity'
+            ? 'Antigravity'
+            : engineLabel(row.runtimeKind as RuntimeKind, zh) ?? row.runtimeKind)
+          : '';
       const pricing = row.groupId && tab === 'model' ? providers.find(provider =>
         (provider.groupId || provider.id) === row.groupId && provider.model === row.key) : undefined;
       const share = activity.totals.totalTokens ? Math.round(row.totalTokens / activity.totals.totalTokens * 100) : 0;
@@ -121,13 +131,13 @@ type AccountProps = {
 };
 
 function EngineTable({ zh, official, channels, pending, refreshOfficial, runtime, activity, snapshot, logs, openSources }: AccountProps & {
-  runtime: RuntimeKind | '';
+  runtime: UsageEngine | '';
   activity?: UsageActivity;
   snapshot?: UnifiedUsageSnapshot;
   logs: readonly LocalUsageLog[];
   openSources: () => void;
 }) {
-  const engineGroups = (engine: RuntimeKind) => channels.filter(provider =>
+  const engineGroups = (engine: UsageEngine) => channels.filter(provider =>
     usageChannelRuntime(provider) === engine).map(provider => provider.groupId || provider.id);
 
   const engines = usageEngines.filter(kind => (!runtime || runtime === kind)
@@ -137,7 +147,7 @@ function EngineTable({ zh, official, channels, pending, refreshOfficial, runtime
     <thead><tr><th>{zh ? '执行引擎' : 'Engine'}</th><th>{zh ? '订阅窗口 / 计费方式' : 'Subscription / billing'}</th>
       <th>{zh ? '总 Token' : 'Total tokens'}</th><th>{zh ? '费用 / 参考' : 'Cost / reference'}</th><th>{zh ? '操作' : 'Actions'}</th></tr></thead>
     <tbody>{engines.map(engine => {
-      const local = engine === 'codex' || engine === 'claude_code';
+      const local = engine === 'codex' || engine === 'claude_code' || engine === 'antigravity';
       const optedIn = local && logs.includes(engine);
       const observation = snapshot?.l2.find(item => item.source === engine)?.observation;
       const ids = engineGroups(engine);
@@ -151,7 +161,7 @@ function EngineTable({ zh, official, channels, pending, refreshOfficial, runtime
             : observation.status === 'partial' ? (zh ? '本机日志已读取部分记录' : 'Local logs partially read')
               : (zh ? '本机日志暂不可用' : 'Local logs unavailable');
       return <tr key={engine}>
-        <td><strong>{engineLabel(engine, zh)}</strong><small>{local ? logStatus : (zh ? 'Peer 中的使用记录' : 'Usage recorded in Peer')}</small></td>
+        <td><strong>{usageEngineLabel(engine, zh)}</strong><small>{local ? logStatus : (zh ? 'Peer 中的使用记录' : 'Usage recorded in Peer')}</small></td>
         <td>{accounts.length ? accounts.map(account => <div key={account.groupId} className="usage-engine-account" title={observationTime(account.snapshot.l3.observedAt, zh)}>
           <small>{account.provider.name}</small><OfficialWindows layer={account.snapshot.l3} zh={zh} />
         </div>) : local ? (ids.length ? (zh ? '刷新以查询订阅窗口' : 'Refresh to see subscription windows')
@@ -230,7 +240,7 @@ function ChannelTable({ zh, channels, official, budgets, activity, month, pendin
 
 export function UsageAttribution({ tab, setTab, i18n, activity, snapshot, runtime, groupName, botName, providers, logs, openSources, official, channels, budgets, month, reloadBudget, pending, refreshOfficial }: {
   tab: AttributionTab; setTab: (tab: AttributionTab) => void; i18n: I18nRuntime;
-  activity?: UsageActivity; snapshot?: UnifiedUsageSnapshot; runtime: RuntimeKind | '';
+  activity?: UsageActivity; snapshot?: UnifiedUsageSnapshot; runtime: UsageEngine | '';
   groupName: (id: string) => string; botName: (id: string) => string; providers: readonly LlmProviderConfigView[];
   logs: readonly LocalUsageLog[]; openSources: () => void;
   budgets: Record<string, ChannelBudgetView>; month?: UsageActivity; reloadBudget: (id: string) => Promise<ChannelBudgetView>;

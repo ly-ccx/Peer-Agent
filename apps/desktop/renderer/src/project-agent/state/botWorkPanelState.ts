@@ -2,9 +2,33 @@ import type { BotDocumentReference, ProjectAgentActivity, MatterList, MatterSumm
 import type { BotChatMessage, ConversationDisplayRow } from './botConversationState';
 import type { BotWorkIndex } from './botWorkState';
 import { isActivityRunning } from './botActivityState.ts';
+import { deriveMatterDisplayState, type MatterDisplayState } from './matterDisplayState.ts';
 import type { DrawerSession } from './drawerState';
 
 export const BOT_WORK_PANEL_MIN_WIDTH = 740;
+
+/** Loaded page length versus the catalog total. A plus appears only when more rows exist and the catalog has not already named the total. */
+export function workArchiveCount(loaded: number, knownTotal: number, incomplete: boolean): string {
+  const total = Math.max(loaded, Math.max(0, knownTotal));
+  if (incomplete && knownTotal <= loaded) return `${loaded}+`;
+  return String(total);
+}
+
+/** Active matters win. A pending-only board still carries a count so the collapsed toggle is not silent. */
+export function workPanelBadgeCount(activeCount: number, pendingCount: number): number {
+  if (activeCount > 0) return activeCount;
+  return Math.max(0, pendingCount);
+}
+
+export function workPanelBadgeText(count: number): string {
+  return count > 99 ? '99+' : String(Math.max(0, count));
+}
+
+export interface WorkPanelFocusRequest {
+  readonly token: number;
+  readonly sessionId?: string;
+  readonly matterId?: string;
+}
 
 export interface BotWorkMaterial {
   readonly id: string;
@@ -24,7 +48,7 @@ export function workPanelActivity(rows: readonly ConversationDisplayRow[]): Proj
 }
 
 export type WorkPanelLane = 'needsYou' | 'doing' | 'closed';
-export type WorkPanelStatus = 'attention' | 'running' | 'waiting' | 'delivered' | 'failed' | 'cancelled';
+export type WorkPanelStatus = MatterDisplayState | 'failed';
 
 interface WorkPanelGrant {
   readonly grantId: string;
@@ -41,7 +65,7 @@ export interface WorkPanelCard {
 }
 
 type WorkPanelTarget =
-  | { kind: 'matter'; matter: MatterSummary }
+  | { kind: 'matter'; matter: MatterSummary; workSessions?: readonly DrawerSession[] }
   | { kind: 'task' | 'blocker' | 'grant'; id: string }
   | { kind: 'card'; card: WorkPanelCard };
 
@@ -171,6 +195,7 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
 
   const sessions = index.available ? index.byId : new Map<string, DrawerSession>();
   const linkedDecisions = new Map<string, { target: WorkPanelTarget; timestamp: string; session: DrawerSession }>();
+  const linkedSessions = new Map<string, { timestamp: string; session: DrawerSession }>();
   const rows: WorkPanelRow[] = [];
   for (const session of sessions.values()) {
     if (session.followUp?.reason === 'obligation_indexed' && !decisions.has(session.sessionId)
@@ -181,6 +206,12 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const closed = status === 'failed' || status === 'delivered' || status === 'cancelled' || canResumeArchivedSession(session);
     const target = decisions.get(sessionId) ?? ((session.coordinationDecision || (!closed && workPanelNeedsUser(session))) ? { kind: 'blocker', id: sessionId } as const : undefined);
     if (matterId && matters.has(matterId)) {
+      if (!session.supersededBy && session.status !== 'superseded') {
+        const previousSession = linkedSessions.get(matterId);
+        if (!previousSession || time(timestamp) >= time(previousSession.timestamp)) {
+          linkedSessions.set(matterId, { timestamp, session });
+        }
+      }
       const previous = linkedDecisions.get(matterId);
       if (target && (!previous || time(timestamp) > time(previous.timestamp))) linkedDecisions.set(matterId, { target, timestamp, session });
       continue;
@@ -193,13 +224,16 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   }
   for (const matter of matters.values()) {
     const decision = linkedDecisions.get(matter.matterId);
+    const latestSession = linkedSessions.get(matter.matterId)?.session;
+    const workSessions = latestSession ? [latestSession] : undefined;
     const needsYou = matter.needsYou;
-    const closed = matter.status === 'delivered' || matter.status === 'cancelled';
+    const display = deriveMatterDisplayState(workSessions ? { ...matter, workSessions } : matter);
+    const closed = display === 'delivered' || display === 'cancelled';
     rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
-      lane: needsYou ? 'needsYou' : closed ? 'closed' : 'doing',
-      status: needsYou ? 'attention' : closed ? matter.status as 'delivered' | 'cancelled' : matter.status === 'in_progress' ? 'running' : 'waiting',
-      target: { kind: 'matter', matter } });
+      lane: display === 'attention' ? 'needsYou' : closed ? 'closed' : 'doing',
+      status: display,
+      target: workSessions ? { kind: 'matter', matter, workSessions } : { kind: 'matter', matter } });
     if (decision && !needsYou) {
       const { session, target, timestamp } = decision;
       rows.push({ id: `session:${session.sessionId}`, sessionId: session.sessionId, session, title: session.title, timestamp,

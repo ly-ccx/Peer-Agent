@@ -162,6 +162,15 @@ export function parseCustomHeaders(text: string): Record<string, string> | undef
   return Object.keys(headers).length ? headers : undefined;
 }
 
+/** 该错误是否指向折叠在「高级设置」里的字段（Base URL / 自定义 Header）。 */
+export function isAdvancedFieldError(error: string | undefined): boolean {
+  return (
+    error === 'base_url_required' ||
+    error === 'custom_header_invalid_line' ||
+    Boolean(error?.startsWith('custom_header_protected:'))
+  );
+}
+
 export function emptyForm(
   channels: readonly LlmChannelDescriptor[] = FALLBACK_CHANNELS,
   channelId = 'openai-compatible',

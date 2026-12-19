@@ -1,3 +1,14 @@
+import { createSelectionIpcRegistrations } from './register-selection-ipc.mjs';
+import { createDataIpcRegistrations } from './register-data-ipc.mjs';
+import { createAutomationIpcRegistrations } from './register-automation-ipc.mjs';
+import { createTaskOverviewIpcRegistrations } from './register-task-overview-ipc.mjs';
+import { createSkillsIpcRegistrations } from './register-skills-ipc.mjs';
+import { createPendingTaskIpcRegistrations } from './register-pending-task-ipc.mjs';
+import { createMcpIpcRegistrations } from './register-mcp-ipc.mjs';
+import { createProviderConfigurationIpcRegistrations } from './register-provider-configuration-ipc.mjs';
+import { createProviderAccessIpcRegistrations } from './register-provider-access-ipc.mjs';
+import { createInputPredictionIpcRegistrations } from './register-input-prediction-ipc.mjs';
+
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
 }
@@ -104,4 +115,25 @@ export function registerIpcOwners({ ipc, registrations } = {}) {
       return true;
     },
   });
+}
+
+/** Compose pure 1:1 Rust Core bridge IPC owners (zero OS desktop handles). */
+export function createCoreBridgeIpcRegistrations({
+  bridge, trustedWindowRegistry, workspaceRoot, disableLocalSkill,
+  skillSourceRoots, builtinMarketplaceCatalogRoot, getViewingBotId,
+}) {
+  return [
+    ...createInputPredictionIpcRegistrations({ bridge, trustedWindows: trustedWindowRegistry }),
+    ...createSelectionIpcRegistrations({ bridge, authorizeWindow: trustedWindowRegistry.authorize }),
+    ...createDataIpcRegistrations({ bridge }),
+    ...createAutomationIpcRegistrations({ bridge }),
+    ...createTaskOverviewIpcRegistrations({ bridge }),
+    ...createSkillsIpcRegistrations({
+      bridge, disableLocalSkill, skillSourceRoots, builtinMarketplaceCatalogRoot, getViewingBotId,
+    }),
+    ...createPendingTaskIpcRegistrations({ bridge, workspaceRoot }),
+    ...createMcpIpcRegistrations({ bridge }),
+    ...createProviderConfigurationIpcRegistrations({ bridge }),
+    ...createProviderAccessIpcRegistrations({ bridge }),
+  ];
 }

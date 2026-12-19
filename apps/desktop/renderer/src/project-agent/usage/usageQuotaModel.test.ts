@@ -73,9 +73,42 @@ test('local log opt-in is per source and is independent of the subscription view
   assert.equal(localLogOff('peer', []), false);
   assert.equal(localLogOff('codex', []), true);
   assert.equal(localLogOff('claude_code', ['codex']), true);
+  assert.equal(localLogOff('antigravity', []), true);
+  assert.equal(localLogOff('antigravity', ['codex', 'claude_code']), true);
+  assert.equal(localLogOff('antigravity', ['antigravity']), false);
   assert.equal(localLogOff('codex', ['codex']), false);
   assert.equal(createI18n('zh-CN').t('projectAgent.usageQuota.title'), '额度与用量');
   assert.equal(createI18n('en-US').t('projectAgent.usageQuota.title'), 'Usage & Quotas');
+});
+
+test('antigravity daily totals keep subscription equivalent separate from API spend and compute cache hit rate', () => {
+  const antiDay: UsageDailyBucket = {
+    date: '2026-12-14',
+    totalTokens: 19_426,
+    estimatedCostUsd: null,
+    missingPrices: 0,
+    sessions: 1,
+    observations: 1,
+    bySource: {
+      antigravity: {
+        inputTokens: 2328,
+        outputTokens: 622,
+        cacheReadTokens: 16476,
+        cacheWriteTokens: 0,
+        totalTokens: 19_426,
+        estimatedCostUsd: 0.0188,
+        missingPrices: 0,
+        sessions: 1,
+        observations: 1,
+      },
+    },
+  };
+  const totals = activityTotals([antiDay], 'antigravity');
+  assert.equal(totals.tokens, 19_426);
+  assert.equal(totals.sessions, 1);
+  assert.deepEqual(totals.apiActual, {});
+  assert.equal(totals.subscriptionEquivalent.USD, 0.0188);
+  assert.equal(Math.round(totals.cacheHitRate!), Math.round(100 * 16476 / (2328 + 16476)));
 });
 
 test('cost activity keeps currency and settlement basis independent', () => {

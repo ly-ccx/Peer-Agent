@@ -25,7 +25,9 @@ fn provider_alias(name: &str) -> &str {
         "opencode-go-openai" | "opencode-go-anthropic" => "opencode-go",
         "kimi" => "moonshotai",
         "qwen" | "dashscope" => "alibaba",
-        "openai-compatible" | "custom" => "",
+        "openai-compatible" | "custom" | "antigravity" | "antigravity-acp" | "antigravity_acp" => {
+            ""
+        }
         other => other,
     }
 }
@@ -99,6 +101,17 @@ fn without_date(id: &str) -> &str {
             && [1, 2, 3, 4, 6, 7, 9, 10]
                 .iter()
                 .all(|&i| tail[i].is_ascii_digit())
+        {
+            return stem;
+        }
+    }
+    id
+}
+
+fn without_effort(id: &str) -> &str {
+    for suffix in ["-xhigh", "-medium", "-high", "-low", "-max"] {
+        if let Some(stem) = id.strip_suffix(suffix)
+            && !stem.is_empty()
         {
             return stem;
         }
@@ -439,6 +452,15 @@ impl Catalog {
         let raw = raw_model.trim().to_ascii_lowercase();
         let (provider, bare) = split_model(provider, &raw);
         let hinted = provider.as_deref();
+        self.lookup_bare(hinted, &raw, bare).or_else(|| {
+            let stripped = without_effort(bare);
+            (stripped != bare)
+                .then(|| self.lookup_bare(hinted, stripped, stripped))
+                .flatten()
+        })
+    }
+
+    fn lookup_bare(&self, hinted: Option<&str>, raw: &str, bare: &str) -> Option<&Model> {
         let exact =
             |provider: &str, id: &str| self.exact.get(provider)?.get(id).map(|i| &self.models[*i]);
         let generic_provider = match bare {
@@ -458,7 +480,7 @@ impl Catalog {
             _ => None,
         };
         let exact_for = |provider| {
-            exact(provider, &raw)
+            exact(provider, raw)
                 .or_else(|| {
                     raw.split_once('/')
                         .and_then(|(prefix, rest)| (prefix == provider).then_some(rest))
@@ -774,10 +796,48 @@ mod tests {
     }
 
     #[test]
+    fn effort_suffix_fallback_prices_multiprovider_models_without_breaking_exact_max_models() {
+        let amount = usage(1_000_000, 0);
+        let context = PricingContext::default();
+        let price =
+            |provider, model| catalog_quote(provider, model, "2026-12-14", &amount, &context);
+
+        let neon = price(None, "gemini-4-neon-xhigh").unwrap();
+        assert_eq!(
+            neon,
+            price(Some("antigravity"), "gemini-4-neon-high").unwrap()
+        );
+        assert_eq!(neon.currency, "USD");
+        assert_eq!(neon.amount, DecimalAmount::parse("3").unwrap());
+
+        let opus = price(None, "claude-opus-5-5-high").unwrap();
+        assert_eq!(opus.currency, "USD");
+        assert_eq!(opus.amount, DecimalAmount::parse("4").unwrap());
+
+        let gpt = price(Some("antigravity-acp"), "gpt-5.4-medium").unwrap();
+        assert_eq!(gpt.currency, "USD");
+
+        // Exact models whose real name ends in `-max` still match directly without stripping.
+        assert_eq!(CATALOG.lookup(None, "qwen-max").unwrap().id, "qwen-max");
+        assert_eq!(
+            CATALOG
+                .lookup(Some("openrouter"), "openai/gpt-5.1-codex-max")
+                .unwrap()
+                .id,
+            "openai/gpt-5.1-codex-max"
+        );
+
+        // Unpriced / unknown variants return None rather than forging a price.
+        assert!(price(None, "gemini-4-hydrogen-tiered-high").is_none());
+        assert!(price(Some("antigravity"), "antigravity-unpriced-high").is_none());
+    }
+
+    #[test]
     fn verifies_snapshot_integrity_before_admitting_rates() {
-        assert_eq!(catalog_version(), "2026-12-05");
+        assert_eq!(catalog_version(), "2026-12-14");
         assert_eq!(catalog_digest().len(), 64);
-        let altered = BUNDLED.replacen("2026-12-05", "2026-12-06", 1);
+        let altered = BUNDLED.replacen(catalog_version(), "2026-12-15", 1);
+        assert_ne!(altered, BUNDLED);
         assert!(Catalog::parse(&altered).is_none());
     }
 }

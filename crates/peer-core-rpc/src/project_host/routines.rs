@@ -1,3 +1,4 @@
+use super::store_wake::StoreWake;
 use super::{MODEL_PREPARATION_TIMEOUT, ProjectHostRuntime};
 use chrono::Utc;
 use peer_project_agent::{
@@ -152,12 +153,13 @@ impl ProjectHostRuntime {
                 super::stderr_line(format_args!("routine recovery: {}", error.code));
                 return;
             }
+            let mut watch = StoreWake::new(&runtime.data_home.join("routines/routines.sqlite"));
             loop {
                 if shutdown.is_cancelled() {
                     break;
                 }
                 let now = runtime.routine_now();
-                let delay = match service.claim_due(now) {
+                let mut delay = match service.claim_due(now) {
                     Ok(batch) => {
                         for job in batch.jobs {
                             runtime.dispatch_routine(job);
@@ -175,7 +177,7 @@ impl ProjectHostRuntime {
                     }
                     Err(error) => {
                         super::stderr_line(format_args!("routine due admission: {}", error.code));
-                        Duration::from_secs(5)
+                        Some(Duration::from_secs(5))
                     }
                 };
                 match service.claim_queued(now) {
@@ -185,6 +187,11 @@ impl ProjectHostRuntime {
                         }
                     }
                     Err(error) => {
+                        delay = Some(
+                            delay
+                                .unwrap_or(Duration::from_secs(5))
+                                .min(Duration::from_secs(5)),
+                        );
                         super::stderr_line(format_args!("routine queue admission: {}", error.code))
                     }
                 }
@@ -192,7 +199,11 @@ impl ProjectHostRuntime {
                     biased;
                     _ = shutdown.cancelled() => break,
                     _ = wake.notified() => (),
-                    _ = tokio::time::sleep(delay) => (),
+                    _ = StoreWake::wait(&mut watch, Duration::from_secs(30)) => (),
+                    _ = async { match delay {
+                        Some(duration) => tokio::time::sleep(duration).await,
+                        None => std::future::pending().await,
+                    }} => (),
                 }
             }
         });
@@ -339,6 +350,7 @@ impl ProjectHostRuntime {
                                 text: &prompt,
                                 attachments: Vec::new(),
                                 context: IsolatedBotContext {
+                                    bus_delivery_ids: Vec::new(),
                                     bus_origin: None,
                                     public_history: None,
                                     background: true,
@@ -545,15 +557,18 @@ impl ProjectHostRuntime {
             .read_strict(owner)?
             .filter(|profile| profile.is_active())
             .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
-        let conversation = profile
-            .agent_conversation_id
-            .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
-        let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.host.conversations().append_message_idempotent(&conversation, &json!({
-            "id":format!("routine-reply-{}",run.id), "role":"assistant","kind":"agent_reply",
-            "content":text, "createdAt":at, "memorySourceOrigin":peer_protocol::memory::MemorySourceOrigin::DaemonRoutine,
-            "memorySourceAdmission":"blocked","meta":{"routineId":run.routine_id,"runId":run.id,"routineConversationId":run.conversation_id},
-        }), &at, None)?;
+        let conversation = self.host.logical_main(&profile)?;
+        self.host.lifecycle_anchor(
+            &profile,
+            peer_store::matter::v10::LifecycleAnchor::Routine {
+                routine: &run.routine_id,
+                run: &run.id,
+                conversation: run.conversation_id.as_deref().ok_or_else(|| {
+                    peer_project_agent::ProjectError::code("ROUTINE_REPLY_UNAVAILABLE")
+                })?,
+            },
+            text,
+        )?;
         self.emit_conversation_changed(owner, Some(&conversation));
         Ok(())
     }

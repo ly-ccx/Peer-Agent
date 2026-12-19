@@ -472,7 +472,7 @@ impl GoalStore {
         let directory = log::directory(&self.directory)?;
         let lock = DirectoryLock::acquire(&index_path, Duration::from_millis(100), cancel)?;
         let index_before = files::identity(&index_path)?;
-        let mut index = log::read(&index_path, cancel)?;
+        let mut index = super::index_rows(&index_path, cancel, |row| row["planId"] == *plan_id)?;
         let mut entries = index.iter_mut().filter(|row| row["planId"] == *plan_id);
         let entry = entries
             .next()
@@ -532,13 +532,13 @@ impl GoalStore {
         if bytes.len() > 512 * 1024 {
             return Err(GoalError::Limit);
         }
-        let index = log::encode(&index)?;
+        let index = super::stage_plan(&index_path, cancel, entry)?;
         let journal = directory.join(".changes.jsonl");
         super::ordinary_create::notification_exists(&journal, None, cancel)?;
         let millis = timestamp(publication.at)?;
-        let notification = log::encode(&[json!({"reason":"persist","changeKind":"persist",
+        let notification = log::encode_record(&json!({"reason":"persist","changeKind":"persist",
             "planId":plan_id,"conversationId":publication.conversation,"revision":format!("{millis}-{}", publication.tool_call_id),
-            "changedAt":publication.at,"writerPid":std::process::id()})])?;
+            "changedAt":publication.at,"writerPid":std::process::id()}))?;
         admit().map_err(GoalError::Projection)?;
         if files::identity(&index_path)? != index_before
             || self.revision(plan_id)? != snapshot.source_revision
@@ -548,7 +548,7 @@ impl GoalStore {
         lock.check_owned()?;
         log::replace(&directory.join(format!("{plan_id}.json")), &bytes, cancel)?;
         let uncertain = |_| GoalError::Store(StoreError::CommitUncertain);
-        log::replace(&index_path, &index, None).map_err(uncertain)?;
+        index.publish(None).map_err(uncertain)?;
         log::append_to_limit(&journal, &notification, u64::MAX, None).map_err(uncertain)?;
         let view = self
             .read_tool_view(publication.conversation, Some(plan_id), projector, None)

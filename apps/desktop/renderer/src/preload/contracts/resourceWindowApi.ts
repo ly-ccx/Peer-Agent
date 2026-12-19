@@ -3,9 +3,11 @@ import type { ResourceWindowIdentity, ResourceWindowNavigation, ResourceWindowRe
 export interface ResourceWindowApi {
   readonly interactiveResults?: import('@peer-agent/protocol').InteractiveResultsApi;
   readonly resourceEdits?: import('@peer-agent/protocol').ResourceEditsApi;
+  readonly platform?: string;
   readonly initialAppearance: unknown;
   readonly initialLocale: string;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
+  readonly onFullscreenChange?: (listener: (fullscreen: boolean) => void) => () => void;
   readonly prepareFeedback?: (request: { readonly identity: ResourceWindowIdentity; readonly feedback: import('@peer-agent/protocol').ResourceFeedback }) => Promise<import('@peer-agent/protocol').ResourceFeedbackPreparationResult>;
   readonly bootstrap: () => Promise<ResourceWindowResult>;
   readonly ready: (identity: ResourceWindowIdentity) => Promise<ResourceWindowResult>;

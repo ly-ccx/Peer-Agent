@@ -268,3 +268,57 @@ pub fn run(cmd: WorkspaceCommand, mut out: impl Write) -> io::Result<CliExit> {
     ))?;
     Ok(if ok { CliExit::Ok } else { CliExit::Runtime })
 }
+
+#[cfg(test)]
+#[test]
+fn workspace_parser_and_catalog_match_in_both_directions() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let context = peer_protocol::orchestration::agent_context(crate::VERSION);
+    let families = [
+        ("browser", browser::ACTIONS),
+        ("group", group::ACTIONS),
+        ("page", page::ACTIONS),
+        ("routine", routine::ACTIONS),
+        ("vault", vault::ACTIONS),
+        ("skills", std::slice::from_ref(&SKILL)),
+    ];
+    for (domain, actions) in families {
+        let parser = actions
+            .iter()
+            .map(|a| {
+                let flags = a
+                    .values
+                    .split_whitespace()
+                    .chain(a.switches.split_whitespace())
+                    .chain(["json"])
+                    .map(|f| format!("--{f}"))
+                    .collect::<BTreeSet<_>>();
+                (a.name.to_owned(), (a.id, flags))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let declared = context["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["path"][0] == domain)
+            .map(|c| {
+                let action = c["path"].as_array().unwrap()[1..]
+                    .iter()
+                    .map(|s| s.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let flags = c["flags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a["name"].as_str().unwrap().to_owned())
+                    .collect();
+                (
+                    action,
+                    (!c["positionals"].as_array().unwrap().is_empty(), flags),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(parser, declared, "{domain}");
+    }
+}

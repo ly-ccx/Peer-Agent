@@ -10,13 +10,15 @@ import { fileURLToPath } from 'node:url';
  * 矩阵（macOS 交通灯预留）：
  *                        darwin常态   darwin全屏   非darwin常态   非darwin全屏
  *  折叠 .chat-header 左缘 78px         78px          无             无
- *  Bot 工具条（距窗口左缘）78px         78px          12px           12px
+ *  Bot 工具条（距窗口左缘）84px         10px          12px           12px
+ *  全屏资源顶栏（距窗口左缘）84px       10px/8px      8px            8px
  *
  * 依据：main 以 titleBarStyle 'hiddenInset' 建窗且未设 titleBarOverlay，
  * 非 darwin 平台窗口没有任何系统窗口控件，交通灯预留只产生死空白。
- * darwin 全屏必须与 darwin 常态同样留白：原生全屏只是把交通灯「默认隐藏」，
+ * 设置导航和折叠会话页头在 darwin 全屏仍留白：原生全屏只是把交通灯「默认隐藏」，
  * 指针移到左上角会连同菜单栏一起重新浮现，而 main 只广播全屏状态、拿不到
- * 交通灯可见性，无法只在它们出现时才让位——全屏收掉预留会让控件被灯压住。
+ * 交通灯可见性。Bot 侧栏工具条是例外：全屏时左内边距收回 0，避免 74px 空洞；
+ * 上下仍用 8px，让 28px 按钮中心落在 y = 22，与 trafficLightPosition y = 14 的灯心对齐。
  * main.tsx 挂 :root[data-os]；本测试钉住相关 CSS 的平台门控。
  */
 
@@ -68,14 +70,23 @@ test('the expanded Bot first row clears traffic lights horizontally only on darw
   const botCss = readFileSync(join(stylesDir, '../project-agent/styles/bot-list.css'), 'utf8');
   const botShell = readFileSync(join(stylesDir, '../project-agent/BotListShell.tsx'), 'utf8');
   assert.match(ruleBody(botCss, '.bot-column'), /padding:\s*12px var\(--bot-column-gutter\);/);
+  assert.match(ruleBody(botCss, '.bot-column'), /--bot-column-gutter:\s*10px;/);
   assert.match(ruleBody(botCss, '.bot-sidebar-utilbar'), /padding:\s*0 2px 6px;/);
-  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-column"), /padding-top:\s*6px;/);
+  assert.match(ruleBody(botCss, '.bot-util-btn'), /width:\s*28px;/);
+  assert.match(ruleBody(botCss, '.bot-util-btn'), /height:\s*28px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-column"), /padding-top:\s*8px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-sidebar-utilbar"), /padding-left:\s*74px;/);
+  assert.match(
+    ruleBody(botCss, ":root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar"),
+    /padding-left:\s*0;/,
+  );
 
   const leftOverrides = [...botCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .filter(([, selector, body]) => /\.bot-sidebar-utilbar\s*$/.test(selector) && /padding-left:/.test(body));
-  assert.equal(leftOverrides.length, 1);
-  assert.equal(leftOverrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim(), ":root[data-os='darwin'] .bot-sidebar-utilbar");
-  assert.match(leftOverrides[0][2], /padding-left:\s*68px;/);
+  assert.deepEqual(leftOverrides.map(([, selector]) => selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()), [
+    ":root[data-os='darwin'] .bot-sidebar-utilbar",
+    ":root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar",
+  ]);
   assert.match(botShell, /inert=\{sidebarHidden \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">\{!sidebarHidden \? sidebarTools : null\}/);
 });
 
@@ -94,16 +105,21 @@ test('collapsed Bot navigation uses an outer rail and a complete paper inset', (
   assert.match(rail, /height:\s*38px;/);
   assert.match(rail, /-webkit-app-region:\s*drag;/);
   assert.match(rail, /padding:\s*0 14px;/);
+  assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /width:\s*28px;/);
+  assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /height:\s*28px;/);
+  assert.doesNotMatch(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /width:\s*26px|margin-block-start:\s*2px/);
   assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /-webkit-app-region:\s*no-drag;/);
-  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar"), /padding-left:\s*76px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-collapsed-chrome-bar"), /padding-top:\s*8px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-collapsed-chrome-bar"), /align-items:\s*flex-start;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar"), /padding-left:\s*84px;/);
   assert.doesNotMatch(botCss + resourceCss, /(?:is-sidebar-collapsed|resource-navigation-collapsed)[^{]*\.bot-main-head/);
 });
 
 test('one shared Bot toolbar follows manual and resource-driven collapse', () => {
   const botShell = readFileSync(join(stylesDir, '../project-agent/BotListShell.tsx'), 'utf8');
   const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
-  assert.match(botShell, /const sidebarHidden = nav\.sidebarCollapsed \|\| Boolean\(resources\?\.navigationCollapsed\)/);
-  assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(current => toggleSidebarCollapsed\(current, !sidebarHidden\)\);/);
+  assert.match(botShell, /const sidebarHidden = nav\.sidebarCollapsed \|\| navigationCollapsed/);
+  assert.match(botShell, /if \(navigationCollapsed\) actions\?\.close\(\);\s*setNav\(current => toggleSidebarCollapsed\(current, !sidebarHidden\)\);/);
   assert.match(botShell, /bot-collapsed-chrome-bar motion-enter-rise">\{sidebarTools\}/);
   assert.doesNotMatch(botShell, /sidebarExpandButton/);
   assert.match(layout, /getPropertyValue\('--peer-bot-list-width'\)/, 'measurement uses the preferred width even during manual collapse');
@@ -128,4 +144,86 @@ test('collapsed chat-header left reservation is darwin-only, windowed and fullsc
     /:root\[data-sidebar-collapsed='true'\][^{]*\{[^}]*padding-left:\s*78px/,
   );
   assert.equal(ungated, null, '78px left reservation must be gated by data-os=darwin');
+});
+
+test('full-screen resource navigation bar matches 38px collapsed chrome rail and ghost back button', () => {
+  const bar = ruleBody(resourceCss, '.resource-navigation-bar');
+  assert.match(bar, /display:\s*flex;/);
+  assert.match(bar, /flex:\s*0 0 auto;/);
+  assert.match(bar, /height:\s*38px;/);
+  assert.match(bar, /min-height:\s*38px;/);
+  assert.match(bar, /box-sizing:\s*border-box;/);
+  assert.match(bar, /align-items:\s*center;/);
+  assert.match(bar, /padding:\s*0 var\(--bot-float-gap, var\(--space-2, 8px\)\);/);
+  assert.match(bar, /-webkit-app-region:\s*drag;/);
+  assert.doesNotMatch(bar, /min-height:\s*44px;/);
+
+  const darwinBar = ruleBody(resourceCss, ":root[data-os='darwin'] .resource-navigation-bar");
+  assert.match(darwinBar, /padding-block-start:\s*8px;/);
+  assert.match(darwinBar, /align-items:\s*flex-start;/);
+  assert.doesNotMatch(darwinBar, /padding-inline-start:|padding-left:/);
+
+  const darwinWindowedBar = ruleBody(
+    resourceCss,
+    ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .resource-navigation-bar",
+  );
+  assert.match(darwinWindowedBar, /padding-inline-start:\s*84px;/);
+
+  const leftOverrides = [...resourceCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selector, body]) => /\.resource-navigation-bar\s*$/.test(selector)
+      && /(?:padding-inline-start|padding-left):/.test(body));
+  assert.deepEqual(
+    leftOverrides.map(([, selector]) => selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()),
+    [":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .resource-navigation-bar"],
+  );
+
+  const fullPane = ruleBody(
+    resourceCss,
+    "html[data-vibrancy='true'] .bot-resource-layout[data-resource-full='true'] > .bot-resource-pane",
+  );
+  assert.match(fullPane, /padding-block-start:\s*0;/);
+  assert.match(fullPane, /padding-inline-start:\s*var\(--bot-float-gap\);/);
+
+  const exitFullPane = ruleBody(
+    resourceCss,
+    "html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exit-full='true']",
+  );
+  assert.match(exitFullPane, /padding-block-start:\s*0;/);
+  assert.match(exitFullPane, /padding-inline:\s*var\(--bot-float-gap\);/);
+
+  const switcher = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher');
+  assert.match(switcher, /display:\s*inline-flex;/);
+  assert.match(switcher, /align-items:\s*center;/);
+  assert.match(switcher, /gap:\s*4px;/);
+  assert.match(switcher, /height:\s*28px;/);
+  assert.match(switcher, /min-height:\s*28px;/);
+  assert.match(switcher, /min-inline-size:\s*0;/);
+  assert.match(switcher, /padding:\s*0 10px 0 6px;/);
+  assert.match(switcher, /border:\s*0;/);
+  assert.match(switcher, /border-radius:\s*var\(--ui-radius-control-compact\);/);
+  assert.match(switcher, /background:\s*transparent;/);
+  assert.match(switcher, /box-shadow:\s*none;/);
+  assert.match(switcher, /color:\s*var\(--graphite-soft\);/);
+  assert.match(switcher, /font-size:\s*var\(--ui-font-control\);/);
+  assert.match(switcher, /font-weight:\s*500;/);
+  assert.match(switcher, /line-height:\s*1;/);
+  assert.match(switcher, /-webkit-app-region:\s*no-drag;/);
+
+  const switcherHover = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:hover:not(:disabled)');
+  assert.match(switcherHover, /background:\s*var\(--chrome-glass-hover\);/);
+  assert.match(switcherHover, /color:\s*var\(--graphite-base\);/);
+
+  const switcherActive = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:active:not(:disabled)');
+  assert.match(switcherActive, /background:\s*var\(--chrome-active\);/);
+  assert.match(switcherActive, /color:\s*var\(--graphite-base\);/);
+
+  const switcherFocus = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:focus-visible');
+  assert.match(switcherFocus, /outline:\s*var\(--ui-focus-width\) solid var\(--ui-focus-color\);/);
+  assert.match(switcherFocus, /outline-offset:\s*calc\(-1 \* var\(--ui-focus-width\)\);/);
+
+  const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
+  assert.match(
+    layout,
+    /className="resource-switcher ui-button"[\s\S]*?<PeerIcon name="chevronLeft" size=\{14\} \/>\s*<span>\{compact && focusArea === 'primary' \? \(isZh \? '返回资源' : 'Return to resource'\) : \(isZh \? '返回对话' : 'Return to conversation'\)\}<\/span>/,
+  );
 });

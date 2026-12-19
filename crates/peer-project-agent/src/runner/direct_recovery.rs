@@ -41,7 +41,47 @@ pub(super) enum InterruptedTurn {
     Reissue(Box<(DirectTurnRecovery, SavedApproval)>),
 }
 
+/// External tools must keep the slot while the protocol request is in flight.
+pub(super) struct ExternalPermissionPort {
+    pub logical: super::logical::LogicalTurn,
+    pub port: Box<dyn PermissionInput>,
+}
+impl PermissionInput for ExternalPermissionPort {
+    fn decide<'a>(
+        &'a mut self,
+        prompt: Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+        Box::pin(async move {
+            use LocalPermissionDecision::*;
+            let row = prompt["approval"].clone();
+            if cancel.is_cancelled() || self.logical.external_permission(&row, None).is_err() {
+                return Cancel;
+            }
+            let decision = self.port.decide(prompt, cancel).await;
+            let allowed = match decision {
+                Approve | ApproveSession | ApprovePersistent => true,
+                Deny => false,
+                _ => return Cancel,
+            };
+            if cancel.is_cancelled()
+                || self
+                    .logical
+                    .external_permission(&row, Some(allowed))
+                    .is_err()
+            {
+                return Cancel;
+            }
+            decision
+        })
+    }
+    fn resume_after_decision(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        self.port.resume_after_decision()
+    }
+}
+
 pub(super) struct ContinuationPermission {
+    pub logical: Option<super::logical::LogicalTurn>,
     pub port: Box<dyn PermissionInput>,
     pub pending: Arc<Mutex<Option<ApprovalContinuation>>>,
 }
@@ -59,7 +99,38 @@ impl PermissionInput for ContinuationPermission {
             if !self.save(&prompt) {
                 return LocalPermissionDecision::Unavailable;
             }
-            self.port.decide(prompt, cancel).await
+            let Some(turn) = self.logical.as_ref().filter(|t| !t.input_ref.is_empty()) else {
+                return self.port.decide(prompt, cancel).await;
+            };
+            let approval = prompt["approval"].clone();
+            if prompt["secondaryRead"] == true {
+                if turn.secondary_read(&approval, None).is_err() {
+                    return LocalPermissionDecision::Unavailable;
+                }
+                let decision = self.port.decide(prompt, cancel).await;
+                let allowed = matches!(decision, LocalPermissionDecision::Approve);
+                if turn.secondary_read(&approval, Some(allowed)).is_err() {
+                    return LocalPermissionDecision::Cancel;
+                }
+                return if allowed {
+                    decision
+                } else {
+                    LocalPermissionDecision::Deny
+                };
+            }
+            if turn.park(&approval).is_err() {
+                return LocalPermissionDecision::Unavailable;
+            }
+            let decision = self.port.decide(prompt, cancel).await;
+            loop {
+                match turn.resume(&approval) {
+                    Ok(true) => return decision,
+                    Ok(false) if !cancel.is_cancelled() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                    }
+                    _ => return LocalPermissionDecision::Cancel,
+                }
+            }
         })
     }
 
@@ -91,8 +162,16 @@ impl ContinuationPermission {
         let Ok(bytes) = serde_json::to_vec(&receipt) else {
             return false;
         };
-        bytes.len() as u64 <= super::provider_checkpoint::MAX_BYTES
-            && atomic_write(&pending.path, &bytes).is_ok()
+        if bytes.len() as u64 > super::provider_checkpoint::MAX_BYTES {
+            return false;
+        }
+        if let Some(t) = &self.logical {
+            let Some(id) = prompt["approval"]["approvalId"].as_str() else {
+                return false;
+            };
+            return t.private(&json!({"id":format!("approval:{id}"),"kind":"execution_progress","turnId":t.turn,"continuation":receipt})).is_ok();
+        }
+        atomic_write(&pending.path, &bytes).is_ok()
     }
 }
 
@@ -113,7 +192,8 @@ pub(super) fn record_intake(
     runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
 ) -> Result<(), ProjectError> {
     let at = now_iso();
-    store.append_message_idempotent(
+    super::logical::record(
+        store,
         opts.conversation_id,
         &json!({
             "id":intake_id(turn), "kind":"direct_tool_step",
@@ -139,6 +219,40 @@ pub(super) struct RecoveryContext<'a> {
     pub events: &'a [String],
 }
 
+pub(super) fn surrendered(
+    session: &peer_store::matter::v10::ForegroundSession,
+    runtime: &NativeConversationRuntime,
+    opts: &RunTurnOptions<'_>,
+    model: &NativeModel,
+    anchors: &[String],
+    host_epoch: &str,
+) -> Result<Option<InterruptedTurn>, ProjectError> {
+    let Some((_, _, record)) = session.surrendered()? else {
+        return Ok(None);
+    };
+    let denied = || ProjectError::code("project_reissue_scope_changed");
+    let saved: SavedApproval =
+        serde_json::from_value(record["continuation"].clone()).map_err(|_| denied())?;
+    if saved.schema_version != 1
+        || opts.user_inputs.iter().any(|i| i.surface == "remote")
+        || !saved
+            .provider_checkpoint
+            .matches(model, opts.conversation_id, anchors)
+        || !saved.provider_checkpoint.wake_event_ids.is_empty()
+        || saved.native_id.is_empty()
+        || saved.native_id.len() > 512
+        || saved.provider_checkpoint.has_call_id(&saved.native_id)
+        || (!saved.provider_checkpoint.messages.is_empty()
+            && saved.provider_checkpoint.canonical_messages().is_none())
+    {
+        return Err(denied());
+    }
+    let proof = runtime
+        .inspect_surrendered_approval(opts.workspace_id, host_epoch)
+        .map_err(|_| denied())?;
+    Ok(Some(InterruptedTurn::Reissue(Box::new((proof, saved)))))
+}
+
 pub(super) async fn observe_previous(
     store: &ConversationStore,
     runtime: &NativeConversationRuntime,
@@ -150,10 +264,7 @@ pub(super) async fn observe_previous(
         return Ok(None);
     };
     if previous.attribution["workspaceId"] != opts.workspace_id
-        || !matches!(
-            previous.attribution["role"].as_str(),
-            Some("project_agent" | "matter_thread")
-        )
+        || !matches!(previous.attribution["role"].as_str(), Some("project_agent"))
     {
         return Err(ProjectError::code("conversation_scope_changed"));
     }

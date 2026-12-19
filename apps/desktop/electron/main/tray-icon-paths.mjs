@@ -15,12 +15,31 @@ export function resolveTrayIconPaths({ isPackaged, workspaceRoot, resourcesRoot 
     ? null
     : path.join(workspaceRoot, 'apps/desktop/public');
 
+  const pair = (name) => ({
+    x1: path.join(iconRoot, `${name}.png`),
+    x2: path.join(iconRoot, `${name}@2x.png`),
+  });
+
   return {
     template: path.join(iconRoot, 'trayTemplate.png'),
     template2x: path.join(iconRoot, 'trayTemplate@2x.png'),
     /** Dev-only soft fallback when Template assets are missing. */
     fallback: publicRoot ? path.join(publicRoot, 'favicon.png') : null,
+    idle: pair('trayTemplate'),
+    working: [0, 1, 2, 3].map((frame) => pair(`trayWorking${frame}Template`)),
+    needsYou: pair('trayNeedsYouTemplate'),
   };
+}
+
+/** Prefer the @2x bitmap of one template slot, then its @1x file. */
+export function pickTrayIconSlot(slot, { existsSync, prefer2x = true } = {}) {
+  const pair = slot ?? {};
+  const exists = typeof existsSync === 'function' ? existsSync : null;
+  if (!exists) return prefer2x ? (pair.x2 || pair.x1) : pair.x1;
+  if (prefer2x && pair.x2 && exists(pair.x2)) return pair.x2;
+  if (pair.x1 && exists(pair.x1)) return pair.x1;
+  if (pair.x2 && exists(pair.x2)) return pair.x2;
+  return pair.x1 || pair.x2 || null;
 }
 
 /**

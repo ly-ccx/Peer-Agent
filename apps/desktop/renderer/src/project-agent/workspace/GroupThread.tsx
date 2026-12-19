@@ -2,6 +2,7 @@ import { OverflowMenu } from '../../app/components/OverflowMenu';
 import { Overlay } from '../../app/components/Overlay';
 import { editMentions, groupApprovalOwner } from './groupMessageState';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
+import { formatDuration } from '../state/taskExecutionDuration';
 import { resolveCatTheme } from '../botCatParts';
 import { type CSSProperties, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type {
@@ -73,11 +74,19 @@ function MatterLink({
   const origin = source?.originKind === 'group_chat'
     ? sourceName('originGroupChatId' in source ? source.originGroupChatId : undefined)
     : source ? (zh ? '机器人对话' : 'Bot conversation') : '';
+  const pres = state.data?.presentation;
+  const duration = formatDuration(pres?.durationMs, zh ? 'zh-CN' : 'en-US');
   return (
     <div className="ws-line">
       <span>
         <CraftedObjectIcon kind="matter" size={28} />
         {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
+        {pres ? (
+          <span className="projection-badge" data-tone={pres.tone} data-phase={pres.phase}>
+            {pres.badgeLabel[zh ? 'zh' : 'en']}
+          </span>
+        ) : null}
+        {duration ? <small className="matter-ledger-duration">{duration}</small> : null}
         {origin && <small>{zh ? '来源' : 'From'} · {origin}</small>}
       </span>
       {state.error ? <button onClick={state.refresh}>{zh ? '暂不可读 · 重试' : 'Unavailable · Retry'}</button> : state.data ? <button onClick={() => onOpen(target)}>

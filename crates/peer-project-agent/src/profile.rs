@@ -103,21 +103,18 @@ pub fn generate_avatar(key: &str) -> BotAvatar {
     }
 }
 
-/// Strip control characters, bidi controls, and path separators; cap at 40 Unicode scalars.
+/// Strip control characters and zero-width/bidi controls; trim and cap at 40 Unicode scalars.
 pub fn clean_display_name(value: &str) -> String {
     let stripped: String = value
         .chars()
         .filter(|&c| {
             let code = c as u32;
             !((code <= 0x1f || code == 0x7f)
-                || c == '/'
-                || c == '\\'
                 || (0x200b..=0x200f).contains(&code)
                 || (0x202a..=0x202e).contains(&code))
         })
         .collect();
-    let trimmed = stripped.trim().trim_end_matches(['.', ' ']).trim();
-    trimmed.chars().take(NAME_MAX).collect()
+    stripped.trim().chars().take(NAME_MAX).collect()
 }
 
 /// Bot-level Skill & MCP mounting overrides inherited by all derived child work sessions.
@@ -202,6 +199,8 @@ pub enum BotKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub workspace_id: String,
@@ -213,8 +212,12 @@ pub struct BotProfile {
     pub avatar_salt: Option<String>,
     #[serde(default)]
     pub managed: bool,
+    /// Immutable root used for direct-conversation ownership and Matter parentage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_conversation_id: Option<String>,
+    /// Current direct thread. Absent means the root is still the active thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proactivity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +536,10 @@ impl BotProfileStore {
                         return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
                     }
                 }
+                target.remove("registrationId");
+                if let Some(registration) = stored.get("registrationId") {
+                    target.insert("registrationId".into(), registration.clone());
+                }
                 target.remove("runtimeBinding");
                 if let Some(binding) = stored.get("runtimeBinding") {
                     target.insert("runtimeBinding".into(), binding.clone());
@@ -553,6 +560,42 @@ impl BotProfileStore {
         body.push('\n');
         crate::atomic_write_guarded(path, body.as_bytes(), || Ok(lock.check_owned()?))?;
         serde_json::from_value(document).map_err(|_| ProjectError::code("invalid_memory_profile"))
+    }
+
+    /// Persist only the binding proven by the installed database, never the candidate.
+    pub fn bind_installed_registration(
+        &self,
+        workspace: &str,
+        kernel: &peer_store::matter::v10::MatterKernelV10,
+    ) -> Result<BotProfile, ProjectError> {
+        if !is_valid_workspace_id(workspace) {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        let lock = self.lock_profile(workspace, false)?;
+        let mut profile = self
+            .read_strict(workspace)?
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let root = profile
+            .agent_conversation_id
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let registration = kernel
+            .installed_registration(workspace, root)
+            .map_err(|_| ProjectError::code("REGISTRATION_CONFLICT"))?;
+        if let Some(existing) = &profile.registration_id {
+            if existing != &registration {
+                return Err(ProjectError::code("REGISTRATION_CONFLICT"));
+            }
+            return Ok(profile);
+        }
+        profile.registration_id = Some(registration);
+        let mut bytes = serde_json::to_vec_pretty(&profile)
+            .map_err(|_| ProjectError::code("SERIALIZE_ERROR"))?;
+        bytes.push(b'\n');
+        crate::atomic_write_guarded(&self.profile_file(workspace), &bytes, || {
+            Ok(lock.check_owned()?)
+        })?;
+        Ok(profile)
     }
 
     /// Create a bot profile idempotently. Returns `(profile, created)`.
@@ -589,6 +632,7 @@ impl BotProfileStore {
     ) -> BotProfile {
         let at = now_iso();
         BotProfile {
+            registration_id: Some(uuid::Uuid::new_v4().to_string()),
             schema_version: 1,
             workspace_id: input.workspace_id.to_owned(),
             kind: None,
@@ -597,6 +641,7 @@ impl BotProfileStore {
             avatar_salt,
             managed: input.managed,
             agent_conversation_id: Some(conv.to_owned()),
+            active_conversation_id: None,
             proactivity: Some("inherit".to_owned()),
             communication_style: None,
             memory_enabled: None,
@@ -1191,6 +1236,40 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn registration_is_host_owned_and_never_reused() {
+        let home = tempdir().unwrap();
+        let store = BotProfileStore::new(home.path());
+        let input = CreateBotProfile {
+            workspace_id: "ws-reg",
+            display_name: "Registered",
+            managed: false,
+            agent_conversation_id: "root",
+            avatar_salt: "",
+        };
+        let (mut profile, _) = store.create(&input).unwrap();
+        let original = profile.registration_id.clone().unwrap();
+        profile.registration_id = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            store.save(profile).unwrap().registration_id.as_ref(),
+            Some(&original)
+        );
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let first = k.register_bot(input.workspace_id, &original).unwrap();
+        assert_eq!(
+            k.register_bot(input.workspace_id, &original).unwrap(),
+            first
+        );
+        std::fs::remove_file(store.profile_file(input.workspace_id)).unwrap();
+        let (new, _) = store.create(&input).unwrap();
+        let replacement = new.registration_id.unwrap();
+        assert_ne!(original, replacement);
+        assert_ne!(
+            first,
+            k.register_bot(input.workspace_id, &replacement).unwrap()
+        );
+    }
+
+    #[test]
     fn ordinary_profile_fixture_is_byte_stable_across_kind_aware_reads() {
         let dir = tempfile::tempdir().unwrap();
         let store = BotProfileStore::new(dir.path());
@@ -1276,7 +1355,20 @@ mod tests {
         let a1 = generate_avatar("ws-1");
         let a2 = generate_avatar("ws-1");
         assert_eq!(a1, a2);
-        assert_eq!(clean_display_name("  /foo\\bar\x07... "), "foobar");
+        assert_eq!(clean_display_name("  /foo\\bar\x07... "), "/foo\\bar...");
+        assert_eq!(
+            clean_display_name("UI/UX: 客服? <v2>*"),
+            "UI/UX: 客服? <v2>*"
+        );
+        assert_eq!(clean_display_name("  笔记. "), "笔记.");
+        assert_eq!(clean_display_name("a\\b."), "a\\b.");
+        assert_eq!(clean_display_name(".."), "..");
+        assert_eq!(clean_display_name("CON"), "CON");
+        assert_eq!(clean_display_name(" \u{200b}\u{202e}\x00\x7f "), "");
+        assert_eq!(
+            clean_display_name(&format!("\x01{}", "甲".repeat(41))),
+            "甲".repeat(40)
+        );
 
         let dir = tempdir().unwrap();
         let store = BotProfileStore::new(dir.path());

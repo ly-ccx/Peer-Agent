@@ -165,8 +165,21 @@ pub(super) fn pending(
     ws: &str,
     limit: usize,
 ) -> Result<Vec<(CandidateRecord, MemoryEpisode)>, ProjectError> {
-    let scope = bot_memory_scope(home, ws)?;
     let db = open_memory_governance(home)?;
+    let mut rows = pending_in(&db, home, ws, limit)?;
+    for (_, episode) in &mut rows {
+        rebind_evidence(home, episode)?;
+    }
+    Ok(rows)
+}
+
+pub(super) fn pending_in(
+    db: &peer_store::memory_governance::MemoryGovernance,
+    home: &Path,
+    ws: &str,
+    limit: usize,
+) -> Result<Vec<(CandidateRecord, MemoryEpisode)>, ProjectError> {
+    let scope = bot_memory_scope(home, ws)?;
     let mut entries = Vec::new();
     for id in db.verification_queue(&scope, 256).map_err(err)? {
         let Some(record) = db.candidate(&scope, &id).map_err(err)? else {
@@ -180,7 +193,7 @@ pub(super) fn pending(
         let Some(payload) = record.payload.as_ref() else {
             continue;
         };
-        let mut episode = match payload["sourceKind"].as_str() {
+        let episode = match payload["sourceKind"].as_str() {
             Some("episode") => {
                 let Ok(ep) = serde_json::from_value::<MemoryEpisode>(payload["episode"].clone())
                 else {
@@ -230,7 +243,6 @@ pub(super) fn pending(
             }
             _ => continue,
         };
-        rebind_evidence(home, &mut episode)?;
         entries.push((record, episode));
         if entries.len() >= limit {
             break;

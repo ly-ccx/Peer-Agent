@@ -56,12 +56,18 @@ contextBridge.exposeInMainWorld('peerResource', Object.freeze({
     readExecution: request => ipcRenderer.invoke('resource-edit:execution', request),
     readSubmission: request => ipcRenderer.invoke('resource-edit:submission', request),
   }),
+  platform: globalThis.process?.platform ?? '',
   initialAppearance: presentation.appearance ?? {},
   initialLocale: typeof presentation.locale === 'string' ? presentation.locale : '',
   onAppearanceChanged: listener => {
     const handler = (_event, appearance) => listener(appearance);
     ipcRenderer.on('appearance:changed', handler);
     return () => ipcRenderer.removeListener('appearance:changed', handler);
+  },
+  onFullscreenChange: listener => {
+    const handler = (_event, payload) => listener(Boolean(payload?.fullscreen));
+    ipcRenderer.on('window:fullscreen-changed', handler);
+    return () => ipcRenderer.removeListener('window:fullscreen-changed', handler);
   },
   prepareFeedback: request => ipcRenderer.invoke('resource-window:feedback', request),
   bootstrap: () => ipcRenderer.invoke('resource-window:bootstrap'),

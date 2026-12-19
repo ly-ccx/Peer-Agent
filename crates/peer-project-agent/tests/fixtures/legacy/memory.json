@@ -1,0 +1,70 @@
+{
+  "conflicts": [
+    {
+      "replaceIds": [
+        "m-old-proj"
+      ],
+      "conflictIds": [
+        "m-newer-proj"
+      ]
+    },
+    {
+      "replaceIds": [],
+      "conflictIds": [
+        "u-old"
+      ]
+    },
+    {
+      "replaceIds": [],
+      "conflictIds": []
+    }
+  ],
+  "stalls": [
+    {
+      "stalled": false,
+      "stallId": null,
+      "anchor": "2026-11-19T00:15:00.000Z",
+      "waiting": false
+    },
+    {
+      "stalled": true,
+      "stallId": "stall:s-run-stalled:2026-11-19T00:05:00.000Z",
+      "anchor": "2026-11-19T00:05:00.000Z",
+      "waiting": false
+    },
+    {
+      "stalled": false,
+      "stallId": null,
+      "anchor": null,
+      "waiting": true
+    },
+    {
+      "stalled": false,
+      "stallId": null,
+      "anchor": null,
+      "waiting": false
+    },
+    {
+      "stalled": true,
+      "stallId": "stall:verify:s-result-ready:2026-11-19T00:05:00.000Z",
+      "anchor": "verification_pending",
+      "waiting": false
+    }
+  ],
+  "sameCause": {
+    "taskKey": "t-9",
+    "cause": "upstream http 503 service unavailable",
+    "causeClass": "http_503",
+    "count": 3,
+    "askUser": true,
+    "stopAutoRetry": true
+  },
+  "classes": [
+    "timeout",
+    "timeout",
+    "econnreset",
+    "eacces",
+    "http_503",
+    "model_tool_result_materialization_required"
+  ]
+}

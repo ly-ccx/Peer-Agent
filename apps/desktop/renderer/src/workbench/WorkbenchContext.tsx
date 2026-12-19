@@ -626,30 +626,31 @@ export function WorkbenchProvider({
 
   // 同步 CSS 变量：右栏宽度
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-workbench-width', `${width}px`);
-  }, [width, layoutHost]);
+  }, [width, layoutHost, resourceMode]);
 
   // 同步 CSS 变量：左栏当前宽度（拖拽态由 Resizer 直接覆盖此变量，松手后回落到 state）
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-sidebar-current-width', `${sidebarWidth}px`);
-  }, [sidebarWidth, layoutHost]);
+  }, [sidebarWidth, layoutHost, resourceMode]);
 
   // 根布局只投影当前可见的 Workbench；离开 Chat 时保留 open 状态但释放第三列。
+  // resourceMode 下布局全部由 BotResourceLayout 局部属性驱动，不污染 <html> 根节点避免整页样式重算。
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     const visible = workbenchIsLayoutVisible(open, isPageActive);
     document.documentElement.dataset.workbenchOpen = visible ? 'true' : 'false';
     document.documentElement.dataset.workbenchMaximized = visible && maximized ? 'true' : 'false';
     return () => {
       delete document.documentElement.dataset.workbenchMaximized;
     };
-  }, [open, maximized, isPageActive, layoutHost]);
+  }, [open, maximized, isPageActive, layoutHost, resourceMode]);
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.dataset.sidebarCollapsed = sidebarCollapsed ? 'true' : 'false';
-  }, [sidebarCollapsed, layoutHost]);
+  }, [sidebarCollapsed, layoutHost, resourceMode]);
 
   // 窗口缩放时重新夹紧
   useEffect(() => {
@@ -712,6 +713,13 @@ export function WorkbenchProvider({
   useBrowserWindowReturn({ conversationId, active: isPageActive, open, activeTab, session: browserSession,
     setSession: setBrowserSession, setOpen, setActiveTab, setMaximized });
 
+  const fileActions = useMemo(() => ({ openDiff, revealInFiles }), [openDiff, revealInFiles]);
+  const liveRef = useRef({ open, activeTab });
+  liveRef.current = { open, activeTab };
+  const hostActions = useMemo<WorkbenchHostActions>(() => ({
+    setOpen, setActiveTab, setHasGoalPlan, read: () => liveRef.current,
+  }), [setOpen, setActiveTab, setHasGoalPlan]);
+
   const value = useMemo<WorkbenchContextValue>(() => ({
     openDocumentReference,
     open,
@@ -763,7 +771,7 @@ export function WorkbenchProvider({
     setBrowserSession, setBrowserSessionFor, resolveBrowserSession, setDocumentSession,
   ]);
 
-  return <WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider>;
+  return <WorkbenchHostContext.Provider value={hostActions}><WorkbenchFileActionsContext.Provider value={fileActions}><WorkbenchGoalSlotContext.Provider value={goalSlot}><WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider></WorkbenchGoalSlotContext.Provider></WorkbenchFileActionsContext.Provider></WorkbenchHostContext.Provider>;
 }
 
 export function useWorkbench(): WorkbenchContextValue {
@@ -776,6 +784,32 @@ export function useWorkbench(): WorkbenchContextValue {
  * 可选版：在没有 WorkbenchProvider 时返回 null，而不是抛错。
  * 供可能渲染在 Workbench 之外的组件（如聊天消息内的文件路径）安全消费。
  */
+export interface WorkbenchFileActions {
+  readonly openDiff: WorkbenchContextValue['openDiff'];
+  readonly revealInFiles: WorkbenchContextValue['revealInFiles'];
+}
+export interface WorkbenchHostActions {
+  readonly setOpen: (next: boolean) => void;
+  readonly setActiveTab: (tab: WorkbenchTabId) => void;
+  readonly setHasGoalPlan: (has: boolean) => void;
+  readonly read: () => { readonly open: boolean; readonly activeTab: WorkbenchTabId };
+}
+const WorkbenchFileActionsContext = createContext<WorkbenchFileActions | null>(null);
+const WorkbenchHostContext = createContext<WorkbenchHostActions | null>(null);
+const WorkbenchGoalSlotContext = createContext<HTMLElement | null>(null);
+
+/** File open actions for chat paths. Identity stays put when the pane opens. */
+export function useWorkbenchFileActions(): WorkbenchFileActions | null {
+  return useContext(WorkbenchFileActionsContext);
+}
+/** Stable host commands. `read()` sees the latest open state without rerendering the chat. */
+export function useWorkbenchHost(): WorkbenchHostActions | null {
+  return useContext(WorkbenchHostContext);
+}
+export function useWorkbenchGoalSlot(): HTMLElement | null {
+  return useContext(WorkbenchGoalSlotContext);
+}
+
 export function useWorkbenchOptional(): WorkbenchContextValue | null {
   return useContext(WorkbenchContext);
 }

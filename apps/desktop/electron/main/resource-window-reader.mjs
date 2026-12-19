@@ -10,7 +10,7 @@ const observation = value => value && typeof value === 'object' && !Array.isArra
   && (value.contentVersion === undefined || /^sha256:[a-f0-9]{64}$/.test(value.contentVersion));
 
 /** A narrower adapter over the existing scoped reader, never another filesystem authority. */
-export function createResourceWindowReader({ resolveDocument, fileAccess, getOwner, interactiveResources }) {
+export function createResourceWindowReader({ resolveDocument, fileAccess, getOwner, interactiveResources, readResourceWindow = null }) {
   async function resolve(resource, captured) {
     const owner = await getOwner(resource.reference.workspaceId);
     if (!owner?.conversationId || captured && owner.conversationId !== captured.owner.conversationId) return fail('source_unavailable');
@@ -36,6 +36,9 @@ export function createResourceWindowReader({ resolveDocument, fileAccess, getOwn
       return { ...found, resource: canonical };
     },
     async read(captured, request) {
+      if (typeof readResourceWindow === 'function' && captured?.resource?.kind !== 'interactive') {
+        return readResourceWindow(captured, request);
+      }
       if (!request || typeof request !== 'object' || Array.isArray(request)
         || Object.keys(request).some(key => !['identity', 'operation', 'path', 'expectedObservation', 'loadCurrent'].includes(key))
         || !['content', 'directory', 'diff'].includes(request.operation)

@@ -177,6 +177,7 @@ test(
     const dialog = (name) => page.getByRole('dialog', { name });
     for (const theme of ['light', 'dark']) {
       await open('model', theme);
+      await button('添加提供商').first().click();
       await button('手动添加模型').click();
       const modal = dialog('添加模型连接');
       await modal.locator('[data-field="apiKey"]').fill('fixture-example-key');

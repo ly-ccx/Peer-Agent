@@ -61,6 +61,9 @@ pub(crate) fn scan_records(
     cancel: Option<&AtomicBool>,
     visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
+    if crate::store_index::entities::head(path)?.is_some() {
+        return crate::store_index::entities::scan(path, cancel, visit);
+    }
     scan_records_from(path, 0, cancel, visit)
 }
 
@@ -82,7 +85,7 @@ pub(crate) fn scan_framed_records(
     mut visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
     check_cancel(cancel)?;
-    let Some((mut file, before)) = files::open(path, u64::MAX)? else {
+    let Some((mut file, before)) = files::open_logical(path, u64::MAX)? else {
         return if offset == 0 {
             Ok(None)
         } else {
@@ -143,7 +146,12 @@ pub(crate) fn scan_framed_records(
         }
         Ok(())
     })();
-    if files::identity(path)?.as_ref() != Some(&before) {
+    let observed = if path.file_name().is_some_and(|name| name == "index.jsonl") {
+        files::raw_identity(path)?
+    } else {
+        files::identity(path)?
+    };
+    if observed.as_ref() != Some(&before) {
         return Err(StoreError::VersionChanged);
     }
     scan?;
@@ -154,6 +162,9 @@ pub(crate) fn scan_framed_records(
 }
 
 pub(crate) fn encode_record(row: &Value) -> Result<Vec<u8>, StoreError> {
+    if !row.is_object() {
+        return Err(StoreError::HistoryCorrupt);
+    }
     let mut bytes = javascript_json_string(row)
         .map_err(|_| StoreError::HistoryLimit)?
         .into_bytes();
@@ -180,6 +191,53 @@ pub(crate) fn replace_records(
     rows: &[Value],
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
+    stage_records(path, rows, cancel)?.publish(cancel)
+}
+
+/// Filter or edit a stable source without retaining unrelated rows. The caller
+/// may stage several files before crossing its first transaction boundary.
+pub(crate) fn stage_edit(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut edit: impl FnMut(&mut Value) -> Result<bool, StoreError>,
+) -> Result<Snapshot, StoreError> {
+    let mut temp = replacement(path)?;
+    let before = scan_records(path, cancel, |_, row| {
+        if let Some(mut row) = row
+            && edit(&mut row)?
+        {
+            temp.write_all(&encode_record(&row)?)
+                .map_err(|_| StoreError::ReadFailed)?;
+        }
+        Ok(())
+    })?;
+    Ok(Snapshot {
+        path: path.into(),
+        before,
+        temp,
+    })
+}
+pub(crate) struct Snapshot {
+    path: PathBuf,
+    before: Option<files::FileIdentity>,
+    temp: tempfile::NamedTempFile,
+}
+impl Snapshot {
+    pub(crate) fn push(&mut self, row: &Value) -> Result<(), StoreError> {
+        self.temp
+            .write_all(&encode_record(row)?)
+            .map_err(|_| StoreError::ReadFailed)
+    }
+
+    pub(crate) fn publish(self, cancel: Option<&AtomicBool>) -> Result<(), StoreError> {
+        publish_replacement(&self.path, self.temp, &self.before, cancel, || Ok(()))
+    }
+}
+pub(crate) fn stage_records(
+    path: &Path,
+    rows: &[Value],
+    cancel: Option<&AtomicBool>,
+) -> Result<Snapshot, StoreError> {
     let before = files::identity(path)?;
     let mut temp = replacement(path)?;
     for row in rows {
@@ -187,70 +245,13 @@ pub(crate) fn replace_records(
         temp.write_all(&encode_record(row)?)
             .map_err(|_| StoreError::ReadFailed)?;
     }
-    publish_replacement(path, temp, &before, cancel, || Ok(()))
+    Ok(Snapshot {
+        path: path.into(),
+        temp,
+        before,
+    })
 }
 
-pub(crate) fn read(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<Value>, StoreError> {
-    check_cancel(cancel)?;
-    let Some(bytes) = files::read(path, MAX_BYTES)? else {
-        return Ok(Vec::new());
-    };
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        return Err(StoreError::HistoryCorrupt);
-    }
-    let mut limits = JsonLimits {
-        bytes: MAX_BYTES,
-        nodes: 65_536,
-        depth: 64,
-        string_bytes: MAX_BYTES,
-    };
-    let mut rows = Vec::new();
-    for line in bytes.split(|b| *b == b'\n') {
-        check_cancel(cancel)?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        if rows.len() >= 4096 {
-            return Err(StoreError::HistoryLimit);
-        }
-        let row = decode_json_bounded(line, limits).map_err(|e| match e {
-            JsonDecodeError::LimitExceeded => StoreError::HistoryLimit,
-            _ => StoreError::HistoryCorrupt,
-        })?;
-        if !row.value.is_object() {
-            return Err(StoreError::HistoryCorrupt);
-        }
-        limits.nodes -= row.nodes;
-        limits.string_bytes -= row.string_bytes;
-        rows.push(row.value);
-    }
-    Ok(rows)
-}
-pub(crate) fn encode(rows: &[Value]) -> Result<Vec<u8>, StoreError> {
-    if rows.len() > 4096 {
-        return Err(StoreError::HistoryLimit);
-    }
-    let mut limits = JsonLimits {
-        bytes: MAX_BYTES,
-        nodes: 65_536,
-        depth: 64,
-        string_bytes: MAX_BYTES,
-    };
-    let mut bytes = Vec::new();
-    for row in rows {
-        let text = javascript_json_string(row).map_err(|_| StoreError::HistoryLimit)?;
-        let decoded =
-            decode_json_bounded(text.as_bytes(), limits).map_err(|_| StoreError::HistoryLimit)?;
-        limits.nodes -= decoded.nodes;
-        limits.string_bytes -= decoded.string_bytes;
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.push(b'\n');
-        if bytes.len() > MAX_BYTES {
-            return Err(StoreError::HistoryLimit);
-        }
-    }
-    Ok(bytes)
-}
 pub(crate) fn sync_dir(path: &Path) -> Result<(), StoreError> {
     crate::platform::sync_dir(path).map_err(|_| StoreError::ReadFailed)
 }
@@ -287,6 +288,15 @@ pub(crate) fn publish_replacement(
     cancel: Option<&AtomicBool>,
     mut check_before_publish: impl FnMut() -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    if crate::store_index::entities::writable(path)? {
+        return crate::store_index::entities::replace(
+            path,
+            temp.path(),
+            before,
+            cancel,
+            check_before_publish,
+        );
+    }
     temp.as_file()
         .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
@@ -325,7 +335,7 @@ pub(crate) fn append(
     bytes: &[u8],
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
-    append_to_limit(path, bytes, MAX_BYTES as u64, cancel)
+    append_to_limit(path, bytes, u64::MAX, cancel)
 }
 pub(crate) fn append_to_limit(
     path: &Path,
@@ -343,6 +353,25 @@ pub(crate) fn append_checked(
     max_file_bytes: u64,
     before: Option<files::FileIdentity>,
     cancel: Option<&AtomicBool>,
+) -> Result<(), StoreError> {
+    append_durable(path, bytes, max_file_bytes, before, cancel, false)
+}
+/// The index writer requests POSIX fsync for the appended record; the directory
+/// needs a separate sync only on creation of the directory entry.
+pub(crate) fn append_fact(
+    path: &Path,
+    bytes: &[u8],
+    before: Option<files::FileIdentity>,
+) -> Result<(), StoreError> {
+    append_durable(path, bytes, u64::MAX, before, None, true)
+}
+fn append_durable(
+    path: &Path,
+    bytes: &[u8],
+    max_file_bytes: u64,
+    before: Option<files::FileIdentity>,
+    cancel: Option<&AtomicBool>,
+    fact: bool,
 ) -> Result<(), StoreError> {
     check_cancel(cancel)?;
     if files::identity(path)? != before {
@@ -390,11 +419,75 @@ pub(crate) fn append_checked(
     check_cancel(cancel)?;
     // Once append starts, sync its actual effect even if cancellation arrives.
     file.write_all(bytes)
-        .and_then(|_| file.sync_all())
         .map_err(|_| StoreError::CommitUncertain)?;
+    #[cfg(unix)]
+    if fact {
+        rustix::fs::fsync(&file).map_err(|_| StoreError::CommitUncertain)?;
+        if before.is_none() {
+            let parent = fs::File::open(path.parent().ok_or(StoreError::InvalidInput)?)
+                .map_err(|_| StoreError::CommitUncertain)?;
+            rustix::fs::fsync(parent).map_err(|_| StoreError::CommitUncertain)?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = fact;
+    file.sync_all().map_err(|_| StoreError::CommitUncertain)?;
     sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
         .map_err(|_| StoreError::CommitUncertain)
 }
 
 #[cfg(test)]
 mod property_framing;
+
+#[cfg(test)]
+mod wave_one {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn cumulative_size_never_becomes_a_record_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = crate::ConversationStore::new(root);
+        let file = root.join("conversations/index.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for n in [65535, 65536, 65537] {
+            let row = json!({"a":vec![0;n-2]});
+            assert_eq!(encode_record(&row).is_ok(), n <= 65536);
+            fs::write(&file, format!("{row}\n")).unwrap();
+            assert_eq!(
+                store.list_sessions(None).err() == Some(StoreError::HistoryLimit),
+                n > 65536
+            );
+            let rows = [json!({"a":vec![0;n-4]}), json!({"a":0})];
+            replace_records(&file, &rows, None).unwrap();
+            assert_eq!(read_records(&file, None).unwrap(), rows);
+        }
+        let mut wire = String::new();
+        for i in 0..4097 {
+            wire.push_str(&json!({"id":format!("c{i}"),"planId":format!("p{i}"),"conversationId":"other","padding":"x".repeat(4100),"nodes":vec![0;20]}).to_string());
+            wire.push('\n');
+        }
+        assert!(wire.len() > 16 * 1024 * 1024);
+        fs::write(&file, &wire).unwrap();
+        let goals = directory(&root.join("goal-plans"))
+            .unwrap()
+            .join("index.jsonl");
+        fs::write(&goals, &wire).unwrap();
+        assert_eq!(store.list_sessions(None).unwrap().len(), 4097);
+        store.bind_context_model("c0", "channel", "model").unwrap();
+        crate::delete_session(root, "c0").unwrap();
+        assert_eq!(store.list_sessions(None).unwrap().len(), 4096);
+        assert_eq!(fs::read_to_string(&goals).unwrap(), wire);
+        for malformed in [
+            format!("{}\n", json!({"data":"a".repeat(MAX_BYTES)})),
+            "{}\n{".to_owned(),
+            "[]\n".to_owned(),
+        ] {
+            fs::write(&file, &malformed).unwrap();
+            assert!(store.list_sessions(None).is_err());
+            assert!(store.bind_context_model("c0", "channel", "model").is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), malformed);
+        }
+    }
+}

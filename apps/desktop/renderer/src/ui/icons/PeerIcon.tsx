@@ -42,6 +42,7 @@ export type PeerIconName =
   | 'info'
   | 'copy'
   | 'quote'
+  | 'reply'
   | 'fileText'
   | 'image'
   | 'userRound'
@@ -51,11 +52,13 @@ export type PeerIconName =
   | 'usagePeer'
   | 'usageCodex'
   | 'usageClaude'
+  | 'usageAntigravity'
   | 'usageVendor'
   | 'history'
   | 'historyLog'
   | 'clock'
   | 'listPanel'
+  | 'lock'
   | 'gitBranch'
   | 'search'
   | 'shuffle'
@@ -88,7 +91,16 @@ export type PeerIconName =
   | 'arrowRightOff'
   | 'bolt'
   | 'sun'
-  | 'moon';
+  | 'moon'
+  | 'messageSquarePlus'
+  | 'pinOff'
+  | 'checkCheck'
+  | 'folderOpen'
+  | 'users'
+  | 'smartphone'
+  | 'qrCode'
+  | 'wifi'
+  | 'shieldCheck';
 
 const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   download: <><circle cx="12" cy="12" r="9" /><path d="M12 7v9" /><path d="m8.5 12.5 3.5 3.5 3.5-3.5" /></>,
@@ -132,6 +144,8 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   shieldAlert: <g data-license={lucideLicense}><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="M12 8v4M12 16h.01" /></g>,
   copy: <><rect x="8.25" y="8.25" width="12" height="12" rx="2.7" /><path d="M15.75 8.25V5.7a1.95 1.95 0 0 0-1.95-1.95H5.7A1.95 1.95 0 0 0 3.75 5.7v8.1a1.95 1.95 0 0 0 1.95 1.95h2.55" /></>,
   quote: <><path d="M9.6 7.8H5.7a1.95 1.95 0 0 0-1.95 1.95v3.45a1.95 1.95 0 0 0 1.95 1.95h3.15v1.05c0 1.8-1.2 3-3.15 3.3" /><path d="M19.8 7.8h-3.9a1.95 1.95 0 0 0-1.95 1.95v3.45a1.95 1.95 0 0 0 1.95 1.95h3.15v1.05c0 1.8-1.2 3-3.15 3.3" /></>,
+  // Lucide corner-up-left / reply (ISC); source and notice in LUCIDE-LICENSE.
+  reply: <g data-license={lucideLicense}><path d="M9 14 4 9l5-5" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></g>,
   info: <><circle cx="12" cy="12" r="9" /><path d="M12 11v6m0-10v.01" /></>,
   fileText: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6M8 13h8m-8 4h6" /></>,
   image: <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-5-5L5 21" /></>,
@@ -142,10 +156,12 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   usagePeer: <path d="M5 9 7 4l3.5 3h3L17 4l2 5c.6 1.5.5 4.2-.2 5.8C17.8 17.2 15.2 18.5 12 18.5s-5.8-1.3-6.8-3.7C4.5 13.2 4.4 10.5 5 9Z" strokeWidth={1.8} />,
   usageCodex: <><circle cx="8" cy="8" r="5.5" strokeWidth={1.5} /><path d="M6.2 6 4.6 8l1.6 2m3.6-4 1.6 2-1.6 2" strokeWidth={1.4} /></>,
   usageClaude: <path d="M8 2.4v11.2M2.4 8h11.2M4.1 4.1l7.8 7.8m0-7.8-7.8 7.8" />,
+  usageAntigravity: <path d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z" fill="currentColor" stroke="none" />,
   usageVendor: <><rect x="2.5" y="3.5" width="11" height="9" rx="2" /><path d="M2.5 6.8h11m-3.3 2.8h1.6" /></>,
   gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="6" r="2" /><path d="M6 7v10m12-9a7 7 0 0 1-7 7H6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
-  listPanel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 9h8m-8 5h6" /></>,
+  listPanel: <><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7.5 9.5h9m-9 5h6" /></>,
+  lock: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></>,
   history: <><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2" /></>,
   historyLog: <path d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10" />,
   search: <><circle cx="10.5" cy="10.5" r="7.5" /><path d="m16 16 5 5" /></>,
@@ -160,7 +176,7 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   agentPrism: <><path d="m12 2 10 10-10 10L2 12Zm0 0v20M2 12h20" /></>,
   agentWeave: <><rect x="3" y="7" width="18" height="10" rx="5" /><rect x="7" y="3" width="10" height="18" rx="5" /></>,
   agentSpark: <path d="m12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z" />,
-  agentFacet: <><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 10 9-5m-9 5L3 7m9 5v10" /></>,
+  agentFacet: <><path d="m12 2.5 8.5 4.75v9.5L12 21.5l-8.5-4.75v-9.5Zm0 9.5 8.5-4.75M12 12 3.5 7.25M12 12v9.5" /></>,
   agentLeaf: <><path d="M12 13C3 13 2 6 3 3c7-1 10 3 9 10Zm0 0c9 0 10-7 9-10-7-1-10 3-9 10Zm0 0v8m-5-4 5 4 5-4" /></>,
   agentKnot: <><rect x="3" y="3" width="12" height="12" rx="4" /><rect x="9" y="9" width="12" height="12" rx="4" /></>,
   check: <path d="m5 12 4 4L19 6" />,
@@ -204,6 +220,15 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
       <path d="m5 12 7 7 7-7" />
     </>
   ),
+  messageSquarePlus: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h7" /><path d="M16 5h6M19 2v6" /></>,
+  pinOff: <><path d="M12 17v5" /><path d="M15 9.34V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4H7.89" /><path d="m2 2 20 20" /><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h11" /></>,
+  checkCheck: <><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></>,
+  folderOpen: <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />,
+  users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.6" /><path d="M10.5 18h3" /></>,
+  qrCode: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2" /></>,
+  wifi: <><path d="M5 12.55a11 11 0 0 1 14.08 0" /><path d="M8.53 16.11a6 6 0 0 1 6.95 0" /><circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none" /></>,
+  shieldCheck: <><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" /><path d="m9.5 12 1.8 1.8 3.6-3.8" /></>,
 };
 
 export function PeerIcon({
@@ -215,7 +240,7 @@ export function PeerIcon({
   readonly name: PeerIconName;
   readonly size?: number;
 } & SVGProps<SVGSVGElement>) {
-  const compactUsageIcon = name === 'usageChart' || name === 'usageCodex' || name === 'usageClaude' || name === 'usageVendor';
+  const compactUsageIcon = name === 'usageChart' || name === 'usageCodex' || name === 'usageClaude' || name === 'usageAntigravity' || name === 'usageVendor';
   return (
     <svg
       className={['peer-icon', className].filter(Boolean).join(' ')}

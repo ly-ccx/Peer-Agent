@@ -300,6 +300,28 @@ impl ExecutionResourceStore {
         }
         self.transaction(|c| {
             let scopes = required(c, p, request.scopes)?;
+            let resources = resource_set(p, &scopes)?;
+            let relax = scopes.is_empty()
+                || scopes
+                    .iter()
+                    .any(|scope| matches!(scope, ExecutionResourceScope::File { .. }));
+            let primary = primary(p, true).ok().flatten();
+            let relaxed_primary = if relax {
+                primary
+                    .as_ref()
+                    .map(|resource| resource.resource_ref.as_str())
+            } else {
+                None
+            };
+            super::reaper::reap_abandoned(
+                c,
+                at,
+                Some(&super::reaper::AbandonedRequest {
+                    resources: &resources,
+                    relaxed_primary,
+                    keep_execution: Some(&p.execution),
+                }),
+            )?;
             let decision = inspect(c, p, Some(request.host_epoch), &scopes)?;
             if decision["allowed"] != true {
                 if request.record_conflict {

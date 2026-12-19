@@ -1,11 +1,13 @@
 import type { BotAvatar as BotAvatarModel, BotAvatarHead, BotAvatarNeck } from '@peer-agent/protocol';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { clientApi } from '../clientApi';
+import { resolveBotChannelBadge } from './botChannelBadge';
 import { CAT_INK, resolveCatAvatarConfig, type CatCoat } from './botCatParts';
 import { CatWorkshopPortrait } from './CatWorkshopPortrait';
-import { ExecutorIcon, type ExecutorKind } from './ExecutorIcon';
+import { ExecutorIcon } from './ExecutorIcon';
 import { useAvatarMotion } from './state/useAvatarMotion';
 import { botAvatarExpression, botAvatarMotion, type BotAvatarMood } from './state/botAvatarState';
+import './styles/bot-avatar-badge.css';
 
 export interface BotAvatarProps {
   readonly avatar: BotAvatarModel;
@@ -14,8 +16,8 @@ export interface BotAvatarProps {
   readonly mood?: BotAvatarMood;
   readonly animate?: boolean;
   readonly workshop?: boolean;
-  readonly executorKind?: ExecutorKind;
-  readonly showExecutorBadge?: boolean;
+  readonly executorKind?: string;
+  readonly runtimeManifestId?: string | null;
 }
 
 export function BotAvatar({
@@ -26,11 +28,9 @@ export function BotAvatar({
   animate = false,
   workshop = false,
   executorKind = 'peer',
-  showExecutorBadge = false,
+  runtimeManifestId = null,
 }: BotAvatarProps) {
-  const badge = showExecutorBadge || executorKind !== 'peer'
-    ? <ExecutorIcon kind={executorKind} size={14} className="bot-avatar-executor" />
-    : null;
+  const badge = <ChannelBadge executorKind={executorKind} runtimeManifestId={runtimeManifestId} />;
   const [imageData, setImageData] = useState<{ key: string; dataUrl: string } | null>(null);
   const imageKey = avatar.kind === 'image' ? `${workspaceId}:${avatar.ref}` : '';
   const dataUrl = imageData?.key === imageKey ? imageData.dataUrl : null;
@@ -89,6 +89,19 @@ export function BotAvatar({
         ? <CatWorkshopPortrait coatId={coat.id} head={head} neck={neck} accent={theme.accent} />
         : <CatPortrait coat={coat} mood={mood} head={head} neck={neck} accent={theme.accent} />}
       {badge}
+    </span>
+  );
+}
+
+function ChannelBadge({
+  executorKind,
+  runtimeManifestId,
+}: Pick<BotAvatarProps, 'executorKind' | 'runtimeManifestId'>) {
+  const decision = resolveBotChannelBadge({ executorKind, runtimeManifestId });
+  if (decision?.kind !== 'engine') return null;
+  return (
+    <span key={decision.manifestId} className="bot-avatar-channel-badge" data-badge-corner="top-right" data-channel-badge={decision.manifestId} aria-hidden="true">
+      <ExecutorIcon kind={decision.executorKind} manifestId={decision.manifestId} brandTone="brand" size={16} className="bot-avatar-channel-mark" />
     </span>
   );
 }

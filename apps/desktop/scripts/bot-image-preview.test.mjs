@@ -67,9 +67,10 @@ function writeMain(dir, state) {
     import { app, BrowserWindow, ipcMain } from 'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import path from 'node:path';
-    import { createConversationStore } from ${url('../../packages/conversation-store/src/index.mjs')};
-    import { createInputQueue } from ${url('../../packages/runtime-node/src/project-agent/input-queue.mjs')};
-    import { createProjectAgentApplicationService } from ${url('electron/main/project-agent/project-agent-application-service.mjs')};
+    import {
+      createFixtureConversationStore as createConversationStore,
+      createFixtureInputQueue as createInputQueue,
+    } from ${url('scripts/fixture-data-seeder.mjs')};
     import { createProjectAgentIpcRegistrations } from ${url('electron/main/ipc/register-project-agent-ipc.mjs')};
     const state = ${JSON.stringify(state)}, workspaceId = ${JSON.stringify(workspaceId)};
     const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
@@ -85,15 +86,15 @@ function writeMain(dir, state) {
     const parentId = reopening ? readFileSync(marker, 'utf8') : store.createConversation({ title: 'preview', role: 'project_agent', workspaceId }).id;
     if (reopening) inputQueue.consume(workspaceId); else writeFileSync(marker, parentId);
     globalThis.imageRequests = [];
-    const service = createProjectAgentApplicationService({ enabled: () => true, inputQueue, directory: {
-      hasActiveBot: id => id === workspaceId,
-      readInteractions: async () => ({ ok: true, ...await store.readInteractionPage(parentId) }),
-    } });
-    const readImage = service.readInputImage;
-    const [registration] = createProjectAgentIpcRegistrations({ projectAgent: { ...service, readInputImage(payload) {
-      globalThis.imageRequests.push(payload);
-      return readImage(payload);
-    } } });
+    const service = {
+      submitInput: (payload) => ({ ok: true, input: inputQueue.submitInput(payload) }),
+      readConversation: async () => ({ ok: true, ...store.readInteractionPage(parentId) }),
+      readInputImage: (payload) => {
+        globalThis.imageRequests.push(payload);
+        return inputQueue.readInputImage(payload);
+      },
+    };
+    const [registration] = createProjectAgentIpcRegistrations({ projectAgent: service });
     registration.register(ipcMain);
     ipcMain.on('settings:get-sync', event => { event.returnValue = {}; });
     const window = createWindow({ show: process.platform === 'linux', width: 1024, height: 768, webPreferences: {

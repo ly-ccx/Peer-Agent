@@ -18,40 +18,45 @@ async fn adr152_g02_bus_uses_owned_committed_artifacts_and_preserves_recipient_s
         WorkspaceDaemon::start(home.path(), Some(make_test_loader(model.endpoint.clone()))).await;
     let issuer = daemon.create_bot(a.path(), "Artifact owner").await;
     let recipient = daemon.create_bot(b.path(), "Recipient").await;
-    let history = peer_store::ConversationStore::new(home.path());
+    daemon.start_host().await;
+    let mut artifacts = Vec::new();
     for (bot, call) in [
         (&issuer, "owned-artifact"),
         (&recipient, "foreign-artifact"),
     ] {
-        let profile = daemon
-            .rpc("project.bot.get", json!({"workspaceId":bot}))
+        model
+            .tool(call, "bash", json!({"command":"echo scoped-artifact"}))
             .await;
-        let conversation = profile["profile"]["agentConversationId"].as_str().unwrap();
-        let at = "2026-12-05T06:00:00.000Z";
-        let grant = format!("grant-{call}");
-        let reference = format!("local-shell-artifact://{call}/stdout");
-        history.append_classic_message(conversation, &json!({"id": format!("message-{call}"),
-            "role":"assistant","content":"","createdAt":at,
-            "permissionGrants":[{"toolCallId":call,"grantId":grant,"capabilityId":"local.shell.exec",
-                "granted":true,"duration":"once","decidedAt":at}],
-            "segments":[{"type":"tool-call","tool":"bash","toolCallId":call,"result":{"toolCallId":call,
-                "capabilityId":"local.shell.exec","status":"success","completedAt":at,"outputPreview":{},
-                "evidence":{"toolCallId":call,"evidenceId":format!("fact-{call}"),"permissionGrantId":grant,
-                    "summary":"Committed host observation","artifactRefs":[reference]}}}]
-        })).unwrap();
+        daemon.submit(bot, call).await;
+        let card = daemon.approval(bot).await;
+        let decision=daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"allow_once","expectedPolicyRevision":card["policyRevision"],"operationId":format!("allow-{call}")})).await;
+        assert_eq!(decision["approval"]["state"], "approved", "{decision}");
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        loop {
+            if let Ok(artifact)=db.query_row("SELECT ref.value FROM foreground_execution_records r JOIN turn_attempts a USING(attempt_id,logical_conversation_id) JOIN logical_conversations l USING(logical_conversation_id), json_each(r.record_json,'$.segments') seg,json_each(seg.value,'$.result.evidence.artifactRefs') ref WHERE l.workspace_id=? AND a.input_id=? AND a.state='answered' AND ref.value LIKE 'local-shell-artifact://%/stdout'",[bot.as_str(),call],|row|row.get::<_,String>(0)){
+                artifacts.push(artifact);break
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "missing committed shell result for {call}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
+    let offset = model.requests.lock().await.len();
     for (call, reference) in [
-        (
-            "cross-scope",
-            "local-shell-artifact://foreign-artifact/stdout",
-        ),
+        ("cross-scope", artifacts[1].as_str()),
         ("old-unknown", "tool-result://retired"),
-        ("owned", "local-shell-artifact://owned-artifact/stdout"),
+        ("owned", artifacts[0].as_str()),
     ] {
         model.tool(call,"send_bot_mail",json!({"recipientBotId":recipient,"mailKind":"status","title":"Artifact",
             "summary":"Artifact available from its owner","idempotencyKey":call,"artifactRefs":[reference]})).await;
     }
-    daemon.start_host().await;
     daemon.submit(&issuer, "scoped-artifact-mail").await;
     let event = daemon
         .wait("bus.event", |row| {
@@ -63,11 +68,11 @@ async fn adr152_g02_bus_uses_owned_committed_artifacts_and_preserves_recipient_s
         .await;
     assert_eq!(
         sent["record"]["request"]["artifactRefs"],
-        json!(["local-shell-artifact://owned-artifact/stdout"])
+        json!([artifacts[0]])
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let final_request = loop {
-        let found = model.requests.lock().await.get(3).cloned();
+        let found = model.requests.lock().await.get(offset + 3).cloned();
         if let Some(request) = found {
             break request;
         }
@@ -92,7 +97,7 @@ async fn adr152_g02_bus_uses_owned_committed_artifacts_and_preserves_recipient_s
     let owner = daemon
         .rpc(
             "project.bot.readEvidence",
-            json!({"evidenceRefs":["local-shell-artifact://owned-artifact/stdout"],
+            json!({"evidenceRefs":[artifacts[0]],
         "context":{"workspaceId":issuer}}),
         )
         .await;
@@ -100,7 +105,7 @@ async fn adr152_g02_bus_uses_owned_committed_artifacts_and_preserves_recipient_s
     let denied = daemon
         .rpc(
             "project.bot.readEvidence",
-            json!({"evidenceRef":"local-shell-artifact://owned-artifact/stdout",
+            json!({"evidenceRef":artifacts[0],
         "context":{"workspaceId":recipient}}),
         )
         .await;

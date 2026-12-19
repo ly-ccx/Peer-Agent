@@ -15,6 +15,7 @@ export function UserBubble({
   message,
   workspaceId,
   replied,
+  attemptFailed,
   replyWait,
   highlighted = false,
   workIndex,
@@ -29,6 +30,7 @@ export function UserBubble({
 }: {
   readonly message: BotChatMessage;
   readonly workspaceId: string;
+  readonly attemptFailed?: boolean;
   readonly replied: boolean;
   readonly replyWait?: UserReplyWait;
   readonly highlighted?: boolean;
@@ -46,7 +48,8 @@ export function UserBubble({
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<TranslationKey | null>(null);
   const excerpt = message.quoteRefs.length > 1 ? message.quoteRefs[1] : '';
-  const receipt = userReceipt(message, replied, replyWait);
+  const original = userReceipt(message, replied, replyWait);
+  const receipt: typeof original = attemptFailed ? {labelKey: null, taskMarks: original.taskMarks} : original;
   const busy = Boolean(message.pendingBusy);
   useEffect(() => {
     if (message.pending !== 'unknown') setConfirmingDiscard(false);

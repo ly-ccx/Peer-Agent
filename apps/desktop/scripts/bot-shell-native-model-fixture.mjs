@@ -50,9 +50,9 @@ export async function startBotShellModelFixture() {
     }
     if (/^RC_DETAIL_QUESTION_\d+$/.test(scenario)) {
       const tools = [
-        ['list_sessions', {}],
+        ['list_files', { path: '.' }],
         ['read_file', { path: 'README.md' }],
-        ['get_session', { sessionId: 'rc-no-such-session' }],
+        ['search_files', { path: 'rc-missing-search-root', query: 'RC_FIXTURE_OK' }],
         ['post_reply', { text: '你希望统计哪类记录？', question: {
           options: ['这个应用里的历史聊天', '其它工具里的工作记录'],
         } }],
@@ -69,11 +69,13 @@ export async function startBotShellModelFixture() {
       }
     }
     if (scenario === CLASSIC_IMAGE_INPUT && messages.at(-1)?.role !== 'tool') {
-      assert.ok(classicImagePath, 'Classic image path must belong to the isolated fixture');
-      assert.ok(body.tools.some(tool => tool.function?.name === 'view_image'), 'the real Classic runtime must project view_image');
+      assert.ok(classicImagePath, 'Classic permission probe path must belong to the isolated fixture');
+      // ADR 165 Wave 3B retired JS reverse-callback `view_image`; exercise the
+      // native Rust `write_file` (`local.file.write`) permission + Evidence path.
+      assert.ok(body.tools.some(tool => tool.function?.name === 'write_file'), 'the real Classic runtime must project write_file');
       send({ role: 'assistant', tool_calls: [{
         index: 0, id: 'rc-classic-image', type: 'function',
-        function: { name: 'view_image', arguments: JSON.stringify({ path: classicImagePath }) },
+        function: { name: 'write_file', arguments: JSON.stringify({ path: classicImagePath, content: 'RC_CLASSIC_PERMISSION_OK\n' }) },
       }] }, null);
       finish('tool_calls');
       return;
@@ -88,6 +90,9 @@ export async function startBotShellModelFixture() {
       const previousCall = messages.findLast(message => message.tool_calls?.length)?.tool_calls[0].function.name;
       let name, args;
       if (last.role !== 'tool') {
+        name = 'activate_skill_pack';
+        args = { packs: ['legacy_matter'] };
+      } else if (previousCall === 'activate_skill_pack') {
         name = 'create_matter';
         args = { brief: { title: '核对项目说明', goal: '读取 README.md 并核对标记。', doneMeans: '说明文件包含 RC_FIXTURE_OK。' } };
       } else if (previousCall === 'create_matter') {
@@ -125,7 +130,7 @@ export async function startBotShellModelFixture() {
 
     const reply = scenario === WORK_INPUT
       ? '正在核对项目说明。'
-      : scenario.startsWith('[Host Wake Event Payload')
+      : scenario.startsWith('[Host Wake Event Payload') || scenario.startsWith('[Autonomous Progression Wake]')
         ? (scenario.includes('已读取项目说明并核对 RC_FIXTURE_OK。') ? '项目说明已核对，找到 RC_FIXTURE_OK。' : 'NO_REPLY')
         : scenario ? 'RC scripted reply: ' + scenario : 'NO_REPLY';
     send({ role: 'assistant', content: reply }, null);

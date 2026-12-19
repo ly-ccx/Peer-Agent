@@ -24,60 +24,97 @@
   container: task-stage / inline-size;
 }
 
+.bot-task-stage > .worker-progress,
+.bot-task-stage > .matter-finalization {
+  width: var(--bot-column-width, min(800px, calc(100% - 48px)));
+  margin-inline: auto;
+}
+
+.bot-task-stage > .worker-progress {
+  padding: 2px 14px 8px;
+  font-size: 12px;
+  color: var(--graphite-soft);
+  line-height: 1.45;
+}
+
 @container task-stage (max-width: 440px) {
-  .bot-task-stage > .bot-composer-shell {
+  .bot-task-stage > .bot-composer-shell,
+  .bot-task-stage > .worker-progress,
+  .bot-task-stage > .matter-finalization {
     width: calc(100% - 2 * var(--space-2));
   }
 }
 
 .bot-task-notice-action {
   flex: none;
+  align-self: center;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   height: 26px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-control-compact);
-  background: transparent;
+  background: color-mix(in srgb, var(--paper-raised) 72%, transparent);
   color: var(--graphite-soft);
   font: inherit;
   font-size: 12px;
   font-weight: 520;
   white-space: nowrap;
   cursor: pointer;
-  transition: background var(--za-motion-fast, 120ms) ease, color var(--za-motion-fast, 120ms) ease;
+  transition: background var(--za-motion-fast, 120ms) ease, color var(--za-motion-fast, 120ms) ease, border-color var(--za-motion-fast, 120ms) ease;
 }
 
 .bot-task-notice-action:hover:not(:disabled) {
   background: var(--paper-hover);
+  border-color: var(--chrome-hairline-strong);
   color: var(--graphite-base);
 }
 
-/* Contextual 1-Line Notice Bar (failure / approval / question / feedback) */
+/* Embedded Diagnostic Notice Card (failure / approval / question / feedback) */
 .bot-task-notice {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 20px;
-  border-bottom: 1px solid var(--chrome-hairline);
-  background: var(--paper-sheet);
+  gap: 10px;
+  margin: var(--space-2) var(--space-4) var(--space-1);
+  padding: 10px 14px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-raised);
   color: var(--graphite-soft);
   font-size: 12.5px;
-  line-height: 1.45;
+  line-height: 1.48;
 }
 
 .bot-task-notice[data-tone="danger"] {
   color: var(--state-danger);
-  background: color-mix(in srgb, var(--state-danger) 6%, var(--paper-base));
-  border-bottom-color: color-mix(in srgb, var(--state-danger) 20%, transparent);
+  background: color-mix(in srgb, var(--state-danger) 5%, var(--paper-raised));
+  border-color: color-mix(in srgb, var(--state-danger) 22%, var(--chrome-hairline));
 }
 
 .bot-task-notice[data-tone="warn"] {
   color: var(--state-confirm);
-  background: color-mix(in srgb, var(--state-confirm) 7%, var(--paper-base));
-  border-bottom-color: color-mix(in srgb, var(--state-confirm) 20%, transparent);
+  background: color-mix(in srgb, var(--state-confirm) 5%, var(--paper-raised));
+  border-color: color-mix(in srgb, var(--state-confirm) 22%, var(--chrome-hairline));
+}
+
+.bot-task-notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: currentColor;
+}
+
+.bot-task-notice-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
 }
 
 .bot-task-notice-text {
@@ -89,9 +126,44 @@
   white-space: nowrap;
 }
 
+.bot-task-notice-body > .bot-task-notice-text {
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.bot-task-notice[data-tone="danger"] .bot-task-notice-text,
+.bot-task-notice[data-tone="warn"] .bot-task-notice-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.bot-task-notice-code {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: var(--ui-radius-detail);
+  background: color-mix(in srgb, var(--graphite-base) 5%, transparent);
+  color: var(--graphite-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+@container task-stage (max-width: 440px) {
+  .bot-task-notice {
+    margin-inline: var(--space-2);
+    padding: 9px 12px;
+  }
+}
+
 /* Main Worker Conversation Stage (fills remaining height cleanly) */
 .bot-task-conversation-stage {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -100,32 +172,47 @@
 }
 
 .bot-inline-scene--seamless {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
+  width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .bot-inline-scene--seamless > .conversation-chat-drawer-shell {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 0;
   height: 100%;
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .bot-inline-scene--seamless .conversation-chat-drawer__body {
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   width: 100%;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 /* The read-only chat still has a bottom wrapper for inline prompts and approvals. */
 .bot-task-workspace .bot-inline-scene--seamless .chat-surface,
 .bot-task-workspace .bot-inline-scene--seamless .chat-surface > .chat-composer-wrap {
   background: var(--paper-base);
+}
+
+.bot-task-workspace .bot-inline-scene--seamless .chat-thread {
+  padding-top: var(--space-5);
+  padding-bottom: var(--space-5);
 }
 
 .bot-task-empty-stage {

@@ -1,10 +1,7 @@
-//! ADR25/131 recoverable billing sink. A billing log is never context authority.
-use crate::{
-    ConversationStore, DirectoryLock, StoreError, conversation_write::lock_index,
-    durable_jsonl as log, files, valid_id,
-};
+//! ADR 161. Freeze metering rows and verify legacy intents without mutating history.
+use crate::{ConversationStore, DirectoryLock, StoreError, durable_jsonl as log, files, valid_id};
 use peer_protocol::{
-    DecimalAmount, JsonDecodeError, JsonLimits, RequestSpend, RuntimeTurnUsage,
+    DecimalAmount, JsonDecodeError, JsonLimits, RuntimeTurnUsage,
     approval_args_digest as stable_json_digest, decode_json_bounded, javascript_json_string,
     javascript_trim, model_pricing::CostBasis,
 };
@@ -103,103 +100,8 @@ fn attribution_cost_basis(row: &Value) -> CostBasis {
     }
 }
 
-fn same_request_spend(old: &Value, usage: &RuntimeTurnUsage) -> bool {
-    if old.is_null() {
-        return usage.request_breakdown.is_empty();
-    }
-    let Ok(old) = serde_json::from_value::<Vec<RequestSpend>>(old.clone()) else {
-        return false;
-    };
-    let stored = RuntimeTurnUsage {
-        request_breakdown: old,
-        ..usage.counts_only()
-    };
-    stored.valid_breakdown()
-        && stored.request_breakdown.len() == usage.request_breakdown.len()
-        && stored
-            .request_breakdown
-            .into_iter()
-            .zip(&usage.request_breakdown)
-            .all(|(mut saved, current)| {
-                if saved.money() != current.money()
-                    || saved.cost_basis.unwrap_or(CostBasis::ApiActual)
-                        != current.cost_basis.unwrap_or(CostBasis::ApiActual)
-                {
-                    return false;
-                }
-                // Keep every non-pricing request fact in the equality check.
-                saved.currency.clone_from(&current.currency);
-                saved.estimated_cost = current.estimated_cost;
-                saved.estimated_cost_usd = current.estimated_cost_usd;
-                saved.cost_basis = current.cost_basis;
-                &saved == current
-            })
-}
-
-fn same_turn_price(old: &Value, current: &Value, breakdown: bool) -> Result<bool> {
-    // The request breakdown is already verified. Legacy writers left some
-    // turn price projections empty even when all request prices were present.
-    for key in ["currency", "costBasis", "catalogVersion", "pricingSource"] {
-        let before = &old[key];
-        let after = &current[key];
-        if key == "costBasis" && !breakdown {
-            let basis = |row: &Value| {
-                row.get("costBasis")
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .unwrap_or_else(|| json!(attribution_cost_basis(row)))
-            };
-            if after.is_null() || basis(old) == basis(current) {
-                continue;
-            }
-        } else if after.is_null() || (before.is_null() && breakdown) || equal(before, after)? {
-            continue;
-        }
-        return Ok(false);
-    }
-    let usd_amount = |row: &Value| -> Value {
-        if row["estimatedCostUsd"].is_null()
-            && row["currency"].as_str().is_none_or(|c| c == "USD")
-            && let Ok(exact) = serde_json::from_value::<DecimalAmount>(row["estimatedCost"].clone())
-        {
-            return json!(exact.as_f64());
-        }
-        row["estimatedCostUsd"].clone()
-    };
-    let saved_usd = usd_amount(old);
-    let retry_usd = usd_amount(current);
-    if !retry_usd.is_null()
-        && !(saved_usd.is_null() && breakdown)
-        && !equal(&saved_usd, &retry_usd)?
-    {
-        return Ok(false);
-    }
-    if !old["estimatedCost"].is_null() && !current["estimatedCost"].is_null() {
-        let decimal =
-            |row: &Value| serde_json::from_value::<DecimalAmount>(row["estimatedCost"].clone());
-        return Ok(matches!((decimal(old), decimal(current)), (Ok(a), Ok(b)) if a == b));
-    }
-    Ok(true)
-}
 fn counters(meta: &Value) -> Value {
     json!({"lifetimeUsage":meta.get("lifetimeUsage").unwrap_or(&Value::Null),"runtimeTurnCount":meta.get("runtimeTurnCount").unwrap_or(&Value::Null)})
-}
-fn lifetime(meta: &Value) -> Result<Value> {
-    let mut v = meta["lifetimeUsage"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    v.insert("usageScope".into(), json!("conversation_lifetime"));
-    v.insert(
-        "runtimeTurnCount".into(),
-        json!(integer(&meta["runtimeTurnCount"])?),
-    );
-    for key in AMOUNTS {
-        v.insert(key.into(), json!(integer(&meta["lifetimeUsage"][key])?));
-    }
-    let mut result = Value::Object(v);
-    result["totalTokens"] = total(&result)?;
-    Ok(result)
 }
 fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value> {
     let provider = text(&attribution["modelProviderId"]);
@@ -312,7 +214,7 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
 fn validate_row(row: &Value) -> Result<()> {
     match row.get("schemaVersion").and_then(Value::as_u64) {
         None if row.get("schemaVersion").is_none() => (),
-        Some(1) => (),
+        Some(SCHEMA_VERSION) => (),
         Some(2) if peer_protocol::valid_runtime_usage_attribution(row) => (),
         _ => return Err(invalid()),
     }
@@ -390,47 +292,13 @@ fn now() -> Result<String> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| invalid())
 }
-fn fault(_transaction: &Path, _step: &str) -> Result<()> {
-    #[cfg(feature = "test-fixtures")]
-    if _transaction
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|home| home.join(".native-cli-fixture").is_file())
-    {
-        match std::env::var("PEER_NATIVE_USAGE_FAULT").ok().as_deref() {
-            Some(value) if value == format!("interrupt:{_step}") => {
-                return Err(StoreError::UsageCommitUncertain);
-            }
-            Some(value) if value == format!("crash:{_step}") => std::process::exit(77),
-            Some(value) if value == format!("hold:{_step}") => {
-                std::thread::sleep(Duration::from_secs(6))
-            }
-            _ => (),
-        }
-    }
-    Ok(())
-}
-fn position(rows: &[Value], id: &str) -> Result<Option<usize>> {
-    let matches = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v["id"] == id)
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
-    if matches.len() > 1 {
-        Err(StoreError::UsageConflict)
-    } else {
-        Ok(matches.first().copied())
-    }
-}
 struct Scan {
     found: Option<Value>,
     length: u64,
     tail: Vec<u8>,
     last_complete: u64,
-    sha256: String,
+
     prefix_sha256: String,
-    version: Option<files::FileIdentity>,
 }
 fn scan(
     file: &Path,
@@ -444,11 +312,10 @@ fn scan(
         length: 0,
         tail: Vec::new(),
         last_complete: 0,
-        sha256: String::new(),
+
         prefix_sha256: String::new(),
-        version: None,
     };
-    let (mut hash, mut prefix) = (Sha256::new(), Sha256::new());
+    let mut prefix = Sha256::new();
     if let Some((mut fd, before)) = files::open(file, u64::MAX)? {
         let mut block = [0u8; 65536];
         loop {
@@ -457,7 +324,7 @@ fn scan(
             if n == 0 {
                 break;
             }
-            hash.update(&block[..n]);
+
             prefix.update(&block[..(prefix_bytes.saturating_sub(s.length).min(n as u64) as usize)]);
             let mut start = 0;
             for i in 0..n {
@@ -492,20 +359,38 @@ fn scan(
         if s.length != before.size || files::identity(file)?.as_ref() != Some(&before) {
             return Err(StoreError::UsageConflict);
         }
-        s.version = Some(before);
     }
-    s.sha256 = format!("{:x}", hash.finalize());
+
     s.prefix_sha256 = format!("{:x}", prefix.finalize());
     Ok(s)
 }
-fn recover(
-    transaction: &Path,
-    ledger: &Path,
-    index_file: &Path,
-    relative: &str,
-    rows: &mut [Value],
-    intent: &mut Value,
-) -> Result<()> {
+pub(crate) mod monthly;
+mod outbox;
+#[cfg(feature = "test-fixtures")]
+impl ConversationStore {
+    pub fn fixture_recover_legacy_usage(&self) -> Result<()> {
+        crate::store_index::maintain(self.directory.parent().ok_or_else(invalid)?)?;
+        recover(&self.directory)
+    }
+}
+
+fn recover(directory: &Path) -> Result<()> {
+    if let Some((intent, false)) = legacy_intent(directory)? {
+        outbox::project_ready(directory, &outbox::ready(intent["ledgerRow"].clone())?)?;
+    }
+    Ok(())
+}
+pub(crate) fn legacy_intent(directory: &Path) -> Result<Option<(Value, bool)>> {
+    let transaction = directory.join(INTENT_FILE);
+    let Some(bytes) = files::read(&transaction, INTENT_BYTES)? else {
+        return Ok(None);
+    };
+    let intent = decode(&bytes, INTENT_BYTES)?;
+    let ledger = directory
+        .parent()
+        .ok_or_else(invalid)?
+        .join("usage/requests.jsonl");
+    let relative = LEDGER_RELATIVE;
     let prefix = integer(&intent["prefixBytes"])?;
     if !matches!(integer(&intent["schemaVersion"])?, 1 | 2)
         || intent["schemaVersion"].as_u64()
@@ -528,8 +413,17 @@ fn recover(
     }
     validate_row(&intent["ledgerRow"])?;
     let id = intent["conversationId"].as_str().ok_or_else(invalid)?;
-    let pos = position(rows, id)?.ok_or(StoreError::UsageConflict)?;
-    let current = counters(&rows[pos]);
+    let mut matched = None;
+    log::scan_records(&directory.join("index.jsonl"), None, |_, row| {
+        if let Some(row) = row
+            && row["id"] == id
+            && matched.replace(counters(&row)).is_some()
+        {
+            return Err(StoreError::UsageConflict);
+        }
+        Ok(())
+    })?;
+    let current = matched.ok_or(StoreError::UsageConflict)?;
     if !equal(&current, &intent["before"])? && !equal(&current, &intent["after"])? {
         return Err(StoreError::UsageConflict);
     }
@@ -540,7 +434,7 @@ fn recover(
         return Err(invalid());
     }
     let s = scan(
-        ledger,
+        &ledger,
         id,
         intent["ledgerRow"]["id"].as_str().ok_or_else(invalid)?,
         prefix,
@@ -575,212 +469,8 @@ fn recover(
     {
         return Err(StoreError::UsageConflict);
     }
-    if !equal(&current, &intent["after"])? {
-        rows[pos]["lifetimeUsage"] = intent["after"]["lifetimeUsage"].clone();
-        rows[pos]["runtimeTurnCount"] = intent["after"]["runtimeTurnCount"].clone();
-        rows[pos]["updatedAt"] = json!(now()?);
-        log::replace(index_file, &log::encode(rows)?, None)?;
-        fault(transaction, "after_index")?;
-    }
-    if s.found.is_none() {
-        if s.tail.is_empty() && s.length != prefix {
-            intent["prefixBytes"] = json!(s.length);
-            intent["prefixSha256"] = json!(s.sha256);
-            log::replace(transaction, &encode(intent, INTENT_BYTES)?, None)?;
-        }
-        if files::identity(ledger)? != s.version {
-            return Err(StoreError::UsageConflict);
-        }
-        log::append_to_limit(ledger, &line[s.tail.len()..], SAFE, None)?;
-        fault(transaction, "after_append")?;
-    }
-    fs::remove_file(transaction).map_err(|_| StoreError::UsageCommitUncertain)?;
-    fault(transaction, "after_cleanup")?;
-    log::sync_dir(transaction.parent().ok_or_else(invalid)?)
-        .map_err(|_| StoreError::UsageCommitUncertain)
-}
-fn uncertain(error: StoreError) -> StoreError {
-    match error {
-        StoreError::UsageInvalid | StoreError::UsageLimit | StoreError::UsageConflict => error,
-        _ => StoreError::UsageCommitUncertain,
-    }
-}
-
-/// One lock owner for recording and recovery; callers cannot change lock order.
-struct UsageFiles {
-    ledger: PathBuf,
-    index: PathBuf,
-    intent: PathBuf,
-    _locks: [DirectoryLock; 3],
-}
-impl UsageFiles {
-    fn open(store: &ConversationStore, cancel: Option<&AtomicBool>) -> Result<Self> {
-        log::check_cancel(cancel)?;
-        let directory = log::directory(&store.directory)?;
-        let usage = log::directory(&directory.parent().ok_or_else(invalid)?.join("usage"))?;
-        let ledger = usage.join("requests.jsonl");
-        let index = directory.join("index.jsonl");
-        let intent = directory.join(INTENT_FILE);
-        let locks = [
-            lock_index(&directory, cancel)?,
-            DirectoryLock::acquire(&intent, Duration::from_millis(100), cancel)?,
-            DirectoryLock::acquire(&ledger, Duration::from_millis(100), cancel)?,
-        ];
-        Ok(Self {
-            ledger,
-            index,
-            intent,
-            _locks: locks,
-        })
-    }
-    fn load(&self, cancel: Option<&AtomicBool>) -> Result<(Vec<Value>, Option<Value>)> {
-        let mut rows = log::read(&self.index, cancel)?;
-        let recovered = if let Some(bytes) = files::read(&self.intent, INTENT_BYTES)? {
-            let mut intent = decode(&bytes, INTENT_BYTES)?;
-            recover(
-                &self.intent,
-                &self.ledger,
-                &self.index,
-                LEDGER_RELATIVE,
-                &mut rows,
-                &mut intent,
-            )
-            .map_err(uncertain)?;
-            let pos = position(
-                &rows,
-                intent["conversationId"].as_str().ok_or_else(invalid)?,
-            )?
-            .ok_or(StoreError::UsageConflict)?;
-            Some(json!({"lifetimeUsage":lifetime(&rows[pos])?,"ledgerRow":intent["ledgerRow"]}))
-        } else {
-            None
-        };
-        Ok((rows, recovered))
-    }
-}
-
-impl ConversationStore {
-    /// Reconcile only an existing intent; never synthesize a turn or replay a
-    /// model/tool. Also verifies a complete readable ledger before new dispatch.
-    pub fn recover_runtime_usage(&self, cancel: Option<&AtomicBool>) -> Result<Option<Value>> {
-        let files = UsageFiles::open(self, cancel)?;
-        let (_, recovered) = files.load(cancel)?;
-        if !scan(&files.ledger, "", "", 0, cancel)?.tail.is_empty() {
-            return Err(invalid());
-        }
-        Ok(recovered)
-    }
-    /// Project hosts may resume without sending a model request. Retry any
-    /// interrupted settlement even when no new usage row will be appended.
-    pub fn recover_pending_runtime_usage(&self) -> Result<()> {
-        if files::identity(&self.directory.join(INTENT_FILE))?.is_some() {
-            self.recover_runtime_usage(None)?;
-        }
-        Ok(())
-    }
-
-    /// A completed/errored turn's known usage; duplicates return the original row.
-    /// Before the intent, cancellation is safe. After it, finish or retain recovery.
-    pub fn record_runtime_turn_usage(
-        &self,
-        id: &str,
-        usage: &RuntimeTurnUsage,
-        attribution: &Value,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Value>> {
-        if !valid_id(id, false) {
-            return Err(StoreError::InvalidInput);
-        }
-        let row = row(id, usage, attribution)?;
-        let held = UsageFiles::open(self, cancel)?;
-        let (mut rows, _) = held.load(cancel)?;
-        let (ledger, index_file, transaction) = (&held.ledger, &held.index, &held.intent);
-        let s = scan(
-            ledger,
-            id,
-            row["id"].as_str().ok_or_else(invalid)?,
-            0,
-            cancel,
-        )?;
-        if !s.tail.is_empty() {
-            return Err(invalid());
-        }
-        let Some(pos) = position(&rows, id)? else {
-            return Ok(None);
-        };
-        if let Some(old) = s.found {
-            for key in [
-                "id",
-                "conversationId",
-                "usageScope",
-                "providerRequestCount",
-                "inputTokens",
-                "outputTokens",
-                "cacheReadTokens",
-                "cacheWriteTokens",
-                "totalTokens",
-            ] {
-                if !equal(&old[key], &row[key])? {
-                    return Err(StoreError::UsageConflict);
-                }
-            }
-            for key in [
-                "streamId",
-                "modelProviderId",
-                "groupId",
-                "model",
-                "providerName",
-                "role",
-                "workspaceId",
-            ]
-            .iter()
-            .chain(peer_protocol::RUNTIME_USAGE_FIELDS)
-            .copied()
-            {
-                if !row[key].is_null() && !equal(&old[key], &row[key])? {
-                    // Native stream attribution is derived from the stream ID.
-                    // Old unattributed rows cannot contradict a derived field.
-                    if old["schemaVersion"].as_u64().unwrap_or(1) == 1
-                        && !peer_protocol::RUNTIME_USAGE_FIELDS
-                            .iter()
-                            .any(|key| attribution.get(*key).is_some())
-                        && peer_protocol::RUNTIME_USAGE_FIELDS.contains(&key)
-                        && old[key].is_null()
-                        && old["streamId"] == row["streamId"]
-                    {
-                        continue;
-                    }
-                    return Err(StoreError::UsageConflict);
-                }
-            }
-            if !same_request_spend(&old["requestBreakdown"], usage)
-                || !same_turn_price(&old, &row, !usage.request_breakdown.is_empty())?
-            {
-                return Err(StoreError::UsageConflict);
-            }
-            return Ok(Some(
-                json!({"lifetimeUsage":lifetime(&rows[pos])?,"ledgerRow":old}),
-            ));
-        }
-        let ledger_line = format!("{}\n", javascript_json_string(&row).map_err(|_| invalid())?);
-        let mut intent = json!({"schemaVersion":row["schemaVersion"].as_u64().unwrap_or(SCHEMA_VERSION),"ledgerRelative":LEDGER_RELATIVE,"conversationId":id,"before":counters(&rows[pos]),"after":next(&rows[pos],&row)?,"ledgerRow":row,"ledgerLine":ledger_line,"prefixBytes":s.length,"prefixSha256":s.sha256});
-        let encoded = encode(&intent, INTENT_BYTES)?;
-        log::check_cancel(cancel)?;
-        log::replace(transaction, &encoded, cancel)?;
-        fault(transaction, "after_intent")?;
-        recover(
-            transaction,
-            ledger,
-            index_file,
-            LEDGER_RELATIVE,
-            &mut rows,
-            &mut intent,
-        )
-        .map_err(uncertain)?;
-        Ok(Some(
-            json!({"lifetimeUsage":lifetime(&rows[pos])?,"ledgerRow":row}),
-        ))
-    }
+    // The legacy snapshot may already be ahead of the read-only ledger.
+    Ok(Some((intent, s.found.is_some())))
 }
 
 #[cfg(test)]
@@ -808,5 +498,21 @@ mod pricing_tests {
         assert_eq!(row["estimatedCost"], "0.04001");
         assert!(row["estimatedCostUsd"].is_null());
         assert_eq!(row["catalogVersion"], "2026-12-05");
+    }
+
+    #[test]
+    fn usage_ledger_contract_matches_protocol_json() {
+        let raw: Value = serde_json::from_str(include_str!(
+            "../../../packages/protocol/contracts/native-cli/usage-ledger-v1.json"
+        ))
+        .expect("parse usage-ledger-v1.json");
+        assert_eq!(raw["schemaVersion"].as_u64(), Some(SCHEMA_VERSION));
+        assert_eq!(raw["ledgerRelative"].as_str(), Some(LEDGER_RELATIVE));
+        assert_eq!(raw["intentFile"].as_str(), Some(INTENT_FILE));
+        assert_eq!(raw["limits"]["rowBytes"].as_u64(), Some(ROW_BYTES as u64));
+        assert_eq!(
+            raw["limits"]["intentBytes"].as_u64(),
+            Some(INTENT_BYTES as u64)
+        );
     }
 }

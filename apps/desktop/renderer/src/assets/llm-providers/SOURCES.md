@@ -31,3 +31,10 @@ OpenAI Compatible, Anthropic Compatible, and unknown/custom providers do **not**
 ## Usage note
 
 Brand marks remain the property of their respective owners. They are used only to identify the corresponding provider in the model configuration UI.
+
+
+## Provider directory marks
+
+The provider directory uses a padded icon tile. The DeepSeek vector is supplied in the approved Item #271 mockup. The OpenAI and Z.ai SVGs reuse the paths already present in `assets/runtime-icons`.
+
+`minimax.svg` is the standalone symbol from the [MiniMax API Docs](https://platform.minimax.io/docs/guides/quickstart-preparation) logo. It retains the published symbol path and gradient. The viewBox excludes the wordmark. [Source SVG](https://mintcdn.com/minimax-cac98058/XYzsL2L2ynonu2Q_/logo/light.svg?fit=max&auto=format&n=XYzsL2L2ynonu2Q_&q=85&s=9c99bb2678d62388d8a4e7cce1750858)

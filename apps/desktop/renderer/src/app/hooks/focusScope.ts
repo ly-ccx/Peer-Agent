@@ -1,3 +1,7 @@
+export function focusWithoutScroll(target: HTMLElement) {
+  target.focus({ preventScroll: true });
+}
+
 /** Native Tab ordering within a modal; null means the browser may advance normally. */
 export function focusBoundary<T>(items: readonly T[], active: T | null, backwards: boolean): T | null {
   if (!items.length) return null;

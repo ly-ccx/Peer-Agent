@@ -9,12 +9,16 @@ export interface BotConversationReadAvailability {
 
 /** A continuation is valid only with the original version of the latest window. */
 export interface BotConversationWindowCondition {
+  readonly includeQuietFeed?: boolean;
+  readonly quietFeedVersion?: string;
   readonly sourceVersion?: string;
   readonly deltaCursor?: string;
 }
 
 /** Wire metadata for the Rust interaction window. No status denotes a regular window. */
 export interface BotConversationWindowVersion {
+  readonly quietFeed?: import("./quiet-feed.js").QuietFeedPage;
+  readonly quietFeedStatus?: "full" | "unchanged";
   readonly status?: 'unchanged' | 'delta' | 'refresh';
   readonly sourceVersion?: string;
   readonly baseSourceVersion?: string;
@@ -75,5 +79,7 @@ export interface BotInputDeliveryRead {
   readonly pendingInputsTotal?: number;
   readonly pendingInputsTruncated?: boolean;
   readonly pendingInputsErrorCode?: string;
+  /** Set while the delivery index is catching up. The mapped error code stays for older clients. */
+  readonly pendingInputsAvailability?: 'rebuilding' | 'version_changed';
   readonly deliveryBlocker?: BotInputDeliveryBlocker | null;
 }

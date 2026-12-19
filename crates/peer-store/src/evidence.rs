@@ -173,6 +173,37 @@ impl HostToolEvidence<'_> {
             if let Some(artifacts) = report.result["evidence"].get("userArtifacts") {
                 row["userArtifacts"] = artifacts.clone();
             }
+            if let Some(exit_code) = report.result["evidence"]
+                .get("exitCode")
+                .or_else(|| report.result["output"].get("exitCode"))
+                .and_then(Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok())
+            {
+                row["exitCode"] = json!(exit_code);
+            }
+            if let Some(ext_call_id) = report.result["evidence"]
+                .get("externalToolCallId")
+                .or_else(|| report.result["output"].get("externalToolCallId"))
+                .and_then(Value::as_str)
+                .filter(|id| text(id, 200))
+            {
+                row["externalToolCallId"] = json!(ext_call_id);
+            }
+            if let Some(summary) = report.result["evidence"]
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let redacted = crate::memory_markdown::redact_credential_text(summary);
+                let mut end = redacted.len().min(512);
+                while end > 0 && !redacted.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    row["summary"] = json!(&redacted[..end]);
+                }
+            }
             if let Some(preview) = report.result["evidence"].get("bodyPreview")
                 && report.result["status"] == "success"
                 && matches!(

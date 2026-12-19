@@ -2,18 +2,34 @@ const { contextBridge, ipcRenderer: electronIpcRenderer } = require('electron');
 
 const channelOverrides = new Map(/* __PEER_IPC_CHANNELS__ */ []);
 const resolveChannel = (key) => channelOverrides.get(key) ?? key;
-const listenerChannels = new WeakMap();
+// Every exposed subscription wraps its callback, so even two registrations
+// of the same renderer function have independent lifetimes.
+const subscriptions = new Map();
 const ipcRenderer = Object.freeze({
   invoke: (key, ...args) => electronIpcRenderer.invoke(resolveChannel(key), ...args),
   send: (key, ...args) => electronIpcRenderer.send(resolveChannel(key), ...args),
   sendSync: (key, ...args) => electronIpcRenderer.sendSync(resolveChannel(key), ...args),
   on: (key, listener) => {
-    listenerChannels.set(listener, resolveChannel(key));
-    electronIpcRenderer.on(resolveChannel(key), listener);
+    const channel = resolveChannel(key);
+    let group = subscriptions.get(channel);
+    if (!group) {
+      const listeners = new Set();
+      // Match EventEmitter snapshot semantics during reentrant subscriptions.
+      const dispatch = (...args) => {
+        for (const receive of [...listeners]) receive(...args);
+      };
+      electronIpcRenderer.on(channel, dispatch);
+      group = { listeners, dispatch };
+      subscriptions.set(channel, group);
+    }
+    group.listeners.add(listener);
   },
   removeListener: (key, listener) => {
-    electronIpcRenderer.removeListener(listenerChannels.get(listener) ?? resolveChannel(key), listener);
-    listenerChannels.delete(listener);
+    const channel = resolveChannel(key);
+    const group = subscriptions.get(channel);
+    if (!group?.listeners.delete(listener) || group.listeners.size) return;
+    electronIpcRenderer.removeListener(channel, group.dispatch);
+    subscriptions.delete(channel);
   },
 });
 
@@ -122,10 +138,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   initialSettings: readInitialSettings(),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (partial) => ipcRenderer.invoke('settings:update', partial),
-  // Remote access (ADR 75 M1). Each returns { ok, status } or { ok:false, error }.
-  getRemoteAccess: () => ipcRenderer.invoke('remote-access:status'),
-  updateRemoteAccess: (patch) => ipcRenderer.invoke('remote-access:update', patch),
-  applyRemoteAccess: () => ipcRenderer.invoke('remote-access:apply'),
   onAppearanceChanged: (listener) => {
     const handler = (_event, appearance) => listener(appearance);
     ipcRenderer.on('appearance:changed', handler);
@@ -163,7 +175,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   setLocale: (locale) => ipcRenderer.invoke('locale:set', { locale }),
   approveLocalAction: (toolCallId, options) => ipcRenderer.invoke('permission:approve', { toolCallId, ...(options || {}) }),
   denyLocalAction: (toolCallId) => ipcRenderer.invoke('permission:deny', { toolCallId }),
-  executeClientToolCall: (call, grant) => ipcRenderer.invoke('client-tool:execute', { call, grant }),
   openPath: (absPath, workspaceRoot, options) =>
     ipcRenderer.invoke('shell:open-path', { absPath, workspaceRoot, ...(options || {}) }),
   listEditors: () => ipcRenderer.invoke('shell:editors:list'),
@@ -225,12 +236,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.invoke('browser:capture-page', { webContentsId, savePath }),
   /** 用系统默认浏览器打开当前 http(s) 页面。 */
   openBrowserExternal: (url) => ipcRenderer.invoke('browser:open-external', { url }),
-  /** 列出可导入会话的浏览器 Profile（无 Cookie value）。 */
-  listBrowserSessionSources: () => ipcRenderer.invoke('browser:list-session-sources'),
-  /** Agent 启动必需的 macOS 系统权限自检（不绑 Chrome 导入）。 */
+  /** Agent 启动必需的 macOS 系统权限自检。 */
   getStartupOsPermissions: () => ipcRenderer.invoke('os:startup-permissions'),
-  /** 导入前权限/环境自检。 */
-  getBrowserSessionImportPreflight: () => ipcRenderer.invoke('browser:session-import-preflight'),
   /** 打开 macOS 完全磁盘访问权限设置。 */
   openFullDiskAccessSettings: (payload) => ipcRenderer.invoke('browser:open-full-disk-access-settings', payload || {}),
   /** 获取可拖到“完全磁盘访问”列表的 App 路径与图标。 */
@@ -243,31 +250,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   /** 关闭 FDA 拖拽浮窗（设置下方的 always-on-top LOGO 条）。 */
   hideFdaDragFloat: () => ipcRenderer.sendSync('browser:hide-fda-drag-float-sync'),
   setFdaDragFloatDragging: (dragging) => ipcRenderer.send('browser:fda-drag-float-dragging', { dragging: Boolean(dragging) }),
-  /** 扫描 Profile 站点聚合（无 Cookie value）。 */
-  listBrowserSessionSites: (profileId) =>
-    ipcRenderer.invoke('browser:list-session-sites', { profileId }),
-  /**
-   * 导入选定站点 Cookie 到 当前已登记的浏览会话分区。
-   * 仅 Cookie，不导入密码。
-   */
-  importBrowserSiteSession: (payload) =>
-    ipcRenderer.invoke('browser:import-site-session', payload),
-  /** Password manager Phase 1：列表仅 meta，无 password 明文。 */
-  listPasswordVaultEntries: (origin) =>
-    ipcRenderer.invoke('password-vault:list', { origin }),
-  upsertPasswordVaultEntry: (payload) =>
-    ipcRenderer.invoke('password-vault:upsert', payload),
-  deletePasswordVaultEntry: (id) =>
-    ipcRenderer.invoke('password-vault:delete', { id }),
-  revealPasswordVaultEntry: (id) =>
-    ipcRenderer.invoke('password-vault:reveal', { id }),
-  fillPasswordVaultEntry: (payload) =>
-    ipcRenderer.invoke('password-vault:fill', payload),
-  listShellTasks: () => ipcRenderer.invoke('shell:tasks:list'),
-  stopActiveShellTask: () => ipcRenderer.invoke('shell:tasks:stop-active'),
-  stopShellTask: (taskId) => ipcRenderer.invoke('shell:tasks:stop', { taskId }),
-  listShellPermissionRules: () => ipcRenderer.invoke('shell:permissions:list'),
-  addShellPermissionRule: (rule) => ipcRenderer.invoke('shell:permissions:add', rule),
   listSkillInstallTargets: () => ipcRenderer.invoke('skills:list-install-targets'),
   listSkills: (workspacePaths) => ipcRenderer.invoke('skills:list', { workspacePaths }),
   saveSkillFromPrompt: (request) => ipcRenderer.invoke('skills:save-from-prompt', request),
@@ -329,6 +311,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
   projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
   projectAgentCreateDirectConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', { ...payload, separateThread: true }),
+  projectAgentSetConversationRuntime: (payload) => ipcRenderer.invoke('project-agent:set-conversation-runtime', payload),
   projectConversationHandoffPreview: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-preview', payload),
   projectConversationHandoffCommit: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-commit', payload),
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
@@ -336,6 +319,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
   resolveChromeEndpoint: mode => ipcRenderer.invoke('project-agent:resolve-chrome-endpoint', mode),
   preparePageCanvas: params => ipcRenderer.invoke('project-agent:prepare-page-canvas', params),
+  readInlineCanvas: params => ipcRenderer.invoke('project-agent:read-inline-canvas', params),
   projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
   onProjectAgentGroupChatChanged: (callback) => {
     const listener = (_event, update) => callback(update);
@@ -378,6 +362,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
   projectAgentRebindFolder: (params) => ipcRenderer.invoke('project-agent:rebind-folder', params),
   projectAgentDelete: (params) => ipcRenderer.invoke('project-agent:delete', params),
+  /** @param {import("@peer-agent/protocol").HandoffCardRequest} params */
+  projectAgentActHandoffCard: (params) => ipcRenderer.invoke('project-agent:act-handoff-card', params),
   projectAgentSubmitInput: (params) => ipcRenderer.invoke('project-agent:submit-input', params),
   inputPredictionRequest: params => ipcRenderer.invoke('input-prediction:request', params),
   inputPredictionCancel: params => ipcRenderer.invoke('input-prediction:cancel', params),
@@ -386,7 +372,15 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadInputDraft: (params) => ipcRenderer.invoke('project-agent:read-input-draft', params),
   projectAgentWriteInputDraft: (params) => ipcRenderer.invoke('project-agent:write-input-draft', params),
   projectMatter: (params) => ipcRenderer.invoke('project-agent:matter', params),
+  projectAgentReadProjectionV1: params => ipcRenderer.invoke('project-agent:read-projection-v1', params),
+  projectAgentRetryAttempt: params => ipcRenderer.invoke('project-agent:retry-attempt', params),
+  projectAgentReopenFinalization: params => ipcRenderer.invoke('project-agent:reopen-finalization', params),
+  projectAgentAnswerDecisionGate: params => ipcRenderer.invoke('project-agent:answer-decision-gate', params),
+  projectAgentReconcileEffectUnknown: params => ipcRenderer.invoke('project-agent:reconcile-effect-unknown', params),
+  projectAgentResolveLegacyDeepLink: params => ipcRenderer.invoke('project-agent:resolve-legacy-deep-link', params),
+  projectAgentReadArchivedMatter: params => ipcRenderer.invoke('project-agent:read-archived-matter', params),
   projectAgentReadConversation: (params) => ipcRenderer.invoke('project-agent:read-conversation', params),
+  projectBotReadQuietItemDetail: (params) => ipcRenderer.invoke('project-agent:read-quiet-item-detail', params),
   projectAgentReadInputImage: (params) => ipcRenderer.invoke('project-agent:read-input-image', params),
   projectAgentReadEvidence: (params) => ipcRenderer.invoke('project-agent:read-evidence', params),
   projectAgentReadGitStatus: (params) => ipcRenderer.invoke('project-agent:read-git-status', params),
@@ -394,6 +388,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGitBranches: (params) => ipcRenderer.invoke('project-agent:git-branches', params),
   projectAgentGitSwitchBranch: (params) => ipcRenderer.invoke('project-agent:git-switch-branch', params),
   projectAgentGitCreateBranch: (params) => ipcRenderer.invoke('project-agent:git-create-branch', params),
+  projectAgentGitSetDefaultBase: (params) => ipcRenderer.invoke('project-agent:git-set-default-base', params),
   projectAgentListSessions: (params) => ipcRenderer.invoke('project-agent:list-sessions', params),
   projectAgentGetSession: (params) => ipcRenderer.invoke('project-agent:get-session', params),
   projectAgentReadCoordinationLog: (params) => ipcRenderer.invoke('project-agent:read-coordination-log', params),
@@ -491,6 +486,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   runtimeInstancesProbe: params => ipcRenderer.invoke('runtime:instances:probe', params),
   runtimeList: () => ipcRenderer.invoke('runtime:list'),
   runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  runtimeInstall: params => ipcRenderer.invoke('runtime:install', params),
   runtimePoolStatus: () => ipcRenderer.invoke('runtime:pool:status'),
   runtimePoolRelease: params => ipcRenderer.invoke('runtime:pool:release', params),
   usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
@@ -557,43 +553,13 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.on('automations:open-run', handler);
     return () => ipcRenderer.removeListener('automations:open-run', handler);
   },
-  goalPlansList: (params) => ipcRenderer.invoke('goalPlans:list', params),
   taskOverviewList: (params) => ipcRenderer.invoke('taskOverview:list', params),
   taskOverviewMarkRead: (params) => ipcRenderer.invoke('taskOverview:mark-read', params),
-  goalPlansAwaitingCounts: () => ipcRenderer.invoke('goalPlans:awaiting-counts'),
-  goalPlansGet: (params) => ipcRenderer.invoke('goalPlans:get', params),
-  goalPlansCreate: (params) => ipcRenderer.invoke('goalPlans:create', params),
-  goalPlansRevise: (params) => ipcRenderer.invoke('goalPlans:revise', params),
-  goalPlansRetryHandoff: (params) => ipcRenderer.invoke('goalPlans:retry-handoff', params),
-  goalPlansInspectSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:inspect-source-checkout', params),
-  goalPlansCommitSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:commit-source-checkout', params),
-  goalPlansStashSourceCheckout: (params) => ipcRenderer.invoke('goalPlans:stash-source-checkout', params),
-  goalPlansRetrySourceHandoffs: (params) => ipcRenderer.invoke('goalPlans:retry-source-handoffs', params),
-  goalPlansDeclineSourceHandoffs: (params) => ipcRenderer.invoke('goalPlans:decline-source-handoffs', params),
-  goalPlansResolveHandoffConflicts: (params) => ipcRenderer.invoke('goalPlans:resolve-handoff-conflicts', params),
-  goalPlansPreviewHandoffMerge: (params) => ipcRenderer.invoke('goalPlans:preview-handoff-merge', params),
-  goalPlansCleanupHandoffPreview: (params) => ipcRenderer.invoke('goalPlans:cleanup-handoff-preview', params),
-  goalPlansIsolate: (params) => ipcRenderer.invoke('goalPlans:isolate', params),
-  goalPlansOpenSite: (params) => ipcRenderer.invoke('goalPlans:open-site', params),
-  goalPlansDiscardLine: (params) => ipcRenderer.invoke('goalPlans:discard-line', params),
-  goalPlansExportEvidence: (params) => ipcRenderer.invoke('goalPlans:export-evidence', params),
-  goalPlansApprove: (params) => ipcRenderer.invoke('goalPlans:approve', params),
-  goalPlansSetStatus: (params) => ipcRenderer.invoke('goalPlans:set-status', params),
-  goalPlansMarkRequestedUserInput: (params) =>
-    ipcRenderer.invoke('goalPlans:mark-requested-user-input', params),
-  goalPlansRecordManualConfirmation: (params) => ipcRenderer.invoke('goalPlans:record-manual-confirmation', params),
-  goalPlansRecordTaskEvidence: (params) => ipcRenderer.invoke('goalPlans:record-task-evidence', params),
-  goalPlansDelete: (params) => ipcRenderer.invoke('goalPlans:delete', params),
   goalRunnerGetState: (params) => ipcRenderer.invoke('goalRunner:get-state', params),
   goalRunnerStart: (params) => ipcRenderer.invoke('goalRunner:start', params),
   goalRunnerPause: (params) => ipcRenderer.invoke('goalRunner:pause', params),
   goalRunnerResume: (params) => ipcRenderer.invoke('goalRunner:resume', params),
   goalRunnerClear: (params) => ipcRenderer.invoke('goalRunner:clear', params),
-  onGoalPlansChanged: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('goalPlans:changed', handler);
-    return () => ipcRenderer.removeListener('goalPlans:changed', handler);
-  },
   onTaskOverviewChanged: (listener) => {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('taskOverview:changed', handler);
@@ -797,5 +763,23 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('runtime:event', handler);
     return () => ipcRenderer.removeListener('runtime:event', handler);
+  },
+  onRuntimeInstallProgress: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('runtime:install-progress', handler);
+    return () => ipcRenderer.removeListener('runtime:install-progress', handler);
+  },
+  traySnapshot: () => ipcRenderer.invoke('tray:snapshot'),
+  trayAct: (action) => ipcRenderer.invoke('tray:act', action),
+  trayLayout: (payload) => ipcRenderer.send('tray:layout', payload),
+  onTraySnapshotChanged: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:snapshot-changed', handler);
+    return () => ipcRenderer.removeListener('tray:snapshot-changed', handler);
+  },
+  onTrayNavigate: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:navigate', handler);
+    return () => ipcRenderer.removeListener('tray:navigate', handler);
   },
 });

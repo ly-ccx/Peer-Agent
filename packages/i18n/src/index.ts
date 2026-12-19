@@ -10,6 +10,7 @@ import { formsZh, formsEn, type FormsTranslationKey } from './forms.ts';
 import { workPanelZh, workPanelEn, type WorkPanelTranslationKey } from './work-panel.ts';
 import type { CapabilityManifest, LocaleCode, LocalizedText } from '@peer-agent/protocol';
 import {remoteAccessZh,remoteAccessEn,type RemoteAccessTranslationKey} from './remote-access.ts';
+import { trayZh, trayEn, type TrayTranslationKey } from './tray.ts';
 
 export type { LocaleCode };
 
@@ -70,6 +71,7 @@ export type TranslationKey =
   | RecoveryTranslationKey
   | SecurityConnectivityKey
   | RemoteAccessTranslationKey
+  | TrayTranslationKey
   | ResourcesTranslationKey
   | SkillMarketTranslationKey
   | McpTranslationKey
@@ -197,6 +199,10 @@ export type TranslationKey =
   | 'projectAgent.history.assistant'
   | 'projectAgent.history.attachmentOnly'
   | 'projectAgent.history.continueFailed'
+  | 'projectAgent.history.continueTargetUnavailable'
+  | 'projectAgent.history.continueHostOffline'
+  | 'projectAgent.history.continueBusy'
+  | 'projectAgent.history.continueReadonly'
   | 'projectAgent.history.submitting'
   | 'projectAgent.onboarding.connectTitle'
   | 'projectAgent.onboarding.connectBody'
@@ -298,6 +304,7 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.status.ok'
   | 'projectAgent.usageQuota.status.unsupported'
   | 'projectAgent.usageQuota.status.auth_expired'
+  | 'projectAgent.usageQuota.status.oauth_refresh_pending'
   | 'projectAgent.usageQuota.status.timeout'
   | 'projectAgent.usageQuota.status.lock_busy'
   | 'projectAgent.usageQuota.status.network_error'
@@ -330,12 +337,165 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.unknownPrice'
   | 'projectAgent.usageQuota.dayTotal'
   | 'projectAgent.usageQuota.localOnly'
+  | 'projectAgent.usageQuota.channelOverview'
+  | 'projectAgent.usageQuota.channelHint'
+  | 'projectAgent.usageQuota.channelSection'
+  | 'projectAgent.usageQuota.backOverview'
+  | 'projectAgent.usageQuota.effectiveAvailability'
+  | 'projectAgent.usageQuota.availableBalance'
+  | 'projectAgent.usageQuota.remainingBudget'
+  | 'projectAgent.usageQuota.summaryLimited'
+  | 'projectAgent.usageQuota.summaryExhausted'
+  | 'projectAgent.usageQuota.summaryTight'
+  | 'projectAgent.usageQuota.summaryHealthyWindows'
+  | 'projectAgent.usageQuota.summaryFullWindows'
+  | 'projectAgent.usageQuota.summaryHealthyPools'
+  | 'projectAgent.usageQuota.summaryBalance'
+  | 'projectAgent.usageQuota.summaryBudgetHealthy'
+  | 'projectAgent.usageQuota.moreWindows'
+  | 'projectAgent.usageQuota.noChannelLedger'
+  | 'projectAgent.usageQuota.noChannelLedgerHint'
+  | 'projectAgent.usageQuota.offlineHint'
+  | 'projectAgent.usageQuota.checkAgain'
+  | 'projectAgent.usageQuota.checkingAgain'
+  | 'projectAgent.usageQuota.localEngines'
+  | 'projectAgent.usageQuota.drillHint'
+  | 'projectAgent.usageQuota.loadingQuotas'
+  | 'projectAgent.usageQuota.emptyQuotas'
+  | 'projectAgent.usageQuota.balanceMark'
+  | 'projectAgent.usageQuota.budgetMark'
+  | 'projectAgent.usageQuota.dailyWindow'
   | 'projectAgent.list.columnResize'
   | 'projectAgent.list.backToBots'
   | 'projectAgent.list.close'
+  | 'projectAgent.quiet.handled'
+  | 'projectAgent.quiet.worked'
+  | 'projectAgent.quiet.commands'
+  | 'projectAgent.quiet.checks'
+  | 'projectAgent.quiet.updates'
+  | 'projectAgent.quiet.middle'
+  | 'projectAgent.quiet.waitFailed'
+  | 'projectAgent.quiet.waiting'
+  | 'projectAgent.quiet.until'
+  | 'projectAgent.quiet.back'
+  | 'projectAgent.quiet.close'
+  | 'projectAgent.quiet.missing'
+  | 'projectAgent.quiet.failed'
+  | 'projectAgent.quiet.github'
+  | 'projectAgent.quiet.created'
+  | 'projectAgent.quiet.deadline'
+  | 'projectAgent.quiet.triggerMail'
+  | 'projectAgent.quiet.triggerReport'
+  | 'projectAgent.quiet.triggerWait'
+  | 'projectAgent.quiet.triggerRoutine'
+  | 'projectAgent.quiet.triggerCoordination'
+  | 'projectAgent.quiet.triggerUser'
+  | 'projectAgent.quiet.waitType'
+  | 'projectAgent.quiet.workflow'
+  | 'projectAgent.quiet.pullRequest'
+  | 'projectAgent.quiet.timer'
+  | 'projectAgent.quiet.webhook'
+  | 'projectAgent.quiet.process'
+  | 'projectAgent.quiet.received'
+  | 'projectAgent.quiet.confirmed'
+  | 'projectAgent.quiet.pendingMail'
+  | 'projectAgent.quiet.complete'
+  | 'projectAgent.quiet.failure'
+  | 'projectAgent.quiet.pending'
+  | 'projectAgent.quiet.inProgress'
+  | 'projectAgent.quiet.waitingTask'
+  | 'projectAgent.quiet.delivered'
+  | 'projectAgent.quiet.unknown'
+  | 'projectAgent.quiet.activity'
+  | 'projectAgent.quiet.trigger'
+  | 'projectAgent.quiet.tools'
+  | 'projectAgent.quiet.task'
+  | 'projectAgent.quiet.trace'
+  | 'projectAgent.quiet.correlation'
+  | 'projectAgent.quiet.status'
+  | 'projectAgent.quiet.fired'
+  | 'projectAgent.quiet.expired'
+  | 'projectAgent.quiet.cancelled'
   | 'projectAgent.chat.empty'
   | 'projectAgent.chat.loading'
   | 'projectAgent.chat.loadFailed'
+  | 'projectAgent.handoff.mismatch'
+  | 'projectAgent.handoff.occupied'
+  | 'projectAgent.handoff.missing'
+  | 'projectAgent.handoff.landed'
+  | 'projectAgent.handoff.remoteMissing'
+  | 'projectAgent.handoff.pushFailed'
+  | 'projectAgent.handoff.unsaved'
+  | 'projectAgent.handoff.occupiedClean'
+  | 'projectAgent.handoff.merge_to_base_branch'
+  | 'projectAgent.handoff.publish_branch_for_pr'
+  | 'projectAgent.handoff.mark_already_landed'
+  | 'projectAgent.handoff.clean'
+  | 'projectAgent.handoff.publishedClean'
+  | 'projectAgent.handoff.externalClean'
+  | 'projectAgent.handoff.externalClose'
+  | 'projectAgent.handoff.published_branch'
+  | 'projectAgent.handoff.closed_external'
+  | 'projectAgent.handoff.already_landed'
+  | 'projectAgent.handoff.landedElsewhere'
+  | 'projectAgent.handoff.delivered'
+  | 'projectAgent.handoff.repairing'
+  | 'projectAgent.handoff.discarded'
+  | 'projectAgent.handoff.failure'
+  | 'projectAgent.handoff.current'
+  | 'projectAgent.handoff.different'
+  | 'projectAgent.handoff.summary'
+  | 'projectAgent.handoff.overflow'
+  | 'projectAgent.handoff.open'
+  | 'projectAgent.handoff.copy'
+  | 'projectAgent.handoff.copied'
+  | 'projectAgent.handoff.ancestor'
+  | 'projectAgent.handoff.equivalent'
+  | 'projectAgent.handoff.cleaned'
+  | 'projectAgent.handoff.retained'
+  | 'projectAgent.handoff.published'
+  | 'projectAgent.handoff.landedOn'
+  | 'projectAgent.handoff.ready'
+  | 'projectAgent.handoff.paused'
+  | 'projectAgent.handoff.conflict'
+  | 'projectAgent.handoff.target'
+  | 'projectAgent.handoff.base'
+  | 'projectAgent.handoff.unknownTarget'
+  | 'projectAgent.handoff.merge_now'
+  | 'projectAgent.handoff.defer'
+  | 'projectAgent.handoff.later'
+  | 'projectAgent.handoff.recheck_target'
+  | 'projectAgent.handoff.resolve_conflict_in_task'
+  | 'projectAgent.handoff.ask_lead_bot'
+  | 'projectAgent.handoff.leadBotDrafted'
+  | 'projectAgent.handoff.handle_manually'
+  | 'projectAgent.handoff.discard_changes'
+  | 'projectAgent.handoff.confirm'
+  | 'projectAgent.handoff.discard'
+  | 'projectAgent.handoff.view'
+  | 'projectAgent.handoff.dirty'
+  | 'projectAgent.handoff.counts'
+  | 'projectAgent.handoff.operation'
+  | 'projectAgent.handoff.both'
+  | 'projectAgent.handoff.files'
+  | 'projectAgent.handoff.filesForBranch'
+  | 'projectAgent.handoff.unknownFiles'
+  | 'projectAgent.handoff.unknownFilesForBranch'
+  | 'projectAgent.handoff.more'
+  | 'projectAgent.handoff.changed'
+  | 'projectAgent.handoff.stale'
+  | 'projectAgent.handoff.matterClosed'
+  | 'projectAgent.handoff.reconciling'
+  | 'projectAgent.handoff.running'
+  | 'projectAgent.handoff.worktreeMismatch'
+  | 'projectAgent.handoff.cleanupFailed'
+  | 'projectAgent.handoff.leaseRequired'
+  | 'projectAgent.handoff.worktree'
+  | 'projectAgent.handoff.evidence'
+  | 'projectAgent.handoff.securityCheck'
+  | 'projectAgent.handoff.failed'
+  | 'projectAgent.handoff.unknown'
+  | 'projectAgent.handoff.unavailable'
   | 'projectAgent.chat.cardsUnavailable'
   | 'projectAgent.chat.recoveryDiagnostics'
   | 'projectAgent.chat.recoveryBlocked'
@@ -407,6 +567,14 @@ export type TranslationKey =
   | 'projectAgent.delivery.otherHost'
   | 'projectAgent.delivery.model'
   | 'projectAgent.delivery.blocked'
+  | 'projectAgent.delivery.executionFailed'
+  | 'projectAgent.delivery.commitFailed'
+  | 'projectAgent.delivery.queueCorrupt'
+  | 'projectAgent.delivery.storeBusy'
+  | 'projectAgent.delivery.runtimeDisconnected'
+  | 'projectAgent.delivery.runtimeAuthRequired'
+  | 'projectAgent.delivery.runtimeUsageLimit'
+  | 'projectAgent.delivery.runtimeRateLimited'
   | 'projectAgent.delivery.configLockBusy'
   | 'projectAgent.delivery.accountDbBusy'
   | 'projectAgent.delivery.accountVersionChanged'
@@ -451,6 +619,49 @@ export type TranslationKey =
   | 'projectAgent.chat.childWorkContinues'
   | 'projectAgent.chat.recoveryAttemptFailed'
   | 'projectAgent.chat.recoveryEmptyResponse'
+  | 'projectAgent.chat.acpPermissionInterrupted'
+  | 'projectAgent.chat.acpManagedWorktreeDenied'
+  | 'projectAgent.chat.acpManagedWorktreeDetail'
+  | 'projectAgent.chat.acpReadOnlyDetail'
+  | 'projectAgent.chat.acpProtectedTargetDetail'
+  | 'projectAgent.chat.acpProtectedPayloadDetail'
+  | 'projectAgent.chat.acpProtectedCommandDetail'
+  | 'projectAgent.chat.acpRuntimePolicyDetail'
+  | 'projectAgent.chat.acpApprovalDeniedDetail'
+  | 'projectAgent.chat.acpDeniedTool'
+  | 'projectAgent.chat.acpDeniedTarget'
+  | 'projectAgent.chat.acpTargetWorkspaceFile'
+  | 'projectAgent.chat.acpTargetOutsideWorkspace'
+  | 'projectAgent.chat.acpTargetProtectedPath'
+  | 'projectAgent.chat.acpTargetManagedWorktree'
+  | 'projectAgent.chat.acpTargetGitMetadata'
+  | 'projectAgent.chat.acpTargetCredentialPayload'
+  | 'projectAgent.chat.acpTargetCommand'
+  | 'projectAgent.chat.acpTargetRuntimePolicy'
+  | 'projectAgent.chat.acpEmptyReply'
+  | 'projectAgent.chat.acpTurnIncomplete'
+  | 'projectAgent.chat.codexTurnFailed'
+  | 'projectAgent.chat.claudeTurnFailed'
+  | 'projectAgent.chat.runtimeSessionMissing'
+  | 'projectAgent.chat.runtimeAuthorityChanged'
+  | 'projectAgent.chat.runtimeAuthRequired'
+  | 'projectAgent.chat.runtimeUsageLimit'
+  | 'projectAgent.chat.runtimeRateLimited'
+  | 'projectAgent.chat.continuityUnavailable'
+  | 'projectAgent.chat.timeoutResume'
+  | 'projectAgent.chat.timeoutNew'
+  | 'projectAgent.chat.timeoutWrite'
+  | 'projectAgent.chat.timeoutResponse'
+  | 'projectAgent.chat.timeoutUnknown'
+  | 'projectAgent.chat.runtimeTurnTimeout'
+  | 'projectAgent.chat.runtimeTransportUnavailable'
+  | 'projectAgent.chat.runtimeModelUnavailable'
+  | 'projectAgent.chat.cardActionRevisionConflict'
+  | 'projectAgent.chat.cardActionApprovalStale'
+  | 'projectAgent.chat.cardActionApprovalNotLive'
+  | 'projectAgent.chat.cardActionPersistentRuleNotAllowed'
+  | 'projectAgent.chat.cardActionRetryInFlight'
+  | 'projectAgent.chat.cardActionBrowserUploadRequired'
   | 'projectAgent.chat.recoveryModelChanged'
   | 'projectAgent.chat.recoveryEnded'
   | 'projectAgent.chat.recoveryStale'
@@ -482,14 +693,47 @@ export type TranslationKey =
   | 'projectAgent.chat.disposition.queued'
   | 'projectAgent.chat.disposition.outOfScope'
   | 'projectAgent.chat.quote'
+  | 'projectAgent.chat.replyingTo'
   | 'projectAgent.chat.copyContent'
   | 'projectAgent.chat.copied'
   | 'projectAgent.chat.copyFailed'
   | 'projectAgent.chat.quoteReply'
+  | 'projectAgent.chat.replyThread.replied'
+  | 'projectAgent.chat.replyThread.countOne'
+  | 'projectAgent.chat.replyThread.countMany'
+  | 'projectAgent.chat.replyThread.previewQuote'
+  | 'projectAgent.chat.replyThread.imageFallback'
+  | 'projectAgent.chat.replyThread.attachmentFallback'
+  | 'projectAgent.chat.replyThread.view'
+  | 'projectAgent.chat.replyThread.barLabel'
+  | 'projectAgent.chat.replyThread.drawerTitle'
+  | 'projectAgent.chat.replyThread.filterLabel'
+  | 'projectAgent.chat.replyThread.filterPaired'
+  | 'projectAgent.chat.replyThread.filterUserOnly'
+  | 'projectAgent.chat.replyThread.originMeta'
+  | 'projectAgent.chat.replyThread.originLabel'
+  | 'projectAgent.chat.replyThread.jumpOrigin'
+  | 'projectAgent.chat.replyThread.expandOrigin'
+  | 'projectAgent.chat.replyThread.collapseOrigin'
+  | 'projectAgent.chat.replyThread.divider'
+  | 'projectAgent.chat.replyThread.quoteOrdinal'
+  | 'projectAgent.chat.replyThread.jump'
+  | 'projectAgent.chat.replyThread.botFollowup'
+  | 'projectAgent.chat.replyThread.loadedOnlyHint'
+  | 'projectAgent.chat.replyThread.loadOlder'
+  | 'projectAgent.chat.replyThread.empty'
+  | 'projectAgent.chat.replyThread.unavailable'
+  | 'projectAgent.chat.replyThread.placeholder'
+  | 'projectAgent.chat.replyThread.send'
+  | 'projectAgent.chat.replyThread.composerNote'
+  | 'projectAgent.chat.replyThread.sendFailed'
+  | 'projectAgent.chat.replyThread.imagesCount'
+  | 'projectAgent.chat.replyThread.attachmentsCount'
   | 'projectAgent.chat.detailsShort'
   | 'projectAgent.chat.quoteRemove'
   | 'projectAgent.chat.protocolLeakFallback'
   | 'projectAgent.chat.placeholder'
+  | 'projectAgent.chat.readOnlyHistory'
   | 'projectAgent.chat.attach'
   | 'projectAgent.chat.previewAttachment'
   | 'projectAgent.chat.removeAttachment'
@@ -511,6 +755,7 @@ export type TranslationKey =
   | 'projectAgent.trace.issues'
   | 'projectAgent.trace.issuesCount'
   | 'projectAgent.trace.steps'
+  | 'projectAgent.trace.contextUsage'
   | 'projectAgent.trace.expand'
   | 'projectAgent.trace.wide'
   | 'projectAgent.trace.wideTitle'
@@ -524,6 +769,10 @@ export type TranslationKey =
   | 'projectAgent.trace.view'
   | 'projectAgent.trace.summary'
   | 'projectAgent.trace.full'
+  | 'projectAgent.trace.partYielded'
+  | 'projectAgent.trace.partRetry'
+  | 'projectAgent.trace.partContinued'
+  | 'projectAgent.trace.loadEarlier'
   | 'projectAgent.trace.burst'
   | 'projectAgent.trace.empty'
   | 'projectAgent.trace.noSteps'
@@ -534,6 +783,7 @@ export type TranslationKey =
   | 'projectAgent.trace.unmeasured'
   | 'projectAgent.trace.insight'
   | 'projectAgent.trace.modelUnknown'
+  | 'projectAgent.trace.engineEventTiming'
   | 'projectAgent.trace.partialTiming'
   | 'projectAgent.trace.error'
   | 'projectAgent.trace.matches'
@@ -621,6 +871,7 @@ export type TranslationKey =
   | 'projectAgent.chat.work.unavailableHint'
   | 'projectAgent.chat.work.waiting'
   | 'projectAgent.chat.work.awaitingReport'
+  | 'projectAgent.chat.work.reported'
   | 'projectAgent.chat.work.awaitingReportCount'
   | 'projectAgent.chat.work.verifyingCount'
   | 'projectAgent.chat.work.verificationFailed'
@@ -628,6 +879,7 @@ export type TranslationKey =
   | 'projectAgent.chat.work.handoff'
   | 'projectAgent.chat.work.verifyingHint'
   | 'projectAgent.chat.work.open'
+  | 'projectAgent.matter.viewExecutionTrace'
   | 'projectAgent.task.cancel'
   | 'projectAgent.task.cancelling'
   | 'projectAgent.task.cancelFailed'
@@ -663,6 +915,7 @@ export type TranslationKey =
   | 'projectAgent.drawer.acceptance.confirm'
   | 'projectAgent.drawer.memory.details'
   | 'projectAgent.chat.sessionState.running'
+  | 'projectAgent.chat.sessionState.runningAwaitingOutput'
   | 'projectAgent.chat.sessionState.waiting_user'
   | 'projectAgent.chat.sessionState.waiting_agent'
   | 'projectAgent.chat.sessionState.verifying'
@@ -706,6 +959,7 @@ export type TranslationKey =
   | 'projectAgent.direct.onceOnlyReason'
   | 'projectAgent.direct.risk'
   | 'access.full_local_hint'
+  | 'access.full_local_menu_hint'
   | 'projectAgent.direct.path'
   | 'projectAgent.direct.writePreview'
   | 'projectAgent.direct.editBefore'
@@ -817,6 +1071,19 @@ export type TranslationKey =
   | 'projectAgent.chat.inputRejectedQuestionClosed'
   | 'projectAgent.chat.inputRejectedResourceFeedback'
   | 'projectAgent.chat.inputRejectedTargetUnavailable'
+  | 'projectAgent.chat.inputRejectedImageUnsupported'
+  | 'projectAgent.chat.inputRejectedAttachmentMimeUnsupported'
+  | 'projectAgent.chat.inputRejectedAttachmentTooLarge'
+  | 'projectAgent.chat.inputRejectedAttachmentUnsupported'
+  | 'projectAgent.chat.inputRejectedRuntimeUnavailable'
+  | 'projectAgent.chat.inputRejectedReadonly'
+  | 'projectAgent.chat.inputRejectedConflict'
+  | 'projectAgent.chat.inputRejectedEmpty'
+  | 'projectAgent.chat.inputRejectedTooLarge'
+  | 'projectAgent.chat.inputRejectedAttachmentInvalid'
+  | 'projectAgent.chat.inputRejectedMatterUnavailable'
+  | 'projectAgent.chat.inputRejectedBrowserSelection'
+  | 'projectAgent.chat.composerImageUnsupportedHint'
   | 'projectAgent.chat.inputDeliveryIssue'
   | 'projectAgent.chat.planDecisionRecord'
   | 'projectAgent.chat.decisionUpdating'
@@ -935,6 +1202,16 @@ export type TranslationKey =
   | 'projectAgent.drawer.frozenModel'
   | 'projectAgent.task.frozenModel'
   | 'projectAgent.task.frozenModelWithEffort'
+  | 'projectAgent.task.roleDispatchedTask'
+  | 'projectAgent.task.roleGuidance'
+  | 'projectAgent.task.roleUser'
+  | 'projectAgent.task.subagent'
+  | 'projectAgent.task.subagentWithModel'
+  | 'projectAgent.task.briefMatterSummary'
+  | 'projectAgent.task.briefSuccessCriteria'
+  | 'projectAgent.task.briefTurnBudget'
+  | 'projectAgent.task.briefExpand'
+  | 'projectAgent.task.briefCollapse'
   | 'projectAgent.drawer.conclusion'
   | 'projectAgent.drawer.evidence'
   | 'projectAgent.drawer.progress'
@@ -1276,10 +1553,6 @@ export type TranslationKey =
   | 'settings.providers'
   | 'settings.permissions'
   | 'settings.updates'
-  | 'settings.archive'
-  | 'settings.archive.saved'
-  | 'settings.archive.unscoped'
-  | 'settings.archive.description'
   | 'settings.permissions.description'
   | 'settings.permissions.guidance'
   | 'settings.permissions.personalize'
@@ -1312,20 +1585,6 @@ export type TranslationKey =
   | 'settings.diagnostics.cancelled'
   | 'settings.diagnostics.failed'
   | 'settings.general'
-  | 'settings.archived'
-  | 'settings.archived.description'
-  | 'settings.archived.loading'
-  | 'settings.archived.empty'
-  | 'settings.archived.emptyDescription'
-  | 'settings.archived.loadFailed'
-  | 'settings.archived.actionFailed'
-  | 'settings.archived.messageCount'
-  | 'settings.archived.date'
-  | 'settings.archived.restore'
-  | 'settings.archived.delete'
-  | 'settings.archived.deleteTitle'
-  | 'settings.archived.confirmDelete'
-  | 'settings.archived.working'
   | 'settings.backToChat'
   | 'settings.appearance.description'
   | 'settings.language.description'
@@ -2034,6 +2293,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}：分钟",
 
     ...remoteAccessZh,
+    ...trayZh,
     ...securityConnectivityZh,
     ...resourcesZh,
     ...workPanelZh,
@@ -2137,16 +2397,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.providers': '模型提供商',
     'settings.permissions': '授权与权限',
     'settings.updates': '更新与关于',
-    'settings.archive': '已归档与历史',
-    'settings.archive.saved': '已归档会话',
-    'settings.archive.unscoped': '历史对话（未归属）',
-    'settings.archive.description': '恢复已归档的会话，或查看未归属的历史对话并交给机器人继续。',
     'settings.permissions.description': '查看和撤销你此前授予机器人的长期授权。',
     'settings.permissions.guidance': '单个机器人的权限档位和浏览器管理位于对应机器人的「机器人设置 → 权限与授权」。全局偏好与用户记忆位于「个人 → 个性化」。',
     'settings.permissions.personalize': '前往个性化',
     'settings.runtimes.description': '查看本机执行引擎的可用状态，检测版本与连接。',
     'settings.runtimes.instances': '本机运行时实例',
-    'settings.runtimes.providersHint': 'Peer 内置引擎使用你连接的模型服务。外部 CLI 与 ACP 引擎使用各自的本机登录和配置。',
+    'settings.runtimes.providersHint': 'Peer Core 使用你连接的模型服务。外部 CLI 与 ACP 引擎使用各自的本机登录和配置。',
     'settings.runtimes.openProviders': '查看模型提供商',
     'settings.legacyRules.title': '旧版全局规则',
     'settings.legacyRules.description': '此设备上已有全局规则，仍会应用于本机项目机器人。你可以在这里编辑或清空。',
@@ -2173,20 +2429,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.diagnostics.cancelled': '已取消导出',
     'settings.diagnostics.failed': '导出失败，请重试。',
     'settings.general': '通用',
-    'settings.archived': '已归档会话',
-    'settings.archived.description': '查看和管理当前工作区中已归档的会话。',
-    'settings.archived.loading': '正在加载已归档会话…',
-    'settings.archived.empty': '暂无已归档会话',
-    'settings.archived.emptyDescription': '归档后的会话会显示在这里。',
-    'settings.archived.loadFailed': '已归档会话加载失败，请重试。',
-    'settings.archived.actionFailed': '操作失败，请重试。',
-    'settings.archived.messageCount': '{count} 条消息',
-    'settings.archived.date': '归档于 {date}',
-    'settings.archived.restore': '恢复',
-    'settings.archived.delete': '删除',
-    'settings.archived.deleteTitle': '删除已归档会话',
-    'settings.archived.confirmDelete': '确定要永久删除“{title}”吗？此操作无法撤销。',
-    'settings.archived.working': '处理中…',
     'settings.backToChat': '返回对话',
     'settings.appearance.description': '选择界面的浅色、深色模式或跟随系统偏好。',
     'settings.language.description': '菜单、按钮和设置使用的语言。',
@@ -2253,8 +2495,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.usage.breakdown.currentRate': '当前单价 ${rate} / 1M tokens',
     'settings.usage.breakdown.averageRate': '平均每百万 tokens · {rate}',
     'settings.usage.col.role': '角色',
-    'modelRouting.nav': '模型分工',
-    'modelRouting.title': '模型分工',
+    'modelRouting.nav': '引擎与模型分工',
+    'modelRouting.title': '引擎与模型分工',
     'modelRouting.description': '为不同工作选择档位或具体模型。普通对话仍使用会话里选中的模型。',
     'modelRouting.singleModel': '只有一个模型时，各角色使用同一模型，仍可分别设置思考强度。',
     'modelRouting.noModel': '没有可用的模型',
@@ -2460,6 +2702,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.assistant': '机器人',
     'projectAgent.history.attachmentOnly': '附件消息',
     'projectAgent.history.continueFailed': '暂时无法继续这段对话，请重试。',
+    'projectAgent.history.continueTargetUnavailable': '目标机器人或历史会话已不存在，无法继续这段对话。',
+    'projectAgent.history.continueHostOffline': '当前窗口未持有该机器人的执行权，请先接管后再继续。',
+    'projectAgent.history.continueBusy': '机器人正在处理当前回复，请稍后再继续这段历史对话。',
+    'projectAgent.history.continueReadonly': '当前目标会话已为只读状态，请先切换到可写会话后再试。',
     'projectAgent.history.submitting': '正在提交…',
     'projectAgent.onboarding.connectTitle': '先接入模型',
     'projectAgent.onboarding.connectBody': '接入之后才能新建机器人。',
@@ -2531,9 +2777,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.missingPriceNote': '{count} 条用量暂无价格',
     'projectAgent.usageQuota.inspectDay': '悬停或用方向键查看每日明细',
     'projectAgent.usageQuota.engines': '运行引擎',
-    'projectAgent.usageQuota.peer': 'Peer 内置引擎',
+    'projectAgent.usageQuota.peer': 'Peer Core',
     'projectAgent.usageQuota.vendor': 'API 余额服务商',
-    'projectAgent.usageQuota.peerTitle': 'Peer 内置引擎 · 渠道预算与余额',
+    'projectAgent.usageQuota.peerTitle': 'Peer Core · 渠道预算与余额',
     'projectAgent.usageQuota.cliTitle': '{name} · 官方订阅窗口与活动',
     'projectAgent.usageQuota.vendorTitle': 'API 渠道 · 余额与预算',
     'projectAgent.usageQuota.logsOff': '本机统计未启用',
@@ -2561,6 +2807,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.status.ok': '已读取',
     'projectAgent.usageQuota.status.unsupported': '无官方额度接口',
     'projectAgent.usageQuota.status.auth_expired': '凭据已失效，请检查渠道连接',
+    'projectAgent.usageQuota.status.oauth_refresh_pending': '授权刷新未完成，请重新登录',
     'projectAgent.usageQuota.status.timeout': '服务商响应超时',
     'projectAgent.usageQuota.status.lock_busy': '渠道资料正在更新',
     'projectAgent.usageQuota.status.network_error': '暂时无法读取官方额度',
@@ -2573,7 +2820,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.window': '订阅窗口',
     'projectAgent.usageQuota.weekly': '每周窗口',
     'projectAgent.usageQuota.fiveHours': '5h 窗口',
-    'projectAgent.usageQuota.session': 'Session',
+    'projectAgent.usageQuota.session': '会话窗口',
     'projectAgent.usageQuota.steady': '节奏平稳',
     'projectAgent.usageQuota.available': '额度充足',
     'projectAgent.usageQuota.fast': '消耗较快',
@@ -2593,12 +2840,165 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.unknownPrice': '未定价',
     'projectAgent.usageQuota.dayTotal': '当日合计',
     'projectAgent.usageQuota.localOnly': '用量统计仅本机留存',
+    'projectAgent.usageQuota.channelOverview': '渠道额度总览',
+    'projectAgent.usageQuota.channelHint': '一渠道一卡 · {count} 个活跃渠道{engines}· 短板优先排序',
+    'projectAgent.usageQuota.channelSection': '渠道与引擎',
+    'projectAgent.usageQuota.backOverview': '返回总览',
+    'projectAgent.usageQuota.effectiveAvailability': '综合可用',
+    'projectAgent.usageQuota.availableBalance': '可用余额',
+    'projectAgent.usageQuota.remainingBudget': '剩余预算',
+    'projectAgent.usageQuota.summaryLimited': '受限于 {label} · {reset}',
+    'projectAgent.usageQuota.summaryExhausted': '受限于 {label} · 额度已耗尽',
+    'projectAgent.usageQuota.summaryTight': '{label}偏紧 · 剩余 {percent}%',
+    'projectAgent.usageQuota.summaryHealthyWindows': '额度充足 · {count} 个窗口均健康',
+    'projectAgent.usageQuota.summaryFullWindows': '额度充足 · {count} 个周期窗口满额',
+    'projectAgent.usageQuota.summaryHealthyPools': '额度充足 · {count} 个子池均健康',
+    'projectAgent.usageQuota.summaryBalance': '余额充足 · 剩余 {amount}',
+    'projectAgent.usageQuota.summaryBudgetHealthy': '额度充足 · 月度预算健康',
+    'projectAgent.usageQuota.moreWindows': '+{count} 更多窗口',
+    'projectAgent.usageQuota.noChannelLedger': '该渠道暂无独立费用流水',
+    'projectAgent.usageQuota.noChannelLedgerHint': '费用与 Token 趋势仍可在左侧「总览」按执行引擎查看。',
+    'projectAgent.usageQuota.offlineHint': '当前未能读取该渠道实时配额，请确认网络或本机登录状态后重试。',
+    'projectAgent.usageQuota.checkAgain': '重新检测',
+    'projectAgent.usageQuota.checkingAgain': '正在检测…',
+    'projectAgent.usageQuota.localEngines': '本机引擎',
+    'projectAgent.usageQuota.drillHint': '单渠道明细 · 全部时间窗与子池统一计量',
+    'projectAgent.usageQuota.loadingQuotas': '正在读取配额…',
+    'projectAgent.usageQuota.emptyQuotas': '暂无渠道配额',
+    'projectAgent.usageQuota.balanceMark': '余额',
+    'projectAgent.usageQuota.budgetMark': '本月',
+    'projectAgent.usageQuota.dailyWindow': '每日窗口',
     'projectAgent.list.columnResize': '调整列表宽度',
     'projectAgent.list.backToBots': '返回机器人',
     'projectAgent.list.close': '关闭',
+    'projectAgent.quiet.handled': '已静默处理',
+    'projectAgent.quiet.worked': '工作了 {time}',
+    'projectAgent.quiet.commands': '已运行 {count} 条命令',
+    'projectAgent.quiet.checks': '已完成 {count} 项检查',
+    'projectAgent.quiet.updates': '{count} 条更新',
+    'projectAgent.quiet.middle': '展开中间 {count} 条记录',
+    'projectAgent.quiet.waitFailed': '守望失败',
+    'projectAgent.quiet.waiting': '等待中',
+    'projectAgent.quiet.until': '截至 {time}',
+    'projectAgent.quiet.back': '返回工作现场',
+    'projectAgent.quiet.close': '关闭',
+    'projectAgent.quiet.missing': '该记录不存在或已归档',
+    'projectAgent.quiet.failed': '读取失败',
+    'projectAgent.quiet.github': '在 GitHub 查看',
+    'projectAgent.quiet.created': '创建于',
+    'projectAgent.quiet.deadline': '截止时间',
+    'projectAgent.quiet.triggerMail': '跨 Bot 协同来信',
+    'projectAgent.quiet.triggerReport': '协作助手回执',
+    'projectAgent.quiet.triggerWait': '外部守望触发',
+    'projectAgent.quiet.triggerRoutine': '定时例行任务',
+    'projectAgent.quiet.triggerCoordination': '后台协调唤醒',
+    'projectAgent.quiet.triggerUser': '用户对话',
+    'projectAgent.quiet.waitType': '守望类型',
+    'projectAgent.quiet.workflow': 'GitHub Actions 工作流',
+    'projectAgent.quiet.pullRequest': 'GitHub Pull Request',
+    'projectAgent.quiet.timer': '一次性定时提醒',
+    'projectAgent.quiet.webhook': 'Webhook 事件',
+    'projectAgent.quiet.process': '进程退出监听',
+    'projectAgent.quiet.received': '已送达',
+    'projectAgent.quiet.confirmed': '已确认',
+    'projectAgent.quiet.pendingMail': '待投递',
+    'projectAgent.quiet.complete': '已完成',
+    'projectAgent.quiet.failure': '失败',
+    'projectAgent.quiet.pending': '待处理',
+    'projectAgent.quiet.inProgress': '进行中',
+    'projectAgent.quiet.waitingTask': '等待中',
+    'projectAgent.quiet.delivered': '已交付',
+    'projectAgent.quiet.unknown': '暂无信息',
+    'projectAgent.quiet.activity': '执行情况',
+    'projectAgent.quiet.trigger': '触发来源',
+    'projectAgent.quiet.tools': '工具调用 {count} 次',
+    'projectAgent.quiet.task': '打开任务',
+    'projectAgent.quiet.trace': '追踪引用',
+    'projectAgent.quiet.correlation': '关联号',
+    'projectAgent.quiet.status': '状态',
+    'projectAgent.quiet.fired': '已触发',
+    'projectAgent.quiet.expired': '已过期',
+    'projectAgent.quiet.cancelled': '已取消',
     'projectAgent.chat.empty': '还没有对话。说一句，机器人会接着做。',
     'projectAgent.chat.loading': '正在读取对话',
     'projectAgent.chat.loadFailed': '对话没有加载出来',
+    'projectAgent.handoff.mismatch': '主目录分支与任务基线不一致。可单独合回基线或推送任务分支提 PR。',
+    'projectAgent.handoff.occupied': '另一工作树上的基线分支有未提交改动。请先处理改动或推送任务分支提 PR。',
+    'projectAgent.handoff.missing': '未找到可合回的基线分支，请核对基线或推送任务分支。',
+    'projectAgent.handoff.landed': '检测到改动已合入，可结清卡片并选择是否清理任务工作树。',
+    'projectAgent.handoff.remoteMissing': '未找到可用的 origin 远端，请检查远端配置。',
+    'projectAgent.handoff.pushFailed': '推送失败，请检查网络、远端权限和分支状态后重试。',
+    'projectAgent.handoff.unsaved': '任务工作树有未提交改动，已保留全部文件。可选择仅结清卡片。',
+    'projectAgent.handoff.occupiedClean': '基线分支或工作树正被占用，请稍后重新检查。',
+    'projectAgent.handoff.merge_to_base_branch': '合回 {branch}',
+    'projectAgent.handoff.publish_branch_for_pr': '推送分支提 PR',
+    'projectAgent.handoff.mark_already_landed': '仅结清卡片',
+    'projectAgent.handoff.clean': '结清并清理工作树',
+    'projectAgent.handoff.publishedClean': '清理工作树并结清',
+    'projectAgent.handoff.externalClean': '已另行合入 · 结清并清理工作树',
+    'projectAgent.handoff.externalClose': '已另行合入 · 仅结清卡片',
+    'projectAgent.handoff.published_branch': '已推送分支',
+    'projectAgent.handoff.closed_external': '已另行合入并结清',
+    'projectAgent.handoff.already_landed': '改动已合入基线',
+    'projectAgent.handoff.landedElsewhere': '改动已另行合入',
+    'projectAgent.handoff.delivered': '已合回',
+    'projectAgent.handoff.repairing': '修复中',
+    'projectAgent.handoff.discarded': '已放弃',
+    'projectAgent.handoff.failure': '交付失败',
+    'projectAgent.handoff.current': '主目录当前',
+    'projectAgent.handoff.different': '与基线不一致',
+    'projectAgent.handoff.summary': '{modified} 处修改、{untracked} 个未跟踪文件',
+    'projectAgent.handoff.overflow': '更多操作',
+    'projectAgent.handoff.open': '打开提 PR 链接',
+    'projectAgent.handoff.copy': '复制分支名',
+    'projectAgent.handoff.copied': '已复制分支名',
+    'projectAgent.handoff.ancestor': '包含原提交',
+    'projectAgent.handoff.equivalent': '补丁等价',
+    'projectAgent.handoff.cleaned': '工作树已清理',
+    'projectAgent.handoff.retained': '工作树已保留',
+    'projectAgent.handoff.published': '已推送分支',
+    'projectAgent.handoff.landedOn': '合入分支',
+    'projectAgent.handoff.ready': '待合回改动',
+    'projectAgent.handoff.paused': '合回已暂停',
+    'projectAgent.handoff.conflict': '存在合并冲突',
+    'projectAgent.handoff.target': '目标分支',
+    'projectAgent.handoff.base': '任务基线',
+    'projectAgent.handoff.unknownTarget': '未确认目标分支',
+    'projectAgent.handoff.merge_now': '合回改动',
+    'projectAgent.handoff.defer': '暂不合回',
+    'projectAgent.handoff.later': '稍后处理',
+    'projectAgent.handoff.recheck_target': '重新检查',
+    'projectAgent.handoff.resolve_conflict_in_task': '让任务解决冲突',
+    'projectAgent.handoff.ask_lead_bot': '让主 Bot 解冲突并合回',
+    'projectAgent.handoff.leadBotDrafted': '已将解冲突合回请求填入下方输入框，可直接发送给主 Bot。',
+    'projectAgent.handoff.handle_manually': '我自己处理',
+    'projectAgent.handoff.discard_changes': '放弃这次改动',
+    'projectAgent.handoff.confirm': '确认放弃未合回改动？',
+    'projectAgent.handoff.discard': '确认放弃',
+    'projectAgent.handoff.view': '查看任务',
+    'projectAgent.handoff.dirty': '目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
+    'projectAgent.handoff.counts': '目标工作区有未提交改动（{modified} 处修改、{untracked} 个未跟踪文件），尚未开始合并。',
+    'projectAgent.handoff.operation': '目标工作区有未完成的 Git 操作（{operation}），尚未开始合并。',
+    'projectAgent.handoff.both': '目标工作区有 {modified} 处修改、{untracked} 个未跟踪文件和未完成的 Git 操作（{operation}），尚未开始合并。',
+    'projectAgent.handoff.files': '以下文件存在合并冲突，目标工作区已恢复。',
+    'projectAgent.handoff.filesForBranch': '合入 {branch} 时以下文件存在合并冲突，目标工作区已恢复：',
+    'projectAgent.handoff.unknownFiles': '目标工作区已恢复，暂时无法获取冲突文件列表。',
+    'projectAgent.handoff.unknownFilesForBranch': '合入 {branch} 时存在合并冲突，目标工作区已恢复，暂时无法获取冲突文件列表。',
+    'projectAgent.handoff.more': '+{count} 个文件',
+    'projectAgent.handoff.changed': '目标或基线分支已有新提交，已为你刷新最新状态，请再试一次。',
+    'projectAgent.handoff.stale': '任务合回状态已更新，已为你刷新最新操作。',
+    'projectAgent.handoff.matterClosed': '该任务书已交付收口，请交由主 Bot 协助解冲突并合回。',
+    'projectAgent.handoff.reconciling': '上一笔合回操作正在核对结果，请稍候重新检查。',
+    'projectAgent.handoff.running': '任务仍在收尾中，请稍候再试。',
+    'projectAgent.handoff.worktreeMismatch': '任务工作树或分支状态已变化，已保护现场未执行合并；请查看任务详情核对。',
+    'projectAgent.handoff.cleanupFailed': '任务工作树清理未完成，文件已保留；请检查工作树状态后重试。',
+    'projectAgent.handoff.leaseRequired': '当前窗口暂未持有该项目执行权，请刷新或接管后再试。',
+    'projectAgent.handoff.worktree': '任务工作树有未提交改动或未完成的 Git 操作。',
+    'projectAgent.handoff.evidence': '缺少候选提交的核验证据，暂时无法合回。',
+    'projectAgent.handoff.securityCheck': '合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容。',
+    'projectAgent.handoff.failed': 'Git 合并失败，请核对目标分支和任务状态。',
+    'projectAgent.handoff.unknown': '暂时无法合回，请查看任务详情。',
+    'projectAgent.handoff.unavailable': '卡片状态已变化或操作不可用，请刷新后重试。',
     'projectAgent.chat.cardsUnavailable': '任务状态暂不可用，已有对话仍可阅读。',
     'projectAgent.chat.recoveryDiagnostics': '诊断详情',
     'projectAgent.chat.recoveryBlocked': '机器人恢复受阻，暂未开始回复；已接收的消息会保留。',
@@ -2669,7 +3069,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.terminal': '当前由终端持有执行权，新消息正等待处理。',
     'projectAgent.delivery.otherHost': '另一端正在处理这个机器人的任务，新消息已排队。',
     'projectAgent.delivery.model': '当前模型不可用，新消息已安全保存等待恢复。',
-    'projectAgent.delivery.blocked': '消息暂时无法送达（{code}）。已经收到的消息仍会保留。',
+    'projectAgent.delivery.blocked': '消息暂时无法送达，已经收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.executionFailed': '上一条消息执行时遇到问题，已收到的消息仍会保留，可点击重试继续。',
+    'projectAgent.delivery.commitFailed': '消息写入会话记录时受阻，已收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.queueCorrupt': '本地消息队列需要修复，已收到的消息仍会保留，可尝试重试或导出诊断。',
+    'projectAgent.delivery.storeBusy': '本机存储暂被占用，已收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.runtimeDisconnected': '与本机引擎的连接已中断，已收到的消息仍会保留，请检查引擎状态后重试。',
+    'projectAgent.delivery.runtimeAuthRequired': '当前引擎或模型尚未完成登录认证，已收到的消息仍会保留，请检查登录后重试。',
+    'projectAgent.delivery.runtimeUsageLimit': '当前引擎或模型额度已用尽，已收到的消息仍会保留，请检查额度或切换引擎后重试。',
+    'projectAgent.delivery.runtimeRateLimited': '当前引擎或模型触发了频率限制，已收到的消息仍会保留，请稍后重试。',
     'projectAgent.delivery.configLockBusy': '本机模型配置暂被占用。消息已保存，尚未发给模型。请稍后重试。若持续占用，请重启应用。',
     'projectAgent.delivery.accountDbBusy': '本机账户数据库暂被占用。消息已保存，尚未发给模型。请稍后重试。',
     'projectAgent.delivery.accountVersionChanged': '本机模型账户配置已变更。消息已保存，尚未发给模型。请核对当前账户后重试。',
@@ -2715,6 +3123,49 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryHistory': '先前的中断',
     'projectAgent.chat.recoveryAttemptFailed': '本次继续未完成，具体原因见最新进展。',
     'projectAgent.chat.recoveryEmptyResponse': '模型未返回可用内容，已有进展已保留。你可以继续尝试。',
+    'projectAgent.chat.acpPermissionInterrupted': '工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。',
+    'projectAgent.chat.acpManagedWorktreeDenied': '受管工作树的直接写入已被阻止。',
+    'projectAgent.chat.acpManagedWorktreeDetail': '本轮已中断，已完成的步骤已保留。请通过任务书与其执行者继续协作。',
+    'projectAgent.chat.acpReadOnlyDetail': '当前权限只允许读取。请改用只读操作，或核对该机器人的权限设置后再继续。',
+    'projectAgent.chat.acpProtectedTargetDetail': '目标路径属于受保护的位置，调用已被阻止。',
+    'projectAgent.chat.acpProtectedPayloadDetail': '写入内容或工具参数疑似包含高置信凭据。',
+    'projectAgent.chat.acpProtectedCommandDetail': '命令触发了安全策略拦截。',
+    'projectAgent.chat.acpRuntimePolicyDetail': '当前运行时策略禁止此调用。',
+    'projectAgent.chat.acpApprovalDeniedDetail': '此工具调用未获批准。',
+    'projectAgent.chat.acpDeniedTool': '受阻工具为 {tool}。',
+    'projectAgent.chat.acpDeniedTarget': '目标为 {target}。',
+    'projectAgent.chat.acpTargetWorkspaceFile': '工作区文件',
+    'projectAgent.chat.acpTargetOutsideWorkspace': '工作区外路径',
+    'projectAgent.chat.acpTargetProtectedPath': '受保护路径',
+    'projectAgent.chat.acpTargetManagedWorktree': '托管工作树',
+    'projectAgent.chat.acpTargetGitMetadata': 'Git 元数据',
+    'projectAgent.chat.acpTargetCredentialPayload': '凭据内容',
+    'projectAgent.chat.acpTargetCommand': '命令',
+    'projectAgent.chat.acpTargetRuntimePolicy': '运行时策略',
+    'projectAgent.chat.acpEmptyReply': '模型本轮未返回正文。已有进展已保留，可以继续尝试。',
+    'projectAgent.chat.acpTurnIncomplete': '外部引擎未能完整结束本轮回复，已有进展已保留，你可以继续尝试。',
+    'projectAgent.chat.codexTurnFailed': '外部引擎本轮执行未能完成，已有进展已保留，请检查本机引擎状态或继续重试。',
+    'projectAgent.chat.claudeTurnFailed': '外部引擎本轮执行未能完成，已有进展已保留，请检查本机引擎登录与状态后重试。',
+    'projectAgent.chat.runtimeSessionMissing': '外部引擎的原生会话已失效，可重新尝试或发送消息以建立新会话继续。',
+    'projectAgent.chat.runtimeAuthorityChanged': '本机引擎执行权限或会话归属已变更，已有进展已保留，请重新尝试。',
+    'projectAgent.chat.runtimeAuthRequired': '外部引擎尚未完成登录或凭据已失效，请重新登录并检查引擎凭据后再试。',
+    'projectAgent.chat.runtimeUsageLimit': '当前引擎的订阅额度或配额已用尽，请检查账户额度或切换引擎后继续。',
+    'projectAgent.chat.runtimeRateLimited': '当前引擎触发了频率限制，已有进展已保留，请稍后继续尝试。',
+    'projectAgent.chat.continuityUnavailable': '引擎已新建会话，未能带入上一段对话的上下文。',
+    'projectAgent.chat.timeoutResume': '外部执行引擎恢复会话超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutNew': '外部执行引擎创建会话超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutWrite': '外部执行引擎写入请求超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutResponse': '外部执行引擎响应超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutUnknown': '外部执行引擎响应超时（阶段未知）',
+    'projectAgent.chat.runtimeTurnTimeout': '外部引擎执行超时，已有进展已保留，你可以继续尝试。',
+    'projectAgent.chat.runtimeTransportUnavailable': '与本机引擎的连接已中断，已有进展已保留，请检查引擎状态后重试。',
+    'projectAgent.chat.runtimeModelUnavailable': '所选引擎或模型当前不可用，你可以在下方切换引擎或模型后继续。',
+    'projectAgent.chat.cardActionRevisionConflict': '状态已更新，请刷新后重试。',
+    'projectAgent.chat.cardActionApprovalStale': '该审批请求已更新，请以最新状态为准。',
+    'projectAgent.chat.cardActionApprovalNotLive': '该审批请求已结束或失效，无需再操作。',
+    'projectAgent.chat.cardActionPersistentRuleNotAllowed': '该操作不支持保存为长期规则，仅可单次或本任务放行。',
+    'projectAgent.chat.cardActionRetryInFlight': '正在重试中，请稍候完成。',
+    'projectAgent.chat.cardActionBrowserUploadRequired': '请先选择要上传的文件，再确认放行。',
     'projectAgent.chat.recoveryModelChanged': '当前模型或连接配置已变化，无法直接续接这次回复。已有进展已保留。',
     'projectAgent.chat.recoveryStale': '这条回复的状态已更新，请查看最新进展。',
     'projectAgent.chat.recoveryMissingCheckpoint': '已有进展缺少完整的恢复记录，需要先核对，无法直接重复执行。',
@@ -2745,14 +3196,47 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': '已排队',
     'projectAgent.chat.disposition.outOfScope': '这句话针对的是『{title}』，没有影响其他任务',
     'projectAgent.chat.quote': '引用',
+    'projectAgent.chat.replyingTo': '正在回复',
     'projectAgent.chat.copyContent': '复制内容',
     'projectAgent.chat.copied': '已复制',
     'projectAgent.chat.copyFailed': '复制失败',
     'projectAgent.chat.quoteReply': '引用回复',
+    'projectAgent.chat.replyThread.replied': '已回复',
+    'projectAgent.chat.replyThread.countOne': '{count} 条回复',
+    'projectAgent.chat.replyThread.countMany': '{count} 条回复',
+    'projectAgent.chat.replyThread.previewQuote': '“{text}”',
+    'projectAgent.chat.replyThread.imageFallback': '[图片]',
+    'projectAgent.chat.replyThread.attachmentFallback': '[附件]',
+    'projectAgent.chat.replyThread.view': '查看',
+    'projectAgent.chat.replyThread.barLabel': '已回复，共 {count} 条回复，查看回复列表',
+    'projectAgent.chat.replyThread.drawerTitle': '回复列表',
+    'projectAgent.chat.replyThread.filterLabel': '显示范围',
+    'projectAgent.chat.replyThread.filterPaired': '含 Bot 回应',
+    'projectAgent.chat.replyThread.filterUserOnly': '仅我的引用',
+    'projectAgent.chat.replyThread.originMeta': '原消息 · {time}',
+    'projectAgent.chat.replyThread.originLabel': '原消息',
+    'projectAgent.chat.replyThread.jumpOrigin': '定位原文',
+    'projectAgent.chat.replyThread.expandOrigin': '展开全文',
+    'projectAgent.chat.replyThread.collapseOrigin': '收起原文',
+    'projectAgent.chat.replyThread.divider': '全部引用回复（按时间）',
+    'projectAgent.chat.replyThread.quoteOrdinal': '第 {index} 条引用',
+    'projectAgent.chat.replyThread.jump': '定位',
+    'projectAgent.chat.replyThread.botFollowup': '{name} 回应',
+    'projectAgent.chat.replyThread.loadedOnlyHint': '仅统计已加载的历史消息',
+    'projectAgent.chat.replyThread.loadOlder': '加载更早消息',
+    'projectAgent.chat.replyThread.empty': '暂无针对此消息的引用回复，可在下方直接发一条。',
+    'projectAgent.chat.replyThread.unavailable': '未找到原消息，可能已被移出当前会话窗口。',
+    'projectAgent.chat.replyThread.placeholder': '针对这条消息继续引用回复…',
+    'projectAgent.chat.replyThread.send': '发送引用回复',
+    'projectAgent.chat.replyThread.composerNote': '发送后将作为引用回复同步写入主会话，并自动更新计数',
+    'projectAgent.chat.replyThread.sendFailed': '发送失败，请重试',
+    'projectAgent.chat.replyThread.imagesCount': '{count} 张图片',
+    'projectAgent.chat.replyThread.attachmentsCount': '{count} 个附件',
     'projectAgent.chat.detailsShort': '详情',
     'projectAgent.chat.quoteRemove': '取消引用',
     'projectAgent.chat.protocolLeakFallback': '该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。',
     'projectAgent.chat.placeholder': '给 {name} 发消息',
+    'projectAgent.chat.readOnlyHistory': '此对话已保留为只读历史，可从上方打开承接对话或从右下角新开对话',
     'projectAgent.chat.attach': '添加文件或图片',
     'projectAgent.chat.previewAttachment': '预览图片',
     'projectAgent.chat.removeAttachment': '移除附件',
@@ -2774,6 +3258,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.issues': '有异常',
     'projectAgent.trace.issuesCount': '{count} 处异常',
     'projectAgent.trace.steps': '{count} 步',
+    'projectAgent.trace.contextUsage': '上下文 {usage}',
     'projectAgent.trace.expand': '宽画布展开',
     'projectAgent.trace.wide': '宽画布',
     'projectAgent.trace.wideTitle': '查看完整回复过程',
@@ -2786,7 +3271,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.search': '搜索命令、文件、报错码…',
     'projectAgent.trace.view': '过程视图',
     'projectAgent.trace.summary': '概要折叠',
-    'projectAgent.trace.full': '全部事件（DSH）',
+    'projectAgent.trace.full': '全部事件',
+    'projectAgent.trace.partYielded': '自动续跑 · 第 {n} 段',
+    'projectAgent.trace.partRetry': '重试续接 · 第 {n} 段',
+    'projectAgent.trace.partContinued': '续接过程 · 第 {n} 段',
+    'projectAgent.trace.loadEarlier': '加载更早的续跑过程',
     'projectAgent.trace.burst': '已查看 {count} 处文件或代码定义，未作修改',
     'projectAgent.trace.empty': '没有匹配的步骤',
     'projectAgent.trace.noSteps': '没有可展示的工具步骤',
@@ -2797,6 +3286,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.unmeasured': '无记录',
     'projectAgent.trace.insight': '{percent}% 耗时在模型请求（{model}）',
     'projectAgent.trace.modelUnknown': '这次回复没有模型分段计时。',
+    'projectAgent.trace.engineEventTiming': '模型分段按引擎事件与工具间隙推导',
     'projectAgent.trace.partialTiming': '仅显示已有耗时记录。',
     'projectAgent.trace.error': '报错',
     'projectAgent.trace.matches': '{count} 处命中',
@@ -2884,13 +3374,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.unavailableHint': '暂时无法获取最新任务状态，请打开任务查看。',
     'projectAgent.chat.work.waiting': '等待跟进',
     'projectAgent.chat.work.awaitingReport': '等待主机器人汇报结果',
+    'projectAgent.chat.work.reported': '已汇报，待确认',
     'projectAgent.chat.work.awaitingReportCount': '待汇报 {count}',
     'projectAgent.chat.work.verifyingCount': '正在核对 {count} 项结果',
-    'projectAgent.chat.work.verificationFailed': '结果未通过检查',
+    'projectAgent.chat.work.verificationFailed': '核对未通过',
     'projectAgent.chat.work.resultReady': '结果待确认',
     'projectAgent.chat.work.handoff': '由 {name} 在主对话中跟进，需要你决定时会说明。',
     'projectAgent.chat.work.verifyingHint': '正在核对执行结果，结束后会在对话中告诉你。',
     'projectAgent.chat.work.open': '查看任务详情',
+    'projectAgent.matter.viewExecutionTrace': '查看执行轨迹',
     'projectAgent.task.cancel': '取消任务',
     'projectAgent.task.cancelling': '正在取消…',
     'projectAgent.task.cancelFailed': '取消未完成，请重试。已有结果会保留。',
@@ -2926,6 +3418,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.acceptance.confirm': '由你确认',
     'projectAgent.drawer.memory.details': '记忆详情',
     'projectAgent.chat.sessionState.running': '正在运行中',
+    'projectAgent.chat.sessionState.runningAwaitingOutput': '仍在执行，暂无新输出',
     'projectAgent.chat.sessionState.waiting_user': '需要你处理',
     'projectAgent.chat.sessionState.waiting_agent': '由主机器人跟进',
     'projectAgent.chat.sessionState.verifying': '正在核对结果',
@@ -2969,6 +3462,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.onceOnlyReason': '这次允许只对当前操作有效。',
     'projectAgent.direct.risk': '风险 {value}',
     'access.full_local_hint': '自动允许符合规则的本机操作，包括工作目录内的命令。超出范围或具有破坏性的命令仍会被拒绝。执行前检查、重新签署后的复核和后台操作的特殊规则仍然有效。目录内命令没有操作系统级的文件隔离保护。',
+    'access.full_local_menu_hint': '自动允许合规本机及目录内命令（无系统级隔离，越界仍拦截）',
     'projectAgent.direct.path': '目标路径：{value}',
     'projectAgent.direct.writePreview': '写入预览：{value}',
     'projectAgent.direct.editBefore': '原片段：{value}',
@@ -2985,9 +3479,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} {count} 项',
     'projectAgent.direct.duration': '{seconds} 秒',
     'projectAgent.direct.succeeded': '已完成',
-    'projectAgent.direct.legacyClaimBlocked': '此前任务的停止尚未得到确认，工具调用被工作区保护拦截。',
+    'projectAgent.direct.legacyClaimBlocked': '此前任务的停止尚未得到确认，工具调用被工作区保护拦截。宿主会尝试自行收口已死占用；此按钮仅作诊断兜底。',
     'projectAgent.direct.legacyClaimReview': '核查工作区保护',
-    'projectAgent.direct.legacyClaimRequested': '请在授权卡上核对并确认。若还有其他旧任务占用，可再次发起核查。',
+    'projectAgent.direct.legacyClaimRequested': '已提交宿主核查。若仍有无法证明死亡的占用，请在授权卡上确认；已死占用由宿主直接释放。',
     'projectAgent.direct.legacyClaimReleased': '这条保护已解除，可以重试原操作。',
     'projectAgent.direct.legacyClaimUnavailable': '当前宿主无法安全解除这条保护。请在原任务所属的工作区核查执行状态。',
     'projectAgent.direct.failed': '失败',
@@ -3080,6 +3574,19 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedQuestionClosed': '原问题已关闭，未发送。',
     'projectAgent.chat.inputRejectedResourceFeedback': '引用的资源已失效，未发送。',
     'projectAgent.chat.inputRejectedTargetUnavailable': '目标会话不可用，未发送。',
+    'projectAgent.chat.inputRejectedImageUnsupported': '当前引擎不支持图片附件，可切换至支持图片的引擎或移除图片后重发。',
+    'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': '当前引擎仅支持 PNG / JPG / WebP / GIF 图片，请转换格式或切换至 Peer Core 后重发。',
+    'projectAgent.chat.inputRejectedAttachmentTooLarge': '图片体积或数量超出当前引擎限制，请压缩图片或减少张数后重发。',
+    'projectAgent.chat.inputRejectedAttachmentUnsupported': '当前引擎暂不支持此类附件，请移除后重发或切换至 Peer Core。',
+    'projectAgent.chat.inputRejectedRuntimeUnavailable': '当前所选引擎或模型暂不可用，请切换引擎或检查设置后重发。',
+    'projectAgent.chat.inputRejectedReadonly': '当前会话已变为只读或已交接，无法继续发送，请在新会话中继续。',
+    'projectAgent.chat.inputRejectedConflict': '当前会话的线程或引擎状态已变化，消息未发送，请重新发送。',
+    'projectAgent.chat.inputRejectedEmpty': '消息内容为空，未发送。',
+    'projectAgent.chat.inputRejectedTooLarge': '消息内容超出长度限制，请精简后再发送。',
+    'projectAgent.chat.inputRejectedAttachmentInvalid': '附件数量超出限制或格式无效，请检查附件后重发。',
+    'projectAgent.chat.inputRejectedMatterUnavailable': '该任务书或对应运行实例当前不可用，消息未发送。',
+    'projectAgent.chat.inputRejectedBrowserSelection': '关联的浏览器页面或选区已失效，请重新选择后再发送。',
+    'projectAgent.chat.composerImageUnsupportedHint': '当前引擎不支持图片附件，可在底部切换至支持图片的引擎，或移除图片后再发送。',
     'projectAgent.chat.inputDeliveryIssue': '输入已收到，后续交接未完成。请回原任务处理。',
     'projectAgent.chat.planDecisionRecord': '计划决定记录',
     'projectAgent.chat.decisionUpdating': '决定已提交，正在读取当前状态…',
@@ -3109,7 +3616,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.removeHint': "从工作空间移除此机器人",
     'projectAgent.drawer.settings.confirmRemove': "确认删除",
     'projectAgent.drawer.settings.cancelDelete': "取消",
-    'projectAgent.drawer.settings.builtinsPermissions': "由权限与授权控制",
+    'projectAgent.drawer.settings.builtinsPermissions': "权限与授权",
     'projectAgent.capabilities.connected': "已连接",
     'projectAgent.drawer.tab.overview': '概况',
     'projectAgent.drawer.tab.tasks': '任务',
@@ -3198,6 +3705,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.frozenModel': '执行模型',
     'projectAgent.task.frozenModel': '这项子任务已固定使用 {name}',
     'projectAgent.task.frozenModelWithEffort': '这项子任务已固定使用 {name}（思考强度：{effort}）',
+    'projectAgent.task.roleDispatchedTask': '{name} · 派发任务',
+    'projectAgent.task.roleGuidance': '{name} · 补充指引',
+    'projectAgent.task.roleUser': '你',
+    'projectAgent.task.subagent': '子 Agent',
+    'projectAgent.task.subagentWithModel': '子 Agent · {model}',
+    'projectAgent.task.briefMatterSummary': '按当前事项规格执行并交付结果',
+    'projectAgent.task.briefSuccessCriteria': '验收标准',
+    'projectAgent.task.briefTurnBudget': '轮次预算：{count} 轮',
+    'projectAgent.task.briefExpand': '展开完整指令',
+    'projectAgent.task.briefCollapse': '收起',
     'projectAgent.drawer.conclusion': '结论',
     'projectAgent.drawer.evidence': '证据',
     'projectAgent.drawer.progress': '最近进展',
@@ -3990,6 +4507,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}: minute",
 
     ...remoteAccessEn,
+    ...trayEn,
     ...securityConnectivityEn,
     ...resourcesEn,
     ...workPanelEn,
@@ -4093,16 +4611,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.providers': 'Model Providers',
     'settings.permissions': 'Permissions & Approvals',
     'settings.updates': 'Updates & About',
-    'settings.archive': 'Archives & History',
-    'settings.archive.saved': 'Archived chats',
-    'settings.archive.unscoped': 'Unassigned history',
-    'settings.archive.description': 'Restore archived chats or review unassigned conversations and hand them to a bot.',
     'settings.permissions.description': 'Review and revoke standing approvals you granted to bots.',
     'settings.permissions.guidance': 'Manage access levels and browser sessions in Bot Settings → Permissions & Approvals. Find global preferences and user memory under Personal → Personalization.',
     'settings.permissions.personalize': 'Open Personalization',
     'settings.runtimes.description': 'Check the availability, version, and connection of local execution engines.',
     'settings.runtimes.instances': 'Local runtime instances',
-    'settings.runtimes.providersHint': 'The built-in Peer engine uses your connected model services. External CLI and ACP engines use their own local sign-in and configuration.',
+    'settings.runtimes.providersHint': 'Peer Core uses your connected model services. External CLI and ACP engines use their own local sign-in and configuration.',
     'settings.runtimes.openProviders': 'View Model Providers',
     'settings.legacyRules.title': 'Legacy global rules',
     'settings.legacyRules.description': 'Existing global rules on this device still apply to local project bots. Edit or clear them here.',
@@ -4129,20 +4643,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.diagnostics.cancelled': 'Export cancelled',
     'settings.diagnostics.failed': 'Export failed. Try again.',
     'settings.general': 'General',
-    'settings.archived': 'Archived chats',
-    'settings.archived.description': 'View and manage archived chats in the current workspace.',
-    'settings.archived.loading': 'Loading archived chats…',
-    'settings.archived.empty': 'No archived chats',
-    'settings.archived.emptyDescription': 'Chats will appear here after you archive them.',
-    'settings.archived.loadFailed': 'Failed to load archived chats. Please try again.',
-    'settings.archived.actionFailed': 'The action failed. Please try again.',
-    'settings.archived.messageCount': '{count} messages',
-    'settings.archived.date': 'Archived {date}',
-    'settings.archived.restore': 'Restore',
-    'settings.archived.delete': 'Delete',
-    'settings.archived.deleteTitle': 'Delete archived chat',
-    'settings.archived.confirmDelete': 'Permanently delete “{title}”? This action cannot be undone.',
-    'settings.archived.working': 'Working…',
     'settings.backToChat': 'Back to chat',
     'settings.appearance.description': 'Choose light, dark, or follow system preference.',
     'settings.language.description': 'The language used in menus, buttons and settings.',
@@ -4209,8 +4709,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.usage.breakdown.currentRate': 'Current rate ${rate} / 1M tokens',
     'settings.usage.breakdown.averageRate': 'Average per million tokens · {rate}',
     'settings.usage.col.role': 'Role',
-    'modelRouting.nav': 'Model routing',
-    'modelRouting.title': 'Model routing',
+    'modelRouting.nav': 'Engine & Model Routing',
+    'modelRouting.title': 'Engine & Model Routing',
     'modelRouting.description': 'Choose a tier or a specific model for each kind of work. Ordinary chat still uses the model selected in the conversation.',
     'modelRouting.singleModel': 'Roles share the available model, but can use different reasoning efforts.',
     'modelRouting.noModel': 'No usable model',
@@ -4416,6 +4916,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.assistant': 'Assistant',
     'projectAgent.history.attachmentOnly': 'Attachment message',
     'projectAgent.history.continueFailed': 'Could not continue this conversation. Please try again.',
+    'projectAgent.history.continueTargetUnavailable': 'The target bot or history conversation is no longer available.',
+    'projectAgent.history.continueHostOffline': 'This window does not currently hold execution for this bot. Take over first and try again.',
+    'projectAgent.history.continueBusy': 'The bot is busy with an active reply. Try continuing this history shortly.',
+    'projectAgent.history.continueReadonly': 'The target conversation is read-only. Switch to an active conversation and try again.',
     'projectAgent.history.submitting': 'Submitting…',
     'projectAgent.onboarding.connectTitle': 'Connect a model first',
     'projectAgent.onboarding.connectBody': 'A bot needs a model before it can start.',
@@ -4487,9 +4991,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.missingPriceNote': '{count} usage records have no price',
     'projectAgent.usageQuota.inspectDay': 'Hover or use the arrow keys to inspect a day',
     'projectAgent.usageQuota.engines': 'Engines',
-    'projectAgent.usageQuota.peer': 'Peer engine',
+    'projectAgent.usageQuota.peer': 'Peer Core',
     'projectAgent.usageQuota.vendor': 'API balance providers',
-    'projectAgent.usageQuota.peerTitle': 'Peer engine · Channel budgets and balances',
+    'projectAgent.usageQuota.peerTitle': 'Peer Core · Channel budgets and balances',
     'projectAgent.usageQuota.cliTitle': '{name} · Subscription windows and activity',
     'projectAgent.usageQuota.vendorTitle': 'API channels · Balances and budgets',
     'projectAgent.usageQuota.logsOff': 'Local statistics off',
@@ -4517,6 +5021,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.status.ok': 'Read',
     'projectAgent.usageQuota.status.unsupported': 'No official quota endpoint',
     'projectAgent.usageQuota.status.auth_expired': 'Credentials expired. Check the channel connection.',
+    'projectAgent.usageQuota.status.oauth_refresh_pending': 'Sign-in refresh did not finish; please reconnect',
     'projectAgent.usageQuota.status.timeout': 'The provider took too long to respond.',
     'projectAgent.usageQuota.status.lock_busy': 'Channel configuration is being updated.',
     'projectAgent.usageQuota.status.network_error': 'Could not read the official quota.',
@@ -4549,12 +5054,165 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.unknownPrice': 'Unpriced',
     'projectAgent.usageQuota.dayTotal': 'Daily total',
     'projectAgent.usageQuota.localOnly': 'Usage stays on this device',
+    'projectAgent.usageQuota.channelOverview': 'Channel quotas',
+    'projectAgent.usageQuota.channelHint': 'One card per channel · {count} active{engines} · tightest first',
+    'projectAgent.usageQuota.channelSection': 'Channels',
+    'projectAgent.usageQuota.backOverview': 'Back to overview',
+    'projectAgent.usageQuota.effectiveAvailability': 'Available',
+    'projectAgent.usageQuota.availableBalance': 'Available balance',
+    'projectAgent.usageQuota.remainingBudget': 'Budget left',
+    'projectAgent.usageQuota.summaryLimited': 'Limited by {label} · {reset}',
+    'projectAgent.usageQuota.summaryExhausted': 'Limited by {label} · allowance used up',
+    'projectAgent.usageQuota.summaryTight': '{label} is tight · {percent}% left',
+    'projectAgent.usageQuota.summaryHealthyWindows': 'Allowance healthy · {count} windows',
+    'projectAgent.usageQuota.summaryFullWindows': 'Allowance full · {count} windows',
+    'projectAgent.usageQuota.summaryHealthyPools': 'Allowance healthy · {count} pools',
+    'projectAgent.usageQuota.summaryBalance': 'Balance healthy · {amount} left',
+    'projectAgent.usageQuota.summaryBudgetHealthy': 'Monthly budget is healthy',
+    'projectAgent.usageQuota.moreWindows': '+{count} more windows',
+    'projectAgent.usageQuota.noChannelLedger': 'This channel has no separate spend ledger',
+    'projectAgent.usageQuota.noChannelLedgerHint': 'Spend and token trends remain available by engine in Overview.',
+    'projectAgent.usageQuota.offlineHint': 'Unable to read live quota for this channel. Check your network or local sign-in and try again.',
+    'projectAgent.usageQuota.checkAgain': 'Check again',
+    'projectAgent.usageQuota.checkingAgain': 'Checking…',
+    'projectAgent.usageQuota.localEngines': 'Local engines',
+    'projectAgent.usageQuota.drillHint': 'Channel detail · every window and pool',
+    'projectAgent.usageQuota.loadingQuotas': 'Reading quotas…',
+    'projectAgent.usageQuota.emptyQuotas': 'No channel quotas yet',
+    'projectAgent.usageQuota.balanceMark': 'Balance',
+    'projectAgent.usageQuota.budgetMark': 'This month',
+    'projectAgent.usageQuota.dailyWindow': 'Daily window',
     'projectAgent.list.columnResize': 'Resize the bot list',
     'projectAgent.list.backToBots': 'Back to bots',
     'projectAgent.list.close': 'Close',
+    'projectAgent.quiet.handled': 'Handled quietly',
+    'projectAgent.quiet.worked': 'Worked for {time}',
+    'projectAgent.quiet.commands': 'Ran {count} commands',
+    'projectAgent.quiet.checks': 'Completed {count} checks',
+    'projectAgent.quiet.updates': '{count} updates',
+    'projectAgent.quiet.middle': 'Show {count} more records',
+    'projectAgent.quiet.waitFailed': 'Wait failed',
+    'projectAgent.quiet.waiting': 'Waiting',
+    'projectAgent.quiet.until': 'Until {time}',
+    'projectAgent.quiet.back': 'Back to work',
+    'projectAgent.quiet.close': 'Close',
+    'projectAgent.quiet.missing': 'Record unavailable or archived',
+    'projectAgent.quiet.failed': 'Unable to load record',
+    'projectAgent.quiet.github': 'View on GitHub',
+    'projectAgent.quiet.created': 'Created',
+    'projectAgent.quiet.deadline': 'Deadline',
+    'projectAgent.quiet.triggerMail': 'Message from another Bot',
+    'projectAgent.quiet.triggerReport': 'Assistant report',
+    'projectAgent.quiet.triggerWait': 'External event',
+    'projectAgent.quiet.triggerRoutine': 'Scheduled routine',
+    'projectAgent.quiet.triggerCoordination': 'Background coordination',
+    'projectAgent.quiet.triggerUser': 'User conversation',
+    'projectAgent.quiet.waitType': 'Wait type',
+    'projectAgent.quiet.workflow': 'GitHub Actions workflow',
+    'projectAgent.quiet.pullRequest': 'GitHub pull request',
+    'projectAgent.quiet.timer': 'One-time reminder',
+    'projectAgent.quiet.webhook': 'Webhook event',
+    'projectAgent.quiet.process': 'Process exit',
+    'projectAgent.quiet.received': 'Delivered',
+    'projectAgent.quiet.confirmed': 'Acknowledged',
+    'projectAgent.quiet.pendingMail': 'Pending delivery',
+    'projectAgent.quiet.complete': 'Completed',
+    'projectAgent.quiet.failure': 'Failed',
+    'projectAgent.quiet.pending': 'Pending',
+    'projectAgent.quiet.inProgress': 'In progress',
+    'projectAgent.quiet.waitingTask': 'Waiting',
+    'projectAgent.quiet.delivered': 'Delivered',
+    'projectAgent.quiet.unknown': 'Unavailable',
+    'projectAgent.quiet.activity': 'Activity',
+    'projectAgent.quiet.trigger': 'Trigger',
+    'projectAgent.quiet.tools': 'Tool calls · {count}',
+    'projectAgent.quiet.task': 'Open task',
+    'projectAgent.quiet.trace': 'Trace',
+    'projectAgent.quiet.correlation': 'Correlation',
+    'projectAgent.quiet.status': 'Status',
+    'projectAgent.quiet.fired': 'Triggered',
+    'projectAgent.quiet.expired': 'Expired',
+    'projectAgent.quiet.cancelled': 'Cancelled',
     'projectAgent.chat.empty': 'No messages yet. Say something and the bot will continue.',
     'projectAgent.chat.loading': 'Reading the conversation',
     'projectAgent.chat.loadFailed': 'The conversation did not load',
+    'projectAgent.handoff.mismatch': 'The checkout differs from the task base. Merge into the base separately or publish the task branch for a PR.',
+    'projectAgent.handoff.occupied': 'Another checkout of the base has local changes. Resolve them or publish the task branch.',
+    'projectAgent.handoff.missing': 'Base branch unavailable. Check the base or publish the task branch.',
+    'projectAgent.handoff.landed': 'Changes have landed. Close the card and choose whether to remove the task worktree.',
+    'projectAgent.handoff.remoteMissing': 'Check the origin remote configuration and try again.',
+    'projectAgent.handoff.pushFailed': 'Push failed. Check connectivity, access and branch history.',
+    'projectAgent.handoff.unsaved': 'Local changes were preserved. You can close the card without cleanup.',
+    'projectAgent.handoff.occupiedClean': 'The branch or worktree is busy. Check again later.',
+    'projectAgent.handoff.merge_to_base_branch': 'Merge into {branch}',
+    'projectAgent.handoff.publish_branch_for_pr': 'Push branch for PR',
+    'projectAgent.handoff.mark_already_landed': 'Close card only',
+    'projectAgent.handoff.clean': 'Close and remove worktree',
+    'projectAgent.handoff.publishedClean': 'Remove worktree and close',
+    'projectAgent.handoff.externalClean': 'Already merged · Close and remove worktree',
+    'projectAgent.handoff.externalClose': 'Already merged · Close card only',
+    'projectAgent.handoff.published_branch': 'Branch published',
+    'projectAgent.handoff.closed_external': 'Merged elsewhere and closed',
+    'projectAgent.handoff.already_landed': 'Changes landed on base',
+    'projectAgent.handoff.landedElsewhere': 'Changes landed elsewhere',
+    'projectAgent.handoff.delivered': 'Merged',
+    'projectAgent.handoff.repairing': 'Repairing',
+    'projectAgent.handoff.discarded': 'Discarded',
+    'projectAgent.handoff.failure': 'Delivery failed',
+    'projectAgent.handoff.current': 'Current checkout',
+    'projectAgent.handoff.different': 'Differs from base',
+    'projectAgent.handoff.summary': '{modified} changed, {untracked} untracked',
+    'projectAgent.handoff.overflow': 'More actions',
+    'projectAgent.handoff.open': 'Open PR link',
+    'projectAgent.handoff.copy': 'Copy branch name',
+    'projectAgent.handoff.copied': 'Branch name copied',
+    'projectAgent.handoff.ancestor': 'Includes original commit',
+    'projectAgent.handoff.equivalent': 'Equivalent patch',
+    'projectAgent.handoff.cleaned': 'Worktree removed',
+    'projectAgent.handoff.retained': 'Worktree retained',
+    'projectAgent.handoff.published': 'Published branch',
+    'projectAgent.handoff.landedOn': 'Landed on',
+    'projectAgent.handoff.ready': 'Ready to merge',
+    'projectAgent.handoff.paused': 'Merge paused',
+    'projectAgent.handoff.conflict': 'Merge conflict',
+    'projectAgent.handoff.target': 'Target branch',
+    'projectAgent.handoff.base': 'Task baseline',
+    'projectAgent.handoff.unknownTarget': 'Unconfirmed target branch',
+    'projectAgent.handoff.merge_now': 'Merge changes',
+    'projectAgent.handoff.defer': 'Defer merge',
+    'projectAgent.handoff.later': 'Handle later',
+    'projectAgent.handoff.recheck_target': 'Recheck',
+    'projectAgent.handoff.resolve_conflict_in_task': 'Let the task resolve conflicts',
+    'projectAgent.handoff.ask_lead_bot': 'Ask lead bot to resolve & merge',
+    'projectAgent.handoff.leadBotDrafted': 'Conflict resolution request drafted in the composer below. Send it to the lead bot.',
+    'projectAgent.handoff.handle_manually': 'I’ll handle it',
+    'projectAgent.handoff.discard_changes': 'Discard changes',
+    'projectAgent.handoff.confirm': 'Discard unmerged changes?',
+    'projectAgent.handoff.discard': 'Confirm discard',
+    'projectAgent.handoff.view': 'View task',
+    'projectAgent.handoff.dirty': 'The target checkout has local changes or an unfinished Git operation. The merge has not started.',
+    'projectAgent.handoff.counts': 'The target checkout has local changes ({modified} modified, {untracked} untracked). The merge has not started.',
+    'projectAgent.handoff.operation': 'An unfinished Git operation ({operation}) prevented the merge from starting.',
+    'projectAgent.handoff.both': 'The target has {modified} modified files, {untracked} untracked files and an unfinished Git operation ({operation}). The merge has not started.',
+    'projectAgent.handoff.files': 'These files conflict. The target checkout has been restored.',
+    'projectAgent.handoff.filesForBranch': 'Merging into {branch} hit conflicts in these files (target checkout restored):',
+    'projectAgent.handoff.unknownFiles': 'The target checkout has been restored. The list of conflicting files is unavailable.',
+    'projectAgent.handoff.unknownFilesForBranch': 'Merging into {branch} hit conflicts. The target checkout has been restored, but the conflicting file list is unavailable.',
+    'projectAgent.handoff.more': '+{count} more files',
+    'projectAgent.handoff.changed': 'The target or base branch has new commits. The latest status has been refreshed—please try again.',
+    'projectAgent.handoff.stale': 'The handoff state has changed. Available actions have been refreshed.',
+    'projectAgent.handoff.matterClosed': 'This Matter is already delivered. Ask the lead bot to help resolve conflicts and merge.',
+    'projectAgent.handoff.reconciling': 'The previous handoff operation is still being reconciled. Please recheck shortly.',
+    'projectAgent.handoff.running': 'The task is still wrapping up. Please try again shortly.',
+    'projectAgent.handoff.worktreeMismatch': 'The task worktree or branch identity changed, so the merge stopped to protect your files. Check task details.',
+    'projectAgent.handoff.cleanupFailed': 'Could not clean up the task worktree. Files were preserved; check the worktree state and try again.',
+    'projectAgent.handoff.leaseRequired': 'This window does not currently hold execution control for this project. Refresh or take over and try again.',
+    'projectAgent.handoff.worktree': 'The task worktree has local changes or an unfinished Git operation.',
+    'projectAgent.handoff.evidence': 'Review evidence for the candidate commit is missing.',
+    'projectAgent.handoff.securityCheck': 'Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files.',
+    'projectAgent.handoff.failed': 'Git could not merge the changes. Check the target branch and task status.',
+    'projectAgent.handoff.unknown': 'Merge paused. Check the task details.',
+    'projectAgent.handoff.unavailable': 'The card has changed or the action is unavailable. Refresh and try again.',
     'projectAgent.chat.cardsUnavailable': 'Task status is unavailable. Your conversation is still readable.',
     'projectAgent.chat.recoveryDiagnostics': 'Diagnostic details',
     'projectAgent.chat.recoveryBlocked': 'Bot recovery is blocked; no reply has started. Received messages are preserved.',
@@ -4625,7 +5283,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.terminal': 'The terminal holds execution. New messages are waiting.',
     'projectAgent.delivery.otherHost': 'Another host holds execution. New messages are waiting.',
     'projectAgent.delivery.model': 'The model is unavailable. Your messages are saved and waiting.',
-    'projectAgent.delivery.blocked': 'Message delivery is blocked ({code}). Received messages are retained.',
+    'projectAgent.delivery.blocked': 'Message delivery is temporarily blocked. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.executionFailed': 'Processing the previous message ran into a problem. Received messages are retained; retry to continue.',
+    'projectAgent.delivery.commitFailed': 'Saving your message to the conversation stalled. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.queueCorrupt': 'The local message queue needs attention. Received messages are retained; retry or export diagnostics.',
+    'projectAgent.delivery.storeBusy': 'Local storage is temporarily busy. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.runtimeDisconnected': 'Connection to the local engine was interrupted. Received messages are retained; check the engine and retry.',
+    'projectAgent.delivery.runtimeAuthRequired': 'The current engine or model needs sign-in. Received messages are retained; check authentication and retry.',
+    'projectAgent.delivery.runtimeUsageLimit': 'The current engine or model quota is exhausted. Received messages are retained; check your quota or switch engines.',
+    'projectAgent.delivery.runtimeRateLimited': 'The current engine or model is temporarily rate-limited. Received messages are retained; try again shortly.',
     'projectAgent.delivery.configLockBusy': 'The local model configuration is busy. Your message is saved and has not been sent to the model. Try again shortly. If it stays busy, restart the app.',
     'projectAgent.delivery.accountDbBusy': 'The local account database is busy. Your message is saved and has not been sent to the model. Try again shortly.',
     'projectAgent.delivery.accountVersionChanged': 'The local model account configuration changed. Your message is saved and has not been sent to the model. Check the current account and retry.',
@@ -4671,6 +5337,49 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryHistory': 'Earlier interruption',
     'projectAgent.chat.recoveryAttemptFailed': 'This attempt did not finish. Check the latest progress for the reason.',
     'projectAgent.chat.recoveryEmptyResponse': 'The model returned no usable content. Progress was saved. You can try again.',
+    'projectAgent.chat.acpPermissionInterrupted': 'A tool was not permitted, so this turn stopped. Completed steps were kept. You can continue.',
+    'projectAgent.chat.acpManagedWorktreeDenied': 'A direct write to the managed worktree was blocked.',
+    'projectAgent.chat.acpManagedWorktreeDetail': 'The turn ended and completed steps were kept. Continue through the task brief and its worker.',
+    'projectAgent.chat.acpReadOnlyDetail': 'This bot has read-only access. Use a read-only action or review its access settings before continuing.',
+    'projectAgent.chat.acpProtectedTargetDetail': 'The call was blocked because its target is protected.',
+    'projectAgent.chat.acpProtectedPayloadDetail': 'The tool input appears to contain a credential.',
+    'projectAgent.chat.acpProtectedCommandDetail': 'The command was blocked by the security policy.',
+    'projectAgent.chat.acpRuntimePolicyDetail': 'The current runtime policy blocks this call.',
+    'projectAgent.chat.acpApprovalDeniedDetail': 'Approval was denied for this tool call.',
+    'projectAgent.chat.acpDeniedTool': 'Blocked tool: {tool}.',
+    'projectAgent.chat.acpDeniedTarget': 'Target: {target}.',
+    'projectAgent.chat.acpTargetWorkspaceFile': 'Workspace file',
+    'projectAgent.chat.acpTargetOutsideWorkspace': 'Path outside the workspace',
+    'projectAgent.chat.acpTargetProtectedPath': 'Protected path',
+    'projectAgent.chat.acpTargetManagedWorktree': 'Managed worktree',
+    'projectAgent.chat.acpTargetGitMetadata': 'Git metadata',
+    'projectAgent.chat.acpTargetCredentialPayload': 'Credential in tool input',
+    'projectAgent.chat.acpTargetCommand': 'Command',
+    'projectAgent.chat.acpTargetRuntimePolicy': 'Runtime policy',
+    'projectAgent.chat.acpEmptyReply': 'The model returned no reply text this turn. Progress so far was kept. You can continue.',
+    'projectAgent.chat.acpTurnIncomplete': 'The external engine did not finish this turn. Existing progress was kept; you can try again.',
+    'projectAgent.chat.codexTurnFailed': 'The external engine could not complete this turn. Existing progress was kept; check the local engine or retry.',
+    'projectAgent.chat.claudeTurnFailed': 'The external engine could not complete this turn. Existing progress was kept; check local engine sign-in and status, then retry.',
+    'projectAgent.chat.runtimeSessionMissing': 'The external engine session is no longer available. Retry or send a message to start a fresh session.',
+    'projectAgent.chat.runtimeAuthorityChanged': 'Local engine authority or session ownership changed. Existing progress was kept; try again.',
+    'projectAgent.chat.runtimeAuthRequired': 'The external engine is not signed in or its credentials expired. Sign in again and retry.',
+    'projectAgent.chat.runtimeUsageLimit': 'This engine\'s subscription quota or usage limit has been reached. Check your quota or switch engines to continue.',
+    'projectAgent.chat.runtimeRateLimited': 'This engine is temporarily rate-limited. Existing progress was kept; try again shortly.',
+    'projectAgent.chat.continuityUnavailable': 'The engine started a new session without the previous conversation context.',
+    'projectAgent.chat.timeoutResume': 'External engine timed out while resuming session ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutNew': 'External engine timed out while creating session ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutWrite': 'External engine timed out while writing request ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutResponse': 'External engine timed out waiting for response ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutUnknown': 'External engine timed out (stage unavailable)',
+    'projectAgent.chat.runtimeTurnTimeout': 'The external engine timed out before finishing. Existing progress was kept; you can try again.',
+    'projectAgent.chat.runtimeTransportUnavailable': 'Connection to the local engine was interrupted. Existing progress was kept; check the engine and retry.',
+    'projectAgent.chat.runtimeModelUnavailable': 'The selected engine or model is currently unavailable. Switch engines or models below to continue.',
+    'projectAgent.chat.cardActionRevisionConflict': 'The state has changed. Refresh and try again.',
+    'projectAgent.chat.cardActionApprovalStale': 'This approval request was updated. Check the latest status.',
+    'projectAgent.chat.cardActionApprovalNotLive': 'This approval request is no longer active.',
+    'projectAgent.chat.cardActionPersistentRuleNotAllowed': 'This action cannot be saved as a persistent rule. Allow it once or for this task instead.',
+    'projectAgent.chat.cardActionRetryInFlight': 'A retry is already in progress. Please wait.',
+    'projectAgent.chat.cardActionBrowserUploadRequired': 'Select a file to upload before approving this action.',
     'projectAgent.chat.recoveryModelChanged': 'The model or connection configuration has changed, so this reply cannot resume directly. Progress was saved.',
     'projectAgent.chat.recoveryStale': 'The state of this reply has changed. Please check the latest progress.',
     'projectAgent.chat.recoveryMissingCheckpoint': 'The saved progress has no complete recovery record. It needs to be checked before executing again.',
@@ -4701,14 +5410,47 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': 'Queued',
     'projectAgent.chat.disposition.outOfScope': 'This message was about “{title}” and did not affect the others',
     'projectAgent.chat.quote': 'Quote',
+    'projectAgent.chat.replyingTo': 'Replying to',
     'projectAgent.chat.copyContent': 'Copy',
     'projectAgent.chat.copied': 'Copied',
     'projectAgent.chat.copyFailed': 'Copy failed',
     'projectAgent.chat.quoteReply': 'Quote',
+    'projectAgent.chat.replyThread.replied': 'Replied',
+    'projectAgent.chat.replyThread.countOne': '{count} reply',
+    'projectAgent.chat.replyThread.countMany': '{count} replies',
+    'projectAgent.chat.replyThread.previewQuote': '“{text}”',
+    'projectAgent.chat.replyThread.imageFallback': '[Image]',
+    'projectAgent.chat.replyThread.attachmentFallback': '[Attachment]',
+    'projectAgent.chat.replyThread.view': 'View',
+    'projectAgent.chat.replyThread.barLabel': 'Replied, {count} replies, view reply thread',
+    'projectAgent.chat.replyThread.drawerTitle': 'Reply thread',
+    'projectAgent.chat.replyThread.filterLabel': 'Display scope',
+    'projectAgent.chat.replyThread.filterPaired': 'With Bot replies',
+    'projectAgent.chat.replyThread.filterUserOnly': 'My quotes only',
+    'projectAgent.chat.replyThread.originMeta': 'Original · {time}',
+    'projectAgent.chat.replyThread.originLabel': 'Original',
+    'projectAgent.chat.replyThread.jumpOrigin': 'Jump to original',
+    'projectAgent.chat.replyThread.expandOrigin': 'Expand',
+    'projectAgent.chat.replyThread.collapseOrigin': 'Collapse',
+    'projectAgent.chat.replyThread.divider': 'All quoted replies (chronological)',
+    'projectAgent.chat.replyThread.quoteOrdinal': 'Quote #{index}',
+    'projectAgent.chat.replyThread.jump': 'Jump',
+    'projectAgent.chat.replyThread.botFollowup': '{name} replied',
+    'projectAgent.chat.replyThread.loadedOnlyHint': 'Counts loaded history only',
+    'projectAgent.chat.replyThread.loadOlder': 'Load earlier',
+    'projectAgent.chat.replyThread.empty': 'No quoted replies for this message yet. Send one below.',
+    'projectAgent.chat.replyThread.unavailable': 'Original message is not in the loaded conversation window.',
+    'projectAgent.chat.replyThread.placeholder': 'Reply quoting this message…',
+    'projectAgent.chat.replyThread.send': 'Send quoted reply',
+    'projectAgent.chat.replyThread.composerNote': 'Sent as a quoted reply in the main chat; count updates automatically.',
+    'projectAgent.chat.replyThread.sendFailed': 'Failed to send. Please try again.',
+    'projectAgent.chat.replyThread.imagesCount': '{count} image(s)',
+    'projectAgent.chat.replyThread.attachmentsCount': '{count} attachment(s)',
     'projectAgent.chat.detailsShort': 'Details',
     'projectAgent.chat.quoteRemove': 'Remove quote',
     'projectAgent.chat.protocolLeakFallback': 'This reply contained only invalid tool-call markup and was hidden. Please retry or ask again.',
     'projectAgent.chat.placeholder': 'Message {name}',
+    'projectAgent.chat.readOnlyHistory': 'This conversation is kept as read-only history. Open the continued chat above, or start a new chat from the lower right.',
     'projectAgent.chat.attach': 'Attach files or images',
     'projectAgent.chat.previewAttachment': 'Preview image',
     'projectAgent.chat.removeAttachment': 'Remove attachment',
@@ -4730,6 +5472,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.issues': 'Issues',
     'projectAgent.trace.issuesCount': '{count} issues',
     'projectAgent.trace.steps': '{count} steps',
+    'projectAgent.trace.contextUsage': 'Context {usage}',
     'projectAgent.trace.expand': 'Expand Trace canvas',
     'projectAgent.trace.wide': 'Wide canvas',
     'projectAgent.trace.wideTitle': 'Wide reply Trace',
@@ -4742,7 +5485,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.search': 'Search commands, files, errors…',
     'projectAgent.trace.view': 'Trace view',
     'projectAgent.trace.summary': 'Collapsed overview',
-    'projectAgent.trace.full': 'Full DSH trace',
+    'projectAgent.trace.full': 'All events',
+    'projectAgent.trace.partYielded': 'Continued · Part {n}',
+    'projectAgent.trace.partRetry': 'Retry · Part {n}',
+    'projectAgent.trace.partContinued': 'Part {n}',
+    'projectAgent.trace.loadEarlier': 'Load earlier continuation',
     'projectAgent.trace.burst': 'Explored {count} read-only targets',
     'projectAgent.trace.empty': 'No matching steps',
     'projectAgent.trace.noSteps': 'No tool steps to display',
@@ -4753,6 +5500,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.unmeasured': 'No data',
     'projectAgent.trace.insight': 'Model requests took {percent}% ({model}).',
     'projectAgent.trace.modelUnknown': 'Model timing was unrecorded for this reply.',
+    'projectAgent.trace.engineEventTiming': 'Model spans derived from engine events and tool gaps',
     'projectAgent.trace.partialTiming': 'Only recorded timings are shown.',
     'projectAgent.trace.error': 'Error',
     'projectAgent.trace.matches': '{count} matches',
@@ -4840,6 +5588,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.unavailableHint': 'The latest status is unavailable. Open the task to check.',
     'projectAgent.chat.work.waiting': 'Awaiting follow-up',
     'projectAgent.chat.work.awaitingReport': 'Waiting for main bot report',
+    'projectAgent.chat.work.reported': 'Reported · awaiting confirmation',
     'projectAgent.chat.work.awaitingReportCount': 'Awaiting report {count}',
     'projectAgent.chat.work.verifyingCount': 'Verifying {count}',
     'projectAgent.chat.work.verificationFailed': 'Verification failed',
@@ -4847,6 +5596,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.handoff': '{name} follows up in the main conversation and explains when a decision is needed from you.',
     'projectAgent.chat.work.verifyingHint': 'Checking the execution result. You will hear back in the conversation when the check ends.',
     'projectAgent.chat.work.open': 'View task details',
+    'projectAgent.matter.viewExecutionTrace': 'View execution trace',
     'projectAgent.task.cancel': 'Cancel task',
     'projectAgent.task.cancelling': 'Cancelling…',
     'projectAgent.task.cancelFailed': 'Could not cancel. Please retry. Existing results are preserved.',
@@ -4882,6 +5632,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.acceptance.confirm': 'Your confirmation',
     'projectAgent.drawer.memory.details': 'Memory details',
     'projectAgent.chat.sessionState.running': 'Running',
+    'projectAgent.chat.sessionState.runningAwaitingOutput': 'Still running · awaiting output',
     'projectAgent.chat.sessionState.waiting_user': 'Needs your input',
     'projectAgent.chat.sessionState.waiting_agent': 'With the main Bot',
     'projectAgent.chat.sessionState.verifying': 'Verifying',
@@ -4925,6 +5676,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.onceOnlyReason': 'This approval applies only to this action.',
     'projectAgent.direct.risk': 'Risk {value}',
     'access.full_local_hint': 'Automatically allow admitted local calls, including compliant worktree commands. Out-of-scope and destructive commands remain blocked. Pre-execution hook prompts, reissue checks, and background exceptions still apply. Worktree commands currently lack OS filesystem isolation.',
+    'access.full_local_menu_hint': 'Auto-allow compliant local & worktree commands (no OS isolation)',
     'projectAgent.direct.path': 'Path: {value}',
     'projectAgent.direct.writePreview': 'Write preview: {value}',
     'projectAgent.direct.editBefore': 'Before: {value}',
@@ -4941,9 +5693,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} ×{count}',
     'projectAgent.direct.duration': '{seconds}s',
     'projectAgent.direct.succeeded': 'Succeeded',
-    'projectAgent.direct.legacyClaimBlocked': 'This tool call was blocked because an earlier task’s stop could not be confirmed.',
-    'projectAgent.direct.legacyClaimReview': 'Review workspace protection',
-    'projectAgent.direct.legacyClaimRequested': 'Review and confirm the authorization card. If other old tasks still hold the directory, review again.',
+    'projectAgent.direct.legacyClaimBlocked': 'This tool call was blocked because an earlier task’s stop could not be confirmed. The host will try to release proven-dead claims; this control is a diagnostic fallback.',
+    'projectAgent.direct.legacyClaimReview': '核查工作区保护',
+    'projectAgent.direct.legacyClaimRequested': 'Host review requested. Confirm only claims that are still unproven; proven-dead claims are released by the host.',
     'projectAgent.direct.legacyClaimReleased': 'This protection has been released. You can retry the original action.',
     'projectAgent.direct.legacyClaimUnavailable': 'The host cannot safely release this protection yet. Check the execution in the workspace that owns the original task.',
     'projectAgent.direct.failed': 'Failed',
@@ -5036,6 +5788,19 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedQuestionClosed': 'The original question is closed; message was not sent.',
     'projectAgent.chat.inputRejectedResourceFeedback': 'Referenced resources are no longer valid; message was not sent.',
     'projectAgent.chat.inputRejectedTargetUnavailable': 'Target conversation is unavailable; message was not sent.',
+    'projectAgent.chat.inputRejectedImageUnsupported': 'This engine does not support image attachments. Switch to an engine that supports images or remove the image and resend.',
+    'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': 'This engine only supports PNG, JPG, WebP, or GIF images. Convert the image or switch to Peer Core and resend.',
+    'projectAgent.chat.inputRejectedAttachmentTooLarge': 'The image size or count exceeds this engine\'s limit. Compress the image or send fewer images.',
+    'projectAgent.chat.inputRejectedAttachmentUnsupported': 'This engine does not support this attachment type. Remove it or switch to Peer Core and resend.',
+    'projectAgent.chat.inputRejectedRuntimeUnavailable': 'The selected engine or model is currently unavailable. Switch engines or check settings and try again.',
+    'projectAgent.chat.inputRejectedReadonly': 'This conversation is read-only or has been handed off. Continue in the new conversation.',
+    'projectAgent.chat.inputRejectedConflict': 'The thread or engine state changed before sending. Your message was not sent; try sending again.',
+    'projectAgent.chat.inputRejectedEmpty': 'Message is empty and was not sent.',
+    'projectAgent.chat.inputRejectedTooLarge': 'Message exceeds the maximum length. Shorten it and send again.',
+    'projectAgent.chat.inputRejectedAttachmentInvalid': 'Attachments exceed the limit or are invalid. Check your attachments and try again.',
+    'projectAgent.chat.inputRejectedMatterUnavailable': 'This matter or its run is currently unavailable; message was not sent.',
+    'projectAgent.chat.inputRejectedBrowserSelection': 'The attached browser page or selection has expired. Re-select it and send again.',
+    'projectAgent.chat.composerImageUnsupportedHint': 'This engine does not support image attachments. Switch to an engine that supports images below, or remove the image to send.',
     'projectAgent.chat.inputDeliveryIssue': 'Input received; the subsequent handoff needs attention in the original task.',
     'projectAgent.chat.planDecisionRecord': 'Plan decision record',
     'projectAgent.chat.decisionUpdating': 'Decision submitted. Reading the current state…',
@@ -5065,7 +5830,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.removeHint': "Remove this bot from the workspace",
     'projectAgent.drawer.settings.confirmRemove': "Confirm removal",
     'projectAgent.drawer.settings.cancelDelete': "Cancel",
-    'projectAgent.drawer.settings.builtinsPermissions': "Managed in Permissions",
+    'projectAgent.drawer.settings.builtinsPermissions': "Permissions",
     'projectAgent.capabilities.connected': "Connected",
     'projectAgent.drawer.tab.overview': 'Overview',
     'projectAgent.drawer.tab.tasks': 'Tasks',
@@ -5154,6 +5919,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.frozenModel': 'Execution model',
     'projectAgent.task.frozenModel': 'Frozen execution model for this task: {name}',
     'projectAgent.task.frozenModelWithEffort': 'Frozen execution model for this task: {name} (Thinking effort: {effort})',
+    'projectAgent.task.roleDispatchedTask': '{name} · Dispatched task',
+    'projectAgent.task.roleGuidance': '{name} · Guidance',
+    'projectAgent.task.roleUser': 'You',
+    'projectAgent.task.subagent': 'Sub-agent',
+    'projectAgent.task.subagentWithModel': 'Sub-agent · {model}',
+    'projectAgent.task.briefMatterSummary': 'Execute against the current Matter specification',
+    'projectAgent.task.briefSuccessCriteria': 'Success criteria',
+    'projectAgent.task.briefTurnBudget': 'Turn budget: {count} turns',
+    'projectAgent.task.briefExpand': 'Show full instructions',
+    'projectAgent.task.briefCollapse': 'Collapse',
     'projectAgent.drawer.conclusion': 'Conclusion',
     'projectAgent.drawer.evidence': 'Evidence',
     'projectAgent.drawer.progress': 'Latest progress',
@@ -5930,3 +6705,9 @@ export function createI18n(inputLocale?: string | null): I18nRuntime {
     capabilityDescription: (capability) => localize(capability.description, capability.localizedDescription),
   };
 }
+
+export const extendedEffortLabels = {
+  max: ['最大', 'Max'],
+  ultra: ['极高', 'Ultra'],
+  persistent: ['持续', 'Persistent'],
+} as const;

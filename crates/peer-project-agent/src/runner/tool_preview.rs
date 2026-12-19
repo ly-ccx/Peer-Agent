@@ -35,26 +35,26 @@ pub(super) fn reply_draft(text: &str) -> String {
     let text = redact_text(text);
     let text = regex(
         &PARTIAL_KEY,
-        r"(?i)\b(?:(?:sk|pk|rk)-[A-Za-z0-9_-]*|(?:AKIA|ASIA)[0-9A-Z]*)$",
+        r"(?i)(?-u:\b)(?:(?:sk|pk|rk)-[A-Za-z0-9_-]*|(?:AKIA|ASIA)[0-9A-Z]*)$",
     )
     .replace(&text, REDACTED);
     utf16_prefix(&text, INPUT_LIMIT).0.to_owned()
 }
 
-fn redact_text(text: &str) -> String {
+pub(super) fn redact_text(text: &str) -> String {
     static PEM: OnceLock<Regex> = OnceLock::new();
     static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
     static BEARER: OnceLock<Regex> = OnceLock::new();
     static SECRET: OnceLock<Regex> = OnceLock::new();
     let pem = regex(&PEM, r"(?is)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*");
-    let bearer = regex(&BEARER, r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+");
+    let bearer = regex(&BEARER, r"(?i)(?-u:\b)Bearer[ \t]+[A-Za-z0-9._~+/=-]+");
     let credential = regex(
         &CREDENTIAL,
         r#"(?i)(\b[A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|credential|authorization|cookie|private[_-]?key)[ \t]*["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,"';}]+)"#,
     );
     let secret = regex(
         &SECRET,
-        r"(?i)private_[A-Za-z0-9_-]*|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"(?i)private_[A-Za-z0-9_-]*|(?:AKIA|ASIA)[0-9A-Z]{16}|(?-u:\b)(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[porsu]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{12,})",
     );
     let text = pem.replace(text, REDACTED);
     let text = bearer.replace_all(&text, "Bearer [redacted]");

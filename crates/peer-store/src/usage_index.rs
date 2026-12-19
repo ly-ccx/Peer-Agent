@@ -32,6 +32,8 @@ pub enum Source {
     Codex,
     #[serde(rename = "claude_code")]
     Claude,
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 impl Source {
     fn name(self) -> &'static str {
@@ -39,6 +41,7 @@ impl Source {
             Self::Peer => "peer",
             Self::Codex => "codex",
             Self::Claude => "claude_code",
+            Self::Antigravity => "antigravity",
         }
     }
     fn directories(self) -> &'static [&'static str] {
@@ -46,6 +49,7 @@ impl Source {
             Self::Peer => &["usage"],
             Self::Codex => &[".codex", "sessions"],
             Self::Claude => &[".claude", "projects"],
+            Self::Antigravity => &[".gemini", "antigravity-cli", "brain"],
         }
     }
 }
@@ -99,11 +103,15 @@ struct Cursor {
     skipping_non_usage: bool,
     gaps: u64,
 }
-const MATCHED: &str = "WITH ranked AS (
+const MATCHED: &str = "WITH turns AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY CASE WHEN source='peer' THEN event ELSE stream||':'||event END
+                ORDER BY stream) AS turn_rank FROM observations WHERE source=?1),
+            ranked AS (
             SELECT stream,event,fact,row_number() OVER (
               PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
               ORDER BY fact->>'at' DESC,stream,event) AS ordinal
-            FROM observations observed WHERE source=?1
+            FROM turns observed WHERE turn_rank=1
             AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
               SELECT 1 FROM observations native WHERE native.source='peer' AND
               json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
@@ -241,6 +249,16 @@ fn sample(file: &mut File, end: u64, first: bool) -> Result<String> {
     file.read_exact(&mut bytes[..length as usize])?;
     Ok(format!("{:x}", Sha256::digest(&bytes[..length as usize])))
 }
+/// Keep cross-runtime pricing independent of the ledger transaction. Query
+/// callers also refresh on demand, including first discovery of a new root.
+pub(crate) fn refresh_published(home: &Path) {
+    if UsageIndex::open(home)
+        .and_then(|mut index| index.refresh(home, Source::Peer))
+        .is_err()
+    {
+        crate::stderr_diagnostic(format_args!("usage-index peer refresh pending"));
+    }
+}
 impl UsageIndex {
     pub fn open(data_home: &Path) -> Result<Self> {
         let dir = data_home.canonicalize()?.join("usage");
@@ -345,6 +363,14 @@ impl UsageIndex {
                     continue;
                 }
             };
+            let conversation_hint = (kind == Source::Antigravity)
+                .then(|| {
+                    rel.components()
+                        .next()
+                        .and_then(|part| part.as_os_str().to_str())
+                        .map(str::to_owned)
+                })
+                .flatten();
             coverage.files += 1;
             loop {
                 let budget = remaining.min(BATCH);
@@ -352,8 +378,14 @@ impl UsageIndex {
                     coverage.partial = true;
                     break;
                 }
-                let (bytes, done, trailing, damaged, skipped, gaps) =
-                    self.scan(&mut file, identity, &stream, kind, budget)?;
+                let (bytes, done, trailing, damaged, skipped, gaps) = self.scan(
+                    &mut file,
+                    identity,
+                    &stream,
+                    kind,
+                    conversation_hint.as_deref(),
+                    budget,
+                )?;
                 remaining -= bytes;
                 coverage.scanned_bytes += bytes;
                 if done || bytes == 0 {
@@ -383,6 +415,7 @@ impl UsageIndex {
         identity: (u64, u64),
         stream: &str,
         kind: Source,
+        conversation_hint: Option<&str>,
         budget: u64,
     ) -> Result<(u64, bool, bool, u64, u64, u64)> {
         let tx = self
@@ -435,8 +468,11 @@ impl UsageIndex {
                 if line.len() + take > LINE {
                     let prefix_tail = LINE - line.len();
                     line.extend_from_slice(&buf[..prefix_tail]);
-                    c.skipping_non_usage =
-                        kind == Source::Codex && facts::codex_non_usage_prefix(&line);
+                    c.skipping_non_usage = match kind {
+                        Source::Codex => facts::codex_non_usage_prefix(&line),
+                        Source::Antigravity => facts::antigravity_non_usage_prefix(&line),
+                        Source::Peer | Source::Claude => false,
+                    };
                     skipping = true;
                     line.clear();
                 } else {
@@ -460,7 +496,7 @@ impl UsageIndex {
                     if kind == Source::Codex {
                         facts::codex_context(&v, &mut c.codex_model, &mut c.codex_session);
                     }
-                    facts::project(kind, &v)
+                    facts::project(kind, &v, conversation_hint)
                 }) {
                     Ok(Some(mut f)) => {
                         let key = if kind == Source::Codex {
@@ -919,6 +955,35 @@ mod tests {
     }
 
     #[test]
+    fn monthly_inventory_deduplicates_turns_and_rechecks_rewritten_shards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut index = UsageIndex::open(home).unwrap();
+        let usage = home.join("usage");
+        let row = |id: &str| json!({"id":id,"conversationId":"chat","at":"2026-12-05T02:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":10,"outputTokens":0});
+        let old = row("one");
+        let next = row("two");
+        fs::write(usage.join("requests.jsonl"), format!("{old}\n")).unwrap();
+        fs::write(usage.join("requests-2026-12.jsonl"), format!("{old}\n")).unwrap();
+        fs::write(
+            usage.join("requests-2026-13.jsonl"),
+            format!("{}\n", row("excluded")),
+        )
+        .unwrap();
+        let shard = usage.join("requests-2027-01.jsonl");
+        fs::write(&shard, format!("{next}\n{{")).unwrap();
+        let mut read = || {
+            index.refresh(home, Source::Peer).unwrap();
+            index.page(Source::Peer, &Filter::default()).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(read(), 2);
+        fs::write(&shard, format!("{old}\n")).unwrap();
+        assert_eq!(read(), 1);
+    }
+    #[test]
     fn activity_keeps_unverified_overlapping_cli_deltas_separate() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1135,6 +1200,21 @@ mod tests {
         usd["estimatedCostUsd"] = json!(2);
         fs::write(&peer, format!("{usd}\n{}\n", api("api-cny", "11", "CNY"))).unwrap();
 
+        let december = root.join("usage/requests-2026-12.jsonl");
+        let january = root.join("usage/requests-2027-01.jsonl");
+        for (path, id, at) in [
+            (&december, "late", "2026-12-31T23:59:59Z"),
+            (&january, "next", "2027-01-01T00:00:00Z"),
+        ] {
+            let mut turn = api(id, "7", "CNY");
+            turn["at"] = json!(at);
+            fs::write(path, format!("{turn}\n")).unwrap();
+        }
+        let months = Filter {
+            from: Some("2026-12-31T00:00:00Z".into()),
+            until: Some("2027-01-02T00:00:00Z".into()),
+            ..Filter::default()
+        };
         let q = Filter {
             from: Some("2026-12-05T00:00:00Z".into()),
             until: Some("2026-12-06T00:00:00Z".into()),
@@ -1169,7 +1249,12 @@ mod tests {
         assert_eq!(day.costs.api_actual_by_currency["USD"], 2.0);
         assert!(day.costs.subscription_equivalent_by_currency["USD"] > 1.75);
         assert_eq!(day.missing_prices, 0);
-        let original = [&peer, &claude, &codex].map(|path| fs::read(path).unwrap());
+        assert_eq!(
+            index.page(Source::Peer, &months).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            14.0
+        );
+        let original =
+            [&peer, &claude, &codex, &december, &january].map(|path| fs::read(path).unwrap());
         index
             .db
             .execute(
@@ -1183,6 +1268,10 @@ mod tests {
         for source in sources {
             rebuilt.refresh(root, source).unwrap();
         }
+        assert_eq!(
+            rebuilt.page(Source::Peer, &months).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            14.0
+        );
         let rebuilt_day = rebuilt.daily(&sources, &q, "UTC").unwrap().remove(0);
         assert_eq!(
             day.costs.api_actual_by_currency,
@@ -1194,7 +1283,7 @@ mod tests {
         );
         assert_eq!(
             original,
-            [&peer, &claude, &codex].map(|path| fs::read(path).unwrap())
+            [&peer, &claude, &codex, &december, &january].map(|path| fs::read(path).unwrap())
         );
         rebuilt
             .db
@@ -1228,6 +1317,280 @@ mod tests {
         assert_eq!(index.daily(&[], &query, "UTC").unwrap().len(), 90);
         query.until = Some("2027-02-01T00:00:00Z".into());
         assert!(index.daily(&[], &query, "UTC").is_err());
+    }
+
+    fn antigravity_fixture(root: &Path, uuid: &str) -> std::path::PathBuf {
+        let dir = root
+            .join(".gemini/antigravity-cli/brain")
+            .join(uuid)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("transcript.jsonl")
+    }
+
+    #[test]
+    fn antigravity_discovers_only_transcript_appends_dedupes_and_skips_oversized_non_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let uuid_a = "57e6dbc1-d166-46ac-8b3e-a6f6a6ec3836";
+        let uuid_b = "856aa4d5-0858-40fb-8d1a-e6f0c16837b3";
+        let path_a = antigravity_fixture(root, uuid_a);
+        let path_b = antigravity_fixture(root, uuid_b);
+
+        // Files and directories that must be ignored by strict whitelist.
+        let logs_a = path_a.parent().unwrap();
+        fs::write(
+            logs_a.join("transcript_full.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 99,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-14T01:28:10Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 999_999,
+                    "output_tokens": 999_999
+                })
+            ),
+        )
+        .unwrap();
+        let chunks_dir = logs_a.join("chunks");
+        fs::create_dir_all(&chunks_dir).unwrap();
+        fs::write(chunks_dir.join("transcript.jsonl"), "{not-json}\n").unwrap();
+        let non_uuid = root.join(".gemini/antigravity-cli/brain/not-a-uuid/.system_generated/logs");
+        fs::create_dir_all(&non_uuid).unwrap();
+        fs::write(
+            non_uuid.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-14T01:28:10Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 777_777,
+                    "output_tokens": 1
+                })
+            ),
+        )
+        .unwrap();
+
+        let step5 = json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-14T01:28:10Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 2328,
+            "cache_read_tokens": 16476,
+            "output_tokens": 622
+        });
+        let user_input = json!({
+            "step_index": 1,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-14T01:28:00Z",
+            "content": "private prompt text"
+        });
+        let empty_planner = json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-14T01:28:05Z",
+            "model": "gemini-4-neon-high"
+        });
+        let zero_planner = json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-14T01:28:06Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 0,
+            "output_tokens": 0
+        });
+        let large = "z".repeat(BATCH as usize + LINE);
+        let huge_tool_result = format!(
+            r#"{{"step_index":4,"source":"TOOL","type":"TOOL_RESULT","status":"DONE","output":"{large}"}}"#
+        );
+        let huge_checkpoint = format!(
+            r#"{{"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","snapshot":"{large}"}}"#
+        );
+        fs::write(
+            &path_a,
+            format!("{user_input}\n{empty_planner}\n{zero_planner}\n{huge_tool_result}\n{step5}\n{huge_checkpoint}\n"),
+        )
+        .unwrap();
+
+        // Second conversation with an unpriced model variant and a Claude model.
+        let unpriced = json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-14T02:00:00Z",
+            "model": "gemini-4-hydrogen-tiered-high",
+            "input_tokens": 1000,
+            "cache_read_tokens": 4000,
+            "output_tokens": 500
+        });
+        let claude_step = json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-14T02:05:00Z",
+            "model": "claude-opus-5-5-high",
+            "input_tokens": 2000,
+            "cache_read_tokens": 10000,
+            "output_tokens": 300
+        });
+        fs::write(&path_b, format!("{unpriced}\n{claude_step}\n")).unwrap();
+
+        let mut index = UsageIndex::open(root).unwrap();
+        let first = index.refresh(root, Source::Antigravity).unwrap();
+        assert_eq!(first.files, 2);
+        assert_eq!(first.damaged_lines, 0);
+        assert_eq!(first.oversized_non_usage_lines, 2);
+        assert!(!first.partial);
+
+        // Incremental append: duplicate step 5 (idempotent) + new step 7 + oversized PLANNER_RESPONSE (damaged).
+        let step7 = json!({
+            "step_index": 7,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-14T01:35:00Z",
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 500,
+            "cache_read_tokens": 2000,
+            "output_tokens": 100
+        });
+        let appended = format!("{step5}\n{step7}\n");
+        let mut log = fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+        log.write_all(appended.as_bytes()).unwrap();
+        log.flush().unwrap();
+
+        let second = index.refresh(root, Source::Antigravity).unwrap();
+        assert_eq!(second.scanned_bytes, appended.len() as u64);
+        assert_eq!(second.damaged_lines, 0);
+        assert!(!second.partial);
+
+        let q = Filter {
+            from: Some("2026-12-14T00:00:00Z".into()),
+            until: Some("2026-12-15T00:00:00Z".into()),
+            ..Filter::default()
+        };
+        let page = index.page(Source::Antigravity, &q).unwrap();
+        assert!(!page.to_string().contains("private prompt text"));
+        assert_eq!(page["totals"]["observations"], 4);
+        assert_eq!(page["totals"]["providerRequestCount"], 4);
+        assert_eq!(page["totals"]["inputTokens"], 2328 + 1000 + 2000 + 500);
+        assert_eq!(page["totals"]["outputTokens"], 622 + 500 + 300 + 100);
+        assert_eq!(
+            page["totals"]["cacheReadTokens"],
+            16476 + 4000 + 10000 + 2000
+        );
+        assert_eq!(page["totals"]["cacheWriteTokens"], 0);
+        assert_eq!(page["totals"]["missingPrices"], 1);
+        assert!(page["totals"]["apiActualByCurrency"]["USD"].is_null());
+        assert!(
+            page["totals"]["subscriptionEquivalentByCurrency"]["USD"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
+        let rows = page["rows"].as_array().unwrap();
+        let unpriced_row = rows
+            .iter()
+            .find(|r| r["model"] == "gemini-4-hydrogen-tiered-high")
+            .unwrap();
+        assert_eq!(unpriced_row["missingPrices"], 1);
+        assert!(unpriced_row["estimatedCostUsd"].is_null());
+        assert_eq!(unpriced_row["conversationId"], uuid_b);
+        assert_eq!(unpriced_row["eventId"], "step-1");
+        assert_eq!(
+            unpriced_row["upstreamKey"],
+            json!(["local:antigravity", uuid_b, "step-1"]).to_string()
+        );
+
+        let days = index.daily(&[Source::Antigravity], &q, "UTC").unwrap();
+        assert_eq!(days.len(), 1);
+        let bucket = &days[0].by_source[&Source::Antigravity];
+        assert_eq!(bucket.observations, 4);
+        assert_eq!(bucket.sessions, 2);
+        assert_eq!(bucket.missing_prices, 1);
+        assert_eq!(
+            bucket.total_tokens,
+            (2328 + 1000 + 2000 + 500) + (622 + 500 + 300 + 100) + (16476 + 4000 + 10000 + 2000)
+        );
+        assert_eq!(
+            serde_json::to_value(&days[0]).unwrap()["bySource"]["antigravity"]["sessions"],
+            2
+        );
+
+        let activity = serde_json::to_value(
+            index
+                .activity(&[Source::Antigravity], &q, "UTC", ActivityInterval::Day)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(activity["byRuntime"][0]["key"], "antigravity");
+        assert_eq!(activity["byRuntime"][0]["sessions"], 2);
+        assert_eq!(activity["totals"]["missingPrices"], 1);
+
+        // Rebuilding SQLite from scratch reproduces identical observations and totals.
+        drop(index);
+        fs::remove_file(root.join("usage/runtime-usage.sqlite")).unwrap();
+        let mut rebuilt = UsageIndex::open(root).unwrap();
+        rebuilt.refresh(root, Source::Antigravity).unwrap();
+        assert_eq!(rebuilt.page(Source::Antigravity, &q).unwrap(), page);
+
+        // Oversized PLANNER_RESPONSE must still be reported as damaged rather than silently skipped.
+        let huge_planner = format!(
+            r#"{{"step_index":8,"type":"PLANNER_RESPONSE","created_at":"2026-12-14T01:40:00Z","thought":"{large}"}}"#
+        );
+        writeln!(log, "{huge_planner}").unwrap();
+        log.flush().unwrap();
+        let damaged = rebuilt.refresh(root, Source::Antigravity).unwrap();
+        assert_eq!(damaged.damaged_lines, 1);
+        assert_eq!(damaged.oversized_non_usage_lines, 2);
+        assert!(damaged.partial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_rejects_symlink_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let uuid = "57e6dbc1-d166-46ac-8b3e-a6f6a6ec3836";
+        let path = antigravity_fixture(root, uuid);
+        let target = root.join("secret.jsonl");
+        fs::write(
+            &target,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-14T01:28:10Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 100,
+                    "output_tokens": 50
+                })
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        assert_eq!(index.refresh(root, Source::Antigravity).unwrap().files, 0);
+        assert_eq!(
+            index.page(Source::Antigravity, &Filter::default()).unwrap()["rows"],
+            json!([])
+        );
     }
     #[test]
     #[ignore = "100 MiB offline incremental scan benchmark"]

@@ -17,7 +17,7 @@ export function RuntimeEnginePicker({ entries, selected, defaultId, zh, compact,
   onManage?: () => void;
 }) {
   const inherited = ':default';
-  const label = followDefault?.builtin ? (zh ? '跟随内置引擎' : 'Follow built-in engine')
+  const label = followDefault?.builtin ? (zh ? '跟随 Peer Core' : 'Follow Peer Core')
     : (zh ? '跟随全局默认' : 'Follow global default');
   const options: DropdownOption[] = entries
     .filter(row => row.source !== 'catalog' || row.manifest.category === 'native_cli')

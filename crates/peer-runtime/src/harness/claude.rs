@@ -4,7 +4,8 @@ pub use approval::ClaudeApprovalBridge;
 pub use hook::run_claude_hook;
 
 use super::{
-    ClaudePermissions, HarnessTranscript, RuntimePermissionDecision, RuntimePermissionTranslator,
+    ClaudePermissions, ExternalImageAttachment, HarnessTranscript, MULTIMODAL_FRAME_LIMIT,
+    MULTIMODAL_WRITE_TIMEOUT, RuntimePermissionDecision, RuntimePermissionTranslator,
     RuntimeToolAccess,
     cli_resolve::ResolvedLaunch,
     permissions::protected_runtime_path,
@@ -46,7 +47,7 @@ const FLAGS: &[&str] = &[
     "--disable-slash-commands",
 ];
 
-async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
+async fn initialize(cli: &mut ManagedCli) -> Result<Value, &'static str> {
     let request = uuid::Uuid::new_v4().to_string();
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         cli.send(
@@ -59,7 +60,8 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
             let reply: serde_json::Value =
                 serde_json::from_slice(&cli.line(64 * 1024).await.ok()?).ok()?;
             if reply["type"] == "control_response" && reply["response"]["request_id"] == request {
-                return (reply["response"]["subtype"] == "success").then_some(());
+                return (reply["response"]["subtype"] == "success")
+                    .then(|| reply["response"]["response"].clone());
             }
         }
         None
@@ -79,7 +81,10 @@ pub(super) fn verify_version(version: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) async fn handshake(launch: &ResolvedLaunch, home: &Path) -> Result<(), &'static str> {
+pub(super) async fn handshake(
+    launch: &ResolvedLaunch,
+    home: &Path,
+) -> Result<Vec<peer_protocol::model_routing::RoutingRuntimeModel>, &'static str> {
     let args = [FLAGS, &["--tools", "", "--permission-mode", "dontAsk"]].concat();
     let mut cli = ManagedCli::spawn(launch, &args, home, home)
         .await
@@ -88,7 +93,33 @@ pub(super) async fn handshake(launch: &ResolvedLaunch, home: &Path) -> Result<()
     cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
-    result
+    Ok(result?["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["value"]
+                .as_str()
+                .filter(|id| super::instance::safe_catalog_id(id))?;
+            let efforts = model["supportedEffortLevels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|effort| super::instance::safe_effort_id(effort))
+                .map(str::to_owned);
+            Some(peer_protocol::model_routing::RoutingRuntimeModel {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                family: "anthropic".into(),
+                supports_vision: model["supportsVision"] == true,
+                reasoning_effort_levels: peer_protocol::model_routing::sort_reasoning_efforts(
+                    efforts,
+                ),
+                default_reasoning_effort: None,
+            })
+        })
+        .collect())
 }
 
 pub(super) fn capabilities() -> RuntimeCapabilities {
@@ -107,6 +138,7 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
             target_os = "linux",
             windows
         )),
+        supports_image_input: Some(true),
         quota_source: QuotaSource::Subscription,
         models: vec![],
         efforts: vec![],
@@ -130,6 +162,15 @@ pub enum ClaudeObservation {
         id: String,
         name: &'static str,
         succeeded: bool,
+        input: Option<Value>,
+        output_preview: Option<String>,
+        exit_code: Option<i32>,
+    },
+    ToolDenied {
+        id: String,
+        name: &'static str,
+        input: Option<Value>,
+        reason: &'static str,
     },
     Approval(Box<ClaudeToolRequest>),
     Completed {
@@ -139,7 +180,7 @@ pub enum ClaudeObservation {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TargetStamp {
+pub(super) struct TargetStamp {
     parent: (u64, u64),
     file: Option<((u64, u64), std::time::SystemTime, u64)>,
 }
@@ -161,14 +202,20 @@ impl TargetStamp {
 }
 
 #[derive(Debug)]
+pub(super) enum ClaudeToolTarget {
+    File { target: PathBuf, stamp: TargetStamp },
+    Shell { command: String, cwd: PathBuf },
+}
+
+#[derive(Debug)]
 pub struct ClaudeToolRequest {
     stream: TcpStream,
-    id: String,
-    tool: &'static str,
-    target: PathBuf,
-    stamp: TargetStamp,
-    digest: String,
-    force_approval: bool,
+    pub(super) id: String,
+    pub(super) tool: &'static str,
+    pub(super) kind: ClaudeToolTarget,
+    pub(super) input: Option<Value>,
+    pub(super) digest: String,
+    pub(super) force_approval: bool,
 }
 
 pub struct ClaudeStreamJsonDriver {
@@ -176,6 +223,7 @@ pub struct ClaudeStreamJsonDriver {
     hook: hook::Hook,
     _private: tempfile::TempDir,
     scope: PathBuf,
+    home: PathBuf,
     protected: Vec<PathBuf>,
     permissions: ClaudePermissions,
     shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
@@ -186,12 +234,21 @@ pub struct ClaudeStreamJsonDriver {
     approved: BTreeMap<String, (&'static str, String)>,
     progress: StallDetector,
     denied: BTreeSet<String>,
+    denied_meta: BTreeMap<String, (&'static str, Option<Value>)>,
     messages: BTreeSet<String>,
     partial_blocks: BTreeSet<(String, u64)>,
     current_message: Option<String>,
     frames: VecDeque<ClaudeObservation>,
+    deferred_approvals: VecDeque<Box<ClaudeToolRequest>>,
     initialized: bool,
     model: Option<String>,
+    observed_usage: Option<UsageAmounts>,
+    last_error_detail: Option<String>,
+    tool_inputs: BTreeMap<String, Value>,
+    evidence_inputs: BTreeMap<String, Value>,
+    review_in_flight: bool,
+    pending_audits: Vec<(String, &'static str, bool, Option<String>)>,
+    pending_progress: Vec<(StallDetector, crate::progress::ProgressDecision)>,
     closed: bool,
 }
 
@@ -205,7 +262,24 @@ impl ClaudeStreamJsonDriver {
         resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
-            launch, instance, workspace, data_home, permission, resume, false,
+            launch, instance, workspace, data_home, permission, resume, None, None, false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_configured(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, resume, model, effort, false,
         )
         .await
     }
@@ -216,13 +290,35 @@ impl ClaudeStreamJsonDriver {
         workspace: &Path,
         data_home: &Path,
         permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
-            launch, instance, workspace, data_home, permission, None, true,
+            launch, instance, workspace, data_home, permission, resume, None, None, true,
         )
         .await
     }
 
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    pub fn observed_model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn observed_usage(&self) -> Option<UsageAmounts> {
+        self.observed_usage.clone()
+    }
+
+    pub fn last_error_detail(&self) -> Option<&str> {
+        self.last_error_detail.as_deref()
+    }
+
+    pub fn take_tool_input(&mut self, id: &str) -> Option<Value> {
+        self.tool_inputs.remove(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn connect_scoped(
         launch: AdmittedClaudeLaunch,
         instance: &FrozenRuntimeInstance,
@@ -230,6 +326,8 @@ impl ClaudeStreamJsonDriver {
         data_home: &Path,
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
         worker: bool,
     ) -> Result<Self, &'static str> {
         let mut launch = launch.0;
@@ -267,17 +365,19 @@ impl ClaudeStreamJsonDriver {
             }
             config
         };
-        if ["HOME", "USERPROFILE"].iter().any(|name| {
-            std::env::var_os(name)
-                .and_then(|home| Path::new(&home).join(".claude").canonicalize().ok())
-                .is_some_and(|default| default == config)
-        }) {
-            return Err("runtime_config_dir_requires_isolation");
-        }
-        // Default discovery never reads or mutates the user's ordinary Claude account.
+        // Only configured BYOS instances receive a native config override.
+        // Keep the private HOME and protected paths for all tool execution.
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
         Self::spawn(
-            launch, workspace, data_home, config, permission, resume, worker,
+            launch,
+            workspace,
+            data_home,
+            config,
+            permission,
+            resume,
+            requested_model,
+            requested_effort,
+            worker,
         )
         .await
     }
@@ -290,6 +390,8 @@ impl ClaudeStreamJsonDriver {
         config: PathBuf,
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
         worker: bool,
     ) -> Result<Self, &'static str> {
         let scope = workspace
@@ -349,9 +451,20 @@ impl ClaudeStreamJsonDriver {
         if let Some(config) = control.as_deref() {
             args.extend(["--mcp-config", config]);
         }
-        let model = super::launch_resources::gateway_model();
+        let model = super::launch_resources::gateway_model().or_else(|| {
+            requested_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        });
         if let Some(model) = model.as_deref() {
             args.extend(["--model", model]);
+        }
+        let effort = requested_effort
+            .map(str::trim)
+            .filter(|level| !level.is_empty() && *level != "default");
+        if let Some(effort) = effort {
+            args.extend(["--effort", effort]);
         }
         let mut protected = vec![
             config,
@@ -360,12 +473,20 @@ impl ClaudeStreamJsonDriver {
                 .canonicalize()
                 .map_err(|_| "runtime_scope_unverified")?,
         ];
-        // The supervisor independently verifies isolated worktrees before using
-        // them as the Worker cwd. Every tool target remains inside that root.
+        // The supervisor independently verifies isolated worktrees and authorized
+        // in-place roots before using them as the Worker cwd. Any path inside
+        // Peer home other than a managed worktree or the Global Bot sandbox is
+        // rejected; external folders also protect Peer home from tool access.
         if !worker {
             protected.push(home.clone());
-        } else if !scope.starts_with(home.join("goal-plans/worktrees")) {
-            return Err("runtime_checkout_unverified");
+        } else if scope.starts_with(&home) {
+            let worktrees = home.join("goal-plans/worktrees");
+            let global_sandbox = home.join("global-workspace");
+            if !scope.starts_with(&worktrees) && scope != global_sandbox {
+                return Err("runtime_checkout_unverified");
+            }
+        } else {
+            protected.push(home.clone());
         }
         let instances = crate::manifest::RuntimeInstanceStore::new(&home)
             .list()
@@ -397,6 +518,7 @@ impl ClaudeStreamJsonDriver {
             hook,
             _private: private,
             scope,
+            home,
             protected,
             permissions,
             shell_denial,
@@ -407,12 +529,21 @@ impl ClaudeStreamJsonDriver {
             approved: BTreeMap::new(),
             progress: StallDetector::default(),
             denied: BTreeSet::new(),
+            denied_meta: BTreeMap::new(),
             messages: BTreeSet::new(),
             partial_blocks: BTreeSet::new(),
             current_message: None,
             frames: VecDeque::new(),
+            deferred_approvals: VecDeque::new(),
             initialized: false,
             model: None,
+            observed_usage: None,
+            last_error_detail: None,
+            tool_inputs: BTreeMap::new(),
+            evidence_inputs: BTreeMap::new(),
+            review_in_flight: false,
+            pending_audits: Vec::new(),
+            pending_progress: Vec::new(),
             closed: false,
         };
         if let Err(error) = initialize(&mut driver.cli).await {
@@ -431,6 +562,7 @@ impl ClaudeStreamJsonDriver {
         identity: RuntimeFrozenIdentity,
         transcript: HarnessTranscript,
         prompt: &str,
+        images: &[ExternalImageAttachment],
     ) -> Result<(), &'static str> {
         if self.attempt.is_some()
             || self.closed
@@ -444,16 +576,48 @@ impl ClaudeStreamJsonDriver {
         }
         transcript.begin(&identity, &self.session)?;
         self.attempt = Some((identity, transcript));
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            self.cli.send(&json!({
-                "type":"user","session_id":self.session,"parent_tool_use_id":null,
-                "message":{"role":"user","content":prompt},
-            })),
-        )
-        .await
-        .map_err(|_| "runtime_disconnected")?
-        .map_err(|_| "runtime_disconnected")
+        let content = if images.is_empty() {
+            json!(prompt)
+        } else {
+            let mut blocks = Vec::with_capacity(images.len() + 1);
+            for image in images {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.mime_type,
+                        "data": image.base64(),
+                    },
+                }));
+            }
+            if !prompt.trim().is_empty() {
+                blocks.push(json!({"type": "text", "text": prompt}));
+            }
+            Value::Array(blocks)
+        };
+        let payload = json!({
+            "type": "user",
+            "session_id": self.session,
+            "parent_tool_use_id": null,
+            "message": { "role": "user", "content": content },
+        });
+        if images.is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), self.cli.send(&payload))
+                .await
+                .map_err(|_| "runtime_disconnected")?
+                .map_err(|_| "runtime_disconnected")
+        } else {
+            self.cli
+                .send_with_limit(&payload, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT)
+                .await
+                .map_err(|err| {
+                    if err.to_string().contains("oversize") {
+                        "CONVERSATION_ATTACHMENT_TOO_LARGE"
+                    } else {
+                        "runtime_disconnected"
+                    }
+                })
+        }
     }
 
     pub async fn next(
@@ -470,12 +634,22 @@ impl ClaudeStreamJsonDriver {
             if let Some(frame) = self.frames.pop_front() {
                 return Ok(frame);
             }
+            if self.approved.is_empty()
+                && let Some(request) = self.deferred_approvals.pop_front()
+            {
+                return Ok(ClaudeObservation::Approval(request));
+            }
             if self.progress.stalled() {
                 return Err(STALLED);
             }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("CANCELLED"),
+                frame = self.cli.line(1024 * 1024) => {
+                    let value = serde_json::from_slice(&frame.map_err(|_| "runtime_disconnected")?)
+                        .map_err(|_| "runtime_invalid_frame")?;
+                    self.observe(&value).await?;
+                }
                 accepted = self.hook.listener.accept() => {
                     let (stream, _) = accepted.map_err(|_| "runtime_private_hook_unavailable")?;
                     let request = tokio::select! {
@@ -488,11 +662,6 @@ impl ClaudeStreamJsonDriver {
                     {
                         self.frames.push_back(ClaudeObservation::Approval(Box::new(request)));
                     }
-                }
-                frame = self.cli.line(1024 * 1024) => {
-                    let value = serde_json::from_slice(&frame.map_err(|_| "runtime_disconnected")?)
-                        .map_err(|_| "runtime_invalid_frame")?;
-                    self.observe(&value).await?;
                 }
             }
         }
@@ -512,9 +681,13 @@ impl ClaudeStreamJsonDriver {
             && wire_id(&Value::String(request.tool_use_id.clone())).is_some();
         let fresh = valid && self.requests.insert(request.tool_use_id.clone());
         if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+            let tool: &'static str = if request.tool_name == "Bash" {
+                "Bash"
+            } else {
+                "PowerShell"
+            };
+            let mut denial_reason = self.shell_denial_reason();
             if fresh {
-                let tool = request.tool_name.as_str();
-                self.denied.insert(request.tool_use_id.clone());
                 let param_hash = if let Some(hash) = approval::shell_param_hash(&request) {
                     self.wire_proposal_matches(&request.tool_use_id, tool, &hash, cancel)
                         .await?
@@ -522,6 +695,57 @@ impl ClaudeStreamJsonDriver {
                 } else {
                     None
                 };
+                let sanitized_input = self
+                    .evidence_inputs
+                    .get(&request.tool_use_id)
+                    .cloned()
+                    .unwrap_or_else(|| sanitize_claude_tool_input(&request.tool_input));
+                let summary = summarize_claude_input(tool, Some(&sanitized_input));
+                let command = request.tool_input["command"].as_str();
+                if tool == "Bash"
+                    && !cancel.is_cancelled()
+                    && command.is_some_and(|cmd| self.permissions.allows_bash_command(cmd))
+                    && let Some(digest) = param_hash
+                {
+                    self.approved
+                        .insert(request.tool_use_id.clone(), (tool, digest));
+                    self.audit(&request.tool_use_id, tool, true, summary.as_deref())?;
+                    hook::reply(stream, true)
+                        .await
+                        .map_err(|_| "runtime_private_hook_unavailable")?;
+                    return Ok(None);
+                }
+                if tool == "Bash"
+                    && !cancel.is_cancelled()
+                    && let Some(cmd) =
+                        command.filter(|cmd| self.permissions.admits_bash_for_approval(cmd))
+                    && let Some(digest) = param_hash
+                {
+                    return Ok(Some(ClaudeToolRequest {
+                        stream,
+                        id: request.tool_use_id,
+                        tool,
+                        kind: ClaudeToolTarget::Shell {
+                            command: cmd.to_owned(),
+                            cwd: self.scope.clone(),
+                        },
+                        input: Some(sanitized_input),
+                        digest,
+                        force_approval: true,
+                    }));
+                }
+                if self.permissions.is_read_only() {
+                    denial_reason = "runtime_shell_permission_tier_denied";
+                } else if tool == "Bash"
+                    && command.is_some_and(super::permissions::command_accesses_protected_resource)
+                {
+                    denial_reason = "protected_command_denied";
+                }
+                self.denied.insert(request.tool_use_id.clone());
+                self.denied_meta.insert(
+                    request.tool_use_id.clone(),
+                    (tool, Some(sanitized_input.clone())),
+                );
                 let (identity, transcript) =
                     self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
                 transcript.claude_hook_decision(
@@ -529,12 +753,18 @@ impl ClaudeStreamJsonDriver {
                     &request.tool_use_id,
                     tool,
                     false,
-                    Some((self.shell_denial_reason(), param_hash.as_deref())),
+                    Some((denial_reason, param_hash.as_deref())),
+                    summary.as_deref(),
                 )?;
+                self.frames.push_back(ClaudeObservation::ToolDenied {
+                    id: request.tool_use_id,
+                    name: tool,
+                    input: Some(sanitized_input),
+                    reason: denial_reason,
+                });
             }
-            // No native launch consumer exists in this candidate. Even a
-            // valid private callback cannot confer execution authority.
-            hook::reply_denied(stream, self.shell_denial_reason())
+            // PowerShell, ReadOnly, and protected-path/secret Bash remain closed.
+            hook::reply_denied(stream, denial_reason)
                 .await
                 .map_err(|_| "runtime_private_hook_unavailable")?;
             return Ok(None);
@@ -542,16 +772,37 @@ impl ClaudeStreamJsonDriver {
         if fresh
             && !cancel.is_cancelled()
             && super::launch_resources::control_endpoint().is_some()
-            && matches!(
-                request.tool_name.as_str(),
-                "mcp__peer_control__workspace_read"
-                    | "mcp__peer_control__memory_read"
-                    | "mcp__peer_control__memory_propose"
-                    | "mcp__peer_control__matter_update"
-            )
+            && super::launch_resources::allows_control_tool(&request.tool_name)
         {
             // This releases only the native forwarding hook. The private
             // server still checks its scope and the Core tool admission.
+            hook::reply(stream, true)
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
+        if fresh
+            && !cancel.is_cancelled()
+            && let Some((tool, target)) = self.discovery_target(&request)
+            && self.permissions.decide(
+                RuntimeToolAccess::Read,
+                target.starts_with(&self.scope),
+                false,
+            ) == RuntimePermissionDecision::CheckGrant
+            && let Some(digest) = super::approval::digest(&request.tool_input)
+            && self
+                .wire_proposal_matches(&request.tool_use_id, tool, &digest, cancel)
+                .await?
+        {
+            let sanitized_input = self
+                .evidence_inputs
+                .get(&request.tool_use_id)
+                .cloned()
+                .unwrap_or_else(|| sanitize_claude_tool_input(&request.tool_input));
+            let summary = summarize_claude_input(tool, Some(&sanitized_input));
+            self.approved
+                .insert(request.tool_use_id.clone(), (tool, digest));
+            self.audit(&request.tool_use_id, tool, true, summary.as_deref())?;
             hook::reply(stream, true)
                 .await
                 .map_err(|_| "runtime_private_hook_unavailable")?;
@@ -568,20 +819,42 @@ impl ClaudeStreamJsonDriver {
                     .wire_proposal_matches(&request.tool_use_id, tool, &digest, cancel)
                     .await?
             {
+                let sanitized_input = self
+                    .evidence_inputs
+                    .get(&request.tool_use_id)
+                    .cloned()
+                    .unwrap_or_else(|| sanitize_claude_tool_input(&request.tool_input));
                 return Ok(Some(ClaudeToolRequest {
                     stream,
                     id: request.tool_use_id,
                     tool,
-                    target,
-                    stamp,
+                    kind: ClaudeToolTarget::File { target, stamp },
+                    input: Some(sanitized_input),
                     digest,
                     force_approval: decision == RuntimePermissionDecision::Ask,
                 }));
             }
         }
         if fresh {
+            let denied_tool = known_claude_tool_name(&request.tool_name);
+            let sanitized_input = self
+                .evidence_inputs
+                .get(&request.tool_use_id)
+                .cloned()
+                .unwrap_or_else(|| sanitize_claude_tool_input(&request.tool_input));
+            let summary = summarize_claude_input(denied_tool, Some(&sanitized_input));
             self.denied.insert(request.tool_use_id.clone());
-            self.audit(&request.tool_use_id, "unsupported", false)?;
+            self.denied_meta.insert(
+                request.tool_use_id.clone(),
+                (denied_tool, Some(sanitized_input.clone())),
+            );
+            self.audit(&request.tool_use_id, denied_tool, false, summary.as_deref())?;
+            self.frames.push_back(ClaudeObservation::ToolDenied {
+                id: request.tool_use_id,
+                name: denied_tool,
+                input: Some(sanitized_input),
+                reason: "runtime_policy_denied",
+            });
         }
         let _ = hook::reply(stream, false).await;
         Ok(None)
@@ -614,29 +887,115 @@ impl ClaudeStreamJsonDriver {
         }
     }
 
+    fn discovery_target(&self, request: &hook::Request) -> Option<(&'static str, PathBuf)> {
+        let tool: &'static str = match request.tool_name.as_str() {
+            "Glob" => "Glob",
+            "Grep" => "Grep",
+            "LS" => "LS",
+            _ => return None,
+        };
+        let args = request.tool_input.as_object()?;
+        for key in ["path", "glob", "pattern"] {
+            if let Some(value) = args.get(key) {
+                match value {
+                    Value::Null => {}
+                    Value::String(text) => {
+                        if text.contains(['\r', '\n', '\0']) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if matches!(tool, "Glob" | "Grep") {
+            for key in ["glob", "pattern"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str)
+                    && !safe_discovery_pattern(text, key == "glob" || tool == "Glob")
+                {
+                    return None;
+                }
+            }
+        }
+        let target = match args.get("path").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => self.scope.clone(),
+            Some(raw) => {
+                if raw.starts_with('~') {
+                    return None;
+                }
+                let raw_path = Path::new(raw);
+                let has_parent_dir = raw_path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    self.scope.join(raw_path)
+                };
+                if let Ok(rel) = candidate.strip_prefix(&self.scope) {
+                    if !has_parent_dir && protected_runtime_path(rel) {
+                        return None;
+                    }
+                } else if !has_parent_dir && protected_runtime_path(raw_path) {
+                    return None;
+                }
+                if has_parent_dir && protected_runtime_path(raw_path) {
+                    return None;
+                }
+                if candidate.exists() {
+                    candidate.canonicalize().ok()?
+                } else if has_parent_dir {
+                    return None;
+                } else {
+                    runtime_file_target(&self.scope, &candidate)?
+                }
+            }
+        };
+        if !self.safe_read_target(&target) {
+            return None;
+        }
+        Some((tool, target))
+    }
+
     fn tool_target(
         &self,
         request: &hook::Request,
     ) -> Option<(&'static str, PathBuf, RuntimeToolAccess)> {
         let input = &request.tool_input;
-        let raw = Path::new(input["file_path"].as_str()?);
+        let raw_str = input["file_path"].as_str()?.trim();
+        if raw_str.is_empty() || raw_str.starts_with('~') || raw_str.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        let raw = Path::new(raw_str);
+        let args = input.as_object()?;
+        let only = |allowed: &[&str]| args.keys().all(|key| allowed.contains(&key.as_str()));
+        if request.tool_name == "Read" {
+            if !only(&["file_path", "offset", "limit", "pages"]) {
+                return None;
+            }
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                self.scope.join(raw)
+            };
+            let raw_check = raw.strip_prefix(&self.scope).unwrap_or(raw);
+            if protected_runtime_path(raw_check) {
+                return None;
+            }
+            let target = candidate.canonicalize().ok()?;
+            if !target.is_file() || !self.safe_read_target(&target) {
+                return None;
+            }
+            return Some(("Read", target, RuntimeToolAccess::Read));
+        }
         if !raw.is_absolute() {
             return None;
         }
         let target = runtime_file_target(&self.scope, raw)?;
-        if !self.safe_target(&target) {
+        if !self.safe_write_target(&target) {
             return None;
         }
-        let args = input.as_object()?;
-        let only = |allowed: &[&str]| args.keys().all(|key| allowed.contains(&key.as_str()));
         let tool = match request.tool_name.as_str() {
-            "Read"
-                if only(&["file_path", "offset", "limit", "pages"])
-                    && target.starts_with(&self.scope)
-                    && target.is_file() =>
-            {
-                ("Read", RuntimeToolAccess::Read)
-            }
             "Edit"
                 if only(&["file_path", "old_string", "new_string", "replace_all"])
                     && input["old_string"].is_string()
@@ -653,7 +1012,7 @@ impl ClaudeStreamJsonDriver {
         Some((tool.0, target, tool.1))
     }
 
-    fn safe_target(&self, target: &Path) -> bool {
+    fn safe_write_target(&self, target: &Path) -> bool {
         target.starts_with(&self.scope)
             && target
                 .strip_prefix(&self.scope)
@@ -661,22 +1020,72 @@ impl ClaudeStreamJsonDriver {
             && !self.protected.iter().any(|root| target.starts_with(root))
     }
 
-    async fn decide(
+    fn safe_read_target(&self, target: &Path) -> bool {
+        if self.protected.iter().any(|root| target.starts_with(root)) {
+            return false;
+        }
+        if let Ok(rel) = target.strip_prefix(&self.scope) {
+            return !protected_runtime_path(rel);
+        }
+        // Managed Bot sandboxes never read outside their own directory.
+        if self.scope.parent() == Some(self.home.join("projects/managed").as_path()) {
+            return false;
+        }
+        // Host data home (including project-runtime, credentials, other worktrees)
+        // stays strictly closed outside `self.scope`.
+        if target.starts_with(&self.home) {
+            return false;
+        }
+        !protected_runtime_path(target)
+            && !crate::manifest::contains_high_confidence_secret(&target.to_string_lossy())
+    }
+
+    pub(super) async fn defer_approval(
+        &mut self,
+        request: Box<ClaudeToolRequest>,
+    ) -> Result<(), &'static str> {
+        if self.deferred_approvals.len() >= 16 {
+            self.decide(*request, false).await?;
+            return Ok(());
+        }
+        self.deferred_approvals.push_back(request);
+        Ok(())
+    }
+
+    pub(super) async fn decide(
         &mut self,
         request: ClaudeToolRequest,
         allowed: bool,
     ) -> Result<bool, &'static str> {
-        let allowed = allowed
-            && runtime_file_target(&self.scope, &request.target).as_ref() == Some(&request.target)
-            && TargetStamp::read(&request.target).as_ref() == Some(&request.stamp)
-            && self.safe_target(&request.target);
+        let allowed = match &request.kind {
+            ClaudeToolTarget::File { target, stamp } => {
+                let safe = if request.tool == "Read" {
+                    target.is_file()
+                        && target.canonicalize().ok().as_ref() == Some(target)
+                        && self.safe_read_target(target)
+                } else {
+                    runtime_file_target(&self.scope, target).as_ref() == Some(target)
+                        && self.safe_write_target(target)
+                };
+                allowed && safe && TargetStamp::read(target).as_ref() == Some(stamp)
+            }
+            ClaudeToolTarget::Shell { command, cwd } => {
+                allowed
+                    && cwd == &self.scope
+                    && self.scope.is_dir()
+                    && self.permissions.admits_bash_for_approval(command)
+            }
+        };
+        let summary = summarize_claude_input(request.tool, request.input.as_ref());
         if allowed {
             self.approved
                 .insert(request.id.clone(), (request.tool, request.digest));
         } else {
             self.denied.insert(request.id.clone());
+            self.denied_meta
+                .insert(request.id.clone(), (request.tool, request.input));
         }
-        let audit = self.audit(&request.id, request.tool, allowed);
+        let audit = self.audit(&request.id, request.tool, allowed, summary.as_deref());
         let sent = hook::reply(request.stream, allowed && audit.is_ok()).await;
         audit?;
         if allowed {
@@ -685,9 +1094,49 @@ impl ClaudeStreamJsonDriver {
         Ok(allowed)
     }
 
-    fn audit(&self, id: &str, tool: &str, allowed: bool) -> Result<(), &'static str> {
+    pub(super) fn set_review_in_flight(&mut self, active: bool) {
+        self.review_in_flight = active;
+    }
+
+    pub(super) fn flush_pending_transcript(&mut self) -> Result<(), &'static str> {
+        let audits = std::mem::take(&mut self.pending_audits);
+        let progress = std::mem::take(&mut self.pending_progress);
+        if audits.is_empty() && progress.is_empty() {
+            return Ok(());
+        }
+        let Some((identity, transcript)) = self.attempt.as_ref() else {
+            return Ok(());
+        };
+        for (id, tool, allowed, summary) in audits {
+            transcript.claude_hook_decision(
+                identity,
+                &id,
+                tool,
+                allowed,
+                None,
+                summary.as_deref(),
+            )?;
+        }
+        for (detector, decision) in progress {
+            transcript.record_progress(identity, &detector, decision)?;
+        }
+        Ok(())
+    }
+
+    fn audit(
+        &mut self,
+        id: &str,
+        tool: &'static str,
+        allowed: bool,
+        summary: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if self.review_in_flight {
+            self.pending_audits
+                .push((id.to_owned(), tool, allowed, summary.map(str::to_owned)));
+            return Ok(());
+        }
         let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
-        transcript.claude_hook_decision(identity, id, tool, allowed, None)
+        transcript.claude_hook_decision(identity, id, tool, allowed, None, summary)
     }
 
     async fn wait_during_review(&mut self) -> &'static str {
@@ -711,6 +1160,9 @@ impl ClaudeStreamJsonDriver {
     }
 
     async fn observe(&mut self, event: &Value) -> Result<(), &'static str> {
+        if event["type"] == "error" || (event["type"] == "assistant" && !event["error"].is_null()) {
+            return Err("runtime_invalid_frame");
+        }
         if event["type"] == "control_request" {
             let id = wire_id(&event["request_id"]).ok_or("runtime_invalid_frame")?;
             tokio::time::timeout(Duration::from_secs(2), self.cli.send(&json!({
@@ -721,7 +1173,11 @@ impl ClaudeStreamJsonDriver {
         if event["type"] == "control_response" {
             return Ok(());
         }
-        if event["session_id"] != self.session {
+        let pre_init_error_result = !self.initialized
+            && event["type"] == "result"
+            && event["is_error"] == true
+            && event["session_id"].is_null();
+        if !pre_init_error_result && event["session_id"] != self.session {
             return Err("runtime_scope_mismatch");
         }
         if event["type"] == "system" && event["subtype"] == "init" {
@@ -742,7 +1198,7 @@ impl ClaudeStreamJsonDriver {
         match event["type"].as_str() {
             Some("stream_event") if self.initialized => self.partial(&event["event"])?,
             Some("assistant") if self.initialized => self.assistant(&event["message"])?,
-            Some("user") if self.initialized => self.tool_results(&event["message"]["content"])?,
+            Some("user") if self.initialized => self.tool_results(event)?,
             Some("result") => self.finish(event)?,
             Some("stream_event" | "assistant" | "user") => return Err("runtime_invalid_frame"),
             _ => {}
@@ -813,6 +1269,9 @@ impl ClaudeStreamJsonDriver {
                     let id = wire_id(&block["id"]).ok_or("runtime_invalid_frame")?;
                     let name = match block["name"].as_str() {
                         Some("Read") => "Read",
+                        Some("Glob") => "Glob",
+                        Some("Grep") => "Grep",
+                        Some("LS") => "LS",
                         Some("Write") => "Write",
                         Some("Edit") => "Edit",
                         Some("Bash") => "Bash",
@@ -825,6 +1284,13 @@ impl ClaudeStreamJsonDriver {
                     let digest =
                         super::approval::digest(&block["input"]).ok_or("runtime_invalid_frame")?;
                     self.proposals.insert(id.into(), (name.into(), digest));
+                    let sanitized = sanitize_claude_tool_input(&block["input"]);
+                    if self.tool_inputs.len() < 128 {
+                        self.tool_inputs.insert(id.into(), sanitized.clone());
+                    }
+                    if self.evidence_inputs.len() < 256 {
+                        self.evidence_inputs.insert(id.into(), sanitized);
+                    }
                     Some(ClaudeObservation::ToolProposed {
                         id: id.into(),
                         name,
@@ -837,7 +1303,9 @@ impl ClaudeStreamJsonDriver {
         Ok(())
     }
 
-    fn tool_results(&mut self, content: &Value) -> Result<(), &'static str> {
+    fn tool_results(&mut self, event: &Value) -> Result<(), &'static str> {
+        let content = &event["message"]["content"];
+        let tool_use_result = event.get("tool_use_result");
         for block in content
             .as_array()
             .into_iter()
@@ -845,6 +1313,8 @@ impl ClaudeStreamJsonDriver {
             .filter(|b| b["type"] == "tool_result")
         {
             let id = wire_id(&block["tool_use_id"]).ok_or("runtime_invalid_frame")?;
+            let input = self.evidence_inputs.remove(id);
+            let (output_preview, exit_code) = extract_claude_tool_output(block, tool_use_result);
             if let Some((name, digest)) = self.approved.remove(id) {
                 let succeeded = block["is_error"] != true;
                 let fact = ProgressFact::settled(
@@ -854,23 +1324,39 @@ impl ClaudeStreamJsonDriver {
                     id,
                 );
                 let decision = self.progress.settle_round(fact);
-                let (identity, transcript) =
-                    self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
-                transcript.record_progress(identity, &self.progress, decision)?;
+                if self.review_in_flight {
+                    self.pending_progress
+                        .push((self.progress.clone(), decision));
+                } else {
+                    let (identity, transcript) =
+                        self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+                    transcript.record_progress(identity, &self.progress, decision)?;
+                }
                 self.frames.push_back(ClaudeObservation::ToolResult {
                     id: id.into(),
                     name,
                     succeeded,
+                    input,
+                    output_preview,
+                    exit_code,
                 });
             } else if block["is_error"] != true {
                 // A successful tool_result without a released hook decision
                 // is a containment failure, even when the CLI claims success.
                 return Err("runtime_unapproved_tool_result");
             } else if self.denied.remove(id) {
+                let meta_input = self
+                    .denied_meta
+                    .remove(id)
+                    .and_then(|(_, saved)| saved)
+                    .or(input);
                 self.frames.push_back(ClaudeObservation::ToolResult {
                     id: id.into(),
                     name: "denied",
                     succeeded: false,
+                    input: meta_input,
+                    output_preview,
+                    exit_code,
                 });
             }
             self.proposals.remove(id);
@@ -879,14 +1365,17 @@ impl ClaudeStreamJsonDriver {
     }
 
     fn finish(&mut self, event: &Value) -> Result<(), &'static str> {
+        self.review_in_flight = false;
+        self.flush_pending_transcript()?;
         if !self.approved.is_empty() {
             return Err("runtime_attempt_effect_unknown");
         }
         let kind = event["subtype"].as_str().ok_or("runtime_invalid_frame")?;
-        let success = self.initialized && kind == "success" && event["is_error"] == false;
+        let success = self.initialized && clean_result(kind, event);
         let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
         if let Some(usage) = event.get("usage").filter(|value| !value.is_null()) {
             let amounts = claude_usage(usage)?;
+            self.observed_usage = Some(amounts.clone());
             let event_id = wire_id(&event["uuid"]).unwrap_or(&identity.attempt_id);
             let reference = event["total_cost_usd"]
                 .as_f64()
@@ -900,6 +1389,9 @@ impl ClaudeStreamJsonDriver {
                 reference,
                 self.model.as_deref(),
             )?;
+        }
+        if !success {
+            self.last_error_detail = extract_claude_error_detail(event);
         }
         transcript.finish(
             identity,
@@ -920,12 +1412,18 @@ impl ClaudeStreamJsonDriver {
         if self.closed {
             return Ok(());
         }
+        self.review_in_flight = false;
+        let _ = self.flush_pending_transcript();
         for frame in std::mem::take(&mut self.frames) {
             if let ClaudeObservation::Approval(request) = frame {
                 let _ =
                     tokio::time::timeout(Duration::from_millis(25), self.decide(*request, false))
                         .await;
             }
+        }
+        for request in std::mem::take(&mut self.deferred_approvals) {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(25), self.decide(*request, false)).await;
         }
         let active = self.attempt.is_some();
         if active {
@@ -988,4 +1486,229 @@ fn claude_usage(usage: &Value) -> Result<UsageAmounts, &'static str> {
         cache_write_tokens,
         total_tokens,
     })
+}
+
+fn clip_str(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn known_claude_tool_name(name: &str) -> &'static str {
+    match name {
+        "Read" => "Read",
+        "Glob" => "Glob",
+        "Grep" => "Grep",
+        "LS" => "LS",
+        "Write" => "Write",
+        "Edit" => "Edit",
+        "Bash" => "Bash",
+        "PowerShell" => "PowerShell",
+        _ => "unsupported",
+    }
+}
+
+pub(super) fn summarize_claude_input(tool: &str, input: Option<&Value>) -> Option<String> {
+    let input = input?;
+    let raw = match tool {
+        "Bash" | "PowerShell" => input["command"].as_str(),
+        "Read" | "Write" | "Edit" => input["file_path"].as_str(),
+        "Glob" | "Grep" | "LS" => input["pattern"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .or_else(|| input["glob"].as_str()),
+        _ => input["command"]
+            .as_str()
+            .or_else(|| input["file_path"].as_str())
+            .or_else(|| input["path"].as_str()),
+    }?;
+    let redacted = peer_store::memory_markdown::redact_credential_text(raw);
+    let single_line: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = single_line.trim();
+    (!trimmed.is_empty()).then(|| clip_str(trimmed, 240).to_owned())
+}
+
+fn extract_claude_tool_output(
+    block: &Value,
+    tool_use_result: Option<&Value>,
+) -> (Option<String>, Option<i32>) {
+    let exit_code = block
+        .get("exitCode")
+        .or_else(|| block.get("exit_code"))
+        .or_else(|| tool_use_result.and_then(|r| r.get("exitCode").or_else(|| r.get("exit_code"))))
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
+    let mut parts = Vec::new();
+    match &block["content"] {
+        Value::String(s) if !s.trim().is_empty() => parts.push(s.as_str().to_owned()),
+        Value::Array(items) => {
+            for item in items.iter().take(16) {
+                if let Some(text) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    if parts.is_empty()
+        && let Some(res) = tool_use_result
+    {
+        if let Some(stdout) = res["stdout"].as_str().filter(|s| !s.trim().is_empty()) {
+            parts.push(stdout.to_owned());
+        }
+        if let Some(stderr) = res["stderr"].as_str().filter(|s| !s.trim().is_empty()) {
+            parts.push(stderr.to_owned());
+        }
+    }
+    let preview = if parts.is_empty() {
+        None
+    } else {
+        let joined = parts.join("\n");
+        let redacted = peer_store::memory_markdown::redact_credential_text(&joined);
+        let cleaned: String = redacted
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() <= 512 {
+            Some(trimmed.to_owned())
+        } else {
+            let head = clip_str(trimmed, 300);
+            let mut tail_start = trimmed.len().saturating_sub(200);
+            while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            Some(format!("{head} ... {}", &trimmed[tail_start..]))
+        }
+    };
+    (preview, exit_code)
+}
+
+fn sanitize_claude_tool_input(input: &Value) -> Value {
+    let Some(map) = input.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in map.iter().take(16) {
+        match value {
+            Value::String(s) => {
+                let redacted = peer_store::memory_markdown::redact_credential_text(s);
+                if crate::manifest::contains_high_confidence_secret(&redacted)
+                    || (redacted == *s && crate::manifest::contains_secret(&redacted))
+                {
+                    out.insert(key.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(key.clone(), json!(clip_str(&redacted, 512)));
+                }
+            }
+            Value::Number(_) | Value::Bool(_) | Value::Null => {
+                out.insert(key.clone(), value.clone());
+            }
+            other => {
+                let raw = other.to_string();
+                let text = peer_store::memory_markdown::redact_credential_text(&raw);
+                if crate::manifest::contains_high_confidence_secret(&text)
+                    || (text == raw && crate::manifest::contains_secret(&text))
+                {
+                    out.insert(key.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(key.clone(), json!(clip_str(&text, 512)));
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn extract_claude_error_detail(event: &Value) -> Option<String> {
+    let raw = event["result"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            event["errors"].as_array().and_then(|arr| {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v["message"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                (!joined.is_empty()).then(|| joined.join("; "))
+            })
+        })?;
+    if crate::manifest::contains_secret(&raw) {
+        return Some("[redacted]".to_owned());
+    }
+    Some(clip_str(&raw, 1024).to_owned())
+}
+
+fn safe_discovery_pattern(text: &str, is_path_glob: bool) -> bool {
+    let trimmed = text.trim();
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    if is_path_glob {
+        if trimmed.starts_with(['/', '\\', '~']) || Path::new(trimmed).is_absolute() {
+            return false;
+        }
+        if trimmed.as_bytes().get(1) == Some(&b':') {
+            return false;
+        }
+    }
+    if protected_runtime_path(Path::new(trimmed)) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        ".ssh",
+        ".aws",
+        ".git",
+        ".claude",
+        ".peer-agent",
+        ".netrc",
+        "id_rsa",
+        "credentials.json",
+        "credentials.vault.json",
+        ".git-credentials",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    !lower.contains(".env")
+        || lower.contains(".env.example")
+        || lower.contains(".env.sample")
+        || lower.contains(".env.template")
+}
+
+fn clean_result(kind: &str, event: &Value) -> bool {
+    kind == "success" && event["is_error"] == false && event["error"].is_null()
+}
+#[test]
+fn conflicting_results_fail_closed() {
+    for result in [
+        json!({"is_error":true}),
+        json!({"is_error":false,"error":"late failure"}),
+        Value::Null,
+    ] {
+        assert!(!clean_result("success", &result))
+    }
+    assert!(clean_result("success", &json!({"is_error":false})));
 }

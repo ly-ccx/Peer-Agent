@@ -16,10 +16,7 @@ use crate::{
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
-    verifier::{
-        WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES, delegated_access,
-        resolve_work_session_profile_with_interactive,
-    },
+    verifier::{delegated_access, resolve_work_session_profile_with_interactive},
     worktree::{self, Baseline, GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle},
 };
 use peer_protocol::{
@@ -58,15 +55,22 @@ use std::{
 
 mod approval_recovery;
 pub(crate) mod autonomy;
+pub(crate) mod checkpoint;
 mod coordination_erasure;
 mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
+pub(crate) use followup::SessionMessageSender;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
-mod external_worker;
+mod external_verifier;
+pub(crate) mod external_worker;
+pub(crate) mod gate;
 mod runtime_identity;
+mod terminal;
 mod verification;
+mod worker_fence;
 mod worktree_lifecycle;
+pub use worktree_lifecycle::{DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, WorktreeGcSweepReport};
 pub(crate) use worktree_lifecycle::{
     WORKTREE_WRITE_RECONCILIATION, worktree_write_reconciliation_pending,
 };
@@ -188,7 +192,7 @@ struct MaintenancePlanProjection {
 
 #[derive(Debug, Default)]
 struct PlanIndexCache {
-    index_stamp: Option<FileStamp>,
+    index_stamp: Option<peer_store::SourceRevision>,
     index_rows: Vec<PlanIndexMetaRow>,
     /// Maps `plan_id -> (stamp, Some(summary) | None for non-delegated plans)`.
     entries: HashMap<String, (FileStamp, Option<WorkSessionSummary>)>,
@@ -615,6 +619,14 @@ pub struct WorkSessionReport {
     pub pending_agent_question: Option<String>,
     pub worker_output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
@@ -689,8 +701,11 @@ pub struct SessionSupervisor {
     inbox: ProjectInbox,
     scheduler: ExecutionScheduler,
     worktrees: GoalWorktreeAdapter,
+    path_leases: Arc<crate::matter::path_lease::PathLeaseManager>,
     plan_cache: Mutex<PlanIndexCache>,
     transitions: Arc<Mutex<()>>,
+    worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
+    cleanup_previews: Mutex<worktree::workbench::Previews>,
     parent_coordination: Option<Arc<crate::CoordinationHub>>,
     verifying_sessions: Mutex<HashMap<String, verification::ActiveVerification>>,
     interactive_bridge: RwLock<Option<Arc<dyn InteractiveContentBridge>>>,
@@ -804,6 +819,9 @@ fn normalize_model_selection_slot(raw: &Value) -> Value {
     {
         slot["reasoningEffort"] = json!(effort);
     }
+    if let Some(runtime) = raw["runtimeId"].as_str() {
+        slot["runtimeId"] = json!(runtime);
+    }
     if let Some(fast) = raw["fastMode"].as_bool() {
         slot["fastMode"] = json!(fast);
     }
@@ -827,6 +845,70 @@ fn canonical_model_selection_snapshot(worker_raw: &Value, resolved_at: &str) -> 
     })
 }
 
+fn placeholder_model_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+}
+
+fn is_placeholder_provider(value: &str) -> bool {
+    placeholder_model_name(value) || value.eq_ignore_ascii_case("native")
+}
+
+/// A slot the dispatcher did not choose. `{ modelProviderId: "m-1" }` is explicit
+/// even without a model id; `"default"` plus a native provider is not.
+fn worker_slot_is_unspecified(raw: &Value) -> bool {
+    if let Some(text) = raw.as_str() {
+        return placeholder_model_name(text);
+    }
+    if !raw.is_object() {
+        return true;
+    }
+    let model = raw["modelId"].as_str().unwrap_or("").trim();
+    if !placeholder_model_name(model) {
+        return false;
+    }
+    let provider = raw["modelProviderId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            raw["providerId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+    provider.is_none_or(is_placeholder_provider)
+}
+
+/// Peer dispatches with no override used to freeze the placeholder `"default"`.
+/// Persist the same role resolution the episode loads when nothing is frozen.
+fn resolved_dispatch_worker_selection(
+    home: &Path,
+    read_only: bool,
+    peer: bool,
+    profile_policy: Option<&Value>,
+    explicit: &Value,
+) -> Value {
+    if !peer || !worker_slot_is_unspecified(explicit) {
+        return explicit.clone();
+    }
+    peer_runtime::model_catalog::resolve_role_model(
+        home,
+        if read_only {
+            "explorer"
+        } else {
+            "session_worker"
+        },
+        profile_policy,
+        None,
+        None,
+        None,
+        false,
+    )
+    .map(|selection| selection.selection)
+    .unwrap_or_else(|_| explicit.clone())
+}
+
 fn plan_approval_required(policy: &str, read_only: bool) -> bool {
     match policy {
         "always" => true,
@@ -835,7 +917,7 @@ fn plan_approval_required(policy: &str, read_only: bool) -> bool {
     }
 }
 
-fn derive_session_status(plan: &Value) -> String {
+pub(crate) fn derive_session_status(plan: &Value) -> String {
     let origin = &plan["delegationOrigin"];
     let runner = &plan["runner"];
     let superseded = origin["supersededBy"]
@@ -1094,6 +1176,13 @@ fn authorizes_objective_auto_accept(raw: &str) -> bool {
     allow_re.is_match(&clean)
 }
 
+struct WorkerFailure<'a> {
+    preparation: Option<peer_protocol::projection::FailureFacts>,
+    code: &'a str,
+    detail: &'a str,
+    diagnostic: Option<&'a peer_protocol::project_matter::MatterRunFailure>,
+}
+
 impl SessionSupervisor {
     fn objective_acceptance_policy(&self, workspace_id: &str, objective_id: &str) -> &'static str {
         let Ok(Some(item)) = ObjectiveStore::new(&self.data_home).get(workspace_id, objective_id)
@@ -1124,13 +1213,56 @@ impl SessionSupervisor {
 
     /// Reads the combined user message text for one or more anchor message IDs
     /// in a parent project-agent conversation.
+    fn registered_bot_parent(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<(String, String)>, ProjectError> {
+        let Some(profile) = self.profiles.read_strict(workspace)? else {
+            return Ok(None);
+        };
+        let Some(bot) = profile.registration_id.as_deref() else {
+            return Ok(None);
+        };
+        if !profile.is_active() {
+            return Err(ProjectError::code("BOT_NOT_BOUND"));
+        }
+        let logical = peer_store::matter::MatterStore::new(&self.data_home)
+            .read(workspace, |r| {
+                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .registered_logical(bot)
+            })
+            .map_err(|_| ProjectError::code("BOT_NOT_BOUND"))?;
+        Ok(Some((bot.to_owned(), logical)))
+    }
+
     pub(crate) fn anchor_text_for_ids(
         &self,
+        workspace: &str,
         parent_conv_id: &str,
         anchor_ids: &[String],
     ) -> String {
         if parent_conv_id.is_empty() || anchor_ids.is_empty() {
             return String::new();
+        }
+        match self.registered_bot_parent(workspace) {
+            Ok(Some((bot, l))) if l == parent_conv_id => {
+                let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                else {
+                    return String::new();
+                };
+                let Ok(snapshot) = k.interaction_snapshot(workspace, &bot, &l, None) else {
+                    return String::new();
+                };
+                return anchor_ids
+                    .iter()
+                    .filter_map(|id| snapshot.message(id).ok())
+                    .filter_map(|row| crate::vnext::conversation::message(workspace, row))
+                    .filter_map(|m| m["content"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            Err(_) => return String::new(),
+            _ => {}
         }
         let Ok(msgs) = crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
         else {
@@ -1178,25 +1310,12 @@ impl SessionSupervisor {
         if ids.is_empty() {
             return String::new();
         }
+        let workspace = origin["workspaceId"].as_str().unwrap_or("");
+        if !matches!(self.registered_bot_parent(workspace), Ok(None)) {
+            return self.anchor_text_for_ids(workspace, parent_conv_id, &ids);
+        }
         if let Some(cache) = parent_anchors {
             let map = cache.entry(parent_conv_id.to_owned()).or_insert_with(|| {
-                let workspace = origin["workspaceId"].as_str().unwrap_or("");
-                if self
-                    .profiles
-                    .read(workspace)
-                    .filter(BotProfile::is_active)
-                    .is_some_and(|profile| {
-                        profile.agent_conversation_id.as_deref() == Some(parent_conv_id)
-                    })
-                    && let Ok(reader) = self.conversations.interaction_reader(
-                        workspace,
-                        parent_conv_id,
-                        crate::bot_interactions::project,
-                    )
-                    && let Ok(anchors) = reader.anchor_texts()
-                {
-                    return anchors;
-                }
                 crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
                     .ok()
                     .map(|msgs| {
@@ -1216,7 +1335,7 @@ impl SessionSupervisor {
                 .collect::<Vec<_>>()
                 .join("\n")
         } else {
-            self.anchor_text_for_ids(parent_conv_id, &ids)
+            self.anchor_text_for_ids(workspace, parent_conv_id, &ids)
         }
     }
 
@@ -1232,6 +1351,9 @@ impl SessionSupervisor {
         summary: &WorkSessionSummary,
         parent_anchors: &mut HashMap<String, HashMap<String, String>>,
     ) -> bool {
+        if crate::matter::is_matter_owned_plan(plan) {
+            return false;
+        }
         if plan["status"].as_str() != Some("completed") {
             return false;
         }
@@ -1316,6 +1438,9 @@ impl SessionSupervisor {
         plan: &Value,
         summary: &WorkSessionSummary,
     ) -> bool {
+        if crate::matter::is_matter_owned_plan(plan) {
+            return false;
+        }
         if matches!(
             plan["delegationOrigin"]["phase"].as_str(),
             Some("paused" | "superseded" | "queued" | "awaiting_approval")
@@ -1431,6 +1556,12 @@ impl SessionSupervisor {
         let plan = self
             .read_settled_plan_projection(&summary)
             .or_else(|| self.read_projection_plan(&summary.plan_id).ok());
+        let matter_owner = self.project_matter_owner(&summary, plan.as_deref());
+        let matter_owned = matter_owner.is_some()
+            || summary.matter_id.is_some()
+            || plan
+                .as_deref()
+                .is_some_and(crate::matter::is_matter_owned_plan);
         if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
@@ -1449,19 +1580,18 @@ impl SessionSupervisor {
             phase_label = (!lc.status_label.is_empty()).then_some(lc.status_label);
             follow_up = Some(lc.follow_up);
             if resolved_status == "result_ready" && !summary.accepted {
-                result_confirmation_required = Some(human_gate);
+                result_confirmation_required = Some(!matter_owned && human_gate);
             } else if resolved_status == "waiting_user" {
                 if summary.phase == "queued" {
                     queue_reason = dependencies.queue_reason(plan, &summary.workspace_id);
                 }
                 completion_review_required =
-                    self.compute_completion_review_required(plan, &summary);
+                    !matter_owned && self.compute_completion_review_required(plan, &summary);
             }
         } else if summary.status == "result_ready" && !summary.accepted {
-            result_confirmation_required = Some(true);
+            result_confirmation_required = Some(!matter_owned);
         }
 
-        let matter_owner = self.project_matter_owner(&summary, plan.as_deref());
         BotListSession {
             matter_owner,
             session_id: summary.session_id,
@@ -1506,6 +1636,10 @@ impl SessionSupervisor {
         Self::new_for_surface(data_home, HostSurface::Tui, concurrency)
     }
 
+    pub(crate) fn data_home(&self) -> &Path {
+        &self.data_home
+    }
+
     pub fn new_for_surface(
         data_home: impl AsRef<Path>,
         surface: HostSurface,
@@ -1521,14 +1655,45 @@ impl SessionSupervisor {
             inbox: ProjectInbox::new(&home),
             scheduler: ExecutionScheduler::new(&home, concurrency),
             worktrees: GoalWorktreeAdapter::new(&home, None),
+            path_leases: crate::matter::path_lease::PathLeaseManager::for_home(&home),
             data_home: home,
             plan_cache: Mutex::new(PlanIndexCache::default()),
             transitions: Arc::new(Mutex::new(())),
+            worker_episodes: Mutex::default(),
+            cleanup_previews: Mutex::default(),
             parent_coordination: None,
             verifying_sessions: Mutex::new(HashMap::new()),
             interactive_bridge: RwLock::new(None),
             interactive_enabled_override: RwLock::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_leases(&self) -> &Arc<crate::matter::path_lease::PathLeaseManager> {
+        &self.path_leases
+    }
+
+    pub(crate) fn release_path_lease(&self, run_id: &str) {
+        self.path_leases.release_run(run_id);
+    }
+
+    pub(super) fn is_managed_bot_workspace(&self, workspace_id: &str, path: Option<&Path>) -> bool {
+        if self
+            .profiles
+            .read_strict(workspace_id)
+            .ok()
+            .flatten()
+            .is_some_and(|profile| profile.managed)
+        {
+            return true;
+        }
+        if let (Ok(home), Some(candidate)) = (
+            self.data_home.canonicalize(),
+            path.and_then(|p| p.canonicalize().ok()),
+        ) {
+            return candidate.starts_with(home.join("projects/managed"));
+        }
+        false
     }
 
     pub fn surface(&self) -> HostSurface {
@@ -1575,18 +1740,19 @@ impl SessionSupervisor {
             && self.is_interactive_results_enabled()
     }
 
-    fn check_delegation_capabilities(&self, req: &SpawnSessionRequest) -> Result<(), ProjectError> {
+    pub(crate) fn check_delegation_capabilities(
+        &self,
+        read_only: bool,
+        required: &[String],
+    ) -> Result<(), ProjectError> {
         let mut needs_publish = false;
         let mut needs_inspect = false;
-        for raw in &req.required_capabilities {
+        for raw in required {
             let cap = raw.trim().to_ascii_lowercase();
             if cap.is_empty() {
                 continue;
             }
-            if WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES
-                .iter()
-                .any(|prefix| cap.starts_with(prefix))
-            {
+            if crate::verifier::is_excluded_capability(&cap) {
                 return Err(ProjectError::new(
                     "capability_not_available",
                     format!("Delegated worker cannot be granted excluded capability `{raw}`"),
@@ -1600,22 +1766,14 @@ impl SessionSupervisor {
                 needs_inspect = true;
                 continue;
             }
-            if req.read_only
-                && matches!(
-                    cap.as_str(),
-                    "local.file.write"
-                        | "local.file.edit"
-                        | "write_file"
-                        | "edit_file"
-                        | "local.shell.exec"
-                        | "local.shell.stop"
-                        | "run_command"
-                )
+            if read_only
+                && crate::verifier::expand_requested_capabilities(&cap)
+                    .contains(&"local.file.write")
             {
                 return Err(ProjectError::new(
                     "capability_not_available",
                     format!(
-                        "Read-only delegated worker cannot be granted `{raw}`; set readOnly=false if project writes or commands are required"
+                        "Read-only delegated worker cannot be granted `{raw}`; set readOnly=false if project writes are required"
                     ),
                 ));
             }
@@ -1666,9 +1824,20 @@ impl SessionSupervisor {
     }
 
     pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
-        let path = self.plan_file(plan_id);
-        let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
-        serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))
+        Self::load_current_plan(&self.data_home, plan_id, &self.plan_file(plan_id))
+    }
+
+    fn load_current_plan(home: &Path, plan_id: &str, path: &Path) -> Result<Value, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return checkpoint::worker_projection(home, plan_id);
+        }
+        let raw = fs::read_to_string(path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
+        let plan: Value =
+            serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+        if !plan["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        Ok(plan)
     }
 
     pub fn save_plan_json(&self, plan: &Value) -> Result<(), ProjectError> {
@@ -1677,6 +1846,13 @@ impl SessionSupervisor {
     }
 
     fn write_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string()
+            || plan["planId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("plan-matter-"))
+        {
+            return self.write_checkpoint(plan);
+        }
         let plan_id = plan["planId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1685,6 +1861,26 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let index_path = self.index_file();
         let _lock = DirectoryLock::acquire(&index_path, LOCK_TIMEOUT, None)?;
+        // Preserve the plan publisher's I/O error contract and avoid changing
+        // the plan body when the index cannot be published at this location.
+        match fs::symlink_metadata(&index_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!(
+                        "cannot rename to {}: expected a regular file",
+                        index_path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!("inspect {}: {error}", index_path.display()),
+                ));
+            }
+            _ => {}
+        }
         let mut timed_plan;
         let plan = if plan["delegationOrigin"].is_object() {
             let previous = self.read_plan(plan_id).unwrap_or(Value::Null);
@@ -1717,15 +1913,6 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         atomic_write(&self.plan_file(plan_id), format!("{body}\n").as_bytes())?;
 
-        let mut rows: Vec<Value> = fs::read_to_string(&index_path)
-            .ok()
-            .map(|raw| {
-                raw.lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
         let index_row = json!({
             "planId": plan_id,
             "conversationId": plan["conversationId"],
@@ -1734,19 +1921,7 @@ impl SessionSupervisor {
             "createdAt": plan["createdAt"],
             "updatedAt": plan["updatedAt"],
         });
-        if let Some(slot) = rows.iter_mut().find(|r| r["planId"] == plan_id) {
-            *slot = index_row;
-        } else {
-            rows.push(index_row);
-        }
-        let mut encoded = String::new();
-        for row in rows {
-            if let Ok(line) = serde_json::to_string(&row) {
-                encoded.push_str(&line);
-                encoded.push('\n');
-            }
-        }
-        atomic_write(&index_path, encoded.as_bytes())?;
+        peer_store::GoalStore::new(&self.data_home).publish_index_entry(&index_row, &_lock)?;
         if let Ok(mut cache) = self.plan_cache.lock() {
             cache.index_stamp = None;
             cache.entries.remove(plan_id);
@@ -1755,7 +1930,26 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn all_delegated_summaries(&self) -> Vec<WorkSessionSummary> {
-        let Some(cur_index_stamp) = file_stamp(&self.index_file()) else {
+        let mut all = self.classic_summaries();
+        all.retain(|s| s.matter_id.is_none());
+        all.extend(self.worker_summaries());
+        all
+    }
+    pub(crate) fn has_classic_session(
+        &self,
+        workspace: &str,
+        matches: impl Fn(&WorkSessionSummary) -> bool,
+    ) -> bool {
+        self.classic_summaries()
+            .iter()
+            .any(|s| s.workspace_id == workspace && s.matter_id.is_none() && matches(s))
+    }
+
+    fn classic_summaries(&self) -> Vec<WorkSessionSummary> {
+        let Some(cur_index_stamp) = peer_store::SourceRevision::read(&self.index_file())
+            .ok()
+            .filter(|s| !s.is_missing())
+        else {
             if let Ok(mut cache) = self.plan_cache.lock() {
                 cache.index_stamp = None;
                 cache.index_rows.clear();
@@ -1769,18 +1963,15 @@ impl SessionSupervisor {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let index_changed = cache.index_stamp != Some(cur_index_stamp);
+        let index_changed = cache.index_stamp.as_ref() != Some(&cur_index_stamp);
         if index_changed {
-            let Ok(raw_index) = fs::read_to_string(self.index_file()) else {
+            let Ok(raw_index) = peer_store::GoalStore::new(&self.data_home).index_entries() else {
                 return Vec::new();
             };
             let mut seen = HashSet::new();
             let mut next_rows = Vec::new();
-            for line in raw_index.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(row) = serde_json::from_str::<PlanIndexMetaRow>(line)
+            for value in raw_index {
+                if let Ok(row) = serde_json::from_value::<PlanIndexMetaRow>(value)
                     && let Some(pid) = row.plan_id.clone().filter(|s| !s.is_empty())
                     && seen.insert(pid)
                 {
@@ -1882,6 +2073,15 @@ impl SessionSupervisor {
     /// Canonical writes publish both by replacement. Direct command lookups
     /// continue through the supervisor's existing fresh reads.
     pub fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+        let mut all = self.projected_classic_summaries();
+        let workers = self.worker_summaries();
+        if !workers.is_empty() || all.iter().any(|s| s.matter_id.is_some()) {
+            Arc::make_mut(&mut all).retain(|s| s.matter_id.is_none());
+            Arc::make_mut(&mut all).extend(workers);
+        }
+        all
+    }
+    fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,
@@ -1909,7 +2109,10 @@ impl SessionSupervisor {
             Some(format!(
                 "{}:{}",
                 peer_store::file_stat_token(&directory),
-                peer_store::file_stat_token(&index)
+                format_args!(
+                    "{:?}",
+                    peer_store::SourceRevision::read(&self.index_file()).ok()?
+                )
             ))
         };
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1919,7 +2122,7 @@ impl SessionSupervisor {
         {
             return Arc::clone(summaries);
         }
-        let summaries = Arc::new(self.all_delegated_summaries());
+        let summaries = Arc::new(self.classic_summaries());
         if let Some(before) = before.filter(|v| stamp().as_ref() == Some(v))
             && summaries.len() <= 4096
         {
@@ -1937,6 +2140,9 @@ impl SessionSupervisor {
         plan_id: &str,
         lifecycle_only: bool,
     ) -> Result<Arc<Value>, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return checkpoint::worker_projection(&self.data_home, plan_id).map(Arc::new);
+        }
         type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
@@ -1964,6 +2170,9 @@ impl SessionSupervisor {
         } else {
             self.read_plan(plan_id)?
         };
+        if !value["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let cache_bytes = if lifecycle_only {
             // A legacy plan can also have large tasks or runner fields.
             serde_json::to_vec(&value).map_or(u64::MAX, |bytes| bytes.len() as u64)
@@ -2038,7 +2247,11 @@ impl SessionSupervisor {
         self.projected_delegated_summaries()
             .iter()
             .filter(|summary| summary.workspace_id == workspace_id && summary.matter_id.is_some())
-            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
+            .filter_map(|summary| {
+                self.read_projection_plan(&summary.plan_id)
+                    .ok()
+                    .map(|p| (*p).clone())
+            })
             .filter(|plan| {
                 plan["delegationOrigin"]["workspaceId"] == workspace_id
                     && plan["delegationOrigin"]["matterId"].is_string()
@@ -2050,6 +2263,9 @@ impl SessionSupervisor {
         self.list_sessions(workspace_id)
             .into_iter()
             .filter_map(|summary| {
+                if summary.matter_id.is_some() {
+                    return self.read_plan(&summary.plan_id).ok();
+                }
                 let large = fs::symlink_metadata(self.plan_file(&summary.plan_id))
                     .ok()?
                     .len()
@@ -2395,6 +2611,12 @@ impl SessionSupervisor {
         plan: &mut Value,
         initiated_by: &str,
     ) -> Result<(), ProjectError> {
+        if let Some(session_id) = plan["delegationOrigin"]["sessionId"].as_str() {
+            self.release_path_lease(session_id);
+        }
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            return self.persist_matter_terminal(plan, None);
+        }
         let origin = &plan["delegationOrigin"];
         let workspace = origin["workspaceId"]
             .as_str()
@@ -2410,7 +2632,8 @@ impl SessionSupervisor {
         let token = format!("{status}:e{epoch}:{revision}");
         let mut payload = json!({
             "planId": plan["planId"], "status": status, "followUpEpoch": epoch,
-            "initiatedBy": initiated_by, "sameCauseCount": 0, "stopAutoRetry": false,
+            "initiatedBy": initiated_by, "sameCauseCount": 0,
+            "stopAutoRetry": origin["runtimeOutcome"] == "unknown",
         });
         if matches!(status, "failed" | "interrupted")
             && let Some(mut facts) = crate::watchdog::watch_facts_from_plan(plan)
@@ -2429,8 +2652,17 @@ impl SessionSupervisor {
             let same = crate::watchdog::assess_same_cause(&facts, Some(&failure));
             payload["failureCode"] = json!(code);
             payload["failureSummary"] = json!(failure.summary);
+            for key in ["deliveryReasonCode", "deliveryReportBytes"] {
+                if let Some(value) = plan["failure"]["diagnostic"]
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                {
+                    payload[key] = value.clone();
+                }
+            }
             payload["sameCauseCount"] = json!(same.count);
-            payload["stopAutoRetry"] = json!(same.stop_auto_retry);
+            payload["stopAutoRetry"] =
+                json!(same.stop_auto_retry || code == "worker_runtime_aborted");
             let mut log = facts.failure_log;
             log.push(json!({
                 "taskId": same.task_key, "cause": same.cause, "causeClass": same.cause_class,
@@ -2472,17 +2704,77 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        let mut req = req;
+        if let Some((_, l)) = self.registered_bot_parent(&req.workspace_id)? {
+            let profile = self
+                .profiles
+                .read(&req.workspace_id)
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            if req.parent_conversation_id == l
+                || Some(&req.parent_conversation_id) == profile.agent_conversation_id.as_ref()
+            {
+                req.parent_conversation_id = l;
+            } else if self
+                .conversations
+                .read_metadata(&req.parent_conversation_id)?
+                .metadata
+                .is_none_or(|m| {
+                    m["workspaceId"] != req.workspace_id
+                        || !matches!(
+                            m["role"].as_str(),
+                            Some("work_session" | "group_speaker" | "routine_run" | "bus_delivery")
+                        )
+                })
+            {
+                return Err(ProjectError::code("OUT_OF_SCOPE"));
+            }
+        }
         self.spawn_session_impl(req, None, None, None, None, handoff)
+    }
+
+    pub(crate) fn matter_parent(
+        &self,
+        scope: &str,
+        target: &str,
+        _invoking: &str,
+    ) -> Result<String, ProjectError> {
+        use peer_store::matter::{MatterStore, MatterStoreError};
+        let invalid = || ProjectError::code("coordination_binding_invalid");
+        let bot = self
+            .profiles
+            .read_strict(scope)?
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+            .ok_or_else(invalid)?;
+        MatterStore::new(&self.data_home)
+            .read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?
+                    .matter_logical_parent(&bot, target)
+            })
+            .map_err(|_| invalid())
     }
 
     pub(crate) fn spawn_matter_session(
         &self,
-        req: SpawnSessionRequest,
+        mut req: SpawnSessionRequest,
         binding: crate::matter::RunBinding,
         require_independent_verifier: bool,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
+        req.parent_conversation_id = self.matter_parent(
+            &req.workspace_id,
+            &binding.matter_id,
+            &req.parent_conversation_id,
+        )?;
+        peer_store::matter::MatterStore::new(&self.data_home)
+            .read(&req.workspace_id, |r| {
+                crate::orchestration::workbench::guard_matter(
+                    r.ok_or(peer_store::matter::MatterStoreError::NotFound)?,
+                    &binding.matter_id,
+                )
+            })
+            .map_err(crate::matter::MatterError::project_error)?;
         self.spawn_session_impl(
             req,
             None,
@@ -2499,7 +2791,7 @@ impl SessionSupervisor {
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
-        matter: Option<(crate::matter::RunBinding, bool)>,
+        mut matter: Option<(crate::matter::RunBinding, bool)>,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
@@ -2548,8 +2840,36 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
             }
             if let Some(requested) = &req.runtime_spec {
-                runtime_handoff =
-                    self.prepare_session_runtime_handoff(&req.workspace_id, previous, requested)?;
+                if let Some((binding, _)) = matter.as_mut()
+                    && previous["delegationOrigin"]["matterId"] == binding.matter_id
+                {
+                    let source = previous["delegationOrigin"]["workerRuntimeSelection"]["binding"]
+                        ["instanceId"]
+                        .as_str()
+                        .unwrap_or("peer-builtin");
+                    if source != requested.instance_id {
+                        // The Matter host supplies the file-backed brief. Recheck the
+                        // same source plan after stop and keep the old checkout lineage.
+                        self.guard_handoff_plan(previous)?;
+                        let old = &previous["deliveryBinding"];
+                        let old_repo = old["repoKey"].as_str();
+                        if req.target_repo.as_deref() != old_repo {
+                            return Err(ProjectError::code("HANDOFF_WORKTREE_SCOPE_CHANGED"));
+                        }
+                        let revision = crate::worktree::candidate_worktree_revision(old)
+                            .filter(|revision| revision["clean"] == true)
+                            .ok_or_else(|| {
+                                ProjectError::code("HANDOFF_BLOCKED_WORKTREE_UNSETTLED")
+                            })?;
+                        binding.handoff_commit = revision["commit"].as_str().map(str::to_owned);
+                    }
+                } else {
+                    runtime_handoff = self.prepare_session_runtime_handoff(
+                        &req.workspace_id,
+                        previous,
+                        requested,
+                    )?;
+                }
             } else if let Some(binding) =
                 previous["delegationOrigin"]["workerRuntimeSelection"].get("binding")
                 && let Some(id) = binding["instanceId"].as_str()
@@ -2569,105 +2889,128 @@ impl SessionSupervisor {
             }
             req.target_repo.clone_from(&handoff.repo_key);
         }
-        self.check_delegation_capabilities(&req)?;
-        let selection = self.resolve_worker_selection(
+        self.check_delegation_capabilities(req.read_only, &req.required_capabilities)?;
+        let selection = self.resolve_worker_selection_for_isolation(
             &req.workspace_id,
             req.runtime_spec.as_ref(),
             req.read_only,
+            req.isolation != "none",
         )?;
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
-        if external && req.isolation == "none" {
-            return Err(ProjectError::code("runtime_worker_worktree_required"));
-        }
+        let brief = if external && matter.is_some() {
+            crate::matter::spec_files::specification_assignment(&req.brief)
+        } else {
+            std::borrow::Cow::Borrowed(req.brief.as_str())
+        };
+        let brief = brief.as_ref();
         let at = now_iso();
 
-        let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
-        let research_root = matter
-            .as_ref()
-            .filter(|(binding, _)| binding.execution_mode == "read_only_research")
-            .map(|_| {
-                self.data_home
-                    .join("project-runtime")
-                    .join(&req.workspace_id)
-                    .join("matter-research")
-                    .join(&plan_id)
-            });
-        if let Some(path) = &research_root {
-            fs::create_dir_all(path)
-                .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
-        }
+        let plan_id = format!(
+            "plan-{}{}",
+            if matter.is_some() { "matter-" } else { "" },
+            uuid::Uuid::new_v4()
+        );
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
-        let delivery_binding =
-            if !self.workspace_binding_current(&req.workspace_id, &req.workspace_path) {
-                let mut binding = json!({"requestedIsolation":req.isolation});
-                worktree::block_binding(&mut binding, "discovery", "target_not_authorized");
-                binding
-            } else if let Some(commit) = matter
+        // Explicit baseRef wins. A stored per-repo default is used only when dispatch omits one.
+        // None keeps bind()'s existing checkout HEAD inference.
+        let dispatch_base = crate::git_baselines::resolve_dispatch_base(
+            &self.data_home,
+            &req.workspace_id,
+            req.target_repo.as_deref(),
+            req.base_ref.as_deref(),
+        );
+        let canonical_ws = req
+            .workspace_path
+            .canonicalize()
+            .unwrap_or_else(|_| req.workspace_path.clone());
+        let delivery_binding = if !self
+            .workspace_binding_current(&req.workspace_id, &req.workspace_path)
+        {
+            let mut binding = json!({"requestedIsolation":req.isolation});
+            worktree::block_binding(&mut binding, "discovery", "target_not_authorized");
+            binding
+        } else if let Some(commit) = matter
+            .as_ref()
+            .and_then(|(binding, _)| binding.handoff_commit.as_deref())
+            .or_else(|| {
+                runtime_handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.commit.as_deref())
+            })
+        {
+            let frozen_base = matter
                 .as_ref()
-                .and_then(|(binding, _)| binding.handoff_commit.as_deref())
-                .or_else(|| {
-                    runtime_handoff
+                .and_then(|(binding, _)| {
+                    binding
+                        .requested_contract
                         .as_ref()
-                        .and_then(|handoff| handoff.commit.as_deref())
+                        .and_then(|c| c.base_ref.as_deref())
                 })
-            {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "worktree",
-                    req.target_repo.as_deref(),
-                    Baseline::Handoff(commit),
-                )
-            } else if let Some(commit) = matter
-                .as_ref()
-                .and_then(|(binding, _)| binding.review_commit.as_deref())
-            {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    &req.isolation,
-                    req.target_repo.as_deref(),
-                    Baseline::Frozen(commit),
-                )
-            } else if external || (req.runtime_spec.is_some() && req.isolation == "worktree") {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "worktree",
-                    req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
-                )
-            } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
-                let mut binding = self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    "none",
-                    req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
-                );
-                binding["requestedIsolation"] = json!(req.isolation);
-                binding
-            } else if req.read_only {
-                worktree::in_place_binding(
-                    &req.isolation,
-                    research_root.as_deref().unwrap_or(&req.workspace_path),
-                )
-            } else {
-                self.worktrees.bind(
-                    &plan_id,
-                    &req.workspace_path,
-                    &req.title,
-                    &req.isolation,
-                    req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
-                )
+                .filter(|b| !b.is_empty());
+            let baseline = match frozen_base {
+                Some(base) => Baseline::HandoffFrom {
+                    base,
+                    head: commit,
+                    reference: req.base_ref.as_deref(),
+                },
+                None => Baseline::Handoff(commit),
             };
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "worktree",
+                req.target_repo.as_deref(),
+                baseline,
+            )
+        } else if let Some(commit) = matter
+            .as_ref()
+            .and_then(|(binding, _)| binding.review_commit.as_deref())
+        {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                &req.isolation,
+                req.target_repo.as_deref(),
+                Baseline::Frozen(commit),
+            )
+        } else if req.isolation == "worktree" {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "worktree",
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            )
+        } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
+            let mut binding = self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                "none",
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            );
+            binding["requestedIsolation"] = json!(req.isolation);
+            binding
+        } else if req.read_only {
+            worktree::in_place_binding(&req.isolation, &req.workspace_path)
+        } else if req.isolation == "none" && req.target_repo.is_none() && req.base_ref.is_none() {
+            worktree::in_place_binding(&req.isolation, &canonical_ws)
+        } else {
+            self.worktrees.bind(
+                &plan_id,
+                &req.workspace_path,
+                &req.title,
+                &req.isolation,
+                req.target_repo.as_deref(),
+                Baseline::Named(dispatch_base.as_deref()),
+            )
+        };
         if let Some((_, predecessor)) = retry {
             let prior = &predecessor["deliveryBinding"];
             if prior["executionIsolation"] == "worktree"
@@ -2679,6 +3022,26 @@ impl SessionSupervisor {
             }
         }
         let blocked = delivery_binding["isolationDiagnostic"].is_object();
+        let lease_mode = if req.read_only {
+            crate::matter::path_lease::PathLeaseMode::ReadOnly
+        } else {
+            crate::matter::path_lease::PathLeaseMode::Write
+        };
+        let in_place_lease_root = (!blocked && delivery_binding["executionIsolation"] == "none")
+            .then(|| {
+                delivery_binding["executionRoot"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| canonical_ws.clone())
+            });
+        if let Some(root) = in_place_lease_root.as_deref() {
+            self.path_leases.check_conflict(
+                root,
+                Some(&req.workspace_path),
+                lease_mode,
+                req.supersedes.as_deref(),
+            )?;
+        }
 
         let conv = self.conversations.create_project_conversation(
             &NewProjectConversation {
@@ -2698,8 +3061,23 @@ impl SessionSupervisor {
             .as_str()
             .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?
             .to_owned();
+        let provisional_path_lease = if let Some(root) = in_place_lease_root.as_deref() {
+            let matter_id = matter
+                .as_ref()
+                .map(|(binding, _)| binding.matter_id.as_str());
+            Some(self.path_leases.acquire_provisional(
+                root,
+                Some(&req.workspace_path),
+                lease_mode,
+                matter_id,
+                &session_id,
+                req.supersedes.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
-        let mut memory_query = format!("{} {}", req.title, req.brief);
+        let mut memory_query = format!("{} {brief}", req.title);
         for path in req
             .success_criteria
             .iter()
@@ -2728,7 +3106,9 @@ impl SessionSupervisor {
             &json!({
                 "id": format!("brief-{session_id}"),
                 "role": "user",
-                "content": req.brief,
+                "senderRole": "parent_bot",
+                "senderKind": "task_brief",
+                "content": brief,
                 "attachments": fresh_followup_attachments.unwrap_or_default(),
                 "createdAt": at,
             }),
@@ -2782,13 +3162,18 @@ impl SessionSupervisor {
         } else {
             "accepted"
         };
-        let model_selection = canonical_model_selection_snapshot(
-            selection
-                .model_selection
-                .as_ref()
-                .unwrap_or(&req.worker_model_selection),
-            &at,
+        let explicit_worker = selection
+            .model_selection
+            .as_ref()
+            .unwrap_or(&req.worker_model_selection);
+        let resolved_worker = resolved_dispatch_worker_selection(
+            &self.data_home,
+            req.read_only,
+            selection.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer,
+            profile.as_ref().and_then(|item| item.model_policy.as_ref()),
+            explicit_worker,
         );
+        let model_selection = canonical_model_selection_snapshot(&resolved_worker, &at);
         let declared_caps: Vec<String> = {
             let mut seen = HashSet::new();
             req.required_capabilities
@@ -2851,9 +3236,6 @@ impl SessionSupervisor {
                 origin["requireIndependentVerifier"] = true.into();
             }
         }
-        if external {
-            origin["requireIndependentVerifier"] = true.into();
-        }
         if let Some(dispatch) = dispatch.as_ref() {
             if !blocked {
                 origin["phase"] = json!("coordination_dispatch_pending");
@@ -2862,8 +3244,6 @@ impl SessionSupervisor {
             origin["parentConversationId"] = json!(dispatch.binding.parent_conversation_id);
             if let Some(matter_id) = &dispatch.binding.matter_id {
                 origin["matterId"] = json!(matter_id);
-                origin["matterThreadConversationId"] =
-                    json!(dispatch.binding.target_conversation_id);
             }
         }
         let snapshot_admission = snapshot.and_then(|(id, epoch)| {
@@ -2905,7 +3285,7 @@ impl SessionSupervisor {
             "originWorkspacePath": req.workspace_path,
             "targetWorkspacePath": delivery_binding["executionRoot"],
             "title": req.title.trim(),
-            "goal": req.brief.trim(),
+            "goal": brief.trim(),
             "tasks": [{
                 "taskId": "task-1",
                 "title": req.title.trim(),
@@ -2941,20 +3321,36 @@ impl SessionSupervisor {
             let reason = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"].clone();
             plan["runner"] = json!({"status":"blocked","blockedReason":reason});
         }
-        self.write_plan(&plan)?;
+        if let Some((binding, _)) = &matter {
+            self.prepare_worker(&mut plan, binding)?;
+        } else {
+            self.write_plan(&plan)?;
+            if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending"
+            {
+                self.worktrees
+                    .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
+                self.publish_isolation_result(&mut plan)?;
+            } else if !blocked {
+                self.open_plan_approval(&plan)?;
+            }
+        }
         drop(snapshot_admission);
-
-        if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending" {
-            self.worktrees
-                .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
-            self.publish_isolation_result(&mut plan)?;
-        } else if !blocked {
-            self.open_plan_approval(&plan)?;
+        if plan["preparationAttempt"].is_u64() && plan["checkpointRun"].is_null() {
+            return Ok(self.summarize(&plan));
         }
         self.finish_parent_dispatch(&mut plan)?;
+        if let Some(lease) = provisional_path_lease {
+            lease.commit();
+        }
+        if let Some(ref old_sid) = req.supersedes {
+            self.release_path_lease(old_sid);
+        }
 
         // A predecessor only leaves the current list after its successor is durable.
-        if let Some(ref old_sid) = req.supersedes
+        // Bound predecessors are immutable. Only the activated kernel
+        // successor relation may retire them in a session projection.
+        if matter.is_none()
+            && let Some(ref old_sid) = req.supersedes
             && let Some(mut old_plan) = self.find_plan_by_session(&req.workspace_id, old_sid)
             && fresh_followup_attachments.is_none()
             && (retry.is_some()
@@ -2968,13 +3364,17 @@ impl SessionSupervisor {
 
         let all_plans = self.list_workspace_plans(&req.workspace_id);
         let _ = self.scheduler.reconcile(&req.workspace_id, &all_plans);
-        self.emit_event(
+        if plan["delegationOrigin"]["matterId"].is_null() {
+            self.emit_event(
             &req.workspace_id,
             "session_spawned",
             &session_id,
             json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
-        if let Some(handoff) = runtime_handoff {
+        }
+        if let Some(handoff) = runtime_handoff
+            && plan["delegationOrigin"]["matterId"].is_null()
+        {
             self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
                 "sourceSessionId":handoff.source_session, "sourceAttemptId":handoff.pack.source_attempt_id,
                 "sourceRuntimeInstanceId":handoff.pack.source_runtime_instance_id,
@@ -3006,6 +3406,12 @@ impl SessionSupervisor {
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
+        all_plans.retain(|plan| {
+            !matches!(
+                plan["delegationOrigin"]["phase"].as_str(),
+                Some("queued" | "running")
+            ) || self.authorize_plan(plan).is_ok()
+        });
         for plan in &mut all_plans {
             if plan["delegationOrigin"]["phase"] == "queued"
                 && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
@@ -3024,16 +3430,19 @@ impl SessionSupervisor {
         let at = now_iso();
         for sid in &outcome.start {
             if let Some(mut plan) = self.find_plan_by_session(workspace_id, sid) {
+                self.authorize_plan(&plan)?;
                 plan["delegationOrigin"]["phase"] = json!("running");
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
                 self.write_plan(&plan)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_running",
-                    sid,
-                    json!({"planId": plan["planId"]}),
-                );
+                if plan["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_running",
+                        sid,
+                        json!({"planId": plan["planId"]}),
+                    );
+                }
             }
         }
         Ok(outcome)
@@ -3049,7 +3458,39 @@ impl SessionSupervisor {
         detail: &str,
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
-        self.fail_session_with_receipt(workspace_id, session_id, code, detail, holds_lease, None)
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                preparation: None,
+                code,
+                detail,
+                diagnostic: None,
+            },
+            holds_lease,
+            None,
+        )
+    }
+
+    pub fn fail_worker_preparation(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        facts: peer_protocol::projection::FailureFacts,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                preparation: Some(facts),
+                code: "WORKER_MODEL_UNAVAILABLE",
+                detail: "Worker model unavailable",
+                diagnostic: None,
+            },
+            holds_lease,
+            None,
+        )
     }
 
     pub fn fail_runtime_admission(
@@ -3068,14 +3509,69 @@ impl SessionSupervisor {
         self.fail_session_with_receipt(
             workspace_id,
             session_id,
-            denied.code,
-            if message.is_empty() {
-                denied.code
-            } else {
-                &message
+            WorkerFailure {
+                preparation: None,
+                code: denied.code,
+                detail: if message.is_empty() {
+                    denied.code
+                } else {
+                    &message
+                },
+                diagnostic: None,
             },
             holds_lease,
             Some(denied),
+        )
+    }
+
+    pub fn fail_worker_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        failure: &ProjectError,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                preparation: None,
+                code: failure.code,
+                detail: &failure.detail,
+                diagnostic: failure.matter_failure.as_deref(),
+            },
+            holds_lease,
+            None,
+        )
+    }
+
+    pub fn fail_worker_episode(
+        &self,
+        expected: &Value,
+        failure: &ProjectError,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let plan_id = expected["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let mut plan = self.read_plan(plan_id)?;
+        Self::check_episode_generation(expected, &plan)?;
+        if plan["delegationOrigin"]["phase"] != "running" {
+            return Ok(false);
+        }
+        self.fail_plan(
+            &mut plan,
+            WorkerFailure {
+                preparation: None,
+                code: failure.code,
+                detail: &failure.detail,
+                diagnostic: failure.matter_failure.as_deref(),
+            },
+            None,
         )
     }
 
@@ -3083,8 +3579,7 @@ impl SessionSupervisor {
         &self,
         workspace_id: &str,
         session_id: &str,
-        code: &str,
-        detail: &str,
+        failure: WorkerFailure<'_>,
         holds_lease: bool,
         denied: Option<&peer_runtime::harness::RuntimeDenied>,
     ) -> Result<bool, ProjectError> {
@@ -3095,34 +3590,64 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
-        self.fail_plan(&mut plan, code, detail, denied)
+        self.fail_plan(&mut plan, failure, denied)
     }
 
     fn fail_plan(
         &self,
         plan: &mut Value,
-        code: &str,
-        detail: &str,
+        failure: WorkerFailure<'_>,
         denied: Option<&peer_runtime::harness::RuntimeDenied>,
     ) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
-        ) || plan["delegationOrigin"]["phase"] == "blocked"
+        ) || matches!(
+            plan["delegationOrigin"]["phase"].as_str(),
+            Some("blocked" | "awaiting_outcome")
+        ) || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
         {
             return Ok(false);
         }
+        let before_launch = plan["delegationOrigin"]["phase"] == "queued"
+            && plan["delegationOrigin"]["runtimeAdmission"].is_null()
+            && !self.has_live_episode(plan);
         let at = now_iso();
         plan["status"] = json!("failed");
         plan["updatedAt"] = json!(at);
         plan["delegationOrigin"]["phase"] = json!("failed");
-        plan["delegationOrigin"]["error"] = json!(code);
-        plan["delegationOrigin"]["errorDetail"] = json!(detail);
+        if failure.code == "worker_runtime_aborted" {
+            plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+        }
+        plan["delegationOrigin"]["error"] = json!(failure.code);
+        plan["delegationOrigin"]["errorDetail"] = json!(failure.detail);
         plan["failure"] = json!({
-            "code": code,
-            "message": detail,
+            "code": failure.code,
+            "message": failure.detail,
             "at": at,
         });
+        if before_launch && plan["delegationOrigin"]["matterId"].is_string() {
+            plan["failure"]["launchRejected"] = json!(true);
+        }
+        use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
+        let preparation = failure.preparation.or_else(|| {
+            denied.map(|_| FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied))
+        });
+        if let Some(facts) = preparation
+            && let Some(diagnostic) = verification::attempt_failure(plan, facts)
+        {
+            plan["failure"]["failureV1"] = json!(diagnostic);
+        }
+        if let Some(diagnostic) = failure.diagnostic {
+            plan["failure"]["diagnostic"] = json!(diagnostic);
+        } else if denied.is_some()
+            || external_worker::external(plan)
+                && crate::session_projection::frozen_runtime_identity(plan).is_none()
+        {
+            plan["failure"]["diagnostic"] = json!({
+                "failureStage": "preflight",
+            });
+        }
         if let Some(receipt) = denied {
             plan["failure"]["runtimeAdmission"] = json!(receipt);
         }
@@ -3139,6 +3664,9 @@ impl SessionSupervisor {
             progress.insert("failed".to_owned(), json!(failed_tasks));
         }
         plan["runner"]["status"] = json!("failed");
+        if let Some(session_id) = plan["delegationOrigin"]["sessionId"].as_str() {
+            self.release_path_lease(session_id);
+        }
         self.persist_terminal_transition(plan, "worker")?;
         Ok(true)
     }
@@ -3146,7 +3674,13 @@ impl SessionSupervisor {
     fn check_episode_generation(expected: &Value, current: &Value) -> Result<(), ProjectError> {
         let expected = &expected["delegationOrigin"];
         let current = &current["delegationOrigin"];
-        if current["followUpEpoch"] != expected["followUpEpoch"]
+        if current["workerAdmissionClosed"].is_string()
+            && current["workerAdmissionClosed"] == expected["executionGeneration"]
+        {
+            return Err(ProjectError::code("WORKTREE_FENCED"));
+        }
+        if current["sessionId"] != expected["sessionId"]
+            || current["followUpEpoch"] != expected["followUpEpoch"]
             || current["executionGeneration"] != expected["executionGeneration"]
         {
             return Err(ProjectError::code("session_state_changed"));
@@ -3171,10 +3705,14 @@ impl SessionSupervisor {
         if !cancelled && error.0 != "CANCELLED" {
             self.fail_plan(
                 &mut plan,
-                error.0,
-                error
-                    .failure_message()
-                    .unwrap_or("The host could not run the delegated task."),
+                WorkerFailure {
+                    preparation: None,
+                    code: error.0,
+                    detail: error
+                        .failure_message()
+                        .unwrap_or("The host could not run the delegated task."),
+                    diagnostic: None,
+                },
                 None,
             )?;
             return Ok(());
@@ -3182,7 +3720,8 @@ impl SessionSupervisor {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
-        ) {
+        ) || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
+        {
             return Ok(());
         }
         let at = now_iso();
@@ -3207,6 +3746,55 @@ impl SessionSupervisor {
             }
         }
         self.persist_terminal_transition(&mut plan, "worker")?;
+        Ok(())
+    }
+
+    /// When spawn could not resolve a catalog, record the model object that
+    /// actually started the Worker. A family-only mock is left untouched.
+    fn record_launched_worker_model(
+        &self,
+        plan: &mut Value,
+        model: &NativeModel,
+    ) -> Result<(), ProjectError> {
+        if !worker_slot_is_unspecified(&plan["delegationOrigin"]["modelSelection"]["worker"]) {
+            return Ok(());
+        }
+        let provider_id = model.provider_id();
+        let model_id = model.model_id();
+        if provider_id.is_empty()
+            || provider_id == model.provider()
+            || placeholder_model_name(model_id)
+        {
+            return Ok(());
+        }
+        let mut raw = json!({
+            "providerId": provider_id,
+            "modelProviderId": provider_id,
+            "modelId": model_id,
+            "family": model.provider(),
+        });
+        if let Some(effort) = model
+            .reasoning_effort()
+            .filter(|effort| !placeholder_model_name(effort))
+        {
+            raw["reasoningEffort"] = json!(effort);
+        }
+        let slot = normalize_model_selection_slot(&raw);
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned();
+        let _guard = self.transition_lock()?;
+        let mut latest = self.read_plan(&plan_id)?;
+        let current = &latest["delegationOrigin"]["modelSelection"]["worker"];
+        if !worker_slot_is_unspecified(current) {
+            plan["delegationOrigin"]["modelSelection"]["worker"] = current.clone();
+            return Ok(());
+        }
+        latest["delegationOrigin"]["modelSelection"]["worker"] = slot.clone();
+        latest["updatedAt"] = json!(now_iso());
+        self.write_plan(&latest)?;
+        plan["delegationOrigin"]["modelSelection"]["worker"] = slot;
         Ok(())
     }
 
@@ -3278,6 +3866,7 @@ impl SessionSupervisor {
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        let mut path_lease_guard = self.path_leases.attach_execution_guard(session_id);
         let holds_lease = owns_lease();
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -3303,7 +3892,7 @@ impl SessionSupervisor {
             .await
             .map_err(|_| ProjectError::code("SCHEDULER_CLOSED"))?;
 
-        let plan = {
+        let mut plan = {
             let _transition = self.transition_lock()?;
             if !owns_lease() {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -3312,6 +3901,16 @@ impl SessionSupervisor {
             self.check_execution_isolation(&mut plan)?;
             plan
         };
+        let episode = {
+            let _transition = self.transition_lock()?;
+            let latest = self.read_plan(&plan_id)?;
+            Self::check_episode_generation(&plan, &latest)?;
+            self.authorize_plan(&latest)?;
+            self.register_episode(&latest, cancel)?
+        };
+        let cancel = &episode.0.cancel;
+        let owns_lease =
+            || !episode.0.closed.load(std::sync::atomic::Ordering::Acquire) && owns_lease();
         let registration = crate::bot_bus::worker(&plan, workspace_id, session_id);
         let Some(_host_resource_permit) = self.scheduler.bus()?.register(registration)? else {
             let _transition = self.transition_lock()?;
@@ -3326,6 +3925,7 @@ impl SessionSupervisor {
                 current["updatedAt"] = json!(now_iso());
                 self.write_plan(&current)?;
             }
+            path_lease_guard.keep_alive();
             return Ok(EpisodeOutcome {
                 status: "queued",
                 content: String::new(),
@@ -3364,33 +3964,40 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
-        let (outcome, worker_conv_id) = if external_worker::external(&plan)
+        let mut worker_lease = None;
+        let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
-            if verifier_model.is_none() {
-                return Err(ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"));
-            }
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
-                workspace_id,
-                session_id,
+                (workspace_id, session_id),
+                &mut worker_lease,
                 permission,
+                output.as_mut().map(|port| {
+                    &mut **port as &mut dyn peer_runtime::conversation_host::ConversationOutput
+                }),
                 cancel,
                 &owns_lease,
             ))
             .await?;
-            if matches!(outcome.status, "awaiting_outcome" | "queued") {
+            if matches!(
+                outcome.status,
+                "awaiting_outcome" | "queued" | "waiting_agent"
+            ) {
+                if matches!(outcome.status, "queued" | "waiting_agent") {
+                    path_lease_guard.keep_alive();
+                }
                 return Ok(outcome);
             }
             (outcome, Some(session_id.to_owned()))
         } else if is_legacy_coordinated {
-            let outcome = match execute_plan(
+            let outcome = match Box::pin(execute_plan(
                 &self.data_home,
                 &plan_id,
                 permission,
                 max_turns,
                 cancel,
-            )
+            ))
             .await
             {
                 Ok(out) => out,
@@ -3437,6 +4044,7 @@ impl SessionSupervisor {
                 );
                 return Err(ProjectError::new("WORKSPACE_NOT_FOUND", detail));
             }
+            self.record_launched_worker_model(&mut plan, worker_model)?;
             // The session follows the Bot's current policy on every call. A
             // policy that cannot be read fails the session rather than falling
             // back to another level (ADR101 §2.3, §6.1, §6.3).
@@ -3475,9 +4083,13 @@ impl SessionSupervisor {
                 }
             };
             let profile = self.profiles.read_strict(workspace_id)?;
-            let frozen_runtime = self
-                .worker_runtime_identity(&plan, profile.as_ref(), worker_model, &owns_lease)
-                .await?;
+            let frozen_runtime = Box::pin(self.worker_runtime_identity(
+                &plan,
+                profile.as_ref(),
+                worker_model,
+                &owns_lease,
+            ))
+            .await?;
             let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
@@ -3485,15 +4097,21 @@ impl SessionSupervisor {
                 bot_cap_policy.as_ref(),
                 &mut session_profile,
             );
-            if plan["delegationOrigin"]["matterExecutionMode"] == "read_only_research" {
+            if plan["handoffRepair"]["targetTip"].is_string() {
+                // A repair may edit the managed tree. The scoped task commit provider
+                // below is its only Git write surface, including under FullLocal.
                 session_profile.allowlist.retain(|cap| {
                     matches!(
                         cap.as_str(),
-                        "local.web.search"
-                            | "local.web.fetch"
+                        "local.file.read"
+                            | "local.file.search"
+                            | "local.file.list"
+                            | "local.file.write"
+                            | "local.file.edit"
+                            | "local.git.query"
+                            | "local.search.aggregate"
+                            | "local.image.read"
                             | "local.tool-result.read"
-                            | "local.delegation.worker_question"
-                            | "local.delegation.worker_notice"
                     )
                 });
             }
@@ -3599,6 +4217,15 @@ impl SessionSupervisor {
                 .iter()
                 .any(|c| c == INTERACTIVE_INSPECT_CAPABILITY);
             let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = Vec::new();
+            if let Some(matter_id) = plan["delegationOrigin"]["matterId"].as_str() {
+                extra_providers.push(Box::new(
+                    crate::matter::tools::WorkerMatterReadProvider::new(
+                        self.data_home.clone(),
+                        workspace_id.to_owned(),
+                        matter_id.to_owned(),
+                    ),
+                ));
+            }
             if !session_profile.read_only
                 && plan["deliveryBinding"]["executionIsolation"] == "worktree"
                 && session_profile.allowlist.iter().any(|capability| {
@@ -3711,7 +4338,7 @@ impl SessionSupervisor {
                     && let Ok(mut live_plan) = self.read_plan(&plan_id)
                     && !matches!(
                         derive_session_status(&live_plan).as_str(),
-                        "accepted" | "cancelled" | "paused" | "superseded"
+                        "accepted" | "cancelled" | "paused" | "superseded" | "awaiting_outcome"
                     )
                 {
                     live_plan["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -3724,7 +4351,22 @@ impl SessionSupervisor {
             };
             let mailbox = ConversationStore::new(&self.data_home);
             let plan_path = self.plan_file(&plan_id);
-            let scoped_plan_path = plan_path.clone();
+            let plan_home = self.data_home.clone();
+            let current_id = plan_id.clone();
+            let expected_run = plan["checkpointRun"].clone();
+            let read_current = move || {
+                let current = Self::load_current_plan(&plan_home, &current_id, &plan_path)
+                    .map_err(|_| {
+                        peer_runtime::capability::CapabilityError("delegation_plan_unavailable")
+                    })?;
+                if current["checkpointRun"] != expected_run {
+                    return Err(peer_runtime::capability::CapabilityError(
+                        "session_state_changed",
+                    ));
+                }
+                Ok(current)
+            };
+            let read_inputs = read_current.clone();
             let mailbox_id = plan["conversationId"]
                 .as_str()
                 .unwrap_or(session_id)
@@ -3785,10 +4427,15 @@ impl SessionSupervisor {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
+                matter_id: origin["matterId"].as_str().map(str::to_owned),
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
+            let is_full_local = access
+                .snapshot()
+                .ok()
+                .is_some_and(|(level, _)| level == peer_protocol::LocalAccessLevel::FullLocal);
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
@@ -3805,12 +4452,7 @@ impl SessionSupervisor {
                     )
                 })
                 .with_delegated_inputs(move |after| {
-                    let plan: Value = fs::read(&plan_path)
-                        .ok()
-                        .and_then(|data| serde_json::from_slice(&data).ok())
-                        .ok_or(peer_runtime::capability::CapabilityError(
-                            "delegation_plan_unavailable",
-                        ))?;
+                    let plan = read_inputs()?;
                     let origin = &plan["delegationOrigin"];
                     if origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
                         || origin["executionGeneration"] != input_generation
@@ -3865,27 +4507,42 @@ impl SessionSupervisor {
             {
                 let binding = plan["deliveryBinding"].clone();
                 let generation = plan["delegationOrigin"]["executionGeneration"].clone();
-                runtime = runtime
-                    .with_verified_delivery_scope(Path::new(root), &plan_id)?
-                    .with_delegated_action_gate(move || {
-                        use peer_runtime::capability::CapabilityError;
-                        let current: Value = fs::read(&scoped_plan_path)
-                            .ok()
-                            .and_then(|data| serde_json::from_slice(&data).ok())
-                            .ok_or(CapabilityError("delegation_plan_unavailable"))?;
-                        let origin = &current["delegationOrigin"];
-                        if current["deliveryBinding"] != binding
-                            || origin["executionGeneration"] != generation
-                            || origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
-                            || origin["phase"] != "running"
-                            || origin["supersededBy"].is_string()
-                            || origin["cancellation"].is_object()
-                            || !current["worktreeOperation"].is_null()
-                        {
-                            return Err(CapabilityError("write_scope_changed"));
-                        }
-                        Ok(())
-                    });
+                runtime = runtime.with_verified_delivery_scope(Path::new(root), &plan_id)?;
+                if binding["executionIsolation"] == "worktree"
+                    && let Some(repository) = binding["repoRoot"].as_str()
+                {
+                    runtime = runtime.with_task_repository(Path::new(repository))?;
+                }
+                if let Some(origin) = plan["originWorkspacePath"].as_str() {
+                    runtime = runtime.with_verified_read_root(Path::new(origin));
+                }
+                if is_full_local
+                    && !self.is_managed_bot_workspace(
+                        workspace_id,
+                        plan["originWorkspacePath"]
+                            .as_str()
+                            .map(Path::new)
+                            .or(Some(Path::new(root))),
+                    )
+                {
+                    runtime = runtime.with_external_non_protected_reads(true);
+                }
+                runtime = runtime.with_delegated_action_gate(move || {
+                    use peer_runtime::capability::CapabilityError;
+                    let current = read_current()?;
+                    let origin = &current["delegationOrigin"];
+                    if current["deliveryBinding"] != binding
+                        || origin["executionGeneration"] != generation
+                        || origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
+                        || origin["phase"] != "running"
+                        || origin["supersededBy"].is_string()
+                        || origin["cancellation"].is_object()
+                        || !current["worktreeOperation"].is_null()
+                    {
+                        return Err(CapabilityError("write_scope_changed"));
+                    }
+                    Ok(())
+                });
             }
             session_profile
                 .allowlist
@@ -3957,6 +4614,7 @@ impl SessionSupervisor {
                     }
                 }
             }
+            worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
                     &ConversationOptions {
@@ -4036,6 +4694,7 @@ impl SessionSupervisor {
                     current["updatedAt"] = json!(now_iso());
                     self.write_plan(&current)?;
                 }
+                path_lease_guard.keep_alive();
                 return Ok(EpisodeOutcome {
                     status: "queued",
                     content: String::new(),
@@ -4123,6 +4782,7 @@ impl SessionSupervisor {
             }
             Self::check_episode_generation(&plan, &updated)?;
             if let Some(waiting) = self.coordination_stopped_episode(&updated) {
+                path_lease_guard.keep_alive();
                 return Ok(EpisodeOutcome {
                     status: waiting,
                     stop: json!({"status":waiting}),
@@ -4130,10 +4790,14 @@ impl SessionSupervisor {
                 });
             }
 
+            let derived_status = derive_session_status(&updated);
             if matches!(
-                derive_session_status(&updated).as_str(),
+                derived_status.as_str(),
                 "accepted" | "cancelled" | "paused" | "superseded"
             ) {
+                if derived_status == "paused" {
+                    path_lease_guard.keep_alive();
+                }
                 return Ok(outcome);
             }
             // A steer may arrive after the last provider response, but before
@@ -4173,12 +4837,15 @@ impl SessionSupervisor {
                 updated["runner"]["status"] = json!("running");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_resumed",
-                    session_id,
-                    json!({"planId": plan_id}),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_resumed",
+                        session_id,
+                        json!({"planId": plan_id}),
+                    );
+                }
+                path_lease_guard.keep_alive();
                 return Ok(outcome);
             }
             let turns_used = updated["delegationOrigin"]["workerTurnsUsed"]
@@ -4196,7 +4863,14 @@ impl SessionSupervisor {
                 }
                 let question = &outcome.stop["parentQuestion"];
                 if self.parent_coordination.is_some() {
-                    self.commit_worker_question(&mut updated, question)?;
+                    self.commit_worker_question(
+                        &mut updated,
+                        question,
+                        worker_lease
+                            .as_ref()
+                            .and_then(external_worker::WorkerRunLease::token),
+                    )?;
+                    path_lease_guard.keep_alive();
                     return Ok(outcome);
                 }
                 updated["delegationOrigin"]["agentWaitMessageId"] = question["id"].clone();
@@ -4205,16 +4879,19 @@ impl SessionSupervisor {
                 updated["runner"]["blockedReason"] = json!("waiting_parent_agent");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "worker_question",
-                    session_id,
-                    json!({
-                        "planId": plan_id,
-                        "requestId": question["id"],
-                        "question": question["text"],
-                    }),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "worker_question",
+                        session_id,
+                        json!({
+                            "planId": plan_id,
+                            "requestId": question["id"],
+                            "question": question["text"],
+                        }),
+                    );
+                }
+                path_lease_guard.keep_alive();
                 return Ok(outcome);
             }
             let mut final_status = match outcome.status {
@@ -4224,6 +4901,84 @@ impl SessionSupervisor {
             };
             updated["updatedAt"] = json!(at);
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
+            let origin = &mut updated["delegationOrigin"];
+            origin["workerDiagnostic"] = outcome.stop["workerDiagnostic"].clone();
+            if outcome.stop["outputExceededLimit"] == true {
+                origin["outputExceededLimit"] = json!(true);
+            }
+            if !outcome.stop["overflowArtifactRef"].is_null() {
+                origin["overflowArtifactRef"] = outcome.stop["overflowArtifactRef"].clone();
+            }
+            let external = external_worker::external(&updated);
+            let is_matter = updated["delegationOrigin"]["matterId"].is_string();
+            let mut delivery_failure = None;
+            if external && is_matter {
+                if let Some(origin) = updated["delegationOrigin"].as_object_mut() {
+                    for field in [
+                        "reportPath",
+                        "reportBytes",
+                        "reportVersion",
+                        "diffPath",
+                        "diffSummary",
+                    ] {
+                        origin.remove(field);
+                    }
+                }
+                match crate::matter::spec_files::project_external_delivery(
+                    &self.data_home,
+                    workspace_id,
+                    &mut updated,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Err(reason) = crate::matter::spec_files::record_external_worker_diff(
+                            &self.data_home,
+                            workspace_id,
+                            &mut updated,
+                        ) {
+                            updated["delegationOrigin"]["diffError"] = json!(reason);
+                        }
+                        if final_status == "completed" {
+                            delivery_failure = Some((
+                                "artifact_invalid",
+                                crate::matter::spec_files::MISSING_DELIVERY.to_owned(),
+                            ));
+                        }
+                    }
+                    Err(reason) => {
+                        outcome.stop["failureReasonCode"] = json!(reason);
+                        delivery_failure =
+                            Some(("matter_delivery_persist_failed", reason.to_owned()))
+                    }
+                }
+            } else {
+                peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
+                crate::matter::record_worker_delivery(
+                    &self.data_home,
+                    &mut updated,
+                    &outcome.content,
+                );
+                if final_status == "completed" {
+                    if let Err(detail) = crate::matter::ensure_matter_delivery(
+                        &self.data_home,
+                        &updated,
+                        &outcome.content,
+                    ) {
+                        delivery_failure = Some(("artifact_invalid", detail));
+                    } else if ["reportError", "reportRegisterError"]
+                        .iter()
+                        .any(|field| updated["delegationOrigin"][field].is_string())
+                    {
+                        delivery_failure = Some((
+                            "matter_delivery_persist_failed",
+                            "The host could not publish the delivery report.".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if delivery_failure.is_some() {
+                final_status = "failed";
+            }
             if let Some(ref wcid) = worker_conv_id {
                 updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
             }
@@ -4269,8 +5024,18 @@ impl SessionSupervisor {
                 // verifier; these sessions are delivered on the gate (ADR 137 D1).
                 let verifier_not_required =
                     crate::acceptance::independent_verifier_not_required(&updated);
-                if !verifier_not_required
+                let gate_passed = self.admit_review(&mut updated);
+                if gate_passed
+                    && !verifier_not_required
                     && (verifier_model.is_some()
+                        || peer_runtime::model_catalog::has_role_model_config(
+                            &self.data_home,
+                            "verifier",
+                            self.profiles
+                                .read(workspace_id)
+                                .and_then(|p| p.model_policy)
+                                .as_ref(),
+                        )
                         || has_model_review
                         || crate::acceptance::browser_review_required(&updated))
                 {
@@ -4291,17 +5056,30 @@ impl SessionSupervisor {
                         &owns_lease,
                     )?;
                     self.write_plan(&updated)?;
-                    let started = updated.clone();
+                    let started = if updated["checkpointRun"].is_string() {
+                        // A bound checkpoint is a narrow projection, not the transient verifier input.
+                        let saved = self.read_plan(&plan_id)?;
+                        if saved["checkpointRun"] != updated["checkpointRun"]
+                            || saved["checkpointVersion"].as_u64()
+                                != updated["checkpointVersion"]
+                                    .as_u64()
+                                    .and_then(|v| v.checked_add(1))
+                            || saved["runner"]["verifierRuns"] != updated["runner"]["verifierRuns"]
+                        {
+                            return Err(ProjectError::code("session_state_changed"));
+                        }
+                        updated["checkpointVersion"] = saved["checkpointVersion"].clone();
+                        saved
+                    } else {
+                        updated.clone()
+                    };
                     drop(transition.take());
-                    let vmodel = verifier_model
-                        .or(worker_model)
-                        .ok_or_else(|| ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"))?;
-                    self.verify_plan(
+                    self.verify_plan_boxed(
                         &mut updated,
                         &mut ev_refs,
                         &run_id,
                         None,
-                        vmodel,
+                        verifier_model,
                         verification.token(),
                     )
                     .await;
@@ -4312,12 +5090,30 @@ impl SessionSupervisor {
                     if self.read_plan(&plan_id)? != started {
                         return Err(ProjectError::code("session_state_changed"));
                     }
-                } else if verifier_not_required
+                } else if gate_passed
+                    && verifier_not_required
                     && updated["delegationOrigin"]["independentVerifier"] != "failed"
                 {
                     // A failed mechanical check keeps its repair path; nothing else
                     // claims an independent verdict that was never requested.
                     updated["delegationOrigin"]["independentVerifier"] = json!("not_required");
+                    if updated["verificationV2"].is_object() {
+                        let reason = if updated["delegationOrigin"]["readOnly"] == true {
+                            "read_only_web_evidence"
+                        } else {
+                            "owner_review_direct"
+                        };
+                        updated["verificationV2"]["semantic_verification"] =
+                            json!({"state":"skipped","reason":reason});
+                    }
+                } else if gate_passed
+                    && !verifier_not_required
+                    && updated["verificationV2"].is_object()
+                {
+                    updated["verificationReport"] = json!({"error":"MODEL_UNAVAILABLE"});
+                    updated["delegationOrigin"]["independentVerifier"] = json!("infra_unavailable");
+                    updated["verificationV2"]["semantic_verification"] =
+                        json!(gate::verdict(&updated["verificationReport"]));
                 }
                 if let Some(evidence) = self.finish_delivery_review(&mut updated, review, &ev_refs)
                 {
@@ -4328,19 +5124,48 @@ impl SessionSupervisor {
                 updated["status"] = json!(final_status);
                 updated["delegationOrigin"]["phase"] = json!(final_status);
                 if final_status == "failed" {
-                    let err_code = outcome.stop["error"]
-                        .as_str()
-                        .unwrap_or("WORKER_FAILED")
-                        .to_owned();
-                    let detail = outcome.failure_detail.as_deref().unwrap_or(
-                        "The delegated task ended before the host could confirm completion.",
-                    );
+                    let denial =
+                        outcome.stop["workerDiagnostic"]["permissionDenials"][0]["denial"].clone();
+                    let permission_failure = delivery_failure
+                        .as_ref()
+                        .is_some_and(|(code, _)| *code == "artifact_invalid")
+                        && denial["denialReasonCode"].is_string()
+                        && updated["delegationOrigin"]["diffSummary"]["filesChanged"].as_u64()
+                            == Some(0);
+                    let (mut err_code, mut detail) = delivery_failure.map(|(code, detail)| (code.to_owned(), detail)).unwrap_or_else(|| {
+                        (outcome.stop["error"].as_str().unwrap_or("WORKER_FAILED").to_owned(),
+                        outcome.failure_detail.clone().unwrap_or_else(|| {
+                            "The delegated task ended before the host could confirm completion.".to_owned()
+                        }))
+                    });
+                    if permission_failure {
+                        err_code = "permission_denied".to_owned();
+                        detail = format!(
+                            "The worker could not deliver after the host denied {} ({}).",
+                            denial["deniedTool"].as_str().unwrap_or("external_tool"),
+                            denial["denialReasonCode"]
+                                .as_str()
+                                .unwrap_or("permission_denied"),
+                        );
+                    }
+                    if outcome.status == "completed" {
+                        outcome.status = "failed";
+                        outcome.stop["status"] = json!("failed");
+                        outcome.stop["error"] = json!(err_code);
+                        outcome.failure_detail = Some(detail.clone());
+                    }
                     updated["delegationOrigin"]["error"] = json!(err_code);
-                    updated["delegationOrigin"]["errorDetail"] = json!(detail);
+                    updated["delegationOrigin"]["errorDetail"] = json!(detail.clone());
                     updated["failure"] = json!({
                         "code": err_code,
                         "message": detail,
                         "at": at,
+                        "diagnostic": {
+                            "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
+                            "deliveryReasonCode":outcome.stop["failureReasonCode"],
+                            "deliveryReportBytes":outcome.stop["deliveryReportBytes"],
+                            "workerDenial": if permission_failure { denial.clone() } else { Value::Null },
+                        },
                     });
                 }
                 if final_status != "interrupted"
@@ -4368,12 +5193,23 @@ impl SessionSupervisor {
                 }
             }
             let _transition = transition;
-            self.persist_terminal_transition(&mut updated, "worker")?;
+            if updated["delegationOrigin"]["matterId"].is_string() {
+                let token = worker_lease
+                    .as_ref()
+                    .and_then(external_worker::WorkerRunLease::token);
+                self.persist_matter_terminal(&mut updated, token)?;
+            } else {
+                self.persist_terminal_transition(&mut updated, "worker")?;
+            }
         }
         Ok(outcome)
     }
 
     fn complete_worker_plan(plan: &mut Value, refs: HashSet<String>) {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            plan["workerResultRevision"] = json!(uuid::Uuid::new_v4().to_string());
+            plan["workerResultAt"] = json!(now_iso());
+        }
         plan["status"] = json!("completed");
         plan["updatedAt"] = json!(now_iso());
         plan["delegationOrigin"]["phase"] = json!("completed");
@@ -4645,43 +5481,16 @@ impl SessionSupervisor {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn settle_session_inner(
+    fn evaluate_result_policy(
         &self,
         workspace_id: &str,
         session_id: &str,
+        plan: &mut Value,
         reported: bool,
         user_confirm: bool,
         independent_verifier: Option<&str>,
-        holds_lease: bool,
-        revision: Option<&str>,
-    ) -> Result<AcceptanceDecision, ProjectError> {
-        if !holds_lease {
-            return Err(ProjectError::code("LEASE_REQUIRED"));
-        }
-        let _transition = self.transition_lock()?;
-        let mut plan = self
-            .find_plan_by_session(workspace_id, session_id)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        if revision.is_some_and(|expected| {
-            plan["updatedAt"] != expected || derive_session_status(&plan) != "result_ready"
-        }) {
-            return Err(ProjectError::code("session_state_changed"));
-        }
-        if plan["delegationOrigin"]["phase"] == "verifying" {
-            return Err(ProjectError::code("verifier_in_progress"));
-        }
-        if plan["delegationOrigin"]["supersededBy"].is_string() {
-            return Err(ProjectError::code("session_superseded"));
-        }
-        let plan_id = plan["planId"].as_str().unwrap_or("").to_owned();
-        if let Some(worker) = plan["delegationOrigin"]["workerConversationId"]
-            .as_str()
-            .map(str::to_owned)
-        {
-            self.bind_browser_review(&mut plan, &worker)?;
-        }
-        let evidence = self.indexed_evidence_refs_for_plan(&plan);
+    ) -> (AcceptanceDecision, String) {
+        let evidence = self.indexed_evidence_refs_for_plan(plan);
         let profile = self.profiles.read(workspace_id);
         let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
             .as_str()
@@ -4697,15 +5506,15 @@ impl SessionSupervisor {
             "auto"
         };
         let read_only = plan["delegationOrigin"]["readOnly"] == true;
-        let changed_files = self.session_changed_files(&plan);
-        let anchor_text = self.resolve_plan_anchor_text(&plan, None);
+        let changed_files = self.session_changed_files(plan);
+        let anchor_text = self.resolve_plan_anchor_text(plan, None);
         let pending_manual_ids: Vec<String> = plan["successCriteria"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|c| {
                 let cid = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(&plan, cid))
+                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(plan, cid))
                     .then(|| cid.to_owned())
             })
             .collect();
@@ -4730,7 +5539,7 @@ impl SessionSupervisor {
         if user_confirm
             && manual_pending
             && verifier_state != "failed"
-            && crate::acceptance::evaluate_mechanical_close_gate(&plan, &evidence).0
+            && crate::acceptance::evaluate_mechanical_close_gate(plan, &evidence).0
         {
             let confirmed_at = now_iso();
             let mut confirmations = plan["manualConfirmations"]
@@ -4748,9 +5557,9 @@ impl SessionSupervisor {
             plan["manualConfirmations"] = Value::Array(confirmations);
         }
 
-        let mut decision = decide_session_acceptance(
+        let decision = decide_session_acceptance(
             &AcceptanceFacts {
-                plan: &plan,
+                plan,
                 session_id,
                 evidence_index: &evidence,
                 host_authority: HostAuthorityFacts {
@@ -4774,6 +5583,73 @@ impl SessionSupervisor {
             user_confirm,
         );
 
+        (decision, verifier_state)
+    }
+
+    pub(crate) fn reviewed_acceptance(
+        &self,
+        workspace: &str,
+        session: &str,
+        plan: &Value,
+    ) -> Option<Value> {
+        if derive_session_status(plan) != "result_ready"
+            || !plan["workerResultRevision"].is_string()
+        {
+            return None;
+        }
+        let (decision, _) =
+            self.evaluate_result_policy(workspace, session, &mut plan.clone(), true, false, None);
+        let by = decision.accepted_by?;
+        Some(
+            json!({"acceptedAt":now_iso(),"acceptedBy":by,"verdictRef":decision.verdict_ref,"mode":decision.mode,"resultRevision":plan["workerResultRevision"]}),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_session_inner(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        reported: bool,
+        user_confirm: bool,
+        independent_verifier: Option<&str>,
+        holds_lease: bool,
+        revision: Option<&str>,
+    ) -> Result<AcceptanceDecision, ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let mut plan = self
+            .find_plan_by_session(workspace_id, session_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.authorize_plan(&plan)?;
+        if revision.is_some_and(|expected| {
+            plan["updatedAt"] != expected || derive_session_status(&plan) != "result_ready"
+        }) {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        if plan["delegationOrigin"]["phase"] == "verifying" {
+            return Err(ProjectError::code("verifier_in_progress"));
+        }
+        if plan["delegationOrigin"]["supersededBy"].is_string() {
+            return Err(ProjectError::code("session_superseded"));
+        }
+        let plan_id = plan["planId"].as_str().unwrap_or("").to_owned();
+        if let Some(worker) = plan["delegationOrigin"]["workerConversationId"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            self.bind_browser_review(&mut plan, &worker)?;
+        }
+        let (mut decision, verifier_state) = self.evaluate_result_policy(
+            workspace_id,
+            session_id,
+            &mut plan,
+            reported,
+            user_confirm,
+            independent_verifier,
+        );
         let already_accepted = plan["resultAcceptance"]["acceptedAt"].as_str().is_some();
         if !already_accepted
             && derive_session_status(&plan) == "result_ready"
@@ -4800,23 +5676,37 @@ impl SessionSupervisor {
                 "mode": decision.mode,
             });
             if plan["delegationOrigin"]["matterId"].is_string() {
-                plan["resultAcceptance"]["resultRevision"] = plan["updatedAt"].clone();
+                plan["resultAcceptance"]["resultRevision"] = plan["workerResultRevision"].clone();
             }
             if plan["status"].as_str() == Some("completed") {
                 plan["delegationOrigin"]["phase"] = json!("accepted");
             }
             plan["updatedAt"] = json!(at);
-            self.write_plan(&plan)?;
-            self.emit_event(
-                workspace_id,
-                "session_verified",
-                session_id,
-                json!({
-                    "planId": plan_id,
-                    "verdict": decision.verdict.outcome,
-                    "acceptedBy": by,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_string() {
+                let run = plan["checkpointRun"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("RUN_CLOSED"))?;
+                checkpoint::worker_store(&self.data_home)
+                    .write(workspace_id, |tx| {
+                        tx.accept_worker_result(run, &plan["resultAcceptance"])
+                    })
+                    .map_err(|_| ProjectError::code("RUN_CLOSED"))?;
+            } else {
+                self.write_plan(&plan)?;
+            }
+
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    workspace_id,
+                    "session_verified",
+                    session_id,
+                    json!({
+                        "planId": plan_id,
+                        "verdict": decision.verdict.outcome,
+                        "acceptedBy": by,
+                    }),
+                );
+            }
         }
         Ok(decision)
     }
@@ -4848,6 +5738,13 @@ impl SessionSupervisor {
             .filter(|id| !id.is_empty())
             .or_else(|| plan["conversationId"].as_str())
             .unwrap_or(session_id);
+        let hydrated = crate::matter::hydrate_worker_output(
+            &self.data_home,
+            &plan,
+            plan["delegationOrigin"]["lastWorkerOutput"]
+                .as_str()
+                .unwrap_or(""),
+        );
         Ok(WorkSessionReport {
             summary: self.summarize(&plan),
             task_brief: crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""))
@@ -4861,10 +5758,11 @@ impl SessionSupervisor {
             changed_files: self.session_changed_files(&plan),
             verdict_outcome: verdict.outcome,
             independent_verifier: verdict.independent_verifier,
-            worker_output: plan["delegationOrigin"]["lastWorkerOutput"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned(),
+            worker_output: hydrated.worker_output,
+            report_path: hydrated.report_path,
+            report_bytes: hydrated.report_bytes,
+            diff_path: hydrated.diff_path,
+            diff_summary: hydrated.diff_summary,
             pending_agent_question: plan["delegationOrigin"]["agentWaitMessageId"]
                 .as_str()
                 .and_then(|_| plan["delegationOrigin"]["agentWaitQuestion"].as_str())
@@ -4949,7 +5847,17 @@ impl SessionSupervisor {
             "evidenceRefs": verdict.evidence_refs,
             "changedFiles": self.session_changed_files(&plan),
             "resultAcceptance": plan["resultAcceptance"],
-            "deliveryHandoff": plan["deliveryHandoff"],
+            "deliveryHandoff": crate::acceptance::build_handoff_fact(&plan, session_id)
+                .map(|mut fact| {
+                    if let Some((matter_id, _)) = crate::matter::bound_matter_ref(&plan)
+                        && !crate::matter::MatterService::new(&self.data_home)
+                            .is_matter_active(workspace_id, matter_id)
+                    {
+                        fact.disallow_repair();
+                    }
+                    fact.handoff
+                })
+                .unwrap_or_else(|| plan["deliveryHandoff"].clone()),
             "deliveryReview": plan["deliveryReview"],
             "worktreeCleanup": plan["worktreeCleanup"],
         }))
@@ -5218,6 +6126,7 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        crate::orchestration::admit_execution(self, workspace_id, session_id)?;
         let plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
@@ -5241,6 +6150,7 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("current_user_required"));
             }
         }
+        self.authorize_plan(&plan)?;
         let current = derive_session_status(&plan);
         let recovery_retain = origin == SessionControlOrigin::HistoryRecovery;
         let cancellation_completed = current == "cancelled"
@@ -5342,6 +6252,7 @@ impl SessionSupervisor {
             let canonical_session_id = plan["delegationOrigin"]["sessionId"]
                 .as_str()
                 .unwrap_or(session_id);
+            self.release_path_lease(canonical_session_id);
             self.cancel_live_verification(canonical_session_id);
             if recovery_retain {
                 // Historical maintenance settles locally and creates no new Bot wake obligation.
@@ -5511,7 +6422,6 @@ pub(crate) mod isolation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CreateBotProfile;
     use tempfile::tempdir;
 
     #[test]
@@ -5671,35 +6581,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let convs = ConversationStore::new(dir.path());
-        let at = now_iso();
-        let parent = convs
-            .create_project_conversation(
-                &NewProjectConversation {
-                    id: None,
-                    title: "Main Bot",
-                    workspace_id: "ws-1",
-                    workspace_path: ws.to_str(),
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: &at,
-                },
-                None,
-                None,
-            )
-            .unwrap();
-        let parent_id = parent["id"].as_str().unwrap().to_owned();
-        let profiles = BotProfileStore::new(dir.path());
-        let (mut prof, _) = profiles
-            .create(&CreateBotProfile {
-                workspace_id: "ws-1",
-                display_name: "Main Bot",
-                managed: false,
-                agent_conversation_id: &parent_id,
-                avatar_salt: "",
-            })
-            .unwrap();
+        let host = crate::NativeProjectHost::new(dir.path(), "test", Some(4)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let scope = &entry.workspace_id;
+        let parent_id = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
         prof.plan_approval = Some("writes".into());
         profiles.save(prof).unwrap();
 
@@ -5707,7 +6593,7 @@ mod tests {
         let spawned = sup
             .spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-1".into(),
+                    workspace_id: scope.clone(),
                     workspace_path: ws,
                     parent_conversation_id: parent_id,
                     anchor_message_ids: vec!["input-1".into()],
@@ -5747,7 +6633,7 @@ mod tests {
         let aid = spawned.approval_id.clone().unwrap();
 
         // Approval and queueing must not start execution timing.
-        let approved = sup.decide_plan_approval("ws-1", &aid, true, true).unwrap();
+        let approved = sup.decide_plan_approval(scope, &aid, true, true).unwrap();
         assert_eq!(approved.phase, "queued");
         let project = || {
             crate::session_projection::get_session_projected(dir.path(), &spawned.session_id, None)
@@ -5768,7 +6654,7 @@ mod tests {
             sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
             *frozen_worker
         );
-        let promoted = sup.promote_queued("ws-1", true).unwrap();
+        let promoted = sup.promote_queued(scope, true).unwrap();
         assert_eq!(promoted.start, vec![spawned.session_id.clone()]);
 
         let running = project();
@@ -5788,7 +6674,7 @@ mod tests {
         assert_eq!(active.started_at.as_deref(), Some(started_at));
 
         let cancelled = sup
-            .control_session("ws-1", &spawned.session_id, "cancel", "user_stop", true)
+            .control_session(scope, &spawned.session_id, "cancel", "user_stop", true)
             .unwrap();
         assert_eq!(cancelled.status, "cancelled");
         let saved = sup.read_plan(&spawned.plan_id).unwrap();
@@ -5799,7 +6685,7 @@ mod tests {
         assert_eq!(origin["terminalEvent"]["payload"]["initiatedBy"], "user");
         assert!(
             sup.inbox
-                .list_recent("ws-1", 50)
+                .list_recent(scope, 50)
                 .iter()
                 .any(|event| event["eventId"] == origin["terminalEvent"]["eventId"])
         );
@@ -5827,6 +6713,141 @@ mod tests {
         let unresolved =
             json!({"modelSelection":canonical_model_selection_snapshot(&json!({}), "legacy")});
         assert!(frozen_worker_selection(&unresolved).is_none());
+    }
+
+    #[test]
+    fn unspecified_peer_worker_persists_the_resolved_role_model() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        fs::write(
+            home.join("llm-providers.json"),
+            json!({
+                "version": 2,
+                "channels": [{
+                    "id": "glm-coding-plan-cn",
+                    "name": "GLM",
+                    "provider": "openai",
+                    "providerType": "openai",
+                    "authMethod": "api_key",
+                    "apiKeyConfigured": true,
+                    "enabled": true
+                }],
+                "models": [{
+                    "id": "glm-5-4",
+                    "groupId": "glm-coding-plan-cn",
+                    "model": "glm-5.4",
+                    "isDefault": true,
+                    "enabled": true,
+                    "reasoningEffortLevels": ["low", "high"],
+                    "reasoningDefaultEffort": "high"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("settings.json"),
+            json!({
+                "modelRouting": {
+                    "roles": {
+                        "session_worker": {
+                            "mode": "fixed",
+                            "modelProviderId": "glm-5-4",
+                            "reasoningEffort": "high"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ws = home.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let host = crate::NativeProjectHost::new(home, "test", Some(2)).unwrap();
+        let (entry, mut prof) = host.bind_workspace(&ws, Some("Main Bot")).unwrap();
+        let parent = host.logical_main(&prof).unwrap();
+        let profiles = host.profiles();
+        prof.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
+        profiles.save(prof).unwrap();
+        let sup = SessionSupervisor::new(home, Some(2));
+        let spawn = |title: &str, selection: Value| {
+            sup.spawn_session(
+                SpawnSessionRequest {
+                    workspace_id: entry.workspace_id.clone(),
+                    workspace_path: ws.clone(),
+                    parent_conversation_id: parent.clone(),
+                    anchor_message_ids: vec!["input-1".into()],
+                    input_id: "1".into(),
+                    surface: "desktop".into(),
+                    title: title.into(),
+                    brief: "Use the real model".into(),
+                    kind: "code".into(),
+                    read_only: false,
+                    resource_tags: Vec::new(),
+                    required_capabilities: Vec::new(),
+                    success_criteria: vec![SpawnCriterion {
+                        id: Some("c1".into()),
+                        kind: "model_review".into(),
+                        description: "Done".into(),
+                        command: None,
+                        path: None,
+                        expect: None,
+                    }],
+                    priority: "normal".into(),
+                    depends_on: vec![],
+                    supersedes: None,
+                    objective_id: None,
+                    isolation: "none".into(),
+                    target_repo: None,
+                    base_ref: None,
+                    runtime_spec: None,
+                    worker_model_selection: selection,
+                },
+                true,
+            )
+            .unwrap()
+        };
+        let unspecified = spawn(
+            "placeholder",
+            json!({ "modelId": "default", "modelProviderId": "native" }),
+        );
+        let worker = &sup.read_plan(&unspecified.plan_id).unwrap()["delegationOrigin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(worker["modelId"], "glm-5.4");
+        assert_ne!(worker["modelId"], "default");
+        assert_eq!(worker["modelProviderId"], "glm-5-4");
+        assert_eq!(worker["providerId"], "glm-coding-plan-cn");
+        assert_eq!(worker["reasoningEffort"], "high");
+        let projected =
+            crate::session_projection::get_session_projected(home, &unspecified.session_id, None)
+                .unwrap();
+        assert_eq!(
+            projected["origin"]["modelSelection"]["worker"]["modelId"],
+            "glm-5.4"
+        );
+        assert!(frozen_worker_selection(&projected["origin"]).is_some());
+        sup.cancel_session_by_agent(
+            &entry.workspace_id,
+            &unspecified.session_id,
+            "release in-place test lease",
+            true,
+        )
+        .unwrap();
+
+        let explicit = spawn(
+            "explicit",
+            json!({
+                "providerId": "env",
+                "modelProviderId": "worker-config",
+                "modelId": "worker-model",
+                "reasoningEffort": "low",
+            }),
+        );
+        let kept = &sup.read_plan(&explicit.plan_id).unwrap()["delegationOrigin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(kept["modelId"], "worker-model");
+        assert_eq!(kept["modelProviderId"], "worker-config");
+        assert_eq!(kept["reasoningEffort"], "low");
     }
 
     #[test]
@@ -6156,6 +7177,163 @@ mod tests {
         let comp = rows.iter().find(|r| r.session_id == "s-comp").unwrap();
         assert_eq!(comp.status, "waiting_user");
         assert!(comp.completion_review_required);
+    }
+
+    #[test]
+    fn list_bot_sessions_computes_completion_review_excludes_matter_owned_runs() {
+        let dir = tempdir().unwrap();
+        let plans_dir = dir.path().join("goal-plans");
+        fs::create_dir_all(&plans_dir).unwrap();
+
+        let profiles = BotProfileStore::new(dir.path());
+        let (mut profile, _) = profiles
+            .create(&crate::CreateBotProfile {
+                workspace_id: "ws-m",
+                display_name: "MatterSupBot",
+                managed: false,
+                agent_conversation_id: "parent-m",
+                avatar_salt: "",
+            })
+            .unwrap();
+        profile.acceptance_policy = Some("confirm".into());
+        profiles.save(profile).unwrap();
+
+        let convs = ConversationStore::new(dir.path());
+        let make_child = |id: &str, body: &str| {
+            let child = convs
+                .create_project_conversation(
+                    &NewProjectConversation {
+                        id: Some(id),
+                        title: id,
+                        workspace_id: "ws-m",
+                        workspace_path: Some("/tmp/m"),
+                        role: "work_session",
+                        parent_conversation_id: Some("parent-m"),
+                        mode: "goal",
+                        created_at: "2026-12-14T00:00:00.000Z",
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            let cid = child["id"].as_str().unwrap().to_owned();
+            convs
+                .append_classic_message(
+                    &cid,
+                    &json!({
+                        "id": format!("msg-{id}"),
+                        "role": "assistant",
+                        "content": body,
+                    }),
+                )
+                .unwrap();
+            cid
+        };
+        let matter_dod_cid = make_child("conv-m-dod", "Matter manual review ready");
+        let plain_dod_cid = make_child("conv-p-dod", "Plain manual review ready");
+
+        let plans = vec![
+            json!({
+                "planId": "p-m-ready",
+                "conversationId": "conv-m-ready",
+                "title": "Matter Ready",
+                "status": "completed",
+                "updatedAt": "2026-12-14T00:01:00.000Z",
+                "delegationOrigin": {
+                    "workspaceId": "ws-m",
+                    "sessionId": "s-m-ready",
+                    "phase": "completed",
+                    "matterId": "matter-1",
+                    "matterBriefRevision": 1,
+                },
+                "runner": { "enabled": true, "status": "completed" },
+                "tasks": []
+            }),
+            json!({
+                "planId": "p-m-dod",
+                "conversationId": matter_dod_cid,
+                "title": "Matter DoD",
+                "status": "executing",
+                "updatedAt": "2026-12-14T00:02:00.000Z",
+                "delegationOrigin": {
+                    "workspaceId": "ws-m",
+                    "sessionId": "s-m-dod",
+                    "phase": "running",
+                    "matterId": "matter-2",
+                    "matterBriefRevision": 1,
+                },
+                "runner": {
+                    "status": "blocked",
+                    "blockedReason": "manual_dod_confirmation_required",
+                },
+                "successCriteria": [
+                    { "id": "m1", "kind": "manual", "description": "Sign off" }
+                ],
+                "tasks": []
+            }),
+            json!({
+                "planId": "p-p-ready",
+                "conversationId": "conv-p-ready",
+                "title": "Plain Ready",
+                "status": "completed",
+                "updatedAt": "2026-12-14T00:03:00.000Z",
+                "delegationOrigin": {
+                    "workspaceId": "ws-m",
+                    "sessionId": "s-p-ready",
+                    "phase": "completed",
+                },
+                "runner": { "enabled": true, "status": "completed" },
+                "tasks": []
+            }),
+            json!({
+                "planId": "p-p-dod",
+                "conversationId": plain_dod_cid,
+                "title": "Plain DoD",
+                "status": "executing",
+                "updatedAt": "2026-12-14T00:04:00.000Z",
+                "delegationOrigin": {
+                    "workspaceId": "ws-m",
+                    "sessionId": "s-p-dod",
+                    "phase": "running",
+                },
+                "runner": {
+                    "status": "blocked",
+                    "blockedReason": "manual_dod_confirmation_required",
+                },
+                "successCriteria": [
+                    { "id": "p1", "kind": "manual", "description": "Sign off" }
+                ],
+                "tasks": []
+            }),
+        ];
+
+        let mut index = String::new();
+        for p in &plans {
+            let pid = p["planId"].as_str().unwrap();
+            fs::write(
+                plans_dir.join(format!("{pid}.json")),
+                serde_json::to_string(p).unwrap(),
+            )
+            .unwrap();
+            index.push_str(&format!("{{\"planId\":\"{pid}\"}}\n"));
+        }
+        fs::write(plans_dir.join("index.jsonl"), index).unwrap();
+
+        let sup = SessionSupervisor::new(dir.path(), Some(1));
+        let rows = sup.list_bot_sessions("ws-m");
+        // Neither unregistered bound file can manufacture a session. The real
+        // v10 pair is covered by matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags.
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.iter().any(|r| r.session_id.starts_with("s-m-")));
+
+        let p_ready = rows.iter().find(|r| r.session_id == "s-p-ready").unwrap();
+        assert!(p_ready.matter_owner.is_none());
+        assert_eq!(p_ready.status, "result_ready");
+        assert_eq!(p_ready.result_confirmation_required, Some(true));
+
+        let p_dod = rows.iter().find(|r| r.session_id == "s-p-dod").unwrap();
+        assert!(p_dod.matter_owner.is_none());
+        assert!(p_dod.completion_review_required);
     }
 
     struct DenyAllPermission;

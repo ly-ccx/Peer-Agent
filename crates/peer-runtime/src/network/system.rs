@@ -1,6 +1,6 @@
 //! Fixed OS configuration queries; no model-controlled program or arguments.
 use super::*;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_proxy(output: &str) -> BTreeMap<String, String> {
@@ -39,7 +39,7 @@ pub(super) fn parse_proxy(output: &str) -> BTreeMap<String, String> {
     }
     result
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 async fn query(
     binary: &str,
     args: &[&std::ffi::OsStr],

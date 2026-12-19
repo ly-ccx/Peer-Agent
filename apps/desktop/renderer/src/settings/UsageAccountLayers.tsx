@@ -4,7 +4,7 @@ import type { UnifiedUsageSnapshot } from '@peer-agent/protocol';
 import { observationTime, usageReason, type UsageRead } from './unifiedUsage';
 
 function fields(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 export function UsageReadStatus({ read, zh }: { read: UsageRead; zh: boolean }) {
   if (read.stale && read.snapshot) return <p role="status">{zh ? 'Core 暂不可达 · 显示上次权威快照' : 'Core unavailable · showing last authoritative snapshot'} · {observationTime(read.snapshot.observedAt, zh)} · {zh ? '陈旧' : 'Stale'}</p>;
@@ -36,7 +36,8 @@ export function OfficialWindows({ layer, zh }: { layer: UnifiedUsageSnapshot['l3
   const vendor = fields(fields(layer).vendor);
   const windows = [...(layer.windows ?? []), ...(Array.isArray(vendor.windows) ? vendor.windows.map(fields) : [])];
   return <>{windows.map((item, index) => {
-    const window = item.window && typeof item.window === 'object' ? fields(item.window) : item;
+    const nested = item.window;
+    const window = nested !== null && typeof nested === 'object' && !Array.isArray(nested) ? fields(nested) : item;
     const name = usageWindowLabel(typeof (window.id ?? window.window) === 'string' ? String(window.id ?? window.window) : undefined, zh);
     const remaining = window.remainingPercent;
     const prediction = fields(item.burnRate);

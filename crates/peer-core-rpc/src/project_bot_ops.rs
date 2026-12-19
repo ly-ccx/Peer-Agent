@@ -292,12 +292,13 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
     let mut errors: Vec<&'static str> = Vec::new();
 
     let profile_store = BotProfileStore::new(data_home);
-    let active_map: HashMap<String, Option<String>> = profile_store
+    let active_map: HashMap<String, (Option<String>, Option<String>)> = profile_store
         .list_workspace_ids()
         .into_iter()
         .filter_map(|ws_id| {
             let p = profile_store.read(&ws_id)?;
-            (p.status != "archived").then_some((p.workspace_id, p.agent_conversation_id))
+            (p.status != "archived")
+                .then_some((p.workspace_id, (p.agent_conversation_id, p.registration_id)))
         })
         .collect();
 
@@ -337,6 +338,7 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
     let objective_store = ObjectiveStore::new(data_home);
     let conv_store = ConversationStore::new(data_home);
     let runtime_root = data_home.join("project-runtime");
+    let mut v10_kernel: Option<Result<peer_store::matter::v10::MatterKernelV10, ()>> = None;
 
     let mut bots = Vec::with_capacity(projects.len());
     for ws in projects {
@@ -504,27 +506,53 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             }
         };
 
-        let conv_id = active_map
+        let (conv_id, registration_id) = active_map
             .get(&ws)
-            .and_then(|opt| opt.as_deref())
-            .unwrap_or("");
-        let turns: Vec<Value> = if conv_id.is_empty() {
-            Vec::new()
-        } else {
+            .map(|(conv, reg)| (conv.as_deref().unwrap_or(""), reg.as_deref()))
+            .unwrap_or(("", None));
+        let mut turns: Vec<Value> = Vec::new();
+        let mut turns_failed = false;
+        if let Some(bot_id) = registration_id {
+            let kernel = v10_kernel.get_or_insert_with(|| {
+                peer_store::matter::v10::MatterKernelV10::open_live(data_home).map_err(|_| ())
+            });
+            match kernel {
+                Ok(k) => match k.logical_for_bot(&ws, bot_id) {
+                    Ok(Some(logical)) => match k.recent_diagnostic_turns(&ws, bot_id, &logical, 20)
+                    {
+                        Ok(v10_turns) => turns = v10_turns.iter().map(turn_timing).collect(),
+                        Err(_) => {
+                            push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                            turns_failed = true;
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                        turns_failed = true;
+                    }
+                },
+                Err(()) => {
+                    push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
+                    turns_failed = true;
+                }
+            }
+        }
+        if turns.is_empty() && !turns_failed && !conv_id.is_empty() {
             match conv_store.read_recent_committed_by_kind(
                 conv_id,
                 "agent_turn",
                 20,
                 8 * 1024 * 1024,
             ) {
-                Ok(turns) => turns.iter().map(turn_timing).collect(),
-                Err(StoreError::NotFound) => Vec::new(),
-                Err(_) => {
+                Ok(legacy_turns) => turns = legacy_turns.iter().map(turn_timing).collect(),
+                Err(StoreError::NotFound) => {}
+                Err(_) if registration_id.is_none() => {
                     push_unique_code(&mut faults, "TURNS_UNAVAILABLE");
-                    Vec::new()
                 }
+                Err(_) => {}
             }
-        };
+        }
 
         bots.push(json!({
             "identity": diagnostic_text(Some(&ws)),
@@ -594,7 +622,8 @@ pub fn handle_bot_continue_history(
     if meta
         .get("role")
         .and_then(Value::as_str)
-        .is_some_and(|r| !r.trim().is_empty())
+        .map(str::trim)
+        .is_some_and(|r| !r.is_empty() && r != "default")
     {
         return Ok(ok_fail("NOT_HISTORY"));
     }
@@ -744,8 +773,17 @@ pub fn handle_bot_write_input_draft(
     else {
         return Ok(ok_fail("NOT_FOUND"));
     };
-    match input_draft_store(ctx, &params_val, workspace)
-        .and_then(|store| store.write_strict(&params_val))
+    let workspace_owned = workspace.to_owned();
+    let hydrated_params = match crate::project_attachments_rpc::hydrate_draft_write_uploads(
+        ctx,
+        &workspace_owned,
+        params_val,
+    ) {
+        Ok(p) => p,
+        Err(code) => return Ok(ok_fail(code)),
+    };
+    match input_draft_store(ctx, &hydrated_params, &workspace_owned)
+        .and_then(|store| store.write_strict(&hydrated_params))
     {
         Ok(revision) => Ok(json!({ "ok": true, "revision": revision })),
         Err(err) => Ok(ok_fail(err.code)),
@@ -1140,6 +1178,14 @@ fn evidence_body_from_history(
     }) else {
         return Ok(None);
     };
+    query_preview(message, tool_name, evidence_ref)
+}
+
+fn query_preview(
+    message: &Value,
+    tool_name: &str,
+    evidence_ref: &str,
+) -> Result<Option<EvidenceBody>, ()> {
     let Some(rounds) = message.get("rounds").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -1458,21 +1504,17 @@ fn project_deliveries(
         else {
             return denied();
         };
-        let bot_conv = profiles
+        let logical = profiles
             .read(ws)
-            .and_then(|p| p.agent_conversation_id)
-            .unwrap_or_default();
-        let direct_matter = context["matterId"] == rec_conv
-            && ConversationStore::new(data_home)
-                .read_metadata(rec_conv)
-                .ok()
-                .and_then(|snapshot| snapshot.metadata)
-                .is_some_and(|row| {
-                    row["workspaceId"] == ws
-                        && row["role"] == "matter_thread"
-                        && row["parentConversationId"] == bot_conv
-                });
-        if rec_conv != bot_conv && !direct_matter {
+            .and_then(|p| p.registration_id)
+            .and_then(|bot| {
+                peer_store::matter::v10::MatterKernelV10::open_live(data_home)
+                    .ok()?
+                    .logical_for_bot(ws, &bot)
+                    .ok()
+                    .flatten()
+            });
+        if logical.as_deref() != Some(rec_conv) {
             return denied();
         }
     }
@@ -1657,6 +1699,80 @@ fn frozen_browser_preview(home: &Path, capsule: &Value) -> Option<Value> {
     }))
 }
 
+// A migrated query is only a display source. Its parent and tool proof are
+// verified here, separately from live delivery and attachment authorizations.
+fn archived_queries(
+    home: &Path,
+    w: &str,
+    bot: &str,
+    refs: &[String],
+) -> Result<Vec<Value>, StoreError> {
+    let denied = |_| StoreError::OutOfScope;
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home).map_err(denied)?;
+    let l = k
+        .logical_for_bot(w, bot)
+        .map_err(denied)?
+        .ok_or(StoreError::OutOfScope)?;
+    let snap = k.interaction_snapshot(w, bot, &l, None).map_err(denied)?;
+    let mut rows = Vec::new();
+    for message in snap.legacy_query_turns(refs).map_err(denied)? {
+        for seg in message["segments"].as_array().into_iter().flatten() {
+            let Some(name) = seg["tool"]
+                .as_str()
+                .filter(|n| EVIDENCE_QUERY_TOOLS.contains(n))
+            else {
+                continue;
+            };
+            let Some(call) = seg["toolCallId"].as_str() else {
+                continue;
+            };
+            let reference = format!("tool-result://{call}");
+            if !refs.contains(&reference)
+                || seg["type"] != "tool-call"
+                || seg["result"]["status"] != "success"
+            {
+                continue;
+            }
+            let mut grants = message["permissionGrants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| g["toolCallId"] == call);
+            let grant = grants.next().ok_or(StoreError::OutOfScope)?;
+            if grants.next().is_some()
+                || grant["granted"] != true
+                || seg["result"]["evidence"]["hostPlanId"].is_string()
+            {
+                return Err(StoreError::OutOfScope);
+            }
+            let Some(body) =
+                query_preview(&message, name, &reference).map_err(|_| StoreError::OutOfScope)?
+            else {
+                continue;
+            };
+            let proof = peer_store::HostToolEvidence {
+                conversation_id: &l,
+                plan_id: None,
+                stream_id: message["id"].as_str(),
+                tool_name: name,
+                capability_id: &format!("local.delegation.{name}"),
+                tool_call_id: call,
+                grant,
+                result: &seg["result"],
+            };
+            for mut row in proof.project(home, None)? {
+                if row["evidenceRef"] == reference {
+                    row["bodyPreview"] =
+                        json!({"kind":body.kind,"text":body.text,"truncated":body.truncated});
+                    row["userArtifacts"] = json!([]);
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn scoped_tool_rows(
     home: &Path,
     context: Option<&Value>,
@@ -1680,15 +1796,9 @@ fn scoped_tool_rows(
         if !is_scope_id(plan_id) || !is_scope_id(session) {
             return Err(StoreError::OutOfScope);
         }
-        let plan = match peer_store::GoalSourceStore::new(home).read_raw_fields(
-            plan_id,
-            16 * 1024 * 1024,
-            None,
-        ) {
-            Ok(source) => source.raw_plan,
-            Err(StoreError::NotFound) => return Err(StoreError::OutOfScope),
-            Err(error) => return Err(error),
-        };
+        let plan = SessionSupervisor::new(home, None)
+            .read_plan(plan_id)
+            .map_err(|_| StoreError::OutOfScope)?;
         let origin = &plan["delegationOrigin"];
         if origin["workspaceId"] != workspace
             || origin["sessionId"] != session
@@ -1698,26 +1808,32 @@ fn scoped_tool_rows(
         }
         provenance.list_for_plan_record(&plan, None)?
     } else {
-        let Some(bot_conversation) = profile.agent_conversation_id else {
+        if !context["matterId"].is_null() && !context["matterId"].as_str().is_some_and(is_scope_id)
+        {
             return Err(StoreError::OutOfScope);
-        };
-        let conversation = if let Some(matter) = context["matterId"].as_str() {
-            if !is_scope_id(matter) {
+        }
+        let mut found = peer_project_agent::matter::MatterService::new(home)
+            .foreground_evidence(workspace, context["matterId"].as_str(), refs)
+            .map_err(|_| StoreError::OutOfScope)?;
+        if context["matterId"].is_null() && refs.iter().any(|r| r.starts_with("tool-result://")) {
+            found.extend(archived_queries(
+                home,
+                workspace,
+                profile
+                    .registration_id
+                    .as_deref()
+                    .ok_or(StoreError::OutOfScope)?,
+                refs,
+            )?);
+            let mut seen = HashSet::new();
+            if found
+                .iter()
+                .any(|row| !seen.insert(row["evidenceRef"].as_str()))
+            {
                 return Err(StoreError::OutOfScope);
             }
-            let metadata = ConversationStore::new(home).read_metadata(matter)?.metadata;
-            if !metadata.is_some_and(|row| {
-                row["workspaceId"] == workspace
-                    && row["role"] == "matter_thread"
-                    && row["parentConversationId"] == bot_conversation
-            }) {
-                return Err(StoreError::OutOfScope);
-            }
-            matter.to_owned()
-        } else {
-            bot_conversation
-        };
-        provenance.list_for_conversation(&conversation, None)?
+        }
+        found
     };
     rows.retain(|row| {
         row["evidenceRef"]
@@ -1725,6 +1841,89 @@ fn scoped_tool_rows(
             .is_some_and(|value| refs.iter().any(|reference| reference == value))
     });
     Ok(rows)
+}
+
+fn resolve_interactive_evidence_item(
+    data_home: &Path,
+    evidence_ref: &str,
+    context_val: Option<&Value>,
+    metadata_only: bool,
+) -> Value {
+    let Some(reference) =
+        peer_protocol::interactive_result::InteractiveResultReference::parse(evidence_ref)
+    else {
+        return if metadata_only {
+            json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "INVALID_REF" })
+        } else {
+            ok_fail("INVALID_REF")
+        };
+    };
+    if let Some(ctx_ws) = context_val
+        .and_then(|c| c.get("workspaceId"))
+        .and_then(Value::as_str)
+        && ctx_ws != reference.owner.workspace_id
+    {
+        return if metadata_only {
+            json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "SCOPE_DENIED" })
+        } else {
+            let mut res =
+                present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+            res["deliveryStatus"] = json!("scope_denied");
+            res["code"] = json!("SCOPE_DENIED");
+            res
+        };
+    }
+    match peer_store::read_interactive_result(data_home, &reference) {
+        Ok(summary) => {
+            if metadata_only {
+                return json!({
+                    "evidenceRef": evidence_ref,
+                    "title": summary.title,
+                    "interactiveAvailability": summary.availability.as_str(),
+                    "interactiveReference": summary.reference,
+                });
+            }
+            let text = summary.text_fallback.text.as_str();
+            let mut res = present_evidence(
+                evidence_ref,
+                Some("text"),
+                text,
+                summary.truncated,
+                Some("available"),
+                None,
+            );
+            res["title"] = json!(summary.title);
+            res["interactiveAvailability"] = json!(summary.availability.as_str());
+            res["interactiveReference"] = json!(summary.reference);
+            res["deliveryStatus"] = json!(if summary.availability.as_str() == "origin_only" {
+                "unavailable"
+            } else {
+                "available"
+            });
+            res
+        }
+        Err(err) if err.scope_denied() => {
+            if metadata_only {
+                json!({ "evidenceRef": evidence_ref, "availability": "unavailable", "code": "SCOPE_DENIED" })
+            } else {
+                let mut res =
+                    present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+                res["deliveryStatus"] = json!("scope_denied");
+                res["code"] = json!("SCOPE_DENIED");
+                res
+            }
+        }
+        Err(_) => {
+            if metadata_only {
+                json!({ "evidenceRef": evidence_ref, "availability": "unavailable" })
+            } else {
+                let mut res =
+                    present_evidence(evidence_ref, None, "", false, Some("unavailable"), None);
+                res["deliveryStatus"] = json!("unavailable");
+                res
+            }
+        }
+    }
 }
 
 pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
@@ -1755,39 +1954,45 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 unique_refs.push(allowed);
             }
         }
-        if unique_refs
+        let (interactive_refs, tool_refs): (Vec<String>, Vec<String>) = unique_refs
             .iter()
-            .any(|r| r.starts_with("interactive-result://"))
-        {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-        }
-        let records = match scoped_tool_rows(data_home, context_val, &unique_refs) {
-            Ok(rows) => rows,
-            Err(StoreError::OutOfScope) => {
-                return Ok(json!({"ok":true,"items":unique_refs.into_iter().map(|r|
-                    json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"})
-                ).collect::<Vec<_>>()}));
+            .cloned()
+            .partition(|r| r.starts_with("interactive-result://"));
+        let records = if tool_refs.is_empty() {
+            Vec::new()
+        } else {
+            match scoped_tool_rows(data_home, context_val, &tool_refs) {
+                Ok(rows) => rows,
+                Err(StoreError::OutOfScope) => {
+                    return Ok(json!({"ok":true,"items":unique_refs.into_iter().map(|r|
+                        json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"})
+                    ).collect::<Vec<_>>()}));
+                }
+                Err(StoreError::EvidenceUnsupported) => Vec::new(),
+                Err(_) => return Ok(ok_fail("READ_FAILED")),
             }
-            Err(StoreError::EvidenceUnsupported) => {
-                return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-            }
-            Err(_) => return Ok(ok_fail("READ_FAILED")),
         };
+        let _ = interactive_refs;
         let by_ref: HashMap<&str, &Value> = records
             .iter()
             .filter_map(|r| Some((r.get("evidenceRef")?.as_str()?, r)))
             .collect();
         let items: Vec<Value> = unique_refs
             .into_iter()
-            .map(|r| match by_ref.get(r.as_str()) {
-                Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
-                    match browser_capsule(rec) {
-                        Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
-                        None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
-                    }
+            .map(|r| {
+                if r.starts_with("interactive-result://") {
+                    return resolve_interactive_evidence_item(data_home, &r, context_val, true);
                 }
-                Some(rec) => evidence_source_description(rec, &r),
-                None => json!({ "evidenceRef": r }),
+                match by_ref.get(r.as_str()) {
+                    Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
+                        match browser_capsule(rec) {
+                            Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
+                            None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
+                        }
+                    }
+                    Some(rec) => evidence_source_description(rec, &r),
+                    None => json!({ "evidenceRef": r }),
+                }
             })
             .collect();
         return Ok(json!({ "ok": true, "items": items }));
@@ -1800,7 +2005,12 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         return Ok(ok_fail("INVALID_REF"));
     };
     if evidence_ref.starts_with("interactive-result://") {
-        return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
+        return Ok(resolve_interactive_evidence_item(
+            data_home,
+            &evidence_ref,
+            context_val,
+            false,
+        ));
     }
 
     let record_opt =
@@ -1813,9 +2023,7 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 response["code"] = json!("SCOPE_DENIED");
                 return Ok(response);
             }
-            Err(StoreError::EvidenceUnsupported) => {
-                return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-            }
+            Err(StoreError::EvidenceUnsupported) => None,
             Err(_) => {
                 return Ok(present_evidence(
                     &evidence_ref,
@@ -1852,8 +2060,25 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
                 None => ok_fail("SCOPE_DENIED"),
             });
         }
-        if has_context && record_is_interactive(rec) {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
+        if has_context
+            && record_is_interactive(rec)
+            && let Some(locator) =
+                rec.get("userArtifacts")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("ref")
+                                .and_then(Value::as_str)
+                                .filter(|r| r.starts_with("interactive-result://"))
+                        })
+                    })
+        {
+            return Ok(resolve_interactive_evidence_item(
+                data_home,
+                locator,
+                context_val,
+                false,
+            ));
         }
         let source = evidence_source_description(rec, &evidence_ref);
         let mut delivery_extra: Option<(&'static str, Vec<Value>)> = None;
@@ -1931,22 +2156,8 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         return Ok(res);
     }
 
-    // No index record matched; handle interactive alias + watch evidence fallbacks.
+    // No index record matched; handle watch evidence fallbacks.
     if has_context {
-        if let Some(ctx_obj) = context_val.and_then(Value::as_object)
-            && ctx_obj.get("task").is_some_and(Value::is_object)
-            && evidence_ref.starts_with("tool-result://")
-            && let Some(ws) = ctx_obj.get("workspaceId").and_then(Value::as_str)
-            && is_scope_id(ws)
-            && data_home
-                .join("project-runtime")
-                .join(ws)
-                .join("interactive-results")
-                .exists()
-        {
-            return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
-        }
-
         match read_watch_evidence(data_home, &evidence_ref) {
             Ok(Some(watch_rec)) => {
                 let ws_ok = context_val

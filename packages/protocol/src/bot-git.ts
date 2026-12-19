@@ -23,6 +23,13 @@ export interface BotGitOverviewRequest extends BotGitWorkspaceRequest { readonly
 export interface BotGitRepositoryRequest extends BotGitWorkspaceRequest { readonly repoKey: string }
 export interface BotGitSwitchRequest extends BotGitRepositoryRequest { readonly branch: string }
 export interface BotGitCreateRequest extends BotGitRepositoryRequest { readonly name: string; readonly startPoint: string }
+export interface BotGitSetBaseRequest extends BotGitRepositoryRequest { readonly baseRef: string }
+
+export interface BotGitBaselineCandidate {
+  readonly name: string;
+  readonly kind: 'remote' | 'local';
+  readonly committerDate: number;
+}
 
 export type BotGitErrorCode = 'invalid_workspace' | 'invalid_repository' | 'invalid_branch' | 'invalid_start_point'
   | 'branch_missing' | 'branch_exists' | 'branch_in_use' | 'worktree_conflict' | 'repository_busy'
@@ -32,11 +39,14 @@ export type BotGitResult<T> = ({ readonly ok: true } & T) | { readonly ok: false
 export type BotGitOverview = BotGitResult<{
   readonly mode: 'none' | 'single' | 'multi';
   readonly repos: readonly BotGitRepository[];
+  readonly defaultBases?: Readonly<Record<string, string>>;
 }>;
 export type BotGitBranches = BotGitResult<{
   readonly current: string | null;
   readonly defaultRef: string | null;
   readonly localBranches: readonly string[];
   readonly remoteBranches: readonly string[];
+  readonly candidates?: readonly BotGitBaselineCandidate[];
 }>;
 export type BotGitMutation = BotGitResult<{ readonly branch: string }>;
+export type BotGitSetBaseResult = BotGitResult<{ readonly baseRef: string }>;

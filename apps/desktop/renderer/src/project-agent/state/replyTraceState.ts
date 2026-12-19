@@ -1,10 +1,23 @@
-import { toolActivityPreview, type ProjectAgentActivity, type ProjectAgentToolPreview, type ReplyTraceSummary, type ReplyTraceTool } from '@peer-agent/protocol';
+import { readAcpDenialDiagnostic, toolActivityPreview, type AcpDenialDiagnostic, type ProjectAgentActivity, type ProjectAgentToolPreview, type ReplyTraceSummary, type ReplyTraceTool } from '@peer-agent/protocol';
 import { toolResultRecords, toolResultStatus, toolStepStatus } from '../drawer/agentProcess.ts';
 import type { BotReplyRow } from './botReplyContinuity';
-import type { BotToolRound, ConversationDisplayRow } from './botConversationState';
+import type { BotToolRound, ConversationDisplayRow, RuntimeContextUsage } from './botConversationState';
 import { readTraceModelSpans, readTraceTool, traceClock, traceNumber } from './replyTraceFacts.ts';
 
 export type TraceFilter = 'all' | 'failure' | 'command' | 'thought';
+
+export interface TraceFilterOption {
+  readonly filter: TraceFilter;
+  readonly count: number;
+}
+
+export interface TraceFilterState {
+  readonly total: number;
+  readonly options: readonly TraceFilterOption[];
+  readonly effectiveFilter: TraceFilter;
+}
+
+const TRACE_SUB_FILTERS = ['failure', 'command', 'thought'] as const;
 
 export interface TraceStep {
   readonly id: string;
@@ -15,10 +28,15 @@ export interface TraceStep {
   readonly ended?: number;
   readonly duration?: number;
   readonly failed?: boolean;
+  readonly inProgress?: boolean;
+  readonly timingSource?: 'measured' | 'engine_events';
   readonly status?: ReturnType<typeof toolStepStatus>;
   readonly details?: ReplyTraceTool;
+  readonly denial?: AcpDenialDiagnostic;
   readonly input?: ProjectAgentToolPreview;
   readonly output?: ProjectAgentToolPreview;
+  /** Present when several execution slices share one timeline. */
+  readonly segment?: number;
 }
 
 export interface ReplyTrace {
@@ -26,10 +44,36 @@ export interface ReplyTrace {
   readonly started?: number;
   readonly total?: number;
   readonly modelTime?: number;
+  readonly hasEngineEventTiming?: boolean;
   readonly toolTime?: number;
   readonly failures: number;
   readonly toolCount: number;
   readonly phase?: ProjectAgentActivity['phase'];
+  readonly contextUsage?: RuntimeContextUsage;
+}
+
+export function readContextUsage(value: unknown): RuntimeContextUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const used = typeof record.used === 'number' && Number.isFinite(record.used) && record.used > 0 ? record.used : undefined;
+  const size = typeof record.size === 'number' && Number.isFinite(record.size) && record.size > 0 ? record.size : undefined;
+  if (used === undefined) return undefined;
+  return size !== undefined ? { used, size } : { used };
+}
+
+export function formatContextTokens(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return `${Math.round(count)}`;
+}
+
+export function formatContextUsage(usage: RuntimeContextUsage): string {
+  const used = formatContextTokens(usage.used);
+  return usage.size && usage.size > 0 ? `${used} / ${formatContextTokens(usage.size)}` : used;
 }
 
 const VERBS: Readonly<Record<string, string>> = {
@@ -130,6 +174,18 @@ function isFailure(status: TraceStep['status']): boolean {
   return status === 'failed' || status === 'cancelled' || status === 'unknown' || status === 'stopped';
 }
 
+function traceDenial(result: unknown, trace?: ReplyTraceTool): AcpDenialDiagnostic | undefined {
+  const denied = toolResultRecords(result).find(row => row.status === 'denied');
+  const diagnostic = readAcpDenialDiagnostic(denied?.denial)
+    ?? readAcpDenialDiagnostic({ denialReasonCode: trace?.errorCode });
+  return diagnostic?.denialReasonCode ? diagnostic : undefined;
+}
+
+function deniedTraceDetails(denial: AcpDenialDiagnostic): ReplyTraceTool {
+  return { verb: denial.deniedToolName ?? denial.deniedTool ?? 'external_tool',
+    targetSummary: denial.deniedTargetSummary };
+}
+
 function storedSteps(rounds: readonly BotToolRound[], workspacePath?: string, outcome?: 'stopped' | 'error'): TraceStep[] {
   let remaining = 32_000;
   const preview = (value: unknown, limit: number) => {
@@ -142,19 +198,22 @@ function storedSteps(rounds: readonly BotToolRound[], workspacePath?: string, ou
     for (const call of round.toolCalls) {
       if (steps.length >= 100) return steps;
       if (call.name === 'post_reply') continue;
-      const output = preview(call.result, 4_000);
+      const denial = traceDenial(call.result, call.trace);
+      const output = denial ? undefined : preview(call.result, 4_000);
       const factual = call.dispatchOutcome === 'unknown' || call.effectStatus === 'unknown' ? 'unknown'
         : call.trace?.status ?? (call.effectStatus === 'success' ? 'done'
           : call.effectStatus === 'cancelled' ? 'cancelled'
             : call.effectStatus === 'failed' || call.effectStatus === 'denied' ? 'failed' : toolResultStatus(call.result));
-      const status = toolStepStatus(factual, output, outcome);
+      const status = denial ? 'failed' : toolStepStatus(factual, output, outcome);
       const failed = isFailure(status);
-      const input = preview(call.input, 2_000);
+      const input = denial ? undefined : preview(call.input, 2_000);
+      const details = denial ? deniedTraceDetails(denial)
+        : traceToolDetails(call.name, call.input, call.result, failed, workspacePath, call.trace);
       steps.push({
-        id: `tool:${call.toolCallId ?? steps.length}`, kind: 'tool', name: call.name, text: '', status, failed,
+        id: `tool:${call.toolCallId ?? steps.length}`, kind: 'tool', name: denial ? details.verb : call.name, text: '', status, failed,
         started: call.startedAtMs, ended: call.endedAtMs,
         duration: call.durationMs ?? durationBetween(call.startedAtMs, call.endedAtMs),
-        input, output, details: traceToolDetails(call.name, call.input, call.result, failed, workspacePath, call.trace),
+        input, output, details, ...(denial ? { denial } : {}),
       });
     }
   }
@@ -182,21 +241,31 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
     const id = `tool:${segment.id}`;
     if (toolIds.has(id)) continue;
     const recorded = readTraceTool(segment.trace);
-    const status = toolStepStatus(recorded?.status ?? segment.status, segment.result, outcome);
+    const result = previewValue(segment.result);
+    const denial = traceDenial(result, recorded);
+    const status = denial ? 'failed' : toolStepStatus(recorded?.status ?? segment.status, segment.result, outcome);
     const failed = isFailure(status);
     const started = traceNumber(segment.startedAtMs) ?? traceClock(segment.startedAt);
     const ended = traceNumber(segment.endedAtMs) ?? traceClock(segment.finishedAt);
-    const details = traceToolDetails(segment.name, previewValue(segment.input), previewValue(segment.result), failed,
-      workspacePath, recorded);
-    tools.push({ id, kind: 'tool', name: segment.name, text: details.commandPreview || details.targetSummary || clean(segment.summary ?? ''),
+    const details = denial ? deniedTraceDetails(denial)
+      : traceToolDetails(segment.name, previewValue(segment.input), result, failed, workspacePath, recorded);
+    tools.push({ id, kind: 'tool', name: denial ? details.verb : segment.name,
+      text: denial ? '' : details.commandPreview || details.targetSummary || clean(segment.summary ?? ''),
       started, ended, duration: traceNumber(segment.durationMs) ?? durationBetween(started, ended),
-      status, failed, details, input: segment.input, output: segment.result });
+      status, failed, details, ...(denial ? { denial } : { input: segment.input, output: segment.result }) });
   }
-  const spans = readTraceModelSpans(activity?.modelSpans ?? turn?.traceModelSpans ?? message?.traceModelSpans) ?? [];
-  const models: TraceStep[] = spans.map((span, index) => ({
-    id: `model:${index}`, kind: span.text ? 'thought' : 'model', name: 'model', text: span.text ?? '',
-    started: span.startedAtMs, ended: span.endedAtMs, duration: span.durationMs, failed: span.failed,
-  }));
+  const spans = readTraceModelSpans(
+    activity?.modelSpans ?? turn?.traceModelSpans ?? message?.traceModelSpans,
+    Boolean(activity && !activity.finishedAt && !['done', 'error', 'stopped', 'disposed'].includes(activity.phase)),
+  ) ?? [];
+  const models: TraceStep[] = spans.map((span, index) => {
+    const ended = span.inProgress ? Math.max(span.startedAtMs, now) : span.endedAtMs;
+    return {
+      id: `model:${span.id ?? index}`, kind: span.text ? 'thought' : 'model', name: 'model', text: span.text ?? '',
+      started: span.startedAtMs, ended, duration: span.inProgress ? durationBetween(span.startedAtMs, ended) : span.durationMs,
+      failed: span.failed, timingSource: span.timingSource, inProgress: span.inProgress,
+    };
+  });
   const explicitText = activity ? activity.segments.filter(segment => segment.kind === 'text' || segment.kind === 'reasoning_summary')
     : row.type === 'message' ? row.processUpdates ?? [] : [];
   const seenText = new Set([message?.content.trim(), ...models.map(model => model.text)]);
@@ -208,11 +277,14 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
   const total = activity ? durationBetween(started, activity.finishedAt ? traceClock(activity.finishedAt) : now)
     : summary?.totalDurationMs ?? timing?.durationMs;
   const toolTimings = tools.filter(step => step.duration !== undefined);
+  const contextUsage = readContextUsage(turn?.meta.runtimeContextUsage ?? message?.meta.runtimeContextUsage);
   return {
     steps: [...tools, ...models].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity)),
     started, total, phase, failures: tools.filter(step => step.failed).length, toolCount: tools.length,
     toolTime: toolTimings.length ? toolTimings.reduce((sum, step) => sum + (step.duration ?? 0), 0) : undefined,
-    modelTime: spans.length ? spans.reduce((sum, span) => sum + span.durationMs, 0) : undefined,
+    modelTime: spans.length ? models.reduce((sum, step) => sum + (step.duration ?? 0), 0) : undefined,
+    ...(spans.some(span => span.timingSource === 'engine_events') ? { hasEngineEventTiming: true } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 
@@ -228,16 +300,12 @@ export function traceFooter(reply: BotReplyRow): ReplyTraceSummary | undefined {
   if (!current) return undefined;
   const turn = reply.messages.find(message => message.kind === 'agent_turn' && (message.turnId ?? message.id) === current.turnId);
   const aggregate = current.meta.workTrace ?? turn?.meta.workTrace;
-  if (aggregate) return aggregate.summary;
-  const summary = current.meta.traceSummary ?? turn?.meta.traceSummary;
-  if (summary?.steps || summary?.failures) return summary;
+  const summary = aggregate?.summary ?? current.meta.traceSummary ?? turn?.meta.traceSummary;
+  if (summary?.steps) return summary;
   // The interaction window carries legacy direct steps, not full tool I/O.
   const steps = current.directSteps ?? [];
   if (steps.length) return { steps: steps.length, failures: steps.filter(step => step.status === 'failed' || step.status === 'skipped').length,
     totalDurationMs: summary?.totalDurationMs ?? current.meta.diagnosticTiming?.durationMs };
-  if (current.cards.some(card => card.kind === 'agent_stopped' || card.kind === 'agent_unavailable')) {
-    return { steps: 0, failures: 1, totalDurationMs: summary?.totalDurationMs };
-  }
   return undefined;
 }
 
@@ -253,6 +321,23 @@ export function visibleTraceSteps(steps: readonly TraceStep[], filter: TraceFilt
   });
 }
 
+/** Hide the filter bar when no sub-filter matches, and fall back stale sub-filters to all. */
+export function traceFilterState(steps: readonly TraceStep[], filter: TraceFilter): TraceFilterState {
+  const total = visibleTraceSteps(steps, 'all', '', null).length;
+  const subOptions: TraceFilterOption[] = [];
+  for (const subFilter of TRACE_SUB_FILTERS) {
+    const count = visibleTraceSteps(steps, subFilter, '', null).length;
+    if (count > 0) subOptions.push({ filter: subFilter, count });
+  }
+  const options: readonly TraceFilterOption[] = total > 0 && subOptions.length > 0
+    ? [{ filter: 'all', count: total }, ...subOptions]
+    : [];
+  const effectiveFilter: TraceFilter = filter !== 'all' && options.some(option => option.filter === filter)
+    ? filter
+    : 'all';
+  return { total, options, effectiveFilter };
+}
+
 export type TraceRow = TraceStep | { readonly kind: 'burst'; readonly id: string; readonly steps: readonly TraceStep[] };
 export function traceRows(steps: readonly TraceStep[], fold: boolean): TraceRow[] {
   if (!fold) return [...steps];
@@ -264,6 +349,7 @@ export function traceRows(steps: readonly TraceStep[], fold: boolean): TraceRow[
     burst = [];
   };
   for (const step of steps) {
+    if (burst.length && burst[0].segment !== step.segment) flush();
     if (step.kind === 'tool' && step.status === 'done' && !step.failed
       && (READ_ONLY.has(step.details?.verb ?? '') || READ_ONLY.has(step.name))) burst.push(step);
     else { flush(); rows.push(step); }
@@ -277,6 +363,11 @@ export function traceDuration(ms: number, compact = false): string {
   if (compact && ms < 10_000) return `${(ms / 1_000).toFixed(1)}s`;
   const seconds = Math.floor(ms / 1_000);
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+}
+
+/** A list with no measured start keeps the icon against the row padding. */
+export function traceHasOffsets(steps: readonly { readonly started?: number }[], started?: number): boolean {
+  return steps.some(step => traceOffset(started, step.started) !== undefined);
 }
 
 export function traceOffset(start?: number, timestamp?: number): string | undefined {

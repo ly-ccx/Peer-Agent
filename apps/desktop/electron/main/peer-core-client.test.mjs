@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import signed from './signed-bundle.cjs';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -121,6 +122,7 @@ const legacyDaemonFixture = String.raw`
           return;
         }
         const result = { protocolVersion: 1, pid: process.pid, server: { version: options.serverVersion } };
+        if (options.attest) result.boundCdhash = params.bundle.nativeCdhash;
         if (options.startupFrames) {
           const frames = [
             { id, result },
@@ -132,11 +134,14 @@ const legacyDaemonFixture = String.raw`
         } else {
           reply({ result });
         }
+      } else if (method === 'core.rebindBundle') {
+        reply({ result: { boundCdhash: params.executable.endsWith('Renamed.app') ? params.nativeCdhash : 'wrong' } });
       } else if (id === 'fixture-host-ping' && options.cancelReverse) {
         writeFileSync('late-reply', 'received');
       } else if (method === 'core.ping' && options.cancelReverse) {
         reply({ result: { ok: true } });
       } else if (method === 'core.shutdown') {
+        writeFileSync('shutdown-request', 'received');
         if (options.hangShutdown) return;
         if (options.refuseShutdown) {
           reply({ error: { code: -32005, message: 'shutdown refused' } });
@@ -177,6 +182,7 @@ async function startLegacyFixture(t, { dir: home, cleanup }, {
   descriptorVersion = olderVersion,
   serverVersion = descriptorVersion,
   shutdownRpc = false,
+  attest = false,
   hangInitialize = false,
   hangShutdown = false,
   refuseShutdown = false,
@@ -217,6 +223,7 @@ async function startLegacyFixture(t, { dir: home, cleanup }, {
         descriptorVersion,
         serverVersion,
         shutdownRpc,
+        attest,
         hangInitialize,
         hangShutdown,
         refuseShutdown,
@@ -868,8 +875,17 @@ test('daemon transport shares one PID with a second client and peer bots --json,
 
     // client1 was owner (shutdownIfLast: true), but client2 is still connected -> daemon stays alive.
     await client1.dispose();
-    const statusAfter1 = await client2.request('core.daemon.status', {});
+    // The shutdown reply precedes EOF and unregister_client on the server.
+    // A request on the other socket can overtake that final cleanup.
+    const deadline = performance.now() + 1000;
+    let statusAfter1 = await client2.request('core.daemon.status', {});
+    while (statusAfter1.connectedClients > 1 && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      statusAfter1 = await client2.request('core.daemon.status', {});
+    }
     assert.equal(statusAfter1.connectedClients, 1);
+    assert.equal(statusAfter1.initializedClients, 1);
+    assert.equal(client2.status().pid, st1.pid);
     const pong2 = await client2.ping();
     assert.equal(pong2.ok, true);
 
@@ -916,3 +932,118 @@ test('daemon transport shares one PID with a second client and peer bots --json,
     home.cleanup();
   }
 });
+
+for (const transport of ['stdio','daemon']) {
+  test('v9 startup refuses migration without restart or transport fallback on '+transport, async t => {
+    const home = makeTempDataHome();
+    t.after(home.cleanup);
+    const db = path.join(home.dir,'project-runtime','matters.sqlite');
+    mkdirSync(path.dirname(db),{recursive:true});
+    const header = Buffer.alloc(100);
+    header.write('SQLite format 3\0');
+    header.writeUInt32BE(9,60);
+    writeFileSync(db,header);
+    let launches = 0;
+    const client = createPeerCoreClient({binaryPath:resolveTestBinary(),transport,dataHome:home.dir,
+      fallbackToStdio:true,logger:{},spawnImpl:(...args)=>{launches++;return spawn(...args);}});
+    try {
+      for (let n=0;n<2;n++) await assert.rejects(client.start(),{data:{code:'offline_cutover_required',userVersion:9}});
+      assert.equal(launches,1);
+      assert.deepEqual(readFileSync(db),header);
+    } finally { await client.dispose(); }
+  });
+}
+
+for (const [name, options] of [
+  ['older daemon', {}],
+  ['unverified socket owner', { descriptorVersion: releaseVersion, badOwner: true }],
+  ['silent daemon', { descriptorVersion: releaseVersion, hangInitialize: true }],
+  ['missing attestation', { descriptorVersion: releaseVersion }],
+  ['wrong loaded image', { descriptorVersion: releaseVersion, attest: true, mismatch: true }],
+]) {
+  test('signed bundle blocks ' + name + ' without retiring or falling back', async t => {
+    const home = makeTempDataHome();
+    const { child } = await startLegacyFixture(t, home, options);
+    let spawns = 0;
+    const client = upgradeClient(home.dir, {
+      fallbackToStdio: true, daemonReadyTimeoutMs: 500,
+      spawnImpl() { spawns++; throw Error('unexpected spawn'); },
+      signedBundle: {
+        ownsEndpoint: () => !options.badOwner,
+        resolve: () => ({ native: resolveTestBinary(), identity: { nativeCdhash: 'candidate' } }),
+        loaded(pid) { assert.equal(pid, child.pid); if (options.mismatch) throw Error('wrong image'); },
+      },
+    });
+    await assert.rejects(client.start(), { code: 'peer_core_bundle_binding_invalid', causeCode: 'BINDING_INVALID' });
+    await client.dispose();
+    assert.equal(spawns, 0);
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    assert.equal(existsSync(path.join(home.dir, 'shutdown-request')), false);
+    assert.equal(existsSync(path.join(home.dir, 'stopped')), false);
+  });
+}
+
+test('signed bundle refresh requires a matching authenticated relocation receipt', async t => {
+  const home = makeTempDataHome();
+  const { child } = await startLegacyFixture(t, home, {
+    descriptorVersion: releaseVersion, attest: true, cancelReverse: true, shutdownRpc: true,
+  });
+  const initial = path.join(home.dir, 'old', 'Peer Agent.app');
+  const moved = path.join(home.dir, 'moved', 'Renamed.app');
+  mkdirSync(initial, { recursive: true });
+  mkdirSync(path.dirname(moved));
+  let identity = { executable: initial, nativeCdhash: 'candidate' };
+  const client = upgradeClient(home.dir, {
+    signedBundle: { ownsEndpoint: () => true, resolve: () => ({ native: resolveTestBinary(), identity }), loaded: pid => assert.equal(pid, child.pid) },
+  });
+  try {
+    await client.start();
+    renameSync(initial, moved);
+    rmSync(path.dirname(initial), { recursive: true });
+    identity = { ...identity, executable: moved };
+    assert.equal((await client.request('core.ping')).ok, true);
+    identity = { ...identity, executable: '/forged' };
+    await assert.rejects(client.request('core.ping'), { causeCode: 'BINDING_INVALID' });
+  } finally { await client.dispose(); }
+  assert.equal(existsSync(path.join(home.dir, 'shutdown-request')), false);
+});
+
+test('signed sibling validation rejects bad signatures, replacement, no execute bit and symlinks',
+  { skip: process.platform === 'win32' }, t => {
+    const home = makeTempDataHome();
+    t.after(home.cleanup);
+    const root = path.join(realpathSync.native(home.dir), 'Test.app', 'Contents');
+    const host = path.join(root, 'MacOS', 'Peer Agent');
+    const native = path.join(root, 'Resources', 'bin', 'peer-native');
+    const helper = path.join(path.dirname(native), 'peer-credential-helper');
+    for (const file of [host, native, helper]) {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, 'peer-helper-version:1.2.3!', { mode: 0o700 });
+    }
+    let badSignature = false;
+    const execute = (tool, args) => {
+      if (tool.endsWith('/lipo')) return process.arch === 'arm64' ? 'arm64' : 'x86_64';
+      if (tool.endsWith('/PlistBuddy')) return '1.2.3';
+      assert.equal(tool, '/usr/bin/codesign');
+      if (args.includes('-dv')) return 'CDHash=' + 'a'.repeat(40);
+      if (args.at(-1) === helper) {
+        assert.match(args.at(-2), /82672N97RP.*identifier "peer-credential-helper".*cdhash/);
+        if (badSignature) throw signed.blocked();
+      }
+      return '';
+    };
+    const verify = () => signed.verify(host, '1.2.3', execute);
+    assert.equal(verify().helper, helper);
+    const blocked = { causeCode: 'BINDING_INVALID' };
+    badSignature = true;
+    assert.throws(verify, blocked);
+    badSignature = false;
+    writeFileSync(helper, 'peer-helper-version:1.2.2!');
+    assert.throws(verify, blocked);
+    chmodSync(helper, 0o600);
+    assert.throws(() => signed.regular(helper), blocked);
+    rmSync(helper);
+    symlinkSync(native, helper);
+    assert.throws(verify, blocked);
+  });

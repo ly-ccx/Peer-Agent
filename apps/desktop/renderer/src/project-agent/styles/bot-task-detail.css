@@ -59,7 +59,46 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .bot-task-information::details-content,
-  .bot-task-information > summary .peer-icon { transition-duration: 1ms; }
+  .bot-task-information > summary .peer-icon,
+  .bot-inspector-section details > summary .peer-icon { transition-duration: 1ms; }
+}
+
+.bot-inspector-section details {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.bot-inspector-section details > summary {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+.bot-inspector-section details > summary::-webkit-details-marker { display: none; }
+.bot-inspector-section details > summary::marker { content: none; }
+.bot-inspector-section details > summary .peer-icon {
+  flex: none;
+  transition: transform var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-inspector-section details[open] > summary .peer-icon { transform: rotate(90deg); }
+.bot-inspector-section details > summary:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 3px;
+}
+.bot-inspector-diagnostic {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--graphite-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Conversation navigation stays visible independently of task-detail disclosure. */

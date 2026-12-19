@@ -7,6 +7,8 @@ pub(crate) fn parse(argv: &[String]) -> Option<Command> {
     match argv.first()?.as_str() {
         "doctor" => Some(if argv.len() == 1 {
             Command::Doctor
+        } else if argv[1] == "migrate-v10" {
+            Command::MigrateV10(argv[2..].to_vec())
         } else {
             let arg = &argv[1];
             error(format!(

@@ -1,3 +1,5 @@
+@import './handoff-card.css';
+
 .bot-convo,
 .bot-cat-studio {
   --bot-reply-tint: 16%;
@@ -40,6 +42,12 @@
   min-height: 0;
   overflow: auto;
   padding: 20px 0 8px;
+}
+
+.bot-thread:focus,
+.bot-thread:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .bot-thread-shell {
@@ -111,6 +119,14 @@
   padding-bottom: var(--motion-layout-space);
 }
 
+.bot-thread-row:focus,
+.bot-thread-row:focus-visible,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 /* A one-line status follows the message it belongs to. It does not take a full paragraph gap. */
 .bot-thread-row:has(> .bot-agent-activity),
 .bot-thread-row:has(> .bot-separator),
@@ -164,7 +180,7 @@
   justify-content: center;
 }
 
-.bot-thread[data-single-system="true"] .bot-system:not(:has(> .bot-narration, > .bot-cards > .bot-card > .bot-reply-body)) {
+.bot-thread[data-single-system="true"] .bot-system:not(.bot-system-handoff):not(:has(> .bot-narration, > .bot-cards > .bot-card > .bot-reply-body)) {
   width: min(420px, 100%);
   margin-inline: auto;
 }
@@ -457,9 +473,7 @@
 }
 
 .bot-user-text,
-.bot-user-quote,
-.bot-card p,
-.bot-quote-chip {
+.bot-card p {
   margin: 0;
   color: var(--graphite-base);
   font-size: var(--ui-font-body);
@@ -471,11 +485,6 @@
   font-size: var(--bot-font-body);
   font-weight: 500;
   line-height: var(--bot-line-body);
-}
-
-.bot-user-quote {
-  color: var(--graphite-soft);
-  overflow-wrap: anywhere;
 }
 
 .bot-card p {
@@ -506,20 +515,27 @@
 }
 
 .bot-reply-bar {
-  display: flex;
+  box-sizing: border-box;
+  display: inline-flex;
   align-items: center;
   align-self: flex-start;
+  gap: 6px;
   width: fit-content;
-  max-width: min(360px, 100%);
+  max-width: 100%;
   min-width: 0;
-  min-height: 44px;
-  padding: 8px 10px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
   border: 0;
   border-radius: var(--ui-radius-control-compact);
   background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
   color: var(--graphite-soft);
   font: inherit;
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.35;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     color var(--za-motion-fast) var(--za-ease-standard),
@@ -530,47 +546,53 @@
   background: color-mix(in srgb, var(--graphite-base) 10%, transparent);
 }
 
-.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-excerpt {
+.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-excerpt,
+.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-arrow {
   color: var(--graphite-base);
 }
 
-.bot-reply-bar-copy {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  min-width: 0;
+.bot-reply-bar-icon {
+  flex: none;
+  color: var(--graphite-soft);
 }
 
 .bot-reply-bar-label {
-  flex-shrink: 0;
-  max-width: 100%;
+  flex: none;
+  max-width: 140px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--graphite-base);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-size: inherit;
+  font-weight: 560;
+  line-height: inherit;
 }
 
 .bot-reply-bar-excerpt {
-  display: -webkit-box;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
+  font-size: inherit;
+  font-weight: 400;
+  line-height: inherit;
   transition: color var(--za-motion-fast) var(--za-ease-standard);
 }
 
-/* Source metadata and one exact excerpt; the whole preview locates its original. */
+.bot-reply-bar-arrow {
+  flex: none;
+  color: var(--graphite-fade);
+  transition: color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+/* Single-line source pill; the whole preview locates its original. */
 .bot-reply-anchors {
-  display: grid;
-  gap: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
   min-width: 0;
   max-width: 100%;
 }
@@ -650,7 +672,7 @@
   background: currentColor;
 }
 
-.bot-inline-worker-row[data-tone="warn"] .bot-inline-worker-status { color: var(--state-confirm); }
+.bot-inline-worker-row[data-tone="warn"] .bot-inline-worker-status { color: var(--state-warning); }
 .bot-inline-worker-row[data-tone="danger"] .bot-inline-worker-status { color: var(--state-danger); }
 .bot-inline-worker-row[data-tone="active"] .bot-inline-worker-status { color: var(--azure-seal); }
 .bot-inline-worker-row[data-tone="active"] .bot-inline-worker-dot {
@@ -658,6 +680,16 @@
 }
 .bot-inline-worker-row[data-tone="good"] .bot-inline-worker-status { color: var(--state-success); }
 .bot-inline-worker-row[data-tone="queued"] .bot-inline-worker-status { color: var(--graphite-soft); }
+
+.bot-inline-worker-elapsed {
+  flex: none;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  color: var(--graphite-fade);
+  margin-inline-start: -2px;
+}
 
 .bot-inline-worker-arrow {
   flex: none;
@@ -676,76 +708,8 @@
   .bot-inline-worker-row:hover .bot-inline-worker-arrow { transform: none; }
 }
 
-.bot-reply-source {
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
-  padding: var(--space-3);
-}
-
-.bot-reply-source .bot-reply-bar-copy {
-  gap: var(--space-2);
-  width: 100%;
-}
-
-.bot-reply-bar-header {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
-  width: 100%;
-  min-width: 0;
-  color: var(--graphite-soft);
-  font-size: var(--ui-font-meta);
-  font-weight: 400;
-  line-height: var(--ui-line-control);
-}
-
-.bot-reply-bar-source {
-  display: flex;
-  flex: 1;
-  align-items: baseline;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.bot-reply-source .bot-reply-bar-label {
-  flex-shrink: 1;
-  color: var(--graphite-soft);
-  font-size: inherit;
-  font-weight: 400;
-  line-height: inherit;
-}
-
-.bot-reply-bar-source time {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.bot-reply-bar-action {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: var(--space-1);
-  margin-inline-start: auto;
-  white-space: nowrap;
-}
-
-.bot-reply-source .bot-reply-bar-excerpt {
-  display: block;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  color: var(--graphite-base);
-  font-size: var(--ui-font-control);
-  font-weight: 400;
-  line-height: var(--ui-line-body);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .bot-reply-body > .bot-reply-anchors {
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-2);
 }
 
 .bot-reply-marks {
@@ -1124,6 +1088,15 @@
   margin-top: 6px;
 }
 
+/* Status lines sit in the same centered column as the composer, with no frame. */
+.bot-convo > .bot-thread-error {
+  align-self: center;
+  box-sizing: border-box;
+  width: var(--bot-column-width);
+  min-width: 0;
+  margin: 8px var(--bot-column-gutter) 0;
+}
+
 .bot-composer {
   display: flex;
   flex-direction: column;
@@ -1135,6 +1108,12 @@
   background: var(--control-composer);
   box-shadow: var(--shadow-composer);
   transition: border-color var(--za-motion-fast) var(--za-ease-standard);
+  container-type: inline-size;
+  container-name: composer;
+}
+
+.bot-convo > .bot-composer {
+  width: min(var(--bot-column-max), calc(100cqw - 2 * var(--bot-column-gutter)));
 }
 
 .bot-composer:focus-within {
@@ -1142,30 +1121,59 @@
 }
 
 .bot-quote-chip {
+  box-sizing: border-box;
   display: flex;
-  gap: 10px;
   align-items: center;
+  gap: 6px;
   min-width: 0;
-  padding: 8px 10px;
+  height: 34px;
+  min-height: 34px;
+  margin: 0;
+  padding: 0 5px 0 11px;
   border: 0;
   border-radius: var(--ui-radius-inset);
-  background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
+  background: color-mix(in srgb, var(--graphite-base) 5.5%, transparent);
   color: var(--graphite-soft);
-  font-size: 12px;
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.bot-quote-chip-icon {
+  flex: none;
+  color: var(--graphite-soft);
+}
+
+.bot-quote-chip-prefix {
+  flex: none;
+  color: var(--graphite-soft);
+  white-space: nowrap;
+}
+
+.bot-quote-chip-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
 }
 
 .bot-quote-chip button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 28px;
-  width: 28px;
-  height: 28px;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
-  border-radius: var(--ui-radius-inset);
+  border-radius: calc(var(--ui-radius-control-compact) - 2px);
   background: transparent;
   color: var(--graphite-soft);
   cursor: pointer;
+  transition:
+    background var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .bot-quote-chip button:hover {
@@ -1230,15 +1238,29 @@
   opacity: 1;
 }
 
+.bot-composer textarea[readonly] {
+  caret-color: transparent;
+}
+
 .bot-composer-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bot-composer > .bot-composer-bar {
   flex-wrap: wrap;
+}
+
+@media (min-width: 1280px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar {
+    flex-wrap: nowrap;
+  }
 }
 
 .bot-composer-actions {
@@ -1420,22 +1442,37 @@
 
 .bot-composer-leading { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; }
 .bot-composer-leading p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bot-composer-bar .bot-attach-button { color: var(--graphite-soft); padding: 6px; border: 0; border-radius: var(--ui-radius-control); background: transparent; flex: none; }
+.bot-composer-bar .bot-composer-leading :is(.bot-attach-button, .bot-access-picker > button, .bot-branch-trigger) {
+  box-sizing: border-box;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+}
+.bot-composer-bar .bot-composer-leading .bot-attach-button {
+  width: 28px;
+  padding: 0;
+  color: var(--graphite-soft);
+  flex: none;
+}
 .bot-composer-bar .bot-attach-button:hover:not(:disabled) { background: var(--control-fill); color: var(--graphite-base); }
 .bot-composer.is-file-drop { border-color: var(--graphite-soft); }
 .bot-file-drop-hint { position: absolute; inset: 0; border-radius: inherit; display: grid; place-items: center; background: var(--paper-base); pointer-events: none; z-index: 2; }
 .bot-composer { position: relative; }
 .bot-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; max-width: 100%; }
 .bot-attachment { position: relative; display: flex; align-items: center; gap: 8px; padding: 9px 12px; max-width: min(260px, 100%); min-width: 0; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); background: var(--paper-sunken); color: var(--graphite-base); }
-.bot-attachment.image { padding: 0; width: 64px; height: 64px; }
+.bot-attachment.image { padding: 0; width: 64px; height: 64px; contain: layout paint; overflow-clip-margin: 10px; }
 .bot-attachment-image { padding: 0; border: 0; border-radius: inherit; background: transparent; width: 100%; height: 100%; cursor: zoom-in; overflow: hidden; }
-.bot-attachment-image img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bot-attachment-image img { width: 100%; height: 100%; object-fit: cover; display: block; contain: paint; }
 .bot-attachment-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .bot-attachment-meta > span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bot-attachment-meta small { font-size: 10px; color: var(--graphite-soft); }
 .bot-attachment-remove { position: absolute; right: -5px; top: -5px; display: grid; place-items: center; border: 1px solid var(--chrome-hairline); padding: 3px; border-radius: var(--ui-radius-circle); background: var(--paper-base); color: var(--graphite-soft); cursor: pointer; }
 .bot-attachment:has(.bot-attachment-remove) { margin-right: 3px; }
 .bot-attachment-error { margin: 0; font-size: 12px; color: var(--state-danger); }
+.bot-attachment-warning { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--state-warning); }
 .bot-attachment-status { margin: 0; font-size: 12px; color: var(--graphite-soft); }
 
 .bot-message-author {
@@ -1461,8 +1498,8 @@
    cap the preview at the same column fraction as the bubble, then ellipsize. */
 .bot-user-quote.bot-reply-bar {
   box-sizing: border-box;
-  width: auto;
-  max-width: min(100%, calc(var(--bot-column-width) * 0.8));
+  width: fit-content;
+  max-width: min(100%, calc(var(--bot-column-width) * 0.8 - 32px));
   min-width: 0;
   margin: 0;
   overflow: hidden;
@@ -1472,7 +1509,7 @@
 .bot-reply-delivery { font-size: .6875rem; }
 @media (max-width: 1100px) {
   .bot-user { max-width: 88%; }
-  .bot-user-quote.bot-reply-bar { max-width: min(100%, calc(var(--bot-column-width) * 0.88)); }
+  .bot-user-quote.bot-reply-bar { max-width: min(100%, calc(var(--bot-column-width) * 0.88 - 32px)); }
 }
 
 @supports (corner-shape: superellipse(1.4)) {
@@ -1619,3 +1656,27 @@
   flex: 1;
   border-block-start: 1px solid var(--border-hairline, var(--chrome-hairline));
 }
+
+@container composer (max-width: 500px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar { flex-wrap: nowrap; }
+  .bot-composer-leading > * { flex: none; }
+  .bot-composer-bar .bot-composer-actions .bot-model-toolbar { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  /* Reserve room for the capsule and fixed send/stop controls. If the
+     container cannot fit both groups, move the whole trailing group down. */
+  .bot-composer > .bot-composer-bar:has(.unified-runtime-anchor) { flex-wrap: wrap; }
+  .bot-composer-bar .bot-composer-actions:has(.unified-runtime-anchor) {
+    flex: 1 1 174px;
+    min-width: min(174px, 100%);
+    flex-wrap: wrap;
+  }
+  .bot-composer-actions > button { flex: none; }
+}
+
+/* Session handoffs share no generic question chrome or conversational controls. */
+.bot-thread-row:has(> .bot-system-handoff):has(+ .bot-thread-row > .bot-system-handoff) {
+  --motion-layout-space: 10px;
+  padding-bottom: 10px;
+}
+.bot-cards:has(> .bot-handoff) { gap: 10px; }

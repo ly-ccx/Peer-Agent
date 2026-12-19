@@ -19,6 +19,7 @@ function noOpSettingsServices() {
   return {
     settings: {
       get: noop,
+      getSyncMirror: noop,
       update: noop,
       exportSettings: noop,
       importSettings: noop,

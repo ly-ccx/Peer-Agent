@@ -1,5 +1,7 @@
 import type { MarkdownBlock, MarkdownHeadingBlock } from './markdownTypes.ts';
 import { sanitizeMarkdownFences } from './markdownFenceSanitizer.ts';
+import { parseFenceOpening } from './markdownFenceOpening.ts';
+import { parsePeerCanvasDirective } from './richMediaPolicy.ts';
 import { normalizeMarkdownSource, sourceLineStarts, type MarkdownSourceText } from './markdownSource.ts';
 
 /** Metadata stays out of the public block shape and is tied to this parse result. */
@@ -67,6 +69,8 @@ function isMarkdownBlockStart(line: string) {
   const trimmed = line.trim();
   return Boolean(
     trimmed.match(/^```/) ||
+      trimmed.startsWith('::peer-canvas') ||
+      trimmed.startsWith('$$') ||
       trimmed.match(/^(#{1,6})\s+/) ||
       trimmed.match(/^(-{3,}|\*{3,}|_{3,})$/) ||
       trimmed.startsWith('>') ||
@@ -75,7 +79,17 @@ function isMarkdownBlockStart(line: string) {
   );
 }
 
-export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] {
+function mathCloser(lines: readonly string[], index: number): number {
+  const trimmed = lines[index]?.trim() ?? '';
+  if (/^\$\$(.+)\$\$$/.test(trimmed)) return index;
+  for (let probe = index + 1; probe < lines.length; probe += 1) {
+    const line = lines[probe]?.trim() ?? '';
+    if (line === '$$' || (line.endsWith('$$') && line !== '$$')) return probe;
+  }
+  return -1;
+}
+
+export function parseMarkdownBlocks(markdown: string, options?: { readonly holdTrailingRich?: boolean }): readonly MarkdownBlock[] {
   // Pre-parse cleanup: fix high-confidence fence/path-backtick mistakes from model output.
   const cleaned = sanitizeMarkdownFences(markdown);
   const normalized = normalizeMarkdownSource(cleaned);
@@ -100,16 +114,62 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
       continue;
     }
 
-    const fence = trimmed.match(/^```([A-Za-z0-9_-]+)?\s*$/);
+    const canvas = trimmed.startsWith('::peer-canvas') ? parsePeerCanvasDirective(trimmed) : null;
+    if (canvas) {
+      const held = options?.holdTrailingRich && !normalized.text.endsWith('\n') && index === lines.length - 1;
+      index += 1;
+      blocks.push(held ? { type: 'paragraph', content: trimmed } : { type: 'canvas_file', ...canvas });
+      continue;
+    }
+
+    if (trimmed.startsWith('$$')) {
+      const start = index;
+      const closeAt = mathCloser(lines, index);
+      let content = '';
+      let closed = false;
+      if (closeAt === index) {
+        content = trimmed.slice(2, -2).trim();
+        closed = true;
+        index += 1;
+      } else if (closeAt > index) {
+        const body: string[] = [];
+        if (trimmed !== '$$') body.push(trimmed.slice(2));
+        for (let cursor = index + 1; cursor < closeAt; cursor += 1) body.push(lines[cursor] ?? '');
+        const closing = (lines[closeAt] ?? '').trim();
+        if (closing !== '$$') body.push(closing.slice(0, -2));
+        content = body.join('\n').trim();
+        closed = true;
+        index = closeAt + 1;
+      } else {
+        index = lines.length;
+      }
+      const held = Boolean(options?.holdTrailingRich && !normalized.text.endsWith('\n') && index >= lines.length);
+      if (!closed || held) blocks.push({ type: 'paragraph', content: lines.slice(start, Math.max(index, start + 1)).join('\n') });
+      else blocks.push({ type: 'math_block', content, closed: true });
+      if (!closed) break;
+      continue;
+    }
+
+    const fence = parseFenceOpening(trimmed);
     if (fence) {
       const codeLines: string[] = [];
       index += 1;
+      let closed = false;
       while (index < lines.length && !lines[index].trim().startsWith('```')) {
         codeLines.push(lines[index]);
         index += 1;
       }
-      if (index < lines.length) index += 1;
-      blocks.push({ type: 'code', language: fence[1], content: codeLines.join('\n') });
+      if (index < lines.length) {
+        closed = true;
+        index += 1;
+      }
+      blocks.push({
+        type: 'code',
+        language: fence.language,
+        info: fence.info,
+        content: codeLines.join('\n'),
+        closed,
+      });
       continue;
     }
 
@@ -165,15 +225,15 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
       const ordered = listLine.ordered;
       const start = listLine.start;
       index += 1;
+      // 空行不结束列表：模型常用「空行 + 编号」写步骤，逐条拆开会在每条之间撑出空行。
+      // 空行之后必须仍是同类条目，才并入同一个列表；后续紧邻同类条目也继续留在同一列表中。
       while (index < lines.length) {
         const nextListLine = parseListLine(lines[index]);
-        if (!nextListLine || nextListLine.ordered !== ordered) break;
-        items.push(nextListLine.content);
-        index += 1;
-      }
-      // 空行不结束列表：模型常用「空行 + 编号」写步骤，逐条拆开会在每条之间撑出空行。
-      // 空行之后必须仍是同类条目，才并入同一个列表；段落、代码块、标题等照常结束列表。
-      while (index < lines.length) {
+        if (nextListLine && nextListLine.ordered === ordered) {
+          items.push(nextListLine.content);
+          index += 1;
+          continue;
+        }
         let probe = index;
         while (probe < lines.length && !lines[probe].trim()) probe += 1;
         if (probe === index || probe >= lines.length) break;

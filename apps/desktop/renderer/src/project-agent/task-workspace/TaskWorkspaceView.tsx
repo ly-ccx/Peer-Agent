@@ -1,12 +1,14 @@
+import { useParentActivity } from './useParentActivity';
 import { useTaskFollowUpDraft } from './taskFollowUpDraft';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile, InputDraftTaskRef, MatterRun, ModelRoutingMenuOption } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import type { ChatTranscriptContext } from '../../chat/state/types';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
-import { readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
+import { deterministicGateBlockedCode, hasCompletedReport, readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
 import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
@@ -15,13 +17,13 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { CoordinationDecision } from '../coordination/CoordinationDecision';
-import { CoordinationLog } from '../coordination/CoordinationLog';
-import { MatterLineage } from '../matter/MatterPrimitives';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
+import { Finalization, WorkerProgress } from '../matter/Finalization';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
+import { taskFailure } from './taskFailureReason';
 import '../styles/bot-task-workspace.css';
 import '../styles/bot-touchbar.css';
 
@@ -36,6 +38,8 @@ interface PendingTaskApproval {
 
 export interface TaskWorkspaceViewProps {
   readonly matterRun?: MatterRun;
+  readonly onReply?: (id: string) => void;
+  readonly onRefreshMatter?: () => void;
   readonly matterId?: string;
   readonly workspaceId: string;
   readonly workspacePath: string;
@@ -62,46 +66,6 @@ export interface TaskWorkspaceViewProps {
 }
 
 const INSPECTOR_PUSH_MIN = 960;
-
-function formatFailureReason(code: string, isZh: boolean): string {
-  const knownZh: Record<string, string> = {
-    tool_not_projected: '此任务无法使用所需工具',
-    WORKER_MODEL_UNAVAILABLE: '工作会话执行模型不可用',
-    agent_loop_exhausted: '已达到单次执行的最大工具轮次上限',
-    model_timeout: '模型响应超时',
-    model_transport_failed: '模型网络连接中断',
-    model_stream_interrupted: '模型输出流意外中断',
-    model_http_rejected: '模型服务拒绝了本次请求',
-    BACKGROUND_VERSION_CHANGED: '执行期间状态发生并发变更，请查看详情',
-    permission_denied: '操作被权限边界拒绝',
-    git_path_not_found: 'Git 查询路径不存在或无法读取',
-    verifier_timeout: '独立核验超时（5 分钟）',
-    verifier_permission_denied: '核验会话触发了只读边界限制',
-    verifier_report_invalid: '未能读取核验结论，请重新核验',
-    verifier_host_interrupted: '执行端重启，结果检查已中断',
-  };
-  const knownEn: Record<string, string> = {
-    tool_not_projected: 'The tool this task needs is unavailable',
-    WORKER_MODEL_UNAVAILABLE: 'Worker model is unavailable',
-    agent_loop_exhausted: 'Reached the maximum tool-turn limit for this session',
-    model_timeout: 'Model request timed out',
-    model_transport_failed: 'Model network connection failed',
-    model_stream_interrupted: 'Model response stream was interrupted',
-    model_http_rejected: 'Model provider rejected the request',
-    BACKGROUND_VERSION_CHANGED: 'State changed concurrently during execution. See details',
-    permission_denied: 'Action denied by permission boundary',
-    git_path_not_found: 'Git query path does not exist or cannot be read',
-    verifier_timeout: 'Independent verification timed out',
-    verifier_permission_denied: 'Verifier attempted an action outside its read-only boundary',
-    verifier_report_invalid: 'The verification result could not be read. Try verifying again.',
-    verifier_host_interrupted: 'Verification interrupted by host restart',
-  };
-  const dict = isZh ? knownZh : knownEn;
-  if (Object.hasOwn(dict, code)) return dict[code];
-  return isZh
-    ? '子任务在完成确认前中断，请点击「详情」查看失败码与记录'
-    : 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.';
-}
 
 interface TaskFollowUpFeedback {
   readonly text: string;
@@ -251,6 +215,7 @@ export function TaskWorkspaceView(props: TaskWorkspaceViewProps) {
 
 function TaskWorkspace({
   matterRun,
+  onRefreshMatter, onReply,
   matterId,
   workspaceId,
   workspacePath,
@@ -287,10 +252,9 @@ function TaskWorkspace({
   const [liveTick, setLiveTick] = useState(0);
   const cancellation = useTaskCancellation();
 
-  const isLiveSession = Boolean(
-    session?.conversationId
-    && (isTaskStatusSpinning(session) || session.status === 'waiting_agent'),
-  );
+  const isLiveSession = Boolean(session?.conversationId && session.status === 'running');
+  const parentId = session?.blockedReason === 'waiting_parent_agent' ? matterId ?? profile.agentConversationId : null;
+  const parentActive = useParentActivity(workspaceId, parentId);
 
   useEffect(() => {
     setLiveTick(0);
@@ -419,6 +383,22 @@ function TaskWorkspace({
     () => (session?.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined),
     [session?.sessionId, session?.planId],
   );
+  const model = useMemo(
+    () => (session ? frozenTaskModel(session, models, i18n) : null),
+    [session, models, i18n],
+  );
+  const workerModelLabel = model?.name
+    || (matterRun?.model && matterRun.model.trim().toLowerCase() !== 'default'
+      ? matterRun.model.trim()
+      : undefined);
+  const transcriptContext = useMemo<ChatTranscriptContext>(() => ({
+    kind: 'subtask',
+    leadBotName: profile.displayName,
+    workerLabel: workerModelLabel
+      ? i18n.t('projectAgent.task.subagentWithModel', { model: workerModelLabel })
+      : i18n.t('projectAgent.task.subagent'),
+    taskTitle: title,
+  }), [profile.displayName, workerModelLabel, i18n, title]);
   const handleBackFromScene = useCallback(
     () => onBackToBot(originMessageId),
     [onBackToBot, originMessageId],
@@ -445,16 +425,27 @@ function TaskWorkspace({
     );
   }
 
-  const statusLabel = formatDrawerSessionStatus(session, i18n);
+  const verificationV2 = matterRun?.verificationV2 ?? session.verificationV2;
+  const blockedCode = session.presentation ? undefined : deterministicGateBlockedCode(verificationV2, matterRun?.git);
+  const reportCompleted = !session.presentation && isAwaitingBotReport(session) && hasCompletedReport(session, matterRun) && !blockedCode;
+  const statusLabel = session.presentation
+    ? session.presentation.badgeLabel[isZh ? 'zh' : 'en']
+    : reportCompleted
+      ? i18n.t('projectAgent.chat.work.reported')
+      : formatDrawerSessionStatus(session, i18n, undefined, parentActive, verificationV2, matterRun?.git);
   const followUp = session.followUp;
-  const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status);
-  const tone = pendingApproval || followUp?.owner === 'user'
-    ? 'warn'
-    : isVerificationFailed(session) || session.status === 'failed'
-      ? 'danger'
-      : ended
-        ? (session.status === 'accepted' ? 'good' : 'muted')
-        : 'azure';
+  const ended = session.presentation
+    ? ['done', 'failed', 'cancelled'].includes(session.presentation.phase)
+    : reportCompleted || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status));
+  const tone = session.presentation
+    ? (session.presentation.tone === 'active' ? 'azure' : session.presentation.tone === 'neutral' ? 'muted' : session.presentation.tone)
+    : pendingApproval || followUp?.owner === 'user' || (Boolean(blockedCode) && blockedCode !== 'invalid_report')
+      ? 'warn'
+      : isVerificationFailed(session) || session.status === 'failed'
+        ? 'danger'
+        : ended
+          ? (reportCompleted || session.status === 'accepted' ? 'good' : 'muted')
+          : 'azure';
   const verifying = isActivelyVerifying(session);
   const spinning = !ended && tone === 'azure' && isTaskStatusSpinning(session);
   const cancelState = cancellation?.states[`${workspaceId}:${sessionId}`];
@@ -466,7 +457,10 @@ function TaskWorkspace({
     anchorMessageId: originMessageId,
   };
 
-  const verificationNotice = !verifying && session.verification?.outcome === 'failed'
+  const failure = taskFailure(i18n, session, matterRun);
+  const hadIndependentRejection = (session.verification?.reviewAttempts.length ?? 0) > 0
+    || verificationV2?.semantic_verification?.state === 'rejected';
+  const verificationNotice = !verifying && !blockedCode && session.verification?.outcome === 'failed' && hadIndependentRejection
     ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或起草重跑请求。' : 'Independent verification failed.'))
     : '';
   const workingPlan = session.followUpEpoch === undefined || session.workingPlan?.epoch === session.followUpEpoch
@@ -478,7 +472,9 @@ function TaskWorkspace({
     && !blockedExecution && !session.queueReason && !session.queuedBehind?.length;
   const executionState = session.status === 'failed' || isVerificationFailed(session) ? 'failed'
     : stopping || session.status === 'paused' || session.status === 'cancelled' ? 'stopped'
-      : blockedExecution ? 'blocked' : running ? 'running' : 'inactive';
+      : session.blockedReason === 'waiting_parent_agent' && !pendingApproval && !session.coordinationDecision
+        && !session.resourceBlocker && followUp?.owner !== 'user' ? 'waiting_parent_agent'
+        : blockedExecution ? 'blocked' : running ? 'running' : 'inactive';
   // The plan can replace plain running copy. Actionable lifecycle states still
   // use the touch bar, and the same cancel action stays available beside Send.
   const showInlinePlan = Boolean(running && workingPlan?.steps.length);
@@ -487,14 +483,27 @@ function TaskWorkspace({
     const finishFocus = taskCancellationFocus(event.currentTarget);
     void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
   } : undefined;
-  const model = frozenTaskModel(session, models, i18n);
+  // Work opened from the task list has the bot breadcrumb but no matter route.
+  // The jump only locates the originating message, on the lineage row.
+  const originJump = !matterId && originMessageId ? (
+    <button type="button" className="task-origin-jump" onClick={handleBackFromScene}>
+      <PeerIcon name="chevronLeft" size={12} />
+      {isZh ? '定位发起消息' : 'Jump to origin'}
+    </button>
+  ) : null;
 
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} /></div>
-          : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
-            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />}
+        <TaskBranchLineage
+          binding={session.deliveryBinding ?? matterRun?.deliveryBinding}
+          matterGit={matterRun?.git}
+          workspaceBinding={session.workspaceBinding}
+          workspacePath={workspacePath}
+          i18n={i18n}
+          onOpen={() => onOpenInspectorTab('coordination')}
+          accessory={originJump}
+        />
 
         {(pendingApproval || approvalUnreadable) && <section className="bot-task-decision">
           <strong><PeerIcon name="info" size={16} />{isZh ? '待你决定' : 'Your decision'}</strong>
@@ -509,8 +518,10 @@ function TaskWorkspace({
             </>}
           </div>
         </section>}
-        {verifyUnknown && <div className="bot-task-notice" role="alert">{isZh ? '核验状态待确认' : 'Verification status unconfirmed'}
-          <button type="button" className="ui-button" onClick={async () => {
+        {verifyUnknown && <div className="bot-task-notice" data-tone="warn" role="alert">
+          <span className="bot-task-notice-icon" aria-hidden="true"><PeerIcon name="warning" size={15} /></span>
+          <span className="bot-task-notice-text">{isZh ? '核验状态待确认' : 'Verification status unconfirmed'}</span>
+          <button type="button" className="bot-task-notice-action" onClick={async () => {
             try {
               const result = await clientApi.projectAgentGetSession({ sessionId, detail: 'report' });
               if (result?.ok && readDrawerSession(result.session)?.sessionId === sessionId) {
@@ -520,37 +531,44 @@ function TaskWorkspace({
               }
             } catch { setVerifyUnknown(true); }
           }}>{isZh ? '重读状态' : 'Refresh status'}</button></div>}
-        {!matterId && originMessageId && <button type="button" className="matter-text-button" onClick={handleBackFromScene}>
-          <PeerIcon name="back" size={14} />{isZh ? '回到发起消息' : 'Return to originating message'}</button>}
-
-        <div className="bot-task-coordination-facts">
-          <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
-            card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
-          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} followUpEpoch={matterRun?.followUpEpoch} i18n={i18n} />
-        </div>
+        {session.status !== 'unavailable' && (session.coordinationDecision || session.blockedReason === 'parent_decision_pending_delivery') ? (
+          <div className="bot-task-coordination-facts">
+            <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available
+              card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
+          </div>
+        ) : null}
 
         {context?.question && !session.coordinationDecision ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
-            <PeerIcon name="info" size={14} />
+            <span className="bot-task-notice-icon" aria-hidden="true"><PeerIcon name="info" size={15} /></span>
             <span className="bot-task-notice-text">
               {isZh ? `${profile.displayName} 正在等你答复：${context.question.content}` : `${profile.displayName} is asking: ${context.question.content}`}
             </span>
           </div>
         ) : null}
 
-        {session.status === 'failed' && session.failure ? (
+        {failure ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
-            <PeerIcon name="warning" size={14} />
-            <span className="bot-task-notice-text">
-              {formatFailureReason(session.failure.code, isZh)}
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
             </span>
+            <div className="bot-task-notice-body">
+              <span className="bot-task-notice-text">
+                {failure.plainText}
+              </span>
+              {failure.displayCode ? (
+                <code className="bot-task-notice-code">{failure.displayCode}</code>
+              ) : null}
+            </div>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
-              {isZh ? '详情' : 'Details'}
+              {i18n.t('projectAgent.matterFailure.details')}
             </button>
           </div>
         ) : verificationNotice ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
-            <PeerIcon name="warning" size={14} />
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
+            </span>
             <span className="bot-task-notice-text">{verificationNotice}</span>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('verdict')}>
               {isZh ? '查看核验' : 'View verdict'}
@@ -565,6 +583,9 @@ function TaskWorkspace({
         ) : null}
         {cancelState?.failed ? (
           <div className="bot-task-notice" data-tone="danger" role="alert">
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
+            </span>
             <span className="bot-task-notice-text">{i18n.t(isAwaitingBotReport(session)
               ? 'projectAgent.task.withdrawFailed' : 'projectAgent.task.cancelFailed')}</span>
           </div>
@@ -583,6 +604,7 @@ function TaskWorkspace({
               conversationRevision={`${session.status}:${session.sourceRevision ?? ''}:${session.observationRevision ?? ''}:${liveTick}`}
               isLive={isLiveSession}
               title={title}
+              transcriptContext={transcriptContext}
               i18n={i18n}
               isZh={isZh}
               onClose={handleBackFromScene}
@@ -609,6 +631,11 @@ function TaskWorkspace({
           )}
         </div>
 
+        {running && session.workerPhase ? <WorkerProgress conversationId={session.conversationId} value={session.workerPhase} zh={isZh} /> : null}
+        {matterId && matterRun ? <Finalization
+          key={JSON.stringify([matterId, matterRun.sessionId, matterRun.followUpEpoch, matterRun.resultRevision])}
+          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} presentation={session.presentation} refresh={onRefreshMatter} onReply={onReply}
+        /> : null}
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
           <div className="bot-composer-unit bot-task-composer-unit">
@@ -621,7 +648,11 @@ function TaskWorkspace({
             <div className="bot-task-composer-frame">
               {!showInlinePlan ? <ComposerTouchBar
                 kind="task"
+                reportCompleted={reportCompleted}
+                parentActive={parentActive}
                 session={session}
+                verificationV2={verificationV2}
+                matterGit={matterRun?.git}
                 hasPendingApproval={Boolean(pendingApproval)}
                 verifyBusy={verifyBusy || verifyUnknown}
                 cancelBusy={cancelBusy}
@@ -646,7 +677,7 @@ function TaskWorkspace({
                 i18n={i18n}
                 isZh={isZh}
                 onFeedback={setFeedback}
-                onCancel={showInlinePlan && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
+                onCancel={showInlinePlan && !reportCompleted && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
                 cancelBusy={cancelBusy}
               />
             </div>
@@ -659,11 +690,11 @@ function TaskWorkspace({
         overlay={overlayInspector}
         workspaceId={workspaceId}
         session={session}
+        matterRun={matterRun}
         model={model}
         reportState={taskReport.state}
         hasReadReport={Boolean(taskReport.detail)}
         context={context}
-        botName={profile.displayName}
         tab={inspectorTab}
         onSelectTab={onOpenInspectorTab}
         i18n={i18n}

@@ -57,3 +57,60 @@ test('a narrow task composer gives the frozen model room to wrap beside access c
   assert.match(workspaceCss, /@container task-stage \(max-width: 440px\) \{\s*\.bot-task-stage > \.bot-composer-shell/);
   assert.match(workspaceCss, /@container task-followup \(max-width: 500px\) \{\s*\.bot-task-followup-leading \{ flex-wrap: wrap/);
 });
+
+test('TaskWorkspaceView and ReadOnlyConversationView preserve an unbroken flex height chain for scrolling', () => {
+  const resourceCss = readFileSync(new URL('../workbench/resource-workspace.css', import.meta.url), 'utf8');
+  for (const [css, selector] of [
+    [chatCss, '.chat-surface-shell'],
+    [workspaceCss, '.bot-task-conversation-stage'],
+    [workspaceCss, '.bot-inline-scene--seamless'],
+    [workspaceCss, '.bot-inline-scene--seamless > .conversation-chat-drawer-shell'],
+    [workspaceCss, '.bot-inline-scene--seamless .conversation-chat-drawer__body'],
+    [resourceCss, '.conversation-chat-drawer__body'],
+  ] as const) {
+    const body = ruleBody(css, selector);
+    assert.match(body, /display:\s*flex;/, selector);
+    assert.match(body, /flex-direction:\s*column;/, selector);
+    assert.match(body, /min-height:\s*0;/, selector);
+    assert.match(body, /overflow:\s*hidden;/, selector);
+  }
+  assert.match(ruleBody(chatCss, '.chat-thread'), /overflow-y:\s*auto;/);
+  assert.match(ruleBody(chatCss, '.chat-thread'), /min-height:\s*0;/);
+  assert.match(ruleBody(workspaceCss, '.bot-task-workspace .bot-inline-scene--seamless .chat-thread'), /padding-bottom:\s*var\(--space-5\);/);
+  assert.match(ruleBody(chatCss, '.chat-surface--readonly .chat-scroll-bottom-btn'), /bottom:\s*var\(--space-4\);/);
+});
+
+test('task failure notices render as inset Frost diagnostic cards with muted mono code pills', () => {
+  const notice = ruleBody(workspaceCss, '.bot-task-notice');
+  assert.match(notice, /margin:\s*var\(--space-2\)\s+var\(--space-4\)\s+var\(--space-1\);/);
+  assert.match(notice, /padding:\s*10px\s+14px;/);
+  assert.match(notice, /border:\s*1px solid var\(--chrome-hairline\);/);
+  assert.match(notice, /border-radius:\s*var\(--ui-radius-(?:panel|control)\);/);
+
+  const danger = ruleBody(workspaceCss, '.bot-task-notice[data-tone="danger"]');
+  assert.match(danger, /background:\s*color-mix\(in srgb,\s*var\(--state-danger\)\s+5%,\s*var\(--paper-raised\)\);/);
+  assert.match(danger, /border-color:\s*color-mix\(in srgb,\s*var\(--state-danger\)\s+22%,\s*var\(--chrome-hairline\)\);/);
+
+  const code = ruleBody(workspaceCss, '.bot-task-notice-code');
+  assert.match(code, /font-family:\s*var\(--font-mono\);/);
+  assert.match(code, /font-size:\s*11px;/);
+  assert.match(code, /color:\s*var\(--graphite-soft\);/);
+});
+
+test('task stage worker progress and finalization align to the centered composer column width', () => {
+  assert.match(
+    workspaceCss,
+    /\.bot-task-stage > \.worker-progress,\s*\.bot-task-stage > \.matter-finalization\s*\{[^}]*width:\s*var\(--bot-column-width,\s*min\(800px,\s*calc\(100% - 48px\)\)\);[^}]*margin-inline:\s*auto;/,
+  );
+  const progressMatch = workspaceCss.match(/^\.bot-task-stage > \.worker-progress\s*\{([^}]*)\}/m);
+  assert.ok(progressMatch, 'Missing dedicated .bot-task-stage > .worker-progress rule');
+  const progress = progressMatch[1];
+  assert.match(progress, /padding:\s*2px 14px 8px;/);
+  assert.match(progress, /font-size:\s*12px;/);
+  assert.match(progress, /color:\s*var\(--graphite-soft\);/);
+  assert.match(progress, /line-height:\s*1\.45;/);
+  assert.match(
+    workspaceCss,
+    /@container task-stage \(max-width: 440px\)\s*\{\s*\.bot-task-stage > \.bot-composer-shell,\s*\.bot-task-stage > \.worker-progress,\s*\.bot-task-stage > \.matter-finalization\s*\{[^}]*width:\s*calc\(100% - 2 \* var\(--space-2\)\);/,
+  );
+});

@@ -7,7 +7,7 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag, panelReveal } = {}) {
+export function createBrowserIpcRegistrations({ browser, fdaDrag, panelReveal } = {}) {
   const ports = {
     registerWebContents: assertFunction(
       browser?.registerWebContents,
@@ -20,22 +20,6 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
     clearSiteData: assertFunction(browser?.clearSiteData, 'browser.clearSiteData'),
     capturePage: assertFunction(browser?.capturePage, 'browser.capturePage'),
     openExternal: assertFunction(browser?.openExternal, 'browser.openExternal'),
-    listSessionSources: assertFunction(
-      sessionImport?.listSessionSources,
-      'sessionImport.listSessionSources',
-    ),
-    getSessionImportPreflight: assertFunction(
-      sessionImport?.getPreflight,
-      'sessionImport.getPreflight',
-    ),
-    listSessionSites: assertFunction(
-      sessionImport?.listSessionSites,
-      'sessionImport.listSessionSites',
-    ),
-    importSiteSession: assertFunction(
-      sessionImport?.importSiteSession,
-      'sessionImport.importSiteSession',
-    ),
     openFullDiskAccessSettings: assertFunction(
       fdaDrag?.openFullDiskAccessSettings,
       'fdaDrag.openFullDiskAccessSettings',
@@ -69,13 +53,6 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
         ports.capturePage({ ...payload, sender: event.sender }));
       ipc.handle('browser:open-external', (_event, payload = {}) =>
         ports.openExternal(payload));
-      ipc.handle('browser:list-session-sources', () => ports.listSessionSources());
-      ipc.handle('browser:session-import-preflight', () =>
-        ports.getSessionImportPreflight());
-      ipc.handle('browser:list-session-sites', (_event, payload = {}) =>
-        ports.listSessionSites(payload));
-      ipc.handle('browser:import-site-session', (_event, payload = {}) =>
-        ports.importSiteSession(payload));
       ipc.handle('browser:open-full-disk-access-settings', (_event, payload = {}) =>
         ports.openFullDiskAccessSettings(payload));
       ipc.handle('browser:hide-fda-drag-float', () => ports.hideDragFloat());

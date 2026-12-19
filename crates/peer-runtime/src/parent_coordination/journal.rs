@@ -127,6 +127,12 @@ pub enum Command {
         group_id: String,
         seq: String,
     },
+    FailWake {
+        id: String,
+        seq: String,
+        attempts: u64,
+        code: String,
+    },
     Observe {
         id: String,
         observed_seq: String,
@@ -569,6 +575,37 @@ impl Transaction {
                 }
                 Ok(wake.clone())
             }
+            Command::FailWake {
+                id,
+                seq,
+                attempts,
+                code,
+            } => {
+                let wake = &mut state["parentCoordination"]["wakes"][id];
+                // A reply may have removed or replaced this wake during the turn.
+                if wake["binding"] != json!(self.binding)
+                    || wake["seq"] != *seq
+                    || wake["observedSeq"] == *seq
+                    || wake["attempts"].as_u64().unwrap_or(0) != *attempts
+                    || wake["dueMs"].as_i64().is_none_or(|due| due > self.now_ms)
+                {
+                    return Ok(Value::Null);
+                }
+                wake["attempts"] = json!(attempts.saturating_add(1));
+                wake["lastError"] = json!(code);
+                wake["dueMs"] = match attempts {
+                    0 => json!(self.now_ms.saturating_add(15_000)),
+                    1 => json!(self.now_ms.saturating_add(60_000)),
+                    _ => Value::Null,
+                };
+                let result = wake.clone();
+                if let Some(request) = result["requestId"].as_str() {
+                    state["agentRequests"][request]["coordinationWakeFailure"] = json!({
+                        "code": code, "retryAtMs":result["dueMs"],
+                    });
+                }
+                Ok(result)
+            }
             Command::Observe {
                 id,
                 observed_seq,
@@ -727,7 +764,17 @@ impl Transaction {
             .as_u64()
             .unwrap_or(max_rounds.clamp(1, HARD_MAX_PARENT_QA_ROUNDS));
         let hash = question_hash(payload);
-        let guard = facts["lastQuestionHash"] == hash || (round > 1 && no_progress) || round > max;
+        let same_question = facts["lastQuestionHash"] == hash;
+        let soft_reason = if same_question {
+            None
+        } else if round > max {
+            Some("round_limit")
+        } else if round > 1 && no_progress {
+            Some("no_progress")
+        } else {
+            None
+        };
+        let guard = same_question;
         let mut row = self.row();
         let seq = self.append_log(state, CoordinationExchangeKind::Question, CoordinationActorRole::Worker,
             &id, json!({"requestId":id,"summary":payload.question,"detail":payload.context,
@@ -737,6 +784,10 @@ impl Transaction {
             "checkpointRef":checkpoint, "contentHash":hash, "responder":"parent","status":"open",
             "payload":payload,"workerDisposition":"waiting_agent","loopGuardTriggered":guard,
         }).as_object_mut().unwrap());
+        if let Some(reason) = soft_reason {
+            row["softReminder"] = json!(true);
+            row["softReminderReason"] = json!(reason);
+        }
         if guard {
             row["escalationReason"] = json!(GUARD);
             let mut history: Vec<_> = object_members(&state["agentRequests"])
@@ -955,6 +1006,9 @@ impl Transaction {
             input_id,
             request_revision: input.expected_revision,
         };
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("coordinationWakeFailure");
+        }
         row["status"] = json!("answered_by_user");
         row["revision"] = json!(input.expected_revision.checked_add(1).ok_or(STALE)?);
         row["userDecisionReceipt"] = json!(receipt);

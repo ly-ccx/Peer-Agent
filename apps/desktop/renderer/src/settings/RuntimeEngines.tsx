@@ -5,11 +5,16 @@ import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { engineDetails, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
-import { RuntimeEngineDetail, RuntimeStatus } from './RuntimeEngineDetail';
-import { RuntimeCatalogDialog, RuntimeEditorDialog, type RuntimeEditor } from './RuntimeEngineDialogs';
+import { SettingsLoadingSkeleton } from '../ui/settings/SettingsLoadingSkeleton';
+import { acpCatalogNotice, engineDetails, engineState, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
+import { AddRuntimeWizard } from './AddRuntimeWizard';
+import {
+  RuntimeDetailMenu, RuntimeEngineDetail, RuntimeStatus, runtimeCliMissing, runtimeOffersManagedInstall,
+  type RuntimeDetailMenuItem,
+} from './RuntimeEngineDetail';
+import { RuntimeEditorDialog, type RuntimeEditor } from './RuntimeEngineDialogs';
 import { bindingForRuntime, newRuntimeInstance, presetRuntimeId, runtimeDisplayName, runtimeProtocol, runtimeSelectable, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
-import { probeAvailableRuntimes, probeRuntimeDirectory, refreshAfterRuntimeWrite, useRuntimeDirectory } from './useRuntimeDirectory';
+import { probeAvailableRuntimes, probeRuntimeDirectory, refreshAfterRuntimeWrite, useRuntimeDirectory, useRuntimeInstanceFocus } from './useRuntimeDirectory';
 import './runtime-engines.css';
 
 function useRuntimePool() {
@@ -42,6 +47,29 @@ function useRuntimePool() {
   return { pool, poolError, refreshPool };
 }
 
+function RuntimeDetailActions({ entry, zh, busy, onProbe, onEdit, onClone, onInstall, onDelete }: {
+  entry: RuntimeDirectoryEntry; zh: boolean; busy: boolean;
+  onProbe: () => void; onEdit: () => void; onClone: () => void; onInstall: () => void; onDelete: () => void;
+}) {
+  const oneClick = runtimeOffersManagedInstall(entry);
+  const probeLabel = zh ? '重新检测' : 'Re-check';
+  const items: RuntimeDetailMenuItem[] = [];
+  if (entry.manifest.category !== 'builtin') {
+    if (oneClick) items.push({ key: 'probe', label: probeLabel, disabled: busy, onSelect: onProbe });
+    items.push({ key: 'edit', label: zh ? '编辑配置' : 'Edit configuration', onSelect: onEdit });
+    items.push({ key: 'clone', label: zh ? '克隆账号' : 'Clone account', onSelect: onClone });
+    if (entry.source === 'configured') items.push({
+      key: 'delete', label: zh ? '删除实例' : 'Delete instance', danger: true, separatorBefore: true, onSelect: onDelete,
+    });
+  }
+  return <>
+    {oneClick
+      ? <button type="button" className="runtime-detail-primary" onClick={onInstall}>{zh ? '一键安装' : 'Install'}</button>
+      : <button type="button" className="runtime-detail-probe" disabled={busy} onClick={onProbe}>{probeLabel}</button>}
+    <RuntimeDetailMenu zh={zh} items={items} />
+  </>;
+}
+
 export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   i18n: I18nRuntime; modelCount: number; onOpenProviders: () => void;
 }) {
@@ -49,7 +77,10 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   const { snapshot, manifests, entries, checking, error } = useRuntimeDirectory();
   const { pool, poolError, refreshPool } = useRuntimePool();
   const [selectedId, setSelectedId] = useState('');
+  const selectInstance = useCallback((id: string) => setSelectedId(id), []);
+  useRuntimeInstanceFocus(selectInstance);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [wizardPreset, setWizardPreset] = useState<RuntimeDirectoryEntry>();
   const [editor, setEditor] = useState<RuntimeEditor>();
   const [deletion, setDeletion] = useState<{ row: RuntimeDirectoryEntry; revision: number }>();
   const [busy, setBusy] = useState(false);
@@ -115,6 +146,16 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
     await refreshAfterRuntimeWrite();
     await probeAvailableRuntimes();
   }
+  function openCatalog() {
+    setFeedback(undefined);
+    setWizardPreset(undefined);
+    setCatalogOpen(true);
+  }
+  function openInstall(entry: RuntimeDirectoryEntry) {
+    setFeedback(undefined);
+    setWizardPreset(entry);
+    setCatalogOpen(true);
+  }
   function openEditor(mode: RuntimeEditor['mode'], entry: RuntimeDirectoryEntry) {
     if (!snapshot) return;
     const instance = entry.instance;
@@ -125,7 +166,6 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       idleReleaseMinutes: instance.idleReleaseMinutes,
     } : mode === 'connect' ? newRuntimeInstance(entry.manifest) : instanceSettings(instance);
     setFeedback(undefined);
-    setCatalogOpen(false);
     setEditor({ mode, initial, manifest: entry.manifest, revision: snapshot.revision });
   }
   async function reloadEditor(draft: RuntimeInstanceSettings) {
@@ -161,20 +201,22 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   return <article className="general-panel settings-flat-page llm-runtime-engines">
     <header className="runtime-center-header">
       <div className="frost-page-heading"><h1>{i18n.t('settings.runtimes')}</h1>
-        <p>{zh ? '管理运行回合的本机引擎。Peer 内置引擎使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Built-in uses your connected model providers.'}</p></div>
-      <div className="runtime-actions">
-        <button type="button" className="ui-button" disabled={!snapshot || !!checking.size || busy}
+        <p>{zh ? '管理运行回合的本机引擎。Peer Core 使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Core uses your connected model providers.'}</p>
+        <p className="runtime-default-hint">{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
+          : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p></div>
+      <div className="runtime-actions runtime-header-actions">
+        <button type="button" className="ui-button is-ghost" disabled={!snapshot || !!checking.size || busy}
           onClick={() => void Promise.all([probeRuntimeDirectory(rows.filter(row => row.source !== 'catalog').map(row => row.instance.instanceId), true), refreshPool()])}>
           {zh ? '检测全部' : 'Probe all'}
         </button>
-        <button type="button" className="ui-button" disabled={!idle || busy} onClick={() => void action(async () => {
+        <button type="button" className="ui-button is-ghost" disabled={!idle || busy} onClick={() => void action(async () => {
           const receipt = await clientApi.runtimePoolRelease({ all: true });
           setFeedback({ text: zh ? `已释放 ${receipt.releasedCount} 个空闲进程，跳过 ${receipt.skippedBusyCount} 个运行中的实例。`
             : `Released ${receipt.releasedCount} idle processes. Skipped ${receipt.skippedBusyCount} busy instances.` });
           await refreshPool();
         })}>{zh ? '释放空闲进程' : 'Release idle processes'}</button>
-        <button type="button" className="ui-button is-primary" ref={addTrigger} aria-haspopup="dialog" disabled={!snapshot}
-          onClick={() => setCatalogOpen(true)}><PeerIcon name="plus" size={14} />{zh ? '添加引擎' : 'Add engine'}</button>
+        <button type="button" className="ui-button is-primary" ref={addTrigger} aria-haspopup="dialog" disabled={!snapshot || busy}
+          onClick={openCatalog}><PeerIcon name="plus" size={13} />{zh ? '接入引擎' : 'Add engine'}</button>
       </div>
     </header>
     <div className="runtime-pool-strip" role="status">
@@ -183,9 +225,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           : `Process pool · ${slots.length} managed · ${idle} idle · ${activeTurns} running turns`}
       {poolError && <button type="button" className="ui-button is-ghost" onClick={() => void refreshPool()}>{zh ? '重试' : 'Retry'}</button>}
     </div>
-    {snapshot && <p className="runtime-default-hint">{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
-      : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>}
-    {!snapshot && <p role="status">{!error && i18n.t('forms.loading')}</p>}
+    {!snapshot && !error && <SettingsLoadingSkeleton variant="engines" label={i18n.t('forms.loading')} />}
     {error && <div role="alert" className="runtime-feedback">{runtimeReason(error, zh)}
       <button type="button" className="ui-button is-ghost" onClick={() => void probeAvailableRuntimes()}>{zh ? '重试' : 'Retry'}</button></div>}
     {feedback && !editor && <div role={feedback.code ? 'alert' : 'status'} className="runtime-feedback">{feedback.text}
@@ -204,10 +244,10 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
             : poolLabel(row) ?? quota;
           return <button key={id} type="button" className="llm-runtime-card" data-runtime-instance={id}
             aria-pressed={id === selected.instance.instanceId} onClick={() => setSelectedId(id)}>
-            <span className="llm-runtime-tile"><ExecutorIcon size={16} kind={executorKindFromRuntime(binding.kind, row.manifest.icon)} /></span>
+            <span className="llm-runtime-tile"><ExecutorIcon size={16} manifestId={row.manifest.id} kind={executorKindFromRuntime(binding.kind, row.manifest.icon)} /></span>
             <span className="llm-runtime-copy">
               <span><strong>{runtimeDisplayName(row, zh)}</strong>{id === defaultId && <small className="runtime-default">{zh ? '新对话默认引擎' : 'Default engine for new chats'}</small>}</span>
-              <small>{runtimeProtocol[row.manifest.transport]} · <RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /></small>
+              <small className="llm-runtime-meta"><RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /><span className="llm-runtime-protocol">{runtimeProtocol[row.manifest.transport]}</span></small>
               {summary && <small>{summary}</small>}
             </span>
           </button>;
@@ -215,42 +255,25 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       </section>
       <RuntimeEngineDetail key={selected.instance.instanceId} entry={selected} zh={zh} isDefault={selected.instance.instanceId === defaultId}
         checking={checking.has(selected.instance.instanceId)} modelCount={modelCount}
-        globalDefault={<button type="button" className="ui-button is-ghost" disabled={busy || !runtimeSelectable(selected) || checking.has(selected.instance.instanceId)}
+        onOpenProviders={onOpenProviders}
+        onChoosePath={runtimeCliMissing(selected) || engineState(selected) === 'needsLogin' || acpCatalogNotice(selected) === 'failed' ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
+        onProbe={() => { void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()]); }}
+        globalDefault={<button type="button" className="runtime-stat-action" disabled={busy || !runtimeSelectable(selected) || checking.has(selected.instance.instanceId)}
           title={engineDetails(selected, zh)}
           onClick={() => void action(() => selected.source === 'discovered'
             ? save(instanceSettings(selected.instance), snapshot.revision, true)
-            : setGlobalDefault(selected.instance.instanceId, snapshot.revision))}>{zh ? '设为新对话默认引擎' : 'Set as default engine for new chats'}</button>}
-        actions={<>
-          <button type="button" className="ui-button is-ghost" disabled={checking.has(selected.instance.instanceId)}
-            onClick={() => void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()])}>{zh ? '重新检测' : 'Probe again'}</button>
-          {selected.manifest.category !== 'builtin' && <>
-            {selected.source === 'configured'
-              ? <button type="button" className="ui-button is-ghost" onClick={() => openEditor('edit', selected)}>{zh ? '编辑' : 'Edit'}</button>
-              : <button type="button" className="ui-button is-ghost" onClick={() => openEditor('connect', selected)}>{zh ? '接入' : 'Connect'}</button>}
-            <button type="button" className="ui-button is-ghost" onClick={() => openEditor('clone', selected)}>{zh ? '克隆账号' : 'Clone account'}</button>
-            {selected.source === 'configured' && <button type="button" className="ui-button is-ghost"
-              onClick={() => setDeletion({ row: selected, revision: snapshot.revision })}>{zh ? '删除实例' : 'Delete instance'}</button>}
-          </>}
-        </>} />
+            : setGlobalDefault(selected.instance.instanceId, snapshot.revision))}>{zh ? '设为新对话默认' : 'Set as default for new chats'}</button>}
+        actions={<RuntimeDetailActions entry={selected} zh={zh} busy={checking.has(selected.instance.instanceId)}
+          onProbe={() => { void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()]); }}
+          onEdit={() => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected)}
+          onClone={() => openEditor('clone', selected)}
+          onInstall={() => openInstall(selected)}
+          onDelete={() => setDeletion({ row: selected, revision: snapshot.revision })} />} />
     </div>}
-    <footer className="runtime-center-footer">
-      <p>{i18n.t('settings.runtimes.providersHint')}</p>
-      <button className="ui-button is-ghost" type="button" onClick={onOpenProviders}>
-        {i18n.t('settings.runtimes.openProviders')} <PeerIcon name="arrowRight" size={14} />
-      </button>
-    </footer>
-    {catalogOpen && snapshot && <RuntimeCatalogDialog entries={catalogRows} zh={zh} busy={busy} trigger={addTrigger}
-      error={feedback?.code ? feedback.text : undefined}
-      onReload={feedback?.code === 'RUNTIME_INSTANCE_REVISION_CONFLICT'
-        ? () => void action(async () => { await refreshAfterRuntimeWrite(); }) : undefined}
-      onClose={() => setCatalogOpen(false)} select={entry => {
-        if (entry.source === 'configured') {
-          setSelectedId(entry.instance.instanceId);
-          setCatalogOpen(false);
-        } else if (entry.source === 'discovered') {
-          void action(() => save(instanceSettings(entry.instance), snapshot.revision));
-        } else openEditor('connect', entry);
-      }} />}
+    {catalogOpen && snapshot && <AddRuntimeWizard key={wizardPreset?.instance.instanceId ?? 'catalog'}
+      catalog={catalogRows} entries={entries} checking={checking} preset={wizardPreset}
+      revision={snapshot.revision} zh={zh} trigger={addTrigger} onClose={() => { setCatalogOpen(false); setWizardPreset(undefined); }}
+      onSaved={id => { setSelectedId(id); void refreshPool(); }} />}
     {editor && <RuntimeEditorDialog key={editor.revision} editor={editor} saving={busy} zh={zh}
       error={feedback?.code ? feedback.text : ''}
       onClose={() => { setEditor(undefined); setFeedback(undefined); }}
@@ -260,8 +283,8 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       {({ requestClose }) => <>
         <h2>{zh ? '删除实例' : 'Delete instance'}</h2>
         <p>{runtimeDisplayName(deletion.row, zh)} · {deletion.row.instance.instanceId}</p>
-        <p>{zh ? '删除实例后，绑定它的机器人需要重新选择引擎。删除全局默认实例时将回到 Peer 内置引擎。'
-          : 'Bots bound to this instance will need a new engine. Deleting the global default restores Peer Built-in.'}</p>
+        <p>{zh ? '删除实例后，绑定它的机器人需要重新选择引擎。删除全局默认实例时将回到 Peer Core。'
+          : 'Bots bound to this instance will need a new engine. Deleting the global default restores Peer Core.'}</p>
         <div className="runtime-actions">
           <button type="button" className="ui-button is-ghost" onClick={requestClose}>{zh ? '取消' : 'Cancel'}</button>
           <button type="button" className="ui-button is-primary" disabled={busy} onClick={() => {
@@ -272,7 +295,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
               if (!result) return;
               setSelectedId(result.defaultInstanceId);
               setFeedback({ text: result.defaultChanged
-                ? (zh ? '实例已删除，Peer 内置引擎成为全局默认。' : 'Instance deleted. Peer Built-in is now the global default.')
+                ? (zh ? '实例已删除，Peer Core 成为全局默认。' : 'Instance deleted. Peer Core is now the global default.')
                 : (zh ? '实例已删除。' : 'Instance deleted.') });
               await refreshAfterRuntimeWrite();
               await Promise.all([probeAvailableRuntimes(), refreshPool()]);

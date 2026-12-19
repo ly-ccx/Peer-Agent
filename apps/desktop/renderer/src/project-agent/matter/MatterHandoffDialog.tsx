@@ -13,7 +13,7 @@ function handoffMessage(code: string, zh: boolean) {
   switch (code) {
     case 'HANDOFF_BLOCKED_ACTIVE_RUN': return zh ? '先完成或停止现有尝试，并处理待批事项。' : 'Settle the current attempt and any pending decisions first.';
     case 'HANDOFF_BLOCKED_UNKNOWN_OUTCOME': return zh ? '先核对结果未知的执行。' : 'Resolve the unknown execution outcome first.';
-    case 'HANDOFF_BLOCKED_WORKTREE_UNSETTLED': return zh ? '先核对共享工作树上的变更。' : 'Settle the changes in the shared worktree first.';
+    case 'HANDOFF_BLOCKED_WORKTREE_UNSETTLED': return zh ? '先核对未提交改动后再交接。' : 'Settle uncommitted changes before handing off.';
     case 'HANDOFF_PREVIEW_STALE': return zh ? '来源或目标已变更，请重新预览。' : 'The source or target changed. Refresh the preview.';
     default: return code;
   }

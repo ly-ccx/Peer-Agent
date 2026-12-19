@@ -127,7 +127,11 @@ fn public_goal_create_matches_old_store_across_modes_and_keeps_execution_gates()
             3 + extra + 2 * usize::from(auto_inspect),
             2 + extra + 2 * usize::from(auto_inspect),
         );
-        let rows = plans(&fixture);
+        // Once entity logging starts, index.jsonl is the immutable revision-zero
+        // base. Compare the body with the committed discovery snapshot.
+        let rows = peer_store::GoalStore::new(fixture.home())
+            .index_entries()
+            .unwrap();
         assert_eq!(rows.len(), 1);
         let draft = get(fixture
             .home()

@@ -939,10 +939,9 @@ async fn mirror_body_before_index_repairs_metadata_without_duplicate_goal_revisi
     );
     let written = goals.read("p", &projector, None).unwrap();
     assert_eq!(written.facts["version"], 2);
-    let index: Value = serde_json::from_slice(
-        &std::fs::read(f.root.path().join("goal-plans/index.jsonl")).unwrap(),
-    )
-    .unwrap();
+    let entries = goals.index_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    let index = &entries[0];
     assert_eq!(index["version"], 1);
     let transaction = goals
         .prepare_execution_mirror(
@@ -967,10 +966,9 @@ async fn mirror_body_before_index_repairs_metadata_without_duplicate_goal_revisi
         goals.read("p", &projector, None).unwrap().facts["version"],
         2
     );
-    let index: Value = serde_json::from_slice(
-        &std::fs::read(f.root.path().join("goal-plans/index.jsonl")).unwrap(),
-    )
-    .unwrap();
+    let entries = goals.index_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    let index = &entries[0];
     assert_eq!(index["version"], 2);
 }
 #[tokio::test]

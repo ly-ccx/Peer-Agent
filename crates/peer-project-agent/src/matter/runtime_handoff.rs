@@ -1,16 +1,13 @@
-use super::*;
+use super::{spec_files, *};
 use crate::{NativeProjectHost, SpawnSessionRequest};
-use peer_protocol::{
-    ConversationDispatchPhase, ConversationExecutionPhase,
-    runtime_harness::{ContextHandoffPack, RuntimeKind, WorkerRuntimeSpec},
-};
+use peer_protocol::runtime_harness::{ContextHandoffPack, RuntimeKind, WorkerRuntimeSpec};
 use peer_runtime::context_handoff::build_context_handoff;
-use peer_store::ConversationStore;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeHandoffInput {
     pub target_runtime: WorkerRuntimeSpec,
+    pub delivery_contract: Option<contract::DeliveryContract>,
     pub instruction: Option<String>,
     pub operation_id: Option<String>,
 }
@@ -30,6 +27,7 @@ struct PreparedHandoff {
     source_session: String,
     execution_mode: &'static str,
     read_only: bool,
+    require_independent_verifier: bool,
     target_repo: Option<String>,
     handoff_commit: Option<String>,
     criteria: Vec<crate::SpawnCriterion>,
@@ -83,6 +81,7 @@ impl MatterService {
         doc: &Value,
         target_runtime: &WorkerRuntimeSpec,
     ) -> Result<PreparedHandoff> {
+        crate::orchestration::workbench::guard_matter(tx, id)?;
         require_active(doc)?;
         let latest = tx.runs(id, 0, 1, false)?.pop();
         let runs = tx.runs(id, 0, 101, true)?;
@@ -114,7 +113,13 @@ impl MatterService {
         supervisor
             .guard_handoff_plan(&source_plan)
             .map_err(|error| MatterError::Rejected(error.code))?;
-        self.guard_handoff_thread(id)?;
+        if let Some(unknown) = tx.blocking_task_command(id)? {
+            return Err(MatterError::Rejected(if unknown {
+                "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
+            } else {
+                "HANDOFF_BLOCKED_ACTIVE_RUN"
+            }));
+        }
         let criteria = execution::criteria_from_brief(doc)?;
         let source_identity = crate::session_projection::frozen_runtime_identity(&source_plan)
             .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
@@ -188,6 +193,8 @@ impl MatterService {
             source_session: source_session.to_owned(),
             execution_mode,
             read_only,
+            require_independent_verifier: source_plan["delegationOrigin"]["requireIndependentVerifier"]
+                == true,
             target_repo,
             handoff_commit,
             criteria,
@@ -203,10 +210,21 @@ impl MatterService {
         input: RuntimeHandoffInput,
         preview_token: Option<&str>,
     ) -> Result<MatterCommit> {
+        self.handoff_runtime_checked(host, scope, id, input, preview_token, None)
+    }
+    pub fn handoff_runtime_checked(
+        &self,
+        host: &NativeProjectHost,
+        scope: &str,
+        id: &str,
+        input: RuntimeHandoffInput,
+        preview_token: Option<&str>,
+        revision: Option<u64>,
+    ) -> Result<MatterCommit> {
         let instruction = input.instruction.as_deref().unwrap_or(
             "Continue the Matter using the settled handoff facts. Preserve existing effects and carry out the remaining work.",
         );
-        validate_text(instruction, 3000)?;
+        spec_files::validate_artifact_text(instruction, "instruction")?;
         if !peer_runtime::context_handoff::admits_handoff_text(instruction) {
             return Err(MatterError::Rejected("HANDOFF_INSTRUCTION_UNAVAILABLE"));
         }
@@ -216,7 +234,18 @@ impl MatterService {
             input.target_runtime,
             input.instruction
         ]);
-        if let Some(token) = preview_token {
+        if let Some(value) = input.delivery_contract {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!(value));
+        }
+        if let Some(r) = revision {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!({"revision":r}));
+        } else if let Some(token) = preview_token {
             fingerprint
                 .as_array_mut()
                 .ok_or_else(invalid)?
@@ -232,6 +261,42 @@ impl MatterService {
             actor: Actor::User,
             memory_refs: &[],
         };
+        // Replay before inspecting live state, publishing a spec or taking a
+        // new preview. The preview is ephemeral and not part of the CLI key.
+        let checked_preview = if let Some(revision) = revision {
+            if let Some(commit) = self.read(scope, |tx| {
+                Ok(tx
+                    .ok_or(MatterStoreError::NotFound)?
+                    .replay(&operation, &json!([op.actor.name(), fingerprint]))?)
+            })? {
+                return Ok(commit);
+            }
+            let current = self.read(scope, |tx| {
+                Ok(tx.ok_or(MatterStoreError::NotFound)?.get(id)?)
+            })?;
+            MatterWrite::verify(
+                &current,
+                MatterVersions {
+                    revision,
+                    brief_revision: None,
+                },
+            )?;
+            let preview = self.preview_runtime_handoff(host, scope, id, &input.target_runtime)?;
+            Some(
+                preview["previewToken"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let preview_token = checked_preview.as_deref().or(preview_token);
+        let current = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path =
+            spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         let registry = host
             .registry()
             .get(scope)
@@ -243,9 +308,9 @@ impl MatterService {
             .map_err(|error| MatterError::Rejected(error.code))?
             .filter(crate::BotProfile::is_active)
             .ok_or(MatterStoreError::NotFound)?;
-        let parent = profile
-            .agent_conversation_id
-            .ok_or(MatterStoreError::NotFound)?;
+        let parent = host
+            .logical_main(&profile)
+            .map_err(|e| MatterError::Rejected(e.code))?;
         let supervisor = host.supervisor();
         let mut prepared = None;
         let reserve = {
@@ -256,6 +321,15 @@ impl MatterService {
                 }
                 let mut doc = tx.get(id)?;
                 self.admits_memory(&tx.memory_refs()?)?;
+                if let Some(revision) = revision {
+                    MatterWrite::verify(
+                        &doc,
+                        MatterVersions {
+                            revision,
+                            brief_revision: None,
+                        },
+                    )?;
+                }
                 let expected = current_versions(&doc);
                 let prepared_handoff =
                     self.prepare_handoff(supervisor, tx, scope, id, &doc, &input.target_runtime)?;
@@ -268,11 +342,49 @@ impl MatterService {
                     source_session,
                     execution_mode,
                     read_only,
+                    require_independent_verifier,
                     target_repo,
                     handoff_commit,
                     criteria,
                     ..
                 } = prepared_handoff;
+                let mut frozen: contract::ExecutionContract =
+                    match tx.execution_contract(&source_session)? {
+                        Some(value) if !value.as_object().is_some_and(|m| m.is_empty()) => {
+                            parse(value)?
+                        }
+                        _ => {
+                            let mut legacy = if !read_only && handoff_commit.is_none() {
+                                contract::ExecutionContract::root_orthogonal(
+                                    contract::TaskKind::General,
+                                    contract::AccessMode::WorkspaceWrite,
+                                    contract::WorkspaceBinding::InPlace,
+                                    contract::DeliveryContract::ConditionalFix,
+                                    &operation,
+                                )?
+                            } else {
+                                contract::ExecutionContract::root(
+                                    read_only,
+                                    if handoff_commit.is_some() {
+                                        "worktree"
+                                    } else {
+                                        "none"
+                                    },
+                                    &operation,
+                                )?
+                            };
+                            legacy.legacy_compat = true;
+                            legacy
+                        }
+                    };
+                let delivery = frozen.delivery();
+                if input.delivery_contract.is_some_and(|d| d != delivery)
+                    || read_only != frozen.read_only
+                {
+                    return Err(MatterError::Rejected("delivery_contract_frozen"));
+                }
+                frozen.delivery_contract = Some(delivery);
+                frozen.validate_delivery(handoff_commit.is_some())?;
                 let pack_bytes = preview["handoffPackBytes"].clone();
                 let activity = op.record(
                     tx,
@@ -283,9 +395,9 @@ impl MatterService {
                         "state":"requested", "targetRevision":expected.brief_revision,
                     }),
                 )?;
-                tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
+                tx.request_dispatch(id, &activity.activity_id, &json!({
                     "briefRevision":expected.brief_revision, "executionMode":execution_mode,
-                    "operationId":operation,
+                    "operationId":operation, "executionContract":frozen,
                     "runtimeHandoff":{
                         "sourceRuntimeInstanceId":pack.source_runtime_instance_id,
                         "sourceRuntimeKind":pack.source_runtime_kind,
@@ -313,14 +425,15 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: format!("Matter goal: {}\n\n{instruction}", pack.current_goal)
-                        .chars()
-                        .take(4000)
-                        .collect(),
+                    brief: spec_files::bounded_handoff_text(
+                        &format!("Matter goal: {}\n\n{instruction}", pack.current_goal),
+                        &spec_path,
+                        spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
+                    ),
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,
                     resource_tags: Vec::new(),
-                    required_capabilities: Vec::new(),
+                    required_capabilities: frozen.capability_ceiling.iter().cloned().collect(),
                     success_criteria: criteria,
                     priority: "normal".into(),
                     depends_on: Vec::new(),
@@ -338,6 +451,7 @@ impl MatterService {
                     worker_model_selection: Value::Null,
                 };
                 let binding = RunBinding {
+                    requested_contract: Some(frozen.clone()),
                     matter_id: id.to_owned(),
                     operation_id: operation.clone(),
                     brief_revision: expected.brief_revision.ok_or_else(invalid)?,
@@ -346,7 +460,13 @@ impl MatterService {
                     context_handoff: Some(pack),
                     handoff_commit,
                 };
-                prepared = Some((request, binding, intent.id, activity.activity_id.clone()));
+                prepared = Some((
+                    request,
+                    binding,
+                    require_independent_verifier,
+                    intent.id,
+                    activity.activity_id.clone(),
+                ));
                 bump(&mut doc, true);
                 tx.replace(id, expected, &doc)?;
                 Ok(receipt(&doc, &activity))
@@ -359,7 +479,8 @@ impl MatterService {
                 Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"))
             };
         }
-        let (request, binding, intent, activity) = prepared.ok_or_else(invalid)?;
+        let (request, binding, require_verifier, intent, activity) =
+            prepared.ok_or_else(invalid)?;
         let (brief_revision, mode) = (binding.brief_revision, binding.execution_mode);
         if !host.holds_lease(scope) {
             self.store.write(scope, |tx| -> Result<()> {
@@ -368,41 +489,21 @@ impl MatterService {
             })?;
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
-        let summary = match supervisor.spawn_matter_session(request, binding, true, None) {
-            Ok(summary) => summary,
-            Err(error) => {
-                self.store.write(scope, |tx| -> Result<()> {
-                    tx.set_intent_state(intent, "dispatched", "unknown")?;
-                    Ok(())
-                })?;
-                return Err(MatterError::Rejected(error.code));
-            }
-        };
+        let summary =
+            match supervisor.spawn_matter_session(request, binding, require_verifier, None) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    self.store.write(scope, |tx| -> Result<()> {
+                        tx.set_intent_state(intent, "dispatched", "unknown")?;
+                        Ok(())
+                    })?;
+                    return Err(MatterError::Rejected(error.code));
+                }
+            };
         let plan = supervisor
             .find_plan_by_session(scope, &summary.session_id)
             .ok_or(MatterStoreError::NotFound)?;
         let run = execution::run_fact(&plan, &summary, mode, brief_revision);
-        self.finish_dispatch(scope, &operation, id, intent, &activity, &run)
-    }
-
-    fn guard_handoff_thread(&self, id: &str) -> Result<()> {
-        if let Some(execution) = ConversationStore::new(&self.home)
-            .read_conversation_execution(id)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            && !execution.permits_new_run()
-        {
-            let unknown = execution.phase == ConversationExecutionPhase::RecoveryRequired
-                || execution.unknown_usage
-                || execution
-                    .pending_tools
-                    .iter()
-                    .any(|tool| tool.phase == ConversationDispatchPhase::OutcomeUnknown);
-            return Err(MatterError::Rejected(if unknown {
-                "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
-            } else {
-                "HANDOFF_BLOCKED_ACTIVE_RUN"
-            }));
-        }
-        Ok(())
+        self.finish_dispatch(scope, &operation, id, intent, &activity, (&plan, &run))
     }
 }

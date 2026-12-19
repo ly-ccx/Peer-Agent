@@ -268,16 +268,30 @@ impl SearchPath {
     }
 
     #[cfg(windows)]
-    fn resolve(mut self, discovery: &RuntimeDiscoverySpec) -> Result<ResolvedLaunch, &'static str> {
-        let mut missing_node = false;
+    fn resolve(self, discovery: &RuntimeDiscoverySpec) -> Result<ResolvedLaunch, &'static str> {
+        self.windows_launch(discovery).map_err(|kind| match kind {
+            std::io::ErrorKind::NotFound => "runtime_not_installed",
+            _ => "runtime_spawn_failed",
+        })
+    }
+
+    #[cfg(windows)]
+    fn windows_launch(
+        mut self,
+        discovery: &RuntimeDiscoverySpec,
+    ) -> Result<ResolvedLaunch, std::io::ErrorKind> {
+        use std::io::ErrorKind;
+        let mut failure = ErrorKind::NotFound;
         for (dir, name) in self
             .dirs
             .iter()
             .flat_map(|dir| discovery.binary_names.iter().map(move |name| (dir, name)))
         {
             let exe = format!("{name}.exe");
-            if let Some(program) = executable(&dir.join(exe)) {
-                return Ok(self.resolved(program));
+            match checked_executable(&dir.join(exe)) {
+                Ok(program) => return Ok(self.resolved(program)),
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => failure = error.kind(),
+                Err(_) => {}
             }
             let Some(entry) = &discovery.windows_npm_entry else {
                 continue;
@@ -302,13 +316,9 @@ impl SearchPath {
                 launch.script = Some(script);
                 return Ok(launch);
             }
-            missing_node = true;
+            failure = ErrorKind::Other;
         }
-        Err(if missing_node {
-            "runtime_spawn_failed"
-        } else {
-            "runtime_not_installed"
-        })
+        Err(failure)
     }
 }
 
@@ -318,8 +328,8 @@ fn executable(path: &Path) -> Option<PathBuf> {
 
 fn checked_executable(path: &Path) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
-    let canonical = path.canonicalize().map_err(|_| ErrorKind::NotFound)?;
-    let metadata = canonical.metadata().map_err(|_| ErrorKind::NotFound)?;
+    let canonical = path.canonicalize()?;
+    let metadata = canonical.metadata()?;
     if !metadata.is_file() {
         return Err(Error::from(ErrorKind::NotFound));
     }
@@ -514,6 +524,160 @@ fn check_discovery(discovery: &RuntimeDiscoverySpec) -> Result<(), &'static str>
     }
 }
 
+pub(crate) async fn resolve_toolchain_path(programs: &[&str]) -> OsString {
+    toolchain_path(ResolveContext::from_host(), programs).await
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn finder_toolchain(home: &Path, programs: &[&str]) -> OsString {
+    toolchain_path(
+        ResolveContext {
+            home: Some(home.to_owned()),
+            inherited_path: "/usr/bin:/bin:/usr/sbin:/sbin".into(),
+            shell: None,
+        },
+        programs,
+    )
+    .await
+}
+
+async fn toolchain_path(context: ResolveContext, programs: &[&str]) -> OsString {
+    let path = context.fast_path(EngineCli::Codex.discovery());
+    #[cfg(unix)]
+    let mut path = path;
+    #[cfg(unix)]
+    {
+        if let Some(home) = &context.home {
+            path.extend([".mise/shims", ".fnm/current/bin"].map(|dir| home.join(dir)));
+        }
+        path.extend([PathBuf::from("/usr/local/sbin")]);
+        let missing = |path: &SearchPath| {
+            !path.has_node()
+                || programs.iter().any(|name| {
+                    !path
+                        .dirs
+                        .iter()
+                        .any(|dir| executable(&dir.join(name)).is_some())
+                })
+        };
+        if missing(&path) {
+            path.extend(shell::cached_path(context.clone(), path.joined()).await);
+            if missing(&path)
+                && let Some(root) = context.nvm_root()
+            {
+                for (_, bin) in nvm_bins(&root) {
+                    if !path.has_node()
+                        || programs
+                            .iter()
+                            .any(|name| executable(&bin.join(name)).is_some())
+                    {
+                        path.extend([bin]);
+                    }
+                    if !missing(&path) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _ = programs;
+    path.joined()
+}
+
+/// Only known npm entry points may stand in for a Windows shim. Never pass
+/// a batch file or any text read from it to Command.
+#[cfg(windows)]
+pub(crate) fn resolve_program_in_path(
+    program: &str,
+    path: &std::ffi::OsStr,
+) -> Result<std::process::Command, std::io::ErrorKind> {
+    let mut search = SearchPath::default();
+    search.extend(env::split_paths(path));
+    let mut spec = EngineCli::Codex.discovery().clone();
+    spec.binary_names = vec![program.strip_suffix(".exe").unwrap_or(program).to_owned()];
+    spec.windows_npm_entry = match program {
+        "npm" => Some("node_modules/npm/bin/npm-cli.js".into()),
+        "npx" => Some("node_modules/npm/bin/npx-cli.js".into()),
+        "pnpm" => Some("node_modules/pnpm/bin/pnpm.cjs".into()),
+        _ => None,
+    };
+    let launch = search.windows_launch(&spec)?;
+    let mut command = std::process::Command::new(launch.program);
+    if let Some(script) = launch.script {
+        command.arg(script);
+    }
+    Ok(command)
+}
+
+#[cfg(unix)]
+pub(crate) fn resolve_program_in_path(
+    program: &str,
+    path: &OsStr,
+) -> Result<std::process::Command, std::io::ErrorKind> {
+    use std::io::ErrorKind;
+    let mut failure = ErrorKind::NotFound;
+    for dir in env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        let candidate = dir.join(program);
+        match checked_executable(&candidate) {
+            // Preserve the invoked symlink name for multicall binaries such as rustup.
+            Ok(_) => return Ok(std::process::Command::new(candidate)),
+            Err(error) if error.kind() != ErrorKind::NotFound => failure = error.kind(),
+            _ => {}
+        }
+    }
+    Err(failure)
+}
+
+/// Locate npm, node, or uv using the same PATH, version-manager, and Homebrew dirs as CLI discovery.
+pub(crate) fn locate_host_tool(name: &str) -> Option<PathBuf> {
+    let base = EngineCli::Codex.discovery();
+    let spec = RuntimeDiscoverySpec {
+        binary_names: vec![name.to_owned()],
+        static_dirs_unix: base.static_dirs_unix.clone(),
+        static_dirs_win: base.static_dirs_win.clone(),
+        version_args: Vec::new(),
+        default_acp_args: Vec::new(),
+        binary_acp_args: std::collections::BTreeMap::new(),
+        version_regex: None,
+        min_version: None,
+        install_hint: None,
+        login_hint: None,
+        windows_npm_entry: None,
+    };
+    let context = ResolveContext::from_host();
+    let path = context.fast_path(&spec);
+    #[cfg(unix)]
+    {
+        let mut path = path;
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        path.extend(shell::observed_path(&context));
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        context.add_nvm_fallback(&spec, &mut path, true);
+        path.locate(&spec).ok()
+    }
+    #[cfg(windows)]
+    {
+        for dir in &path.dirs {
+            for candidate in [
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                name.to_owned(),
+            ] {
+                let file = dir.join(&candidate);
+                if file.is_file() {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub(super) fn refresh_shell_path() {
     #[cfg(unix)]
     shell::refresh();
@@ -666,6 +830,23 @@ mod unix_tests {
     }
 
     #[tokio::test]
+    async fn inherited_toolchain_precedes_discovered_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path());
+        let bin = root.path().join("explicit");
+        ctx.inherited_path = bin.clone().into_os_string();
+        write(root.path().join(".local/bin/node"), "fixture", 0o755);
+        let node = write(bin.join("node"), "fixture", 0o755);
+        let path = toolchain_path(ctx, &["node"]).await;
+        assert_eq!(
+            resolve_program_in_path("node", &path)
+                .unwrap()
+                .get_program(),
+            node.as_os_str()
+        );
+    }
+
+    #[tokio::test]
     async fn finder_path_skips_non_executables_directories_and_broken_links() {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().canonicalize().unwrap();
@@ -747,6 +928,8 @@ case "$1:${2-}" in
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
     read -r ready
+    read -r models
+    printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
     ;;
   app-server:generate-json-schema)
     /bin/mkdir "$4/v2"
@@ -921,6 +1104,50 @@ printf 'ignored banner\n__PEER_PATH_BEGIN__\n%s/project-bin:.\n__PEER_PATH_END__
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn pi_adapter_ignores_the_vendor_binary_and_keeps_node_on_the_launch_path() {
+        static DISCOVERY: std::sync::LazyLock<
+            peer_protocol::runtime_manifest::RuntimeDiscoverySpec,
+        > = std::sync::LazyLock::new(|| {
+            let mut discovery = crate::manifest::ManifestCatalog::get("pi")
+                .unwrap()
+                .discovery
+                .clone();
+            discovery.static_dirs_unix = vec!["~/.local/bin".into()];
+            discovery
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let shell = write(
+            home.join("bash"),
+            "#!/bin/sh\nprintf '\\n__PEER_PATH_BEGIN__\\n%s\\n__PEER_PATH_END__\\n' \"$PATH\"\n",
+            0o700,
+        );
+        let isolated = ResolveContext {
+            shell: Some(shell),
+            ..context(&home)
+        };
+        write(home.join(".local/bin/pi"), "#!/bin/sh\nexit 0\n", 0o700);
+        assert_eq!(
+            resolve_in_spec(&DISCOVERY, isolated.clone(), None)
+                .await
+                .unwrap_err(),
+            "runtime_not_installed"
+        );
+        let bin = home.join(".local/bin");
+        write(bin.join("node"), "#!/bin/sh\nexit 0\n", 0o700);
+        let program = write(bin.join("pi-acp"), "#!/usr/bin/env node\nexit 0\n", 0o700);
+        let launch = resolve_in_spec(&DISCOVERY, isolated, None).await.unwrap();
+        assert_eq!(launch.program, program);
+        let dirs: Vec<_> = env::split_paths(&launch.effective_path).collect();
+        assert!(
+            dirs.iter()
+                .any(|dir| executable(&dir.join("node")).is_some()),
+            "{}",
+            launch.effective_path.to_string_lossy()
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -962,6 +1189,20 @@ mod windows_tests {
         let mut path = SearchPath::default();
         path.extend(dirs.clone());
         fs::write(node.join("node.exe"), "").unwrap();
+        let pnpm = npm.join("node_modules/pnpm/bin/pnpm.cjs");
+        fs::create_dir_all(pnpm.parent().unwrap()).unwrap();
+        fs::write(npm.join("pnpm.cmd"), "must never execute").unwrap();
+        assert!(resolve_program_in_path("pnpm", &path.joined()).is_err());
+        fs::write(&pnpm, "").unwrap();
+        let command = resolve_program_in_path("pnpm", &path.joined()).unwrap();
+        assert_eq!(
+            command.get_program(),
+            node.join("node.exe").canonicalize().unwrap().as_os_str()
+        );
+        assert_eq!(
+            command.get_args().next(),
+            Some(pnpm.canonicalize().unwrap().as_os_str())
+        );
         let launch = path.resolve(EngineCli::Codex.discovery()).unwrap();
         assert_eq!(
             launch.program,

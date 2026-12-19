@@ -417,6 +417,11 @@ mod tests {
             .status().unwrap();
         assert!(status.success());
         let store = BotBusStore::open(home.path()).unwrap();
+        let events = store
+            .list_bot_window_events("recipient", 100, 101, 1)
+            .unwrap();
+        assert_eq!(events[0].subject, "Recover this broadcast");
+        assert_eq!(events[0].mail_kind, "broadcast");
         store
             .transaction(|tx| {
                 assert!(tx.recover_deliveries(800, true)?.is_empty());

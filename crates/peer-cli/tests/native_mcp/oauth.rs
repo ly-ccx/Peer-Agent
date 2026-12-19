@@ -242,7 +242,7 @@ fn command(f: &Fixture, action: &str) -> Command {
         .env("PATH", "/nonexistent")
         .env(
             "PEER_CREDENTIAL_HELPER_PATH",
-            env!("CARGO_BIN_EXE_mcp-helper-test-fixture"),
+            staged_helper_fixture(f.root.path()),
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

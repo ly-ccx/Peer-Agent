@@ -198,6 +198,11 @@ pub(super) fn list(path: &Path, workspace: &Path, run: &RunGuard) -> Result<Valu
     let mut entries = Vec::new();
     visit_entries(path, run, |name, kind| {
         let target = path.join(&name);
+        if crate::harness::permissions::protected_runtime_path(
+            target.strip_prefix(workspace).unwrap_or(&target),
+        ) {
+            return Ok(());
+        }
         budget.path(&target)?;
         let name = name
             .into_string()
@@ -219,6 +224,7 @@ pub(super) fn skip_directory(name: &std::ffi::OsStr) -> bool {
         "node_modules",
         "target",
         "dist",
+        "dist-electron",
         "out",
         "build",
         ".next",
@@ -257,7 +263,15 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
             {
                 return Ok(());
             }
-            let path = dir.join(&name);
+            let entry = dir.join(&name);
+            if crate::harness::permissions::protected_runtime_path(
+                entry.strip_prefix(path).unwrap_or(&entry),
+            ) || (name.eq_ignore_ascii_case("hosts.yml")
+                && crate::harness::permissions::protected_runtime_path(&entry))
+            {
+                return Ok(());
+            }
+            let path = entry;
             budget.path(&path)?;
             if path.to_str().is_none() {
                 return Err(HostError("file_path_encoding"));
@@ -278,12 +292,22 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
     });
     Ok(files)
 }
+mod project;
+
 pub(super) fn search(
     path: &Path,
     workspace: &Path,
     args: &Value,
     run: &RunGuard,
 ) -> Result<Value, HostError> {
+    if run.port.project_search {
+        let (files, truncated) = project::collect(path, run)?;
+        let mut result = search_with_files(path, workspace, args, run, true, || Ok(&files))?;
+        result["filesScanned"] = json!(files.len());
+        result["fileCollectionLimit"] = json!(ITEMS);
+        result["filesTruncated"] = json!(truncated);
+        return Ok(result);
+    }
     search_with_files(path, workspace, args, run, false, || {
         files(path, run, false)
     })
@@ -319,7 +343,7 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
     #[cfg(unix)]
     let mut parent_handle = None;
     let files = files()?;
-    for file in files.as_ref() {
+    'scan: for file in files.as_ref() {
         let _rechecked = checks.before_item()?;
         if matches.len() >= maximum {
             break;
@@ -360,7 +384,25 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
             } else {
                 std::borrow::Cow::Owned(locale.lower(line))
             };
-            if haystack.contains(&needle) {
+            if haystack.contains(&needle) && !crate::manifest::contains_high_confidence_secret(line)
+            {
+                if run.port.project_search {
+                    let mut end = 8192.min(line.len());
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let text = &line[..end];
+                    let row = json!({"path":display(workspace,file),"line":index+1,"text":text});
+                    bytes += row.to_string().len() + 1;
+                    if bytes > RESULT_BYTES - 16 * 1024 {
+                        break 'scan;
+                    }
+                    matches.push(row);
+                    if matches.len() >= maximum {
+                        break;
+                    }
+                    continue;
+                }
                 bytes = bytes
                     .saturating_add(line.len())
                     .saturating_add(file.as_os_str().len());

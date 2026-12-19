@@ -16,7 +16,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   const dialog = page.getByRole('dialog', { name: '设置', exact: true });
   await settings.click();
   await dialog.waitFor();
-  const sections = ['通用', '外观', '个性化', '快捷键', '执行引擎', '模型提供商', '模型分工', '使用统计', '授权与权限', '远程访问', '更新与关于', '已归档与历史'];
+  const sections = ['通用', '外观', '个性化', '快捷键', '执行引擎', '模型提供商', '引擎与模型分工', '使用统计', '授权与权限', '远程访问', '更新与关于'];
   const nav = dialog.getByRole('navigation', { name: '设置导航' });
   assert.deepEqual(await nav.getByRole('heading').allTextContents(), ['个人', 'AI', '安全与连接', '应用']);
   assert.deepEqual(await nav.getByRole('button').allTextContents(), sections);
@@ -72,7 +72,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
     report, captureDirectory, highEffort: model.reasoningEffortLevels.at(-1), scope: 'composer' });
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.bot-brain-tab').isVisible(), true);
-  await page.locator('.model-selection-popover').waitFor({ state: 'detached' });
+  await page.locator('.model-selection-popover[data-surface-state="open"]').waitFor({ state: 'detached' });
   await page.screenshot({ path: path.join(captureDirectory, 'surface-drawer-effort-wide.png') });
   await page.locator(BOT_DETAIL_CLOSE).click();
   await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);

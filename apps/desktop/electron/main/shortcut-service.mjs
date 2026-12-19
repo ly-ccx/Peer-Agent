@@ -45,7 +45,14 @@ export function createShortcutService({ settingsStore, isMac = process.platform 
 
   function commit(shortcuts) {
     const saved = settingsStore.merge({ shortcuts });
-    return { success: true, error: null, snapshot: status(saved.shortcuts) };
+    if (saved && typeof saved.then === 'function') {
+      return saved.then((resolved) => ({
+        success: true,
+        error: null,
+        snapshot: status(resolved?.shortcuts ?? shortcuts),
+      }));
+    }
+    return { success: true, error: null, snapshot: status(saved?.shortcuts ?? shortcuts) };
   }
 
   function failure(error, snapshot = status()) {

@@ -66,6 +66,7 @@ export function ResourceTabStrip({
     const viewport = root.current?.querySelector<HTMLElement>('.resource-tabs');
     if (!viewport) return;
     const reveal = () => {
+      if (viewport.clientWidth <= 0) return;
       const selected = document.getElementById(resourceTabIds(idPrefix, activeId).tab);
       if (!selected || !viewport.contains(selected)) return;
       const bounds = viewport.getBoundingClientRect(), item = selected.getBoundingClientRect();

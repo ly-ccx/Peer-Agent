@@ -60,7 +60,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "vault.rules.revoke" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.revoke", params)
         }),
-        "presence.snapshot" => (Interactive, crate::project_host::presence::snapshot),
+        "presence.snapshot" => (Background, crate::project_host::presence::snapshot),
         "presence.markRead" => (Write, crate::project_host::presence::mark_read),
         "page.list" => (Background, |ctx, params| pages::handle(ctx, "list", params)),
         "page.get" => (Interactive, |ctx, params| pages::handle(ctx, "get", params)),
@@ -72,22 +72,41 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "page.archive" => (Write, |ctx, params| pages::handle(ctx, "archive", params)),
         "page.pin" => (Write, |ctx, params| pages::handle(ctx, "pin", params)),
         "project.bot.get" => (Interactive, project_bot_read::handle_bot_get),
+        "project.bot.readQuietItemDetail" => (
+            Interactive,
+            project_bot_read::handle_bot_read_quiet_item_detail,
+        ),
         "project.bot.listSessions" => (Interactive, project_bot_read::handle_bot_list_sessions),
         "project.bot.listObligationGrants" => (
             Interactive,
             project_bot_read::handle_bot_list_obligation_grants,
         ),
+        "project.bot.resolveLegacyDeepLink" => (Interactive, |ctx, p| {
+            crate::vnext_projection::live::history(ctx, p, false)
+        }),
+        "project.bot.readArchivedMatter" => (Interactive, |ctx, p| {
+            crate::vnext_projection::live::history(ctx, p, true)
+        }),
+        "project.bot.retryAttempt" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "retry_attempt")
+        }),
+        "project.bot.reopenFinalization" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "retry_finalization")
+        }),
+        "project.bot.answerDecisionGate" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "decision_gate")
+        }),
+        "project.bot.reconcileEffectUnknown" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "reconcile")
+        }),
+        "project.bot.readProjectionV1" => (Interactive, crate::vnext_projection::live::read),
         "project.bot.readConversation" => {
-            let latest = params["view"] == "interactions"
-                && [
-                    "before",
-                    "processFor",
-                    "fragmentFor",
-                    "matterId",
-                    "conversationId",
-                ]
-                .into_iter()
-                .all(|field| params[field].is_null());
+            let interactive_view =
+                matches!(params["view"].as_str(), Some("interactions" | "cards"));
+            let latest = interactive_view
+                && ["before", "processFor", "fragmentFor", "matterId"]
+                    .into_iter()
+                    .all(|field| params[field].is_null());
             (
                 if latest { Interactive } else { Background },
                 project_bot_read::handle_bot_read_conversation,
@@ -102,7 +121,93 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
         "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
         "project.bot.listHistory" => (Background, project_bot::handle_bot_list_history),
-        "project.bot.search" => (Background, project_bot::handle_bot_search),
+        "project.matter.spec_write" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.spec_write", p)
+        }),
+        "project.worktree.handoff_resolve" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.handoff_resolve", p)
+        }),
+        "bus.host_lease_request" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_request", p)
+        }),
+        "bus.host_lease_release" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_release", p)
+        }),
+        "bus.host_lease_status" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_status", p)
+        }),
+        "bus.broadcast" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.broadcast", p)
+        }),
+        "project.matter.ask_gate" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.ask_gate", p)
+        }),
+        "project.matter.answer_gate" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.answer_gate", p)
+        }),
+        "project.worker.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.list", p)
+        }),
+        "project.worker.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.get", p)
+        }),
+        "project.worker.read" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.read", p)
+        }),
+        "project.worker.start" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.start", p)
+        }),
+        "project.worker.stop" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.stop", p)
+        }),
+        "project.worker.abandon" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.abandon", p)
+        }),
+        "project.worktree.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.list", p)
+        }),
+        "project.worktree.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.get", p)
+        }),
+        "project.worktree.ps" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ps", p)
+        }),
+        "project.worktree.ports" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ports", p)
+        }),
+        "project.worktree.ref_add" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ref_add", p)
+        }),
+        "project.worktree.ref_rm" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ref_rm", p)
+        }),
+        "project.worktree.cleanup_preview" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.cleanup_preview", p)
+        }),
+        "project.worktree.cleanup_run" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.cleanup_run", p)
+        }),
+        "project.wait.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.list", p)
+        }),
+        "project.wait.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.get", p)
+        }),
+        "project.wait.create" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.create", p)
+        }),
+        "project.wait.cancel" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.cancel", p)
+        }),
+        "bus.send" => (Write, |ctx, p| crate::control::handle(ctx, "bus.send", p)),
+        "bus.list_bots" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.list_bots", p)
+        }),
+        "bus.inbox" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.inbox", p)
+        }),
+        "bus.reply" => (Write, |ctx, p| crate::control::handle(ctx, "bus.reply", p)),
+        "project.bot.search" => (Background, crate::control::search::handle),
         "project.bot.diagnostics" => (Background, project_bot_ops::handle_bot_diagnostics),
         "project.bot.readEvidence" => (Background, project_bot_ops::handle_bot_read_evidence),
         "project.session.coordination_log" => {
@@ -137,11 +242,30 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.memory.policy" => (Background, project::handle_memory_policy),
         "project.memory.governanceStatus" => (Background, project::handle_memory_governance_status),
         "project.memory.list" => (Background, project::handle_memory_list),
+        "project.memory.export" => (Background, project::handle_memory_export),
+        "project.inline_canvas.read" => (
+            Interactive,
+            crate::project_attachments_rpc::handle_inline_canvas_read,
+        ),
+        "project.bot.read_input_image" => (
+            Interactive,
+            crate::project_attachments_rpc::handle_read_input_image,
+        ),
+        "attachments.ingest_path" => (
+            Write,
+            crate::project_attachments_rpc::handle_attachments_ingest_path,
+        ),
         "project.matter.list" => (Background, |ctx, params| {
             project_matter::handle(ctx, "list", params)
         }),
         "project.matter.get" => (Background, |ctx, params| {
             project_matter::handle(ctx, "get", params)
+        }),
+        "project.matter.read_artifact" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "read_artifact", params)
+        }),
+        "project.matter.events" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "events", params)
         }),
         "project.matter.resolve_deliverable" => (Background, |ctx, params| {
             project_matter::handle(ctx, "resolve_deliverable", params)
@@ -149,6 +273,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
+        "project.conversation.setRuntime" => {
+            (Write, project_bot_live::handle_set_conversation_runtime)
+        }
         "project.conversation.handoff.preview" => (
             Interactive,
             project_bot_live::handle_conversation_handoff_preview,
@@ -158,6 +285,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }
         "project.bot.newConversation" => (Write, project_bot_live::handle_new_conversation),
         "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
+        "project.bot.actHandoffCard" => (Write, project_bot_live::handle_handoff_card),
         "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
         "project.bot.continueHistory" => (Write, project_bot_ops::handle_bot_continue_history),
         "project.bot.writeInputDraft" => (Write, project_bot_ops::handle_bot_write_input_draft),
@@ -187,6 +315,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.comment" => (Write, |ctx, params| {
             project_matter::handle(ctx, "comment", params)
         }),
+        "project.matter.request_revision" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "request_revision", params)
+        }),
         "project.matter.answer_decision" => (Write, |ctx, params| {
             project_matter::handle(ctx, "answer_decision", params)
         }),
@@ -205,11 +336,20 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.close_preview" => (Write, |ctx, params| {
             project_matter::handle(ctx, "close_preview", params)
         }),
+        "project.matter.read_isolated_output" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "read_isolated_output", params)
+        }),
+        "project.matter.upgrade_request" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "upgrade_request", params)
+        }),
         "project.matter.handoff_runtime_preview" => (Write, |ctx, params| {
             project_matter::handle(ctx, "handoff_runtime_preview", params)
         }),
         "project.matter.close" => (Write, |ctx, params| {
             project_matter::handle(ctx, "close", params)
+        }),
+        "project.matter.retry_finalization" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "retry_finalization", params)
         }),
         "project.matter.force_close" => (Write, |ctx, params| {
             project_matter::handle(ctx, "force_close", params)
@@ -240,17 +380,19 @@ pub(crate) struct ProjectIo {
     queued: [Arc<Semaphore>; 3],
     write_keys: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     reads: Mutex<HashMap<ReadKey, Flight>>,
+    presence_flights: Mutex<HashMap<String, Flight>>,
 }
 
 impl Default for ProjectIo {
     fn default() -> Self {
         Self {
-            interactive: Arc::new(Semaphore::new(3)),
-            background: Arc::new(Semaphore::new(2)),
-            writes: Arc::new(Semaphore::new(2)),
+            interactive: Arc::new(Semaphore::new(8)),
+            background: Arc::new(Semaphore::new(6)),
+            writes: Arc::new(Semaphore::new(4)),
             queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
             write_keys: Mutex::default(),
             reads: Mutex::default(),
+            presence_flights: Mutex::default(),
         }
     }
 }
@@ -319,6 +461,57 @@ impl ProjectIo {
         })
     }
 
+    fn presence_flight(&self, key: &str) -> PresenceAdmission<'_> {
+        let mut flights = self
+            .presence_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = flights.get(key) {
+            return PresenceAdmission::Follow(active.subscribe());
+        }
+        let (send, _) = watch::channel(None);
+        flights.insert(key.to_owned(), send.clone());
+        PresenceAdmission::Lead(PresenceFlightGuard {
+            pool: self,
+            key: key.to_owned(),
+            send,
+        })
+    }
+
+    async fn run_coalesced_presence(
+        self: &Arc<Self>,
+        context: Arc<ServerContext>,
+        lane: Lane,
+        params: Value,
+        handle: Handler,
+    ) -> Reply {
+        let key = params.to_string();
+        loop {
+            match self.presence_flight(&key) {
+                PresenceAdmission::Follow(mut receive) => {
+                    if receive.borrow().is_none() {
+                        let _ = receive.changed().await;
+                    }
+                    if let Some(answer) = receive.borrow().clone() {
+                        return answer.as_ref().clone();
+                    }
+                }
+                PresenceAdmission::Lead(guard) => {
+                    let _admission = self.admit(lane)?;
+                    let permit = self.permit(lane).await?;
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        handle(&context, params)
+                    })
+                    .await
+                    .map_err(|e| RpcError::internal_error(e.to_string()))?;
+                    guard.send.send_replace(Some(Arc::new(result.clone())));
+                    return result;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run(
         self: &Arc<Self>,
         context: Arc<ServerContext>,
@@ -327,6 +520,11 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
+        if method.as_ref() == "presence.snapshot" {
+            return self
+                .run_coalesced_presence(context, lane, params, handle)
+                .await;
+        }
         let admission = Arc::new(self.admit(lane)?);
         let worker_admission = Arc::clone(&admission);
         let write = if matches!(lane, Lane::Write) {
@@ -398,6 +596,27 @@ impl Drop for FlightGuard<'_> {
     }
 }
 
+enum PresenceAdmission<'a> {
+    Lead(PresenceFlightGuard<'a>),
+    Follow(watch::Receiver<Option<Arc<Reply>>>),
+}
+
+struct PresenceFlightGuard<'a> {
+    pool: &'a ProjectIo,
+    key: String,
+    send: Flight,
+}
+
+impl Drop for PresenceFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .presence_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     if !matches!(
         method.as_ref(),
@@ -413,6 +632,10 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     let profile = BotProfileStore::new(home)
         .read(workspace)
         .filter(|p| p.is_active())?;
+    // The physical conversation mtimes cannot validate a logical timeline snapshot.
+    if profile.registration_id.is_some() && method.as_ref() == "project.bot.readConversation" {
+        return None;
+    }
     let cid = profile.agent_conversation_id.as_deref()?;
     if params["conversationId"]
         .as_str()
@@ -537,5 +760,83 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn presence_snapshot_runs_in_background_coalesces_bursts_and_never_starves_interactive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (lane, _) = operation("presence.snapshot", &json!({})).expect("presence.snapshot");
+        assert!(matches!(lane, Lane::Background));
+        let (conv_lane, _) = operation(
+            "project.bot.readConversation",
+            &json!({"workspaceId": "ws-1", "conversationId": "conv-1", "view": "interactions"}),
+        )
+        .expect("readConversation interactive");
+        assert!(matches!(conv_lane, Lane::Interactive));
+        let (older_lane, _) = operation(
+            "project.bot.readConversation",
+            &json!({"workspaceId": "ws-1", "conversationId": "conv-1", "view": "interactions", "before": "msg-1"}),
+        )
+        .expect("readConversation pagination");
+        assert!(matches!(older_lane, Lane::Background));
+
+        let io = Arc::new(ProjectIo::default());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = watch::channel(false);
+
+        let leader_io = Arc::clone(&io);
+        let leader_exec = Arc::clone(&executed);
+        let leader = tokio::spawn(async move {
+            let PresenceAdmission::Lead(guard) = leader_io.presence_flight("{}") else {
+                panic!("first caller must lead");
+            };
+            let _admission = leader_io.admit(Lane::Background).unwrap();
+            let _permit = leader_io.permit(Lane::Background).await.unwrap();
+            leader_exec.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.send(());
+            let mut rx = release_rx;
+            while !*rx.borrow() {
+                rx.changed().await.unwrap();
+            }
+            let reply: Reply = Ok(json!({"ok": true, "snapshots": []}));
+            guard.send.send_replace(Some(Arc::new(reply.clone())));
+            reply
+        });
+
+        started_rx.await.unwrap();
+
+        // 64 concurrent followers exceed the 32-slot queue limit yet must join the
+        // single in-flight leader without consuming any queue slots or returning busy.
+        let mut followers = Vec::new();
+        for _ in 0..64 {
+            let follower_io = Arc::clone(&io);
+            followers.push(tokio::spawn(async move {
+                let PresenceAdmission::Follow(mut rx) = follower_io.presence_flight("{}") else {
+                    panic!("concurrent callers must coalesce onto active presence flight");
+                };
+                if rx.borrow().is_none() {
+                    let _ = rx.changed().await;
+                }
+                rx.borrow().clone().expect("leader reply").as_ref().clone()
+            }));
+        }
+
+        // Interactive foreground reads remain completely uncontested during the burst.
+        assert!(io.admit(Lane::Interactive).is_ok());
+        assert!(
+            timeout(Duration::from_millis(50), io.permit(Lane::Interactive))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        release_tx.send_replace(true);
+        assert!(leader.await.unwrap().is_ok());
+        for task in followers {
+            let reply = task.await.unwrap().unwrap();
+            assert_eq!(reply["ok"], true);
+        }
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
     }
 }

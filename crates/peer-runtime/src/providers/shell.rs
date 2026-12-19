@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness::cli_resolve::{resolve_program_in_path, resolve_toolchain_path};
 use crate::input_diagnostic::{
     InputDiagnostic,
     shell::{
@@ -30,6 +31,7 @@ mod scoped;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
 pub(super) struct ShellProvider {
+    diagnostics_only: bool,
     background: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     foreground: Option<foreground::ForegroundShell>,
@@ -37,7 +39,8 @@ pub(super) struct ShellProvider {
 impl ShellProvider {
     pub(super) fn new(mode: ShellHostMode) -> Self {
         Self {
-            background: matches!(mode, ShellHostMode::Conversation | ShellHostMode::Work),
+            diagnostics_only: matches!(mode, ShellHostMode::ReadOnlyConversation),
+            background: !matches!(mode, ShellHostMode::OneShot),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             foreground: (!matches!(mode, ShellHostMode::OneShot))
                 .then(foreground::ForegroundShell::new),
@@ -60,7 +63,9 @@ struct ShellEffect {
 }
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
-        let description = if self.background {
+        let description = if self.diagnostics_only {
+            "Run local read-only diagnostics, including git status/log/diff, file searches, and sqlite3 -readonly SELECT. Use literal arguments and simple read-only pipelines. Writes and redirections are denied."
+        } else if self.background {
             "Run a bounded foreground or background shell command with governed approval. Use shell_stop with the returned task ID to stop a background command."
         } else {
             "Run a bounded foreground shell command in the active workspace with governed approval."
@@ -137,7 +142,15 @@ impl CapabilityProvider for ShellProvider {
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
         let risk = shell_risk::classify(&command).map_err(HostError)?;
-        if scoped.as_ref().is_some_and(|spec| spec.echo().is_none()) {
+        let command = if self.diagnostics_only && shell_risk::diagnostic(&command) {
+            shell_risk::diagnostic_script(&command)
+        } else {
+            command
+        };
+        if scoped
+            .as_ref()
+            .is_some_and(|spec| spec.echo().is_none() && !spec.governed())
+        {
             return Err(crate::sandbox_runtime::SHELL_UNAVAILABLE.into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -170,6 +183,11 @@ impl CapabilityProvider for ShellProvider {
                 HostError("invalid_cwd").into()
             }
         };
+        if crate::harness::permissions::protected_runtime_path(
+            cwd.strip_prefix(workspace).unwrap_or(&cwd),
+        ) {
+            return Err(HostError("protected_tool_target_denied").into());
+        }
         if !cwd.is_dir() {
             return Err(invalid_cwd());
         }
@@ -249,6 +267,7 @@ impl PreparedEffect for ShellEffect {
             .port
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
+        let timeout = self.timeout;
         if let Some(scoped) = self.scoped.take() {
             return Ok(Box::pin(async move {
                 if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {
@@ -257,20 +276,39 @@ impl PreparedEffect for ShellEffect {
                 if cancel.is_cancelled() {
                     return EffectOutcome::not_dispatched("CANCELLED");
                 }
-                let Some(stdout) = scoped.echo() else {
+                if let Some(stdout) = scoped.echo() {
+                    return EffectOutcome {
+                        status: "success",
+                        output: json!({"stdout":stdout,"stderr":"","exitCode":0,"timedOut":false,"cancelled":false}),
+                        error: None,
+                        artifacts: vec![],
+                        ended: true,
+                        materialization: None,
+                        input_diagnostic: None,
+                        not_dispatched: false,
+                    };
+                }
+                if !scoped.governed() {
                     return EffectOutcome::not_dispatched(
                         crate::sandbox_runtime::SANDBOX_UNAVAILABLE,
                     );
-                };
-                EffectOutcome {
-                    status: "success",
-                    output: json!({"stdout":stdout,"stderr":"","exitCode":0,"timedOut":false,"cancelled":false}),
-                    error: None,
-                    artifacts: vec![],
-                    ended: true,
-                    materialization: None,
-                    input_diagnostic: None,
-                    not_dispatched: false,
+                }
+                let path = resolve_toolchain_path(&scoped.programs()).await;
+                if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+                if cancel.is_cancelled() {
+                    return EffectOutcome::not_dispatched("CANCELLED");
+                }
+                let ran = tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || scoped.run_with_path(&path)),
+                )
+                .await;
+                match ran {
+                    Ok(Ok(result)) => scoped::outcome(result),
+                    Ok(Err(_)) => EffectOutcome::failed("execution_outcome_unknown"),
+                    Err(_) => EffectOutcome::failed("shell_timeout"),
                 }
             }));
         }
@@ -289,7 +327,6 @@ impl PreparedEffect for ShellEffect {
 }
 #[cfg(windows)]
 pub(crate) fn windows_shell_command(script: &str) -> tokio::process::Command {
-    use std::os::windows::process::CommandExt;
     static SHELL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let binary = SHELL.get_or_init(|| {
         if let Some(paths) = std::env::var_os("PATH") {
@@ -340,6 +377,10 @@ impl ShellEffect {
     ) -> Result<tokio::process::Child, HostError> {
         port.check().await?;
         let mut command = platform_shell(&self.command);
+        command.env(
+            "PATH",
+            resolve_toolchain_path(&["pnpm", "rg", "cargo"]).await,
+        );
         #[cfg(unix)]
         command.process_group(0);
         command
@@ -466,6 +507,7 @@ impl ShellEffect {
         } else {
             true
         };
+        let streams = tokio::join!(out.finish(), err.finish());
         let mut outcome = match result {
             Ok(exit) if ended => EffectOutcome {
                 status: if exit.success() { "success" } else { "failed" },
@@ -510,7 +552,6 @@ impl ShellEffect {
         metadata["output"] = outcome.output.clone();
         metadata["managedProcessEnded"] = json!(ended);
         metadata["truncated"] = json!(out.artifact_truncated || err.artifact_truncated);
-        let streams = tokio::join!(out.finish(), err.finish());
         if streams.0.is_err()
             || streams.1.is_err()
             || artifacts.finish(&metadata).is_err()
@@ -614,8 +655,10 @@ const ARTIFACT_BYTES: usize = 2_000_000;
 
 struct CapturedStream {
     file: tokio::fs::File,
-    preview: Vec<u8>,
-    stored: usize,
+    // Credentials (including multiline keys) can straddle arbitrary pipe reads.
+    // Hold only the bounded artifact in memory until its writer reaches EOF.
+    bytes: Vec<u8>,
+    sealed: bool,
     artifact_truncated: bool,
 }
 
@@ -623,8 +666,8 @@ impl CapturedStream {
     fn new(file: std::fs::File) -> Self {
         Self {
             file: tokio::fs::File::from_std(file),
-            preview: Vec::new(),
-            stored: 0,
+            bytes: Vec::new(),
+            sealed: false,
             artifact_truncated: false,
         }
     }
@@ -639,36 +682,48 @@ impl CapturedStream {
             if count == 0 {
                 return Ok(());
             }
-            self.append(&chunk[..count]).await?;
+            self.append(&chunk[..count]);
         }
     }
 
-    async fn append(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-        let preview = bytes
+    fn append(&mut self, bytes: &[u8]) {
+        let stored = bytes
             .len()
-            .min(PREVIEW_BYTES.saturating_sub(self.preview.len()));
-        self.preview.extend_from_slice(&bytes[..preview]);
-        let stored = bytes.len().min(ARTIFACT_BYTES.saturating_sub(self.stored));
-        if stored != 0 {
-            self.file
-                .write_all(&bytes[..stored])
-                .await
-                .map_err(|_| "shell_artifact_unavailable")?;
-            self.stored += stored;
-        }
+            .min(ARTIFACT_BYTES.saturating_sub(self.bytes.len()));
+        self.bytes.extend_from_slice(&bytes[..stored]);
         self.artifact_truncated |= stored < bytes.len();
-        Ok(())
+    }
+
+    fn redacted(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.sealed {
+            return std::borrow::Cow::Borrowed(&self.bytes);
+        }
+        let raw = String::from_utf8_lossy(&self.bytes);
+        let safe = peer_store::memory_markdown::redact_credential_text(&raw);
+        if safe == raw {
+            std::borrow::Cow::Borrowed(&self.bytes)
+        } else {
+            std::borrow::Cow::Owned(safe.into_bytes())
+        }
     }
 
     fn preview(&self) -> String {
-        String::from_utf8_lossy(&self.preview).into_owned()
+        let safe = self.redacted();
+        String::from_utf8_lossy(&safe[..safe.len().min(PREVIEW_BYTES)]).into_owned()
     }
 
     fn preview_truncated(&self) -> bool {
-        self.stored > self.preview.len() || self.artifact_truncated
+        self.bytes.len() > PREVIEW_BYTES || self.artifact_truncated
     }
 
     async fn finish(&mut self) -> std::io::Result<()> {
+        if let std::borrow::Cow::Owned(safe) = self.redacted() {
+            self.bytes = safe;
+        }
+        self.artifact_truncated |= self.bytes.len() > ARTIFACT_BYTES;
+        self.bytes.truncate(ARTIFACT_BYTES);
+        self.sealed = true;
+        self.file.write_all(&self.bytes).await?;
         if self.artifact_truncated {
             self.file.write_all(b"\n...[artifact truncated]\n").await?;
         }
@@ -752,6 +807,24 @@ pub(crate) fn restore_background_start_fields(
 mod tests {
     use super::*;
     use crate::effect_admission::AdmissionRequest;
+
+    #[tokio::test]
+    async fn stream_redacts_across_reads_and_before_preview_clipping() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut stream = CapturedStream::new(file.reopen().unwrap());
+        stream.append(&vec![b' '; PREVIEW_BYTES - 8]);
+        stream.append(b"AKIA0123");
+        stream.append(b"456789ABCDEF sk-test1234 Bear");
+        stream.append(b"er token123 PASSWORD=pass123\nkeep");
+        assert!(std::fs::read(file.path()).unwrap().is_empty());
+        assert!(!stream.preview().contains("AKIA"));
+        stream.finish().await.unwrap();
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(
+            text.trim_start(),
+            "[REDACTED_AWS_KEY] [REDACTED_API_KEY] Bearer [REDACTED_TOKEN] PASSWORD=[REDACTED]\nkeep"
+        );
+    }
 
     #[test]
     fn shell_timeout_defaults_bounds_and_invalid_values_match_schema() {

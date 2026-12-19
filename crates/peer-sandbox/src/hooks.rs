@@ -426,6 +426,45 @@ fn evaluate_guards(
     }
 }
 
+// The ASCII identifier boundary is the same as (?-u:\b) before a word prefix.
+fn credential_starts_at(text: &str, start: usize) -> bool {
+    start == 0 || {
+        let previous = text.as_bytes()[start - 1];
+        !previous.is_ascii_alphanumeric() && previous != b'_'
+    }
+}
+
+fn contains_prefixed_credential(line: &str) -> bool {
+    [
+        "sk-",
+        "sk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ]
+    .into_iter()
+    .any(|prefix| {
+        line.match_indices(prefix).any(|(start, _)| {
+            credential_starts_at(line, start)
+                && line.as_bytes()[start + prefix.len()..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    .take(16)
+                    .count()
+                    >= 16
+        })
+    })
+}
+
 fn scan(input: ScanInput<'_>, deadline: Instant) -> Result<(), HookFailure> {
     let ScanInput::Frozen(objects) = input else {
         return Err(HookFailure::ScanUnavailable);
@@ -465,29 +504,18 @@ fn scan(input: ScanInput<'_>, deadline: Instant) -> Result<(), HookFailure> {
                         })
                     })
                 })
-                || [
-                    "sk-",
-                    "sk_live_",
-                    "rk_live_",
-                    "ghp_",
-                    "github_pat_",
-                    "xoxb-",
-                    "AIza",
-                    "AKIA",
-                    "ASIA",
-                ]
-                .iter()
-                .any(|prefix| {
-                    line.match_indices(prefix).any(|(index, _)| {
-                        line.as_bytes()[index + prefix.len()..]
-                            .iter()
+                || contains_prefixed_credential(line)
+                || line_lower.match_indices("bearer ").any(|(start, prefix)| {
+                    credential_starts_at(&line_lower, start)
+                        && line_lower[start + prefix.len()..]
+                            .trim_start()
+                            .bytes()
                             .take_while(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                                byte.is_ascii_alphanumeric() || b"._~+/=-".contains(byte)
                             })
                             .take(16)
                             .count()
                             >= 16
-                    })
                 })
             {
                 return Err(HookFailure::SecretDetected);
@@ -495,4 +523,50 @@ fn scan(input: ScanInput<'_>, deadline: Instant) -> Result<(), HookFailure> {
         }
     }
     check_deadline(deadline)
+}
+
+#[cfg(test)]
+mod credential_boundaries {
+    use super::*;
+
+    #[test]
+    fn post_tool_scan_uses_an_ascii_identifier_boundary() {
+        for text in [
+            "PeerAgent/task/task-b0b7afae640a1d10",
+            "PeerAgent/task/task-ead11f777c170a12",
+            "disk-1234567890abcdef",
+            "desk-1234567890abcdef",
+            "mask-0123456789abcdef",
+            "_sk-0123456789abcdef",
+        ] {
+            assert!(
+                scan(
+                    ScanInput::Frozen(&[text.as_bytes()]),
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .is_ok(),
+                "{text}"
+            );
+        }
+        for text in [
+            "sk-0123456789abcdef",
+            "\"sk-0123456789abcdef\"",
+            "(sk-0123456789abcdef)",
+            "OPENAI_API_KEY=sk-proj-0123456789abcdef",
+            "Authorization: Bearer sk-0123456789abcdef",
+            "中文sk-ant-0123456789abcdef",
+            "path/ghp_0123456789abcdef",
+            ",github_pat_0123456789abcdef",
+            "AWS:AKIA0123456789ABCDEF",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            assert_eq!(
+                scan(
+                    ScanInput::Frozen(&[text.as_bytes()]),
+                    Instant::now() + Duration::from_secs(1)
+                ),
+                Err(HookFailure::SecretDetected)
+            );
+        }
+    }
 }

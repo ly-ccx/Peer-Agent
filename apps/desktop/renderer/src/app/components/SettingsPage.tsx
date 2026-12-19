@@ -10,7 +10,6 @@ import { Overlay } from './Overlay';
 import { deferPanel } from './deferPanel';
 import { PeerIcon } from '../../ui/icons';
 const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
-const ArchivesAndHistoryPanel = deferPanel(() => import('./settings/ArchivesAndHistoryPanel').then(module => ({ default: module.ArchivesAndHistoryPanel })));
 const GeneralPanel = deferPanel(() => import('./GeneralPanel').then(module => ({ default: module.GeneralPanel })));
 const LlmSettingsPanel = deferPanel(() => import('./LlmSettingsPanel').then(module => ({ default: module.LlmSettingsPanel })));
 const SystemInstructionsPanel = deferPanel(() => import('./SystemInstructionsPanel').then(module => ({ default: module.SystemInstructionsPanel })));
@@ -18,7 +17,6 @@ const ShortcutsPanel = deferPanel(() => import('./ShortcutsPanel').then(module =
 const UpdatesPanel = deferPanel(() => import('./UpdatesPanel').then(module => ({ default: module.UpdatesPanel })));
 const SecuritySettings = deferPanel(() => import('./settings/SecuritySettings').then(module => ({ default: module.SecuritySettings })));
 const MobileRemoteAccess = deferPanel(() => import('./settings/MobileRemoteAccess').then(module => ({ default: module.MobileRemoteAccess })));
-const LegacyRemoteAccessPanel = deferPanel(() => import('./RemoteAccessPanel').then(module => ({ default: module.RemoteAccessPanel })));
 const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel').then(module => ({ default: module.UsageStatsPanel })));
 const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 
@@ -33,12 +31,10 @@ function SettingsPageContent({
   ruleId,
   modelCount,
   onBack,
-  onOpenBot,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
   onGitBranchPrefixChanged,
-  onArchivedConversationsChanged,
 }: {
   readonly availableLocales: readonly LocaleCode[];
   readonly i18n: I18nRuntime;
@@ -46,13 +42,11 @@ function SettingsPageContent({
   readonly initialSection?: SettingsSection | null;
   readonly ruleId?: string;
   readonly modelCount: number;
-  readonly onOpenBot: (workspaceId: string) => void;
   readonly onBack: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
   readonly onSystemInstructionsChanged?: (value: string) => void;
   readonly onGitBranchPrefixChanged?: (value: string) => void;
-  readonly onArchivedConversationsChanged?: () => Promise<void> | void;
 }) {
   const navigate = useGuardedNavigation();
   const [section, setSection] = useState(() => resolveSettingsSection(initialSection));
@@ -160,12 +154,6 @@ function SettingsPageContent({
           <ShortcutsPanel i18n={i18n} />
         ) : section === 'updates' ? (
           <UpdatesPanel i18n={i18n} />
-        ) : section === 'archived' ? (
-          <ArchivesAndHistoryPanel
-            i18n={i18n}
-            onConversationsChanged={onArchivedConversationsChanged}
-            onContinued={id => navigate(() => onOpenBot(id))}
-          />
         ) : section === 'routing' ? (
           <ModelRoutingPanel i18n={i18n} />
         ) : section === 'usage' ? (
@@ -175,9 +163,7 @@ function SettingsPageContent({
             <WorkspaceVault onOpenPersonalization={() => selectSection('instructions', true)} i18n={i18n} ruleId={ruleId} />
           </SecuritySettings>
         ) : section === 'remote' ? (
-          <MobileRemoteAccess i18n={i18n}>
-            <LegacyRemoteAccessPanel i18n={i18n} />
-          </MobileRemoteAccess>
+          <MobileRemoteAccess i18n={i18n} />
         ) : (
           <AppearancePanel i18n={i18n} />
         )}

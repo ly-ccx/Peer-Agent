@@ -32,6 +32,7 @@ export interface BotEvidenceInspect extends ProjectAgentEvidenceReadResult {
 /** 档案里打开的证据摘要，或某条回复对应的只读过程。 */
 export interface BotInspect {
   readonly replyId?: string;
+  readonly replyThreadId?: string;
   readonly fromReplyId?: string;
   readonly evidence: BotEvidenceInspect | null;
   readonly rounds: readonly BotToolRound[] | null;
@@ -107,7 +108,7 @@ export function toolResultStatus(result: unknown): AgentProcessEntry['status'] {
   if (rows.some(row => ['cancelled', 'aborted'].includes(String(row.status)))) return 'cancelled';
   if (rows.some(row => row.ok === false || row.success === false || row.error || ['failed', 'denied', 'timeout'].includes(String(row.status)))) return 'failed';
   if (rows.some(row => row.suppressed === true || ['silent', 'digest'].includes(String(row.surfacing ?? (row.meta as Record<string, unknown> | undefined)?.surfacing)))) return 'suppressed';
-  return rows.some(row => row.ok === true || row.success === true) ? 'done' : 'unknown';
+  return rows.some(row => row.ok === true || row.success === true || ['success', 'completed', 'ok'].includes(String(row.status))) ? 'done' : 'unknown';
 }
 
 const STEP_LABELS = ['preparing', 'running', 'awaiting_permission', 'done', 'failed', 'cancelled', 'suppressed', 'unknown', 'stopped'] as const;

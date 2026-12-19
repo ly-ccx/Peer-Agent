@@ -17,7 +17,9 @@ test('conversation siblings keep distinct identities while loading, recovering a
   const initialDelivery: BotInputDeliveryRead = {};
   const conversation = {
     status: 'loading', viewRows: [], rows: [], messages: [], inputDelivery: initialDelivery,
-    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: { edit() {} } },
+    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: {
+      edit() {}, subscribe() { return () => {}; }, getSnapshot() { return { draft: {} }; },
+    } },
   };
   const components = new Map<string, () => null>();
   const component = (name: string) => {
@@ -26,7 +28,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
   };
   const dependencies: Record<string, unknown> = {
     react: {
-      useEffect() {}, useMemo: (read: () => unknown) => read(),
+      useEffect() {}, useCallback: (fn: unknown) => fn, useMemo: (read: () => unknown) => read(),
+      useSyncExternalStore(_subscribe: () => void, read: () => unknown) { return read(); },
       useRef: (current: unknown) => ({ current }), useState: (value: unknown) => [value, () => {}],
     },
     'react-dom': { createPortal: (child: ReactElement, target: unknown) => ({ child, target }) },
@@ -41,13 +44,17 @@ test('conversation siblings keep distinct identities while loading, recovering a
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotSwitchView': { useSelectedBotSwitchView: () => ({ slot: null }) },
+    '../state/useBotProjection': { useBotProjection: () => undefined, ProjectionContext: {Provider:component('ProjectionProvider')} },
     '../state/useBotConversation': { useBotConversation: () => conversation },
+    '../botChannelBadge': { botAvatarRuntimeProps: () => ({ executorKind: 'peer', runtimeManifestId: null }) },
+    '../botChannelCatalog': { useBotRuntimeEntries: () => [] },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
     '../state/useReplyDetailsRow': { useReplyDetailsRow: () => ({ row: null, loading: false }) },
     '../state/taskConversationState': { taskConversationContext: () => null },
     '../botCatParts': { resolveCatTheme: () => ({ accent: '#55bac7' }) },
     './BotInputContext': { BotInputContext: { Provider: component('Provider') } },
+    '../../chat/components/markdown/inlineCanvasRelay': { CanvasWorkspaceContext: { Provider: component('CanvasProvider') } },
   };
   const exports: Record<string, any> = {};
   const source = readFileSync(new URL('./BotConversation.tsx', import.meta.url), 'utf8');
@@ -69,10 +76,12 @@ test('conversation siblings keep distinct identities while loading, recovering a
     const { taskWorkspace, matterPane, projectMaterialsTarget } = surfaces;
     const mounted = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { locale: 'zh-CN', t: (key: string) => key } });
-    assert.equal(mounted.key, workspaceId);
-    const tree = mounted.type(mounted.props);
+    assert.equal(mounted.key, `${workspaceId}:0`);
+    const canvas = mounted.type(mounted.props);
+    assert.equal(canvas.type, component('CanvasProvider'));
+    const tree = canvas.props.children;
     assert.equal(tree.type, component('EvidenceProvider'));
-    const [materials, panel] = tree.props.children.props.children.props.children;
+    const [materials, provider] = tree.props.children.props.children.props.children;
     if (projectMaterialsTarget) {
       assert.equal(materials.target, projectMaterialsTarget);
       assert.equal(materials.child.type, component('BotProjectMaterials'));
@@ -80,6 +89,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
     } else {
       assert.equal(materials, undefined);
     }
+    assert.equal(provider.type, component('ProjectionProvider'));
+    const panel = provider.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
     const [convo, matter, task] = panel.props.children;
     assert.equal(matter, matterPane);

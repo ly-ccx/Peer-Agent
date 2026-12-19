@@ -1,10 +1,12 @@
+import signed from './signed-bundle.cjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
 import {
+  ownsUnixEndpoint,
+  offlineCutoverError,
   daemonConnectOptions,
   daemonHandoffError,
   daemonVersionIsOlder,
@@ -13,6 +15,93 @@ import {
   signalLegacyDaemon,
   waitForDaemonExit,
 } from './peer-core-daemon-handoff.mjs';
+
+const WORKSPACE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MEMORY_FORMAT = path.join('project-runtime', 'memory-format.json');
+const MEMORY_FENCE = 'RC.46 memory is archived. Use a supported Peer Agent to access it.\n';
+const MEMORY_LEGACY_FILES = ['items.jsonl', 'episodes.jsonl', 'candidates.jsonl', 'snapshots.jsonl', 'curator-clock.json'];
+
+function lstatOptional(target) {
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw new Error('memory_path_escape');
+    return info;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function readSmallJson(file, maximum) {
+  const info = lstatOptional(file);
+  if (!info) return null;
+  if (!info.isFile() || info.size > maximum) throw new Error('invalid_memory_format');
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function hasLegacyMemoryDrift(root) {
+  const projects = path.join(root, 'projects');
+  const projectMetadata = lstatOptional(projects);
+  if (projectMetadata && !projectMetadata.isDirectory()) return true;
+  const homes = [path.join(root, 'memory')];
+  if (projectMetadata) {
+    for (const entry of readdirSync(projects)) {
+      if (!WORKSPACE_UUID.test(entry)) continue;
+      const directory = path.join(projects, entry);
+      const info = lstatOptional(directory);
+      if (info && !info.isDirectory()) return true;
+      homes.push(path.join(directory, 'memory'));
+    }
+  }
+  for (const home of homes) {
+    const info = lstatOptional(home);
+    if (info && !info.isDirectory()) return true;
+    for (const name of MEMORY_LEGACY_FILES) {
+      const file = path.join(home, name);
+      const old = lstatOptional(file);
+      if (!old) continue;
+      if (!old.isDirectory()) return true;
+      const marker = path.join(file, '.peer-migrated-v16');
+      const markerInfo = lstatOptional(marker);
+      if (!markerInfo?.isFile() || markerInfo.size !== Buffer.byteLength(MEMORY_FENCE)
+        || readFileSync(marker, 'utf8') !== MEMORY_FENCE) return true;
+    }
+  }
+  return false;
+}
+
+/** Bootstrap projection of the device writer guard. Native Core enforces writes. */
+export function readMemoryWriterGuard(root) {
+  const result = (code, writerFloor = null) => ({ code, writerFloor, readOnly: code !== 'legacy' });
+  let format;
+  try {
+    lstatOptional(root);
+    const runtime = lstatOptional(path.join(root, 'project-runtime'));
+    if (runtime && !runtime.isDirectory()) return result('invalid_memory_format');
+    const marker = path.join(root, MEMORY_FORMAT);
+    if (!lstatOptional(marker)) return result('legacy');
+    format = readSmallJson(marker, 4096);
+  } catch {
+    return result('invalid_memory_format');
+  }
+  if (Number.isInteger(format?.writerFloor) && format.writerFloor > 16) {
+    return result('memory_writer_floor_unsupported', format.writerFloor);
+  }
+  if (format?.writerFloor !== 16 || format.schemaVersion !== 1
+    || typeof format.migrationId !== 'string' || !WORKSPACE_UUID.test(format.migrationId)
+    || typeof format.updatedAt !== 'string' || !Number.isFinite(Date.parse(format.updatedAt))
+    || !['inventory', 'quiesced', 'staged', 'checked', 'fenced', 'published'].includes(format.phase)
+    || Object.keys(format).some((key) => !['writerFloor', 'schemaVersion', 'migrationId', 'updatedAt', 'phase'].includes(key))) {
+    return result('invalid_memory_format');
+  }
+  if (format.phase !== 'published') return result('memory_migration_incomplete', 16);
+  try {
+    if (!hasLegacyMemoryDrift(root)) return result('legacy_memory_writer_fenced', 16);
+  } catch {
+    // An unreadable or linked path cannot establish a safe published root.
+  }
+  return result('legacy_drift_detected', 16);
+}
 
 export const PEER_CORE_PROTOCOL_VERSION = 1;
 export const PEER_CORE_MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -116,46 +205,92 @@ export function readPeerCoreDaemonDescriptor(dataHome) {
   }
 }
 
-function attachLineReader(stream, { isActive, onLine, onOverflow }) {
-  let chunks = [];
-  let bytes = 0;
+export const FRAME_DISPATCH_BUDGET_MS = 4;
 
-  stream?.on('data', (chunk) => {
-    if (!isActive()) return;
-    let offset = 0;
-    while (offset < chunk.length) {
-      const nl = chunk.indexOf(0x0a, offset);
-      if (nl === -1) {
-        const tail = offset === 0 ? chunk : chunk.subarray(offset);
-        if (bytes + tail.length > PEER_CORE_MAX_FRAME_BYTES) {
-          chunks = [];
-          bytes = 0;
-          onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
-          return;
+// Keep the cursor in the original read buffer. Pausing at the slice boundary
+// leaves subsequent reads in the stream's bounded native buffer.
+export function attachLineReader(stream, { isActive, onLine, onOverflow, onWarning, budget = FRAME_DISPATCH_BUDGET_MS }) {
+  const stats = { maxFrameBytes: 0, depth: 0, maxDepth: 0, tickMs: 0, yields: 0, methods: Object.create(null) };
+  let queue = [];
+  let partial;
+  let bytes = 0;
+  let queued = 0;
+  let offset = 0;
+  let pending;
+  let stopped = false;
+  let lastWarning = -Infinity;
+  function stop() {
+    stopped = true;
+    clearImmediate(pending);
+    stream?.off('data', receive);
+    queue = [];
+    partial = undefined;
+    stats.depth = queued = bytes = 0;
+  }
+  function overflow() {
+    stop();
+    onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
+  }
+  function drain() {
+    const start = performance.now();
+    pending = null;
+    while (queue.length) {
+      if (stopped || !isActive()) return stop();
+      const chunk = queue[0];
+      const nl = chunk.indexOf(10, offset);
+      const piece = chunk.subarray(offset, nl < 0 ? chunk.length : nl);
+      bytes += piece.length;
+      if (bytes > PEER_CORE_MAX_FRAME_BYTES) return overflow();
+      offset += piece.length + Number(nl >= 0);
+      if (offset === chunk.length) {
+        queue.shift();
+        queued -= chunk.length;
+        offset = 0;
+      }
+      if (nl < 0) {
+        // Geometric growth bounds metadata even for one-byte fragments.
+        if (!partial || partial.length < bytes) {
+          const capacity = Math.min(PEER_CORE_MAX_FRAME_BYTES, Math.max(bytes, (partial?.length ?? 4096) * 2));
+          const grown = Buffer.allocUnsafe(capacity);
+          partial?.copy(grown, 0, 0, bytes - piece.length);
+          partial = grown;
         }
-        chunks.push(tail);
-        bytes += tail.length;
-        break;
-      }
-      const piece = chunk.subarray(offset, nl);
-      if (bytes + piece.length > PEER_CORE_MAX_FRAME_BYTES) {
-        chunks = [];
+        piece.copy(partial, bytes - piece.length);
+      } else {
+        stats.maxFrameBytes = Math.max(stats.maxFrameBytes, bytes);
+        const full = partial ? Buffer.concat([partial.subarray(0, bytes - piece.length), piece], bytes) : piece;
+        partial = undefined;
         bytes = 0;
-        onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
-        return;
+        const line = full.toString('utf8').replace(/\r$/, '');
+        if (line.trim()) onLine(line);
       }
-      const fullBuf = chunks.length > 0
-        ? Buffer.concat([...chunks, piece], bytes + piece.length)
-        : piece;
-      chunks = [];
-      bytes = 0;
-      const line = fullBuf.toString('utf8').replace(/\r$/, '');
-      if (line.trim() !== '') {
-        onLine(line);
-      }
-      offset = nl + 1;
+      stats.depth = queue.length + Number(Boolean(partial));
+      stats.maxDepth = Math.max(stats.depth, stats.maxDepth);
+      stats.tickMs = performance.now() - start;
+      if (stats.tickMs >= budget) break;
     }
-  });
+    if (stats.tickMs > 32 && start - lastWarning > 60_000) {
+      lastWarning = start;
+      onWarning?.({ timestamp: new Date().toISOString(), ...stats, methods: { ...stats.methods } });
+    }
+    if (queue.length) {
+      stats.yields++;
+      stream.pause?.();
+      pending = setImmediate(drain);
+    } else if (!stopped && stream.isPaused?.()) stream.resume();
+  }
+  function receive(chunk) {
+    if (stopped || !isActive()) return stop();
+    if (!chunk.length) return;
+    queued += chunk.length;
+    if (queue.length >= 128 || queued > 2 * (PEER_CORE_MAX_FRAME_BYTES + 1)) return overflow();
+    queue.push(chunk);
+    stats.maxDepth = Math.max(stats.maxDepth, queue.length);
+    if (!pending) drain();
+  }
+  stream?.on('data', receive);
+  stream?.once('close', stop);
+  return { stop, stats };
 }
 
 export function createPeerCoreClient(options = {}) {
@@ -185,6 +320,9 @@ export function createPeerCoreClient(options = {}) {
     maxRestarts = DEFAULT_MAX_RESTARTS,
   } = options;
 
+  const bundle = options.signedBundle;
+  let boundIdentity;
+  let bindingError;
   let state = 'idle'; // 'idle' | 'starting' | 'ready' | 'exited' | 'disposing' | 'disposed'
   let channel = null; // { kind: 'stdio' | 'daemon', generation, writeStream, child?, socket?, endpoint?, descriptor? }
   let activeTransport = transport === 'daemon' ? 'daemon' : 'stdio';
@@ -199,6 +337,7 @@ export function createPeerCoreClient(options = {}) {
   let memoryWriterGuard = null;
   let registeredExternalCapabilities = [];
   let projectSessionCoordinationVersion;
+  let cutoverError;
   let restartCount = 0;
   let exitWaiters = [];
   let healthProbeGeneration = null;
@@ -214,6 +353,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   function resolveBinary() {
+    if (bundle) return bundle.resolve().native;
     if (typeof binaryPath === 'string' && binaryPath.trim()) {
       return binaryPath.trim();
     }
@@ -428,6 +568,11 @@ export function createPeerCoreClient(options = {}) {
     let msg;
     try {
       msg = JSON.parse(rawLine);
+      const counts = targetChannel.reader?.stats.methods;
+      if (counts && typeof msg?.method === 'string' && /^[a-zA-Z$][a-zA-Z0-9_./-]{0,79}$/.test(msg.method)) {
+        const key = counts[msg.method] || Object.keys(counts).length < 128 ? msg.method : 'other';
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
     } catch (error) {
       logger?.warn?.('[peer-core] ignoring malformed JSON frame from core:', error?.message || error);
       return;
@@ -502,6 +647,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   function finalizeChannel(targetChannel, generation, { code = null, signal = null, error = null } = {}) {
+    targetChannel.reader?.stop();
     if (targetChannel.browserConnection) embeddedBrowserHost?.disconnect(targetChannel.browserConnection);
     for (const controller of targetChannel.reverseRequests.values()) controller.abort();
     targetChannel.reverseRequests.clear();
@@ -517,7 +663,7 @@ export function createPeerCoreClient(options = {}) {
       channel = null;
       activePid = null;
     }
-    if (unexpected && (targetChannel.kind === 'stdio' || targetChannel.initialized)) {
+    if (unexpected && !cutoverError && (targetChannel.kind === 'stdio' || targetChannel.initialized)) {
       state = 'exited';
       try {
         onUnexpectedExit?.({ code, signal, error, restartCount, transport: targetChannel.kind });
@@ -538,8 +684,9 @@ export function createPeerCoreClient(options = {}) {
 
   function attachChildStreams(targetChannel, generation) {
     const spawned = targetChannel.child;
-    attachLineReader(spawned.stdout, {
+    targetChannel.reader = attachLineReader(spawned.stdout, {
       isActive: () => generation === childGeneration,
+      onWarning: options.onFrameWarning,
       onLine: (line) => handleInboundMessage(targetChannel, generation, line),
       onOverflow: (err) => {
         logger?.error?.('[peer-core] protocol framing violation:', err.message);
@@ -563,7 +710,8 @@ export function createPeerCoreClient(options = {}) {
       while ((nl = stderrCarry.indexOf('\n')) !== -1) {
         const line = stderrCarry.slice(0, nl).trim();
         stderrCarry = stderrCarry.slice(nl + 1);
-        if (line) {
+        if (state === 'starting') cutoverError ??= offlineCutoverError(line);
+        if (line && !cutoverError) {
           logger?.warn?.('[peer-core:stderr]', line);
         }
       }
@@ -583,13 +731,17 @@ export function createPeerCoreClient(options = {}) {
     };
 
     spawned.on('error', (error) => onDone(null, null, error));
-    spawned.on('exit', (code, signal) => onDone(code, signal, null));
+    spawned.on('exit', (code, signal) => {
+      if (state !== 'starting' || !spawned.stderr) onDone(code, signal);
+    });
+    spawned.on('close', (code, signal) => onDone(code, signal));
   }
 
   function attachSocketStreams(targetChannel, generation) {
     const socket = targetChannel.socket;
-    attachLineReader(socket, {
+    targetChannel.reader = attachLineReader(socket, {
       isActive: () => generation === childGeneration,
+      onWarning: options.onFrameWarning,
       onLine: (line) => handleInboundMessage(targetChannel, generation, line),
       onOverflow: (err) => {
         logger?.error?.('[peer-core] daemon protocol framing violation:', err.message);
@@ -676,7 +828,7 @@ export function createPeerCoreClient(options = {}) {
       } catch {
         // Ignore cleanup kill failures.
       }
-      throw error;
+      throw cutoverError ?? error;
     }
   }
 
@@ -766,6 +918,12 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function connectToDaemonDescriptor(descriptor, generation, { owned = false, handoff = null } = {}) {
+    const identity = bundle?.resolve().identity;
+    if (bundle) {
+      if (descriptor.serverVersion !== expectedServerVersion
+        || !await (bundle.ownsEndpoint ?? ownsUnixEndpoint)(descriptor, Date.now() + DAEMON_HANDOFF_TIMEOUT_MS)) throw signed.blocked();
+      bundle.loaded(descriptor.pid, identity.nativeCdhash);
+    }
     // Windows publishes the pipe descriptor before Core starts accepting.
     // Concurrent clients can wait for another pipe instance during startup.
     const connectTimeoutMs = daemonConnectTimeoutMs ?? (descriptor.transport === 'named_pipe'
@@ -800,6 +958,7 @@ export function createPeerCoreClient(options = {}) {
         client: clientInfo,
         externalCapabilities: versionMatches ? externalCapabilities : [],
         authToken: descriptor.authToken,
+        ...(identity ? { bundle: identity } : {}),
       }, {
         timeoutMs: expectedServerVersion === null ? requestTimeoutMs : initializeTimeoutMs,
       });
@@ -808,6 +967,12 @@ export function createPeerCoreClient(options = {}) {
       }
       if (!isSocketAlive(socket)) throw new Error('Peer Core daemon closed before initialization');
       const actualVersion = initResult?.server?.version;
+      if (bundle) {
+        if (actualVersion !== expectedServerVersion || initResult?.pid !== descriptor.pid
+          || initResult?.boundCdhash !== identity.nativeCdhash) throw signed.blocked();
+        bundle.loaded(descriptor.pid, identity.nativeCdhash);
+        boundIdentity = identity;
+      }
       if (expectedServerVersion !== null && initResult?.pid !== descriptor.pid) {
         throw daemonHandoffError('peer_core_daemon_identity_mismatch', 'Peer Core daemon handshake PID does not match its descriptor');
       }
@@ -970,6 +1135,8 @@ export function createPeerCoreClient(options = {}) {
           finishResolve(candidate);
           return;
         }
+        cutoverError = offlineCutoverError(stderrTail.toString('utf8').trim().split('\n').at(-1));
+        if (cutoverError) { finishReject(cutoverError); return; }
         if (startupDetail().includes('peer core daemon is already running')) {
           // The daemon lifetime lock can be held before the winner publishes readiness.
           return;
@@ -996,6 +1163,7 @@ export function createPeerCoreClient(options = {}) {
         });
         if (initialized) return initialized;
       } catch (err) {
+        if (bundle) throw signed.blocked();
         if (err?.daemonHandoff || err?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
           throw err;
@@ -1043,11 +1211,17 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function startInternal() {
-    if (transport === 'daemon') {
+    if (bundle || transport === 'daemon') {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
-        if (daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
+        if (bundle) {
+          state = 'exited';
+          if (cutoverError) throw cutoverError;
+          bindingError = signed.blocked();
+          throw bindingError;
+        }
+        if (cutoverError || daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
             state = 'exited';
@@ -1062,6 +1236,8 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function start() {
+    if (bindingError) throw bindingError;
+    if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
     }
@@ -1087,6 +1263,8 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function ensureStarted() {
+    if (bindingError) throw bindingError;
+    if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
     }
@@ -1120,9 +1298,33 @@ export function createPeerCoreClient(options = {}) {
     }
   }
 
+  function rejectBinding(target) {
+    if (target && target === channel) {
+      boundIdentity = null;
+      bindingError = signed.blocked();
+      target.socket.destroy();
+      options.onBindingInvalid?.();
+    }
+    return Promise.reject(signed.blocked());
+  }
+
   function request(method, params = {}, optionsArg = {}) {
     if (state !== 'ready' || !isChannelAlive()) {
       return Promise.reject(new Error(`Peer Core client is not ready (state=${state})`));
+    }
+    if (bundle) {
+      try {
+        const identity = bundle.resolve().identity;
+        if (identity !== boundIdentity) {
+          const target = channel;
+          bundle.loaded(activePid, identity.nativeCdhash);
+          return sendRequestOnChannel(target, 'core.rebindBundle', identity).then(reply => {
+            if (target !== channel || reply?.boundCdhash !== identity.nativeCdhash) return rejectBinding(target);
+            boundIdentity = identity;
+            return sendRequestOnChannel(target, method, params, optionsArg);
+          }, () => rejectBinding(target));
+        }
+      } catch { return rejectBinding(channel); }
     }
     return sendRequestOnChannel(channel, method, params, optionsArg);
   }
@@ -1275,6 +1477,7 @@ export function createPeerCoreClient(options = {}) {
   return Object.freeze({
     start,
     ensureStarted,
+    frameStats: () => channel?.reader?.stats,
     isReady,
     ping,
     listCapabilities,

@@ -13,7 +13,7 @@ enum Approval<'a> {
         args: Value,
         wire_digest: String,
     },
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Fixture,
 }
 pub(super) fn digest(args: &Value) -> Option<String> {
@@ -36,7 +36,7 @@ impl<'a> HarnessApproval<'a> {
             wire_digest: digest(wire_args)?,
         }))
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fixture() -> Self {
         Self(Approval::Fixture)
     }
@@ -64,7 +64,7 @@ impl<'a> HarnessApproval<'a> {
                         .validate_permission(&grant, &args, &crate::capability::now())
                         .is_ok()
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Approval::Fixture => true,
         }
     }

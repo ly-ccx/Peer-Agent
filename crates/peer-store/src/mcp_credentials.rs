@@ -91,6 +91,19 @@ impl McpCredentialStore {
             data,
         })
     }
+    pub fn open_write(&self) -> Result<McpCredentialWriteLock, StoreError> {
+        let parent = self.file.parent().ok_or(StoreError::McpCredentialInvalid)?;
+        let _ = durable_jsonl::directory(parent)?;
+        let lock = DirectoryLock::acquire(&self.file, std::time::Duration::ZERO, None)?;
+        let (_, data) = self.source()?;
+        validate(&data)?;
+        Ok(McpCredentialWriteLock {
+            file: self.file.clone(),
+            lock,
+            data,
+        })
+    }
+
     pub fn check(&self, binding: &McpCredentialBinding) -> Result<(), StoreError> {
         let current = self.binding(
             binding.metadata["credentialRef"]
@@ -223,7 +236,102 @@ impl McpCredentialTransaction {
     }
 }
 
-fn redact_credential_metadata(entry: &Value) -> Value {
+pub struct McpCredentialWriteLock {
+    file: PathBuf,
+    lock: DirectoryLock,
+    data: Value,
+}
+
+impl McpCredentialWriteLock {
+    pub fn find_entry(&self, credential_ref: &str) -> Option<&Value> {
+        let normalized = normalize_credential_ref(credential_ref);
+        if normalized.is_empty() {
+            return None;
+        }
+        self.data["credentials"]
+            .as_array()?
+            .iter()
+            .find(|row| row["credentialRef"].as_str() == Some(normalized.as_str()))
+    }
+
+    pub fn commit_upsert(mut self, entry: Value) -> Result<Value, StoreError> {
+        self.lock.check_owned()?;
+        let cred_ref = entry["credentialRef"]
+            .as_str()
+            .ok_or(StoreError::McpCredentialInvalid)?
+            .to_owned();
+        let rows = self.data["credentials"]
+            .as_array_mut()
+            .ok_or(StoreError::McpCredentialInvalid)?;
+        if let Some(pos) = rows
+            .iter()
+            .position(|row| row["credentialRef"].as_str() == Some(cred_ref.as_str()))
+        {
+            rows[pos] = entry.clone();
+        } else {
+            rows.push(entry.clone());
+        }
+        validate(&self.data)?;
+        let bytes =
+            serde_json::to_vec_pretty(&self.data).map_err(|_| StoreError::McpCredentialInvalid)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(StoreError::HistoryLimit);
+        }
+        durable_jsonl::replace(&self.file, &bytes, None)?;
+        self.lock.release()?;
+        Ok(redact_credential_metadata(&entry))
+    }
+
+    /// Remove metadata entry and atomically publish `mcp-credentials.json` while
+    /// keeping the directory lock owned so the caller can delete the Vault slot
+    /// before releasing the lock.
+    pub fn remove_entry(&mut self, credential_ref: &str) -> Result<Option<String>, StoreError> {
+        self.lock.check_owned()?;
+        let normalized = normalize_credential_ref(credential_ref);
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.data["credentials"]
+            .as_array_mut()
+            .ok_or(StoreError::McpCredentialInvalid)?;
+        let Some(pos) = rows
+            .iter()
+            .position(|row| row["credentialRef"].as_str() == Some(normalized.as_str()))
+        else {
+            return Ok(None);
+        };
+        let removed = rows.remove(pos);
+        let vault_key = removed["vaultKey"]
+            .as_str()
+            .ok_or(StoreError::McpCredentialInvalid)?
+            .to_owned();
+        validate(&self.data)?;
+        let bytes =
+            serde_json::to_vec_pretty(&self.data).map_err(|_| StoreError::McpCredentialInvalid)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(StoreError::HistoryLimit);
+        }
+        durable_jsonl::replace(&self.file, &bytes, None)?;
+        Ok(Some(vault_key))
+    }
+
+    pub fn release(self) -> Result<(), StoreError> {
+        self.lock.release()
+    }
+}
+
+pub fn normalize_credential_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with("mcp-cred:") {
+        trimmed.to_owned()
+    } else {
+        format!("mcp-cred:{trimmed}")
+    }
+}
+
+pub fn redact_credential_metadata(entry: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for key in [
         "id",
@@ -311,5 +419,46 @@ mod tests {
         assert_eq!(listed[0]["lastFour"], "7890");
         assert!(listed[0].get("vaultKey").is_none());
         assert!(listed[0].get("secret").is_none());
+    }
+
+    #[test]
+    fn open_write_commit_upsert_and_remove_entry_enforce_v2_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpCredentialStore::new(dir.path());
+        let cred_ref = normalize_credential_ref("alpha");
+        assert_eq!(cred_ref, "mcp-cred:alpha");
+        let vault_key = format!(
+            "mcp/{:x}/{}",
+            Sha256::digest(cred_ref.as_bytes()),
+            uuid::Uuid::new_v4()
+        );
+
+        let lock = store.open_write().unwrap();
+        assert!(lock.find_entry(&cred_ref).is_none());
+        let view = lock
+            .commit_upsert(json!({
+                "id": "alpha",
+                "credentialRef": cred_ref,
+                "kind": "http_bearer",
+                "target": "header",
+                "label": "Alpha Token",
+                "vaultKey": vault_key,
+                "lastFour": "1234",
+                "createdAt": "2026-12-18T00:00:00Z",
+                "updatedAt": "2026-12-18T00:00:00Z",
+                "storage": "vault"
+            }))
+            .unwrap();
+
+        assert_eq!(view["credentialRef"], "mcp-cred:alpha");
+        assert_eq!(view["storage"], "vault");
+        assert!(view.get("vaultKey").is_none());
+        assert_eq!(store.list_metadata().unwrap().len(), 1);
+
+        let mut lock = store.open_write().unwrap();
+        let removed_vault_key = lock.remove_entry("alpha").unwrap();
+        lock.release().unwrap();
+        assert_eq!(removed_vault_key.as_deref(), Some(vault_key.as_str()));
+        assert!(store.list_metadata().unwrap().is_empty());
     }
 }

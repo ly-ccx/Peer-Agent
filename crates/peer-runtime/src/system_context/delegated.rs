@@ -153,6 +153,12 @@ fn contract_section(contract: &DelegatedTaskContract, verification: bool) -> Val
         if let Some(budget) = contract.turn_budget {
             facts["turnBudget"] = json!(budget);
         }
+        if let Some(matter) = &contract.matter_id {
+            facts["matterId"] = json!(bounded_fact(matter, 200));
+            facts["delivery"] = json!(
+                "Call matter_submit with the full report when that tool is projected. Otherwise the final message is the report. The host writes it to report.md. An empty report does not complete the task. Read spec.md with read_file; the host resolves that name to the Matter file and does not copy it into the worktree."
+            );
+        }
     }
     delegated_rule(
         "delegated.contract",

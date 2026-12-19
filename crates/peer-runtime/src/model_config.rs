@@ -11,9 +11,16 @@ use crate::{
 use peer_protocol::{JsonLimits, decode_json_bounded};
 use serde_json::Value;
 use std::{io::Read, path::Path, time::Duration};
+pub mod account_usage;
 mod binding;
+pub mod catalog_data;
 mod channel;
+pub mod connectivity;
+pub mod crud;
+pub mod models_catalog;
 mod transaction;
+#[cfg(test)]
+mod wave1a_tests;
 pub(crate) use binding::ModelBinding;
 pub(crate) use transaction::acquire as transaction;
 /// Legacy stored rows may still carry retired identifiers. Never resolve those rows as custom API keys.
@@ -74,6 +81,13 @@ pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
         return Err(ModelError::new("model_config_limit"));
     }
     let after = std::fs::metadata(path).map_err(|_| ModelError::new("model_config_changed"))?;
+    if !after.is_file()
+        || before.len() != after.len()
+        || after.len() != bytes.len() as u64
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(ModelError::new("model_config_changed"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -81,7 +95,6 @@ pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
             || before.dev() != after.dev()
             || before.mtime() != after.mtime()
             || before.mtime_nsec() != after.mtime_nsec()
-            || before.len() != after.len()
         {
             return Err(ModelError::new("model_config_changed"));
         }
@@ -114,11 +127,14 @@ pub struct ResolvedNativeModel {
 pub fn resolve_model(config: &Value, selected: &Value) -> Result<ResolvedNativeModel, ModelError> {
     resolve_with_context(config, selected, None)
 }
-fn resolve_with_context(
-    config: &Value,
-    selected: &Value,
-    context: Option<&crate::model_catalog::ContextSelection>,
-) -> Result<ResolvedNativeModel, ModelError> {
+struct ModelEntry<'a> {
+    model: &'a Value,
+    channel: &'a Value,
+    group: &'a str,
+    family: String,
+}
+
+fn exact_entry<'a>(config: &'a Value, selected: &Value) -> Result<ModelEntry<'a>, ModelError> {
     if config["version"] != 2 {
         return Err(ModelError::new("native_legacy_model_config_unsupported"));
     }
@@ -159,6 +175,52 @@ fn resolve_with_context(
         .or_else(|| field("provider"))
         .map(str::to_lowercase)
         .unwrap_or_else(|| group.to_owned());
+    Ok(ModelEntry {
+        model: m,
+        channel: c,
+        group,
+        family,
+    })
+}
+
+/// Older admissions named the model entry and model but omitted channel metadata.
+/// Never overwrite a recorded identity. load_model validates it again at use time.
+pub fn complete_frozen_selection(home: &Path, selected: &mut Value) -> Result<(), ModelError> {
+    if selected["providerId"].is_null() || selected["family"].is_null() {
+        let config = read(&home.join("llm-providers.json"))?;
+        let ModelEntry {
+            model,
+            channel,
+            group,
+            family,
+        } = exact_entry(&config, selected)?;
+        if model["enabled"] == false
+            || channel["enabled"] == false
+            || selected["modelId"] != model["model"]
+        {
+            return Err(ModelError::new("model_selection_unavailable"));
+        }
+        if selected["providerId"].is_null() {
+            selected["providerId"] = group.into();
+        }
+        if selected["family"].is_null() {
+            selected["family"] = family.into();
+        }
+    }
+    Ok(())
+}
+
+fn resolve_with_context(
+    config: &Value,
+    selected: &Value,
+    context: Option<&crate::model_catalog::ContextSelection>,
+) -> Result<ResolvedNativeModel, ModelError> {
+    let ModelEntry {
+        model: m,
+        channel: c,
+        group,
+        family,
+    } = exact_entry(config, selected)?;
     if m["enabled"] == false
         || c["enabled"] == false
         || selected["modelId"] != m["model"]
@@ -268,54 +330,114 @@ pub async fn load_session_model(
     context: Option<&crate::model_catalog::ContextSelection>,
     cancel: &CancellationToken,
 ) -> Result<NativeModel, ModelError> {
+    let mut failure = peer_protocol::projection::FailureFacts::new(
+        peer_protocol::projection::FailureStage::ModelLoad,
+        peer_protocol::projection::CauseCode::ModelLoadFailed,
+    );
+    load_prepared(home, selected, context, cancel, &mut failure).await
+}
+
+pub async fn load_model_diagnosed(
+    home: &Path,
+    selected: &Value,
+    cancel: &CancellationToken,
+) -> Result<NativeModel, peer_protocol::projection::FailureFacts> {
+    use peer_protocol::projection::{CauseCode as C, FailureFacts, FailureStage as S};
+    use sha2::{Digest, Sha256};
+    let started = std::time::Instant::now();
+    let mut facts = FailureFacts::new(S::ModelLoad, C::ModelLoadFailed);
+    load_prepared(home, selected, None, cancel, &mut facts)
+        .await
+        .map_err(|_| {
+            facts.duration_ms = started.elapsed().as_millis() as u64;
+            facts.provider_digest = selected["modelProviderId"].as_str().map(|id| {
+                let mut digest = [0; 16];
+                digest.copy_from_slice(&Sha256::digest(id.as_bytes())[..16]);
+                digest
+            });
+            facts
+        })
+}
+
+async fn load_prepared(
+    home: &Path,
+    selected: &Value,
+    context: Option<&crate::model_catalog::ContextSelection>,
+    cancel: &CancellationToken,
+    failure: &mut peer_protocol::projection::FailureFacts,
+) -> Result<NativeModel, ModelError> {
+    use peer_protocol::projection::{CauseCode as C, FailureFacts, FailureStage as S};
+    let mut classify = |error: ModelError, facts: FailureFacts| {
+        *failure = facts;
+        error
+    };
     if let Some(model) = crate::model_catalog::environment::selected(selected)? {
         if context.is_some() {
             return Err(ModelError::new("model_context_selection_unavailable"));
         }
         return Ok(model.with_provider_id(selected["modelProviderId"].as_str()));
     }
-    let config = read(&home.join("llm-providers.json"))?;
-    let mut resolved = resolve_with_context(&config, selected, context)?;
+    let config = read(&home.join("llm-providers.json"))
+        .map_err(|e| classify(e, FailureFacts::new(S::Config, C::ConfigReadFailed)))?;
+    let mut resolved = resolve_with_context(&config, selected, context)
+        .map_err(|e| classify(e, FailureFacts::new(S::Selection, C::BindingInvalid)))?;
     let oauth = if resolved.auth_method != "api_key" {
         let oauth = crate::model_oauth::ModelOAuth::load(
             home,
             &resolved.credential_key,
             &resolved.auth_method,
-            ModelBinding::new(home, &config, selected)?,
+            ModelBinding::new(home, &config, selected)
+                .map_err(|e| classify(e, FailureFacts::new(S::Config, C::BindingInvalid)))?,
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|e| classify(e, FailureFacts::new(S::Oauth, C::OauthFailed)))?;
         let base = crate::model_oauth::endpoints(
             home,
             &resolved.auth_method,
             crate::model_oauth::provider(&resolved.auth_method).unwrap()["baseUrl"]
                 .as_str()
                 .unwrap(),
-        )?
+        )
+        .map_err(|e| classify(e, FailureFacts::new(S::Oauth, C::OauthFailed)))?
         .0;
+        if resolved.auth_method == "oauth_chatgpt"
+            && let Some(entry) =
+                crate::subscription_catalog::cached_model(home, &oauth, &resolved.model).await
+        {
+            resolved.context_window = entry.context_window.or(resolved.context_window);
+            resolved.generation.supports_vision = entry.supports_vision;
+            resolved.generation.supports_reasoning = entry.supports_reasoning;
+            if resolved.generation.effort == "default"
+                && let Some(default) = entry.reasoning_default_effort
+            {
+                resolved.generation.effort = default;
+            }
+        }
         resolved.endpoint = format!("{base}/responses");
         Some(oauth)
     } else {
         None
     };
     let secret = if resolved.auth_method == "api_key" && resolved.key_configured {
-        let helper = if let Some(path) = std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-            std::path::PathBuf::from(path)
-        } else {
-            std::env::current_exe()
-                .map_err(|_| ModelError::new("credential_helper_unavailable"))?
-                .parent()
-                .ok_or(ModelError::new("credential_helper_unavailable"))?
-                .join("peer-credential-helper")
-        };
-        let client = HelperClient::new(&helper, home, Duration::from_secs(10))
-            .map_err(|_| ModelError::new("credential_helper_unavailable"))?;
+        let client = HelperClient::for_home(home)
+            .map_err(|facts| classify(ModelError::new("credential_helper_unavailable"), facts))?;
         Some(
             client
                 .get(&resolved.credential_key, cancel)
                 .await
-                .map_err(|_| ModelError::new("model_credential_unavailable"))?
-                .ok_or(ModelError::new("model_credential_missing"))?,
+                .map_err(|e| {
+                    classify(
+                        ModelError::new("model_credential_unavailable"),
+                        client.failure_facts(Some(e)),
+                    )
+                })?
+                .ok_or_else(|| {
+                    classify(
+                        ModelError::new("model_credential_missing"),
+                        client.failure_facts(None),
+                    )
+                })?,
         )
     } else {
         None

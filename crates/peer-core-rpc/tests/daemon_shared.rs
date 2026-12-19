@@ -448,6 +448,29 @@ async fn runtime_reprobe_discovers_cli_installed_after_shared_daemon_initializes
         .unwrap()
         .unwrap();
     assert_eq!(recovered["version"], "0.174.0", "{recovered}");
+    assert_eq!(
+        recovered["diagnostic"], "runtime_account_unverified",
+        "{recovered}"
+    );
+    assert_eq!(recovered["admitted"], false);
+    assert!(recovered["capabilities"].is_null());
+    // Account-backed probing starts only after the owner saves the instance.
+    client
+        .request(
+            "runtime.instances.upsert",
+            json!({"instance": {
+                "instanceId":"codex-default", "manifestId":"codex","authMode":"byos",
+                "displayName":"Offline Codex","enabled":true,"binaryPath":codex
+            }}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let recovered = client
+        .request("runtime.probe", json!({"kind":"codex"}))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(recovered["protocol"], "codex_app_server", "{recovered}");
     assert_eq!(recovered["diagnostic"], Value::Null);
     assert_eq!(recovered["admitted"], false);
@@ -489,7 +512,32 @@ async fn runtime_reprobe_daemon_child() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
+async fn codex_direct_rpc_stream_resume_approval_and_usage() {
+    codex_fixture("clean").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_direct_rpc_stop_fences_execution_and_pending_approval() {
+    codex_fixture("approval-stop").await;
+    codex_fixture("disconnect").await;
+    codex_fixture("stop").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_direct_rpc_cold_start_and_switch() {
+    codex_fixture("switch").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_direct_rpc_unauthorized_diagnostic_is_private() {
+    codex_fixture("unauth").await;
+}
+#[cfg(unix)]
+#[path = "support/external_approval.rs"]
+mod external_approval;
+
+#[cfg(unix)]
+async fn codex_fixture(case: &str) {
     use std::os::unix::fs::PermissionsExt;
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
@@ -549,9 +597,22 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
             }
         })
         .await
-        .expect("matching project activity")
+        .unwrap_or_else(|_| panic!("matching project activity {anchor}: {phase}"))
     }
 
+    let discovered = call(&mut client, "runtime.probe", json!({"kind":"codex"})).await;
+    assert_eq!(discovered["admitted"], false, "{discovered}");
+    assert_eq!(discovered["diagnostic"], "runtime_account_unverified");
+    let saved = call(
+        &mut client,
+        "runtime.instances.upsert",
+        json!({"instance": {
+            "instanceId":"codex-default","manifestId":"codex","authMode":"byos",
+            "displayName":"Offline Codex","enabled":true,"binaryPath":offline_codex
+        }}),
+    )
+    .await;
+    assert!(saved["revision"].is_number(), "{saved}");
     let result = call(&mut client, "runtime.probe", json!({"kind":"codex"})).await;
     assert_eq!(result["admitted"], true, "{result}");
     assert_eq!(result["capabilities"]["models"], json!(["gpt-5.5"]));
@@ -565,11 +626,30 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
     .await;
     assert_eq!(bot["ok"], true, "{bot}");
     let ws = bot["workspaceId"].as_str().unwrap();
-    let conversation = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let bot_id = peer_project_agent::BotProfileStore::new(data.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let conversation = peer_store::matter::v10::MatterKernelV10::open_live(data.path())
+        .unwrap()
+        .logical_for_bot(ws, &bot_id)
+        .unwrap()
+        .unwrap();
+    let db =
+        rusqlite::Connection::open(data.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let anchor_for = |id: &str| {
+        db.query_row(
+            "SELECT input_ref FROM input_admissions WHERE input_id=?",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
     let created = call(
         &mut client,
         "project.profile.update",
-        json!({"workspaceId":ws,"runtimeBinding":{"kind":"codex"}}),
+        json!({"workspaceId":ws,"runtimeBinding":{"kind":"codex","instanceId":"codex-default","model":"gpt-5.5","effort":"high"}}),
     )
     .await;
     assert_eq!(
@@ -586,57 +666,47 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         true
     );
 
-    for (id, prompt) in [
-        ("first", "FIRST_CODEX_REPLY"),
-        ("resume", "RESUMED_CODEX_REPLY"),
-    ] {
-        let mut params = json!({"workspaceId":ws, "inputId":id, "text":prompt});
-        if id == "resume" {
-            let mismatch = call(
-                &mut client,
-                "project.bot.submitInput",
-                json!({
-                    "workspaceId":ws, "inputId":"cross-runtime", "text":"Do not switch",
-                    "runtimeOverride":{"kind":"peer"},
-                }),
-            )
-            .await;
-            assert_eq!(mismatch["code"], "CONVERSATION_RUNTIME_LOCKED");
-            assert_eq!(mismatch["lockedInstanceId"], "codex-default");
-            params["runtimeOverride"] = json!({
-                "kind":"codex","instanceId":"codex-default","model":"gpt-5.5","effort":"high"
-            });
+    if matches!(case, "clean" | "switch") {
+        for (id, prompt) in [
+            ("first", "FIRST_CODEX_REPLY"),
+            ("resume", "RESUMED_CODEX_REPLY"),
+        ] {
+            let mut params = json!({"workspaceId":ws, "inputId":id, "text":prompt});
+            if id == "resume" {
+                params["runtimeOverride"] = json!({
+                    "kind":"codex","instanceId":"codex-default","model":"gpt-5.5","effort":"high"
+                });
+            }
+            let result = call(&mut client, "project.bot.submitInput", params).await;
+            assert_eq!(result["ok"], true, "{result}");
+            let anchor = anchor_for(id);
+            let first = next_activity(&mut client, &anchor, "responding").await;
+            assert_eq!(first["replyText"], &prompt[..5]);
+            let done = next_activity(&mut client, &anchor, "done").await;
+            assert_eq!(done["replyText"], prompt);
         }
-        let result = call(&mut client, "project.bot.submitInput", params).await;
-        assert_eq!(result["ok"], true, "{result}");
-        let anchor = format!("input-{id}");
-        let first = next_activity(&mut client, &anchor, "responding").await;
-        assert_eq!(first["replyText"], &prompt[..5]);
-        let done = next_activity(&mut client, &anchor, "done").await;
-        assert_eq!(done["replyText"], prompt);
+        let trace = fs::read_to_string(cwd.path().join("fixture-thread-requests")).unwrap();
+        let methods: Vec<_> = trace
+            .lines()
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(methods, ["thread/start", "thread/resume"]);
+        let ledger = pending::pending_rows(data.path());
+        let rows: Vec<Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["runtimeKind"], "codex");
+            assert_eq!(row["conversationId"], conversation);
+            assert_eq!(row["botId"], ws);
+            assert_eq!(row["inputTokens"], 8);
+            assert_eq!(row["cacheReadTokens"], 5);
+            assert_eq!(row["outputTokens"], 4);
+            assert_eq!(row["costBasis"], "subscription_equivalent");
+        }
     }
-    let trace = fs::read_to_string(cwd.path().join("fixture-thread-requests")).unwrap();
-    let methods: Vec<_> = trace
-        .lines()
-        .map(|line| line.split(' ').next().unwrap())
-        .collect();
-    assert_eq!(methods, ["thread/start", "thread/resume"]);
-    let ledger = fs::read_to_string(data.path().join("usage/requests.jsonl")).unwrap();
-    let rows: Vec<Value> = ledger
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 2);
-    for row in rows {
-        assert_eq!(row["runtimeKind"], "codex");
-        assert_eq!(row["conversationId"], conversation);
-        assert_eq!(row["botId"], ws);
-        assert_eq!(row["inputTokens"], 8);
-        assert_eq!(row["cacheReadTokens"], 5);
-        assert_eq!(row["outputTokens"], 4);
-        assert_eq!(row["costBasis"], "subscription_equivalent");
-    }
-
     let vault_file = format!(
         "fixture file vault {}",
         data.path()
@@ -657,6 +727,12 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
             "fixture approval",
             "deny",
             "APPROVAL_DECLINE",
+        ),
+        (
+            "disconnect",
+            "fixture approval disconnect",
+            "disconnect",
+            "",
         ),
         ("approval-stop", "fixture approval stop", "stop", ""),
         (
@@ -680,10 +756,13 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         (
             "file-allow",
             "fixture file workspace",
-            "allow_once",
+            "automatic_accept",
             "APPROVAL_ACCEPT",
         ),
     ] {
+        if !(case == "clean" && !matches!(id, "approval-stop" | "disconnect") || case == id) {
+            continue;
+        }
         if id == "file-outside" {
             let policy = call(
                 &mut client,
@@ -694,6 +773,7 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
             )
             .await;
             assert_eq!(policy["ok"], true, "{policy}");
+            fs::write(cwd.path().join("fixture-policy-reset"), "").unwrap();
         }
         let sent = call(
             &mut client,
@@ -702,12 +782,41 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         )
         .await;
         assert_eq!(sent["ok"], true, "{sent}");
-        let anchor = format!("input-{id}");
+        let anchor = anchor_for(id);
         let activity = next_activity(&mut client, &anchor, "thinking").await;
         let turn = activity["turnId"].as_str().unwrap();
-        if decision == "automatic_decline" {
+        if matches!(decision, "automatic_decline" | "automatic_accept") {
             let done = next_activity(&mut client, &anchor, "done").await;
             assert_eq!(done["replyText"], expected);
+            assert!(
+                !db.prepare("SELECT 1 FROM external_protocol_approvals WHERE turn_id=?")
+                    .unwrap()
+                    .exists([turn])
+                    .unwrap()
+            );
+            let reviewed = cwd.path().canonicalize().unwrap().join("reviewed.txt");
+            if decision == "automatic_accept" {
+                // ADR 154 auto_workspace permits a scoped write without a second prompt.
+                assert_eq!(fs::read_to_string(&reviewed).unwrap(), "fixture content");
+                assert!(
+                    done["segments"]
+                        .to_string()
+                        .contains(reviewed.to_str().unwrap()),
+                    "{done}"
+                );
+            } else {
+                assert!(!reviewed.exists());
+            }
+            let cards = call(&mut client, "project.bot.listApprovals", json!({
+                "directTurn":true,"workspaceId":ws,"conversationId":conversation,"streamId":turn,
+            })).await;
+            assert!(
+                !cards["directCards"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|card| card["resolvedState"] == "open")
+            );
             continue;
         }
         let approval = tokio::time::timeout(Duration::from_secs(8), async {
@@ -720,22 +829,29 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("review card");
+        }).await.unwrap_or_else(|_| panic!("review card for {id}"));
+        if decision == "allow_once" {
+            external_approval::probe(
+                &db,
+                data.path(),
+                ws,
+                &conversation,
+                approval["refs"]["approvalId"].as_str().unwrap(),
+            );
+        }
         assert_eq!(approval["allowedDecisions"], json!(["allow_once", "deny"]));
         let review: Value =
             serde_json::from_str(approval["approvalReview"].as_str().unwrap()).unwrap();
         let workspace = cwd.path().canonicalize().unwrap();
-        if id == "file-allow" {
-            assert_eq!(
-                review["arguments"]["changes"][0]["path"],
-                json!(workspace.join("reviewed.txt"))
-            );
-        } else {
-            assert_eq!(
-                review["arguments"]["command"],
-                "/usr/bin/printf '%s\\n' 'fixture command'"
-            );
-            assert_eq!(review["arguments"]["cwd"], json!(workspace.join("nested")));
+        assert_eq!(
+            review["arguments"]["command"],
+            "/usr/bin/printf '%s\\n' 'fixture command'"
+        );
+        assert_eq!(review["arguments"]["cwd"], json!(workspace.join("nested")));
+        if decision == "disconnect" {
+            fs::write(cwd.path().join("fixture-drop-transport"), "").unwrap();
+            next_activity(&mut client, &anchor, "error").await;
+            continue;
         }
         if decision == "stop" {
             let started = std::time::Instant::now();
@@ -779,45 +895,87 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         assert_eq!(done["replyText"], expected);
     }
 
-    let sent = call(
-        &mut client,
-        "project.bot.submitInput",
-        json!({"workspaceId":ws, "inputId":"stop", "text":"fixture stop"}),
-    )
-    .await;
-    assert_eq!(sent["ok"], true, "{sent}");
-    let live = next_activity(&mut client, "input-stop", "responding").await;
-    let started = std::time::Instant::now();
-    let stopped = call(
-        &mut client,
-        "project.bot.stopResponse",
-        json!({"workspaceId":ws, "turnId":live["turnId"]}),
-    )
-    .await;
-    assert_eq!(stopped["ok"], true, "{stopped}");
-    next_activity(&mut client, "input-stop", "stopped").await;
-    let elapsed = started.elapsed();
-    println!("codex_rpc_stop_ms={}", elapsed.as_millis());
-    assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
-
-    let sent = call(
-        &mut client,
-        "project.bot.submitInput",
-        json!({"workspaceId":ws, "inputId":"unauth", "text":"fixture unauthorized"}),
-    )
-    .await;
-    assert_eq!(sent["ok"], true, "{sent}");
-    next_activity(&mut client, "input-unauth", "error").await;
-    let history = fs::read_to_string(
-        data.path()
-            .join("conversations")
-            .join(format!("{conversation}.jsonl")),
-    )
-    .unwrap();
-    assert!(
-        history.contains("codex_unauthorized") && history.contains("codex login"),
-        "{history}"
-    );
+    if case == "stop" {
+        let sent = call(
+            &mut client,
+            "project.bot.submitInput",
+            json!({"workspaceId":ws, "inputId":"stop", "text":"fixture stop"}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let live = next_activity(&mut client, &anchor_for("stop"), "responding").await;
+        let started = std::time::Instant::now();
+        let stopped = call(
+            &mut client,
+            "project.bot.stopResponse",
+            json!({"workspaceId":ws, "turnId":live["turnId"]}),
+        )
+        .await;
+        assert_eq!(stopped["ok"], true, "{stopped}");
+        next_activity(&mut client, &anchor_for("stop"), "stopped").await;
+        let elapsed = started.elapsed();
+        println!("codex_rpc_stop_ms={}", elapsed.as_millis());
+        assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
+    }
+    if matches!(case, "stop" | "approval-stop" | "disconnect") {
+        tokio::time::timeout(Duration::from_secs(5),async{
+            while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id=? AND state='effect_unknown' AND retryable=0").unwrap().exists([case]).unwrap(){tokio::time::sleep(Duration::from_millis(20)).await;}
+        }).await.unwrap();
+        assert!(
+            !db.prepare("SELECT 1 FROM external_protocol_approvals WHERE phase='open'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let blocked = call(
+            &mut client,
+            "project.conversation.setRuntime",
+            json!({"workspaceId":ws,"runtimeBinding":{"kind":"peer","instanceId":"peer-builtin"}}),
+        )
+        .await;
+        assert_ne!(blocked["ok"], true);
+        assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_id=? AND state='effect_unknown' AND retryable=0").unwrap().exists([case]).unwrap());
+    }
+    if case == "unauth" {
+        let sent = call(
+            &mut client,
+            "project.bot.submitInput",
+            json!({"workspaceId":ws, "inputId":"unauth", "text":"fixture unauthorized"}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let error = next_activity(&mut client, &anchor_for("unauth"), "error").await;
+        assert!(!error.to_string().contains("codex login"), "{error}");
+        assert!(db.prepare("SELECT 1 FROM foreground_execution_records WHERE record_json LIKE '%codex_unauthorized%' AND record_json LIKE '%codex login%'").unwrap().exists([]).unwrap());
+        assert!(
+            !data
+                .path()
+                .join("conversations")
+                .join(format!("{conversation}.jsonl"))
+                .exists()
+        );
+    }
+    if case == "switch" {
+        // Switching in-place to Peer Core succeeds without CONVERSATION_RUNTIME_LOCKED.
+        let switched = call(
+            &mut client,
+            "project.conversation.setRuntime",
+            json!({
+                "workspaceId": ws,
+                "runtimeBinding": {"kind": "peer", "instanceId": "peer-builtin"},
+            }),
+        )
+        .await;
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert_eq!(
+            switched["threadRuntime"]["lockedRuntime"]["instanceId"],
+            "peer-builtin"
+        );
+    }
+    if case == "clean" {
+        assert!(!cwd.path().join("fixture-policy-reset").exists());
+        assert_eq!(db.query_row("SELECT count(*) FROM external_protocol_approvals WHERE protocol='codex' AND phase='closed'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
     client.shutdown_daemon().await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(5), daemon.wait())
@@ -827,3 +985,6 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
             .success()
     );
 }
+
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

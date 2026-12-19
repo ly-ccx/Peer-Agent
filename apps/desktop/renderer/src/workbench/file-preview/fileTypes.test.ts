@@ -19,7 +19,7 @@ test('uses preview for document-like kinds and source for code-like kinds', () =
   assert.equal(defaultModeForKind('markdown'), 'preview');
   assert.equal(defaultModeForKind('json'), 'preview');
   assert.equal(defaultModeForKind('image'), 'preview');
-  assert.equal(defaultModeForKind('html'), 'source');
+  assert.equal(defaultModeForKind('html'), 'preview');
   assert.equal(defaultModeForKind('code'), 'source');
   assert.equal(defaultModeForKind('unknown'), 'source');
 });

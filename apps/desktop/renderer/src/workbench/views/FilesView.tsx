@@ -5,6 +5,7 @@ import { DirectoryRecoveryError, restoreDirectoryTree, type DirectoryReading } f
 import { useDirectoryReadingPosition } from '../useDirectoryReadingPosition';
 import { isImeKey } from '../../chat/state/compositionGuard';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useWorkbenchOptional } from '../WorkbenchContext';
@@ -30,6 +31,11 @@ interface FilesViewProps {
   readonly onRememberReading?: (reading: DirectoryReading) => void;
   readonly isZh: boolean;
   readonly workspacePath: string | null;
+  /** 目录导航把刷新、自动检查和引用收进自己的 40px 工具栏。 */
+  readonly embeddedInNavigator?: boolean;
+  readonly navigatorActionHost?: HTMLElement | null;
+  readonly onRecheckSource?: () => void;
+  readonly navigatorTrailing?: ReactNode;
 }
 
 interface DirEntry {
@@ -120,7 +126,7 @@ function FileTreeIcon({ kind, open = false }: { readonly kind: FileVisualKind; r
 }
 
 function RefreshIcon() {
-  return <PeerIcon name="refresh" />;
+  return <PeerIcon name="refresh" size={14} />;
 }
 
 function NewFileIcon() {
@@ -297,7 +303,7 @@ function TreeNode({
   );
 }
 
-export function FilesView({ isZh, workspacePath, botWorkspaceId, task, active = true, reading, onRememberReading, readScopedDirectory, onOpenFile, onReadingReady }: FilesViewProps) {
+export function FilesView({ isZh, workspacePath, botWorkspaceId, task, active = true, reading, onRememberReading, readScopedDirectory, onOpenFile, onReadingReady, embeddedInNavigator = false, navigatorActionHost = null, onRecheckSource, navigatorTrailing }: FilesViewProps) {
   if (readScopedDirectory && !botWorkspaceId) throw new Error('Scoped directory presentation requires a bound Bot');
   const surfaceRef = useRef<HTMLDivElement>(null), mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -312,6 +318,8 @@ export function FilesView({ isZh, workspacePath, botWorkspaceId, task, active = 
   const [selectedIsDir, setSelectedIsDir] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
+  const [listingNotice, setListingNotice] = useState('');
+  const onListingNotice = useCallback((message: string) => setListingNotice(message), []);
   const [directoryNotices, setDirectoryNotices] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<CreateDraft | null>(null);
   const initialReading = useRef(reading?.root === rootPath ? reading : undefined);
@@ -783,49 +791,36 @@ export function FilesView({ isZh, workspacePath, botWorkspaceId, task, active = 
       child.isDir ? children.get(child.absPath) : undefined)
     : undefined;
 
+  const refreshLabel = onRecheckSource
+    ? (isZh ? '重新核对来源并刷新' : 'Recheck source and refresh')
+    : (isZh ? '刷新' : 'Refresh');
+  const automaticTitle = isZh
+    ? `自动检查更新${automatic.enabled ? '已开启' : '已关闭'}，仅在窗口前台检查`
+    : `Automatic update checks are ${automatic.enabled ? 'on' : 'off'} and run only while this window is in front`;
+  const directoryActions = <>
+    {!botWorkspaceId ? <>
+      <button type="button" className="workbench-files-toolbar-btn resource-source-icon" onClick={() => beginCreate('file')}
+        aria-label={isZh ? '新建文件' : 'New file'} title={isZh ? '新建文件' : 'New file'}><NewFileIcon /></button>
+      <button type="button" className="workbench-files-toolbar-btn resource-source-icon" onClick={() => beginCreate('dir')}
+        aria-label={isZh ? '新建文件夹' : 'New folder'} title={isZh ? '新建文件夹' : 'New folder'}><NewFolderIcon /></button>
+    </> : null}
+    <button type="button" className="workbench-files-toolbar-btn resource-source-icon" disabled={refreshing} aria-busy={refreshing}
+      aria-label={refreshLabel} title={refreshLabel} onClick={() => { onRecheckSource?.(); void refreshAllExpanded(); }}><RefreshIcon /></button>
+    {botWorkspaceId ? <button type="button" className="workbench-files-toolbar-btn resource-source-icon" aria-pressed={automatic.enabled} onClick={automatic.toggle}
+      aria-label={isZh ? '自动检查更新' : 'Check for updates automatically'} title={automaticTitle}>
+      <PeerIcon name="repeat" size={14} />
+      {automatic.enabled ? <span className="workbench-files-auto-dot" aria-hidden="true" /> : null}
+    </button> : null}
+    {botWorkspaceId ? <DirectoryFeedbackAction iconOnly onNotice={onListingNotice} reference={{ workspaceId: botWorkspaceId, kind: 'directory', path: rootPath, ...(task ? { task } : {}) }}
+      entries={children.get(rootPath)} selected={selected} incomplete={!!directoryNotices[rootPath]} active={active && !refreshing} isZh={isZh} /> : null}
+    {navigatorTrailing}
+  </>;
+
   return (
-    <div ref={surfaceRef} className="workbench-files">
-      <div className="workbench-files-toolbar" role="toolbar" aria-label={isZh ? '文件操作' : 'File actions'}>
-        <button
-          type="button"
-          className="workbench-files-toolbar-btn"
-          disabled={!!botWorkspaceId}
-          onClick={() => beginCreate('file')}
-          aria-label={isZh ? '新建文件' : 'New file'}
-          title={botWorkspaceId ? (isZh ? '此处当前只提供读取与导航。' : 'This view currently supports reading and navigation.') : (isZh ? '新建文件' : 'New file')}
-        >
-          <NewFileIcon />
-        </button>
-        <button
-          type="button"
-          className="workbench-files-toolbar-btn"
-          disabled={!!botWorkspaceId}
-          onClick={() => beginCreate('dir')}
-          aria-label={isZh ? '新建文件夹' : 'New folder'}
-          title={botWorkspaceId ? (isZh ? '此处当前只提供读取与导航。' : 'This view currently supports reading and navigation.') : (isZh ? '新建文件夹' : 'New folder')}
-        >
-          <NewFolderIcon />
-        </button>
-        <button
-          type="button"
-          className="workbench-files-toolbar-btn"
-          onClick={() => { void refreshAllExpanded(); }}
-          disabled={refreshing}
-          aria-busy={refreshing}
-          aria-label={isZh ? '刷新' : 'Refresh'}
-          title={isZh ? '刷新' : 'Refresh'}
-        >
-          <RefreshIcon />
-        </button>
-        {botWorkspaceId ? <button type="button" className="ui-button is-compact" aria-pressed={automatic.enabled} onClick={automatic.toggle}
-          title={isZh ? '仅在窗口前台检查，读取失败后可手动刷新。' : 'Checks only while this window is in the foreground. Refresh manually after a failure.'}>{isZh ? '自动检查更新' : 'Check for updates automatically'}</button> : null}
-      </div>
-      {botWorkspaceId && automatic.enabled && collectDirPathsToRefresh(rootPath, expanded).length > 64 ? <p className="resource-source-label" role="status">{isZh ? '自动检查范围有限；其余目录可手动刷新。' : 'Automatic checking is bounded. Refresh manually to include the remaining folders.'}</p> : null}
-      {botWorkspaceId && Object.entries(directoryNotices).map(([path, status]) => <p className="resource-source-label" key={path} role={status === 'truncated' ? 'status' : 'alert'}>
-        {path}: {directoryReadMessage(status, isZh)}
-      </p>)}
-      {botWorkspaceId && rootPath ? <DirectoryFeedbackAction reference={{ workspaceId: botWorkspaceId, kind: 'directory', path: rootPath, ...(task ? { task } : {}) }}
-        entries={children.get(rootPath)} selected={selected} incomplete={!!directoryNotices[rootPath]} active={active && !refreshing} isZh={isZh} /> : null}
+    <div ref={surfaceRef} className={`workbench-files${embeddedInNavigator ? ' workbench-files--embedded' : ''}`}>
+      {embeddedInNavigator
+        ? (navigatorActionHost ? createPortal(directoryActions, navigatorActionHost) : null)
+        : <div className="workbench-files-toolbar" role="toolbar" aria-label={isZh ? '文件操作' : 'File actions'}>{directoryActions}</div>}
       <label className="workbench-files-filter">
         <SearchIcon />
         <input
@@ -888,6 +883,11 @@ export function FilesView({ isZh, workspacePath, botWorkspaceId, task, active = 
         {/* 保留 rootEntry 引用，避免后续扩展时丢失根路径语义 */}
         <span className="workbench-files-root-meta" hidden data-root={rootEntry.absPath} />
       </div>
+      {botWorkspaceId && automatic.enabled && collectDirPathsToRefresh(rootPath, expanded).length > 64 ? <p className="resource-source-label" role="status">{isZh ? '自动检查范围有限；其余目录可手动刷新。' : 'Automatic checking is bounded. Refresh manually to include the remaining folders.'}</p> : null}
+      {botWorkspaceId && Object.entries(directoryNotices).map(([path, status]) => <p className="resource-source-label" key={path} role={status === 'truncated' ? 'status' : 'alert'}>
+        {path}: {directoryReadMessage(status, isZh)}
+      </p>)}
+      {listingNotice ? <div className="resource-directory-feedback-toast" role="status">{listingNotice}</div> : null}
     </div>
   );
 }

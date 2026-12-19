@@ -1,9 +1,12 @@
+import { matterWaitReason } from './collaboration';
 import type { MatterRun } from '@peer-agent/protocol';
 import type { BotWorkIndex } from '../state/botWorkState';
 import type { DrawerSession } from '../state/drawerState';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterGit, MatterStatus, MatterSummary } from '@peer-agent/protocol';
+import { effortShortLabel, type EffortLevel } from '../../chat/state/preferences';
+import { executorKindFromRuntime, resolveRuntimeBrandId, type ExecutorKind } from '../runtimeBrandCatalog';
 import { PeerIcon, type PeerIconName } from '../../ui/icons';
 
 const statusLabels: Record<MatterStatus | 'needsYou' | 'failed', [string, string, PeerIconName?]> = {
@@ -26,7 +29,13 @@ export function MatterBadge({ status, isZh }: { status: keyof typeof statusLabel
 
 export function matterSubline(row: MatterSummary, isZh: boolean) {
   if (row.cancelSettling) return isZh ? '取消处理中' : 'Cancelling';
-  if (row.waitReason) return isZh ? `等 ${row.waitReason}` : `Waiting for ${row.waitReason}`;
+  if (row.waitingOn === 'target_repository') return isZh ? '请选择目标仓库' : 'Select a target repository';
+  if (row.lifecycleState === 'cancelled') return row.cancelReason || (isZh ? '已取消' : 'Cancelled');
+  if (row.waitReason) {
+    const reason = matterWaitReason(row.waitReason, isZh);
+    if (reason !== row.waitReason) return reason;
+    return isZh ? `等 ${reason}` : `Waiting for ${reason}`;
+  }
   if (row.cancelReason) return row.cancelReason;
   if (row.needsYou) return isZh ? '等待你的决定' : 'Waiting for your decision';
   return ({
@@ -67,6 +76,7 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
 const runLabels: Record<string, readonly [string, string]> = {
   queued: ['排队中', 'Queued'], running: ['运行中', 'Running'], settled: ['已结束', 'Finished'], succeeded: ['已完成', 'Completed'], completed: ['已完成', 'Completed'],
   waiting: ['等待中', 'Waiting'], unknown: ['结果待核对', 'Outcome unconfirmed'],
+  verification_failed: ['核对待确认', 'Verification pending'],
 };
 export function matterRunStatusLabel(status: string, i18n: I18nRuntime) {
   const known = WORK_SESSION_STATUSES.find(value => value === status);
@@ -79,13 +89,116 @@ export function runSession(run: MatterRun, workIndex: BotWorkIndex): DrawerSessi
   return session && (session.followUpEpoch ?? 0) === run.followUpEpoch ? session : undefined;
 }
 
-export function matterRunRole(run: MatterRun, session: DrawerSession | undefined, isZh: boolean) {
-  return session?.title || (run.executionMode === 'read_only_review'
-    ? (isZh ? '审阅' : 'Review')
-    : (run.role === 'worker' ? (isZh ? '协作助手' : 'Worker') : run.role));
+function normalizeMatterTitle(value: string) {
+  return value.trim().replace(/^#\d+\s+/, '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-export function matterRunModel(session: DrawerSession | undefined, isZh: boolean) {
-  return [session?.modelLabel || (isZh ? '模型缺失' : 'Model unavailable'),
-    session?.modelEffort || (isZh ? '强度缺失' : 'Effort unavailable')].join(' · ');
+function matterRunSemanticRole(run: MatterRun, isZh: boolean) {
+  const base = run.executionMode === 'read_only_review'
+    ? (isZh ? '审阅' : 'Review')
+    : run.role === 'worker'
+      ? (isZh ? '协作助手' : 'Worker')
+      : run.role?.trim() || (isZh ? '执行记录' : 'Run');
+  if (run.followUpEpoch > 0) {
+    return isZh ? `${base} · 第 ${run.followUpEpoch + 1} 轮` : `${base} · Round ${run.followUpEpoch + 1}`;
+  }
+  return base;
+}
+
+export function matterRunRole(
+  run: MatterRun,
+  session: DrawerSession | undefined,
+  isZh: boolean,
+  matterTitle?: string,
+) {
+  const rawTitle = session?.title?.trim();
+  if (rawTitle && (!matterTitle || normalizeMatterTitle(rawTitle) !== normalizeMatterTitle(matterTitle))) {
+    return rawTitle;
+  }
+  return matterRunSemanticRole(run, isZh);
+}
+
+type SessionRuntimeHint = DrawerSession & {
+  readonly executorKind?: string;
+  readonly runtimeManifestId?: string | null;
+};
+
+function resolveEngineFallback(rawEngine: string, explicitManifestId?: string | null): { readonly kind: ExecutorKind; readonly manifestId: string | null } {
+  const trimmed = rawEngine.trim();
+  const hyphenated = trimmed.toLowerCase().replace(/_/g, '-');
+  if (!hyphenated || hyphenated === 'peer' || hyphenated === 'peer-native' || hyphenated === 'native') {
+    const manifest = explicitManifestId?.trim();
+    if (manifest && manifest !== 'peer') {
+      const brand = resolveRuntimeBrandId(manifest);
+      return {
+        kind: executorKindFromRuntime('acp', brand ?? manifest),
+        manifestId: brand ?? manifest,
+      };
+    }
+    return { kind: 'peer', manifestId: null };
+  }
+  if (hyphenated.startsWith('codex')) {
+    return { kind: 'codex', manifestId: resolveRuntimeBrandId(trimmed) ?? 'codex' };
+  }
+  if (hyphenated.startsWith('claude')) {
+    return { kind: 'claude-code', manifestId: resolveRuntimeBrandId(trimmed) ?? 'claude_code' };
+  }
+  const brand = resolveRuntimeBrandId(explicitManifestId) ?? resolveRuntimeBrandId(trimmed);
+  if (brand) {
+    return {
+      kind: executorKindFromRuntime('acp', brand),
+      manifestId: brand,
+    };
+  }
+  if (hyphenated === 'opencode' || hyphenated === 'gemini-cli') {
+    return { kind: hyphenated, manifestId: hyphenated };
+  }
+  return { kind: 'acp', manifestId: explicitManifestId?.trim() || hyphenated };
+}
+
+export function matterRunExecutor(
+  run: MatterRun,
+  session?: SessionRuntimeHint,
+): { readonly kind: ExecutorKind; readonly manifestId: string | null } {
+  const identity = run.runtimeIdentity ?? session?.runtimeIdentity;
+  if (identity?.runRuntimeKind) {
+    const manifestId = identity.manifestId ?? null;
+    const kind = executorKindFromRuntime(identity.runRuntimeKind, manifestId);
+    return {
+      kind,
+      manifestId: kind === 'peer' ? null : (manifestId || identity.runRuntimeKind),
+    };
+  }
+  if (run.engine?.trim()) {
+    return resolveEngineFallback(run.engine, session?.runtimeManifestId);
+  }
+  if (session?.executorKind?.trim() || session?.runtimeManifestId?.trim()) {
+    return resolveEngineFallback(session.executorKind ?? '', session.runtimeManifestId);
+  }
+  return { kind: 'peer', manifestId: null };
+}
+
+function usableMetaValue(value: string | null | undefined) {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'default') return undefined;
+  return trimmed;
+}
+
+export function matterRunModel(
+  session: DrawerSession | undefined,
+  isZh: boolean,
+  run?: MatterRun,
+) {
+  const model = usableMetaValue(session?.modelLabel)
+    ?? usableMetaValue(session?.modelId)
+    ?? usableMetaValue(run?.model)
+    ?? usableMetaValue(run?.runtimeIdentity?.model);
+  const rawEffort = usableMetaValue(session?.modelEffort)
+    ?? usableMetaValue(run?.effort)
+    ?? usableMetaValue(run?.runtimeIdentity?.effort);
+  const effort = rawEffort ? effortShortLabel(rawEffort as EffortLevel, isZh) : undefined;
+  if (model && effort) return `${model} · ${effort}`;
+  if (model) return model;
+  if (effort) return effort;
+  return '';
 }

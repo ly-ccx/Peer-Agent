@@ -491,7 +491,7 @@ pub(crate) fn contains_secret(value: &str) -> bool {
     use std::sync::LazyLock;
     static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)(?:^|[^a-z0-9])(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
+            r"(?i)(?-u:\b)(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
             r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
             r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}",
             r"|bearer\s+|api[_-]?key\s*[:=]|token\s*[:=]|password\s*[:=]",
@@ -500,4 +500,171 @@ pub(crate) fn contains_secret(value: &str) -> bool {
         .expect("credential pattern")
     });
     CREDENTIAL.is_match(value)
+}
+
+/// Admission requires a credential value. Keep the broader redaction matcher
+/// for metadata and any preview that could disclose user data.
+pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
+    use std::sync::LazyLock;
+
+    static FORMATS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?-u:\b)(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
+            r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
+            r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})",
+            r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+        ))
+        .expect("credential value formats")
+    });
+    static BEARER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?-u:\b)bearer[ \t]+([^\s"'\x60<>]+)"#).expect("bearer value")
+    });
+    static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?i)\b(?:api[_-]?key|token|password|secret|cookie)["']?[ \t]*[:=][ \t]*"#,
+            r#"(?:"([a-z0-9._~+/=-]+)"|'([a-z0-9._~+/=-]+)')"#,
+            r#"|[?&](?:api[_-]?key|token|password|secret|cookie)=([a-z0-9._~+/=-]+)"#,
+            r#"(?:$|[\s"'&#])"#
+        ))
+        .expect("credential assignments")
+    });
+
+    peer_store::memory_markdown::credential_kind(value).is_some()
+        || FORMATS.is_match(value)
+        || BEARER
+            .captures_iter(value)
+            .any(|candidate| opaque_credential(&candidate[1]))
+        || ASSIGNMENT.captures_iter(value).any(|candidate| {
+            candidate
+                .iter()
+                .skip(1)
+                .flatten()
+                .any(|value| opaque_credential(value.as_str()))
+        })
+}
+
+fn opaque_credential(value: &str) -> bool {
+    if value.len() < 20
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~+/=-".contains(&byte))
+    {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if [
+        "placeholder",
+        "example",
+        "dummy",
+        "redacted",
+        "your_",
+        "changeme",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    let mut distinct = [false; 128];
+    for byte in value.bytes() {
+        distinct[usize::from(byte)] = true;
+    }
+    let digit_runs = value
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .count();
+    let symbols = value.bytes().filter(|byte| b"~-+/=".contains(byte)).count();
+    let mixed_case = value.bytes().any(|byte| byte.is_ascii_uppercase())
+        && value.bytes().any(|byte| byte.is_ascii_lowercase());
+    // A single numeric suffix also occurs in versioned identifiers.
+    distinct.into_iter().filter(|present| *present).count() >= 8
+        && (digit_runs >= 2
+            || value.bytes().all(|byte| byte.is_ascii_digit())
+            || symbols >= 2 && (mixed_case || digit_runs > 0))
+}
+
+#[cfg(test)]
+pub(crate) const ORDINARY_PATHS: &[&str] = &[
+    "task-workspace",
+    "task-workspace-panel-view.tsx",
+    "apps/desktop/renderer/src/project-agent/task-workspace/TaskBranchLineage.tsx",
+    "apps/desktop/renderer/src/project-agent/task-workspace-panel-view.tsx",
+    "PeerAgent/task-440-handoff-card-upgrade",
+    "disk-cache-reconciliation-store.rs",
+    "mask-preview-controller-view.ts",
+    "ask-gate-decision-panel.tsx",
+    "desk-layout-configuration.json",
+    "flask-session-middleware-auth.py",
+];
+
+#[cfg(test)]
+pub(crate) const CREDENTIAL_VALUES: &[&str] = &[
+    "sk-ant-a1b2c3d4e5f6g7h8",
+    "sk-live-a1b2c3d4e5f6g7h8",
+    "sk-test-a1b2c3d4e5f6g7h8",
+    "sk-1234567890abcdef12345678",
+    "OPENAI_API_KEY=sk-1234567890abcdef1234",
+    r#""api_key":"sk-1234567890abcdef1234""#,
+    "Bearer sk-1234567890abcdef1234",
+    "foo-sk-1234567890",
+    "sk-proj-a1b2c3d4e5f6g7h8",
+    "ghp_a1b2c3d4e5f6g7h8",
+    "github_pat_a1b2c3d4e5f6g7h8",
+    "xoxb-a1b2c3d4e5f6g7h8",
+    "AKIA1234567890ABCDEF",
+    "eyJhbGciOiJI.alGciOiJI0F.zfgH0jK7lXy",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----",
+    "Authorization: Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+    "Authorization: Bearer tok_live_8a9b0c1d2e3f4g5h",
+    "password = 'r7X3sP5lN9fJ2hY6vK4d'",
+    "https://service.invalid/?token=r7X3sP5lN9fJ2hY6vK4d&format=text",
+    r#"{"api_key":"r7X3sP5lN9fJ2hY6vK4d"}"#,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_paths_do_not_start_a_key_inside_a_word() {
+        for path in ORDINARY_PATHS {
+            assert!(!contains_secret(path), "{path}");
+            assert!(!contains_high_confidence_secret(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn hard_rejection_requires_credential_values() {
+        for text in [
+            "Bearer Scope",
+            "Bearer AuthorizationTokenForRequest",
+            "Bearer AuthorizationTokenForRequest2026",
+            "Bearer token",
+            "Bearer <example-token>",
+            "Bearer ${ACCESS_TOKEN}",
+            "Bearer your_api_token_123456789",
+            "token: string",
+            "api_key: Option<String>",
+            "password = req.body",
+            "password = req.body.someLongPasswordField",
+            "secret: true",
+            "cookie: header",
+            "token: 'dummy_token_123456789012345'",
+            "grep 'Bearer ' docs",
+            "grep 'api_key:' src/",
+        ] {
+            assert!(!contains_high_confidence_secret(text), "{text}");
+        }
+        for text in CREDENTIAL_VALUES {
+            assert!(contains_high_confidence_secret(text));
+        }
+    }
+
+    #[test]
+    fn redaction_still_masks_credential_like_metadata() {
+        for text in ["Bearer Scope", "token: string", "api_key: Option<String>"] {
+            assert!(contains_secret(text));
+        }
+    }
 }

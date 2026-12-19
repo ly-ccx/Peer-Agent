@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const requireDesktop = createRequire(new URL('../apps/desktop/package.json', import.meta.url));
 // Use the same CSS parser as the renderer's Vite build.
 const { parse, list } = createRequire(requireDesktop.resolve('vite/package.json'))('postcss');
-const radiusName = /^--ui-radius-(detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
+const radiusName = /^--ui-radius-(sm|detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
 const iconGlyph = /^[\s→←↑↓↗↘↙↖▶▼►▾▸◀▲✕×✓✔✖⚠⚙☰★☆◆◇●○+−\-\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+$/u;
 const privateGlyph = /[\uE000-\uF8FF]/u;
 
@@ -76,6 +76,16 @@ function isInvisibleBorder(value) {
   return /^(?:(?:0(?:px)?|none|hidden|transparent)\s*)+$|^\d+(?:\.\d+)?px\s+(?:solid|dashed)\s+transparent$/i.test(value.trim());
 }
 
+const segmentedStrokeSelector = /(?:appearance-segmented|shortcut-send-choice|security-segments|mcp-segment|usage-segment-quiet|usage-segment|workbench-diff-segmented|workbench-diff-segment|bot-tray-segments|bot-tray-seg|bot-segment-thumb|capability-tabs|skill-view-tabs|skill-sub-tabs|skill-marketplace-install-scope|pa-dropdown-tabs|pa-dropdown-tab|resource-document-modes|resource-document-mode|resource-source-segments|resource-source-segment|reasoning-request-channel-options|peer-canvas-segments|peer-canvas-segment)(?=__|--|[^\w-]|$)/;
+
+function isSegmentStroke(prop, value) {
+  const trimmed = value.trim();
+  if (/^border(?:-(?:top|right|bottom|left|block|inline|start|end))?$/.test(prop)) return !/^(?:0|0px|none|hidden)$/.test(trimmed);
+  if (/^border-(?:width|(?:top|right|bottom|left|block|inline|start|end)-width)$/.test(prop)) return !/^(?:0|0px)$/.test(trimmed);
+  if (/^border-(?:style|(?:top|right|bottom|left|block|inline|start|end)-style)$/.test(prop)) return !/^(?:none|hidden)$/.test(trimmed);
+  return false;
+}
+
 function checkCssEdges(file, css, fail) {
   const relative = file.replaceAll('\\', '/').replace(/^.*\/renderer\/src\//, '');
   const isTokenSheet = relative === 'styles/tokens.css';
@@ -91,7 +101,8 @@ function checkCssEdges(file, css, fail) {
     const selector = rule.selector.replace(/\s+/g, ' ').trim();
     const focused = focusSelector.test(selector);
     const borderless = targetsBorderlessSurface(selector);
-    if (!focused && !borderless) return;
+    const segmented = segmentedStrokeSelector.test(selector);
+    if (!focused && !borderless && !segmented) return;
     let forcedColors = false;
     for (let parent = rule.parent; parent; parent = parent.parent) {
       if (parent.name === 'media' && /^\(forced-colors:\s*active\)$/.test(parent.params)) forcedColors = true;
@@ -105,6 +116,9 @@ function checkCssEdges(file, css, fail) {
       if (borderless && !forcedColors && borderProperty.test(prop) && !isInvisibleBorder(value)
           && !(focused && /^(?:border-color|border)$/.test(prop) && /var\(--ui-focus-color\)/.test(value))) {
         fail(declaration.source.start.offset, 'Keep the menu option, light icon button or badge borderless');
+      }
+      if (segmented && !forcedColors && isSegmentStroke(prop, value)) {
+        fail(declaration.source.start.offset, 'Segmented controls use a solid fill without a stroke');
       }
     });
   });

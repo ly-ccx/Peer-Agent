@@ -291,9 +291,15 @@ fn one_count_repair_preserves_body_and_proves_the_original_candidate() {
     let appended = store.append_message_idempotent(id, &new, AT, None).unwrap();
     assert!(!appended.already_committed);
     assert_eq!(appended.snapshot.history.content_revision, 4203);
-    let body_after = fs::read(&body).unwrap();
-    assert!(body_after.starts_with(&original_body));
-    let written: Value = serde_json::from_slice(&body_after[original_body.len()..]).unwrap();
+    // The repaired legacy prefix exceeds the rotation threshold. The next
+    // commit must leave that alias immutable and land in the new hot segment.
+    assert_eq!(fs::read(&body).unwrap(), original_body);
+    assert_eq!(
+        fs::read(directory.join(id).join("seg-000001.jsonl")).unwrap(),
+        original_body
+    );
+    let hot = fs::read(directory.join(id).join("active.jsonl")).unwrap();
+    let written: Value = serde_json::from_slice(&hot).unwrap();
     assert_eq!(written, new);
 }
 

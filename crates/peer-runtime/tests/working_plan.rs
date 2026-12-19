@@ -1,4 +1,4 @@
-use peer_protocol::{LocalAccessLevel, WORKING_PLAN_CAPABILITY, WorkingPlanInput};
+use peer_protocol::{LocalAccessLevel, MAX_NOTE_CHARS, WORKING_PLAN_CAPABILITY, WorkingPlanInput};
 use peer_runtime::{
     CancellationToken,
     conversation_host::{
@@ -436,6 +436,69 @@ async fn completion_guard_skips_when_all_steps_completed_or_blocked_or_no_plan()
         assert_eq!(run.outcome.turns, 1);
         assert_eq!(reminder_count(&run.requests), 0);
     }
+}
+
+#[tokio::test]
+async fn oversized_update_plan_returns_recoverable_field_limit_and_retry_succeeds() {
+    let home = tempfile::tempdir().unwrap();
+    let conversation = seeded_conversation(home.path(), Some("pending"));
+    let note = "诊".repeat(MAX_NOTE_CHARS + 1);
+    assert_eq!(note.chars().count(), MAX_NOTE_CHARS + 1);
+    assert_eq!(note.len(), (MAX_NOTE_CHARS + 1) * "诊".len());
+    let mut rejected = plan("pending");
+    rejected["steps"][1]["note"] = json!(note);
+    let mut repaired = plan("completed");
+    repaired["summary"] = json!("Short summary");
+    let run = episode(
+        home.path(),
+        Surface::Worker,
+        RuntimeMode::Chat,
+        Some(&conversation),
+        5,
+        vec![
+            Reply::Call("update_plan", rejected),
+            Reply::Call("update_plan", repaired),
+            Reply::Text("Complete"),
+        ],
+    )
+    .await;
+    assert_eq!(run.outcome.content, "Complete");
+    assert!(run.outcome.turns >= 3);
+    assert!(
+        !run.requests[0]
+            .to_string()
+            .contains("working_plan_field_limit")
+    );
+    let tool = run.requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap_or_else(|| panic!("missing tool result in {}", run.requests[1]));
+    let payload: Value = serde_json::from_str(tool["content"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("tool content {}", tool["content"]));
+    let error = &payload["error"];
+    assert_eq!(error["code"], "working_plan_field_limit");
+    assert_eq!(error["field"], "steps[1].note");
+    assert_eq!(error["observedChars"], MAX_NOTE_CHARS + 1);
+    assert_eq!(error["limitChars"], MAX_NOTE_CHARS);
+    assert_eq!(error["unit"], "characters");
+    assert_eq!(error["recoverable"], true);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("steps[1].note"), "{message}");
+    assert!(
+        message.contains(&(MAX_NOTE_CHARS + 1).to_string()),
+        "{message}"
+    );
+    assert!(message.contains(&MAX_NOTE_CHARS.to_string()), "{message}");
+    assert!(!message.contains('诊'), "{message}");
+    let snapshot = WorkingPlanStore::new(home.path())
+        .read(&run.outcome.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(snapshot.summary.as_deref(), Some("Short summary"));
+    assert!(snapshot.steps.iter().all(|step| step.note.is_none()));
 }
 
 #[tokio::test]

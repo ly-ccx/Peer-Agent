@@ -13,6 +13,63 @@ use tokio::sync::oneshot;
 
 const MAX_STREAMS: usize = 256;
 const TERMINAL_RETENTION: Duration = Duration::from_secs(300);
+pub const MAX_STREAM_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_STREAM_THINKING_BYTES: usize = 1024 * 1024;
+pub const MAX_STREAM_TOOL_RESULT_BYTES: usize = 16 * 1024;
+const MAX_STREAM_SEGMENTS: usize = 1024;
+const STREAM_TRUNCATION_MARKER: &str = "\n… [实时预览已达上限 / Stream preview truncated]";
+
+#[derive(Clone, Copy)]
+struct StreamLimits {
+    max_text_bytes: usize,
+    max_thinking_bytes: usize,
+    max_tool_result_bytes: usize,
+    max_segments: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            max_text_bytes: MAX_STREAM_TEXT_BYTES,
+            max_thinking_bytes: MAX_STREAM_THINKING_BYTES,
+            max_tool_result_bytes: MAX_STREAM_TOOL_RESULT_BYTES,
+            max_segments: MAX_STREAM_SEGMENTS,
+        }
+    }
+}
+
+fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn clip_utf8_head_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    const SEP: &str = " … ";
+    if max_bytes <= SEP.len() + 8 {
+        return clip_utf8_prefix(s, max_bytes).to_owned();
+    }
+    let budget = max_bytes - SEP.len();
+    let head_budget = (budget * 3) / 5;
+    let tail_budget = budget - head_budget;
+    let head = clip_utf8_prefix(s, head_budget);
+    let mut tail_start = s.len().saturating_sub(tail_budget);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head.len() {
+        return s.to_owned();
+    }
+    format!("{head}{SEP}{}", &s[tail_start..])
+}
 
 pub struct PendingPermission {
     pub tool_call_id: String,
@@ -29,8 +86,11 @@ struct StreamEntry {
     terminal_status: Option<String>,
     interrupted: bool,
     ended_at: Option<Instant>,
+    revision: u64,
     accumulated_text: String,
     accumulated_thinking: String,
+    text_truncated: bool,
+    thinking_truncated: bool,
     segments: Vec<Value>,
     tool_started_at: HashMap<String, i64>,
     usage: Option<Value>,
@@ -39,10 +99,25 @@ struct StreamEntry {
     pending_permissions: HashMap<String, PendingPermission>,
 }
 
+#[derive(Debug, Clone)]
+struct CompactionEntry {
+    phase: &'static str,
+    stream_id: String,
+    percent: Option<f64>,
+    manual: bool,
+    started_at_ms: i64,
+    failed_at_ms: Option<i64>,
+    error_code: Option<String>,
+    message: Option<String>,
+    budget: Option<Value>,
+}
+
 #[derive(Default)]
 struct RegistryInner {
+    limits: StreamLimits,
     order: Vec<String>,
     streams: HashMap<String, StreamEntry>,
+    compactions: HashMap<String, CompactionEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -98,6 +173,19 @@ impl ClassicStreamRegistry {
         Self::default()
     }
 
+    pub fn with_limits(max_text_bytes: usize, max_thinking_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RegistryInner {
+                limits: StreamLimits {
+                    max_text_bytes,
+                    max_thinking_bytes,
+                    ..StreamLimits::default()
+                },
+                ..RegistryInner::default()
+            })),
+        }
+    }
+
     pub fn register_stream(
         &self,
         stream_id: &str,
@@ -130,8 +218,11 @@ impl ClassicStreamRegistry {
                 terminal_status: None,
                 interrupted: false,
                 ended_at: None,
+                revision: 0,
                 accumulated_text: String::new(),
                 accumulated_thinking: String::new(),
+                text_truncated: false,
+                thinking_truncated: false,
                 segments: Vec::new(),
                 tool_started_at: HashMap::new(),
                 usage: None,
@@ -143,49 +234,136 @@ impl ClassicStreamRegistry {
         Ok(())
     }
 
-    pub fn append_text_delta(&self, stream_id: &str, delta: &str) {
-        if delta.is_empty() {
-            return;
-        }
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.streams.get_mut(stream_id)
-            && entry.running
-        {
-            entry.accumulated_text.push_str(delta);
-            if let Some(last) = entry.segments.last_mut()
-                && last["type"] == "text"
-                && let Some(Value::String(content)) = last.get_mut("content")
+    pub(crate) fn revision(&self, id: &str) -> Option<u64> {
+        Some(self.inner.lock().ok()?.streams.get(id)?.revision)
+    }
+
+    // The latest tool boundary belongs to an earlier, committed model step.
+    pub(crate) fn reset_preview(&self, id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let limits = inner.limits;
+            if let Some(entry) = inner.streams.get_mut(id)
+                && entry.running
             {
-                content.push_str(delta);
-                return;
+                entry.revision += 1;
+                while entry
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg["type"] != "tool-call")
+                {
+                    let seg = entry.segments.pop().unwrap();
+                    let target = if seg["type"] == "thinking" {
+                        &mut entry.accumulated_thinking
+                    } else {
+                        &mut entry.accumulated_text
+                    };
+                    let drop_len = seg["content"].as_str().unwrap_or_default().len();
+                    let new_len = target.len().saturating_sub(drop_len);
+                    target.truncate(new_len);
+                }
+                entry.text_truncated = entry.accumulated_text.len() >= limits.max_text_bytes;
+                entry.thinking_truncated =
+                    entry.accumulated_thinking.len() >= limits.max_thinking_bytes;
             }
-            entry
-                .segments
-                .push(json!({ "type": "text", "content": delta }));
         }
     }
 
-    pub fn append_thinking_delta(&self, stream_id: &str, delta: &str, kind: &str) {
+    pub fn append_text_delta(&self, stream_id: &str, delta: &str) -> Option<(u64, String)> {
         if delta.is_empty() {
-            return;
+            return None;
         }
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.streams.get_mut(stream_id)
-            && entry.running
+        let mut inner = self.inner.lock().ok()?;
+        let limits = inner.limits;
+        let entry = inner.streams.get_mut(stream_id)?;
+        if !entry.running || entry.text_truncated {
+            return None;
+        }
+        let can_extend_last = entry.segments.last().is_some_and(|last| {
+            last["type"] == "text" && last.get("content").is_some_and(Value::is_string)
+        });
+        if !can_extend_last && entry.segments.len() >= limits.max_segments {
+            entry.text_truncated = true;
+            return None;
+        }
+        let remaining = limits
+            .max_text_bytes
+            .saturating_sub(entry.accumulated_text.len());
+        let accepted = if delta.len() <= remaining {
+            delta.to_owned()
+        } else {
+            entry.text_truncated = true;
+            let prefix = clip_utf8_prefix(delta, remaining);
+            let mut out = String::with_capacity(prefix.len() + STREAM_TRUNCATION_MARKER.len());
+            out.push_str(prefix);
+            out.push_str(STREAM_TRUNCATION_MARKER);
+            out
+        };
+        entry.revision += 1;
+        entry.accumulated_text.push_str(&accepted);
+        if let Some(last) = entry.segments.last_mut()
+            && last["type"] == "text"
+            && let Some(Value::String(content)) = last.get_mut("content")
         {
-            entry.accumulated_thinking.push_str(delta);
-            if let Some(last) = entry.segments.last_mut()
-                && last["type"] == "thinking"
-                && last["kind"].as_str().unwrap_or("") == kind
-                && let Some(Value::String(content)) = last.get_mut("content")
-            {
-                content.push_str(delta);
-                return;
-            }
+            content.push_str(&accepted);
+        } else {
             entry
                 .segments
-                .push(json!({ "type": "thinking", "content": delta, "kind": kind }));
+                .push(json!({ "type": "text", "content": accepted }));
         }
+        Some((entry.revision, accepted))
+    }
+
+    pub fn append_thinking_delta(
+        &self,
+        stream_id: &str,
+        delta: &str,
+        kind: &str,
+    ) -> Option<(u64, String)> {
+        if delta.is_empty() {
+            return None;
+        }
+        let mut inner = self.inner.lock().ok()?;
+        let limits = inner.limits;
+        let entry = inner.streams.get_mut(stream_id)?;
+        if !entry.running || entry.thinking_truncated {
+            return None;
+        }
+        let can_extend_last = entry.segments.last().is_some_and(|last| {
+            last["type"] == "thinking"
+                && last["kind"].as_str().unwrap_or("") == kind
+                && last.get("content").is_some_and(Value::is_string)
+        });
+        if !can_extend_last && entry.segments.len() >= limits.max_segments {
+            entry.thinking_truncated = true;
+            return None;
+        }
+        let remaining = limits
+            .max_thinking_bytes
+            .saturating_sub(entry.accumulated_thinking.len());
+        let accepted = if delta.len() <= remaining {
+            delta.to_owned()
+        } else {
+            entry.thinking_truncated = true;
+            let prefix = clip_utf8_prefix(delta, remaining);
+            let mut out = String::with_capacity(prefix.len() + STREAM_TRUNCATION_MARKER.len());
+            out.push_str(prefix);
+            out.push_str(STREAM_TRUNCATION_MARKER);
+            out
+        };
+        entry.revision += 1;
+        entry.accumulated_thinking.push_str(&accepted);
+        if let Some(last) = entry.segments.last_mut()
+            && last["type"] == "thinking"
+            && last["kind"].as_str().unwrap_or("") == kind
+            && let Some(Value::String(content)) = last.get_mut("content")
+        {
+            content.push_str(&accepted);
+        } else {
+            entry
+                .segments
+                .push(json!({ "type": "thinking", "content": accepted, "kind": kind }));
+        }
+        Some((entry.revision, accepted))
     }
 
     pub fn record_tool_prepared(
@@ -197,20 +375,44 @@ impl ClassicStreamRegistry {
         args: &Value,
     ) -> i64 {
         let started_at_ms = now_epoch_ms();
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.streams.get_mut(stream_id)
-        {
-            entry
-                .tool_started_at
-                .insert(tool_call_id.to_owned(), started_at_ms);
-            entry.segments.push(json!({
-                "type": "tool-call",
-                "tool": tool,
-                "displayName": display_name,
-                "args": args,
-                "toolCallId": tool_call_id,
-                "startedAtMs": started_at_ms,
-            }));
+        if let Ok(mut inner) = self.inner.lock() {
+            let limits = inner.limits;
+            if let Some(entry) = inner.streams.get_mut(stream_id)
+                && entry.running
+            {
+                if !tool_call_id.is_empty()
+                    && let Some(existing) = entry.segments.iter_mut().rev().find(|seg| {
+                        seg["type"] == "tool-call"
+                            && seg["toolCallId"].as_str() == Some(tool_call_id)
+                    })
+                {
+                    if !tool.is_empty() {
+                        existing["tool"] = json!(tool);
+                    }
+                    if !display_name.is_empty() {
+                        existing["displayName"] = json!(display_name);
+                    }
+                    if args.as_object().is_some_and(|map| !map.is_empty()) {
+                        existing["args"] = args.clone();
+                    }
+                    entry.revision += 1;
+                    return existing["startedAtMs"].as_i64().unwrap_or(started_at_ms);
+                }
+                entry.revision += 1;
+                entry
+                    .tool_started_at
+                    .insert(tool_call_id.to_owned(), started_at_ms);
+                if entry.segments.len() < limits.max_segments {
+                    entry.segments.push(json!({
+                        "type": "tool-call",
+                        "tool": tool,
+                        "displayName": display_name,
+                        "args": args,
+                        "toolCallId": tool_call_id,
+                        "startedAtMs": started_at_ms,
+                    }));
+                }
+            }
         }
         started_at_ms
     }
@@ -224,19 +426,40 @@ impl ClassicStreamRegistry {
         let ended_at_ms = now_epoch_ms();
         let mut started_at_ms = None;
         let mut duration_ms = None;
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.streams.get_mut(stream_id)
-        {
-            started_at_ms = entry.tool_started_at.get(tool_call_id).copied();
-            if let Some(start) = started_at_ms {
-                duration_ms = Some((ended_at_ms - start).max(0));
-            }
-            for seg in entry.segments.iter_mut().rev() {
-                if seg["type"] == "tool-call"
-                    && seg["toolCallId"].as_str() == Some(tool_call_id)
-                    && seg.get("result").is_none()
+        if let Ok(mut inner) = self.inner.lock() {
+            let max_result = inner.limits.max_tool_result_bytes;
+            if let Some(entry) = inner.streams.get_mut(stream_id) {
+                let bounded_result = clip_utf8_head_tail(stream_result, max_result);
+                entry.revision += 1;
+                started_at_ms = entry.tool_started_at.get(tool_call_id).copied();
+                if let Some(start) = started_at_ms {
+                    duration_ms = Some((ended_at_ms - start).max(0));
+                }
+                let mut matched_unsettled = false;
+                for seg in entry.segments.iter_mut().rev() {
+                    if seg["type"] == "tool-call"
+                        && seg["toolCallId"].as_str() == Some(tool_call_id)
+                        && seg.get("result").is_none()
+                    {
+                        seg["result"] = json!(bounded_result);
+                        if let Some(start) = started_at_ms {
+                            seg["startedAtMs"] = json!(start);
+                        }
+                        seg["endedAtMs"] = json!(ended_at_ms);
+                        if let Some(dur) = duration_ms {
+                            seg["durationMs"] = json!(dur);
+                        }
+                        matched_unsettled = true;
+                        break;
+                    }
+                }
+                if !matched_unsettled
+                    && let Some(seg) = entry.segments.iter_mut().rev().find(|seg| {
+                        seg["type"] == "tool-call"
+                            && seg["toolCallId"].as_str() == Some(tool_call_id)
+                    })
                 {
-                    seg["result"] = json!(stream_result);
+                    seg["result"] = json!(bounded_result);
                     if let Some(start) = started_at_ms {
                         seg["startedAtMs"] = json!(start);
                     }
@@ -244,7 +467,6 @@ impl ClassicStreamRegistry {
                     if let Some(dur) = duration_ms {
                         seg["durationMs"] = json!(dur);
                     }
-                    break;
                 }
             }
         }
@@ -326,6 +548,7 @@ impl ClassicStreamRegistry {
                     return;
                 }
                 entry.running = false;
+                entry.revision += 1;
                 entry.terminal_status = Some(terminal_status.to_owned());
                 entry.interrupted = interrupted;
                 entry.ended_at = Some(now);
@@ -383,6 +606,107 @@ impl ClassicStreamRegistry {
         }
     }
 
+    pub fn active_for_conversation(&self, conversation_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().ok()?;
+        inner.order.iter().rev().find_map(|id| {
+            let e = inner.streams.get(id)?;
+            (e.running && e.conversation_id == conversation_id)
+                .then(|| (e.stream_id.clone(), e.assistant_message_id.clone()))
+        })
+    }
+
+    pub fn begin_compaction(&self, conversation_id: &str, stream_id: &str, manual: bool) {
+        if conversation_id.is_empty() || stream_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.compactions.insert(
+                conversation_id.to_owned(),
+                CompactionEntry {
+                    phase: "running",
+                    stream_id: stream_id.to_owned(),
+                    percent: None,
+                    manual,
+                    started_at_ms: now_epoch_ms(),
+                    failed_at_ms: None,
+                    error_code: None,
+                    message: None,
+                    budget: None,
+                },
+            );
+        }
+    }
+
+    pub fn fail_compaction(
+        &self,
+        conversation_id: &str,
+        stream_id: &str,
+        error_code: &str,
+        message: &str,
+        budget: Option<Value>,
+    ) {
+        if conversation_id.is_empty() || stream_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.compactions.get_mut(conversation_id)
+            && entry.stream_id == stream_id
+        {
+            entry.phase = "failed";
+            entry.failed_at_ms = Some(now_epoch_ms());
+            entry.error_code = Some(error_code.to_owned());
+            entry.message = Some(message.to_owned());
+            entry.budget = budget;
+        }
+    }
+
+    pub fn end_compaction(&self, conversation_id: &str, stream_id: Option<&str>) {
+        if conversation_id.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            let should_remove = inner.compactions.get(conversation_id).is_some_and(|entry| {
+                stream_id.is_none_or(|sid| sid.is_empty() || entry.stream_id == sid)
+            });
+            if should_remove {
+                inner.compactions.remove(conversation_id);
+            }
+        }
+    }
+
+    pub fn get_compaction(&self, conversation_id: &str) -> Value {
+        if conversation_id.is_empty() {
+            return Value::Null;
+        }
+        let Ok(inner) = self.inner.lock() else {
+            return Value::Null;
+        };
+        let Some(entry) = inner.compactions.get(conversation_id) else {
+            return Value::Null;
+        };
+        if entry.phase == "failed" {
+            json!({
+                "compacting": false,
+                "phase": "failed",
+                "streamId": entry.stream_id,
+                "manual": entry.manual,
+                "startedAt": entry.started_at_ms,
+                "errorCode": entry.error_code,
+                "message": entry.message,
+                "failedAt": entry.failed_at_ms,
+                "budget": entry.budget.clone().unwrap_or(Value::Null),
+            })
+        } else {
+            json!({
+                "compacting": true,
+                "streamId": entry.stream_id,
+                "percent": entry.percent,
+                "manual": entry.manual,
+                "startedAt": entry.started_at_ms,
+            })
+        }
+    }
+
     pub fn reattach(&self, stream_id: Option<&str>, conversation_id: Option<&str>) -> Value {
         let Ok(mut inner) = self.inner.lock() else {
             return Value::Null;
@@ -436,6 +760,7 @@ impl ClassicStreamRegistry {
             "conversationId": entry.conversation_id,
             "assistantMessageId": entry.assistant_message_id,
             "startedAt": entry.started_at_ms,
+            "streamRevision": entry.revision,
             "accumulatedText": entry.accumulated_text,
             "accumulatedThinking": entry.accumulated_thinking,
             "segments": entry.segments,
@@ -446,6 +771,16 @@ impl ClassicStreamRegistry {
             "lifetimeUsage": entry.lifetime_usage,
             "pendingPermissions": pending_permissions,
         })
+    }
+
+    pub fn is_active(&self, conversation_id: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner
+            .streams
+            .values()
+            .any(|entry| entry.running && entry.conversation_id == conversation_id)
     }
 
     pub fn list_active(&self) -> Value {
@@ -525,5 +860,68 @@ mod tests {
         assert_eq!(segments[4]["content"], "尾");
         assert_eq!(snapshot["terminalStatus"], "aborted");
         assert_eq!(snapshot["accumulatedThinking"], "一二三");
+    }
+
+    #[test]
+    fn stream_registry_enforces_utf8_safe_memory_bounds_and_deduplicates_tools() {
+        let streams = ClassicStreamRegistry::with_limits(16, 12);
+        let token = CancellationToken::new();
+        streams.register_stream("s", "c", "m", token).unwrap();
+        // Multi-byte Chinese + Emoji split right across the 16-byte text limit.
+        let r1 = streams.append_text_delta("s", "清理缓存🚀");
+        assert!(r1.is_some());
+        let r2 = streams.append_text_delta("s", "✨继续输出超限内容");
+        assert!(r2.is_some());
+        // Further deltas after cap are dropped cleanly.
+        assert!(streams.append_text_delta("s", "更多内容").is_none());
+
+        let t1 = streams.append_thinking_delta("s", "思考🔍", "reasoning");
+        assert!(t1.is_some());
+        let t2 = streams.append_thinking_delta("s", "继续分析步骤", "reasoning");
+        assert!(t2.is_some());
+        assert!(
+            streams
+                .append_thinking_delta("s", "忽略", "reasoning")
+                .is_none()
+        );
+
+        // Duplicate toolCallId updates in place instead of duplicating segments.
+        let s1 = streams.record_tool_prepared(
+            "s",
+            "call-1",
+            "codex.commandExecution",
+            "codex.commandExecution",
+            &json!({}),
+        );
+        let s2 = streams.record_tool_prepared(
+            "s",
+            "call-1",
+            "codex.commandExecution",
+            "codex.commandExecution",
+            &json!({"summary":"df -h"}),
+        );
+        assert_eq!(s1, s2);
+        streams.record_tool_settled("s", "call-1", "{\"status\":\"completed\"}");
+        streams.record_tool_settled("s", "call-1", "{\"status\":\"success\",\"exitCode\":0}");
+
+        let snapshot = streams.reattach(Some("s"), None);
+        let text = snapshot["accumulatedText"].as_str().unwrap();
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.contains("清理缓存🚀"));
+        assert!(text.contains("Stream preview truncated"));
+        let thinking = snapshot["accumulatedThinking"].as_str().unwrap();
+        assert!(!thinking.contains('\u{FFFD}'));
+        assert!(thinking.contains("思考🔍"));
+        assert!(thinking.contains("Stream preview truncated"));
+        let segs = snapshot["segments"].as_array().unwrap();
+        let tool_segs: Vec<&Value> = segs.iter().filter(|s| s["type"] == "tool-call").collect();
+        assert_eq!(tool_segs.len(), 1);
+        assert_eq!(tool_segs[0]["args"]["summary"], "df -h");
+        assert!(
+            tool_segs[0]["result"]
+                .as_str()
+                .unwrap()
+                .contains("\"exitCode\":0")
+        );
     }
 }

@@ -14,7 +14,7 @@ use peer_runtime::{
 };
 use std::path::Component;
 
-pub(crate) const TASK_COMMIT_CAPABILITY: &str = "local.git.commit_task";
+pub(crate) use peer_store::vault_rules::TASK_COMMIT_CAPABILITY;
 
 #[derive(Clone)]
 pub(crate) struct TaskCommitProvider {
@@ -282,6 +282,7 @@ impl TaskCommit {
                 return Err(HostError("worktree_git_candidate_unavailable"));
             }
             let environment = GitEnvironment {
+                publish: false,
                 index: Some(&private),
                 object_overlay: Some((&private_objects, &shared_objects)),
             };

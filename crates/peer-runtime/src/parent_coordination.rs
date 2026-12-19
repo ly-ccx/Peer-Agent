@@ -34,6 +34,9 @@ pub fn coordination_text(
     if legacy_memory_secret_reason(text).is_some() {
         return Err(SENSITIVE);
     }
+    if text.len() > 256 * 1024 {
+        return Err("matter_artifact_too_large");
+    }
     let trimmed = text.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > max
@@ -168,7 +171,7 @@ fn rejected(value: &Value) -> Result<(), &'static str> {
 pub fn validate_parent_question(value: Value) -> Result<ParentQuestionPayload, &'static str> {
     rejected(&value)?;
     let mut input: ParentQuestionPayload = serde_json::from_value(value).map_err(|_| INVALID)?;
-    input.question = coordination_text(&input.question, 1000, false)?;
+    input.question = coordination_text(&input.question, 256 * 1024, false)?;
     input.context = optional_text(input.context, 2000)?;
     input.blocking_impact = optional_text(input.blocking_impact, 300)?;
     validate_coordination_options(&mut input.options)?;

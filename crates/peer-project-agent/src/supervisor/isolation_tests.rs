@@ -20,12 +20,13 @@ impl Fixture {
             .bind_workspace(workspace.path(), Some("Worktrees"))
             .unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
         Self {
             _home: home,
             workspace,
             host,
             scope: entry.workspace_id,
-            parent: profile.agent_conversation_id.unwrap(),
+            parent,
         }
     }
 
@@ -69,12 +70,17 @@ impl Fixture {
         }
     }
 
+    pub(super) fn renew_lease(&self) {
+        self.host.ensure_lease(&self.scope).unwrap();
+    }
+
     pub(super) fn spawn(
         &self,
         isolation: &str,
         target: Option<&str>,
         base: Option<&str>,
     ) -> (WorkSessionSummary, Value) {
+        self.renew_lease();
         let supervisor = self.host.supervisor();
         let summary = supervisor
             .spawn_session(self.request(isolation, target, base), true)
@@ -149,6 +155,9 @@ pub(crate) fn init(repo: &Path) -> String {
     git(repo, &["init", "-b", "main"]);
     git(repo, &["config", "user.name", "Isolation Test"]);
     git(repo, &["config", "user.email", "isolation@example.test"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    git(repo, &["config", "core.fsmonitor", "false"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
     fs::write(repo.join("file"), "initial").unwrap();
     git(repo, &["add", "file"]);
     commit(repo, "initial")
@@ -176,6 +185,31 @@ pub(crate) fn commit(repo: &Path, title: &str) -> String {
 pub(super) fn tree(binding: &Value) -> &Path {
     assert_eq!(binding["effectiveIsolation"], "worktree");
     Path::new(binding["executionRoot"].as_str().unwrap())
+}
+
+#[test]
+fn adr144_dispatch_adopts_stored_repo_default_without_moving_the_main_checkout() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let older = init(repo);
+    git(repo, &["branch", "baseline"]);
+    let head = commit(repo, "moved main");
+    assert_ne!(older, head);
+    crate::git_baselines::write_repo_default_base(f._home.path(), &f.scope, ".", "baseline")
+        .unwrap();
+    let (_, plan) = f.spawn("worktree", None, None);
+    let binding = &plan["deliveryBinding"];
+    assert_eq!(binding["baseRef"], "baseline");
+    assert_eq!(binding["baseSha"], older);
+    assert_eq!(git(tree(binding), &["rev-parse", "HEAD"]), older);
+    assert_eq!(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head);
+
+    let (_, explicit) = f.spawn("worktree", None, Some("main"));
+    assert_eq!(explicit["deliveryBinding"]["baseRef"], "main");
+    assert_eq!(explicit["deliveryBinding"]["baseSha"], head);
+    assert_eq!(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head);
 }
 
 #[test]
@@ -287,20 +321,22 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
     let head = commit(&selected, "new main tip");
     assert_ne!(sha, head);
     init(&f.workspace.path().join("Peer-Knowledge"));
-    let mut blocked = None;
-    for isolation in ["auto", "worktree", "none"] {
-        let baseline = (isolation == "worktree").then_some("release");
-        let (summary, plan) = f.spawn(isolation, None, baseline);
-        f.blocked(&summary, &plan, "discovery", "needs-target");
-        let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
-        assert_eq!(
-            diagnostic["candidates"],
-            json!([{"repoKey":"Peer-Agent"},{"repoKey":"Peer-Knowledge"}])
-        );
-        if isolation == "worktree" {
-            blocked = Some(summary);
-        }
+    for isolation in ["auto", "none"] {
+        let (summary, plan) = f.spawn(isolation, None, None);
+        assert_eq!(plan["deliveryBinding"]["effectiveIsolation"], "none");
+        f.host
+            .supervisor()
+            .cancel_session_by_agent(&f.scope, &summary.session_id, "release test lease", true)
+            .unwrap();
     }
+    let (summary, plan) = f.spawn("worktree", None, Some("release"));
+    f.blocked(&summary, &plan, "discovery", "needs-target");
+    let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
+    assert_eq!(
+        diagnostic["candidates"],
+        json!([{"repoKey":"Peer-Agent"},{"repoKey":"Peer-Knowledge"}])
+    );
+    let original = summary;
     let fakes = [
         "../outside",
         "/etc",
@@ -320,7 +356,6 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
             .start
             .is_empty()
     );
-    let original = blocked.unwrap();
     let supervisor = f.host.supervisor();
     let revision = supervisor.read_plan(&original.plan_id).unwrap()["version"]
         .as_u64()
@@ -403,7 +438,7 @@ fn adr144_linked_candidates_keep_checkout_identity_in_the_same_common_dir() {
         ],
     );
     let linked_head = commit(&linked, "linked checkout");
-    let (summary, plan) = f.spawn("auto", None, None);
+    let (summary, plan) = f.spawn("worktree", None, None);
     f.blocked(&summary, &plan, "discovery", "needs-target");
     let (_, bound) = f.spawn("auto", Some("linked"), None);
     let binding = &bound["deliveryBinding"];
@@ -432,8 +467,17 @@ fn adr144_linked_candidates_keep_checkout_identity_in_the_same_common_dir() {
 fn adr144_non_git_unborn_detached_and_named_bases() {
     let f = Fixture::new();
     let repo = f.workspace.path();
-    let (_, auto) = f.spawn("auto", None, None);
+    let (auto_summary, auto) = f.spawn("auto", None, None);
     assert_eq!(auto["deliveryBinding"]["effectiveIsolation"], "none");
+    f.host
+        .supervisor()
+        .cancel_session_by_agent(
+            &f.scope,
+            &auto_summary.session_id,
+            "release in-place lease",
+            true,
+        )
+        .unwrap();
     let (summary, strict) = f.spawn("worktree", None, None);
     f.blocked(&summary, &strict, "discovery", "git_not_repository");
     git(repo, &["init", "-b", "main"]);

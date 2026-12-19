@@ -61,21 +61,144 @@ impl Cursor {
 
     fn from_row(scope: &str, group: &str, row: &Value) -> Option<String> {
         let at = if group == "delivered" {
-            &row["delivery"]["deliveredAt"]
+            row["delivery"]["deliveredAt"]
+                .as_str()
+                .or_else(|| row["lastEffectiveChangeAt"].as_str())
         } else {
-            &row["lastEffectiveChangeAt"]
+            row["lastEffectiveChangeAt"].as_str()
         };
         serde_json::to_string(&Self {
             scope: scope.to_owned(),
             group: group.to_owned(),
-            at: at.as_str()?.to_owned(),
+            at: at?.to_owned(),
             number: row["number"].as_u64()?,
         })
         .ok()
     }
 }
 
+pub(super) fn run_plan_snapshot(read: &MatterRead<'_>, scope: &str, run: &Value) -> Option<Value> {
+    let plan = crate::supervisor::checkpoint::project(
+        read.worker_snapshot(run["planId"].as_str()?, run["runId"].as_str()?)
+            .ok()??,
+    );
+    let origin = &plan["delegationOrigin"];
+    (origin["workspaceId"] == scope
+        && origin["matterId"] == run["matterId"]
+        && origin["sessionId"] == run["sessionId"]
+        && origin["followUpEpoch"] == run["followUpEpoch"]
+        && plan["checkpointRun"] == run["runId"])
+        .then_some(plan)
+}
+
+// Only a live approval for this exact attempt can decorate a running Worker.
+fn project_worker_approval(home: &std::path::Path, scope: &str, run: &mut Value) {
+    if run["state"] != "running" || !run["attemptId"].is_string() {
+        return;
+    }
+    let Ok(rows) = peer_store::ApprovalStore::new(home).list(Some(scope), None) else {
+        return;
+    };
+    let now = crate::now_iso();
+    if let Some(row) = rows.iter().find(|row| {
+        let a = &row["runtimeWorker"];
+        row["state"] == "open"
+            && row["approvalId"].is_string()
+            && a["leaseId"].is_string()
+            && row["deadlineAt"].as_str().is_none_or(|d| d > now.as_str())
+            && a["sessionId"] == run["sessionId"]
+            && a["runId"] == run["planId"]
+            && a["attemptId"] == run["attemptId"]
+            && a["paramHash"].is_string()
+            && a["paramHash"] == row["argsDigest"]
+    }) {
+        run["hostStatus"] = json!("awaiting_approval");
+        run["approvalId"] = row["approvalId"].clone();
+        if let Some(events) = run["workerEvents"].as_array_mut() {
+            events.push(json!({"kind":"approval","approvalId":row["approvalId"]}));
+        }
+    }
+}
+
+fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
+    if let Some(checkpoint) = run_plan_snapshot(read, scope, run)
+        && let Some(identity) = crate::session_projection::frozen_runtime_identity(&checkpoint)
+    {
+        run["attemptId"] = identity["attemptId"].clone();
+        run["runtimeIdentity"] = identity.clone();
+    }
+    if run["hostStatus"] == "result_ready"
+        && run["resultRevision"].is_string()
+        && run["acceptance"]["resultRevision"] == run["resultRevision"]
+        && run["acceptance"]["acceptedAt"].is_string()
+    {
+        run["hostStatus"] = json!("accepted");
+    }
+    if run["git"]["clean"] == true
+        && run["git"]["filesChanged"] == 0
+        && run["git"]["baseSha"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        && run["git"]["baseSha"] == run["git"]["headSha"]
+    {
+        replace_legacy_code(run);
+    }
+    if run["failureCode"] == "matter_delivery_persist_failed"
+        && run["deliveryReasonCode"].is_null()
+        && let Some(plan) = run_plan_snapshot(read, scope, run)
+        && plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or(0)
+            == run["followUpEpoch"].as_u64().unwrap_or(0)
+    {
+        for key in ["deliveryReasonCode", "deliveryReportBytes"] {
+            run[key] = plan["failure"]["diagnostic"][key].clone();
+        }
+    }
+    if (run["state"] == "blocked" || run["hostStatus"] == "blocked")
+        && run["blockReason"]
+            .as_str()
+            .is_none_or(|reason| reason.trim().is_empty())
+    {
+        let plan = run_plan_snapshot(read, scope, run);
+        let reason = plan.as_ref().and_then(execution::run_block_reason);
+        run["blockReason"] = json!(
+            reason
+                .or_else(|| run["failureCode"]
+                    .as_str()
+                    .filter(|code| !code.trim().is_empty()))
+                .unwrap_or(execution::UNKNOWN_BLOCK_REASON)
+        );
+    }
+    if matches!(
+        run["deliveryReasonCode"].as_str(),
+        Some("delivery_error_suspected" | "error_stub_rejected")
+    ) {
+        run["deliveryValidity"] = run["deliveryReasonCode"].clone();
+    }
+    if matches!(
+        run["hostStatus"].as_str(),
+        Some("result_ready" | "verification_failed")
+    ) && let Some(plan) = run_plan_snapshot(read, scope, run)
+        && plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or_default()
+            == run["followUpEpoch"].as_u64().unwrap_or_default()
+    {
+        normalize_legacy_gate(run, &plan);
+        if run["verificationV2"].is_null()
+            && plan["verificationV2"].is_null()
+            && plan["verificationReport"].is_object()
+        {
+            run["legacyVerification"] = json!(crate::supervisor::gate::verdict(
+                &plan["verificationReport"]
+            ));
+        }
+    }
+}
+
 fn slice(
+    home: &Path,
     read: Option<&MatterRead<'_>>,
     scope: &str,
     group: MatterGroup,
@@ -97,18 +220,322 @@ fn slice(
     let next = has_next
         .then(|| Cursor::from_row(scope, key, rows.last()?))
         .flatten();
-    Ok((rows.iter().map(row_summary).collect(), next))
+    let items = rows
+        .iter()
+        .map(|row| row_summary(home, scope, read, row))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((items, next))
 }
 
-fn row_summary(doc: &Value) -> Value {
-    json!({
+pub(crate) fn matter_run_engine(run: &Value) -> Option<&str> {
+    run["runtimeIdentity"]["manifestId"]
+        .as_str()
+        .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
+        .or_else(|| run["engine"].as_str())
+}
+
+pub(super) fn matter_run_live(run: &Value) -> bool {
+    !matches!(
+        run["state"].as_str(),
+        Some("settled" | "failed" | "cancelled")
+    ) && !matches!(
+        run["hostStatus"].as_str(),
+        Some("failed" | "cancelled" | "superseded")
+    )
+}
+
+pub(crate) fn summarize_run(run: &Value) -> Value {
+    let runtime = &run["runtimeIdentity"];
+    let binding = &run["deliveryBinding"];
+    let mut summary = json!({
+        "runId": run["runId"].as_str().or_else(|| run["sessionId"].as_str()),
+        "sessionId": run["sessionId"].as_str(),
+        "state": run["state"].as_str(),
+        "hostStatus": run["hostStatus"].as_str(),
+        "phase": run["phase"].as_str().or_else(|| binding["phase"].as_str()),
+        "engine": matter_run_engine(run),
+        "model": runtime["model"].as_str().or_else(|| run["model"].as_str()),
+        "effort": runtime["effort"].as_str().or_else(|| run["effort"].as_str()),
+        "worktreePath": binding["worktreePath"].as_str().or_else(|| run["worktreePath"].as_str()),
+        "branch": binding["branch"].as_str().or_else(|| run["git"]["taskBranch"].as_str()),
+        "baseSha": binding["baseSha"].as_str().or_else(|| run["git"]["baseSha"].as_str()),
+        "isolation": binding["effectiveIsolation"].as_str().or_else(|| run["git"]["isolation"].as_str()),
+        "startedAt": run["startedAt"].as_str(),
+        "endedAt": run["endedAt"].as_str(),
+        "updatedAt": run["updatedAt"].as_str(),
+        "failureStage": run["failureStage"],
+        "failureReasonCode": run["failureReasonCode"],
+        "deliveryReasonCode": run["deliveryReasonCode"],
+        "deliveryReportBytes": run["deliveryReportBytes"],
+        "failureSummary": run["failureSummary"],
+        "failureCode": run["failureCode"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
+        "blockReason": run["blockReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
+        "stopReason": run["stopReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
+        "verificationStatus": run["verificationStatus"].as_str(),
+    });
+    if let Some(fields) = summary.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    summary
+}
+
+// The compatibility needsYou flag belongs to the question, not to a
+// candidate disposition. Keep candidate review independent on both surfaces.
+fn candidate_document(doc: &Value) -> std::borrow::Cow<'_, Value> {
+    if !doc["openGateId"].is_string() {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut candidate = doc.clone();
+    decision_gate::clear_marker(&mut candidate);
+    std::borrow::Cow::Owned(candidate)
+}
+
+fn row_summary(
+    home: &Path,
+    scope: &str,
+    read: Option<&MatterRead<'_>>,
+    doc: &Value,
+) -> Result<Value> {
+    let id = doc["matterId"].as_str().unwrap_or("");
+    let (run_count, mut latest_host_status) = match read {
+        Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
+        _ => (0, None),
+    };
+    let mut lifecycle_run = None;
+    let mut projected_doc = None;
+    let mut candidate_review = Value::Null;
+    let mut finalization = None;
+    if let Some(read) = read
+        && (matches!(
+            latest_host_status.as_deref(),
+            Some(
+                "verification_failed"
+                    | "result_ready"
+                    | "accepted"
+                    | "verifying"
+                    | "blocked"
+                    | "cancelled"
+            )
+        ) || (run_count > 0 && latest_host_status.is_none())
+            || worker_wait_run(doc).is_some()
+            || doc["status"] == "delivered")
+        && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
+    {
+        if latest_host_status.as_deref() == Some("result_ready")
+            || latest_run["state"] == "blocked"
+            || latest_run["hostStatus"] == "blocked"
+        {
+            project_run_host_status(read, scope, &mut latest_run);
+            if let Some(status) = latest_run["hostStatus"].as_str() {
+                latest_host_status = Some(status.to_owned());
+            }
+        }
+        candidate_review = super::candidate_review::project_review(
+            home,
+            read,
+            &candidate_document(doc),
+            &latest_run,
+            false,
+        )?;
+        finalization = super::finalization::projection(read, doc, &latest_run, home, None, false)?;
+        if let Some(wake) = &finalization {
+            let phase = match wake["kind"].as_str() {
+                Some("running") => "reviewing",
+                Some("queued") => "awaiting_review",
+                _ => "review_failed",
+            };
+            if candidate_review.is_null() || candidate_review["phase"] == "review_failed" {
+                candidate_review = json!({"phase":phase,"candidate":{"runId":wake["sessionId"],"followUpEpoch":wake["followUpEpoch"],"resultRevision":wake["resultRevision"],"briefRevision":doc["briefRevision"]}});
+            }
+        }
+        if doc["status"] == "delivered" && doc["candidateReview"]["candidate"].is_object() {
+            candidate_review["candidate"] = doc["candidateReview"]["candidate"].clone();
+        }
+        if superseded_worker_wait(doc, Some(&latest_run)) {
+            let projected = projected_doc.insert(doc.clone());
+            set_state(projected, Status::InProgress, None)?;
+        }
+        lifecycle_run = Some(latest_run);
+    }
+    let doc = projected_doc.as_ref().unwrap_or(doc);
+    let events = read
+        .filter(|_| !id.is_empty())
+        .map(|read| read.open_collaboration_events(id))
+        .transpose()?
+        .unwrap_or_default();
+    let runs = lifecycle_run
+        .or_else(|| {
+            latest_host_status
+                .as_ref()
+                .map(|status| json!({"hostStatus": status}))
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let (lifecycle, waiting_on) =
+        peer_protocol::project_matter::derive_matter_lifecycle(doc, &runs, &events);
+    let mut summary = json!({
         "matterId": doc["matterId"], "number":doc["number"], "title":doc["title"],
         "revision":doc["revision"], "briefRevision":doc["briefRevision"],
         "status":doc["status"], "needsYou":doc["needsYou"],
         "waitReason":doc["waiting"]["reason"], "cancelReason":doc["cancelReason"],
         "cancelSettling":doc["cancelSettling"], "lastEffectiveChangeAt":doc["lastEffectiveChangeAt"],
+        "updatedAt":doc["updatedAt"], "activeRunId":doc["activeRunId"],
         "deliveredAt":doc["delivery"]["deliveredAt"],
-    })
+        "pendingDecision": unresolved_decision(doc),
+        "runCount": run_count,
+        "latestRunHostStatus": latest_host_status,
+        "lifecycleState": lifecycle,
+    });
+    if let Some(active) = doc["activeRunId"].as_str()
+        && (matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
+            || runs
+                .iter()
+                .any(|r| (r["runId"] == active || r["sessionId"] == active) && !matter_run_live(r)))
+    {
+        summary["activeRunId"] = Value::Null;
+    }
+    if let Some(waiting) = waiting_on {
+        summary["waitingOn"] = json!(waiting);
+    }
+    if unresolved_decision(doc) {
+        summary["decisionQuestion"] = doc["needsYouDecision"]["question"].clone();
+    }
+    if let Some(wake) = finalization {
+        summary["finalizationState"] =
+            json!({"kind":wake["kind"],"canRetry":wake["canRetry"]==true});
+    }
+    if candidate_review.is_object() {
+        summary["candidateReview"] = candidate_review;
+    }
+    attach_collaboration(read, id, doc, &mut summary)?;
+    if let Some(read) = read {
+        decision_gate::project(read, id, &mut summary, false)?;
+    }
+    let awaiting_approval = runs
+        .first()
+        .is_some_and(|r| r["hostStatus"] == "awaiting_approval");
+    let failure_code = runs.first().and_then(|r| {
+        r["failureCode"]
+            .as_str()
+            .or_else(|| r["blockReason"].as_str())
+    });
+    attach_presentation(
+        home,
+        read,
+        id,
+        doc,
+        &mut summary,
+        awaiting_approval,
+        failure_code,
+    );
+    Ok(summary)
+}
+
+fn attach_presentation(
+    home: &Path,
+    read: Option<&MatterRead<'_>>,
+    id: &str,
+    doc: &Value,
+    target: &mut Value,
+    awaiting_approval: bool,
+    failure_code: Option<&str>,
+) {
+    if let Some(read) = read.filter(|_| !id.is_empty())
+        && let Ok(Some(records)) = read.presentation_records(id)
+        && let Ok(bundle) =
+            crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                &records,
+                Some(home),
+                awaiting_approval,
+                failure_code,
+            )
+    {
+        target["presentation"] = json!(bundle.presentation);
+        target["workspaceBinding"] = json!(if bundle.is_git_worktree {
+            "git_worktree"
+        } else {
+            "in_place"
+        });
+        target["legacyCompat"] = json!(bundle.legacy_compat);
+        if let Some(ev) = bundle.evidence_facts {
+            target["evidenceFacts"] = json!(ev);
+        }
+        if let Some(wf) = bundle.worktree_facts {
+            target["worktreeFacts"] = json!(wf);
+        }
+        target["attentionFlags"] = json!(bundle.presentation.attention_flags);
+        return;
+    }
+    // Fallback for pre-v10 read paths / fixtures: still go through the single builder.
+    let presentation = crate::vnext::projection::build_matter_presentation(
+        &crate::vnext::projection::MatterPresentationInput {
+            matter_id: id.to_owned(),
+            number: doc["number"].as_u64().unwrap_or_default(),
+            matter_status: doc["status"].as_str().unwrap_or("in_progress").to_owned(),
+            has_open_gate: doc["needsYou"] == true || unresolved_decision(doc),
+            awaiting_approval,
+            failure_code: failure_code.map(str::to_owned),
+            ..Default::default()
+        },
+    );
+    target["presentation"] = json!(presentation);
+}
+
+fn attach_collaboration(
+    read: Option<&MatterRead<'_>>,
+    id: &str,
+    doc: &Value,
+    target: &mut Value,
+) -> Result<()> {
+    if let Some(summary) = doc.get("diffSummary") {
+        target["diffSummary"] = summary.clone();
+    }
+    let Some(read) = read.filter(|_| !id.is_empty()) else {
+        if let Some(seq) = doc.get("latestSeq") {
+            target["latestSeq"] = seq.clone();
+        }
+        return Ok(());
+    };
+    match read.latest_matter_event_seq(id) {
+        Ok(seq) if seq > 0 => target["latestSeq"] = json!(seq),
+        _ => {
+            if let Some(seq) = doc.get("latestSeq") {
+                target["latestSeq"] = seq.clone();
+            }
+        }
+    }
+    let artifacts = read.latest_matter_artifacts(id)?;
+    let pointer = |kind: &str| {
+        artifacts
+            .iter()
+            .filter(|row| row.kind == kind)
+            .max_by_key(|row| (row.version, row.created_at.clone()))
+            .map(|row| {
+                json!({
+                    "kind": row.kind,
+                    "runId": row.run_id,
+                    "relativePath": row.relative_path,
+                    "sha256": row.sha256,
+                    "bytes": row.bytes,
+                })
+            })
+    };
+    if let Some(spec) = pointer("spec") {
+        target["specArtifact"] = spec;
+    }
+    if let Some(report) = pointer("report") {
+        target["latestReportArtifact"] = report;
+    }
+    if let Some(diff) = pointer("diff") {
+        target["latestDiffArtifact"] = diff;
+    }
+    Ok(())
+}
+
+fn superseded_worker_wait(doc: &Value, latest: Option<&Value>) -> bool {
+    worker_wait_run(doc)
+        .zip(latest.and_then(|run| run["sessionId"].as_str()))
+        .is_some_and(|(waiting, latest)| waiting != latest)
 }
 
 impl MatterService {
@@ -152,7 +579,15 @@ impl MatterService {
                 "cancelledCount":cancelled,
             });
             for (group, key, cursor_key, cursor, limit) in groups {
-                let (items, next) = slice(read, scope, group, key, cursor.as_deref(), limit)?;
+                let (items, next) = slice(
+                    &self.home,
+                    read,
+                    scope,
+                    group,
+                    key,
+                    cursor.as_deref(),
+                    limit,
+                )?;
                 result[key] = json!(items);
                 result[cursor_key] = json!(next);
             }
@@ -161,6 +596,16 @@ impl MatterService {
     }
 
     pub fn get(&self, scope: &str, id: &str, page: &DetailPage) -> Result<Value> {
+        self.get_detail(scope, id, page, false)
+    }
+
+    pub(super) fn get_detail(
+        &self,
+        scope: &str,
+        id: &str,
+        page: &DetailPage,
+        include_active_run: bool,
+    ) -> Result<Value> {
         if !is_valid_workspace_id(scope) {
             return Err(invalid());
         }
@@ -204,12 +649,22 @@ impl MatterService {
                 None
             };
             let mut runs = read.runs(&id, offset, run_limit + 1, false)?;
-            let next_run = if runs.len() > run_limit as usize {
+            let mut next_run = if runs.len() > run_limit as usize {
                 runs.pop();
                 Some(offset.saturating_add(run_limit))
             } else {
                 None
             };
+            for run in &mut runs {
+                execution::retain_human_timeline_evidence(run);
+                project_run_host_status(read, scope, run);
+                project_worker_approval(&self.home, scope, run);
+            }
+            if offset == 0
+                && let Some(run) = runs.first_mut()
+            {
+                self.project_finalization(read, &doc, run)?;
+            }
             if !activity::protected_history(&doc) {
                 for item in &mut activities {
                     if matches!(
@@ -228,13 +683,114 @@ impl MatterService {
             let last = read.last_activity_seq(&id)?;
             let activity_page = self.read_activity_page(read, &doc, page, activity_limit, last)?;
             self.project_effective_review(read, &mut doc);
-            self.project_document(&mut doc, &runs)?;
-            Ok(json!({
+            let open_events = read.open_collaboration_events(&id)?;
+            if superseded_worker_wait(&doc, runs.first()) && offset == 0 {
+                set_state(&mut doc, Status::InProgress, None)?;
+            }
+            let latest = if offset == 0 {
+                runs.first().cloned()
+            } else {
+                read.runs(&id, 0, 1, false)?.into_iter().next()
+            };
+            doc["candidateReview"] = super::candidate_review::review_projection(
+                &self.home,
+                read,
+                &candidate_document(&doc),
+                latest.as_ref().unwrap_or(&Value::Null),
+            )?;
+            self.project_document(read, &mut doc, &runs, &open_events)?;
+            attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
+            let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {
+                let active = if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
+                    None
+                } else {
+                    self.active_run_for_tool(read, scope, &id, active_id, &mut runs)?
+                        .filter(matter_run_live)
+                };
+                if active.is_none() {
+                    doc["activeRunId"] = Value::Null;
+                }
+                active
+            } else {
+                None
+            };
+            crate::orchestration::project_detail(read, &id, &mut doc)?;
+            let awaiting_approval = runs
+                .first()
+                .is_some_and(|r| r["hostStatus"] == "awaiting_approval");
+            let failure_code = runs.first().and_then(|r| {
+                r["failureCode"]
+                    .as_str()
+                    .or_else(|| r["blockReason"].as_str())
+            });
+            let doc_snapshot = doc.clone();
+            attach_presentation(
+                &self.home,
+                Some(read),
+                &id,
+                &doc_snapshot,
+                &mut doc,
+                awaiting_approval,
+                failure_code,
+            );
+            if next_run.is_none() {
+                runs.extend(read.historical_session_page(
+                    &id,
+                    offset,
+                    run_limit + 1 - runs.len() as u32,
+                )?);
+                if runs.len() > run_limit as usize {
+                    runs.pop();
+                    next_run = Some(offset.saturating_add(run_limit));
+                }
+            }
+            let mut detail = json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
                 "activityPage":activity_page,
-            }))
+            });
+            if include_active_run {
+                detail["activeRun"] = json!(active_run);
+            }
+            Ok(detail)
         })
+    }
+
+    fn active_run_for_tool(
+        &self,
+        read: &MatterRead<'_>,
+        scope: &str,
+        id: &str,
+        active_id: &str,
+        runs: &mut [Value],
+    ) -> Result<Option<Value>> {
+        if let Some(run) = runs.iter().find(|run| {
+            run["sessionId"].as_str() == Some(active_id) || run["runId"].as_str() == Some(active_id)
+        }) {
+            return Ok(Some(summarize_run(run)));
+        }
+        // Legacy file-backed runs stored the session identity in SQLite and the
+        // shared Run identity in the managed metadata.
+        let meta = self.meta(id, active_id);
+        let legacy_session = (meta["runId"].as_str() == Some(active_id))
+            .then(|| meta["sessionId"].as_str())
+            .flatten();
+        let Some(mut run) = read.run_by_identity(id, active_id, legacy_session)? else {
+            return Ok(None);
+        };
+        if run["runId"].is_null()
+            && legacy_session.is_some_and(|session| run["sessionId"].as_str() == Some(session))
+        {
+            run["runId"] = json!(active_id);
+            if let Some(latest) = runs
+                .iter_mut()
+                .find(|row| row["sessionId"] == run["sessionId"] && row["runId"].is_null())
+            {
+                latest["runId"] = json!(active_id);
+            }
+        }
+        project_run_host_status(read, scope, &mut run);
+        Ok(Some(summarize_run(&run)))
     }
 
     fn read_activity_page(
@@ -264,9 +820,6 @@ impl MatterService {
                     activity::protected_history(doc),
                     policy.map(|p| p.revision),
                     memory.flatten().unwrap_or_default(),
-                    crate::coordination_log::coordination_head(&self.home, scope)
-                        .and_then(|head| head.get("erasureGeneration").cloned()),
-                    crate::coordination_log::coordination_erasure_pending(&self.home, scope)
                 ])
                 .to_string()
                 .as_bytes(),
@@ -342,21 +895,28 @@ impl MatterService {
         }))
     }
 
-    fn project_document(&self, doc: &mut Value, runs: &[Value]) -> Result<()> {
+    fn project_document(
+        &self,
+        read: &MatterRead<'_>,
+        doc: &mut Value,
+        runs: &[Value],
+        open_events: &[Value],
+    ) -> Result<()> {
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let id = matter_id(doc)?;
-        let parent = crate::BotProfileStore::new(&self.home)
-            .read(scope)
-            .and_then(|profile| profile.agent_conversation_id);
-        let chat = doc["originChatId"].as_str().or(parent.as_deref());
         let source = doc["originMessageId"].as_str().or_else(|| {
             (doc["origin"]["kind"] == "message")
                 .then(|| doc["origin"]["ref"].as_str())
                 .flatten()
         });
-        let origin = chat.zip(source).filter(|(chat, source)| {
-            parent.as_deref() == Some(*chat) && self.verified_origin(scope, chat, source).is_some()
-        });
+        let parent = source
+            .map(|id| read.logical_input_origin(id))
+            .transpose()?
+            .flatten();
+        let chat = doc["originChatId"].as_str().or(parent.as_deref());
+        let origin = chat
+            .zip(source)
+            .filter(|(chat, _)| parent.as_deref() == Some(*chat));
         let origin_projection = if doc["originKind"] == "group_chat" {
             match doc["originGroupChatId"].as_str().zip(source) {
                 Some((group, message))
@@ -391,8 +951,8 @@ impl MatterService {
             "cancel":active,"reopen":doc["status"] == "delivered",
         });
         let catalog = if activity::protected_history(doc) {
-            let mut resources = self.project_deliverables(scope, id, last, runs);
-            resources.extend(self.pull_request_deliverables(doc, runs));
+            let mut resources = self.project_deliverables(read, scope, id, last, runs);
+            resources.extend(self.pull_request_deliverables(read, doc, runs));
             resources
         } else {
             Vec::new()
@@ -409,6 +969,17 @@ impl MatterService {
             if let Some(fields) = doc.as_object_mut() {
                 fields.remove("externalLinks");
                 fields.remove("waitingOn");
+            }
+        }
+        let (lifecycle, waiting_on) =
+            peer_protocol::project_matter::derive_matter_lifecycle(doc, runs, open_events);
+        doc["lifecycleState"] = json!(lifecycle);
+        if !doc["waitingOn"].is_object() {
+            match waiting_on {
+                Some(waiting) => doc["waitingOn"] = json!(waiting),
+                None => {
+                    doc.as_object_mut().map(|fields| fields.remove("waitingOn"));
+                }
             }
         }
         Ok(())
@@ -436,6 +1007,28 @@ impl MatterService {
             read.ok_or(MatterStoreError::NotFound)?
                 .run(id, session, epoch)?;
             Ok(())
+        })
+    }
+
+    pub(crate) fn presentation_bundle(
+        &self,
+        scope: &str,
+        id: &str,
+    ) -> Result<Option<crate::vnext::projection::MatterPresentationBundle>> {
+        self.read(scope, |read| {
+            let Some(read) = read else { return Ok(None) };
+            let Some(records) = read.presentation_records(id)? else {
+                return Ok(None);
+            };
+            Ok(
+                crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                    &records,
+                    Some(&self.home),
+                    false,
+                    None,
+                )
+                .ok(),
+            )
         })
     }
 
@@ -513,13 +1106,18 @@ impl MatterService {
             let mut runs = read.runs(id, 0, 8, false)?;
             let provenance = peer_store::ToolProvenance::new(&self.home);
             for run in &mut runs {
-                let indexed = run["planId"].as_str()
-                    .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
+                execution::retain_human_timeline_evidence(run);
+                project_run_host_status(read, scope, run);
+                project_worker_approval(&self.home,scope,run);
+                let checkpoint=run_plan_snapshot(read,scope,run);
+                let worker=checkpoint.as_ref().and_then(|p|p["delegationOrigin"]["workerConversationId"].as_str());
+                let verifier=checkpoint.as_ref().filter(|p|p["verificationReport"]["passed"]==true && p["delegationOrigin"]["independentVerifier"]=="passed").and_then(|p|p["delegationOrigin"]["verifierConversationId"].as_str());
+                let indexed=checkpoint.as_ref().and_then(|p|provenance.list_for_plan_record(p,None).ok()).unwrap_or_default();
+                let accepted=checkpoint.as_ref().map(review::result_evidence).unwrap_or_default();
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
-                            || row["planId"].is_null() && run["workerConversationId"].is_string()
-                                && row["conversationId"] == run["workerConversationId"])
-                        && run["evidenceRefs"].as_array().is_some_and(|refs| refs.contains(&row["evidenceRef"])))
+                            || row["planId"].is_null() && row["conversationId"].as_str().is_some_and(|c| Some(c)==worker || Some(c)==verifier))
+                        && row["evidenceRef"].as_str().is_some_and(|reference| accepted.iter().any(|kept| kept == reference)))
                     .map(|row| json!({"evidenceRef":row["evidenceRef"],"toolName":row["toolName"]}))
                     .collect::<Vec<_>>());
             }
@@ -628,7 +1226,7 @@ impl MatterService {
 fn safe_row(doc: &Value) -> Value {
     json!({
         "matterId":doc["matterId"], "number":doc["number"], "status":doc["status"],
-        "title":doc["title"],
+        "title":doc["title"], "updatedAt":doc["updatedAt"],
     })
 }
 
@@ -769,4 +1367,42 @@ impl MatterService {
             }),
         })
     }
+}
+
+fn normalize_legacy_gate(run: &mut Value, plan: &Value) {
+    let git = &plan["matterResultGit"];
+    let base = git
+        .get("baseSha")
+        .unwrap_or(&plan["deliveryBinding"]["baselineCommit"]);
+    if git["clean"] == true
+        && base.as_str().is_some_and(|s| !s.is_empty())
+        && git["commit"] == *base
+        && plan["delegationOrigin"]["diffSummary"]["filesChanged"] == 0
+    {
+        replace_legacy_code(run);
+    }
+}
+fn replace_legacy_code(run: &mut Value) {
+    if let Some(codes) = run
+        .get_mut("verificationV2")
+        .and_then(|v| v.pointer_mut("/deterministic_gate/codes"))
+        .and_then(Value::as_array_mut)
+    {
+        for code in codes {
+            if *code == "invalid_or_dirty_commit" {
+                *code = json!("no_code_changes")
+            }
+        }
+    }
+}
+
+#[test]
+fn clean_legacy_gate_remains_blocked() {
+    let mut run = json!({"verificationV2":{"deterministic_gate":{"state":"blocked","codes":["invalid_or_dirty_commit"]}}});
+    let plan = json!({"matterResultGit":{"clean":true,"commit":"abc"},"deliveryBinding":{"baselineCommit":"abc"},"delegationOrigin":{"diffSummary":{"filesChanged":0}}});
+    normalize_legacy_gate(&mut run, &plan);
+    assert_eq!(
+        run["verificationV2"]["deterministic_gate"],
+        json!({"state":"blocked","codes":["no_code_changes"]})
+    );
 }

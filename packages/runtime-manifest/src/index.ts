@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import schema from '../schema/runtime-manifest.schema.json' with { type: 'json' };
+import { mergeRegistryCatalog } from './acpRegistry.ts';
 
 export type {
   RuntimeCategory,
@@ -55,8 +56,7 @@ export function validateManifest(raw: unknown): raw is RuntimeManifest {
   return true;
 }
 
-/** Load the same JSON directory embedded in the Rust binary. */
-export function loadManifestCatalog(): readonly RuntimeManifest[] {
+function loadHandwrittenManifests(): RuntimeManifest[] {
   const directory = new URL('../manifests/', import.meta.url);
   const names = readdirSync(directory).filter(name => name.endsWith('.json')).sort();
   return names.map(name => {
@@ -66,4 +66,14 @@ export function loadManifestCatalog(): readonly RuntimeManifest[] {
     }
     return raw;
   });
+}
+
+/** Handwritten manifests plus the vendored official ACP Registry, in display order. */
+export function loadManifestCatalog(): readonly RuntimeManifest[] {
+  const merged = mergeRegistryCatalog(loadHandwrittenManifests());
+  for (const manifest of merged) {
+    const { id } = manifest;
+    if (!validateManifest(manifest)) throw new Error(`Invalid runtime manifest: ${id}`);
+  }
+  return merged;
 }

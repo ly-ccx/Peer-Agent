@@ -184,7 +184,21 @@ impl RuntimePool {
         ttl: Duration,
         connect: impl AsyncFnOnce() -> Result<Process, E>,
     ) -> Result<Lease, E> {
-        let hit = {
+        self.acquire_with_reuse(key, revision, ttl, true, connect)
+            .await
+    }
+
+    pub(super) async fn acquire_with_reuse<E>(
+        &self,
+        key: LaunchKey,
+        revision: u64,
+        ttl: Duration,
+        reuse: bool,
+        connect: impl AsyncFnOnce() -> Result<Process, E>,
+    ) -> Result<Lease, E> {
+        let hit = if !reuse {
+            None
+        } else {
             let mut state = self.0.state();
             let now = Instant::now();
             let id = state.slots.iter().find_map(|(id, slot)| {
@@ -383,7 +397,7 @@ impl CodexLease {
             blockers: vec![],
         };
         let resolution_denied = |code| denied(code).with_probe_failure(Some(code), false);
-        let launch = resolve_instance(instance, None)
+        let launch = resolve_instance(instance)
             .await
             .map_err(resolution_denied)?;
         let variant = serde_json::json!([

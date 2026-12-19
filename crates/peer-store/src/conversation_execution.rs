@@ -1,10 +1,12 @@
 //! Single ordinary-run owner in the original Conversation index. The index
 //! records execution facts; permissions and results remain their original Stores.
+#[cfg(test)]
+use crate::durable_jsonl as log;
 use crate::{
     ConversationModelSelection, ConversationStore, HistorySnapshot, StoreError,
     conversation_records::ConversationRecords,
     conversation_write::{locks, timestamp},
-    durable_jsonl as log, files,
+    files,
 };
 use peer_protocol::{
     ConversationDispatchPhase as DispatchPhase, ConversationExecution,
@@ -207,6 +209,11 @@ impl ConversationStore {
         &self,
         id: &str,
     ) -> Result<(Option<ConversationExecution>, Value), StoreError> {
+        if let Some(f) = &self.foreground {
+            let (_, run, meta) = f.view(id)?;
+            return Ok((run, meta));
+        }
+
         let meta = self
             .read_metadata(id)?
             .metadata
@@ -250,6 +257,63 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
+        if let Some(f) = &self.foreground {
+            return (|| {
+                let id = &expected.history.conversation_id;
+                let (_, prior, meta) = f.view(id)?;
+                if prior.is_some()
+                    || f.surrendered()?.as_ref().map(|(run, _, _)| run) != recovery_from
+                    || meta["workspaceId"] != workspace
+                    || intent.engine != "peer-native"
+                    || !timestamp(intent.at)
+                {
+                    return Err(StoreError::ExecutionChanged);
+                }
+                let run = ConversationExecution {
+                    schema_version: 1,
+                    identity: ConversationExecutionIdentity {
+                        conversation_id: id.clone(),
+                        stream_id: intent.stream_id.into(),
+                    },
+                    engine: intent.engine.into(),
+                    owner: intent.owner.clone(),
+                    revision: 1,
+                    phase: Phase::Active,
+                    pending_tools: vec![],
+                    handles: vec![],
+                    usage: None,
+                    unknown_usage: false,
+                    attribution: intent.attribution.clone(),
+                    usage_committed: true,
+                    stop: None,
+                    updated_at: intent.at.into(),
+                };
+
+                let after = f.publish(&run, expected)?;
+                let token = ConversationExecutionToken {
+                    directory: self.directory.clone(),
+                    identity: run.identity,
+                    owner: run.owner,
+                    revision: 1,
+                    recovery_control: None,
+                    recovery_directory: None,
+                };
+                Ok((
+                    token,
+                    ConversationMetadataPublication {
+                        conversation: id.clone(),
+                        content_revision: expected.history.content_revision,
+                        before: expected.source_only(),
+                        after,
+                    },
+                ))
+            })()
+            .map_err(|error| ConversationClaimFailure {
+                error,
+                cleanup: None,
+            });
+        }
+
         self.claim_execution(
             expected,
             intent,
@@ -259,14 +323,14 @@ impl ConversationStore {
         )
     }
 
-    /// The supervisor owns the work session and verifies the actual checkout.
-    /// This writer rechecks the recorded Bot ownership while taking the claim.
+    /// The runtime verifies the checkout and the real dispatch parent's Bot
+    /// ownership. Recheck that exact parent while atomically claiming the turn.
     pub fn claim_worker_tool_execution(
         &self,
         expected: &HistorySnapshot,
         intent: &NewConversationExecution<'_>,
         workspace: &str,
-        bot_conversation: &str,
+        verified_dispatch_parent: &str,
     ) -> Result<
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
@@ -275,7 +339,7 @@ impl ConversationStore {
             expected,
             intent,
             None,
-            Some((workspace, bot_conversation, true)),
+            Some((workspace, verified_dispatch_parent, true)),
             None,
         )
     }
@@ -309,20 +373,22 @@ impl ConversationStore {
                 return Err(StoreError::StreamStateInvalid);
             }
             let mut metadata = records.row.metadata.clone();
-            let scope_matches = if let Some((workspace, bot, worker)) = project {
+            let scope_matches = if let Some((workspace, parent, worker)) = project {
                 let role = metadata["role"].as_str();
                 let mode = metadata["mode"].as_str();
                 let bound = match (worker, role) {
                     (true, Some("work_session")) => {
-                        metadata["parentConversationId"] == bot && mode == Some("goal")
+                        metadata["parentConversationId"] == parent && mode == Some("goal")
                     }
                     (false, Some("project_agent")) => {
-                        is_project_direct_conversation(&metadata, workspace, bot)
+                        is_project_direct_conversation(&metadata, workspace, parent)
                     }
                     (
                         false,
                         Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run"),
-                    ) => metadata["parentConversationId"] == bot && mode == Some("project_agent"),
+                    ) => {
+                        metadata["parentConversationId"] == parent && mode == Some("project_agent")
+                    }
                     _ => false,
                 };
                 bound
@@ -427,9 +493,13 @@ impl ConversationStore {
         let (index, encoded) = records
             .prepare_index(metadata, cancel)
             .map_err(publish_error)?;
-        log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
-            records.check()
-        })
+        crate::conversation_records::publish_index(
+            &records.index,
+            index,
+            &records.row.version,
+            cancel,
+            || records.check(),
+        )
         .map_err(publish_error)?;
         let finish = (|| {
             #[cfg(feature = "test-fixtures")]
@@ -473,6 +543,43 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
         change: impl FnOnce(&mut ConversationExecution, &HistorySnapshot) -> Result<(), StoreError>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
+        if let Some(f) = &self.foreground {
+            let id = &token.identity.conversation_id;
+            let (before, run, _) = f.view(id)?;
+            let mut run = run.ok_or(StoreError::ExecutionChanged)?;
+            if !timestamp(at)
+                || run.identity != token.identity
+                || run.owner != token.owner
+                || run.revision != token.revision
+                || token.directory != self.directory
+            {
+                return Err(StoreError::ExecutionChanged);
+            }
+            // The native usage acknowledgement can be a no-op after a proven
+            // stop. Never reopen a closed private recorder just to bump revision.
+            let stopped = run.permits_new_run().then(|| run.clone());
+            change(&mut run, &before)?;
+            if stopped.as_ref() == Some(&run) {
+                return Ok(ConversationMetadataPublication {
+                    conversation: id.clone(),
+                    content_revision: before.history.content_revision,
+                    after: f.view(id)?.0,
+                    before,
+                });
+            }
+
+            run.revision += 1;
+            run.updated_at = at.into();
+            let after = f.publish(&run, &before)?;
+            token.revision = run.revision;
+            return Ok(ConversationMetadataPublication {
+                conversation: id.clone(),
+                content_revision: before.history.content_revision,
+                before,
+                after,
+            });
+        }
+
         token.check_recovery_directory()?;
         if !timestamp(at) || self.write_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
@@ -1005,17 +1112,24 @@ impl ConversationStore {
             Ok(())
         })
     }
+    fn usage_directory(&self) -> Result<std::path::PathBuf, StoreError> {
+        if self.foreground.is_some() {
+            Ok(self.directory.clone())
+        } else {
+            self.write_directory()
+        }
+    }
     pub fn commit_conversation_usage(
         &self,
         token: &ConversationExecutionToken,
     ) -> Result<ConversationUsageReceipt, StoreError> {
         token.check_recovery_directory()?;
-        if self.write_directory()? != token.directory {
+        if self.usage_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
         }
-        let run = self
-            .read_conversation_execution(&token.identity.conversation_id)?
-            .ok_or(StoreError::ExecutionChanged)?;
+        let (run, meta) =
+            self.read_conversation_execution_and_metadata(&token.identity.conversation_id)?;
+        let run = run.ok_or(StoreError::ExecutionChanged)?;
         if run.identity != token.identity
             || run.owner != token.owner
             || run.revision != token.revision
@@ -1027,22 +1141,22 @@ impl ConversationStore {
         {
             return Err(StoreError::ExecutionChanged);
         }
-        let receipt = match run
-            .usage
-            .clone()
-            .filter(RuntimeTurnUsage::billable_observation)
-        {
-            Some(usage) => Some(
-                self.record_runtime_turn_usage(
-                    &run.identity.conversation_id,
-                    &usage,
-                    &run.attribution,
-                    None,
-                )?
-                .ok_or(StoreError::UsageConflict)?,
-            ),
+        let receipt = match run.usage.clone().filter(|usage| {
+            usage.billable_observation() || (usage.provider_request_count > 0 && !run.unknown_usage)
+        }) {
+            Some(usage) => self
+                .finish_runtime_usage(&run.identity.conversation_id, &usage, &run.attribution)
+                .ok(),
             None => None,
         };
+        let receipt = receipt.map(|mut value| {
+            if let Some(mut prior) = meta.get("lifetimeUsage").filter(|v| v.is_object()).cloned() {
+                prior["usageScope"] = serde_json::json!("conversation_lifetime");
+                prior["runtimeTurnCount"] = meta["runtimeTurnCount"].clone();
+                value["lifetimeUsage"] = prior;
+            }
+            value
+        });
         Ok(ConversationUsageReceipt {
             directory: token.directory.clone(),
             owner: token.owner.clone(),
@@ -1059,7 +1173,7 @@ impl ConversationStore {
         at: &str,
     ) -> Result<ConversationMetadataPublication, StoreError> {
         self.mutate_execution(token, at, None, |run, _| {
-            if self.write_directory()? != receipt.directory
+            if self.usage_directory()? != receipt.directory
                 || run.owner != receipt.owner
                 || run.identity != receipt.identity
                 || run.usage != receipt.usage

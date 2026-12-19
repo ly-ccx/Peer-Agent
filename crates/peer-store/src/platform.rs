@@ -370,6 +370,38 @@ pub(crate) struct DirectoryGuard {
     dir_identity: (u64, u64),
 }
 
+// A concurrent fork can retain the same open file description until exec,
+// even with CLOEXEC. Release the advisory lock at the end of its owner's
+// critical section instead of waiting for the last inherited fd to close.
+#[cfg(unix)]
+impl Drop for DirectoryGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_descriptor_does_not_extend_directory_lock_ownership() {
+    let root = tempfile::tempdir().unwrap();
+    for shared in [true, false] {
+        let owner = DirectoryGuard::lock_nonblocking_mode(root.path(), shared).unwrap();
+        let inherited = owner.file.try_clone().unwrap();
+        assert!(matches!(
+            DirectoryGuard::lock_nonblocking(root.path()),
+            Err(StoreError::LockBusy)
+        ));
+        drop(owner);
+        let next = DirectoryGuard::lock_nonblocking(root.path()).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            DirectoryGuard::lock_nonblocking(root.path()),
+            Err(StoreError::LockBusy)
+        ));
+        drop(next);
+    }
+}
+
 impl DirectoryGuard {
     pub(crate) fn lock_nonblocking(path: &Path) -> Result<Self, StoreError> {
         Self::lock_nonblocking_mode(path, false)

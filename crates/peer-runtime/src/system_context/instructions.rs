@@ -73,14 +73,18 @@ fn identifier(raw: &str) -> String {
         .collect()
 }
 fn trim(raw: &str) -> (String, usize, usize, bool) {
+    trim_with_limit(raw, MAX_UNITS)
+}
+
+fn trim_with_limit(raw: &str, max_units: usize) -> (String, usize, usize, bool) {
     let original = raw.encode_utf16().count();
-    if original <= MAX_UNITS {
+    if original <= max_units {
         return (javascript_trim(raw).into(), original, original, false);
     }
     let mut included = 0;
     let mut end = 0;
     for c in raw.chars() {
-        if included + c.len_utf16() > MAX_UNITS {
+        if included + c.len_utf16() > max_units {
             break;
         }
         included += c.len_utf16();

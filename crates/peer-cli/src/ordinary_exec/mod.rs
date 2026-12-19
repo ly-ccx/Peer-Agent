@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Instant,
 };
 pub const HELP: &str = "Usage: peer exec [options] [prompt]\n\nRead a prompt from arguments or stdin and run the native conversation Host.\n\n  --bot                     Send input to the bound workspace Bot and wait for reply\n  --input-id <id>           Idempotent Bot input id (requires --bot)\n  --wait-ms <ms>            Wait budget 1..1800000 ms for Bot reply (requires --bot)\n  --access ask|session|full   This-run policy (default: session); ask requires a TTY\n  --tools file,bash,...      Mode projection intersected with capability allowlist\n  --output-format text|json Final text or structured result (default: text)\n  --provider <id>           This-run configured channel or catalog entry\n  --model <id>              Model id or provider::model; model ids may contain /\n  --effort <level>          This-run supported reasoning effort\n  --mode chat|plan|goal     Existing runtime mode (default: chat)\n  --fast                   ChatGPT/Grok OAuth priority service\n  --workspace <path>        Existing directory; overrides PEER_WORKSPACE_ROOT\n  --image <path>            Attach a local image; may be repeated\n  --max-turns <n>           Positive hard cap; omitted means no implicit cap\n  --                       Treat remaining arguments as prompt text\n\nUse --access full explicitly for trusted tasks requiring unrestricted local actions.\nGrants and Evidence remain mandatory. Runtime completion does not mean task acceptance.";
 fn auth_error(code: &str) -> bool {
@@ -75,7 +75,7 @@ async fn stdin_prompt(cancel: &CancellationToken) -> Result<String, &'static str
                 Err(_) => return Err("stdin_unavailable"),
             };
             if ready == 0 {
-                tokio::select! {biased;_=cancel.cancelled()=>return Err("CANCELLED"),_=tokio::time::sleep(Duration::from_millis(10))=>{}}
+                tokio::select! {biased;_=cancel.cancelled()=>return Err("CANCELLED"),_=tokio::time::sleep(std::time::Duration::from_millis(10))=>{}}
                 continue;
             }
             let mut chunk = [0u8; 4096];

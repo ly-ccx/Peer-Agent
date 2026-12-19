@@ -185,11 +185,80 @@ impl From<core::StopReceipt> for StopReceipt {
 }
 
 #[derive(uniffi::Record)]
+pub struct LocalizedText {
+    pub zh: String,
+    pub en: String,
+}
+
+impl From<core::LocalizedText> for LocalizedText {
+    fn from(value: core::LocalizedText) -> Self {
+        Self {
+            zh: value.zh,
+            en: value.en,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct AvailableAction {
+    pub action_id: String,
+    pub kind: String,
+    pub label: LocalizedText,
+    pub enabled: bool,
+    pub blocked_reason: Option<LocalizedText>,
+    pub priority: u32,
+}
+
+impl From<core::AvailableAction> for AvailableAction {
+    fn from(value: core::AvailableAction) -> Self {
+        Self {
+            action_id: value.action_id,
+            kind: value.kind.as_str().to_owned(),
+            label: value.label.into(),
+            enabled: value.enabled,
+            blocked_reason: value.blocked_reason.map(Into::into),
+            priority: value.priority,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct MatterPresentationV1 {
+    pub phase: String,
+    pub tone: String,
+    pub badge_label: LocalizedText,
+    pub detail_line: Option<LocalizedText>,
+    pub attention_flags: Vec<String>,
+    pub duration_ms: Option<u64>,
+    pub actions: Vec<AvailableAction>,
+}
+
+impl From<core::MatterPresentationV1> for MatterPresentationV1 {
+    fn from(value: core::MatterPresentationV1) -> Self {
+        Self {
+            phase: value.phase.as_str().to_owned(),
+            tone: value.tone.as_str().to_owned(),
+            badge_label: value.badge_label.into(),
+            detail_line: value.detail_line.map(Into::into),
+            attention_flags: value
+                .attention_flags
+                .into_iter()
+                .map(|flag| flag.as_str().to_owned())
+                .collect(),
+            duration_ms: value.duration_ms,
+            actions: value.actions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
 pub struct Projection {
     pub host_id: String,
     pub id: String,
     pub title: String,
     pub detail: String,
+    #[uniffi(default = None)]
+    pub presentation: Option<MatterPresentationV1>,
 }
 
 impl From<core::Hosted<core::Projection>> for Projection {
@@ -199,6 +268,7 @@ impl From<core::Hosted<core::Projection>> for Projection {
             id: row.value.id,
             title: row.value.title,
             detail: row.value.detail,
+            presentation: row.value.presentation.map(Into::into),
         }
     }
 }

@@ -196,3 +196,22 @@ test('details use recorded model and time, expose expansion and pin historical e
   assert.equal((buttons(fallback)[1]!.props.children as ReactElement<{ children: string }>[])[1]!.props.children, '详情');
   bar.unmount();
 });
+
+test('empty text without details renders nothing, while compact details alone is only an info button', () => {
+  const bar = mountBar(async () => {});
+  assert.equal(bar.render({ content: '', onQuote: undefined, details: undefined }), null);
+  const orphan = bar.render({
+    content: '   ',
+    details: { summary: '', compact: true, expanded: false, onToggle() {} },
+  });
+  const actions = buttons(orphan);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]!.props['aria-label'], '回复详情');
+  const kept = bar.render({
+    content: '有正文',
+    details: { summary: '', compact: true, expanded: false, onToggle() {} },
+  });
+  assert.equal(buttons(kept).some(button => button.props['aria-label'] === '回复详情'), true);
+  assert.ok(buttons(kept).length > 1);
+  bar.unmount();
+});

@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
+    process::Child,
 };
 
 const LIMIT: usize = 64 * 1024;
@@ -95,7 +95,7 @@ pub(crate) async fn run_hook(
     };
     #[cfg(unix)]
     let mut command = {
-        let mut command = Command::new("/bin/sh");
+        let mut command = tokio::process::Command::new("/bin/sh");
         command.arg("-c").arg(&hook.command).process_group(0);
         command
     };

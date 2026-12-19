@@ -280,6 +280,7 @@ impl DaemonClient {
         let mut conn =
             RawDaemonConnection::connect(&descriptor.endpoint, &descriptor.transport).await?;
         let init_params = InitializeParams {
+            bundle: None,
             protocol_version: PROTOCOL_VERSION,
             client: crate::protocol::ClientInfo {
                 name: client_name.to_owned(),

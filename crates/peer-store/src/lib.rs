@@ -4,7 +4,9 @@ mod approvals;
 pub mod bot_bus_store;
 mod coordination;
 mod coordination_fence;
-pub use coordination::{CoordinationError, CoordinationSnapshot, CoordinationStore};
+pub use coordination::{
+    CoordinationError, CoordinationSnapshot, CoordinationStore, retain_independent_coordination,
+};
 mod durable_jsonl;
 pub mod group_chat;
 pub mod routine;
@@ -23,7 +25,7 @@ mod model_config;
 mod platform;
 pub use approvals::{
     APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
-    ProjectTurnApproval, WorkerApproval,
+    PreparedWorkerMirror, ProjectTurnApproval, WorkerApproval,
 };
 pub use evidence::HostToolEvidence;
 #[cfg(feature = "test-fixtures")]
@@ -54,11 +56,11 @@ pub use interactive_result::{
 };
 pub use resources::{
     ExecutionResourceStore, HostClaimClosure, HostDispatchScopes, HostFileMaterialization,
-    HostResourcePlan, OwnedResourceClaim, ResourceAcquire, ResourceBlocker, ResourceError,
-    ResourceIdentity, ResourceReservation, StoppedWorktreeClaim, WorktreeOperationIntent,
-    WorktreeReconciliation, checkout_write_scope, directory_resource, file_metadata_identity,
-    file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,
-    resource_conflicts,
+    HostResourcePlan, OwnedResourceClaim, OwnerStatus, ReapReport, ReapedClaim, RecordedProcess,
+    ResourceAcquire, ResourceBlocker, ResourceError, ResourceIdentity, ResourceReservation,
+    StaleClaimQuery, StoppedWorktreeClaim, WorktreeOperationIntent, WorktreeReconciliation,
+    checkout_write_scope, directory_resource, file_metadata_identity, file_resource,
+    git_common_dir, provider_execution_scopes, provider_file_scopes, resource_conflicts,
 };
 pub use shell_artifacts::ShellArtifacts;
 mod context_accounting;
@@ -70,13 +72,17 @@ pub use mcp_registry::{
     to_renderer_view as mcp_server_to_renderer_view,
 };
 mod mcp_credentials;
-pub use mcp_credentials::{McpCredentialBinding, McpCredentialStore, McpCredentialTransaction};
+pub use mcp_credentials::{
+    McpCredentialBinding, McpCredentialStore, McpCredentialTransaction, McpCredentialWriteLock,
+    normalize_credential_ref as normalize_mcp_credential_ref,
+    redact_credential_metadata as redact_mcp_credential_metadata,
+};
 mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
 mod conversation_tool_provenance;
-pub use conversation_tool_provenance::ToolProvenance;
+pub use conversation_tool_provenance::{ExternalToolProvenanceRecord, ToolProvenance};
 pub mod delegation_handoff;
 pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;
@@ -104,7 +110,9 @@ pub use goal::{
 mod history;
 mod interaction_model;
 pub use interaction_model::{
-    InteractionChange, InteractionQuery, InteractionReader, InteractionRecord, InteractionWindow,
+    DirectoryInteractionFacts, InteractionChange, InteractionModelSubscription, InteractionQuery,
+    InteractionReader, InteractionRecord, InteractionWindow, QuietWindow, interaction_model_epoch,
+    public_content_fragment, subscribe_interaction_model_published, wait_for_interaction_model,
 };
 mod hook_config;
 pub use hook_config::{HookConfig, HookDefinition, HookPhase};
@@ -112,6 +120,10 @@ mod presentation;
 pub use presentation::{
     DisplayEvent, DisplayReadError, DisplaySnapshot, ResumableSessionRow, SessionMetadata,
 };
+mod segments;
+mod store_index;
+#[cfg(feature = "test-fixtures")]
+pub use store_index::reset_for_test as reset_store_index_for_test;
 mod usage_ledger;
 pub use conversation_write::{
     ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
@@ -129,7 +141,14 @@ mod skill_manifest;
 pub use skill_manifest::SkillManifest;
 mod transcript;
 pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, TranscriptReader};
+mod atomic_publish;
 pub mod channel_budget;
+mod matter_files;
+pub use atomic_publish::{PublishedFile, publish_private_file};
+pub use matter_files::{
+    ArtifactSlice, MAX_MATTER_ARTIFACT_BYTES, MAX_OVERFLOW_ARTIFACT_BYTES, MatterFileError,
+    MatterFiles, OverflowArtifactWriter, WrittenArtifact, WrittenOverflowArtifact,
+};
 pub mod matter;
 pub mod usage_accounts;
 pub mod usage_index;
@@ -149,6 +168,43 @@ pub use lock::DirectoryLock;
 pub use policy::vault_rules;
 pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STDERR_DIAGNOSTICS_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Suppress background diagnostics while a full-screen terminal owns the PTY.
+pub fn set_stderr_diagnostics_suppressed(suppressed: bool) {
+    STDERR_DIAGNOSTICS_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
+
+/// A diagnostic must never become a runtime failure when its reader goes away.
+pub(crate) fn stderr_diagnostic(message: fmt::Arguments<'_>) {
+    if !STDERR_DIAGNOSTICS_SUPPRESSED.load(Ordering::SeqCst) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
+
+#[test]
+fn store_stderr_lifecycle() {
+    // Isolate the process-wide flag and capture actual stderr without racing other tests.
+    const CHILD: &str = "PEER_STORE_STDERR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        stderr_diagnostic(format_args!("before"));
+        set_stderr_diagnostics_suppressed(true);
+        stderr_diagnostic(format_args!("hidden"));
+        set_stderr_diagnostics_suppressed(false);
+        stderr_diagnostic(format_args!("after"));
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "store_stderr_lifecycle", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"before\nafter\n");
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -202,7 +258,7 @@ impl StoreError {
         if matches!(self, Self::VersionChanged | Self::ReadFailed) {
             // The host transport preserves the stable code. Keep the local
             // diagnostic free of paths, identifiers, and record contents.
-            eprintln!("{} store={store} phase={phase}", self.code());
+            crate::stderr_diagnostic(format_args!("{} store={store} phase={phase}", self.code()));
         }
         self
     }

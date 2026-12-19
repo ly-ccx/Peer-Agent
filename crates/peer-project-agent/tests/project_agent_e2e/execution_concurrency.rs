@@ -82,38 +82,24 @@ async fn sixth_read(phase: &'static str, mutation: &'static str) {
                     .unwrap();
             } else if matches!(mutation, "binding" | "old_owner" | "unknown") {
                 // Publish a different execution scope between validation and Grant CAS.
-                let index = path.join("conversations/index.jsonl");
-                let mut rows: Vec<Value> = fs::read_to_string(&index)
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
-                match mutation {
-                    "binding" => row["workspacePath"] = json!("foreign-scope"),
-                    "old_owner" => {
-                        row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
-                    }
-                    "unknown" => {
-                        let pending = row["runtimeExecution"]["pendingTools"]
-                            .as_array_mut()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|p| p["toolCallId"] == call)
-                            .unwrap();
-                        pending["phase"] = json!("outcome_unknown");
-                    }
-                    _ => unreachable!(),
-                }
-                let replacement = index.with_extension("fixture");
-                fs::write(
-                    &replacement,
-                    rows.iter()
-                        .map(|row| format!("{row}\n"))
-                        .collect::<String>(),
-                )
-                .unwrap();
-                fs::rename(replacement, index).unwrap();
+                ConversationStore::new(&path)
+                    .fixture_edit_metadata(id, |row| match mutation {
+                        "binding" => row["workspacePath"] = json!("foreign-scope"),
+                        "old_owner" => {
+                            row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
+                        }
+                        "unknown" => {
+                            let pending = row["runtimeExecution"]["pendingTools"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|p| p["toolCallId"] == call)
+                                .unwrap();
+                            pending["phase"] = json!("outcome_unknown");
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
             } else {
                 let store = ConversationStore::new(&path);
                 store
@@ -300,6 +286,21 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Mailbox")).unwrap();
     let workspace = entry.workspace_id;
     let parent = profile.agent_conversation_id.unwrap();
+    let concurrent_conv = host
+        .conversations()
+        .create(
+            &peer_store::NewConversation {
+                title: "Concurrent Mailbox Reader",
+                workspace_path: None,
+                mode: "chat",
+                created_at: "2026-12-03T00:00:00Z",
+            },
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     host.ensure_lease(&workspace).unwrap();
     let cancel = CancellationToken::new();
     host.recover_workspace_barrier(&workspace, &cancel)
@@ -311,7 +312,7 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     let gate = Rc::new(Cell::new(0));
     let stage = Rc::clone(&gate);
     let path = home.path().to_owned();
-    let parent_id = parent.clone();
+    let parent_id = concurrent_conv.clone();
     let (view, opened) = mpsc::channel();
     let (started, reading) = mpsc::channel();
     let _probe = ConversationStore::fixture_sample_hook(move |id, phase| {
@@ -433,10 +434,11 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
         gate.set(1);
         release.send(()).unwrap();
     };
-    let (done, ()) =
-        tokio::time::timeout(Duration::from_secs(19), async { tokio::join!(work, steer) })
-            .await
-            .expect("six calls and the parent steer must settle within the fixture deadline");
+    let (done, ()) = tokio::time::timeout(Duration::from_secs(19), async {
+        tokio::join!(Box::pin(work), Box::pin(steer))
+    })
+    .await
+    .expect("six calls and the parent steer must settle within the fixture deadline");
     assert_eq!(done.unwrap().status, "completed");
     assert_eq!(gate.get(), 3);
     reader.join().unwrap();
@@ -488,7 +490,7 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
     }
     let parent_rows = host
         .conversations()
-        .read_execution_history(&parent)
+        .read_execution_history(&concurrent_conv)
         .unwrap()
         .history
         .messages;
@@ -585,16 +587,27 @@ async fn loop_and_cleanup_failures_keep_phase_codes_one_bill_and_current_generat
             .unwrap()
             .metadata
             .unwrap();
-        assert_eq!(row["lifetimeUsage"]["inputTokens"], 15);
-        assert_eq!(row["lifetimeUsage"]["outputTokens"], 4);
-        let ledger: Vec<Value> = fs::read_to_string(home.path().join("usage/requests.jsonl"))
-            .unwrap()
+        // Facts stay free of accounting writes even when the independent
+        // consumer has already published the per-conversation total.
+        let facts = host.conversations().read_index_snapshot().unwrap();
+        let stored = facts.metadata(cid).unwrap();
+        assert!(stored["lifetimeUsage"].is_null());
+        assert!(stored["runtimeTurnCount"].is_null());
+        if row["runtimeTurnCount"].is_null() {
+            assert!(row["lifetimeUsage"].is_null());
+        } else {
+            assert_eq!(row["runtimeTurnCount"], 1);
+            assert_eq!(row["lifetimeUsage"]["inputTokens"], 15);
+            assert_eq!(row["lifetimeUsage"]["outputTokens"], 4);
+        }
+        let ledger: Vec<Value> = pending::pending_rows(home.path())
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[0]["totalTokens"], 19);
-        assert_eq!(row["runtimeTurnCount"], 1);
+        assert_eq!(ledger[0]["inputTokens"], 15);
+        assert_eq!(ledger[0]["outputTokens"], 4);
         match change {
             "cancel" => assert_eq!(
                 plan["delegationOrigin"]["terminalEvent"]["payload"]["status"],
@@ -765,3 +778,5 @@ async fn resumed_checkpoint_rebuilds_legacy_handoff_and_consumes_only_current_pe
     );
     host.close();
 }
+
+use crate::pending;

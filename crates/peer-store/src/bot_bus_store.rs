@@ -173,6 +173,9 @@ impl BotBusStore {
                 tx.execute_batch(
                     "CREATE INDEX IF NOT EXISTS delivery_wake_ready ON bus_deliveries(recipient,ready)
                      WHERE state='pending' AND can_wake=1;
+                     CREATE INDEX IF NOT EXISTS audit_bot_at ON bus_audit_log(bot,at DESC,seq DESC);
+                     CREATE INDEX IF NOT EXISTS message_bot_at ON bus_messages(issuer,created DESC);
+                     CREATE INDEX IF NOT EXISTS delivery_recipient ON bus_deliveries(recipient,message);
                      DROP INDEX IF EXISTS delivery_ready;
                      DROP INDEX IF EXISTS delivery_message;",
                 )?;
@@ -438,6 +441,8 @@ fn encode_delivery(envelope: &BotBusDeliveryEnvelope, bytes: &mut Vec<u8>) -> Re
     Ok(())
 }
 
+mod window;
+pub use window::BotBusWindowEvent;
 mod broadcast;
 mod desktop_foreground;
 mod leases;

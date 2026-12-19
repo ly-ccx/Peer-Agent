@@ -11,7 +11,7 @@ struct Cached {
     version: String,
     at: Instant,
 }
-pub(super) struct Compatibility {
+pub(crate) struct Compatibility {
     release: Url,
     cache: tokio::sync::Mutex<Option<Cached>>,
 }
@@ -50,9 +50,9 @@ impl Compatibility {
             cache: tokio::sync::Mutex::new(None),
         })
     }
-    async fn version(
+    pub(crate) async fn fetch_version(
         &self,
-        model: &NativeModel,
+        network: &crate::network::Network,
         cancel: &CancellationToken,
         force: bool,
     ) -> Result<String, ModelError> {
@@ -69,8 +69,7 @@ impl Compatibility {
             *cache = None;
         }
         let discover = async {
-            let client = model
-                .network
+            let client = network
                 .prepare(&self.release, cancel)
                 .await
                 .map_err(|e| ModelError::new(e.0))?
@@ -123,6 +122,14 @@ impl Compatibility {
             }
             Err(error) => Err(error),
         }
+    }
+    async fn version(
+        &self,
+        model: &NativeModel,
+        cancel: &CancellationToken,
+        force: bool,
+    ) -> Result<String, ModelError> {
+        self.fetch_version(&model.network, cancel, force).await
     }
     pub(super) async fn send<G>(
         &self,

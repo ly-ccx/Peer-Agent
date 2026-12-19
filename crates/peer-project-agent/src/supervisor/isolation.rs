@@ -3,6 +3,55 @@
 use super::*;
 
 impl SessionSupervisor {
+    pub(crate) fn admit_matter_dispatch(
+        &self,
+        (workspace_id, workspace): (&str, &Path),
+        isolation: &str,
+        read_only: bool,
+        (target_repo, base_ref): (Option<&str>, Option<&str>),
+        runtime_spec: Option<&peer_protocol::runtime_harness::WorkerRuntimeSpec>,
+    ) -> Result<Option<String>, ProjectError> {
+        if !self.workspace_binding_current(workspace_id, workspace) {
+            return Err(ProjectError::code("target_not_authorized"));
+        }
+        let _selection = self.resolve_worker_selection_for_isolation(
+            workspace_id,
+            runtime_spec,
+            read_only,
+            isolation != "none",
+        )?;
+        let effective = if isolation == "worktree" {
+            "worktree"
+        } else if read_only || isolation == "none" {
+            "none"
+        } else {
+            isolation
+        };
+        let lease_mode = if read_only {
+            crate::matter::path_lease::PathLeaseMode::ReadOnly
+        } else {
+            crate::matter::path_lease::PathLeaseMode::Write
+        };
+        if effective == "none" && target_repo.is_none() && base_ref.is_none() {
+            worktree::workbench::guard_path(&self.data_home, workspace, Path::new(""), "")?;
+            self.path_leases
+                .check_conflict(workspace, Some(workspace), lease_mode, None)?;
+            return Ok(None);
+        }
+        let target = worktree::admit_matter_dispatch(
+            &self.data_home,
+            (workspace_id, workspace),
+            effective,
+            target_repo,
+            base_ref,
+        )?;
+        if target.is_none() {
+            self.path_leases
+                .check_conflict(workspace, Some(workspace), lease_mode, None)?;
+        }
+        Ok(target)
+    }
+
     pub(super) fn workspace_binding_current(&self, workspace_id: &str, workspace: &Path) -> bool {
         // Native ports normally carry the registration's path. A lower-level
         // caller may run without a registry, but a known scope cannot change roots.
@@ -20,6 +69,7 @@ impl SessionSupervisor {
     }
 
     pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         if !plan["worktreeOperation"].is_null()
             || plan["worktreeCleanup"]["status"] == "cleaned"
             || worktree_write_reconciliation_pending(plan)
@@ -112,7 +162,7 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    pub(super) fn publish_isolation_result(&self, plan: &mut Value) -> Result<(), ProjectError> {
+    pub(super) fn apply_isolation_result(plan: &mut Value) {
         let at = now_iso();
         plan["updatedAt"] = json!(at);
         plan["version"] = json!(plan["version"].as_u64().unwrap_or(1).saturating_add(1));
@@ -169,6 +219,9 @@ impl SessionSupervisor {
                 plan["progress"]["blocked"] = json!(0);
             }
         }
+    }
+    pub(super) fn publish_isolation_result(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        Self::apply_isolation_result(plan);
         self.write_plan(plan)?;
         if plan["status"] == "awaiting_approval" {
             self.open_plan_approval(plan)?;
@@ -215,6 +268,7 @@ impl SessionSupervisor {
         matter: Option<crate::matter::RunBinding>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let origin = &plan["delegationOrigin"];
+        self.authorize_plan(plan)?;
         if origin["phase"] != "blocked"
             || origin["supersededBy"].is_string()
             || origin["matterId"].as_str()
@@ -291,9 +345,22 @@ impl SessionSupervisor {
             let target_repo = target_repo
                 .or_else(|| prior["repoKey"].as_str())
                 .or_else(|| prior["isolationDiagnostic"]["repoInput"].as_str());
-            let base_ref = base_ref
+            let recorded = base_ref
                 .or_else(|| prior["pendingBaseRef"].as_str())
-                .or_else(|| prior["baseRef"].as_str());
+                .or_else(|| prior["baseRef"].as_str())
+                .map(str::trim)
+                .filter(|reference| !reference.is_empty());
+            let stored = if recorded.is_none() {
+                crate::git_baselines::read_repo_default_base(
+                    &self.data_home,
+                    &workspace_id,
+                    target_repo.unwrap_or("."),
+                )
+            } else {
+                None
+            };
+            let chosen = recorded.map(str::to_owned).or(stored);
+            let base_ref = chosen.as_deref();
             let base = review_commit
                 .or_else(|| prior["pendingReviewCommit"].as_str())
                 .map_or(Baseline::Named(base_ref), Baseline::Frozen);
@@ -315,6 +382,12 @@ impl SessionSupervisor {
         }
         if let Some(binding) = &matter {
             binding.apply(&mut plan["delegationOrigin"]);
+        }
+        if let Some(binding) = &matter
+            && plan["preparationAttempt"].is_u64()
+        {
+            self.prepare_worker(plan, binding)?;
+            return Ok(self.summarize(plan));
         }
         self.write_plan(plan)?;
         if plan["deliveryBinding"]["taskBranch"].is_string() {

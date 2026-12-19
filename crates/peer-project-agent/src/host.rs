@@ -6,7 +6,11 @@
 
 pub(crate) mod conversation_runtime;
 mod delivery;
+mod foreground;
+mod maintenance;
+mod matter_pump;
 pub use conversation_runtime::ConversationHandoffRequest;
+pub use maintenance::MaintenanceNeed;
 
 use crate::matter::{ConversationThreadTarget, MatterService};
 use crate::{
@@ -18,12 +22,9 @@ use crate::{
     ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
-    get_session_projected, handoff_question_id,
-    input_delivery::{
-        AccountAdmissionHold, InputDeliveryBlocker, InputDeliveryStage, account_admission_code,
-    },
-    input_queue::ConsumeOutcome,
-    is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
+    get_session_projected,
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    now_iso, parse_iso_ms, project_completion_review_for_plan,
     runner::{
         FailureHoldSignal, IsolatedBotContext, ProjectAgentRunner, RunTurnOptions, TurnAdmission,
         TurnEndKind,
@@ -40,8 +41,8 @@ use peer_runtime::{
 };
 use peer_store::{
     AcquireLease, ApprovalStore, ContextBoundaryCommit, ConversationStore, DirectoryLock,
-    HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface, NewProjectConversation,
-    PolicyStore, StoreError, read_interactive_result,
+    ExecutionResourceStore, HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface,
+    NewProjectConversation, PolicyStore, StaleClaimQuery, StoreError, read_interactive_result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,6 +65,8 @@ pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
     "local.search.aggregate",
 ];
 pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
+/// One background model slot per registered Bot.
+const MAX_CONCURRENT_CANDIDATE_REVIEWS: usize = 1;
 
 pub struct IsolatedBotTurn<'a> {
     pub workspace_id: &'a str,
@@ -137,6 +140,8 @@ pub struct ForegroundTickReport {
     pub continue_user_inputs: bool,
 }
 
+pub const WORKTREE_GC_MIN_INTERVAL_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaintenanceReport {
@@ -148,6 +153,12 @@ pub struct MaintenanceReport {
     pub flushed_digest: bool,
     pub recovered_verifications: usize,
     pub settled_deliveries: usize,
+    #[serde(default)]
+    pub reclaimed_worktrees: usize,
+    #[serde(default)]
+    pub trimmed_worktree_caches: usize,
+    #[serde(default)]
+    pub self_healed_worktrees: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,7 +176,7 @@ struct WakeAdmission<'a> {
     workspace_id: &'a str,
 }
 
-struct ConversationAdmission<'a> {
+pub(crate) struct ConversationAdmission<'a> {
     active: &'a Mutex<HashMap<String, String>>,
     conversation: &'a str,
     process_lock: Option<DirectoryLock>,
@@ -190,6 +201,7 @@ impl Drop for WakeAdmission<'_> {
 }
 
 struct ActiveWakeEntry {
+    turn_id: String,
     cancel: CancellationToken,
     preempted: Arc<AtomicBool>,
 }
@@ -197,12 +209,57 @@ struct ActiveWakeEntry {
 struct ActiveWakeGuard<'a> {
     active: &'a Mutex<HashMap<String, ActiveWakeEntry>>,
     workspace_id: &'a str,
+    preempted: Arc<AtomicBool>,
 }
 
 impl Drop for ActiveWakeGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
+        if let Ok(mut active) = self.active.lock()
+            && active
+                .get(self.workspace_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.preempted, &self.preempted))
+        {
             active.remove(self.workspace_id);
+        }
+    }
+}
+
+/// Host-owned RAII permit bounding concurrent candidate reviews per workspace and
+/// enforcing single-flight per `(workspace_id, matter_id)`.
+pub struct CandidateReviewPermit {
+    turn_id: String,
+    active: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
+    workspace_id: String,
+    matter_id: String,
+    cancel: CancellationToken,
+    preempted: Arc<AtomicBool>,
+}
+
+impl CandidateReviewPermit {
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    pub fn matter_id(&self) -> &str {
+        &self.matter_id
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn was_preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CandidateReviewPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&(self.workspace_id.clone(), self.matter_id.clone()));
         }
     }
 }
@@ -213,112 +270,20 @@ pub type InputsConsumedListener = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
 
 pub use crate::runtime_binding::DirectRuntimeSelection;
 
-/// Delivered under a specific, recovered lease epoch before model preparation.
+/// Preview only. Claim rechecks the exact head and active lease before dispatch.
 pub struct PreparedInputDelivery {
     epoch: String,
-    inputs: ConsumeOutcome,
-    selected_runtime: std::sync::OnceLock<
-        Result<DirectRuntimeSelection, peer_runtime::manifest::InstanceStoreError>,
-    >,
+    head: Option<(String, peer_store::matter::v10::InputAdmission)>,
 }
-
 impl PreparedInputDelivery {
     pub fn first_runtime_override(
         &self,
     ) -> Option<&peer_protocol::runtime_harness::RuntimeBinding> {
-        self.inputs
-            .pending_execution
-            .first()
-            .and_then(|i| i.runtime_override.as_ref())
-    }
-    pub fn first_runtime_selection(
-        &self,
-        home: &Path,
-        profile: &BotProfile,
-        recovered: Option<&peer_protocol::runtime_harness::RuntimeFrozenIdentity>,
-    ) -> Result<Option<&DirectRuntimeSelection>, peer_runtime::manifest::InstanceStoreError> {
-        let Some(input) = self.inputs.pending_execution.first() else {
-            return Ok(None);
-        };
-        let parent = profile.agent_conversation_id.as_deref().unwrap_or_default();
-        self.selected_runtime
-            .get_or_init(|| {
-                if let Some(locked) = &input.locked_runtime {
-                    let workspace_path = crate::ProjectRegistry::new(home)
-                        .get(&input.workspace_id)
-                        .ok()
-                        .flatten()
-                        .map(|entry| PathBuf::from(entry.real_path))
-                        .ok_or_else(|| {
-                            peer_runtime::manifest::InstanceStoreError::new("WORKSPACE_NOT_FOUND")
-                        })?;
-                    return DirectRuntimeSelection::for_locked(
-                        home,
-                        &workspace_path,
-                        locked,
-                        input.runtime_override.as_ref(),
-                    )
-                    .map_err(|error| peer_runtime::manifest::InstanceStoreError::new(error.code));
-                }
-                DirectRuntimeSelection::resolve(
-                    home,
-                    input
-                        .runtime_override
-                        .as_ref()
-                        .or(profile.runtime_binding.as_ref()),
-                    recovered,
-                    !profile.is_global() && input.thread_target.conversation(parent) == parent,
-                )
-            })
-            .as_ref()
-            .map(Some)
-            .map_err(|error| *error)
-    }
-
-    pub fn frozen_input_runtime(
-        &self,
-        store: &ConversationStore,
-        parent: &str,
-    ) -> Result<Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>, ProjectError> {
-        let Some(input) = self.inputs.pending_execution.first() else {
-            return Ok(None);
-        };
-        let cid = input.thread_target.conversation(parent);
-        let Some(execution) = store.read_conversation_execution(cid)? else {
-            return Ok(None);
-        };
-        let turn = &execution.identity.stream_id;
-        if execution.attribution["workspaceId"] != input.workspace_id
-            || store
-                .read_committed_message(cid, turn)?
-                .history
-                .messages
-                .iter()
-                .any(|m| m["kind"] == "agent_turn")
-        {
-            return Ok(None);
-        }
-        let intake = store.read_committed_message(cid, &format!("direct-intake-{turn}"))?;
-        let expected = crate::sha256_json(
-            &json!({"kind":"user","anchors":[format!("input-{}",input.input_id)],"events":[]}),
-        );
-        intake
-            .history
-            .messages
-            .iter()
-            .find(|m| m["turnId"] == *turn && m["directIntakeDigest"] == expected)
-            .and_then(|m| m.get("runtimeIdentity"))
-            .map(|v| {
-                serde_json::from_value(v.clone())
-                    .map_err(|_| ProjectError::code("invalid_runtime_identity"))
-            })
-            .transpose()
-    }
-
-    pub fn has_pending_execution(&self) -> bool {
-        !self.inputs.pending_execution.is_empty()
+        self.head.as_ref().map(|(_, a)| &a.binding)
     }
 }
+
+type ResourceQuiesceEntry = ((i64, i64, i64), i64);
 
 pub struct NativeProjectHost {
     data_home: PathBuf,
@@ -342,16 +307,72 @@ pub struct NativeProjectHost {
     supervisor: Arc<SessionSupervisor>,
     runner: ProjectAgentRunner,
     failure_holds: Mutex<HashMap<String, FailureHold>>,
-    account_admission_holds: Mutex<HashMap<String, AccountAdmissionHold>>,
+
+    active_inputs: Mutex<HashMap<String, foreground::ActiveInput>>,
     active_wake_trials: Mutex<HashSet<String>>,
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
+    active_candidate_reviews: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
     active_conversations: Mutex<HashMap<String, String>>,
+    worktree_gc_last_run: Mutex<HashMap<String, i64>>,
+    maintenance_resource_quiesce: Mutex<HashMap<String, ResourceQuiesceEntry>>,
     directory: BotDirectory,
     conversations: ConversationStore,
     digests: DigestQueue,
     interactive_results: InteractiveResultStore,
     inputs_consumed_listener: Mutex<Option<InputsConsumedListener>>,
-    matter_changed_listener: Mutex<Option<MatterChangedListener>>,
+    matter_changed_listener: Arc<Mutex<Option<MatterChangedListener>>>,
+    pump_flights: Mutex<HashMap<String, Arc<matter_pump::Flight>>>,
+}
+
+fn reap_stale_resource_claims(home: &Path, current_host_epoch: &str) -> Result<(), ProjectError> {
+    // A process starts once. Later host objects in that process share its live
+    // claims, so only the first open of this data home sweeps the previous
+    // process. A new OS process has a fresh set and sweeps again.
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let key = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let mut swept = SWEPT.lock().unwrap_or_else(|poison| poison.into_inner());
+    if swept.iter().any(|path| path == &key) {
+        return Ok(());
+    }
+    if ExecutionResourceStore::open_existing(home).is_err() {
+        swept.push(key);
+        return Ok(());
+    }
+    let mut store = ExecutionResourceStore::open_existing_writable(home)
+        .map_err(|error| ProjectError::code(error.code()))?;
+    let now = now_iso();
+    store
+        .reap_stale_claims(&StaleClaimQuery {
+            current_host_epoch,
+            now: &now,
+            // This process just started. A recorder is kept only when its pid
+            // and start time are proven to be the same live process. Unproven
+            // recorders from the previous process are dead.
+            recorder_alive: &|_| false,
+        })
+        .map_err(|error| ProjectError::code(error.code()))?;
+    swept.push(key);
+    Ok(())
+}
+
+pub(crate) fn bind_attempt_failure(
+    facts: peer_protocol::projection::FailureFacts,
+    turn_id: &str,
+) -> peer_protocol::projection::FailureV1 {
+    use peer_protocol::projection::{FailureSubjectV1, is_opaque_reference};
+    let attempt_id = if is_opaque_reference(turn_id) {
+        turn_id.to_owned()
+    } else {
+        format!("att-{}", &crate::sha256_json(&json!(turn_id))[..32])
+    };
+    facts
+        .bind(
+            FailureSubjectV1::Attempt { attempt_id },
+            None,
+            facts.default_retryable(),
+            true,
+        )
+        .expect("validated attempt and host-generated diagnostic references")
 }
 
 impl NativeProjectHost {
@@ -410,7 +431,7 @@ impl NativeProjectHost {
                 workspace_id: workspace,
                 workspace_path: Some(&registered.path),
                 role,
-                parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                parent_conversation_id: Some(&self.logical_main(&profile)?),
                 mode: "project_agent",
                 created_at: &at,
             },
@@ -432,7 +453,12 @@ impl NativeProjectHost {
             None,
         )?;
         let path = Path::new(&registered.path);
-        Box::pin(self.runner.run_turn_with_verifier(
+        let writer = turn.context.bus_origin.as_ref().and_then(|_| {
+            let fg = foreground::Foreground::open(self, &profile).ok()?;
+            let state = fg.kernel.workspace_writer_state(workspace).ok()??;
+            (state.owner == self.host_id()).then_some(state.generation)
+        });
+        let result = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id: workspace,
                 workspace_path: path,
@@ -452,7 +478,38 @@ impl NativeProjectHost {
             },
             cancel,
         ))
-        .await
+        .await;
+        if turn.context.bus_origin.is_some()
+            && let Ok(out) = &result
+            && (matches!(&out.end, TurnEndKind::QuietSettled { .. })
+                || matches!(&out.end,TurnEndKind::ReplyCommitted{message_id} if crate::runner::non_chat_delivery(message_id)))
+        {
+            // The private delivery is already committed. Losing its display
+            // reference must never cause the mailbox to dispatch again.
+            let indexed = writer.and_then(|generation| {
+                let mut fg = foreground::Foreground::open(self, &profile).ok()?;
+                let f = peer_store::matter::v10::Fence {
+                    workspace,
+                    owner: self.host_id(),
+                    generation,
+                    now: chrono::Utc::now().timestamp_millis(),
+                };
+                fg.kernel
+                    .index_bus_quiet(
+                        f,
+                        &fg.bot,
+                        &fg.logical,
+                        conversation,
+                        &out.turn_id,
+                        &turn.context.bus_delivery_ids,
+                    )
+                    .ok()
+            });
+            if indexed.is_none() {
+                eprintln!("BACKGROUND_WRITE_FAILED store=quiet_turn phase=bus_index");
+            }
+        }
+        result
     }
     pub fn new(
         data_home: impl AsRef<Path>,
@@ -479,6 +536,8 @@ impl NativeProjectHost {
             std::process::id(),
             app_version,
         )?;
+        peer_store::ConversationStore::new(&home).resume_usage_delivery();
+        reap_stale_resource_claims(&home, host_identity.host_id())?;
         let coordination = Arc::new(CoordinationHub::new());
         let supervisor = Arc::new(
             SessionSupervisor::new_for_surface(&home, surface, concurrency)
@@ -511,14 +570,19 @@ impl NativeProjectHost {
             digests: DigestQueue::new(&home),
             interactive_results: InteractiveResultStore::new(&home),
             inputs_consumed_listener: Mutex::new(None),
-            matter_changed_listener: Mutex::new(None),
+            matter_changed_listener: Default::default(),
+            pump_flights: Default::default(),
             supervisor,
             runner,
             failure_holds: Mutex::new(HashMap::new()),
-            account_admission_holds: Mutex::new(HashMap::new()),
+
+            active_inputs: Mutex::default(),
             active_wake_trials: Mutex::new(HashSet::new()),
             active_wakes: Mutex::new(HashMap::new()),
+            active_candidate_reviews: Arc::new(Mutex::new(HashMap::new())),
             active_conversations: Mutex::new(HashMap::new()),
+            worktree_gc_last_run: Mutex::new(HashMap::new()),
+            maintenance_resource_quiesce: Mutex::new(HashMap::new()),
             host_identity,
             data_home: home,
         })
@@ -634,22 +698,40 @@ impl NativeProjectHost {
     }
 
     fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
-        if let Ok(slot) = self.matter_changed_listener.lock()
-            && let Some(listener) = slot.as_ref()
-        {
-            for receipt in receipts {
-                if let (Some(id), Some(revision)) =
-                    (receipt["matterId"].as_str(), receipt["revision"].as_u64())
-                {
-                    listener(workspace, id, revision);
-                }
+        self.notify_matters(
+            workspace,
+            receipts.iter().filter_map(|receipt| {
+                Some((receipt["matterId"].as_str()?, receipt["revision"].as_u64()?))
+            }),
+        );
+    }
+
+    fn notify_matters<'a>(&self, workspace: &str, changes: impl Iterator<Item = (&'a str, u64)>) {
+        let listener = self
+            .matter_changed_listener
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = listener {
+            for (id, revision) in changes {
+                listener(workspace, id, revision);
             }
         }
     }
 
-    fn pump_matter(&self, workspace: &str, main: &str) {
-        if let Ok(receipts) =
-            MatterService::new(&self.data_home).pump(&self.supervisor, workspace, main)
+    pub fn logical_main(&self, profile: &BotProfile) -> Result<String, ProjectError> {
+        Ok(foreground::Foreground::open(self, profile)?.logical)
+    }
+
+    pub fn settle_worker_matter(&self, workspace: &str) {
+        if self.holds_lease(workspace)
+            && self
+                .profiles
+                .read(workspace)
+                .filter(BotProfile::is_active)
+                .is_some_and(|p| self.logical_main(&p).is_ok())
+            && let Ok(receipts) =
+                MatterService::new(&self.data_home).reconcile_controls(&self.supervisor, workspace)
         {
             self.publish_matter_changes(workspace, &receipts);
         }
@@ -688,6 +770,7 @@ impl NativeProjectHost {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
             }
+            let existing = self.bind_logical_bot(existing)?;
             return Ok((entry, existing));
         }
         let default_name = workspace_path
@@ -695,34 +778,118 @@ impl NativeProjectHost {
             .and_then(|n| n.to_str())
             .unwrap_or("Project");
         let name = display_name.unwrap_or(default_name);
-        let at = now_iso();
-        let conv = self.conversations.create_project_conversation(
-            &NewProjectConversation {
-                id: None,
-                title: name,
-                workspace_id: &entry.workspace_id,
-                workspace_path: Some(&entry.path),
-                role: "project_agent",
-                parent_conversation_id: None,
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )?;
-        let conv_id = conv["id"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?;
+        let locator = uuid::Uuid::new_v4().to_string();
         let (profile, _) = self.profiles.create(&CreateBotProfile {
             workspace_id: &entry.workspace_id,
             display_name: name,
             managed: false,
-            agent_conversation_id: conv_id,
+            agent_conversation_id: &locator,
             avatar_salt: "",
         })?;
+        let profile = self.bind_logical_bot(profile)?;
         // Ensure bot-access SQLite policy store is initialized for this data home.
         let _ = PolicyStore::new(&self.data_home);
         Ok((entry, profile))
+    }
+
+    fn renew_writer(&self, workspace: &str, now: i64) -> Result<(), ProjectError> {
+        use peer_store::matter::{
+            MATTER_DATABASE,
+            v10::{Error as V10Error, MatterKernelV10, WorkspaceMode},
+        };
+        if !self.data_home.join(MATTER_DATABASE).exists() {
+            return Ok(());
+        }
+        let unavailable = |_| ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let mut k = MatterKernelV10::open_live(&self.data_home).map_err(unavailable)?;
+        for attempt in 0..2 {
+            let Some(state) = k.workspace_writer_state(workspace).map_err(unavailable)? else {
+                return Ok(());
+            };
+            if state.mode == WorkspaceMode::Paused {
+                return Ok(());
+            }
+            if state.lease_until > now && state.owner != self.host_id() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            match k.acquire_or_renew_workspace_lease(
+                workspace,
+                self.host_id(),
+                Some(state.generation),
+                now,
+                15000,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(V10Error::Fenced) if attempt == 0 => continue,
+                Err(V10Error::Fenced) => return Err(ProjectError::code("LEASE_REQUIRED")),
+                Err(_) => return Err(ProjectError::code("MATTER_STORE_UNAVAILABLE")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Renewal for an already running attempt must never acquire a new host generation.
+    pub(crate) fn heartbeat_logical_input(&self, w: &str, epoch: &str) -> Result<(), ProjectError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if !self.holds_lease_generation(w, epoch)
+            || !self.coordination.heartbeat(w, now)?
+            || !self.holds_lease_generation(w, epoch)
+        {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        self.renew_writer(w, now)
+    }
+
+    /// Fast path for already-owned, quiescent workspaces. Never admits new work.
+    pub fn heartbeat_idle_batch(
+        &self,
+        profiles: &[&BotProfile],
+        slot: &mut Option<peer_store::matter::v10::WorkspaceHeartbeat>,
+    ) -> std::collections::BTreeMap<String, HostLeaseRecord> {
+        let mut leases = std::collections::BTreeMap::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut candidates = Vec::new();
+        for profile in profiles {
+            let workspace = profile.workspace_id.as_str();
+            let Some(bot) = profile.registration_id.as_deref() else {
+                continue;
+            };
+            // Worker work is checked in the SQLite transaction. Classic sessions
+            // and the coordination lease live outside that snapshot.
+            if profile.is_active()
+                && !self
+                    .supervisor
+                    .has_classic_session(workspace, |s| s.status == "queued")
+                && !self.has_delivery_work(workspace, now)
+                && let Ok(Some(record)) = self.coordination.heartbeat_record(workspace, now, true)
+            {
+                leases.insert(workspace.to_owned(), record);
+                candidates.push((workspace, bot));
+            }
+        }
+        if candidates.is_empty() {
+            return Default::default();
+        }
+        if slot.is_none() {
+            *slot = peer_store::matter::v10::WorkspaceHeartbeat::open(&self.data_home).ok();
+        }
+        let Some(heartbeat) = slot else {
+            return Default::default();
+        };
+        let Ok(mut renewed) =
+            heartbeat.renew_idle_batch(&self.data_home, &candidates, self.host_id(), now)
+        else {
+            *slot = None;
+            return Default::default();
+        };
+        if let Some(bus) = self.supervisor.scheduler().existing_bus() {
+            renewed.retain(|workspace| {
+                self.lease_epoch(workspace)
+                    .is_some_and(|epoch| bus.heartbeat_holder(workspace, &epoch).is_ok())
+            });
+        }
+        leases.retain(|w, _| renewed.contains(w));
+        leases
     }
 
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
@@ -737,6 +904,7 @@ impl NativeProjectHost {
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
+            self.renew_writer(workspace_id, now_ms)?;
             if let Some(bus) = self.supervisor.scheduler().existing_bus()
                 && let Some(epoch) = self.lease_epoch(workspace_id)
             {
@@ -757,6 +925,10 @@ impl NativeProjectHost {
                 if archived() {
                     self.release_lease(workspace_id)?;
                     return Err(ProjectError::code("ARCHIVED"));
+                }
+                if let Err(error) = self.renew_writer(workspace_id, now_ms) {
+                    self.release_lease(workspace_id)?;
+                    return Err(error);
                 }
                 Ok(LeaseStatus::Acquired { took_over })
             }
@@ -787,7 +959,7 @@ impl NativeProjectHost {
             .any(|owner| owner == workspace)
     }
 
-    fn admit_conversation<'a>(
+    pub(crate) fn admit_conversation<'a>(
         &'a self,
         workspace: &str,
         conversation: &'a str,
@@ -812,6 +984,8 @@ impl NativeProjectHost {
                 .data_home
                 .join("conversations")
                 .join(format!("{lock_id}.bot-turn"));
+            fs::create_dir_all(self.data_home.join("conversations"))
+                .map_err(|_| ProjectError::code("STORE_LOCK_UNAVAILABLE"))?;
             match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
                 Ok(lock) => Some(lock),
                 Err(StoreError::LockBusy) => return Ok(None),
@@ -837,14 +1011,13 @@ impl NativeProjectHost {
         if !profile.is_global() {
             return Err(ProjectError::code("GLOBAL_BOT_REQUIRED"));
         }
-        let conversation = profile
-            .agent_conversation_id
-            .as_deref()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        let logical = fg.logical.clone();
+        let conversation = logical.as_str();
         let admission = self
             .admit_conversation(workspace, conversation, Some(workspace))?
             .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
-        self.inputs.with_idle_main(workspace, || {
+        {
             if self
                 .approvals
                 .list(Some(workspace), None)?
@@ -854,20 +1027,50 @@ impl NativeProjectHost {
                         && approval["state"] == "open"
                         && ApprovalStore::is_project_turn(approval)
                 })
-                || self
-                    .conversations
-                    .read_conversation_execution(conversation)?
-                    .is_some_and(|run| !run.permits_new_run())
             {
                 return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
             }
             if let Some(lock) = &admission.process_lock {
                 lock.check_owned()?;
             }
-            self.conversations
-                .append_context_boundary(conversation, &now_iso(), crate::is_visible_bot_message)
-                .map_err(ProjectError::from)
-        })
+            let changed = fg.head.next_seq > fg.head.first_seq;
+            let head = if changed {
+                let key = format!("reset:{}:{}", fg.logical, fg.head.revision);
+                let head = fg.rotate(self, workspace, &key, &key, None).map_err(|e| {
+                    if e.code == "HANDOFF_SOURCE_CHANGED" {
+                        ProjectError::code("BOT_TURN_IN_FLIGHT")
+                    } else {
+                        e
+                    }
+                })?;
+                // Ordinary resets can run before the host loop starts.
+                let fence = fg.fence(self, workspace)?;
+                while let Some(id) = fg
+                    .kernel
+                    .commit_next_timeline_item(fence, conversation)
+                    .map_err(foreground::error)?
+                {
+                    if Some(&id) == head.boundary_id.as_ref() {
+                        break;
+                    }
+                }
+                head
+            } else {
+                fg.head
+            };
+            Ok(ContextBoundaryCommit {
+                boundary_id: head.boundary_id,
+                created: changed,
+                revision: head.revision as u64,
+                timestamp: head
+                    .created_at
+                    .and_then(|ms| {
+                        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                            .ok()
+                    })
+                    .and_then(crate::format_iso),
+            })
+        }
     }
 
     pub fn has_pending_work(&self, workspace_id: &str) -> bool {
@@ -883,6 +1086,26 @@ impl NativeProjectHost {
                 .supervisor
                 .has_due_coordination_wakes(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
             || self.has_due_delivery(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
+    }
+
+    /// Pending work that must run on the serialized foreground workspace pump
+    /// (excluding independent `matter_id` candidate review wakes handled concurrently).
+    pub fn has_pending_foreground_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.supervisor
+            .list_sessions(workspace_id)
+            .iter()
+            .any(|s| s.status == "queued")
+            || self.has_delivery_work(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work_at(workspace_id, now_ms)
+    }
+
+    fn has_delivery_work(&self, workspace_id: &str, now_ms: i64) -> bool {
+        self.inbox.has_pending(workspace_id)
+            || self
+                .supervisor
+                .has_due_coordination_wakes(workspace_id, now_ms)
+            || self.has_due_delivery(workspace_id, now_ms)
     }
 
     pub fn active_lease(
@@ -909,7 +1132,15 @@ impl NativeProjectHost {
         self.supervisor.cancel_workspace_verifications(workspace_id);
         self.recovery.drop_workspace(workspace_id);
         self.watch_publisher.forget(workspace_id);
-        self.coordination.release(workspace_id)
+        self.coordination.release_with(workspace_id, |lease| {
+            use peer_store::matter::{MATTER_DATABASE, v10::MatterKernelV10};
+            if self.data_home.join(MATTER_DATABASE).is_file() {
+                MatterKernelV10::open_live(&self.data_home)
+                    .and_then(|mut k| k.release_workspace_writer(lease))
+                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn release_all_leases(&self) {
@@ -919,7 +1150,9 @@ impl NativeProjectHost {
                 self.watch_publisher.forget(&entry.workspace_id);
             }
         }
-        self.coordination.release_all();
+        for workspace in self.coordination.owned_workspaces() {
+            let _ = self.release_lease(&workspace);
+        }
     }
 
     /// Write `host.yield` targeting the active lease holder (`true` if a holder existed,
@@ -1010,41 +1243,37 @@ impl NativeProjectHost {
         if !self.recovery.is_ready(workspace_id, true) {
             return Err(ProjectError::code("RECOVERY_REQUIRED"));
         }
-        let parent = self
+        let profile = self
             .profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let mut inputs =
-            self.inputs
-                .consume_with_route(workspace_id, &self.conversations, true, |input| {
-                    if !self.holds_lease_generation(workspace_id, &epoch) {
-                        return Err(ProjectError::code("LEASE_REQUIRED"));
-                    }
-                    Ok(input.thread_target.conversation(&parent).to_owned())
-                })?;
-        for input in &inputs.consumed {
-            let thread = input.thread_target.conversation(&parent);
-            self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
-            if let Ok(listener) = self.inputs_consumed_listener.lock()
-                && let Some(listener) = listener.as_ref()
-            {
-                listener(workspace_id, thread, 1);
-            }
-        }
-        let mut thread_ready = HashMap::new();
-        inputs.pending_execution.retain(|input| {
-            let thread = input.thread_target.conversation(&parent);
-            *thread_ready.entry(thread.to_owned()).or_insert_with(|| {
-                self.account_admission_ready(&Self::thread_hold_key(workspace_id, &parent, thread))
-            })
-        });
-        Ok(PreparedInputDelivery {
-            epoch,
-            inputs,
-            selected_runtime: Default::default(),
-        })
+        let fg = foreground::Foreground::open(self, &profile)?;
+        let head = fg
+            .kernel
+            .queued_foreground(workspace_id, &fg.bot, &fg.logical)
+            .map_err(foreground::error)?;
+        Ok(PreparedInputDelivery { epoch, head })
+    }
+
+    pub async fn tick_retained_domains(
+        &self,
+        workspace_id: &str,
+        models: (Option<&NativeModel>, Option<&NativeModel>),
+        worker: Value,
+        cancel: &CancellationToken,
+    ) -> Result<ForegroundTickReport, ProjectError> {
+        let epoch = self
+            .lease_epoch(workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        self.tick_foreground_after_delivery(
+            workspace_id,
+            models,
+            worker,
+            cancel,
+            Some(PreparedInputDelivery { epoch, head: None }),
+        )
+        .await
     }
 
     async fn run_user_input_phase(
@@ -1072,10 +1301,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = foreground::Foreground::open(self, &profile)?.logical;
         let ws_entry = self
             .registry
             .get(workspace_id)?
@@ -1102,405 +1328,32 @@ impl NativeProjectHost {
             }
             self.prepare_input_delivery(workspace_id)?
         };
-        let frozen = delivery.frozen_input_runtime(&self.conversations, &conv_id)?;
-        let _ = delivery.first_runtime_selection(&self.data_home, &profile, frozen.as_ref());
-        let PreparedInputDelivery {
-            epoch,
-            inputs: consumed,
-            selected_runtime,
-        } = delivery;
-        let first_selection = selected_runtime.into_inner();
-        let first_input_id = consumed
-            .pending_execution
-            .first()
-            .map(|input| input.input_id.clone());
         report.held_lease = true;
-        report.inputs_consumed = consumed.consumed.len();
-
         if self.takeover_requested(workspace_id) {
-            report.held_lease = false;
-            if !self.workspace_busy(workspace_id) {
-                let _ = self.release_lease(workspace_id);
-            }
             return Ok(Some((conv_id, ws_path, report, true)));
         }
-
-        // Step 2: Run main Bot turn for each pending user input (user input priority).
-        self.pump_matter(workspace_id, &conv_id);
-
-        let mut pending = consumed.pending_execution;
-        // Closing a turn and advancing the execution cursor are separate durable writes.
-        // On restart, or on a new send after a failed turn, reconcile already-delivered
-        // inputs against their terminal records before any provider or tool can run.
-        let mut recovered = false;
-        if pending.len() > consumed.consumed.len() {
-            let threads: HashSet<_> = pending
-                .iter()
-                .map(|input| input.thread_target.conversation(&conv_id))
-                .collect();
-            let mut settled = Vec::new();
-            for thread in threads {
-                if self.conversation_busy(thread)
-                    || self.is_wake_held(
-                        &Self::thread_hold_key(workspace_id, &conv_id, thread),
-                        parse_iso_ms(&now_iso()).unwrap_or(0),
-                    )
-                {
-                    continue;
-                }
-                let inputs: Vec<_> = pending
-                    .iter()
-                    .filter(|input| input.thread_target.conversation(&conv_id) == thread)
-                    .cloned()
-                    .collect();
-                settled.extend(self.settled_user_inputs(
-                    workspace_id,
-                    thread,
-                    &inputs,
-                    None,
-                    false,
-                )?);
-            }
-            if !settled.is_empty() {
-                pending = self
-                    .inputs
-                    .mark_executed(workspace_id, &settled, &[], true)?;
-                recovered = true;
-            }
-        }
-        let mut blocked_threads = HashSet::new();
-        for (idx, input) in pending.iter().enumerate() {
-            let input_conversation = input.thread_target.conversation(&conv_id);
-            let hold_key = Self::thread_hold_key(workspace_id, &conv_id, input_conversation);
-            if blocked_threads.contains(input_conversation)
-                || self.conversation_busy(input_conversation)
-                || self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0))
-            {
-                continue;
-            }
-            if idx > 0
-                && !self
-                    .inputs
-                    .pending_execution(workspace_id)?
-                    .iter()
-                    .any(|row| row.input_id == input.input_id)
-            {
-                continue;
-            }
-            let deferred: Vec<_> = pending[idx + 1..]
-                .iter()
-                .filter(|next| next.thread_target == input.thread_target)
-                .cloned()
-                .collect();
-            if cancel.is_cancelled()
-                && !self
-                    .runner
-                    .activity_for(workspace_id)
-                    .is_some_and(|activity| {
-                        activity.finished_at.is_none()
-                            && activity.conversation_id == input_conversation
-                            && activity.reply_to == [format!("input-{}", input.input_id)]
-                    })
-            {
-                break;
-            }
-            let is_newly_consumed = consumed
-                .consumed
-                .iter()
-                .any(|item| item.input_id == input.input_id);
-            let retry_turn = self
-                .inputs
-                .explicit_retry_turn(workspace_id, &input.input_id)?;
-            if !self.holds_lease_generation(workspace_id, &epoch) {
-                return Err(ProjectError::code("LEASE_REQUIRED"));
-            }
-            let Some(_conversation) = self.admit_conversation(
-                workspace_id,
-                input_conversation,
-                input.thread_target.is_direct().then_some(
-                    if profile.is_global() && input_conversation == conv_id {
-                        workspace_id
-                    } else {
-                        input_conversation
-                    },
-                ),
-            )?
-            else {
-                continue;
-            };
-            let timed_trial = self.begin_timed_failure_trial(&hold_key);
-            let next_selection;
-            let selection = if first_input_id.as_deref() == Some(input.input_id.as_str()) {
-                first_selection
-                    .as_ref()
-                    .expect("pending first input")
-                    .as_ref()
-                    .map_err(|error| ProjectError::code(error.code))?
-            } else {
-                next_selection = if let Some(locked) = &input.locked_runtime {
-                    DirectRuntimeSelection::for_locked(
-                        &self.data_home,
-                        &ws_path,
-                        locked,
-                        input.runtime_override.as_ref(),
-                    )?
-                } else {
-                    DirectRuntimeSelection::resolve(
-                        &self.data_home,
-                        input
-                            .runtime_override
-                            .as_ref()
-                            .or(profile.runtime_binding.as_ref()),
-                        None,
-                        !profile.is_global() && input_conversation == conv_id,
-                    )
-                    .map_err(|error| ProjectError::code(error.code))?
-                };
-                &next_selection
-            };
-            if model.is_none()
-                && !matches!(
-                    selection.binding.kind,
-                    peer_protocol::runtime_harness::RuntimeKind::Codex
-                        | peer_protocol::runtime_harness::RuntimeKind::ClaudeCode
-                        | peer_protocol::runtime_harness::RuntimeKind::Acp
-                )
-                && report.bot_turns_run > 0
-            {
-                report.continue_user_inputs = true;
-                break;
-            }
-            let result = Box::pin(self.runner.run_foreground_user_turn(
-                &RunTurnOptions {
-                    workspace_id,
-                    workspace_path: &ws_path,
-                    conversation_id: input_conversation,
-                    kind: "user",
-                    user_inputs: std::slice::from_ref(input),
-                    wake_events: &[],
-                    worker_model_selection: worker_model_selection.clone(),
-                    holds_lease: true,
-                    manual_trial: is_newly_consumed
-                        || timed_trial
-                        || retry_turn.is_some()
-                        || recovered && idx == 0
-                        || report.continue_user_inputs,
-                },
-                model,
-                verifier_model,
-                TurnAdmission {
-                    retry_turn: retry_turn.as_deref(),
-                    deferred_user_inputs: &deferred,
-                    ..Default::default()
-                },
-                selection,
-                cancel,
-            ))
+        self.pump_matter_async(workspace_id, Some(&conv_id), cancel)
             .await;
-            if !self.holds_lease_generation(workspace_id, &epoch) {
-                return Err(ProjectError::code("LEASE_REQUIRED"));
-            }
-            let outcome = match result {
-                Ok(outcome) => {
-                    self.clear_account_admission_hold(&hold_key);
-                    outcome
-                }
-                Err(error) => {
-                    if !cancel.is_cancelled()
-                        && let Some(code) = account_admission_code(error.code)
-                        && let Err(record_error) = self.record_account_admission_failure(
-                            workspace_id,
-                            input_conversation,
-                            &hold_key,
-                            &input.input_id,
-                            code,
-                        )
-                    {
-                        peer_runtime::diagnostics::stderr_line(format_args!(
-                            "account admission receipt could not be persisted: {}",
-                            record_error.code
-                        ));
-                    }
-                    return Err(error);
-                }
-            };
-            self.record_failure_hold(&hold_key, &outcome, parse_iso_ms(&now_iso()).unwrap_or(0));
-            self.publish_matter_changes(workspace_id, &outcome.matter_changes);
-            self.pump_matter(workspace_id, &conv_id);
-            report.delivery_commit_failed |= outcome.delivery_commit_failed;
-            report.bot_turns_run += 1;
-            let should_mark_executed = !matches!(
-                outcome.end,
-                crate::runner::TurnEndKind::Failed { .. }
-                    | crate::runner::TurnEndKind::CircuitOpen
-                    | crate::runner::TurnEndKind::Yielded
-            );
-            let stop_tick = matches!(
-                outcome.end,
-                crate::runner::TurnEndKind::Failed { .. }
-                    | crate::runner::TurnEndKind::CircuitOpen
-                    | crate::runner::TurnEndKind::UserStopped
-                    | crate::runner::TurnEndKind::Yielded
-            );
-            let same_thread_successor = (!deferred.is_empty() && outcome.failure_hold.is_none())
-                || self
-                    .inputs
-                    .unread_inputs(workspace_id)
-                    .is_ok_and(|(inputs, through)| {
-                        inputs[through..]
-                            .iter()
-                            .any(|next| next.thread_target == input.thread_target)
-                    });
-            let settled_failure = stop_tick
-                && !should_mark_executed
-                && !matches!(outcome.end, TurnEndKind::Yielded)
-                && same_thread_successor
-                && !self
-                    .settled_user_inputs(
-                        workspace_id,
-                        input_conversation,
-                        std::slice::from_ref(input),
-                        Some(&outcome.turn_id),
-                        true,
-                    )?
-                    .is_empty();
-            if should_mark_executed || settled_failure {
-                self.inputs.mark_executed(
-                    workspace_id,
-                    std::slice::from_ref(&input.input_id),
-                    &[],
-                    true,
-                )?;
-            }
-            if (settled_failure || matches!(outcome.end, TurnEndKind::UserStopped))
-                && self.inputs.has_pending(workspace_id)
-            {
-                self.clear_failure_hold(&hold_key);
-                report.continue_user_inputs = true;
-            }
-            let ends_slice = matches!(outcome.end, TurnEndKind::Yielded | TurnEndKind::UserStopped);
-            report.last_turn = Some(outcome);
-            drop(_conversation);
-            if ends_slice || cancel.is_cancelled() {
-                return Ok(Some((conv_id, ws_path, report, true)));
-            }
-            if stop_tick && !settled_failure {
-                blocked_threads.insert(input_conversation);
-            }
-        }
-
-        if self.takeover_requested(workspace_id) {
-            report.held_lease = false;
-            if !self.workspace_busy(workspace_id) {
-                let _ = self.release_lease(workspace_id);
-            }
-            return Ok(Some((conv_id, ws_path, report, true)));
-        }
-
-        if report.last_turn.as_ref().is_some_and(|turn| {
-            !matches!(
-                turn.end,
-                crate::runner::TurnEndKind::Failed { .. } | crate::runner::TurnEndKind::CircuitOpen
-            )
-        }) && self.has_runnable_input(workspace_id)?
-        {
-            report.continue_user_inputs = true;
-        }
-
-        Ok(Some((conv_id, ws_path, report, false)))
-    }
-
-    /// Use records scoped to user attempts. A stopped input is terminal even when
-    /// alone; a failed input remains retryable, and only yields its queue slot
-    /// when another input follows it. Explicit retries keep their own admission.
-    fn settled_user_inputs(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        pending: &[ProjectInput],
-        current_turn: Option<&str>,
-        has_unconsumed_successor: bool,
-    ) -> Result<Vec<String>, ProjectError> {
-        let pending_anchors: HashSet<_> = pending
-            .iter()
-            .map(|input| format!("input-{}", input.input_id))
-            .collect();
-        let ((latest, failures), _) = self.conversations.fold_committed(
-            conversation_id,
-            || (HashMap::new(), HashSet::new()),
-            |(latest, failures), message, _| {
-                if message["kind"] == "system_card"
-                    && message["card"] == "agent_unavailable"
-                    && message["meta"]["errorCode"]
-                        .as_str()
-                        .and_then(account_admission_code)
-                        .is_none()
-                    && let Some(turn) = message["turnId"].as_str()
-                {
-                    failures.insert(turn.to_owned());
-                }
-                let Some(turn) = message["turnId"]
-                    .as_str()
-                    .or_else(|| message["id"].as_str())
-                else {
-                    return Ok(());
-                };
-                if current_turn.is_some_and(|id| id != turn) {
-                    return Ok(());
-                }
-                let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
-                    message["meta"]["diagnosticTiming"]["outcome"].as_str()
-                } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
-                    Some("stopped")
-                } else if message["kind"] == "system_card"
-                    && message["turnKind"] == "user"
-                    && message["card"] == "agent_unavailable"
-                {
-                    Some("error")
-                } else {
-                    return Ok(());
-                };
-                // A host-level setup failure may refer to an entire batch.
-                // Only a single exact input anchor can establish settlement.
-                if let Some(anchors) = message["replyTo"].as_array()
-                    && let [anchor] = anchors.as_slice()
-                    && let Some(anchor) = anchor.as_str()
-                    && pending_anchors.contains(anchor)
-                {
-                    latest.insert(
-                        anchor.to_owned(),
-                        (turn.to_owned(), status.map(str::to_owned)),
-                    );
-                }
-                Ok(())
-            },
-        )?;
-        let mut settled = Vec::new();
-        for (idx, item) in pending.iter().enumerate() {
-            let anchor = format!("input-{}", item.input_id);
-            let Some((turn, status)) = latest.get(anchor.as_str()) else {
-                continue;
-            };
-            let has_successor = idx + 1 < pending.len() || has_unconsumed_successor;
-            if current_turn.is_none()
-                && self
-                    .inputs
-                    .explicit_retry_turn(workspace_id, &item.input_id)?
-                    .is_some()
-            {
-                continue;
-            }
-            if matches!(status.as_deref(), Some("stopped" | "done"))
-                || (status.as_deref() == Some("error") && has_successor && failures.contains(turn))
-            {
-                settled.push(item.input_id.clone());
-            }
-        }
-        Ok(settled)
+        self.drive_prepared_input(
+            workspace_id,
+            delivery,
+            (model, verifier_model),
+            worker_model_selection,
+            cancel,
+            &mut report,
+        )
+        .await?;
+        let stopped = report.continue_user_inputs
+            || report.last_turn.as_ref().is_some_and(|o| o.halt_foreground)
+            || cancel.is_cancelled()
+            || self.takeover_requested(workspace_id);
+        Ok(Some((conv_id, ws_path, report, stopped)))
     }
 
     /// Preempt any in-flight background `wake` turn for `workspace_id` so fresh user input
     /// takes priority immediately without emitting a user-stopped card or advancing inbox cursor.
+    /// Independent `matter_id` candidate reviews run off the workspace serial slot and are not
+    /// preempted by main-chat input.
     pub fn preempt_active_wake(&self, workspace_id: &str) -> bool {
         let Ok(guard) = self.active_wakes.lock() else {
             return false;
@@ -1513,119 +1366,166 @@ impl NativeProjectHost {
         true
     }
 
-    /// Persist a visible `agent_unavailable` card when host-level setup (e.g. model loading or
-    /// foreground tick error) fails while pending user inputs are waiting for a reply.
-    pub fn record_host_input_failure(
-        &self,
-        workspace_id: &str,
-        code: &'static str,
-    ) -> Result<bool, ProjectError> {
-        self.record_host_input_failure_with_runtime(workspace_id, code, None)
+    pub fn active_candidate_review_count(&self, workspace_id: &str) -> usize {
+        self.active_candidate_reviews
+            .lock()
+            .map(|active| active.keys().filter(|(ws, _)| ws == workspace_id).count())
+            .unwrap_or(0)
     }
-    pub fn record_host_input_failure_with_runtime(
-        &self,
-        workspace_id: &str,
-        code: &'static str,
-        denial: Option<&peer_runtime::harness::RuntimeDenied>,
-    ) -> Result<bool, ProjectError> {
-        if !self.holds_lease(workspace_id) || !self.inputs.has_pending(workspace_id) {
-            return Ok(false);
+
+    pub fn active_candidate_review_workspaces(&self) -> Vec<String> {
+        self.active_candidate_reviews
+            .lock()
+            .map(|active| {
+                active
+                    .keys()
+                    .map(|(ws, _)| ws.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_candidate_review_active(&self, workspace_id: &str, matter_id: &str) -> bool {
+        self.active_candidate_reviews.lock().is_ok_and(|active| {
+            active.contains_key(&(workspace_id.to_owned(), matter_id.to_owned()))
+        })
+    }
+
+    /// Preempt an active concurrent candidate review for `(workspace_id, matter_id)`.
+    /// Returns `true` only on the first preemption transition (`false -> true`) so callers
+    /// avoid spinning while the previous candidate review unwinds.
+    pub fn preempt_candidate_review(&self, workspace_id: &str, matter_id: &str) -> bool {
+        let Ok(guard) = self.active_candidate_reviews.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.get(&(workspace_id.to_owned(), matter_id.to_owned())) else {
+            return false;
+        };
+        let newly_preempted = !entry.preempted.swap(true, Ordering::SeqCst);
+        entry.cancel.cancel();
+        newly_preempted
+    }
+
+    /// Preempt only those active concurrent candidate reviews in `workspace_id` whose own
+    /// `matter_id` currently has pending user input. Main-chat inputs and unrelated Matters
+    /// are left untouched.
+    pub fn preempt_candidate_reviews_for_pending_inputs(&self, workspace_id: &str) -> usize {
+        let active_matters: Vec<String> = self
+            .active_candidate_reviews
+            .lock()
+            .map(|active| {
+                active
+                    .keys()
+                    .filter(|(ws, _)| ws == workspace_id)
+                    .map(|(_, matter_id)| matter_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if active_matters.is_empty() {
+            return 0;
         }
-        let Some(profile) = self
-            .profiles
+        active_matters
+            .iter()
+            .filter(|id| {
+                self.has_pending_input_for_matter(workspace_id, id)
+                    && self.preempt_candidate_review(workspace_id, id)
+            })
+            .count()
+    }
+
+    pub fn has_pending_input_for_matter(&self, workspace_id: &str, matter_id: &str) -> bool {
+        self.profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)
-        else {
-            return Ok(false);
+            .and_then(|p| foreground::Foreground::open(self, &p).ok())
+            .is_some_and(|fg| {
+                fg.kernel
+                    .pending_foreground_count(workspace_id, &fg.bot, &fg.logical, Some(matter_id))
+                    .is_ok_and(|n| n > 0)
+            })
+    }
+
+    /// Cancel one specific active concurrent candidate review (for explicit user stop)
+    /// without marking it as user-input preemption or affecting other turns.
+    pub fn cancel_candidate_review(&self, workspace_id: &str, matter_id: &str) -> bool {
+        let Ok(guard) = self.active_candidate_reviews.lock() else {
+            return false;
         };
-        let Some(conv_id) = profile.agent_conversation_id else {
-            return Ok(false);
+        let Some(entry) = guard.get(&(workspace_id.to_owned(), matter_id.to_owned())) else {
+            return false;
         };
-        let pending = self.inputs.pending_execution(workspace_id)?;
-        let Some(first) = pending.first() else {
-            return Ok(false);
-        };
-        let anchors: Vec<String> = pending
-            .iter()
-            .filter(|input| input.thread_target == first.thread_target)
-            .map(|inp| format!("input-{}", inp.input_id))
-            .collect();
-        let conv_id = first.thread_target.conversation(&conv_id).to_owned();
-        let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-        // Host and loader details may contain provider response bodies or private endpoints.
-        let content = if code == "MODEL_UNAVAILABLE" {
-            "代理暂时无法加载模型，请检查模型配置后重试。"
-        } else {
-            "代理暂时无法处理这条消息，请重试。"
-        };
-        let at = now_iso();
-        let mut meta = json!({"errorCode": code});
-        if let Some(denial) = denial {
-            meta["runtimeAdmission"] = json!(denial);
+        entry.cancel.cancel();
+        true
+    }
+
+    pub fn cancel_candidate_reviews(&self, workspace_id: Option<&str>) {
+        if let Ok(guard) = self.active_candidate_reviews.lock() {
+            for ((ws, _), entry) in guard.iter() {
+                if workspace_id.is_none_or(|scope| ws == scope) {
+                    entry.cancel.cancel();
+                }
+            }
         }
-        self.conversations.append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": format!("{turn_id}-card"),
-                "role": "assistant",
-                "kind": "system_card",
-                "card": "agent_unavailable",
-                "turnId": turn_id,
-                "replyTo": anchors,
-                "content": content,
-                "actions": ["retry"],
-                "meta": meta,
-                "cards": [{
-                    "cardId": format!("card:agent_unavailable:{turn_id}"),
-                    "kind": "agent_unavailable",
-                    "content": content,
-                    "actions": [{
-                        "id": "retry",
-                        "channel": "project-agent:retry",
-                        "payload": {
-                            "workspaceId": workspace_id,
-                            "turnId": turn_id,
-                        }
-                    }]
-                }],
-                "createdAt": at,
-            }),
-            &at,
-            None,
-        )?;
-        if let Err(err) = self.conversations.append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": turn_id,
-                "role": "assistant",
-                "kind": "agent_turn",
-                "turnId": turn_id,
-                "turnKind": "user",
-                "userInputs": anchors,
-                "replyTo": anchors,
-                "content": "",
-                "createdAt": at,
-                "meta": {
-                    "diagnosticTiming": {
-                        "startedAt": at,
-                        "finishedAt": at,
-                        "durationMs": 0,
-                        "outcome": "error",
-                    }
-                },
-            }),
-            &at,
-            None,
-        ) {
-            // The card already carries the input anchors and retry action.
-            let err = ProjectError::from(err);
-            peer_runtime::diagnostics::stderr_line(format_args!(
-                "project-host failed to record failure timing for {turn_id}: {}",
-                err.code
-            ));
+    }
+
+    pub fn scoped_turn_id(&self, ws: &str, matter: &str) -> Option<String> {
+        self.active_candidate_reviews
+            .lock()
+            .ok()?
+            .get(&(ws.into(), matter.into()))
+            .map(|entry| entry.turn_id.clone())
+    }
+    pub fn cancel_scoped_turn(&self, ws: &str, turn: &str) -> bool {
+        let Ok(active) = self.active_candidate_reviews.lock() else {
+            return false;
+        };
+        let Some(entry) = active.iter().find_map(|((workspace, _), entry)| {
+            (workspace == ws && entry.turn_id == turn).then_some(entry)
+        }) else {
+            return false;
+        };
+        entry.cancel.cancel();
+        true
+    }
+    pub fn try_claim_candidate_review(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        parent_cancel: &CancellationToken,
+    ) -> Option<CandidateReviewPermit> {
+        if parent_cancel.is_cancelled() {
+            return None;
         }
-        self.runner.set_error_status(workspace_id);
-        Ok(true)
+        let mut active = self.active_candidate_reviews.lock().ok()?;
+        let key = (workspace_id.to_owned(), matter_id.to_owned());
+        if active.contains_key(&key) {
+            return None;
+        }
+        let current = active.keys().filter(|(ws, _)| ws == workspace_id).count();
+        if current >= MAX_CONCURRENT_CANDIDATE_REVIEWS {
+            return None;
+        }
+        let cancel = parent_cancel.child_token();
+        let preempted = Arc::new(AtomicBool::new(false));
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        active.insert(
+            key,
+            ActiveWakeEntry {
+                turn_id: turn_id.clone(),
+                cancel: cancel.clone(),
+                preempted: Arc::clone(&preempted),
+            },
+        );
+        Some(CandidateReviewPermit {
+            turn_id,
+            active: Arc::clone(&self.active_candidate_reviews),
+            workspace_id: workspace_id.to_owned(),
+            matter_id: matter_id.to_owned(),
+            cancel,
+            preempted,
+        })
     }
 
     fn thread_hold_key<'a>(
@@ -1688,109 +1588,26 @@ impl NativeProjectHost {
         true
     }
 
-    fn account_admission_ready(&self, key: &str) -> bool {
-        self.account_admission_holds
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(key)
-            .is_none_or(|hold| hold.ready(&self.data_home))
-    }
-
-    fn clear_account_admission_hold(&self, key: &str) {
-        self.account_admission_holds
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(key);
-    }
-
-    fn record_account_admission_failure(
-        &self,
-        workspace: &str,
-        conversation: &str,
-        key: &str,
-        input_id: &str,
-        code: &'static str,
-    ) -> Result<(), ProjectError> {
-        let mut holds = self
-            .account_admission_holds
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let hold = AccountAdmissionHold::failed(holds.get(key), input_id, code, &self.data_home);
-        let paused = hold.is_held();
-        holds.insert(key.to_owned(), hold);
-        drop(holds);
-        if !paused {
-            return Ok(());
-        }
-        // This is a receipt for an undispatched input, without a synthetic agent turn.
-        // One stable identity also prevents duplicate notices after host restart.
-        let turn = format!(
-            "admission-{}",
-            crate::sha256_json(&json!([workspace, conversation, input_id]))
-        );
-        let id = format!("{turn}-card");
-        if !self
-            .conversations
-            .read_committed_message(conversation, &id)?
-            .history
-            .messages
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let at = now_iso();
-        self.conversations.append_message_idempotent(
-            conversation,
-            &json!({
-                "id": id, "role": "assistant", "kind": "system_card",
-                "card": "agent_unavailable", "turnId": turn, "replyTo": [format!("input-{input_id}")],
-                "content": crate::cards::account_admission_notice(&self.data_home, code),
-                "meta": { "errorCode": code, "inputAdmissionHeld": true },
-                "createdAt": at,
-            }),
-            &at,
-            None,
-        )?;
-        Ok(())
-    }
-
     pub fn input_failure_hold(
         &self,
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Option<InputDeliveryBlocker> {
-        let parent = self.profiles.read(workspace_id)?.agent_conversation_id?;
-        let key = Self::thread_hold_key(workspace_id, &parent, thread.conversation(&parent));
-        if let Some((code, at)) = self
-            .account_admission_holds
-            .lock()
-            .ok()?
-            .get(key.as_ref())
-            .filter(|hold| hold.is_held())
-            .map(|hold| (hold.code, hold.updated_at.clone()))
-        {
-            let mut blocker = InputDeliveryBlocker::new(
-                InputDeliveryStage::Execution,
-                code,
-                self.inputs.pending_probe(workspace_id).count(),
-            );
-            blocker.updated_at = at;
-            return Some(blocker);
+        if !thread.is_main() {
+            return None;
         }
-        let hold = self.failure_hold(&key)?;
+        let fg = foreground::Foreground::open(self, &self.profiles.read(workspace_id)?).ok()?;
+        let hold = self.failure_hold(workspace_id)?;
         let code = match hold.reason.as_str() {
             "usage_limit" => "MODEL_USAGE_LIMIT",
             "circuit_open" => "MODEL_CIRCUIT_OPEN",
             "auth_rejected" => "MODEL_AUTH_REJECTED",
             _ => return None,
         };
-        let count = self
-            .inputs
-            .pending_execution(workspace_id)
-            .ok()?
-            .iter()
-            .filter(|input| &input.thread_target == thread)
-            .count();
+        let count = fg
+            .kernel
+            .pending_foreground_count(workspace_id, &fg.bot, &fg.logical, None)
+            .ok()?;
         if count == 0 {
             return None;
         }
@@ -1864,52 +1681,160 @@ impl NativeProjectHost {
         workspace: &str,
         parent: &str,
     ) -> Result<bool, ProjectError> {
-        if self.inputs.has_pending(workspace) || !self.holds_lease(workspace) {
+        if matches!(
+            self.inputs.pending_probe(workspace),
+            crate::input_queue::PendingProbe::Pending { unread: 1.., .. }
+        ) || !self.holds_lease(workspace)
+        {
             return Ok(false);
         }
         let at = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let events: Vec<_> = self
-            .supervisor
-            .coordination_wakes(workspace, Some(parent), at)?
-            .into_iter()
-            .filter(|event| {
-                event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
-            })
-            .collect();
-        if events.is_empty() {
-            return Ok(false);
+        let mut changed = false;
+        for event in self.supervisor.prepare_coordination_wakes(workspace, at)? {
+            let target = event["targetConversationId"].as_str().unwrap_or(parent);
+            let events = std::slice::from_ref(&event);
+            if event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
+            {
+                self.supervisor
+                    .settle_coordination_wakes(workspace, target, events, false, false)?;
+            } else if let Some(hold) =
+                self.failure_hold(&Self::thread_hold_key(workspace, parent, target))
+                && hold.hold_until_ms > at
+            {
+                self.supervisor.retry_coordination_wakes(
+                    workspace,
+                    target,
+                    events,
+                    Some(hold.reason.as_str()),
+                )?;
+            } else {
+                continue;
+            }
+            changed = true;
         }
-        self.supervisor
-            .settle_coordination_wakes(workspace, parent, &events, false, false)?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn has_runnable_input(&self, workspace_id: &str) -> Result<bool, ProjectError> {
-        let parent = self
+        let Some(p) = self
             .profiles
             .read(workspace_id)
-            .and_then(|profile| profile.agent_conversation_id);
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let mut thread_ready = HashMap::new();
-        self.inputs.has_runnable(workspace_id, |input| {
-            parent.as_deref().is_some_and(|parent| {
-                let target = input.thread_target.conversation(parent);
-                let key = Self::thread_hold_key(workspace_id, parent, target);
-                !self.conversation_busy(target)
-                    && !self.is_wake_held(&key, now_ms)
-                    && *thread_ready
-                        .entry(key)
-                        .or_insert_with_key(|key| self.account_admission_ready(key))
-            })
-        })
+            .filter(BotProfile::is_active)
+        else {
+            return Ok(false);
+        };
+        let fg = foreground::Foreground::open(self, &p)?;
+        Ok(fg
+            .kernel
+            .queued_foreground(workspace_id, &fg.bot, &fg.logical)
+            .map_err(foreground::error)?
+            .is_some())
     }
 
+    pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.inbox.has_pending(workspace_id)
+            || self
+                .supervisor
+                .has_due_coordination_wakes(workspace_id, now_ms)
+            || self.has_due_delivery(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work(workspace_id)
+    }
+
+    /// Resolve the active runtime selection for an existing conversation (used by wake turns
+    /// and model preparation when no fresh `ProjectInput` carries a per-input override).
+    pub fn resolve_conversation_runtime_selection(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<DirectRuntimeSelection, ProjectError> {
+        let profile = self
+            .profiles
+            .read_strict(workspace_id)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let ws_path = self
+            .registry
+            .get(workspace_id)?
+            .map(|entry| PathBuf::from(entry.real_path))
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let fg = foreground::Foreground::open(self, &profile)?;
+        if conversation_id != fg.logical {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        if let Some(runtime) = fg.head.runtime {
+            return DirectRuntimeSelection::for_locked(
+                &self.data_home,
+                &ws_path,
+                &runtime.locked,
+                Some(&runtime.binding),
+            );
+        }
+        DirectRuntimeSelection::resolve(
+            &self.data_home,
+            profile.runtime_binding.as_ref(),
+            None,
+            true,
+        )
+        .map_err(|error| ProjectError::code(error.code))
+    }
+
+    /// Resolve the runtime selection for the next runnable wake conversation of a workspace,
+    /// so model preparation does not require a Peer Core model when the wake targets an
+    /// external engine (Codex / Claude Code / ACP).
+    pub fn resolve_pending_wake_runtime(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<DirectRuntimeSelection> {
+        let target = self.pending_wake_target(workspace_id, main_conversation)?;
+        self.resolve_conversation_runtime_selection(workspace_id, &target)
+            .ok()
+    }
+
+    pub fn defer_coordination_after_model_failure(
+        &self,
+        workspace: &str,
+        main: Option<&str>,
+        code: &str,
+    ) -> Result<(), ProjectError> {
+        if self.holds_lease(workspace)
+            && let Some(target) = self.pending_wake_target(workspace, main)
+        {
+            let events = self.supervisor.coordination_wakes(
+                workspace,
+                Some(&target),
+                parse_iso_ms(&now_iso()).unwrap_or(0),
+            )?;
+            self.supervisor
+                .retry_coordination_wakes(workspace, &target, &events, Some(code))?;
+        }
+        Ok(())
+    }
+
+    fn pending_wake_target(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<String> {
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)?;
+        let main_id = foreground::Foreground::open(self, &profile).ok()?.logical;
+        if main_conversation.is_some_and(|id| id != main_id) {
+            return None;
+        }
+        Some(main_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
         ws_path: &Path,
         conv_id: &str,
-        models: (&NativeModel, Option<&NativeModel>),
+        models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
@@ -1927,20 +1852,17 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let matter_service = MatterService::new(&self.data_home);
-        let mut pending = self
+        let pending = self
             .supervisor
-            .coordination_wakes(workspace_id, None, now_ms)?;
-
-        // The compatibility inbox predates Matter. Its per-session hints must
-        // never carry a Matter Worker report into the parent Bot's main chat.
+            .coordination_wakes(workspace_id, Some(conv_id), now_ms)?;
         let mut root_batch = self.inbox.take_batch(workspace_id, now_ms, true);
-        if let Ok(changes) =
-            matter_service.admit_wake_sources(workspace_id, now_ms, &root_batch.events)
-        {
+        if let Ok(changes) = MatterService::new(&self.data_home).admit_wait_signals(
+            workspace_id,
+            now_ms,
+            &root_batch.events,
+        ) {
             self.publish_matter_changes(workspace_id, &changes);
         }
-        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
         let matter_targets: HashMap<_, String> = self
             .supervisor
             .workspace_matter_plans(workspace_id)
@@ -1956,80 +1878,24 @@ impl NativeProjectHost {
         let matter_target = |event: &Value| {
             crate::wake_envelope::wake_event_session_id(event).and_then(|id| matter_targets.get(id))
         };
-        // Queue admission records Matter wake sources durably. A held Matter
-        // still fences the compatibility inbox cursor until it can be retried.
-        if let Some(index) = root_batch.events.iter().position(|event| {
-            matter_target(event).is_some_and(|target| {
-                self.is_wake_held(
-                    &Self::thread_hold_key(workspace_id, conv_id, target),
-                    now_ms,
-                )
-            })
-        }) {
-            root_batch.events.truncate(index);
-            root_batch.through_seq = root_batch
-                .events
-                .last()
-                .and_then(|event| event["seq"].as_u64())
-                .unwrap_or_else(|| self.inbox.read_cursor(workspace_id).seq);
-        }
         let original_events = root_batch.events.len();
         root_batch.events.retain(|event| {
             matter_target(event).is_none() && event["payload"].get("workerEvent").is_none()
         });
         let filtered_presentation_hints = root_batch.events.len() < original_events;
-        let mut target = conv_id.to_owned();
-        let main_held = self.conversation_busy(conv_id) || self.is_wake_held(workspace_id, now_ms);
-        let main_work = pending
-            .iter()
-            .any(|event| event["targetConversationId"] == conv_id)
-            || !root_batch.events.is_empty()
-            || self.has_due_delivery(workspace_id, now_ms);
-        if (!main_work || main_held)
-            && let Some(thread) = pending
-                .iter()
-                .filter_map(|event| event["targetConversationId"].as_str())
-                .find(|target| {
-                    *target != conv_id
-                        && !self.conversation_busy(target)
-                        && !self.is_wake_held(
-                            &Self::thread_hold_key(workspace_id, conv_id, target),
-                            now_ms,
-                        )
-                })
-        {
-            target = thread.to_owned();
-        }
-        let matter_thread = target != conv_id;
-        let parent_id = conv_id;
-        if matter_thread
-            && pending.iter().any(|event| {
-                event["targetConversationId"] == target && event["matterOutboxId"].is_number()
-            })
-        {
-            self.ensure_matter_thread(workspace_id, &target)?;
-        }
-        let conv_id = target.as_str();
-        let global_main = !matter_thread
-            && self
-                .profiles
-                .read(workspace_id)
-                .is_some_and(|p| p.is_global());
-        let scope = (!matter_thread).then_some(if global_main { workspace_id } else { conv_id });
+        let global_main = self
+            .profiles
+            .read(workspace_id)
+            .is_some_and(|p| p.is_global());
+        let scope = Some(if global_main { workspace_id } else { conv_id });
         let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, scope)? else {
             return Ok(None);
         };
-        let mut coordination_events: Vec<_> = pending
+        let coordination_events: Vec<_> = pending
             .into_iter()
             .filter(|event| event["targetConversationId"] == conv_id)
-            .take(if matter_thread { 4 } else { usize::MAX })
             .collect();
-        let hold_key = Self::thread_hold_key(workspace_id, parent_id, conv_id);
-        if matter_thread {
-            matter_service
-                .reconcile_wake_receipts(workspace_id, conv_id, &mut coordination_events)
-                .map_err(|error| error.project_error())?;
-        }
+        let hold_key = workspace_id.to_owned();
         if self.is_wake_held(&hold_key, now_ms) {
             self.supervisor.settle_coordination_wakes(
                 workspace_id,
@@ -2051,39 +1917,24 @@ impl NativeProjectHost {
             active: &self.active_wake_trials,
             workspace_id,
         };
-        let (batch, failed) = if matter_thread {
-            (
-                crate::inbox::InboxBatch {
-                    events: vec![],
-                    through_seq: self.inbox.read_cursor(workspace_id).seq,
-                    wait_ms: 0,
-                },
-                None,
-            )
-        } else {
-            let mut batch = root_batch;
-            let failed = self
-                .inbox
-                .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
-            (batch, failed)
-        };
+        let mut batch = root_batch;
+        let failed = self
+            .inbox
+            .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
         if batch.events.is_empty()
             && coordination_events.is_empty()
             && !self.has_due_delivery(workspace_id, now_ms)
         {
-            if !matter_thread && filtered_presentation_hints {
+            if filtered_presentation_hints {
                 self.inbox
                     .commit_batch(workspace_id, batch.through_seq, true)?;
             }
             return Ok(None);
         }
         let sessions = self.supervisor.list_sessions(workspace_id);
-        let mut ready = if matter_thread {
-            vec![]
-        } else {
-            self.reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
-                .due
-        };
+        let mut ready = self
+            .reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
+            .due;
         ready.retain(|session| !matter_targets.contains_key(&session.session_id));
         if let Some(failed) = failed.as_ref().filter(|failed| failed.retry_requested) {
             let pending = self
@@ -2127,6 +1978,13 @@ impl NativeProjectHost {
             if event["payload"]["followUpEpoch"]
                 .as_u64()
                 .is_some_and(|epoch| epoch < current_epoch)
+            {
+                continue;
+            }
+            // Failed and interrupted workers bypass result delivery. Consume
+            // their repair events locally while preserving the durable inbox.
+            if let Some(session) = session
+                && self.is_card_repair(session)?
             {
                 continue;
             }
@@ -2185,8 +2043,13 @@ impl NativeProjectHost {
         if failed.is_none() {
             events.extend(coordination_events);
         }
-        if events.is_empty()
-            || (!matter_thread && failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
+        crate::orchestration::services::event_waits::recovery::recheck(
+            &self.data_home,
+            workspace_id,
+            conv_id,
+            &mut events,
+        )?;
+        if events.is_empty() || (failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
             self.inbox
                 .commit_batch(workspace_id, batch.through_seq, true)?;
@@ -2203,6 +2066,7 @@ impl NativeProjectHost {
             active.insert(
                 workspace_id.to_owned(),
                 ActiveWakeEntry {
+                    turn_id: String::new(),
                     cancel: wake_cancel.clone(),
                     preempted: Arc::clone(&preempted),
                 },
@@ -2211,6 +2075,7 @@ impl NativeProjectHost {
         let _wake_guard = ActiveWakeGuard {
             active: &self.active_wakes,
             workspace_id,
+            preempted: Arc::clone(&preempted),
         };
         if self.has_runnable_input(workspace_id)? || cancel.is_cancelled() {
             return Ok(None);
@@ -2220,7 +2085,43 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let outcome = Box::pin(self.runner.run_turn_with_verifier(
+        let wake_selection =
+            match self.resolve_conversation_runtime_selection(workspace_id, conv_id) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.supervisor.settle_coordination_wakes(
+                        workspace_id,
+                        conv_id,
+                        &events,
+                        false,
+                        false,
+                    )?;
+                    if self.holds_lease_generation(workspace_id, &epoch) {
+                        self.supervisor.retry_coordination_wakes(
+                            workspace_id,
+                            conv_id,
+                            &events,
+                            Some(err.code),
+                        )?;
+                    }
+                    return Err(err);
+                }
+            };
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        if fg.logical != conv_id {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        let fence = fg.fence(self, workspace_id)?;
+        let outcome = Box::pin(self.run_logical_background(
+            fence,
+            &fg.bot,
+            fg.head.generation,
+            failed.as_ref().map(|f| f.turn_id.as_str()),
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -2239,11 +2140,13 @@ impl NativeProjectHost {
                 preempted: Some(&preempted),
                 ..Default::default()
             },
+            &wake_selection,
             &wake_cancel,
         ))
         .await;
         let outcome = match outcome {
             Ok(outcome) => outcome,
+            Err(error) if error.code == "background_effect_unknown" => return Ok(None),
             Err(error) => {
                 self.supervisor.settle_coordination_wakes(
                     workspace_id,
@@ -2252,11 +2155,23 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
+                if !wake_cancel.is_cancelled() && self.holds_lease_generation(workspace_id, &epoch)
+                {
+                    self.supervisor.retry_coordination_wakes(
+                        workspace_id,
+                        conv_id,
+                        &events,
+                        Some(error.code),
+                    )?;
+                }
                 return Err(error);
             }
         };
         if !self.holds_lease_generation(workspace_id, &epoch) {
             return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        if matches!(&outcome.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT") {
+            return Ok(Some(outcome));
         }
         self.record_failure_hold(
             &hold_key,
@@ -2293,15 +2208,24 @@ impl NativeProjectHost {
                 && outcome.messaged_session_ids.is_empty()
                 && outcome.spawned_session_ids.is_empty(),
         )?;
+        if !wake_cancel.is_cancelled() {
+            let failure = match &outcome.end {
+                TurnEndKind::Failed { code } => Some(code.as_str()),
+                TurnEndKind::CircuitOpen => Some("circuit_open"),
+                _ if !observed => Some("coordination_turn_failed"),
+                _ => None,
+            };
+            self.supervisor
+                .retry_coordination_wakes(workspace_id, conv_id, &events, failure)?;
+        }
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
-        if matter_thread {
-            if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
-                matter_service
-                    .settle_wakes(workspace_id, &rendered)
-                    .map_err(|error| error.project_error())?;
-            }
-            self.pump_matter(workspace_id, parent_id);
-            return Ok(Some(outcome));
+        if events.iter().any(|event| event["botWaitId"].is_string()) {
+            crate::orchestration::services::event_waits::recovery::recheck(
+                &self.data_home,
+                workspace_id,
+                conv_id,
+                &mut events,
+            )?;
         }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
         self.reconcile_deliveries(workspace_id, conv_id, finished_ms, false, &[])?;
@@ -2412,28 +2336,72 @@ impl NativeProjectHost {
             });
         };
         if stopped {
+            let user_stopped = matches!(
+                report.last_turn.as_ref().map(|turn| &turn.end),
+                Some(TurnEndKind::UserStopped)
+            );
+            if !cancel.is_cancelled()
+                && !user_stopped
+                && !self.takeover_requested(workspace_id)
+                && self.holds_lease(workspace_id)
+            {
+                let promoted = self.supervisor.promote_queued(workspace_id, true)?;
+                report.promoted_session_ids = promoted.start;
+            }
             return Ok(report);
         }
 
+        let epoch = self
+            .lease_epoch(workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(model) = model
-            && let Some(outcome) = self
-                .maybe_run_wake_turn(
-                    workspace_id,
-                    &ws_path,
-                    &conv_id,
-                    (model, verifier_model),
-                    worker_model_selection,
-                    cancel,
-                )
-                .await?
-        {
+        let wake = self
+            .maybe_run_wake_turn(
+                workspace_id,
+                &ws_path,
+                &conv_id,
+                (model, verifier_model),
+                worker_model_selection,
+                cancel,
+            )
+            .await;
+        // Promotion has committed queued -> running. Never drop the only start
+        // notification when the independent inbox claim fails. The inbox keeps
+        // its own cursor and retry budget and no wake is counted on failure.
+        let keep_starts = |error: ProjectError| {
+            if report.promoted_session_ids.is_empty()
+                || cancel.is_cancelled()
+                || self.takeover_requested(workspace_id)
+                || !self.holds_lease_generation(workspace_id, &epoch)
+            {
+                return Err(error);
+            }
+            peer_runtime::diagnostics::stderr_line(format_args!(
+                "project-host tick failed after Worker promotion: {}",
+                error.code
+            ));
+            Ok(())
+        };
+        let outcome = match wake {
+            Err(error) => {
+                keep_starts(error)?;
+                return Ok(report);
+            }
+            Ok(outcome) => outcome,
+        };
+        if let Some(outcome) = outcome {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
-            if !cancel.is_cancelled() && self.holds_lease(workspace_id) {
-                let starts = self.supervisor.promote_queued(workspace_id, true)?.start;
+            if !cancel.is_cancelled() && self.holds_lease_generation(workspace_id, &epoch) {
+                let starts = match self.supervisor.promote_queued(workspace_id, true) {
+                    Err(error) => {
+                        keep_starts(error)?;
+                        return Ok(report);
+                    }
+                    Ok(promoted) => promoted.start,
+                };
                 for id in starts {
                     if !report.promoted_session_ids.contains(&id) {
                         report.promoted_session_ids.push(id);
@@ -2504,13 +2472,33 @@ impl NativeProjectHost {
         worker_permission: &mut impl PermissionInput,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        Box::pin(self.run_promoted_external_worker_with_output(
+            workspace_id,
+            session_id,
+            verifier_model,
+            worker_permission,
+            None,
+            cancel,
+        ))
+        .await
+    }
+
+    pub async fn run_promoted_external_worker_with_output(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        verifier_model: Option<&NativeModel>,
+        worker_permission: &mut impl PermissionInput,
+        output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
+        cancel: &CancellationToken,
+    ) -> Result<EpisodeOutcome, ProjectError> {
         Box::pin(self.run_promoted_worker(
             workspace_id,
             session_id,
             None,
             verifier_model,
             worker_permission,
-            None,
+            output,
             None,
             cancel,
         ))
@@ -2661,7 +2649,7 @@ impl NativeProjectHost {
                 workspace_id,
                 &ws_path,
                 &conv_id,
-                (model, None),
+                (Some(model), None),
                 worker_model_selection,
                 cancel,
             )
@@ -2685,31 +2673,12 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let Some(conv_id) = profile.agent_conversation_id.as_deref() else {
-            return Ok(None);
-        };
-        let target_msg_id = crate::input_message_id(input_id)?;
-        let result = self.conversations.fold_committed(
-            conv_id,
-            || None,
-            |found, row, _| {
-                if found.is_none()
-                    && row["role"] == "assistant"
-                    && row["kind"] == "agent_reply"
-                    && row["replyTo"]
-                        .as_array()
-                        .is_some_and(|anchors| anchors.iter().any(|id| id == &target_msg_id))
-                {
-                    *found = Some(row);
-                }
-                Ok(())
-            },
-        );
-        match result {
-            Ok((found, _)) => Ok(found),
-            Err(StoreError::NotFound) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        let fg = foreground::Foreground::open(self, &profile)?;
+        Ok(fg
+            .kernel
+            .foreground_answer_message(workspace_id, &fg.bot, &fg.logical, input_id)
+            .map_err(foreground::error)?
+            .and_then(|row| crate::vnext::conversation::message(workspace_id, row)))
     }
 
     /// Trigger the first-open project familiarization workflow (`familiarize-template.mjs`):
@@ -2763,44 +2732,14 @@ impl NativeProjectHost {
             .iter()
             .all(|n| n.trim().is_empty() || n.trim().starts_with('.'));
 
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         let at = now_iso();
 
         if is_blank {
-            match self.conversations.read_metadata(&conv_id) {
-                Ok(snap) if snap.metadata.is_some() => {}
-                Ok(_) | Err(StoreError::NotFound) => {
-                    self.conversations.create_project_conversation(
-                        &NewProjectConversation {
-                            id: Some(&conv_id),
-                            title: &profile.display_name,
-                            workspace_id,
-                            workspace_path: Some(&ws_entry.path),
-                            role: "project_agent",
-                            parent_conversation_id: None,
-                            mode: "project_agent",
-                            created_at: &at,
-                        },
-                        None,
-                        None,
-                    )?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-            self.conversations.append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": format!("assistant-{}", uuid::Uuid::new_v4()),
-                    "role": "assistant",
-                            "kind": "agent_reply",
-                    "content": RESPONSIBILITY_QUESTION,
-                    "createdAt": at,
-                }),
-                &at,
-                None,
+            self.lifecycle_anchor(
+                &profile,
+                peer_store::matter::v10::LifecycleAnchor::Welcome,
+                RESPONSIBILITY_QUESTION,
             )?;
             profile.familiarize = Some(json!({
                 "kind": "blank",
@@ -2954,10 +2893,8 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        let conv_id = fg.logical.clone();
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -2976,8 +2913,21 @@ impl NativeProjectHost {
         if let Some(obj) = msg.as_object_mut() {
             obj.entry("createdAt").or_insert_with(|| json!(created_at));
         }
-        self.conversations
-            .append_message_idempotent(&conv_id, &msg, &created_at, None)?;
+        let fence = fg.fence(self, workspace_id)?;
+        let msg = fg
+            .kernel
+            .enqueue_digest(fence, &fg.bot, &conv_id, &msg)
+            .map_err(foreground::error)?;
+        for _ in 0..64 {
+            if fg
+                .kernel
+                .commit_next_timeline_item(fence, &conv_id)
+                .map_err(foreground::error)?
+                .is_none()
+            {
+                break;
+            }
+        }
         self.reconcile_deliveries(
             workspace_id,
             &conv_id,
@@ -3065,7 +3015,7 @@ impl NativeProjectHost {
                     "action": "merge",
                     "status": "nothing_to_merge",
                 }),
-                HandoffOutcome::Stopped { reason, detail } => json!({
+                HandoffOutcome::Stopped { reason, detail, .. } => json!({
                     "action": "merge",
                     "status": if reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                     "reason": reason,
@@ -3090,40 +3040,34 @@ impl NativeProjectHost {
         workspace_id: &str,
         anchor_or_input_id: &str,
     ) -> Result<bool, ProjectError> {
-        let _ = self
+        self.require_held_or_acquire_lease(workspace_id)?;
+        let profile = self
             .profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        if !self.holds_lease(workspace_id) {
-            match self.ensure_lease(workspace_id)? {
-                LeaseStatus::Acquired { .. } => {}
-                LeaseStatus::HeldByOther(_) => {
-                    return Err(ProjectError::code("LEASE_HELD_BY_OTHER"));
-                }
-            }
-        }
-        let trimmed = anchor_or_input_id.trim();
-        let input_id = trimmed.strip_prefix("input-").unwrap_or(trimmed);
-        // The anchor-only surface explicitly retries the last interrupted turn for this input.
-        let requeued = self
-            .inputs
-            .requeue_for_retry(workspace_id, input_id, true, Some(""))?;
-        if requeued
-            && let Some(parent) = self
-                .profiles
-                .read(workspace_id)
-                .and_then(|p| p.agent_conversation_id)
-            && let Some(input) = self
-                .inputs
-                .list(workspace_id)?
-                .into_iter()
-                .find(|input| input.input_id == input_id)
-        {
-            let thread = input.thread_target.conversation(&parent);
-            self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
-        }
-        Ok(requeued)
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        let key = anchor_or_input_id.trim();
+        let Some((attempt, v)) = fg
+            .kernel
+            .foreground_retry_target(workspace_id, &fg.bot, &fg.logical, key)
+            .map_err(foreground::error)?
+        else {
+            return Ok(false);
+        };
+        let fence = fg.fence(self, workspace_id)?;
+        fg.kernel
+            .retry_checked(
+                peer_store::matter::v10::Operation {
+                    key: &format!("retry:{attempt}:{v}"),
+                    fence,
+                },
+                &attempt,
+                v,
+                |a| self.revalidate_input(workspace_id, a).is_ok(),
+            )
+            .map_err(foreground::error)?;
+        Ok(true)
     }
 
     /// Execute the 7-phase workspace recovery barrier (`lease` -> `inputs` -> `inbox` -> `queue` -> `tasks` -> `watch` -> `digest`).
@@ -3144,9 +3088,7 @@ impl NativeProjectHost {
             .map(|e| PathBuf::from(e.path))
             .unwrap_or_default();
 
-        let conv_id_opt = profile
-            .as_ref()
-            .and_then(|p| p.agent_conversation_id.clone());
+        let conv_id_opt = profile.as_ref().map(|p| self.logical_main(p)).transpose()?;
 
         let epoch = self.lease_epoch(workspace_id);
         self.recovery
@@ -3168,51 +3110,32 @@ impl NativeProjectHost {
                                 let _ = MatterService::new(&self.data_home).resume_memory_erasure();
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
+                            // Per-turn lease expiry is owned by UnifiedScheduler. No
+                            // physical conversation journal is opened during recovery.
                             "inputs" => {
-                                if let Some(conv_id) = conv_id_opt.as_deref() {
-                                    let pending = self.inputs.pending_execution(workspace_id)?;
-                                    self.recover_direct_journals(
-                                        workspace_id,
-                                        conv_id,
-                                        &pending,
-                                        cancel,
-                                    )
-                                    .await?;
-                                    // A standalone stopped input settles even when no
-                                    // model can load. The foreground phase reconciles a
-                                    // backlog and grants its next input a fresh trial.
-                                    if pending.len() == 1 {
-                                        let settled = self.settled_user_inputs(
-                                            workspace_id,
-                                            pending[0].thread_target.conversation(conv_id),
-                                            &pending,
-                                            None,
-                                            false,
-                                        )?;
-                                        if !settled.is_empty() {
-                                            self.inputs.mark_executed(
-                                                workspace_id,
-                                                &settled,
-                                                &[],
-                                                true,
-                                            )?;
-                                        }
-                                    }
+                                if cancel.is_cancelled() || !self.holds_lease(workspace_id) {
+                                    return Err(ProjectError::code("LEASE_REQUIRED"));
                                 }
                             }
                             "inbox" => {
                                 let _ = self.inbox.read_cursor(workspace_id);
                             }
                             "tasks" => {
+                                self.supervisor.prepare_coordination_wakes(
+                                    workspace_id,
+                                    parse_iso_ms(&now_iso()).unwrap_or_default(),
+                                )?;
                                 self.supervisor.recover_parent_coordination(workspace_id)?;
                                 counts.recovered_sessions = Box::pin(
                                     self.supervisor
                                         .recover_workspace(workspace_id, cancel, true),
                                 )
                                 .await?;
+                                let _ = self.heal_stranded_answered_gates(workspace_id);
                                 let _ = self.obligation_service().suspend_live(workspace_id);
                                 if let Some(ref conv_id) = conv_id_opt {
-                                    self.pump_matter(workspace_id, conv_id);
+                                    self.pump_matter_async(workspace_id, Some(conv_id), cancel)
+                                        .await;
                                     self.reconcile_deliveries(
                                         workspace_id,
                                         conv_id,
@@ -3267,79 +3190,6 @@ impl NativeProjectHost {
             .await
     }
 
-    async fn recover_direct_journals(
-        &self,
-        workspace: &str,
-        parent: &str,
-        inputs: &[ProjectInput],
-        cancel: &CancellationToken,
-    ) -> Result<(), ProjectError> {
-        let targets: HashSet<_> = std::iter::once(parent)
-            .chain(
-                inputs
-                    .iter()
-                    .map(|input| input.thread_target.conversation(parent)),
-            )
-            .collect();
-        let Some(epoch) = self.lease_epoch(workspace) else {
-            return Err(ProjectError::code("LEASE_REQUIRED"));
-        };
-        let access = crate::verifier::delegated_access(&self.data_home, workspace)?;
-        let runtime = peer_runtime::conversation_host::NativeConversationRuntime::new(
-            &self.data_home,
-            access,
-        );
-        for conversation in targets {
-            if cancel.is_cancelled() || !self.holds_lease_generation(workspace, &epoch) {
-                return Err(ProjectError::code("LEASE_REQUIRED"));
-            }
-            if self.conversation_busy(conversation)
-                || !self
-                    .conversations
-                    .read_conversation_execution(conversation)?
-                    .is_some_and(|run| {
-                        run.owner.host_id != epoch
-                            && !run.permits_new_run()
-                            && run.attribution["workspaceId"] == workspace
-                            && matches!(
-                                run.attribution["role"].as_str(),
-                                Some("project_agent" | "matter_thread")
-                            )
-                    })
-            {
-                continue;
-            }
-            let global_main = conversation == parent
-                && self
-                    .profiles
-                    .read(workspace)
-                    .is_some_and(|profile| profile.is_global());
-            let direct = self
-                .conversations
-                .read_metadata(conversation)?
-                .metadata
-                .is_some_and(|meta| {
-                    peer_store::is_project_direct_conversation(&meta, workspace, parent)
-                });
-            let scope = direct.then_some(if global_main { workspace } else { conversation });
-            let Some(_admission) = self.admit_conversation(workspace, conversation, scope)? else {
-                continue;
-            };
-            // A still-live owner or unresolved effect fences its original thread;
-            // other threads can use the workspace lease without replaying it.
-            match runtime.recover(conversation, cancel).await {
-                Ok(_)
-                | Err(peer_runtime::capability::CapabilityError(
-                    "native_execution_owner_live"
-                    | "native_execution_owner_unknown"
-                    | "native_execution_stop_unproven",
-                )) => (),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    }
-
     pub fn pending_obligation_grants(&self, workspace_id: &str) -> Vec<Value> {
         let Some(profile) = self
             .profiles
@@ -3348,12 +3198,14 @@ impl NativeProjectHost {
         else {
             return Vec::new();
         };
-        let parent_conv = profile.agent_conversation_id.as_deref();
+        let Ok(fg) = foreground::Foreground::open(self, &profile) else {
+            return Vec::new();
+        };
         if !self.holds_lease(workspace_id) {
             return Vec::new();
         }
         self.obligation_service()
-            .pending_grants(workspace_id, parent_conv)
+            .pending_grants(workspace_id, Some(&fg.logical))
     }
 
     pub fn confirm_obligation_grant(
@@ -3379,7 +3231,7 @@ impl NativeProjectHost {
         let res = if confirm {
             let out = svc.confirm_grant(
                 workspace_id,
-                profile.agent_conversation_id.as_deref(),
+                Some(&foreground::Foreground::open(self, &profile)?.logical),
                 grant_id,
             )?;
             let _ = self.inbox.append(
@@ -3411,10 +3263,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -3552,7 +3401,44 @@ impl NativeProjectHost {
         let epoch = self
             .lease_epoch(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        let mut plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        // Worker projections join matters. Without either kind of session
+        // there are no plans to verify or worktrees to reclaim. A stranded
+        // delivery cursor still needs reconciliation independently.
+        let fg = foreground::Foreground::open(self, &profile)?;
+        let mut has_matters = fg
+            .kernel
+            .needs_matter_maintenance(workspace_id)
+            .map_err(foreground::error)?;
+        let logical = fg.logical;
+        drop(fg.kernel);
+        if has_matters && !cancel.is_cancelled() {
+            match self.self_heal_unknown_worktree_resources(workspace_id) {
+                Ok(healed) => {
+                    let count = healed.healed_none + healed.healed_cleaned;
+                    report.self_healed_worktrees = count;
+                    if count > 0
+                        && let Ok(k) =
+                            peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                        && let Ok(still_needed) = k.needs_matter_maintenance(workspace_id)
+                    {
+                        has_matters = still_needed;
+                    }
+                }
+                Err(error) => {
+                    peer_runtime::diagnostics::stderr_line(format_args!(
+                        "project-host worktree-self-heal failed workspace={workspace_id} code={}",
+                        error.code,
+                    ));
+                }
+            }
+        }
+        let has_sessions =
+            has_matters || self.supervisor.has_classic_session(workspace_id, |_| true);
+        let mut plans = if has_sessions {
+            self.supervisor.workspace_maintenance_plans(workspace_id)
+        } else {
+            Vec::new()
+        };
         report.recovered_verifications =
             self.supervisor
                 .recover_orphan_verifications(workspace_id, &plans, || {
@@ -3561,13 +3447,21 @@ impl NativeProjectHost {
         if report.recovered_verifications > 0 {
             plans = self.supervisor.workspace_maintenance_plans(workspace_id);
         }
-
-        if let Some(conversation_id) = &profile.agent_conversation_id {
-            self.pump_matter(workspace_id, conversation_id);
+        if has_matters {
+            self.pump_matter_async(workspace_id, Some(&logical), cancel)
+                .await;
+        }
+        if has_sessions
+            || !self
+                .inbox
+                .read_cursor_document(workspace_id)
+                .pending_deliveries
+                .is_empty()
+        {
             report.settled_deliveries = self
                 .reconcile_deliveries(
                     workspace_id,
-                    conversation_id,
+                    &logical,
                     parse_iso_ms(at_iso).unwrap_or(0),
                     true,
                     &[],
@@ -3587,21 +3481,27 @@ impl NativeProjectHost {
         }
 
         // 2. Objective watches reconcile
-        let watch_rep = Box::pin(self.watches.reconcile_workspace(
-            workspace_id,
-            &ws_path,
-            at_iso,
-            60_000,
-            model_opt,
-            cancel,
-        ))
-        .await?;
-        report.watch_observations = watch_rep.observations_recorded;
-        report.watch_signals = watch_rep.signals_emitted;
+        let (watch_due, _) = self.watches.has_due_work(workspace_id, at_iso, 60_000);
+        if watch_due {
+            let watch_rep = Box::pin(self.watches.reconcile_workspace(
+                workspace_id,
+                &ws_path,
+                at_iso,
+                60_000,
+                model_opt,
+                cancel,
+            ))
+            .await?;
+            report.watch_observations = watch_rep.observations_recorded;
+            report.watch_signals = watch_rep.signals_emitted;
+        }
 
         // 3. Deterministic memory maintenance
-        if let Ok((_gate, policy)) =
-            crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
+        let has_memory_sources =
+            crate::memory::has_maintenance_sources(&self.data_home, workspace_id);
+        if has_memory_sources
+            && let Ok((_gate, policy)) =
+                crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
         {
             crate::memory::purge::resume(&self.data_home, &ws_path, &policy)?;
             if policy.allows_curation() {
@@ -3614,15 +3514,23 @@ impl NativeProjectHost {
                         )
                     })
                 {
-                    crate::memory::consolidate::run(
-                        &self.data_home,
-                        &ws_path,
-                        &policy,
-                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?,
-                        false,
-                    )?;
+                    let at_ms =
+                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?;
+                    if crate::memory::consolidate::has_due_work(&self.data_home, &policy, at_ms)? {
+                        crate::memory::consolidate::run(
+                            &self.data_home,
+                            &ws_path,
+                            &policy,
+                            at_ms,
+                            false,
+                        )?;
+                    }
                 }
-                if policy.allows_legacy_read() {
+                if policy.allows_legacy_read()
+                    && self
+                        .memory_maintenance
+                        .is_due(workspace_id, &ws_path, at_iso, digest_time)
+                {
                     let maint = self.memory_maintenance.run_due(
                         workspace_id,
                         &ws_path,
@@ -3635,12 +3543,16 @@ impl NativeProjectHost {
         }
 
         // 4. Optional model-backed episodic memory curation
-        if let Some(model) = model_opt {
-            let cur = Box::pin(self.memory_curator.extract_due_with_model(
+        if has_memory_sources
+            && self
+                .memory_curator
+                .has_due_work(workspace_id, &ws_path, at_iso)
+        {
+            let cur = Box::pin(self.memory_curator.extract_due(
                 workspace_id,
                 &ws_path,
                 at_iso,
-                model,
+                model_opt,
                 cancel,
             ))
             .await?;
@@ -3654,7 +3566,87 @@ impl NativeProjectHost {
                 .is_some();
         }
 
+        // 6. Throttled, non-blocking automatic GC sweep for idle terminal worktrees
+        if has_sessions
+            && !cancel.is_cancelled()
+            && !self.workspace_busy(workspace_id)
+            && !self.inputs.has_pending(workspace_id)
+            && self.holds_lease_generation(workspace_id, &epoch)
+        {
+            let gc_now_ms = parse_iso_ms(at_iso)
+                .or_else(|| parse_iso_ms(&now_iso()))
+                .unwrap_or_default();
+            if self.claim_worktree_gc_slot(workspace_id, gc_now_ms) {
+                let supervisor = Arc::clone(&self.supervisor);
+                let coordination = Arc::clone(&self.coordination);
+                let ws = workspace_id.to_owned();
+                let lease_epoch = epoch.clone();
+                let gc_cancel = cancel.child_token();
+                match tokio::task::spawn_blocking(move || {
+                    supervisor.sweep_reclaimable_worktrees_controlled(
+                        &ws,
+                        crate::DEFAULT_WORKTREE_GC_MIN_IDLE_SECS,
+                        &|| coordination.holds_generation(&ws, &lease_epoch),
+                        &|| gc_cancel.is_cancelled(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(gc)) => {
+                        report.reclaimed_worktrees = gc.removed_worktrees.len();
+                        report.trimmed_worktree_caches = gc.trimmed_build_caches.len();
+                        if !gc.removed_worktrees.is_empty()
+                            || !gc.trimmed_build_caches.is_empty()
+                            || gc.errors > 0
+                        {
+                            peer_runtime::diagnostics::stderr_line(format_args!(
+                                "project-host worktree-gc workspace={workspace_id} removed={} trimmed={} skipped={} errors={}",
+                                gc.removed_worktrees.len(),
+                                gc.trimmed_build_caches.len(),
+                                gc.skipped,
+                                gc.errors,
+                            ));
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        peer_runtime::diagnostics::stderr_line(format_args!(
+                            "project-host worktree-gc failed workspace={workspace_id} code={}",
+                            error.code,
+                        ));
+                    }
+                    Err(join_error) => {
+                        peer_runtime::diagnostics::stderr_line(format_args!(
+                            "project-host worktree-gc task failed workspace={workspace_id}: {join_error}",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if has_matters {
+            let quiesce_now_ms = parse_iso_ms(at_iso)
+                .or_else(|| parse_iso_ms(&now_iso()))
+                .unwrap_or_default();
+            self.update_maintenance_resource_quiesce(workspace_id, quiesce_now_ms);
+        } else {
+            self.clear_maintenance_resource_quiesce(workspace_id);
+        }
+
         Ok(report)
+    }
+
+    fn claim_worktree_gc_slot(&self, workspace_id: &str, now_ms: i64) -> bool {
+        let Ok(mut guard) = self.worktree_gc_last_run.lock() else {
+            return false;
+        };
+        if let Some(&last_ms) = guard.get(workspace_id)
+            && now_ms >= last_ms
+            && now_ms - last_ms < WORKTREE_GC_MIN_INTERVAL_MS
+        {
+            return false;
+        }
+        guard.insert(workspace_id.to_owned(), now_ms);
+        true
     }
 
     pub fn read_interactive_result_summary(
@@ -3672,9 +3664,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("interactive_scope_denied"))?;
-        if profile.agent_conversation_id.as_deref()
-            != Some(reference.owner.conversation_id.as_str())
-        {
+        if self.logical_main(&profile)? != reference.owner.conversation_id {
             return Err(ProjectError::code("interactive_scope_denied"));
         }
         read_interactive_result(&self.data_home, &reference)
@@ -3698,6 +3688,23 @@ impl NativeProjectHost {
         self.read_interactive_result_summary(workspace_id, locator)
     }
 
+    fn search_messages(&self, w: &str, out: &mut Vec<(String, Value)>) -> Result<(), ProjectError> {
+        let Some(p) = self.profiles.read(w).filter(BotProfile::is_active) else {
+            return Ok(());
+        };
+        let fg = foreground::Foreground::open(self, &p)?;
+        let mut snap = fg
+            .kernel
+            .interaction_snapshot(w, &fg.bot, &fg.logical, None)
+            .map_err(foreground::error)?;
+        while let Some(row) = snap.previous_raw().map_err(foreground::error)? {
+            if let Some(m) = crate::vnext::conversation::message(w, row) {
+                out.push((w.to_owned(), m));
+            }
+        }
+        Ok(())
+    }
+
     pub fn search_workspace(
         &self,
         workspace_id: &str,
@@ -3705,17 +3712,7 @@ impl NativeProjectHost {
         limit: usize,
     ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
         let mut msg_storage: Vec<(String, Value)> = Vec::new();
-        if let Some(conv_id) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|p| p.agent_conversation_id)
-            && let Ok(msgs) = crate::read_full_conversation_messages(&self.conversations, &conv_id)
-        {
-            for m in msgs {
-                msg_storage.push((workspace_id.to_owned(), m));
-            }
-        }
+        self.search_messages(workspace_id, &mut msg_storage)?;
         let msg_refs: Vec<(&str, &Value)> =
             msg_storage.iter().map(|(ws, m)| (ws.as_str(), m)).collect();
         let tasks: Vec<Value> = self
@@ -3753,14 +3750,7 @@ impl NativeProjectHost {
             let Some(ws_id) = bot["workspaceId"].as_str() else {
                 continue;
             };
-            if let Some(conv_id) = bot["profile"]["agentConversationId"].as_str()
-                && let Ok(msgs) =
-                    crate::read_full_conversation_messages(&self.conversations, conv_id)
-            {
-                for m in msgs {
-                    msg_storage.push((ws_id.to_owned(), m));
-                }
-            }
+            self.search_messages(ws_id, &mut msg_storage)?;
             for s in self.supervisor.list_sessions(ws_id) {
                 if let Ok(v) = serde_json::to_value(s) {
                     tasks.push(v);
@@ -3790,55 +3780,31 @@ impl NativeProjectHost {
         }
     }
 
-    fn ensure_bot_anchor_message(
+    pub fn lifecycle_anchor(
         &self,
-        conv_id: &str,
-        workspace_id: &str,
-        ws_path: &str,
-        display_name: &str,
-        anchor_id: &str,
-        content: &str,
-    ) -> Result<(), ProjectError> {
-        let at = now_iso();
-        let exists = match self
-            .conversations
-            .read_committed_message(conv_id, anchor_id)
-        {
-            Ok(snapshot) => !snapshot.history.messages.is_empty(),
-            Err(StoreError::NotFound) => {
-                self.conversations.create_project_conversation(
-                    &NewProjectConversation {
-                        id: Some(conv_id),
-                        title: display_name,
-                        workspace_id,
-                        workspace_path: Some(ws_path),
-                        role: "project_agent",
-                        parent_conversation_id: None,
-                        mode: "project_agent",
-                        created_at: &at,
-                    },
-                    None,
-                    None,
-                )?;
-                false
+        profile: &BotProfile,
+        anchor: peer_store::matter::v10::LifecycleAnchor,
+        text: &str,
+    ) -> Result<String, ProjectError> {
+        let mut fg = foreground::Foreground::open(self, profile)?;
+        let f = fg.fence(self, &profile.workspace_id)?;
+        let id = fg
+            .kernel
+            .lifecycle_anchor(f, &fg.bot, &fg.logical, anchor, text)
+            .map_err(foreground::error)?;
+        for _ in 0..64 {
+            let Some(next) = fg
+                .kernel
+                .commit_next_timeline_item(f, &fg.logical)
+                .map_err(foreground::error)?
+            else {
+                break;
+            };
+            if next == id {
+                break;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if !exists {
-            self.conversations.append_message_idempotent(
-                conv_id,
-                &json!({
-                    "id": anchor_id,
-                    "role": "user",
-                    "kind": "user_input",
-                    "content": content,
-                    "createdAt": at,
-                }),
-                &at,
-                None,
-            )?;
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Ensure an active Bot profile & `project_agent` conversation exist for an already registered workspace.
@@ -3857,6 +3823,25 @@ impl NativeProjectHost {
         self.ensure_registered_bot(&entry, managed, display_name)
     }
 
+    pub(crate) fn bind_logical_bot(&self, profile: BotProfile) -> Result<BotProfile, ProjectError> {
+        use peer_store::matter::v10::{Error, MatterKernelV10};
+        let mut k = MatterKernelV10::open_live(&self.data_home).map_err(|err| match err {
+            Error::Version(0..=9) => ProjectError::code("offline_cutover_required"),
+            #[cfg(test)]
+            other => ProjectError::new("MATTER_STORE_UNAVAILABLE", format!("{other:?}")),
+            #[cfg(not(test))]
+            _ => ProjectError::code("MATTER_STORE_UNAVAILABLE"),
+        })?;
+        let w = &profile.workspace_id;
+        if let Some(bot) = &profile.registration_id {
+            k.register_bot(w, bot)
+                .map_err(|_| ProjectError::code("REGISTRATION_CONFLICT"))?;
+            Ok(profile)
+        } else {
+            self.profiles.bind_installed_registration(w, &k)
+        }
+    }
+
     pub(crate) fn ensure_registered_bot(
         &self,
         entry: &ProjectRegistryEntry,
@@ -3868,7 +3853,7 @@ impl NativeProjectHost {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
             }
-            return Ok((existing, false));
+            return Ok((self.bind_logical_bot(existing)?, false));
         }
         let default_name = Path::new(&entry.path)
             .file_name()
@@ -3878,33 +3863,16 @@ impl NativeProjectHost {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_name);
-        let at = now_iso();
-        let conv = self.conversations.create_project_conversation(
-            &NewProjectConversation {
-                id: None,
-                title: name,
-                workspace_id,
-                workspace_path: Some(&entry.path),
-                role: "project_agent",
-                parent_conversation_id: None,
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )?;
-        let conv_id = conv["id"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?;
+        let locator = uuid::Uuid::new_v4().to_string();
         let (profile, created) = self.profiles.create(&CreateBotProfile {
             workspace_id,
             display_name: name,
             managed,
-            agent_conversation_id: conv_id,
+            agent_conversation_id: &locator,
             avatar_salt: "",
         })?;
         let _ = PolicyStore::new(&self.data_home);
-        Ok((profile, created))
+        Ok((self.bind_logical_bot(profile)?, created))
     }
 
     /// Accept a Bot's offered README generation task (`bot-lifecycle.mjs#acceptReadme`).
@@ -3930,10 +3898,7 @@ impl NativeProjectHost {
         if offer["accepted"] == true {
             return Ok(json!({ "ok": true, "reused": true, "profile": profile }));
         }
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let conv_id = self.logical_main(&profile)?;
         let ws_entry = self
             .registry
             .get(workspace_id)?
@@ -3966,13 +3931,9 @@ impl NativeProjectHost {
             },
         ]
         .join("\n");
-        let anchor_id = format!("lifecycle-readme-{workspace_id}");
-        self.ensure_bot_anchor_message(
-            &conv_id,
-            workspace_id,
-            &ws_entry.path,
-            display_name,
-            &anchor_id,
+        let anchor_id = self.lifecycle_anchor(
+            &profile,
+            peer_store::matter::v10::LifecycleAnchor::Readme,
             &brief,
         )?;
         let summary = self.supervisor.spawn_session(
@@ -4180,265 +4141,59 @@ impl NativeProjectHost {
         binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
         probe_external: bool,
     ) -> Result<ProjectInput, ProjectError> {
-        let answer_to = req.answer_to.as_deref().map(str::trim).unwrap_or("");
-        if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
-            if let Some(conversation) = conversation
-                && self
-                    .profiles
-                    .read(req.workspace_id)
-                    .and_then(|profile| profile.agent_conversation_id)
-                    .as_deref()
-                    != Some(conversation)
-            {
-                return Err(ProjectError::code("INVALID_INPUT"));
-            }
-            let existing = self.inputs.list(req.workspace_id)?;
-            if existing.iter().any(|i| i.input_id == req.input_id) {
-                return self.submit_locked_conversation_input(
-                    req,
-                    conversation,
-                    binding,
-                    probe_external,
-                );
-            }
-            if existing
-                .iter()
-                .any(|i| i.answer_to.as_deref().map(str::trim) == Some(answer_to))
-                || self.directory.question_state(req.workspace_id, qid) != Some(QuestionState::Open)
-            {
-                return Err(ProjectError::code("QUESTION_CLOSED"));
-            }
-        }
         self.submit_locked_conversation_input(req, conversation, binding, probe_external)
     }
 
-    pub fn submit_matter_input(
-        &self,
-        req: &SubmitInputRequest<'_>,
-        matter_id: &str,
-    ) -> Result<ProjectInput, ProjectError> {
-        self.submit_matter_input_with_runtime(req, matter_id, None)
-    }
-    pub fn submit_matter_input_with_runtime(
-        &self,
-        req: &SubmitInputRequest<'_>,
-        matter_id: &str,
-        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
-    ) -> Result<ProjectInput, ProjectError> {
-        if req.answer_to.is_some() || req.history_ref.is_some() || req.history_snapshot_id.is_some()
-        {
-            return Err(ProjectError::code("INVALID_INPUT"));
-        }
-        MatterService::new(&self.data_home)
-            .accepts_thread_input(req.workspace_id, matter_id)
-            .map_err(|error| error.project_error())?;
-        self.ensure_matter_thread(req.workspace_id, matter_id)?;
-        self.inputs.submit_with_runtime(
-            req,
-            ConversationThreadTarget::Matter(matter_id.to_owned()),
-            binding,
-        )
-    }
-
-    pub(crate) fn ensure_matter_thread(
+    #[cfg(test)]
+    pub(crate) fn assert_no_physical_task(
         &self,
         workspace: &str,
         id: &str,
     ) -> Result<(), ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let parent = profile
-            .agent_conversation_id
-            .as_deref()
-            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        MatterService::new(&self.data_home).ensure_thread(workspace, id, parent)
+        MatterService::new(&self.data_home)
+            .safe_item(workspace, id)
+            .map_err(|_| ProjectError::code("MATTER_NOT_AVAILABLE"))?;
+        assert!(
+            !self
+                .data_home
+                .join("conversations")
+                .join(format!("{id}.jsonl"))
+                .exists()
+        );
+        if self.data_home.join("conversations/index.jsonl").exists() {
+            assert!(self.conversations.read_metadata(id)?.metadata.is_none());
+        }
+        Ok(())
     }
 
-    /// Handle a user reply answering a worktree handoff / merge-conflict question card.
-    pub fn handle_handoff_answer(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        answer_to: &str,
-        text: &str,
-    ) -> Result<Value, ProjectError> {
-        let sid = session_id.trim();
-        if sid.is_empty() {
-            return Ok(json!({ "handled": false }));
-        }
-        let Some(mut plan) = self.supervisor.find_plan_by_session(workspace_id, sid) else {
-            return Ok(json!({ "handled": false }));
+    pub fn act_handoff_card(&self, request: &crate::acceptance::HandoffCardRequest) -> Value {
+        let ws = &request.workspace_id;
+        let reject =
+            |reason| json!({"ok":false,"handled":false,"status":"rejected","reason":reason});
+        let Some(epoch) = self.lease_epoch(ws) else {
+            return reject("LEASE_REQUIRED");
         };
-        if !self.holds_lease(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        let accepted_at = plan["resultAcceptance"]["acceptedAt"].as_str();
-        let worktree_path = plan["deliveryBinding"]["worktreePath"].as_str();
-        if accepted_at.is_none()
-            || worktree_path.is_none()
-            || plan["status"] != "completed"
-            || plan["worktreeCleanup"]["status"] == "cleaned"
-            || !plan["worktreeOperation"].is_null()
+        if self
+            .profiles
+            .read(ws)
+            .filter(BotProfile::is_active)
+            .is_none()
         {
-            return Ok(json!({ "handled": false }));
+            return reject("BOT_NOT_BOUND");
         }
-        let handoff = plan
-            .get("deliveryHandoff")
-            .filter(|v| !v.is_null() && v.is_object());
-        let conflict = handoff.is_some_and(is_handoff_conflict);
-        let question_id = handoff_question_id(
-            accepted_at.unwrap_or(""),
-            conflict,
-            handoff.and_then(|h| h["updatedAt"].as_str()),
-            handoff.and_then(|h| h["commitSha"].as_str()),
-            handoff.and_then(|h| h["stoppedReason"].as_str()),
-        );
-        if answer_to != format!("card:question:{sid}:{question_id}") {
-            return Ok(json!({ "handled": false }));
-        }
-        let at = now_iso();
-        if !conflict && text == "合回改动" {
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = json!(at);
-            if plan["handoffRepair"]["targetTip"].is_string() {
-                plan["delegationOrigin"]["handoffAuthorizedTargetTip"] =
-                    plan["deliveryBinding"]["expectedTargetTip"].clone();
-            }
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let outcome = self.handoff_session_worktree(workspace_id, sid, true)?;
-            return Ok(json!({ "handled": true, "outcome": outcome }));
-        }
-        if conflict && text == "让任务自己解决" {
-            let stopped_reason = plan["deliveryHandoff"]["stoppedReason"]
-                .as_str()
-                .unwrap_or("merge_conflict");
-            let repair_tip = if stopped_reason == "target_tip_changed"
-                || plan["handoffRepair"]["targetTip"].is_string()
-            {
-                Some(self.supervisor.target_tip_for_handoff_repair(&plan)?)
-            } else {
-                None
-            };
-            let target_branch = plan["deliveryBinding"]["targetBranch"]
-                .as_str()
-                .unwrap_or("HEAD");
-            let target = repair_tip.as_deref().map_or_else(
-                || target_branch.into(),
-                |tip| format!("{target_branch}（提交 {tip}）"),
-            );
-            let instruction = format!(
-                "用户要求解决合回问题：{stopped_reason}。基于目标分支 {target} 处理合回问题，只修改自己的 worktree，提交并重新验证，再交回结果。"
-            );
-            let origin = &plan["delegationOrigin"];
-            let next = |key: &str| {
-                origin[key]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .filter(|value| *value <= 9_007_199_254_740_991)
-                    .ok_or_else(|| ProjectError::code("session_message_limit"))
-            };
-            let epoch = next("followUpEpoch")?;
-            let seq = next("pendingSteerSeq")?;
-            let child_conv = plan["conversationId"].as_str().unwrap_or(sid);
-            self.conversations.append_message_idempotent(
-                child_conv,
-                &json!({
-                    "id": format!("handoff-repair-{question_id}"),
-                    "role": "user",
-                    "kind": "user_input",
-                    "content": instruction,
-                    "createdAt": at,
-                    "followUpEpoch": epoch,
-                    "steerSeq": seq,
-                }),
-                &at,
-                None,
-            )?;
-            let mut tasks = plan["tasks"].as_array().cloned().unwrap_or_default();
-            tasks.push(json!({
-                "taskId": format!("repair-{}", uuid::Uuid::new_v4()),
-                "title": instruction,
-                "status": "pending",
-            }));
-            plan["status"] = json!("executing");
-            plan["resultAcceptance"] = Value::Null;
-            plan["qualityReview"] = Value::Null;
-            plan["handoffRepair"] = json!({
-                "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
-                "targetTip": repair_tip,
-            });
-            for key in [
-                "deliveryReview",
-                "verificationReport",
-                "criterionResults",
-                "modelReviews",
-            ] {
-                plan[key] = Value::Null;
-            }
-            plan["tasks"] = Value::Array(tasks);
-            plan["delegationOrigin"]["phase"] = json!("queued");
-            // This answer authorizes work on the task branch. The next
-            // reviewed result has its own handoff card and authorization.
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
-            plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
-            plan["delegationOrigin"]["independentVerifier"] = Value::Null;
-            plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["executionGeneration"] =
-                json!(uuid::Uuid::new_v4().to_string());
-            plan["delegationOrigin"]["continueWorkerConversation"] = Value::Null;
-            plan["delegationOrigin"]["followUpPrompt"] = Value::Null;
-            plan["delegationOrigin"]["pendingSteerEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["pendingSteerSeq"] = json!(seq);
-            plan["delegationOrigin"]["workerTurnsUsed"] = json!(0);
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["runner"] = json!({
-                "enabled": true,
-                "status": "running",
-                "phase": "orient",
-                "intent": "execute",
-                "turnCount": 0,
-            });
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let _ = self.supervisor.promote_queued(workspace_id, true);
-            return Ok(json!({ "handled": true, "repairing": true }));
-        }
-        if (conflict && text == "我来处理") || (!conflict && text == "暂不合回") {
-            let deferred_at = plan["deliveryHandoff"]["updatedAt"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| at.clone());
-            plan["delegationOrigin"]["handoffDeferredAt"] = json!(deferred_at);
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            return Ok(json!({ "handled": true, "deferred": true }));
-        }
-        if conflict && text == "放弃这次改动" {
-            match self.supervisor.discard_worktree(workspace_id, sid, true) {
-                Ok(true) => {
-                    if let Some(mut refreshed) =
-                        self.supervisor.find_plan_by_session(workspace_id, sid)
-                    {
-                        refreshed["status"] = json!("cancelled");
-                        refreshed["delegationOrigin"]["phase"] = json!("cancelled");
-                        refreshed["updatedAt"] = json!(at);
-                        let _ = self.supervisor.save_plan_json(&refreshed);
-                    }
-                    return Ok(json!({ "handled": true, "discarded": true }));
+        match self
+            .supervisor
+            .act_handoff_card(request, || self.holds_lease_generation(ws, &epoch))
+        {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                let mut rejected = reject(err.code);
+                if !err.detail.is_empty() && err.detail != err.code {
+                    rejected["detail"] = json!(err.detail);
                 }
-                Ok(false) => return Ok(json!({ "handled": true, "error": "cleanup_failed" })),
-                Err(err) => return Ok(json!({ "handled": true, "error": err.code })),
+                rejected
             }
         }
-        Ok(json!({ "handled": false }))
     }
 
     /// Explicit human confirmation of a `manual_dod_confirmation_required` completion review gate.
@@ -4559,10 +4314,7 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
-        let conv_id = profile
-            .agent_conversation_id
-            .clone()
-            .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
+        let conv_id = self.logical_main(&profile)?;
         if !self.holds_lease(workspace_id) {
             return Err(ProjectError::code("AGENT_OFFLINE"));
         }
@@ -4583,7 +4335,21 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("OUT_OF_SCOPE"));
         }
-        let anchor_id = format!("resume:{session_id}:{request_id}");
+        let anchor = peer_store::matter::v10::LifecycleAnchor::Resume {
+            session: session_id,
+            request: request_id,
+        };
+        let anchor_id = peer_store::matter::v10::deterministic_message_id(
+            workspace_id,
+            profile
+                .registration_id
+                .as_deref()
+                .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?,
+            &conv_id,
+            "lifecycle",
+            &crate::sha256_json(&json!([conv_id, session_id, request_id])),
+            "resume",
+        );
         if plan["delegationOrigin"]["lastResumeAnchorMessageId"].as_str() == Some(&anchor_id) {
             let projected = get_session_projected(&self.data_home, session_id, Some("report"))
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
@@ -4598,19 +4364,8 @@ impl NativeProjectHost {
         if !matches!(summary.status.as_str(), "paused" | "superseded") {
             return Err(ProjectError::code("NOT_PAUSED"));
         }
-        let ws_path = self
-            .registry
-            .get(workspace_id)?
-            .map(|e| e.path)
-            .unwrap_or_default();
-        self.ensure_bot_anchor_message(
-            &conv_id,
-            workspace_id,
-            &ws_path,
-            &profile.display_name,
-            &anchor_id,
-            &format!("恢复任务「{}」", summary.title),
-        )?;
+        let anchor_id =
+            self.lifecycle_anchor(&profile, anchor, &format!("恢复任务「{}」", summary.title))?;
         if !self.holds_lease(workspace_id) {
             return Err(ProjectError::code("AGENT_OFFLINE"));
         }
@@ -4621,6 +4376,65 @@ impl NativeProjectHost {
         Ok(projected)
     }
 
+    pub fn retry_finalization(
+        &self,
+        scope: &str,
+        id: &str,
+        request: &Value,
+    ) -> Result<peer_store::matter::MatterCommit, crate::matter::MatterError> {
+        use crate::{
+            matter::MatterError,
+            vnext::{actions, projection::Main},
+        };
+        let reject = || MatterError::Rejected("UPGRADE_REQUIRED");
+        let bot = self
+            .profiles
+            .read(scope)
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+            .ok_or_else(reject)?;
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+            .map_err(|_| MatterError::Rejected("MATTER_UNAVAILABLE"))?;
+        let logical = k
+            .logical_for_bot(scope, &bot)
+            .map_err(|_| reject())?
+            .ok_or_else(reject)?;
+        let action = request["actionId"].as_str().ok_or_else(reject)?;
+        let run = MatterService::new(&self.data_home).get(scope, id, &Default::default())?["runs"]
+            [0]
+        .clone();
+        if run["finalizationState"]["actionId"] != action {
+            return Err(MatterError::Rejected("VERSION_CONFLICT"));
+        }
+        let q = actions::Command {
+            workspace_id: scope.to_owned(),
+            bot_id: bot.clone(),
+            logical_conversation_id: logical.clone(),
+            action_id: action.to_owned(),
+            operation_id: request["operationId"]
+                .as_str()
+                .ok_or_else(reject)?
+                .to_owned(),
+            expected_version: request["expectedVersion"].as_i64().ok_or_else(reject)?,
+            answers: None,
+        };
+        let reply = actions::execute(
+            self,
+            &mut k,
+            Main {
+                workspace: scope,
+                bot: &bot,
+                logical: &logical,
+            },
+            "retry_finalization",
+            &q,
+        )
+        .map_err(|_| MatterError::Rejected("VERSION_CONFLICT"))?;
+        Ok(peer_store::matter::MatterCommit {
+            receipt: json!({"ok":true,"matterId":id,"claimed":true,"receipt":reply}),
+            replay: false,
+        })
+    }
     /// Retry a stopped/failed Bot turn by clearing its circuit breaker and
     /// requeuing its inputs or marking its existing durable wake batch.
     pub fn retry_turn(&self, workspace_id: &str, turn_id: &str) -> Result<Value, ProjectError> {
@@ -4634,95 +4448,23 @@ impl NativeProjectHost {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
         self.require_held_or_acquire_lease(workspace_id)?;
-        if let Some(conv_id) = profile.agent_conversation_id.as_deref()
-            && self
-                .inbox
-                .request_wake_retry(workspace_id, conv_id, trimmed)?
+        let conv_id = self.logical_main(&profile)?;
+        if self
+            .inbox
+            .request_wake_retry(workspace_id, &conv_id, trimmed)?
         {
             self.runner
                 .reset_circuit_breaker_for_thread(workspace_id, None);
             self.clear_failure_hold(workspace_id);
             return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
         }
-        let parent = profile
-            .agent_conversation_id
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let inputs = self.inputs.list(workspace_id)?;
-        let mut threads: HashSet<_> = inputs
-            .iter()
-            .map(|input| input.thread_target.conversation(&parent))
-            .collect();
-        threads.insert(&parent);
-        for thread in threads {
-            let records = self.conversations.fold_committed(
-                thread,
-                || (false, false, Vec::new()),
-                |(found, admission_hold, anchors), row, _| {
-                    if row["turnId"] == trimmed || row["id"] == trimmed {
-                        *found = true;
-                        *admission_hold |= row["meta"]["inputAdmissionHeld"] == true;
-                        anchors.extend(["userInputs", "replyTo"].iter().flat_map(|key| {
-                            row[*key]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|value| {
-                                    value.as_str()?.strip_prefix("input-").map(str::to_owned)
-                                })
-                        }));
-                    }
-                    Ok(())
-                },
-            );
-            let ((matched, admission_hold, anchors), _) = match records {
-                Ok(value) => value,
-                Err(StoreError::NotFound) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if admission_hold {
-                let pending = self
-                    .inputs
-                    .pending_execution(workspace_id)?
-                    .iter()
-                    .any(|input| {
-                        input.thread_target.conversation(&parent) == thread
-                            && anchors.contains(&input.input_id)
-                    });
-                if pending {
-                    self.clear_account_admission_hold(&Self::thread_hold_key(
-                        workspace_id,
-                        &parent,
-                        thread,
-                    ));
-                    return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
-                }
-                return Err(ProjectError::code("STALE_TURN"));
-            }
-            let mut requeued = 0;
-            for input in inputs.iter().filter(|input| {
-                input.thread_target.conversation(&parent) == thread
-                    && anchors.contains(&input.input_id)
-            }) {
-                if self.inputs.requeue_for_retry(
-                    workspace_id,
-                    &input.input_id,
-                    true,
-                    Some(trimmed),
-                )? {
-                    requeued += 1;
-                }
-            }
-            if requeued > 0 {
-                self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
-                self.runner.reset_circuit_breaker_for_thread(
-                    workspace_id,
-                    (thread != parent).then_some(thread),
-                );
-                return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": requeued }));
-            }
-            if matched {
-                return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
-            }
+        let fg = foreground::Foreground::open(self, &profile)?;
+        if fg
+            .kernel
+            .background_retry_completed(workspace_id, &fg.bot, &fg.logical, trimmed)
+            .map_err(foreground::error)?
+        {
+            return Ok(json!({"ok":true,"turnId":trimmed,"requeued":0}));
         }
         if self.retry_stopped_input(workspace_id, trimmed)? {
             return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 1 }));
@@ -4735,25 +4477,42 @@ impl NativeProjectHost {
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Result<(), ProjectError> {
-        let parent = self
+        if !thread.is_main() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        let profile = self
             .profiles
             .read(workspace_id)
             .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let target = thread.conversation(&parent);
-        if !thread.is_main() {
-            let metadata = self.conversations.read_metadata(target)?.metadata;
-            if metadata.as_ref().is_none_or(|meta| {
-                meta["workspaceId"] != workspace_id || meta["role"] != "matter_thread"
-            }) {
-                return Err(ProjectError::code("NOT_FOUND"));
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        if let Some((id, version)) = fg
+            .kernel
+            .blocked_input_delivery(workspace_id, &fg.bot, &fg.logical)
+            .map_err(foreground::error)?
+        {
+            if !self.holds_lease(workspace_id) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
             }
+            let fence = fg.fence(self, workspace_id)?;
+            fg.kernel
+                .verify_all_segments(fence, &fg.logical)
+                .map_err(|_| ProjectError::code("BACKGROUND_HISTORY_CORRUPT"))?;
+            let key = format!("retry-input-delivery:{id}:{version}");
+            fg.kernel
+                .replay_dead_letter(
+                    peer_store::matter::v10::Operation { fence, key: &key },
+                    &id,
+                    version,
+                )
+                .map_err(foreground::error)?;
         }
+        let parent = fg.logical;
+        let target = parent.as_str();
         // Retry schedules work through the existing lease gate. It cannot take over.
         let key = Self::thread_hold_key(workspace_id, &parent, target);
         self.clear_failure_hold(&key);
-        self.clear_account_admission_hold(&key);
+
         if self.holds_lease(workspace_id) {
             self.runner.reset_circuit_breaker_for_thread(
                 workspace_id,
@@ -4849,6 +4608,7 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
         return false;
     }
     let mut active_referenced = Vec::new();
+    let mut plan_approval_referenced = Vec::new();
     let mut cancelled_referenced = Vec::new();
     for ev in events {
         let kind = ev["kind"].as_str().unwrap_or("");
@@ -4867,6 +4627,10 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
             if !active_referenced.contains(&sid) {
                 active_referenced.push(sid);
             }
+        } else if kind == "needs_user" && ev["payload"]["need"].as_str() == Some("plan_approval") {
+            if !plan_approval_referenced.contains(&sid) {
+                plan_approval_referenced.push(sid);
+            }
         } else if (kind == "session_ended"
             && ev["payload"]["status"].as_str() == Some("cancelled")
             && ev["payload"]["initiatedBy"].as_str() == Some("project_agent"))
@@ -4881,29 +4645,39 @@ fn is_routine_host_wake_wait(events: &[Value], sessions: &[crate::WorkSessionSum
     }
     // Self-initiated cancellation echoes never need a fresh wake turn even if unrelated
     // historical sessions are waiting or result_ready.
-    if active_referenced.is_empty() && !cancelled_referenced.is_empty() {
+    if active_referenced.is_empty()
+        && plan_approval_referenced.is_empty()
+        && !cancelled_referenced.is_empty()
+    {
         return cancelled_referenced.iter().all(|sid| {
             sessions
                 .iter()
                 .any(|row| row.session_id == *sid && row.status == "cancelled")
         });
     }
+    let awaiting_plan_approval = |row: &crate::WorkSessionSummary| {
+        row.phase == "awaiting_approval" && row.status == "waiting_user"
+    };
     if sessions.iter().any(|row| {
         matches!(
             row.status.as_str(),
             "waiting_user" | "waiting_agent" | "result_ready" | "interrupted"
-        )
+        ) && !awaiting_plan_approval(row)
     }) {
         return false;
     }
     active_referenced.iter().all(|sid| {
         sessions.iter().any(|row| {
             row.session_id == *sid
-                && matches!(
+                && (matches!(
                     row.status.as_str(),
                     "queued" | "starting" | "running" | "verifying"
-                )
+                ) || awaiting_plan_approval(row))
         })
+    }) && plan_approval_referenced.iter().all(|sid| {
+        sessions
+            .iter()
+            .any(|row| row.session_id == *sid && awaiting_plan_approval(row))
     }) && cancelled_referenced.iter().all(|sid| {
         sessions
             .iter()
@@ -4926,126 +4700,6 @@ mod kxt_history;
 mod tests {
     use super::*;
     use tempfile::tempdir;
-
-    #[test]
-    fn kxt_backlog_replays_by_original_id_and_recovers_terminal_receipts() {
-        use super::kxt_history::{self, AT, EXECUTED_INPUT, PENDING, TAIL_INPUT};
-        let home = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let host = NativeProjectHost::new(home.path(), "0.1.0-test", None).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("Kxt mirror"))
-            .unwrap();
-        let ws = &entry.workspace_id;
-        let id = profile.agent_conversation_id.unwrap();
-        let metadata = host
-            .conversations
-            .read_metadata(&id)
-            .unwrap()
-            .metadata
-            .unwrap();
-        kxt_history::seed_conversation(home.path(), &id, metadata);
-        kxt_history::seed_input_queue(home.path(), ws);
-        assert!(matches!(
-            host.ensure_lease(ws).unwrap(),
-            LeaseStatus::Acquired { .. }
-        ));
-
-        let consume = || {
-            host.inputs
-                .consume_with_route(ws, &host.conversations, true, |_| Ok(id.clone()))
-                .unwrap()
-        };
-        let first = consume();
-        assert_eq!(
-            first
-                .consumed
-                .iter()
-                .map(|item| item.input_id.as_str())
-                .collect::<Vec<_>>(),
-            PENDING
-        );
-        assert!(consume().consumed.is_empty());
-        let cursor_file = home
-            .path()
-            .join("project-runtime")
-            .join(ws)
-            .join("input-cursor.json");
-        let cursor: Value = serde_json::from_slice(&fs::read(&cursor_file).unwrap()).unwrap();
-        assert_eq!(cursor["inputId"], PENDING[5]);
-        assert_eq!(cursor["executedInputId"], EXECUTED_INPUT);
-        assert_eq!(cursor["completedInputIds"].as_array().unwrap().len(), 15);
-        let history_file = home
-            .path()
-            .join("conversations")
-            .join(format!("{id}.jsonl"));
-        let saved_body = fs::read(&history_file).unwrap();
-        let mut rewound = cursor;
-        rewound["inputId"] = json!(TAIL_INPUT);
-        fs::write(&cursor_file, rewound.to_string()).unwrap();
-        let projection = host
-            .directory()
-            .pending_input_projection(ws, &ConversationThreadTarget::MainChat);
-        assert_eq!(
-            projection["pendingInputs"],
-            json!([]),
-            "durable originals must win while the cursor lags {projection:?}"
-        );
-        assert_eq!(consume().consumed.len(), PENDING.len());
-        assert_eq!(fs::read(&history_file).unwrap(), saved_body);
-        for input in PENDING {
-            let snapshot = host
-                .conversations
-                .read_committed_message(&id, &format!("input-{input}"))
-                .unwrap();
-            assert_eq!(snapshot.history.messages[0]["inputId"], input);
-        }
-
-        assert!(
-            host.record_host_input_failure(ws, "MODEL_UNAVAILABLE")
-                .unwrap()
-        );
-        let first_pending = first
-            .pending_execution
-            .iter()
-            .find(|input| input.input_id == PENDING[0])
-            .unwrap();
-        let anchor = format!("input-{}", first_pending.input_id);
-        let stopped = host.conversations.append_message_idempotent(&id, &json!({
-            "id":"turn-stopped-fixture","role":"assistant","kind":"agent_turn","turnId":"turn-stopped-fixture",
-            "turnKind":"user","meta":{"diagnosticTiming":{"outcome":"running"}}, "replyTo":[anchor],"createdAt":AT
-        }), AT, None).unwrap();
-        host.conversations
-            .commit_terminal_message(
-                &stopped.snapshot,
-                "turn-stopped-fixture",
-                &json!({
-                    "meta":{"diagnosticTiming":{"outcome":"stopped"}}
-                }),
-                AT,
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            host.settled_user_inputs(ws, &id, &first.pending_execution, None, false)
-                .unwrap(),
-            [PENDING[0]]
-        );
-        let first_page = host.directory().read_interactions(ws, 2, None).unwrap();
-        assert!(
-            first_page
-                .messages
-                .iter()
-                .any(|row| row["card"] == "agent_unavailable")
-        );
-        let next = first_page.next_cursor.as_deref().unwrap();
-        let next_page = host
-            .directory()
-            .read_interactions(ws, 2, Some(next))
-            .unwrap();
-        assert_eq!(first_page.source_version, next_page.source_version);
-        assert_ne!(first_page.messages[0]["id"], next_page.messages[0]["id"]);
-    }
 
     #[test]
     fn start_familiarize_spawns_readonly_research_session_and_is_idempotent() {
@@ -5084,6 +4738,13 @@ mod tests {
         assert!(sessions[0].read_only);
 
         let prof = host.profiles().read(&entry.workspace_id).unwrap();
+        let l = host.logical_main(&prof).unwrap();
+        let worker = host
+            .supervisor()
+            .find_plan_by_session(&entry.workspace_id, &session_id)
+            .unwrap();
+        assert_eq!(worker["delegationOrigin"]["parentConversationId"], l);
+        assert_ne!(worker["conversationId"], l);
         let fam = prof.familiarize.expect("familiarize persisted");
         assert_eq!(fam["kind"], "research");
         assert_eq!(fam["dispatched"], true);
@@ -5141,6 +4802,32 @@ mod tests {
         );
 
         let prof = host.profiles().read(&entry.workspace_id).unwrap();
+        let l = host.logical_main(&prof).unwrap();
+        assert!(
+            host.start_familiarize(&entry.workspace_id, json!({}))
+                .unwrap()
+                .reused
+        );
+        for id in [&l, prof.agent_conversation_id.as_ref().unwrap()] {
+            assert!(
+                !data_dir
+                    .path()
+                    .join("conversations")
+                    .join(format!("{id}.jsonl"))
+                    .exists()
+            );
+        }
+        assert!(
+            host.conversations()
+                .list_all_metas_with_counts()
+                .unwrap()
+                .is_empty()
+        );
+        let db =
+            rusqlite::Connection::open(data_dir.path().join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM timeline_outbox WHERE target_logical_conversation_id=? AND entity_kind='lifecycle' AND purpose='welcome'",[&l],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT (SELECT count(*) FROM turn_attempts)+(SELECT count(*) FROM input_admissions)",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(prof.familiarize.unwrap()["kind"], "blank");
     }
 
@@ -5187,27 +4874,22 @@ mod tests {
         assert_eq!(reused["reused"], true);
 
         // Question closure guard on submit_user_input_full
-        let conv_id = host
-            .profiles()
-            .read(&entry.workspace_id)
+        let ws = &entry.workspace_id;
+        let mut fg = foreground::Foreground::open(&host, &prof).unwrap();
+        let fence = fg.fence(&host, ws).unwrap();
+        let question=fg.kernel.enqueue_digest(fence,&fg.bot,&fg.logical,&json!({
+            "id":format!("digest:{ws}:2026-11-22"),"meta":{"surfacing":"digest","digestDate":"2026-11-22"},
+            "role":"assistant","kind":"agent_reply","content":"Choose?",
+            "question":{"prompt":"Choose?","options":["A","B"]},"createdAt":"2026-11-22T01:00:00.000Z"
+        })).unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &fg.logical)
             .unwrap()
-            .agent_conversation_id
-            .unwrap();
-        host.conversations()
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": "q-1",
-                    "role": "assistant",
-                    "kind": "agent_reply",
-                    "content": "Choose?",
-                    "question": { "prompt": "Choose?", "options": ["A", "B"] },
-                    "createdAt": "2026-11-22T01:00:00.000Z",
-                }),
-                "2026-11-22T01:00:00.000Z",
-                None,
-            )
-            .unwrap();
+            .is_some()
+        {}
+        let answer = format!("card:question:reply:{}", question["id"].as_str().unwrap());
+        drop(fg);
         let ans = host
             .submit_user_input_full(&SubmitInputRequest {
                 workspace_id: &entry.workspace_id,
@@ -5219,7 +4901,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5238,7 +4920,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5257,7 +4939,7 @@ mod tests {
                 task_refs: vec![],
                 attachment_refs: vec![],
                 attachments: vec![],
-                answer_to: Some("card:question:reply:q-1".to_owned()),
+                answer_to: Some(answer.clone()),
                 history_ref: None,
                 history_snapshot_id: None,
                 history_confirmed: None,
@@ -5284,10 +4966,105 @@ mod tests {
         );
     }
 
+    fn fail_queued(
+        host: &NativeProjectHost,
+        profile: &BotProfile,
+        facts: peer_protocol::projection::FailureFacts,
+    ) -> String {
+        use peer_store::matter::v10 as db;
+        let mut fg = foreground::Foreground::open(host, profile).unwrap();
+        let fence = fg.fence(host, &profile.workspace_id).unwrap();
+        let claim = fg
+            .kernel
+            .claim_queued_attempt(
+                db::Operation {
+                    key: &uuid::Uuid::new_v4().to_string(),
+                    fence,
+                },
+                &fg.logical,
+                fence.now + 60000,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let failed = bind_attempt_failure(facts, &claim.attempt_id);
+        fg.kernel
+            .transition_attempt(
+                db::Operation {
+                    key: &uuid::Uuid::new_v4().to_string(),
+                    fence,
+                },
+                &claim.attempt_id,
+                claim.version,
+                db::Transition::Failed(&failed),
+            )
+            .unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(fence, &fg.logical)
+            .unwrap()
+            .is_some()
+        {}
+        claim.attempt_id
+    }
+
+    #[test]
+    fn retry_failure_card_keeps_safe_attempt_and_cause_retryability() {
+        use peer_protocol::projection::{
+            CauseCode as C, FailureFacts, FailureStage as S, FailureV1,
+        };
+        for (stage, cause, retryable) in [
+            (S::Admission, C::AdmissionDenied, false),
+            (S::Selection, C::BindingInvalid, false),
+            (S::Profile, C::ProfileMissing, false),
+            (S::ModelLoad, C::PreparationTimeout, true),
+        ] {
+            let home = tempdir().unwrap();
+            let workspace = tempdir().unwrap();
+            crate::test_model::seed_injected_model(home.path());
+            let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+            let (entry, profile) = host.bind_workspace(workspace.path(), Some("Test")).unwrap();
+            let ws = &entry.workspace_id;
+            host.ensure_lease(ws).unwrap();
+            let input = host
+                .submit_user_input(ws, "retry-input", "Retry", None)
+                .unwrap();
+            let first = fail_queued(
+                &host,
+                &profile,
+                FailureFacts::new(S::ModelLoad, C::PreparationTimeout),
+            );
+            assert!(host.retry_stopped_input(ws, &input.input_id).unwrap());
+            assert!(!host.retry_stopped_input(ws, &first).unwrap());
+            let facts = FailureFacts::new(stage, cause);
+            let second = fail_queued(&host, &profile, facts);
+            assert_ne!(first, second);
+            let page = host.directory().read_interactions(ws, 50, None).unwrap();
+            let cards: Vec<_> = page
+                .messages
+                .iter()
+                .filter(|row| {
+                    row["card"] == "agent_unavailable" && row["meta"]["attemptId"] == second
+                })
+                .collect();
+            assert_eq!(cards.len(), 1);
+            let failure = &cards[0]["meta"]["diagnostic"];
+            serde_json::from_value::<FailureV1>(failure.clone()).unwrap();
+            assert_eq!(failure["subject"]["attemptId"], second);
+            assert_eq!(failure["causeCode"], json!(cause));
+            assert_eq!(failure["retryable"], retryable);
+            assert_eq!(
+                json!(bind_attempt_failure(facts, "attempt-1"))["subject"]["attemptId"],
+                "attempt-1"
+            );
+        }
+    }
+
     #[test]
     fn confirm_completion_review_and_retry_turn_and_resume_anchor() {
         let data_dir = tempdir().unwrap();
         let ws_dir = tempdir().unwrap();
+        crate::test_model::seed_injected_model(data_dir.path());
         let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", None).unwrap();
         let (entry, profile) = host.bind_workspace(ws_dir.path(), Some("Test")).unwrap();
         let ws = &entry.workspace_id;
@@ -5302,32 +5079,14 @@ mod tests {
         let inp = host
             .submit_user_input(ws, "retry-inp-1", "do thing", None)
             .unwrap();
-        let conv_id = profile.agent_conversation_id.unwrap();
-        let consumed = host
-            .inputs()
-            .consume(ws, &conv_id, host.conversations(), true)
-            .unwrap();
-        assert_eq!(consumed.pending_execution.len(), 1);
-        host.inputs()
-            .mark_executed(ws, std::slice::from_ref(&inp.input_id), &[], true)
-            .unwrap();
-        host.conversations()
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": "turn-failed-1",
-                    "role": "assistant",
-                    "kind": "agent_turn",
-                    "turnId": "turn-failed-1",
-                    "userInputs": [format!("input-{}", inp.input_id)],
-                    "replyTo": [format!("input-{}", inp.input_id)],
-                    "createdAt": "2026-11-22T01:05:00.000Z",
-                }),
-                "2026-11-22T01:05:00.000Z",
-                None,
-            )
-            .unwrap();
-        let ret = host.retry_turn(ws, "turn-failed-1").unwrap();
+        let conv_id = host.logical_main(&profile).unwrap();
+        use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
+        let attempt = fail_queued(
+            &host,
+            &profile,
+            FailureFacts::new(FailureStage::ModelLoad, CauseCode::PreparationTimeout),
+        );
+        let ret = host.retry_turn(ws, &attempt).unwrap();
         assert_eq!(ret["ok"], true);
         assert_eq!(ret["requeued"], 1);
         assert!(host.inputs().has_pending(ws));
@@ -5530,9 +5289,123 @@ mod tests {
         assert_eq!(filtered[0]["sessionId"], "sess-2");
         assert_eq!(filtered[1]["kind"], "result_ready");
     }
+
+    #[test]
+    fn legacy_matter_question_never_selects_a_physical_thread() {
+        let f = crate::supervisor::parent_coordination::thread_tests::Fixture::new();
+        f.ask();
+        let host = &f.host;
+        let batch = host.inbox().take_batch(&f.scope, i64::MAX, true);
+        host.inbox()
+            .commit_batch(&f.scope, batch.through_seq, true)
+            .unwrap();
+        let profile = host.profiles().read(&f.scope).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
+        assert!(host.pending_wake_target(&f.scope, Some(&f.id)).is_none());
+        let busy = host
+            .admit_conversation(&f.scope, &f.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.pending_wake_target(&f.scope, Some(&parent)),
+            Some(parent.clone())
+        );
+        assert!(!host.supervisor().has_due_coordination_wakes(&f.scope, 100));
+        drop(busy);
+        assert_eq!(
+            host.pending_wake_target(&f.scope, Some(&parent)),
+            Some(parent)
+        );
+        assert!(
+            host.conversations()
+                .read_metadata(&f.id)
+                .unwrap()
+                .metadata
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn routine_host_wake_wait_absorbs_spawned_for_awaiting_approval_only() {
+        let session = crate::WorkSessionSummary {
+            session_id: "sess-approval".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            conversation_id: "sess-approval".to_owned(),
+            plan_id: "plan-approval".to_owned(),
+            title: "Plan approval session".to_owned(),
+            status: "waiting_user".to_owned(),
+            phase: "awaiting_approval".to_owned(),
+            read_only: false,
+            priority: "normal".to_owned(),
+            updated_at: "2026-12-17T00:00:00Z".to_owned(),
+            accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
+            accepted_by: None,
+            worktree_path: None,
+            approval_id: Some("appr-1".to_owned()),
+            handoff_status: None,
+            anchor_message_ids: Vec::new(),
+            follow_up_epoch: Some(0),
+        };
+        let spawned_and_plan_approval = vec![
+            json!({
+                "kind": "session_spawned",
+                "sessionId": "sess-approval",
+                "payload": { "phase": "awaiting_approval" }
+            }),
+            json!({
+                "kind": "needs_user",
+                "sessionId": "sess-approval",
+                "payload": { "need": "plan_approval" }
+            }),
+        ];
+        assert!(
+            is_routine_host_wake_wait(&spawned_and_plan_approval, std::slice::from_ref(&session)),
+            "session_spawned + durable plan_approval echo must not trigger a spurious host wake turn"
+        );
+        let worker_tool_approval = vec![json!({
+            "kind": "needs_user",
+            "sessionId": "sess-approval",
+            "payload": { "need": "approval" }
+        })];
+        assert!(
+            !is_routine_host_wake_wait(&worker_tool_approval, std::slice::from_ref(&session)),
+            "runtime tool approval needs_user must still wake host"
+        );
+        let ended = vec![json!({
+            "kind": "session_ended",
+            "sessionId": "sess-approval",
+            "payload": { "status": "completed" }
+        })];
+        assert!(
+            !is_routine_host_wake_wait(&ended, std::slice::from_ref(&session)),
+            "non-routine session_ended must still wake host"
+        );
+        let question = vec![json!({ "kind": "worker_question", "sessionId": "sess-approval" })];
+        assert!(
+            !is_routine_host_wake_wait(&question, std::slice::from_ref(&session)),
+            "worker_question must still wake host"
+        );
+        let mut waiting_runner = session.clone();
+        waiting_runner.phase = "running".to_owned();
+        assert!(
+            !is_routine_host_wake_wait(&spawned_and_plan_approval, &[waiting_runner]),
+            "non-approval waiting_user session must still prevent routine wake absorption"
+        );
+    }
+
+    // Scoped finalization retry/exhaustion and reopen are tested by
+    // project_host::wake_tests::scoped_failure_exhausts_with_one_result_and_explicit_reopen_delivers_once.
 }
 
 #[cfg(test)]
 mod failure_hold_tests;
 #[cfg(test)]
 mod wake_retry_tests;
+
+#[cfg(test)]
+mod legacy_inputs;
+
+#[cfg(test)]
+mod maintenance_tests;
