@@ -46,6 +46,15 @@ interface PopAnchor {
 }
 const mime = 'application/x-peer-workspace-entry';
 
+function isKeyboardFocusVisible(element: HTMLElement): boolean {
+  if (typeof element.matches !== 'function') return true;
+  try {
+    return element.matches(':focus-visible');
+  } catch {
+    return true;
+  }
+}
+
 function rosterFailure(error: unknown, zh: boolean): string {
   const text = error instanceof Error ? error.message : String(error);
   if (text.includes('BOT_TURN_IN_FLIGHT')) {
@@ -165,6 +174,8 @@ export function WorkspaceRoster({
   const [pathVersion, setPathVersion] = useState(0);
   const opener = useRef<HTMLElement | null>(null);
   const delay = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const suppressFocusPeek = useRef(false);
+  const suppressFocusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noticeTimer = useRef<number | undefined>(undefined);
   const menuRef = useRef(menu);
   const dragRef = useRef(drag);
@@ -173,16 +184,34 @@ export function WorkspaceRoster({
   menuRef.current = menu;
   dragRef.current = drag;
   commandsRef.current = commands;
-  const clearPopovers = () => {
+  const clearPointerFocusSuppression = () => {
+    clearTimeout(suppressFocusTimer.current);
+    suppressFocusTimer.current = undefined;
+    suppressFocusPeek.current = false;
+  };
+  const armPointerFocusSuppression = () => {
+    clearTimeout(suppressFocusTimer.current);
+    suppressFocusPeek.current = true;
+    suppressFocusTimer.current = setTimeout(() => {
+      suppressFocusTimer.current = undefined;
+      suppressFocusPeek.current = false;
+    }, 0);
+  };
+  const clearPeek = () => {
     clearTimeout(delay.current);
+    delay.current = undefined;
+    setPeek(undefined);
+  };
+  const clearPopovers = () => {
+    clearPeek();
     menuRef.current = undefined;
     setMenu(undefined);
-    setPeek(undefined);
   };
   const closeMenu = () => {
     const restore = opener.current;
     menuRef.current = undefined;
     setMenu(undefined);
+    armPointerFocusSuppression();
     restore?.focus({ preventScroll: true });
   };
   useEffect(() => {
@@ -194,11 +223,20 @@ export function WorkspaceRoster({
   };
   useEffect(() => () => {
     clearTimeout(delay.current);
+    clearTimeout(suppressFocusTimer.current);
     window.clearTimeout(noticeTimer.current);
   }, []);
   useEffect(() => {
+    clearPeek();
+  }, [openedId, groupId]);
+  useEffect(() => {
+    const close = () => clearPeek();
+    window.addEventListener('resize', close);
+    return () => window.removeEventListener('resize', close);
+  }, []);
+  useEffect(() => {
     if (!peek) return;
-    const close = () => setPeek(undefined);
+    const close = () => clearPeek();
     window.addEventListener('scroll', close, true);
     return () => window.removeEventListener('scroll', close, true);
   }, [peek]);
@@ -208,11 +246,10 @@ export function WorkspaceRoster({
     return { x: (side ?? rect.right) + 6, y: rect.top };
   };
   const openMenu = (element: HTMLElement, key: string) => {
-    clearTimeout(delay.current);
+    clearPeek();
     opener.current = element;
     const next = { key, ...anchorOf(element, false) };
     menuRef.current = next;
-    setPeek(undefined);
     setMenu(next);
   };
   const openPeek = (element: HTMLElement, key: string, subtask: boolean) => {
@@ -220,6 +257,7 @@ export function WorkspaceRoster({
     clearTimeout(delay.current);
     const next = { key, ...anchorOf(element, subtask), subtask };
     delay.current = setTimeout(() => {
+      delay.current = undefined;
       if (menuRef.current || dragRef.current) return;
       setPeek(next);
     }, 200);
@@ -228,10 +266,14 @@ export function WorkspaceRoster({
     if (menuRef.current) return;
     clearTimeout(delay.current);
     delay.current = setTimeout(() => {
+      delay.current = undefined;
       if (!menuRef.current) setPeek(undefined);
     }, 120);
   };
-  const holdPeek = () => clearTimeout(delay.current);
+  const holdPeek = () => {
+    clearTimeout(delay.current);
+    delay.current = undefined;
+  };
   const save = (key: string, pin: boolean, before: string | null = null) => {
     if (!available.has(key)) return;
     const valid = new Set([
@@ -253,6 +295,7 @@ export function WorkspaceRoster({
     clearPopovers();
   };
   const open = (entry: Entry) => {
+    clearPointerFocusSuppression();
     clearPopovers();
     if (entry.group) onGroup(entry.group.meta.id);
     else if (entry.bot) onBot(entry.bot.workspaceId);
@@ -316,8 +359,21 @@ export function WorkspaceRoster({
         role={tile || entry.group ? 'option' : 'group'}
         aria-selected={tile || entry.group ? selected : undefined}
         aria-label={(tile && entry.key === globalId ? i18n.t('globalBot.row.pinned', { name: entry.name }) : entry.name) + ' · ' + label(entry)}
-        onClick={tile || entry.group ? () => open(entry) : undefined}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          armPointerFocusSuppression();
+          clearPeek();
+        }}
+        onClickCapture={() => {
+          clearPointerFocusSuppression();
+          clearPeek();
+        }}
+        onClick={tile || entry.group ? () => open(entry) : () => {
+          clearPointerFocusSuppression();
+          clearPeek();
+        }}
         onKeyDown={(event) => {
+          clearPointerFocusSuppression();
           if (event.target !== event.currentTarget) return;
           if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
             event.preventDefault();
@@ -338,10 +394,15 @@ export function WorkspaceRoster({
           if (!menuRef.current) laterClose();
         }}
         onFocus={event => {
-          if (event.currentTarget === event.target) peekRow(event.currentTarget);
+          if (event.currentTarget !== event.target) return;
+          if (suppressFocusPeek.current) {
+            clearPointerFocusSuppression();
+            return;
+          }
+          if (isKeyboardFocusVisible(event.currentTarget)) peekRow(event.currentTarget);
         }}
         onBlur={() => {
-          if (!menuRef.current) clearPopovers();
+          if (!menuRef.current) clearPeek();
         }}
         onDragStart={(event) => {
           event.dataTransfer.setData(mime, entry.key);
@@ -574,7 +635,7 @@ export function WorkspaceRoster({
           anchor={peek}
           onHold={holdPeek}
           onRelease={laterClose}
-          onDismiss={() => setPeek(undefined)}
+          onDismiss={clearPeek}
         />
       ), document.body)}
       {notice && createPortal(<div className="roster-notice" role="status"><PeerIcon name="check" size={14} />{notice}</div>, document.body)}
