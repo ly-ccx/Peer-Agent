@@ -17,7 +17,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    desktop::{Backdrop, WindowAttributes},
+    desktop::WindowAttributes,
     element::View,
     geometry::{px, size},
     prelude::*,
@@ -266,7 +266,7 @@ impl ResourceWindowManager {
 pub fn resource_window_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(main_window_title_bar());
-    attrs.backdrop = Some(Backdrop::Sidebar);
+    attrs.backdrop = Some(crate::ui::surface_effects::backdrop(false));
     attrs.min_size = Some(Some(size(px(840.0), px(560.0))));
     attrs
 }
@@ -489,7 +489,7 @@ pub fn native_resource_window_surface(
         .min_h_0()
         .w_full()
         .flex_col()
-        .bg(move || theme.get().palette().chrome_canvas)
+        .bg(move || crate::ui::surface_effects::shell_color(theme.get()))
         .label(instance.title.clone())
         .child(top_bar)
         .child(

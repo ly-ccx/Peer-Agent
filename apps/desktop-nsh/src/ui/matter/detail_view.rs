@@ -17,10 +17,9 @@ use nsh_core::{
 use crate::{
     rpc::MatterDetailSnapshot,
     ui::{
-        airspace::{OVERLAY_FORCE_CLOSE_MODAL, OVERLAY_MATTER_MENU, OverlayAirspaceCoordinator},
+        airspace::{OVERLAY_FORCE_CLOSE_MODAL, OverlayAirspaceCoordinator},
         controls::{
-            floating_card, icon_button, neutral_badge, popover_card, primary_button,
-            secondary_button, status_dot,
+            floating_card, icon_button, neutral_badge, primary_button, secondary_button, status_dot,
         },
         i18n::{Locale, UiStrings},
         icons::{PeerIconName, peer_icon},
@@ -64,13 +63,10 @@ pub fn matter_detail_card(
 ) -> View {
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
-    let menu_open = signal(false);
+
     let force_dialog_open = signal(false);
     let force_reason_input = signal(String::new());
 
-    effect(move || {
-        airspace.set_open(OVERLAY_MATTER_MENU, menu_open.get());
-    });
     effect(move || {
         airspace.set_open(OVERLAY_FORCE_CLOSE_MODAL, force_dialog_open.get());
     });
@@ -103,6 +99,29 @@ pub fn matter_detail_card(
     let hover_bg = p.control_hover;
 
     // ── Zone 1 · Top Breadcrumb & Authoritative Status Header ──
+    let mid_export = detail.matter_id.clone();
+    let mid_handoff = detail.matter_id.clone();
+    let export_cb = Rc::clone(&callbacks.on_export_markdown);
+    let handoff_cb = Rc::clone(&callbacks.on_handoff_runtime);
+    let reopen_cb = Rc::clone(&callbacks.focus.on_reopen);
+    let is_terminal = detail.is_terminal();
+
+    use crate::ui::native_menu::Item;
+    let items = vec![
+        Item::new(strings.matter_export_md, move || {
+            export_cb(mid_export.clone())
+        }),
+        Item::new(strings.matter_handoff_runtime, move || {
+            handoff_cb(mid_handoff.clone())
+        }),
+        if is_terminal {
+            Item::new(strings.matter_reopen, move || reopen_cb())
+        } else {
+            Item::new(strings.matter_force_close, move || {
+                force_dialog_open.set(true)
+            })
+        },
+    ];
     let zone1_header = view()
         .relative()
         .h(px(CARD_HEADER_HEIGHT))
@@ -172,14 +191,13 @@ pub fn matter_detail_card(
                     || false,
                     move || open_win_cb(mid_win.clone()),
                 ))
-                .child(icon_button(
+                .child(crate::ui::native_menu::overflow(
                     theme,
-                    PeerIconName::Ellipsis,
-                    14.0,
-                    26.0,
+                    airspace,
+                    detail.matter_id.clone(),
                     strings.matter_more_actions,
-                    move || menu_open.get(),
-                    move || menu_open.update(|v| *v = !*v),
+                    26.,
+                    items,
                 ))
                 .child(icon_button(
                     theme,
@@ -192,143 +210,6 @@ pub fn matter_detail_card(
                 )),
         );
 
-    // Borderless `···` action menu (zero borders on menu surface or items).
-    let mid_export = detail.matter_id.clone();
-    let mid_handoff = detail.matter_id.clone();
-    let export_cb = Rc::clone(&callbacks.on_export_markdown);
-    let handoff_cb = Rc::clone(&callbacks.on_handoff_runtime);
-    let reopen_cb = Rc::clone(&callbacks.focus.on_reopen);
-    let is_terminal = detail.is_terminal();
-
-    let overflow_menu = when(
-        move || menu_open.get(),
-        move || {
-            let pal = theme.get().palette();
-            let item_hover = pal.menu_item_hover;
-            let ex_cb = Rc::clone(&export_cb);
-            let ho_cb = Rc::clone(&handoff_cb);
-            let ro_cb = Rc::clone(&reopen_cb);
-            let m_ex = mid_export.clone();
-            let m_ho = mid_handoff.clone();
-
-            let mut menu = popover_card(theme)
-                .w(px(196.0))
-                .p(px(5.0))
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_press(move || {
-                            menu_open.set(false);
-                            ex_cb(m_ex.clone());
-                        })
-                        .label(strings.matter_export_md)
-                        .child(peer_icon(PeerIconName::FileText, 13.0, pal.graphite_soft))
-                        .child(
-                            text(strings.matter_export_md)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_base),
-                        ),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_press(move || {
-                            menu_open.set(false);
-                            ho_cb(m_ho.clone());
-                        })
-                        .label(strings.matter_handoff_runtime)
-                        .child(peer_icon(PeerIconName::Shuffle, 13.0, pal.graphite_soft))
-                        .child(
-                            text(strings.matter_handoff_runtime)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_base),
-                        ),
-                );
-
-            if is_terminal {
-                menu = menu.child(
-                    view()
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_press(move || {
-                            menu_open.set(false);
-                            ro_cb();
-                        })
-                        .label(strings.matter_reopen)
-                        .child(peer_icon(
-                            PeerIconName::RestoreHistory,
-                            13.0,
-                            pal.graphite_soft,
-                        ))
-                        .child(
-                            text(strings.matter_reopen)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_base),
-                        ),
-                );
-            } else {
-                menu = menu.child(
-                    view()
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_press(move || {
-                            menu_open.set(false);
-                            force_dialog_open.set(true);
-                        })
-                        .label(strings.matter_force_close)
-                        .child(peer_icon(PeerIconName::ShieldAlert, 13.0, pal.state_danger))
-                        .child(
-                            text(strings.matter_force_close)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.state_danger),
-                        ),
-                );
-            }
-
-            view()
-                .w_full()
-                .px(px(12.0))
-                .pt(px(6.0))
-                .items_end()
-                .flex_shrink_0()
-                .child(menu)
-                .into_element()
-        },
-    );
-
-    // Two-step confirmation sheet triggered from `···` Force Close (preserves closing blockers).
     let blockers_for_modal = detail.closing_blockers.clone();
     let force_cb_modal = Rc::clone(&callbacks.focus.on_request_force_close);
     let force_modal = when(
@@ -466,7 +347,6 @@ pub fn matter_detail_card(
         .flex_shrink_0()
         .flex_col()
         .child(zone1_header)
-        .child(overflow_menu)
         .child(
             scroll().flex_1().child(
                 view()

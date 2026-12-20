@@ -416,11 +416,25 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
     app.wait_for("合回工作树")
         .expect("transitioned to merge-ready delivery card after resolving conflicts");
 
-    // 2. Open borderless `···` menu -> trigger two-step confirmed Force Close.
-    app.press("更多操作").expect("open matter overflow menu");
-    app.wait_for("强制结案…")
-        .expect("force close action visible in menu");
-    app.press("强制结案…")
+    // Desktop menus live outside the NSH view tree. Check the actual command
+    // model, dismiss it, then reopen and select the native action.
+    for dismiss in [true, false] {
+        app.press("更多操作").expect("open matter overflow menu");
+        for _ in 0..100 {
+            if app.menu().is_some() {
+                break;
+            }
+            app.wait(std::time::Duration::from_millis(16)).unwrap();
+        }
+        let items = app.menu().expect("native matter menu");
+        assert!(items.iter().any(|i| i.label == "强制结案…" && !i.disabled));
+        if dismiss {
+            app.close_menu().expect("dismiss without choosing");
+            app.settle();
+            assert!(!app.shows("确认强制结案任务书"));
+        }
+    }
+    app.choose_menu_item("强制结案…")
         .expect("open force close confirmation modal");
     app.wait_for("确认强制结案任务书")
         .expect("two-step confirmation modal opens with blockers");

@@ -460,7 +460,6 @@ pub fn settings_center_view(
         .w_full()
         .h_full()
         .flex_row()
-        .bg(move || theme.get().palette().chrome_canvas)
         .child(settings_nav_sidebar(
             theme,
             zh_init,

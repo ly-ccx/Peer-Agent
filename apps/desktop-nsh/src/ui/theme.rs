@@ -115,6 +115,7 @@ pub enum StatusTone {
 /// neutral focus rings (zero blue focus rings, zero blue CTA fills).
 #[derive(Debug, Clone, Copy)]
 pub struct FrostPalette {
+    pub chrome_ink: Hsla,
     // ── Chrome layer ──
     pub chrome_canvas: Hsla,
     pub chrome_sunken: Hsla,
@@ -321,6 +322,7 @@ pub const OBSIDIAN_DIFF_ADD_FG_HEX: u32 = 0xA7D8BC;
 pub const OBSIDIAN_DIFF_DEL_BG_HEX: u32 = 0x2B1D21;
 pub const OBSIDIAN_DIFF_DEL_FG_HEX: u32 = 0xE6B0BE;
 
+pub const CURVE: nsh_core::element::BorderCurve = nsh_core::element::BorderCurve::Continuous;
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
@@ -332,12 +334,13 @@ fn ca(hex: u32) -> Hsla {
 impl FrostPalette {
     pub fn paper() -> Self {
         Self {
+            chrome_ink: c(0x303136),
             chrome_canvas: c(PAPER_CHROME_CANVAS_HEX),
             chrome_sunken: c(0xE4E4E8),
             chrome_hover: c(0xE6E6EA),
             chrome_active: c(0xDCDCE1),
-            chrome_glass_hover: ca(0x0000000C),
-            chrome_glass_row_active: ca(0xFFFFFFD1),
+            chrome_glass_hover: c(0xE6E6EA).opacity(0.92),
+            chrome_glass_row_active: c(0xFFFFFF).opacity(0.96),
             chrome_glass_row_border: ca(0x00000013),
 
             paper_base: c(PAPER_PAPER_BASE_HEX),
@@ -415,12 +418,13 @@ impl FrostPalette {
 
     pub fn obsidian() -> Self {
         Self {
+            chrome_ink: c(0xE6E8EC),
             chrome_canvas: c(OBSIDIAN_CHROME_CANVAS_HEX),
             chrome_sunken: c(0x101012),
             chrome_hover: ca(0xFFFFFF0F),
             chrome_active: ca(0xFFFFFF1C),
-            chrome_glass_hover: ca(0xFFFFFF0F),
-            chrome_glass_row_active: ca(0xFFFFFF17),
+            chrome_glass_hover: c(0x212125).opacity(0.92),
+            chrome_glass_row_active: c(0x28282D).opacity(0.96),
             chrome_glass_row_border: ca(0xFFFFFF17),
 
             paper_base: c(OBSIDIAN_PAPER_BASE_HEX),

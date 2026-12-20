@@ -190,7 +190,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
             ..ShellProps::default()
         })
     }
-    for os in [Os::Windows, Os::Linux] {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
         let r = nsh_testing::windowed_root::<RuntimesCrossOsRoot>();
         let mut cross_app = nsh_testing::Headless::start(desktop_config(r, os))
             .unwrap_or_else(|e| panic!("start Headless on {os:?}: {e}"));
@@ -202,6 +202,20 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
             cross_app.shows("释放空闲进程"),
             "pool release visible on {os:?}"
         );
+        cross_app.press("更多操作").expect("open runtime menu");
+        for _ in 0..100 {
+            if cross_app.menu().is_some() {
+                break;
+            }
+            cross_app
+                .wait(std::time::Duration::from_millis(16))
+                .unwrap();
+        }
+        let menu = cross_app.menu().expect("native runtime actions");
+        for label in ["重新探测引擎", "释放空闲进程"] {
+            assert!(menu.iter().any(|i| i.label == label && !i.disabled));
+        }
+        cross_app.close_menu().expect("cancel runtime menu");
     }
 }
 

@@ -31,6 +31,7 @@ use crate::ui::{
 pub fn floating_card(theme: Signal<FrostTheme>) -> View {
     view()
         .rounded(px(RADIUS_PANEL))
+        .border_curve(crate::ui::theme::CURVE)
         .bg(move || theme.get().palette().paper_sheet)
         .border_1()
         .border_color(move || theme.get().palette().hairline)
@@ -43,6 +44,7 @@ pub fn floating_card(theme: Signal<FrostTheme>) -> View {
 pub fn popover_card(theme: Signal<FrostTheme>) -> View {
     view()
         .rounded(px(RADIUS_POPOVER))
+        .border_curve(crate::ui::theme::CURVE)
         .bg(move || theme.get().palette().paper_raised)
         .overflow_hidden()
         .style_with(move |s| s.shadow(popover_shadow(theme.get())))
@@ -53,6 +55,7 @@ pub fn popover_card(theme: Signal<FrostTheme>) -> View {
 pub fn raised_section_card(theme: Signal<FrostTheme>) -> View {
     view()
         .rounded(px(RADIUS_SHEET))
+        .border_curve(crate::ui::theme::CURVE)
         .bg(move || theme.get().palette().paper_raised)
         .border_1()
         .border_color(move || theme.get().palette().hairline)
@@ -478,6 +481,7 @@ pub fn frost_checkbox(
                     .w(px(16.0))
                     .h(px(16.0))
                     .rounded(px(RADIUS_DETAIL))
+                    .border_curve(crate::ui::theme::CURVE)
                     .bg(p.keycap_bg)
                     .items_center()
                     .justify_center()
@@ -487,6 +491,7 @@ pub fn frost_checkbox(
                     .w(px(16.0))
                     .h(px(16.0))
                     .rounded(px(RADIUS_DETAIL))
+                    .border_curve(crate::ui::theme::CURVE)
                     .bg(p.paper_raised)
                     .border_1()
                     .border_color(p.hairline_strong)

@@ -12,7 +12,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    desktop::{Backdrop, WindowAttributes, WindowKind, WindowPosition, Workspaces},
+    desktop::{WindowAttributes, WindowKind, WindowPosition, Workspaces},
     element::{View, desktop::window, text, view},
     geometry::{Bounds, Points, Size, point, px},
     prelude::*,
@@ -61,7 +61,7 @@ pub fn fda_guide_popup_attributes() -> WindowAttributes {
     attrs.close_on_blur = Some(false);
     attrs.taskbar = Some(false);
     attrs.workspaces = Some(Workspaces::All);
-    attrs.backdrop = Some(Backdrop::Popover);
+    attrs.backdrop = Some(crate::ui::surface_effects::backdrop(true));
     attrs.resizable = Some(false);
     attrs
 }
@@ -427,7 +427,16 @@ pub fn fda_drag_guide_card(
         } else {
             RADIUS_PANEL
         }))
-        .bg(p.paper_raised)
+        .border_curve(crate::ui::theme::CURVE)
+        .bg(
+            if compact_popup
+                && crate::ui::surface_effects::backdrop(true) != nsh_core::desktop::Backdrop::None
+            {
+                p.paper_raised.opacity(0.96)
+            } else {
+                p.paper_raised
+            },
+        )
         .border_1()
         .border_color(p.hairline)
         .child(header)
@@ -475,7 +484,7 @@ pub fn fda_guide_popup_window(
                     px(FDA_GUIDE_POPUP_HEIGHT),
                 ))
                 .default_position(WindowPosition::Center)
-                .attributes(fda_guide_popup_attributes())
+                .attributes(fda_guide_popup_attributes)
                 .open(move || open.get())
                 .on_open_change(move |ev| {
                     if !ev.open {

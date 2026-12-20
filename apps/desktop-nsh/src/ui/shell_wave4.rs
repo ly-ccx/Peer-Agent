@@ -274,6 +274,8 @@ pub fn build_settings_center_callbacks(
 /// Signal bundle for all Wave 4 overlays mounted over the main desktop shell.
 #[derive(Clone, Copy)]
 pub struct Wave4OverlaySignals {
+    pub drawer_motion: super::surface_motion::Presence,
+    pub search_motion: super::surface_motion::Presence,
     pub view_mode: Signal<ShellViewMode>,
     pub settings_section: Signal<SettingsSection>,
     pub settings_locate_git: Signal<bool>,
@@ -301,8 +303,9 @@ pub fn wave4_overlays_layer(
     bridge: Arc<RuntimeBridge>,
 ) -> View {
     let b_drawer = bridge.clone();
+    let drawer_motion = signals.drawer_motion;
     let bot_drawer_layer = when(
-        move || signals.bot_drawer_open.get(),
+        move || drawer_motion.mounted.get(),
         move || {
             let snap = snapshot.get();
             let loc = Locale::from_code(&snap.locale);
@@ -352,6 +355,7 @@ pub fn wave4_overlays_layer(
             let ws_newc = ws_id.clone();
 
             bot_settings_drawer_overlay(
+                drawer_motion,
                 theme,
                 loc,
                 bot,
@@ -468,11 +472,13 @@ pub fn wave4_overlays_layer(
     );
 
     let b_search = bridge.clone();
+    let search_motion = signals.search_motion;
     let search_layer = when(
-        move || signals.search_modal_open.get(),
+        move || search_motion.mounted.get(),
         move || {
             let b_jump = b_search.clone();
             global_search_modal_overlay(
+                search_motion,
                 theme,
                 snapshot,
                 Rc::new(move |action: SearchJumpAction| match action {

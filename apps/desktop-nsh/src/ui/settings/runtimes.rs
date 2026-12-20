@@ -21,11 +21,11 @@ use nsh_core::{
 use crate::{
     rpc::{RuntimeDirectoryEntry, RuntimeDirectoryState},
     ui::{
-        airspace::{OVERLAY_OVERFLOW_MENU, OverlayAirspaceCoordinator},
+        airspace::OverlayAirspaceCoordinator,
         controls::{
-            OverflowMenuAction, neutral_badge, overflow_ellipsis_menu, primary_button,
-            raised_section_card, recessed_input, secondary_button, segmented_control, settings_row,
-            settings_section_card, stat_summary_cell, status_dot,
+            OverflowMenuAction, neutral_badge, primary_button, raised_section_card, recessed_input,
+            secondary_button, segmented_control, settings_row, settings_section_card,
+            stat_summary_cell, status_dot,
         },
         icons::{PeerIconName, executor_brand_icon, peer_icon},
         theme::{
@@ -66,7 +66,6 @@ pub fn runtimes_settings_view(
     let wizard_open = signal(false);
     let custom_name = signal(String::new());
     let custom_cmd = signal(String::new());
-    let overflow_open = signal(false);
 
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
@@ -120,8 +119,6 @@ pub fn runtimes_settings_view(
                 .when(is_sel, |v| v.border_1().border_color(pal.hairline))
                 .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                 .on_press(move || {
-                    overflow_open.set(false);
-                    airspace.set_open(OVERLAY_OVERFLOW_MENU, false);
                     selected_id.set(press_id.clone());
                 })
                 .label(entry_name.clone())
@@ -400,7 +397,6 @@ pub fn runtimes_settings_view(
                 entry,
                 provider_model_count,
                 detail_tab,
-                overflow_open,
                 airspace,
                 detail_cbs.clone(),
                 wizard_block,
@@ -426,7 +422,7 @@ fn render_runtime_detail(
     entry: &RuntimeDirectoryEntry,
     provider_model_count: usize,
     detail_tab: Signal<usize>,
-    overflow_open: Signal<bool>,
+
     airspace: OverlayAirspaceCoordinator,
     cbs: RuntimesCallbacks,
     wizard_block: View,
@@ -596,14 +592,13 @@ fn render_runtime_detail(
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .child(primary_action_btn)
-                .child(overflow_ellipsis_menu(
+                .child(crate::ui::native_menu::overflow(
                     theme,
-                    overflow_open,
+                    airspace,
+                    entry.instance_id.clone(),
                     if zh { "更多操作" } else { "More actions" },
-                    overflow_items,
-                    Rc::new(move |is_open| {
-                        airspace.set_open(OVERLAY_OVERFLOW_MENU, is_open);
-                    }),
+                    32.,
+                    overflow_items.into_iter().map(Into::into).collect(),
                 )),
         );
 

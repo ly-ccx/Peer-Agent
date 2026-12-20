@@ -1,0 +1,257 @@
+//! A menu lives under its trigger's NSH owner. A dismissal never selects an action.
+#![forbid(unsafe_code)]
+use super::{
+    airspace::{OVERLAY_CONTEXT_MENU, OverlayAirspaceCoordinator},
+    controls::{OverflowMenuAction, icon_button},
+    icons::PeerIconName,
+    theme::FrostTheme,
+};
+use nsh_core::{
+    element::{
+        ElementRef, View,
+        desktop::{MenuItem, popup_menu, popup_menu_at},
+        element_ref, next_frame, spawn,
+    },
+    geometry::{Point, Points},
+    prelude::*,
+};
+use std::rc::Rc;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Session {
+    generation: u64,
+    target: Option<String>,
+    selected: bool,
+}
+
+struct Lease {
+    airspace: OverlayAirspaceCoordinator,
+    key: Session,
+    close: Option<Box<dyn FnOnce()>>,
+}
+impl Lease {
+    fn acquire(
+        airspace: OverlayAirspaceCoordinator,
+        id: String,
+        close: impl FnOnce() + 'static,
+    ) -> Option<Self> {
+        let previous = airspace.native.get_untracked();
+        if previous.target.is_some() {
+            return None;
+        }
+        let key = Session {
+            generation: previous.generation.wrapping_add(1),
+            target: Some(id),
+            selected: false,
+        };
+        airspace.native.set(key.clone());
+        airspace.set_open(OVERLAY_CONTEXT_MENU, true);
+        Some(Self {
+            airspace,
+            key,
+            close: Some(Box::new(close)),
+        })
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Engine shutdown can drop the future after the reactive graph is gone.
+        if nsh_core::element::engine_id().is_none() {
+            return;
+        }
+        let Some(mut state) = self.airspace.native.try_get() else {
+            return;
+        };
+        if state.generation == self.key.generation && state.target == self.key.target {
+            state.target = None;
+            self.airspace.native.set(state);
+            self.airspace.set_open(OVERLAY_CONTEXT_MENU, false);
+            if let Some(close) = self.close.take() {
+                close()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Anchor {
+    Point(Point<Points>),
+    Button(ElementRef),
+}
+pub(super) struct Item {
+    pub label: String,
+    pub disabled: bool,
+    pub action: Rc<dyn Fn()>,
+}
+impl Item {
+    pub fn new(label: impl Into<String>, action: impl Fn() + 'static) -> Self {
+        Self {
+            label: label.into(),
+            disabled: false,
+            action: Rc::new(action),
+        }
+    }
+}
+
+fn claim(airspace: OverlayAirspaceCoordinator, key: &Session) -> bool {
+    if airspace.native.try_get().as_ref() != Some(key) {
+        return false;
+    }
+    airspace.native.update(|s| s.selected = true);
+    true
+}
+
+pub(super) fn show(
+    airspace: OverlayAirspaceCoordinator,
+    id: String,
+    at: Anchor,
+    entries: Vec<Option<Item>>,
+    close: impl FnOnce() + 'static,
+) -> bool {
+    let Some(lease) = Lease::acquire(airspace, id, close) else {
+        return false;
+    };
+    let trigger = match at {
+        Anchor::Button(b) => Some((b, b.node())),
+        Anchor::Point(_) => None,
+    };
+    let items = entries
+        .into_iter()
+        .map(|entry| {
+            let Some(item) = entry else {
+                return MenuItem::separator();
+            };
+            let key = lease.key.clone();
+            MenuItem::new(item.label)
+                .disabled(item.disabled)
+                .on_select(move || {
+                    if !item.disabled
+                        && trigger
+                            .is_none_or(|(button, node)| node.is_some() && button.node() == node)
+                        && claim(airspace, &key)
+                    {
+                        (item.action)()
+                    }
+                })
+        })
+        .collect();
+    spawn(async move {
+        // Commit WebView suspension before entering the native tracking loop.
+        next_frame().await;
+        if airspace.native.try_get().as_ref() != Some(&lease.key) {
+            return;
+        }
+        if !trigger.is_none_or(|(button, node)| node.is_some() && button.node() == node) {
+            return;
+        }
+        let point = match at {
+            Anchor::Point(pt) => Some(pt),
+            Anchor::Button(button) => button.measure().await.map(|m| Point {
+                x: m.page.x,
+                y: m.page.y + m.frame.size.height,
+            }),
+        };
+        if trigger.is_some_and(|(button, node)| button.node() != node) {
+            return;
+        }
+        match point {
+            Some(pt) => popup_menu_at(items, pt).await,
+            None => popup_menu(items).await,
+        }
+        drop(lease);
+    });
+    true
+}
+
+pub(super) fn overflow(
+    theme: Signal<FrostTheme>,
+    airspace: OverlayAirspaceCoordinator,
+    id: String,
+    label: &str,
+    size: f32,
+    entries: Vec<Item>,
+) -> View {
+    let button = element_ref();
+    let open = signal(false);
+    icon_button(
+        theme,
+        PeerIconName::Ellipsis,
+        14.,
+        size,
+        label.to_owned(),
+        move || open.get(),
+        move || {
+            if open.get_untracked() {
+                return;
+            }
+            let items = entries
+                .iter()
+                .map(|item| {
+                    Some(Item {
+                        label: item.label.clone(),
+                        disabled: item.disabled,
+                        action: item.action.clone(),
+                    })
+                })
+                .collect();
+            if show(
+                airspace,
+                id.clone(),
+                Anchor::Button(button),
+                items,
+                move || {
+                    open.try_set(false);
+                },
+            ) {
+                open.set(true)
+            }
+        },
+    )
+    .element_ref(&button)
+}
+
+impl From<OverflowMenuAction> for Item {
+    fn from(a: OverflowMenuAction) -> Self {
+        Self {
+            label: a.label,
+            disabled: false,
+            action: a.on_select,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::airspace::OVERLAY_SEARCH_MODAL;
+    use super::*;
+    #[test]
+    fn dismiss_reopen_stale_selection_and_single_dispatch() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let airspace = OverlayAirspaceCoordinator::new();
+            airspace.set_open(OVERLAY_SEARCH_MODAL, true);
+            let closed = signal(0);
+            let first = Lease::acquire(airspace, "bot".into(), move || closed.set(1)).unwrap();
+            let old = first.key.clone();
+            assert_eq!(airspace.depth(), 2);
+            assert!(Lease::acquire(airspace, "other".into(), || {}).is_none());
+            drop(first);
+            assert_eq!(closed.get_untracked(), 1);
+            assert_eq!(airspace.depth(), 1);
+            assert!(!claim(airspace, &old));
+            let second = Lease::acquire(airspace, "bot".into(), || {}).unwrap();
+            assert!(!claim(airspace, &old));
+            assert!(claim(airspace, &second.key));
+            assert!(!claim(airspace, &second.key));
+            drop(second);
+            assert!(airspace.is_slot_open(OVERLAY_SEARCH_MODAL));
+            airspace.set_open(OVERLAY_SEARCH_MODAL, false);
+            assert!(!airspace.is_active());
+            view().child(text("native-menu-ok"))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut app =
+            nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).expect("start");
+        app.wait_for("native-menu-ok").expect("lease harness");
+    }
+}

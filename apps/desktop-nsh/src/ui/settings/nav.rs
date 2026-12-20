@@ -138,7 +138,7 @@ pub fn settings_nav_sidebar(
     on_select: Rc<dyn Fn(SettingsSection)>,
     on_back: Rc<dyn Fn()>,
 ) -> View {
-    let p = theme.get().palette();
+    let p = crate::ui::surface_effects::sidebar(theme.get());
     let hover_bg = p.chrome_glass_hover;
     let ring = p.focus_ring;
     let back_cb = Rc::clone(&on_back);
@@ -148,7 +148,6 @@ pub fn settings_nav_sidebar(
         .flex_shrink_0()
         .flex_col()
         .h_full()
-        .bg(move || theme.get().palette().chrome_canvas)
         // macOS traffic-light clearance drag strip
         .child(
             view()
@@ -228,7 +227,7 @@ pub fn settings_nav_sidebar(
                 .px(px(10.0))
                 .pb(px(16.0))
                 .child(dynamic(move || {
-                    let pal = theme.get().palette();
+                    let pal = crate::ui::surface_effects::sidebar(theme.get());
                     let q = search_query.get();
                     let current = active_section.get();
                     let groups = filter_settings_groups(zh, &q);
