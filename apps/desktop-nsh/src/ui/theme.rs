@@ -160,6 +160,17 @@ pub struct FrostPalette {
     pub state_info: Hsla,
     pub state_info_soft: Hsla,
 
+    // ── Semantic Diff tones (restrained Frost v2 Paper/Obsidian, WCAG AA >= 4.5:1) ──
+    pub diff_add_bg: Hsla,
+    pub diff_add_gutter: Hsla,
+    pub diff_add_fg: Hsla,
+    pub diff_del_bg: Hsla,
+    pub diff_del_gutter: Hsla,
+    pub diff_del_fg: Hsla,
+    pub diff_hunk_bg: Hsla,
+    pub diff_hunk_fg: Hsla,
+    pub diff_select_bg: Hsla,
+
     // ── Attention pill, neutral badges, avatar badges, boolean controls ──
     pub attention_bg: Hsla,
     pub attention_fg: Hsla,
@@ -242,6 +253,10 @@ pub const PAPER_KEYCAP_BG_HEX: u32 = 0x1A1B1E;
 pub const PAPER_KEYCAP_FG_HEX: u32 = 0xFAFAFB;
 pub const PAPER_GRAPHITE_BASE_HEX: u32 = 0x1A1B1E;
 pub const PAPER_GRAPHITE_SOFT_HEX: u32 = 0x585B64;
+pub const PAPER_DIFF_ADD_BG_HEX: u32 = 0xEBF5EE;
+pub const PAPER_DIFF_ADD_FG_HEX: u32 = 0x1E5641;
+pub const PAPER_DIFF_DEL_BG_HEX: u32 = 0xFAEEF0;
+pub const PAPER_DIFF_DEL_FG_HEX: u32 = 0x7A283A;
 
 pub const OBSIDIAN_CHROME_CANVAS_HEX: u32 = 0x151518;
 pub const OBSIDIAN_PAPER_BASE_HEX: u32 = 0x19191C;
@@ -250,6 +265,10 @@ pub const OBSIDIAN_KEYCAP_BG_HEX: u32 = 0xE6E8EC;
 pub const OBSIDIAN_KEYCAP_FG_HEX: u32 = 0x121316;
 pub const OBSIDIAN_GRAPHITE_BASE_HEX: u32 = 0xF2F3F5;
 pub const OBSIDIAN_GRAPHITE_SOFT_HEX: u32 = 0xA1A5AE;
+pub const OBSIDIAN_DIFF_ADD_BG_HEX: u32 = 0x1B2822;
+pub const OBSIDIAN_DIFF_ADD_FG_HEX: u32 = 0xA7D8BC;
+pub const OBSIDIAN_DIFF_DEL_BG_HEX: u32 = 0x2B1D21;
+pub const OBSIDIAN_DIFF_DEL_FG_HEX: u32 = 0xE6B0BE;
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -308,6 +327,16 @@ impl FrostPalette {
             state_danger_soft: ca(0x7A3E501A),
             state_info: c(0x3B7FAB),
             state_info_soft: ca(0x3B7FAB1A),
+
+            diff_add_bg: c(PAPER_DIFF_ADD_BG_HEX),
+            diff_add_gutter: c(0xDCF0E3),
+            diff_add_fg: c(PAPER_DIFF_ADD_FG_HEX),
+            diff_del_bg: c(PAPER_DIFF_DEL_BG_HEX),
+            diff_del_gutter: c(0xF3DCE0),
+            diff_del_fg: c(PAPER_DIFF_DEL_FG_HEX),
+            diff_hunk_bg: c(0xF1F2F6),
+            diff_hunk_fg: c(0x4E525C),
+            diff_select_bg: c(0xE4E5EC),
 
             attention_bg: ca(0x8D650C24),
             attention_fg: c(0x8D650C),
@@ -371,6 +400,16 @@ impl FrostPalette {
             state_danger_soft: ca(0xD493A724),
             state_info: c(0x5D9CBF),
             state_info_soft: ca(0x5D9CBF24),
+
+            diff_add_bg: c(OBSIDIAN_DIFF_ADD_BG_HEX),
+            diff_add_gutter: c(0x20312A),
+            diff_add_fg: c(OBSIDIAN_DIFF_ADD_FG_HEX),
+            diff_del_bg: c(OBSIDIAN_DIFF_DEL_BG_HEX),
+            diff_del_gutter: c(0x352328),
+            diff_del_fg: c(OBSIDIAN_DIFF_DEL_FG_HEX),
+            diff_hunk_bg: c(0x212125),
+            diff_hunk_fg: c(0xA1A5AE),
+            diff_select_bg: c(0x2B2B31),
 
             attention_bg: ca(0xE4BE6829),
             attention_fg: c(0xE4BE68),
@@ -578,5 +617,39 @@ mod tests {
         assert_eq!(TRAFFIC_LIGHTS_CLEARANCE, 84.0);
         assert_eq!(SIDEBAR_WIDTH, 264.0);
         assert_eq!(WORK_PANEL_WIDTH, 352.0);
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        fn lin(ch: u32) -> f64 {
+            let v = (ch as f64) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let r = (hex >> 16) & 0xFF;
+        let g = (hex >> 8) & 0xFF;
+        let b = hex & 0xFF;
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn frost_v2_diff_colors_meet_wcag_aa_and_stay_restrained() {
+        assert!(contrast_ratio(PAPER_DIFF_ADD_FG_HEX, PAPER_DIFF_ADD_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(PAPER_DIFF_DEL_FG_HEX, PAPER_DIFF_DEL_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(OBSIDIAN_DIFF_ADD_FG_HEX, OBSIDIAN_DIFF_ADD_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(OBSIDIAN_DIFF_DEL_FG_HEX, OBSIDIAN_DIFF_DEL_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(PAPER_GRAPHITE_BASE_HEX, PAPER_DIFF_ADD_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(PAPER_GRAPHITE_BASE_HEX, PAPER_DIFF_DEL_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(OBSIDIAN_GRAPHITE_BASE_HEX, OBSIDIAN_DIFF_ADD_BG_HEX) >= 4.5);
+        assert!(contrast_ratio(OBSIDIAN_GRAPHITE_BASE_HEX, OBSIDIAN_DIFF_DEL_BG_HEX) >= 4.5);
     }
 }

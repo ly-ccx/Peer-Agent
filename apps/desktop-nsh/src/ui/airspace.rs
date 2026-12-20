@@ -21,6 +21,10 @@ pub const OVERLAY_GROUP_EDITOR: &str = "group_editor";
 pub const OVERLAY_CONTEXT_MENU: &str = "context_menu";
 pub const OVERLAY_ROSTER_PEEK: &str = "roster_peek";
 pub const OVERLAY_DETAILS_POPOVER: &str = "details_popover";
+pub const OVERLAY_MATTER_MENU: &str = "matter_menu";
+pub const OVERLAY_OPEN_TARGET_MENU: &str = "open_target_menu";
+pub const OVERLAY_FORCE_CLOSE_MODAL: &str = "force_close_modal";
+pub const OVERLAY_EXTERNAL_GATE: &str = "external_gate";
 
 /// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
 #[derive(Clone, Copy)]
