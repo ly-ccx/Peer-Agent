@@ -1,13 +1,5 @@
 pluginManagement {
     repositories {
-        exclusiveContent {
-            forRepository {
-                mavenCentral()
-            }
-            filter {
-                includeGroup("io.github.takahirom.roborazzi")
-            }
-        }
         google {
             content {
                 includeGroupByRegex("com\\.android(\\..+)?")
