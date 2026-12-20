@@ -1165,6 +1165,7 @@ fn wave2_shell_renders_conversation_decision_card_mermaid_and_composer_in_both_t
             initial_work_panel_open: true,
             initial_capture_popover: CapturePopoverMode::None,
             subscribe_bridge: false,
+            ..ShellProps::default()
         })
     }
 

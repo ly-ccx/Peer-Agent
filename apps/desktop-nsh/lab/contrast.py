@@ -310,6 +310,67 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
             "passed": True,
         }
 
+    if kind == "workbench":
+        # Standalone NativeResourceWindow / Workbench DiffView audit
+        chrome_hist = region_histogram(rgb, width, height, (20, 8, 2540, 92), step=2)
+        card_hist = region_histogram(rgb, width, height, (24, 110, 2536, 1690), step=2)
+        diff_hist = region_histogram(rgb, width, height, (540, 220, 2500, 1520), step=1)
+
+        if not is_dark:
+            chrome_surf = audit_surface(chrome_hist, "#EFEFF1", 2000, tolerance=12)
+            card_surf = audit_surface(card_hist, "#FAFAFB", 15000, tolerance=10)
+            diff_add_surf = audit_surface(diff_hist, "#EBF5EE", 400, tolerance=8)
+            diff_del_surf = audit_surface(diff_hist, "#FAEEF0", 400, tolerance=8)
+            bgs = [hex_to_rgb(card_surf["sampled"])]
+            primary_ink = audit_ink_contrast(diff_hist, "#1A1B1E", bgs, min_pixels=40, tolerance=18)
+            secondary_ink = audit_ink_contrast(diff_hist, "#585B64", bgs, min_pixels=30, tolerance=14)
+            diff_add_ink = audit_ink_contrast(
+                diff_hist, "#1E5641", [hex_to_rgb(diff_add_surf["sampled"])], min_pixels=20, tolerance=22
+            )
+            diff_del_ink = audit_ink_contrast(
+                diff_hist, "#7A283A", [hex_to_rgb(diff_del_surf["sampled"])], min_pixels=20, tolerance=22
+            )
+        else:
+            chrome_surf = audit_surface(
+                chrome_hist, "#151518", 2000, tolerance=12, max_spread=max_spread
+            )
+            card_surf = audit_surface(
+                card_hist, "#19191C", 15000, tolerance=12, max_spread=max_spread
+            )
+            diff_add_surf = audit_surface(diff_hist, "#1B2822", 400, tolerance=8)
+            diff_del_surf = audit_surface(diff_hist, "#2B1D21", 400, tolerance=8)
+            bgs = [hex_to_rgb(card_surf["sampled"])]
+            primary_ink = audit_ink_contrast(diff_hist, "#F2F3F5", bgs, min_pixels=40, tolerance=20)
+            secondary_ink = audit_ink_contrast(diff_hist, "#A1A5AE", bgs, min_pixels=30, tolerance=16)
+            diff_add_ink = audit_ink_contrast(
+                diff_hist, "#A7D8BC", [hex_to_rgb(diff_add_surf["sampled"])], min_pixels=20, tolerance=22
+            )
+            diff_del_ink = audit_ink_contrast(
+                diff_hist, "#E6B0BE", [hex_to_rgb(diff_del_surf["sampled"])], min_pixels=20, tolerance=22
+            )
+
+        return {
+            "file": path.name,
+            "width": width,
+            "height": height,
+            "sha256": sha256,
+            "theme": theme,
+            "kind": kind,
+            "surfaces": {
+                "chromeBar": chrome_surf,
+                "cardPaper": card_surf,
+                "diffAddRow": diff_add_surf,
+                "diffDelRow": diff_del_surf,
+            },
+            "contrast": {
+                "primaryText": primary_ink,
+                "secondaryText": secondary_ink,
+                "diffAddText": diff_add_ink,
+                "diffDelText": diff_del_ink,
+            },
+            "passed": True,
+        }
+
     # Showcase specimen page
     full_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=2)
     fine_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=1)
@@ -423,6 +484,12 @@ def main() -> int:
         parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
+    wave3_expected = [
+        ("wave3-matter-detail-paper-2x.png", "shell", "paper"),
+        ("wave3-matter-detail-obsidian-2x.png", "shell", "obsidian"),
+        ("wave3-workbench-diff-paper-2x.png", "workbench", "paper"),
+        ("wave3-workbench-diff-obsidian-2x.png", "workbench", "obsidian"),
+    ]
     wave2_expected = [
         ("wave2-conversation-paper-2x.png", "shell", "paper"),
         ("wave2-conversation-obsidian-2x.png", "shell", "obsidian"),
@@ -435,9 +502,15 @@ def main() -> int:
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_wave3 = any((shots_dir / name).is_file() for name, _, _ in wave3_expected)
     has_wave2 = any((shots_dir / name).is_file() for name, _, _ in wave2_expected)
     has_wave1 = any((shots_dir / name).is_file() for name, _, _ in wave1_expected)
-    expected = wave2_expected if (has_wave2 and not has_wave1) else wave1_expected
+    if has_wave3 and not has_wave1:
+        expected = wave3_expected
+    elif has_wave2 and not has_wave1:
+        expected = wave2_expected
+    else:
+        expected = wave1_expected
 
     results = {}
     failures = []

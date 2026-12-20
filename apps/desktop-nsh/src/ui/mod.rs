@@ -11,7 +11,9 @@ pub mod conversation;
 pub mod group;
 pub mod i18n;
 pub mod icons;
+pub mod matter;
 pub mod mermaid;
+pub mod resource_window;
 pub mod roster;
 pub mod roster_menu;
 pub mod roster_peek;
@@ -20,13 +22,30 @@ pub mod showcase;
 pub mod sidebar_tools;
 pub mod theme;
 pub mod work_panel;
+pub mod workbench;
+
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
-    state::RuntimeBridge,
+    rpc::WorkbenchWorkspaceState,
+    state::{AppCommand, RuntimeBridge, RuntimeSnapshot},
     ui::{
+        airspace::OverlayAirspaceCoordinator,
         canvas::CANVAS_CAPABILITIES_JSON,
-        shell::{ShellProps, peer_shell},
+        i18n::Locale,
+        resource_window::{
+            ResourceWindowCallbacks, ResourceWindowTab, native_resource_window_surface,
+            resource_window_attributes,
+        },
+        shell::{ShellProps, build_workbench_callbacks, peer_shell},
         theme::{FrostTheme, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_OFFSET_X, TRAFFIC_LIGHTS_OFFSET_Y},
+        workbench::{DiffDisplayMode, DocumentViewMode, WorkbenchTabId},
     },
 };
 use nsh_core::{
@@ -34,7 +53,10 @@ use nsh_core::{
         Backdrop, QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
         WindowKind, set_quit_mode,
     },
-    element::{Root, desktop::window},
+    element::{
+        Root,
+        desktop::{on_reopen, window},
+    },
     geometry::{Size, point, px, size},
     prelude::*,
 };
@@ -67,9 +89,195 @@ pub fn root() -> Root {
     Root::of::<PeerApp>().capabilities_json(CANVAS_CAPABILITIES_JSON)
 }
 
+/// Renders the main Window Model v2 host plus every open independent `NativeResourceWindow`,
+/// all sharing ONE in-process `RuntimeBridge` and synchronized Frost v2 Paper/Obsidian theme.
+pub fn multi_window_app_view(
+    bridge: Arc<RuntimeBridge>,
+    snapshot_sig: Signal<RuntimeSnapshot>,
+    shared_theme: Signal<FrostTheme>,
+    main_open: Signal<bool>,
+    subscribe_bridge: bool,
+) -> impl IntoElement {
+    set_quit_mode(QuitMode::Platform);
+    on_reopen(move || {
+        main_open.set(true);
+    });
+
+    let default_size: Size<Points> = size(px(1280.0), px(860.0));
+    let resource_default_size: Size<Points> = size(px(1120.0), px(760.0));
+    let attrs = main_window_attributes();
+
+    let main_initial_snapshot = if subscribe_bridge {
+        None
+    } else {
+        Some(snapshot_sig.get_untracked())
+    };
+    let main_win = window()
+        .id("main")
+        .kind(WindowKind::Normal)
+        .title("Peer Agent")
+        .default_size(default_size)
+        .attributes(attrs)
+        .open(main_open)
+        .on_open_change(move |ev| {
+            main_open.set(ev.open);
+        })
+        .content(move || {
+            peer_shell(ShellProps {
+                initial_theme: shared_theme.get_untracked(),
+                shared_theme: Some(shared_theme),
+                initial_snapshot: main_initial_snapshot.clone(),
+                subscribe_bridge,
+                ..ShellProps::default()
+            })
+        });
+
+    let rw_bridge = bridge.clone();
+    let resource_windows_layer = dynamic(move || {
+        let snap = snapshot_sig.get();
+        let locale = Locale::from_code(&snap.locale);
+        let mut container = view();
+        for inst in snap.resource_windows.windows.iter().filter(|w| w.open) {
+            let win_id = inst.window_id.clone();
+            let win_title = inst.title.clone();
+            let ws_id = inst.workspace_id.clone();
+            let inst_cloned = inst.clone();
+            let ws_state = snap
+                .workbench_workspaces
+                .get(&ws_id)
+                .cloned()
+                .unwrap_or_else(|| WorkbenchWorkspaceState {
+                    workspace_root: ws_id.clone(),
+                    ..WorkbenchWorkspaceState::default()
+                });
+            let b_close = rw_bridge.clone();
+            let wid_close = win_id.clone();
+            let b_content = rw_bridge.clone();
+            let wid_content = win_id.clone();
+
+            container = container.child(
+                window()
+                    .id(win_id)
+                    .kind(WindowKind::Normal)
+                    .title(win_title)
+                    .default_size(resource_default_size)
+                    .attributes(resource_window_attributes())
+                    .open(true)
+                    .on_open_change(move |ev| {
+                        if !ev.open {
+                            snapshot_sig.update(|s| {
+                                s.resource_windows.close_window(&wid_close);
+                            });
+                            b_close.send_worker_command(AppCommand::CloseResourceWindow(
+                                wid_close.clone(),
+                            ));
+                        }
+                    })
+                    .content(move || {
+                        let airspace = OverlayAirspaceCoordinator::new();
+                        let wid_a = wid_content.clone();
+                        let wid_c = wid_content.clone();
+                        let wid_n = wid_content.clone();
+                        let wid_b = wid_content.clone();
+                        let wid_f = wid_content.clone();
+                        let b_a = b_content.clone();
+                        let b_c = b_content.clone();
+                        let b_n = b_content.clone();
+                        let b_b = b_content.clone();
+                        let b_f = b_content.clone();
+                        let wb_cbs = build_workbench_callbacks(
+                            b_content.clone(),
+                            ws_id.clone(),
+                            Some(snapshot_sig),
+                        );
+
+                        native_resource_window_surface(
+                            shared_theme,
+                            locale,
+                            &inst_cloned,
+                            &ws_state,
+                            DocumentViewMode::Diff,
+                            DiffDisplayMode::Unified,
+                            None,
+                            airspace,
+                            ResourceWindowCallbacks {
+                                on_activate_tab: Rc::new(move |tab_id: String| {
+                                    snapshot_sig.update(|s| {
+                                        s.resource_windows.activate_tab(&wid_a, &tab_id);
+                                    });
+                                    b_a.send_worker_command(
+                                        AppCommand::ActivateResourceWindowTab {
+                                            window_id: wid_a.clone(),
+                                            tab_id,
+                                        },
+                                    );
+                                }),
+                                on_close_tab: Rc::new(move |tab_id: String| {
+                                    snapshot_sig.update(|s| {
+                                        s.resource_windows.close_tab(&wid_c, &tab_id);
+                                    });
+                                    b_c.send_worker_command(AppCommand::CloseResourceWindowTab {
+                                        window_id: wid_c.clone(),
+                                        tab_id,
+                                    });
+                                }),
+                                on_new_tab: Rc::new(move || {
+                                    let tab = ResourceWindowTab {
+                                        id: format!(
+                                            "tab-{}",
+                                            snapshot_sig
+                                                .get_untracked()
+                                                .resource_windows
+                                                .windows
+                                                .len()
+                                                + 100
+                                        ),
+                                        title: "工作区文件".to_owned(),
+                                        kind: WorkbenchTabId::Files,
+                                        file_path: None,
+                                        matter_id: None,
+                                    };
+                                    snapshot_sig.update(|s| {
+                                        s.resource_windows.add_tab(&wid_n, tab.clone());
+                                    });
+                                    b_n.send_worker_command(AppCommand::AddResourceWindowTab {
+                                        window_id: wid_n.clone(),
+                                        tab,
+                                    });
+                                }),
+                                on_back: Rc::new(move || {
+                                    snapshot_sig.update(|s| {
+                                        s.resource_windows.go_back(&wid_b);
+                                    });
+                                    b_b.send_worker_command(
+                                        AppCommand::NavigateResourceWindowBack(wid_b.clone()),
+                                    );
+                                }),
+                                on_forward: Rc::new(move || {
+                                    snapshot_sig.update(|s| {
+                                        s.resource_windows.go_forward(&wid_f);
+                                    });
+                                    b_f.send_worker_command(
+                                        AppCommand::NavigateResourceWindowForward(wid_f.clone()),
+                                    );
+                                }),
+                                on_toggle_theme: Rc::new(move || {
+                                    shared_theme.update(|t| *t = t.toggle());
+                                }),
+                                workbench: wb_cbs,
+                            },
+                        )
+                    }),
+            );
+        }
+        container
+    });
+
+    view().child(main_win).child(resource_windows_layer)
+}
+
 #[component]
 pub fn PeerApp() -> impl IntoElement {
-    set_quit_mode(QuitMode::Platform);
     let bridge = RuntimeBridge::global();
 
     if bridge.is_embedded_capture() {
@@ -82,27 +290,39 @@ pub fn PeerApp() -> impl IntoElement {
     }
 
     let main_open = signal(true);
-    let default_size: Size<Points> = size(px(1280.0), px(860.0));
-    let attrs = main_window_attributes();
+    let shared_theme = signal(FrostTheme::Paper);
+    let snapshot_sig = signal(bridge.snapshot());
 
-    window()
-        .id("main")
-        .kind(WindowKind::Normal)
-        .title("Peer Agent")
-        .default_size(default_size)
-        .attributes(attrs)
-        .open(main_open)
-        .on_open_change(move |ev| {
-            main_open.set(ev.open);
-        })
-        .content(move || {
-            peer_shell(ShellProps {
-                initial_theme: FrostTheme::Paper,
-                initial_snapshot: None,
-                ..ShellProps::default()
-            })
-        })
-        .into_element()
+    // Event-driven listener keeping open NativeResourceWindows in sync with RuntimeBridge
+    // without any polling timers.
+    let sub_bridge = bridge.clone();
+    let wake = sub_bridge.ui_wake();
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_cleanup = Arc::clone(&alive);
+    let wake_cleanup = Arc::clone(&wake);
+    cleanup(move || {
+        alive_cleanup.store(false, Ordering::SeqCst);
+        wake_cleanup.notify_waiters();
+    });
+    let _task = spawn(async move {
+        loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !alive.load(Ordering::SeqCst) {
+                return;
+            }
+            let latest = sub_bridge.snapshot();
+            if snapshot_sig.get_untracked().resource_windows != latest.resource_windows
+                && !snapshot_sig.try_set(latest)
+            {
+                return;
+            }
+            notified.await;
+        }
+    });
+
+    multi_window_app_view(bridge, snapshot_sig, shared_theme, main_open, true).into_element()
 }
 
 #[cfg(test)]

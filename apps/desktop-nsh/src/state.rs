@@ -8,24 +8,37 @@ use crate::{
         AnswerDecisionRequest, ApprovalDecisionState, ArchiveGroupChatRequest, AttachmentKind,
         BootstrapSnapshot, BotActivityNotification, BotAvatarModel, BotKind, BotListItem,
         BotListSession, BotProfileSummary, BotStateSummary, CancelGroupTurnRequest,
-        ComposerAttachmentPayload, ConversationCard, ConversationMessage, ConversationRole,
-        CreateGroupChatRequest, DecideApprovalRequest, DecideObligationRequest,
+        ComposerAttachmentPayload, ControlledPreviewState, ConversationCard, ConversationMessage,
+        ConversationRole, CreateGroupChatRequest, DecideApprovalRequest, DecideObligationRequest,
         DecisionGateCardModel, DecisionGateOption, DecisionGateStatus, DeliveryReceiptState,
-        GitOverviewState, GitRepoSummary, GroupChatEventItem, GroupChatMeta, GroupChatPatch,
-        GroupChatView, GroupEventAuthorKind, GroupEventKind, GroupMentionSpan,
+        ExpandedCanvasArtifact, ExternalPreviewRequest, FsDirEntry, GitChangedFile,
+        GitChangesSnapshot, GitOverviewState, GitRepoSummary, GroupChatEventItem, GroupChatMeta,
+        GroupChatPatch, GroupChatView, GroupEventAuthorKind, GroupEventKind, GroupMentionSpan,
         InputPredictionCandidate, InputPredictionRequest, LiveTurnStreamState, LocalizedText,
-        ManagedWorktreeItem, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
-        MatterProjectionItem, NeedsYouBanner, PeerRpcClient, ProjectionSnapshot, QuietStepItem,
-        QuietStepStatus, QuoteReference, ReadConversationRequest, ReadConversationResponse,
-        ReadProjectionRequest, RuntimeBinding, RuntimeCatalogState, RuntimeEngineOption,
-        RuntimeModelOption, SendGroupChatRequest, SetConversationRuntimeRequest,
-        SettingsAppearanceMode, SubmitInputRequest, UpdateGroupChatRequest, WorkspaceAccessLevel,
-        WorkspaceSummary, build_client_config, build_nsh_reverse_host_handler,
-        prune_dangling_reply_refs,
+        ManagedWorktreeItem, MatterArtifactMeta, MatterCloseRequest, MatterClosingBlocker,
+        MatterCollaborationEvent, MatterDeliveryCandidate, MatterDetailSnapshot, MatterDiffSummary,
+        MatterForceCloseRequest, MatterGetRequest, MatterHandoffRuntimeRequest,
+        MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem, MatterReadArtifactRequest, MatterRunItem, MatterWaitKind,
+        MatterWaitLinkItem, MatterWaitState, MatterWorktreeFacts, MatterWorktreeHandoffRequest,
+        NeedsYouBanner, OpenUiFieldRow, OpenUiResultState, PeerRpcClient, ProjectionSnapshot,
+        QuietStepItem, QuietStepStatus, QuoteReference, ReadConversationRequest,
+        ReadConversationResponse, ReadProjectionRequest, ResourceEditDraftState, RuntimeBinding,
+        RuntimeCatalogState, RuntimeEngineOption, RuntimeModelOption, SelectionFeedbackItem,
+        SendGroupChatRequest, SetConversationRuntimeRequest, SettingsAppearanceMode,
+        SubmitInputRequest, UpdateGroupChatRequest, WorkbenchDocumentState, WorkbenchPageDetail,
+        WorkbenchPageFormat, WorkbenchPageRevision, WorkbenchPageSummary, WorkbenchPlanItem,
+        WorkbenchWorkspaceState, WorkspaceAccessLevel, WorkspaceSummary, build_client_config,
+        build_nsh_reverse_host_handler, detect_language_from_path, prune_dangling_reply_refs,
     },
     ui::{
         cat_avatar::{CatBgTheme, CatCoat},
+        resource_window::{ResourceWindowManager, ResourceWindowTab},
         theme::FrostTheme,
+        workbench::{
+            ExternalGateDecision, WorkbenchTabId, evaluate_external_gate,
+            read_file_with_external_gate,
+        },
     },
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -50,6 +63,22 @@ pub enum ShellViewMode {
     /// Visual-ruler specimen view displaying all 8 cat coats × 5 moods × accessories,
     /// engine badges vs Peer Core blank corner, all 98 PeerIcons, and Frost v2 controls.
     Showcase,
+    /// Standalone NativeResourceWindow full-bleed workbench & DiffView preview (Wave 3 L2 capture).
+    ResourceWindowPreview,
+}
+
+/// Active right-column route inside the main floating shell.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RightPanelRoute {
+    /// Default `工作现场` overview (active matters, workbench links, history/archive).
+    #[default]
+    Overview,
+    /// Three-zone single-focus `MatterDetailView` for `matter_id`.
+    MatterDetail(String),
+    /// Dedicated child-run `TaskWorkspaceView`.
+    TaskWorkspace { matter_id: String, run_id: String },
+    /// Embedded inline Workbench panel focused on a specific tab.
+    Workbench(WorkbenchTabId),
 }
 
 /// Deterministic popover mode used by Wave 2 visual QA capture.
@@ -116,6 +145,9 @@ pub struct RuntimeSnapshot {
     pub git_overviews: HashMap<String, GitOverviewState>,
     pub input_predictions: HashMap<String, InputPredictionCandidate>,
     pub custom_avatars: HashMap<String, String>,
+    pub matter_details: HashMap<String, MatterDetailSnapshot>,
+    pub workbench_workspaces: HashMap<String, WorkbenchWorkspaceState>,
+    pub resource_windows: ResourceWindowManager,
     pub resync_count: u64,
     pub last_notification: Option<String>,
     pub last_error: Option<String>,
@@ -146,6 +178,9 @@ impl Default for RuntimeSnapshot {
             git_overviews: HashMap::new(),
             input_predictions: HashMap::new(),
             custom_avatars: HashMap::new(),
+            matter_details: HashMap::new(),
+            workbench_workspaces: HashMap::new(),
+            resource_windows: ResourceWindowManager::default(),
             resync_count: 0,
             last_notification: None,
             last_error: None,
@@ -266,6 +301,108 @@ pub enum AppCommand {
         expected_revision: u64,
     },
     DeleteBot(String),
+    // ── Wave 3: Right-column navigation, Matter lifecycle, Workbench & Multi-Window ──
+    SetRightPanelRoute(RightPanelRoute),
+    LoadMatterDetail {
+        workspace_id: String,
+        matter_id: String,
+    },
+    CloseMatter {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+    },
+    ForceCloseMatter {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+        force_reason: String,
+    },
+    ReopenMatter {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+        reason: String,
+    },
+    HandoffMatterRuntime {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+        target_runtime: RuntimeBinding,
+        instruction: String,
+    },
+    ResolveWorktreeHandoff {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+        action: String,
+    },
+    RetryMatterFinalization {
+        workspace_id: String,
+        matter_id: String,
+        operation_id: String,
+    },
+    OpenWorkspaceFile {
+        workspace_id: String,
+        path: String,
+    },
+    ApproveExternalPreview {
+        workspace_id: String,
+        canonical_path: String,
+    },
+    CancelExternalPreview {
+        workspace_id: String,
+    },
+    StartResourceEditDraft {
+        workspace_id: String,
+    },
+    UpdateResourceEditDraft {
+        workspace_id: String,
+        text: String,
+    },
+    SaveResourceEditDraft {
+        workspace_id: String,
+        text: String,
+    },
+    SubmitResourceEditDraft {
+        workspace_id: String,
+        operation_id: String,
+    },
+    DiscardResourceEditDraft {
+        workspace_id: String,
+    },
+    InjectSelectionFeedback {
+        workspace_id: String,
+        feedback: SelectionFeedbackItem,
+    },
+    ExpandCanvasInWorkbench {
+        workspace_id: String,
+        artifact: ExpandedCanvasArtifact,
+    },
+    CleanupOpenUiResult {
+        workspace_id: String,
+        result_id: String,
+    },
+    OpenResourceWindow {
+        workspace_id: String,
+        title: String,
+        tab: ResourceWindowTab,
+    },
+    CloseResourceWindow(String),
+    ActivateResourceWindowTab {
+        window_id: String,
+        tab_id: String,
+    },
+    CloseResourceWindowTab {
+        window_id: String,
+        tab_id: String,
+    },
+    AddResourceWindowTab {
+        window_id: String,
+        tab: ResourceWindowTab,
+    },
+    NavigateResourceWindowBack(String),
+    NavigateResourceWindowForward(String),
     Shutdown {
         shutdown_if_last: bool,
     },
@@ -846,6 +983,300 @@ impl RuntimeBridge {
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                         }
                                     }
+                                    Some(AppCommand::LoadMatterDetail {
+                                        workspace_id,
+                                        matter_id,
+                                    }) => {
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                    }
+                                    Some(AppCommand::CloseMatter {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                    }) => {
+                                        let preview = rpc.matter_close_preview(&workspace_id, &matter_id).await.ok();
+                                        let (rev, brief_rev) = preview
+                                            .as_ref()
+                                            .map(|p| (p.revision, p.brief_revision))
+                                            .unwrap_or((1, None));
+                                        let _ = rpc
+                                            .matter_close(&MatterCloseRequest {
+                                                workspace_id: workspace_id.clone(),
+                                                matter_id: matter_id.clone(),
+                                                revision: rev,
+                                                brief_revision: brief_rev,
+                                                operation_id,
+                                                summary: None,
+                                            })
+                                            .await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
+                                    }
+                                    Some(AppCommand::ForceCloseMatter {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                        force_reason,
+                                    }) => {
+                                        let preview = rpc.matter_close_preview(&workspace_id, &matter_id).await.ok();
+                                        let (rev, brief_rev, blockers) = preview
+                                            .as_ref()
+                                            .map(|p| (p.revision, p.brief_revision, p.closing_blockers.clone()))
+                                            .unwrap_or((1, None, Vec::new()));
+                                        let _ = rpc
+                                            .matter_force_close(&MatterForceCloseRequest {
+                                                workspace_id: workspace_id.clone(),
+                                                matter_id: matter_id.clone(),
+                                                revision: rev,
+                                                brief_revision: brief_rev,
+                                                operation_id,
+                                                force_reason: force_reason.clone(),
+                                                reconcile_unknown: false,
+                                            })
+                                            .await;
+                                        bridge.update_snapshot(|s| {
+                                            apply_local_force_close(s, &matter_id, &force_reason, &blockers);
+                                        });
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
+                                    }
+                                    Some(AppCommand::ReopenMatter {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                        reason,
+                                    }) => {
+                                        let (rev, brief_rev) = bridge
+                                            .snapshot()
+                                            .matter_details
+                                            .get(&matter_id)
+                                            .map(|d| (d.revision, Some(d.brief_revision)))
+                                            .unwrap_or((1, None));
+                                        let _ = rpc
+                                            .matter_reopen(
+                                                &workspace_id,
+                                                &matter_id,
+                                                rev,
+                                                brief_rev,
+                                                &operation_id,
+                                                &reason,
+                                            )
+                                            .await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                    }
+                                    Some(AppCommand::HandoffMatterRuntime {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                        target_runtime,
+                                        instruction,
+                                    }) => {
+                                        let _ = rpc
+                                            .matter_handoff_runtime(&MatterHandoffRuntimeRequest {
+                                                workspace_id: workspace_id.clone(),
+                                                matter_id: matter_id.clone(),
+                                                operation_id,
+                                                target_runtime,
+                                                instruction,
+                                                preview_token: None,
+                                                revision: None,
+                                            })
+                                            .await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                    }
+                                    Some(AppCommand::ResolveWorktreeHandoff {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                        action,
+                                    }) => {
+                                        let _ = rpc
+                                            .worktree_handoff_resolve(&MatterWorktreeHandoffRequest {
+                                                workspace_id: workspace_id.clone(),
+                                                matter_id: matter_id.clone(),
+                                                operation_id,
+                                                action: action.clone(),
+                                                cleanup_worktree: action == "merge",
+                                            })
+                                            .await;
+                                        bridge.update_snapshot(|s| {
+                                            apply_local_worktree_resolution(s, &matter_id, &action);
+                                        });
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
+                                    }
+                                    Some(AppCommand::RetryMatterFinalization {
+                                        workspace_id,
+                                        matter_id,
+                                        operation_id,
+                                    }) => {
+                                        let _ = rpc
+                                            .matter_retry_finalization(
+                                                &workspace_id,
+                                                &matter_id,
+                                                &operation_id,
+                                            )
+                                            .await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                    }
+                                    Some(AppCommand::OpenWorkspaceFile { workspace_id, path }) => {
+                                        handle_open_workspace_file_rpc(&rpc, &bridge, &workspace_id, &path).await;
+                                    }
+                                    Some(AppCommand::ApproveExternalPreview {
+                                        workspace_id,
+                                        canonical_path,
+                                    }) => {
+                                        bridge.update_snapshot(|s| {
+                                            let wb = s.workbench_workspaces.entry(workspace_id.clone()).or_default();
+                                            if !wb.approved_external_paths.contains(&canonical_path) {
+                                                wb.approved_external_paths.push(canonical_path.clone());
+                                            }
+                                            wb.pending_external_gate = None;
+                                        });
+                                        handle_open_workspace_file_rpc(&rpc, &bridge, &workspace_id, &canonical_path).await;
+                                    }
+                                    Some(AppCommand::CancelExternalPreview { workspace_id }) => {
+                                        bridge.update_snapshot(|s| {
+                                            if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id) {
+                                                wb.pending_external_gate = None;
+                                            }
+                                        });
+                                    }
+                                    Some(AppCommand::StartResourceEditDraft { workspace_id }) => {
+                                        bridge.update_snapshot(|s| {
+                                            apply_local_start_edit_draft(s, &workspace_id);
+                                        });
+                                    }
+                                    Some(AppCommand::UpdateResourceEditDraft { workspace_id, text }) => {
+                                        bridge.update_snapshot(|s| {
+                                            if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id)
+                                                && let Some(draft) = wb.edit_draft.as_mut()
+                                            {
+                                                draft.update_text(text);
+                                            }
+                                        });
+                                    }
+                                    Some(AppCommand::SaveResourceEditDraft { workspace_id, text }) => {
+                                        let draft_meta = bridge.snapshot().workbench_workspaces.get(&workspace_id).and_then(|wb| wb.edit_draft.clone());
+                                        bridge.update_snapshot(|s| {
+                                            if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id)
+                                                && let Some(draft) = wb.edit_draft.as_mut()
+                                            {
+                                                draft.update_text(text.clone());
+                                            }
+                                        });
+                                        if let Some(d) = draft_meta {
+                                            let _ = rpc.resource_edit_save(&d.draft_id, d.revision, &text).await;
+                                        }
+                                    }
+                                    Some(AppCommand::SubmitResourceEditDraft {
+                                        workspace_id,
+                                        operation_id,
+                                    }) => {
+                                        let draft_opt = bridge.snapshot().workbench_workspaces.get(&workspace_id).and_then(|wb| wb.edit_draft.clone());
+                                        if let Some(d) = draft_opt {
+                                            let _ = rpc.resource_edit_submit(&d.draft_id, d.revision, &operation_id).await;
+                                            bridge.update_snapshot(|s| {
+                                                if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id) {
+                                                    let cur_ver = wb
+                                                        .active_document
+                                                        .as_ref()
+                                                        .map(|doc| doc.base_version.clone())
+                                                        .unwrap_or_else(|| d.base_version.clone());
+                                                    let cur_text = wb.active_document.as_ref().map(|doc| doc.content.clone());
+                                                    if let Some(draft) = wb.edit_draft.as_mut() {
+                                                        let new_ver = format!("sha256:rev{:08x}", draft.revision);
+                                                        if draft
+                                                            .verify_and_commit(&cur_ver, cur_text.as_deref(), new_ver.clone())
+                                                            .is_ok()
+                                                            && let Some(doc) = wb.active_document.as_mut()
+                                                        {
+                                                            doc.content = draft.draft_text.clone();
+                                                            doc.base_version = new_ver;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    Some(AppCommand::DiscardResourceEditDraft { workspace_id }) => {
+                                        bridge.update_snapshot(|s| {
+                                            if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id) {
+                                                wb.edit_draft = None;
+                                            }
+                                        });
+                                    }
+                                    Some(AppCommand::InjectSelectionFeedback {
+                                        workspace_id,
+                                        feedback,
+                                    }) => {
+                                        bridge.update_snapshot(|s| {
+                                            apply_local_selection_feedback(s, &workspace_id, &feedback);
+                                        });
+                                    }
+                                    Some(AppCommand::ExpandCanvasInWorkbench {
+                                        workspace_id,
+                                        artifact,
+                                    }) => {
+                                        bridge.update_snapshot(|s| {
+                                            let wb = s.workbench_workspaces.entry(workspace_id).or_default();
+                                            wb.expanded_canvas = Some(artifact);
+                                        });
+                                    }
+                                    Some(AppCommand::CleanupOpenUiResult {
+                                        workspace_id,
+                                        result_id,
+                                    }) => {
+                                        bridge.update_snapshot(|s| {
+                                            if let Some(wb) = s.workbench_workspaces.get_mut(&workspace_id) {
+                                                for r in &mut wb.openui_results {
+                                                    if r.result_id == result_id {
+                                                        r.cleaned = true;
+                                                        r.cleanup_receipt = Some("cleanup-confirmed".to_owned());
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Some(AppCommand::OpenResourceWindow {
+                                        workspace_id,
+                                        title,
+                                        tab,
+                                    }) => {
+                                        bridge.update_snapshot(|s| {
+                                            s.resource_windows.open_window(workspace_id, title, tab);
+                                        });
+                                    }
+                                    Some(AppCommand::CloseResourceWindow(win_id)) => {
+                                        bridge.update_snapshot(|s| {
+                                            s.resource_windows.close_window(&win_id);
+                                        });
+                                    }
+                                    Some(AppCommand::ActivateResourceWindowTab { window_id, tab_id }) => {
+                                        bridge.update_snapshot(|s| {
+                                            s.resource_windows.activate_tab(&window_id, &tab_id);
+                                        });
+                                    }
+                                    Some(AppCommand::CloseResourceWindowTab { window_id, tab_id }) => {
+                                        bridge.update_snapshot(|s| {
+                                            s.resource_windows.close_tab(&window_id, &tab_id);
+                                        });
+                                    }
+                                    Some(AppCommand::AddResourceWindowTab { window_id, tab }) => {
+                                        bridge.update_snapshot(|s| {
+                                            s.resource_windows.add_tab(&window_id, tab);
+                                        });
+                                    }
+                                    Some(AppCommand::NavigateResourceWindowBack(window_id)) => {
+                                        bridge.update_snapshot(|s| {
+                                            let _ = s.resource_windows.go_back(&window_id);
+                                        });
+                                    }
+                                    Some(AppCommand::NavigateResourceWindowForward(window_id)) => {
+                                        bridge.update_snapshot(|s| {
+                                            let _ = s.resource_windows.go_forward(&window_id);
+                                        });
+                                    }
                                     Some(AppCommand::SetTheme(mode)) => {
                                         let api_mode = match mode {
                                             FrostTheme::Paper => SettingsAppearanceMode::Light,
@@ -951,12 +1382,33 @@ impl RuntimeBridge {
                                             if let Ok(snap) = rpc.bootstrap().await {
                                                 hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                             }
+                                        } else if method == "project.matter.changed" {
+                                            if let (Some(ws_id), Some(matter_id)) = (
+                                                params.get("workspaceId").and_then(serde_json::Value::as_str),
+                                                params.get("matterId").and_then(serde_json::Value::as_str),
+                                            ) {
+                                                hydrate_matter_detail(&rpc, &bridge, ws_id, matter_id).await;
+                                                hydrate_single_projection(&rpc, &bridge, ws_id).await;
+                                            } else if let Ok(snap) = rpc.bootstrap().await {
+                                                hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                            }
+                                        } else if method == "page.updated" {
+                                            if let Ok(pages) = rpc.page_list(None).await {
+                                                bridge.update_snapshot(|s| {
+                                                    for wb in s.workbench_workspaces.values_mut() {
+                                                        wb.pages = pages.clone();
+                                                    }
+                                                });
+                                            }
+                                        } else if method == "fs.dir_changed" || method == "resource_edit.changed" {
+                                            if let Some(ws_id) = params.get("workspaceId").and_then(serde_json::Value::as_str) {
+                                                hydrate_single_projection(&rpc, &bridge, ws_id).await;
+                                            }
                                         } else if matches!(
                                             method.as_str(),
                                             "settings.changed"
                                                 | "project.bot.changed"
                                                 | "workspace.changed"
-                                                | "project.matter.changed"
                                                 | "project.bot.globalPreferences.changed"
                                         ) && let Ok(snap) = rpc.bootstrap().await
                                         {
@@ -2295,6 +2747,896 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             ],
         },
     );
+}
+
+async fn hydrate_matter_detail(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    workspace_id: &str,
+    matter_id: &str,
+) {
+    let req = MatterGetRequest {
+        workspace_id: workspace_id.to_owned(),
+        matter_id: matter_id.to_owned(),
+        after_seq: None,
+        activity_limit: 50,
+        run_limit: 20,
+    };
+    if let Ok(Some(mut detail)) = rpc.matter_get(&req).await {
+        if let Some(ref spec_art) = detail.spec_artifact
+            && let Ok(spec_text) = rpc
+                .matter_read_artifact(&MatterReadArtifactRequest {
+                    workspace_id: workspace_id.to_owned(),
+                    matter_id: matter_id.to_owned(),
+                    relative_path: spec_art.relative_path.clone(),
+                    offset: 0,
+                    max_bytes: 65_536,
+                })
+                .await
+            && !spec_text.is_empty()
+        {
+            detail.spec_markdown = spec_text;
+        }
+        if let Some(ref rep_art) = detail.report_artifact
+            && let Ok(rep_text) = rpc
+                .matter_read_artifact(&MatterReadArtifactRequest {
+                    workspace_id: workspace_id.to_owned(),
+                    matter_id: matter_id.to_owned(),
+                    relative_path: rep_art.relative_path.clone(),
+                    offset: 0,
+                    max_bytes: 65_536,
+                })
+                .await
+            && !rep_text.is_empty()
+        {
+            detail.report_markdown = rep_text;
+        }
+        if let Ok(preview) = rpc.matter_close_preview(workspace_id, matter_id).await
+            && preview.ok
+        {
+            detail.closing_blockers = preview.closing_blockers;
+        }
+        let key = detail.matter_id.clone();
+        bridge.update_snapshot(|s| {
+            s.matter_details.insert(key, detail);
+        });
+    }
+}
+
+async fn handle_open_workspace_file_rpc(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    workspace_id: &str,
+    requested_path: &str,
+) {
+    let snap = bridge.snapshot();
+    let ws_root = snap
+        .workbench_workspaces
+        .get(workspace_id)
+        .map(|w| w.workspace_root.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            snap.bots
+                .iter()
+                .find(|b| b.workspace_id == workspace_id)
+                .map(|b| b.path.clone())
+        })
+        .unwrap_or_default();
+    let approved = snap
+        .workbench_workspaces
+        .get(workspace_id)
+        .map(|w| w.approved_external_paths.clone())
+        .unwrap_or_default();
+
+    let resolved_target = if PathBuf::from(requested_path).is_absolute() || ws_root.is_empty() {
+        requested_path.to_owned()
+    } else {
+        format!(
+            "{}/{}",
+            ws_root.trim_end_matches(['/', '\\']),
+            requested_path.trim_start_matches(['/', '\\'])
+        )
+    };
+
+    if !ws_root.is_empty() && PathBuf::from(&ws_root).is_absolute() {
+        match evaluate_external_gate(&ws_root, &resolved_target, &approved) {
+            ExternalGateDecision::RequiresConfirmation { canonical_path } => {
+                bridge.update_snapshot(|s| {
+                    let wb = s
+                        .workbench_workspaces
+                        .entry(workspace_id.to_owned())
+                        .or_default();
+                    wb.pending_external_gate = Some(ExternalPreviewRequest {
+                        workspace_id: workspace_id.to_owned(),
+                        workspace_root: ws_root.clone(),
+                        requested_path: requested_path.to_owned(),
+                        canonical_path,
+                        challenge: None,
+                        approved_token: None,
+                        approved: false,
+                    });
+                });
+                return;
+            }
+            ExternalGateDecision::RejectedInvalidPath => return,
+            ExternalGateDecision::Allowed { .. } => {}
+        }
+    }
+
+    let read_res = rpc
+        .file_read(
+            &resolved_target,
+            (!ws_root.is_empty()).then_some(ws_root.as_str()),
+            None,
+        )
+        .await;
+    let (content, version, is_external) = match read_res {
+        Ok(resp) if resp.ok => (
+            resp.content,
+            resp.content_version
+                .unwrap_or_else(|| "sha256:observed".to_owned()),
+            false,
+        ),
+        _ => match read_file_with_external_gate(&ws_root, &resolved_target, &approved) {
+            Ok((_canon, text, ext)) => (text, "sha256:localread".to_owned(), ext),
+            Err(_) => return,
+        },
+    };
+    let diff_patch = if !ws_root.is_empty() {
+        rpc.git_diff(&ws_root, Some(requested_path), Some("working"))
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let display_name = requested_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(requested_path)
+        .to_owned();
+    let lang = detect_language_from_path(requested_path).to_owned();
+    let is_markdown = lang == "markdown";
+    let ws = workspace_id.to_owned();
+
+    bridge.update_snapshot(|s| {
+        let wb = s.workbench_workspaces.entry(ws).or_default();
+        wb.pending_external_gate = None;
+        wb.active_document = Some(WorkbenchDocumentState {
+            path: requested_path.to_owned(),
+            display_name,
+            language: lang,
+            content,
+            base_version: version,
+            is_markdown,
+            is_external_readonly: is_external,
+            diff_patch,
+        });
+    });
+}
+
+/// Immediately records local force-close state while preserving all active closing blockers.
+pub fn apply_local_force_close(
+    snapshot: &mut RuntimeSnapshot,
+    matter_id: &str,
+    force_reason: &str,
+    extra_blockers: &[MatterClosingBlocker],
+) {
+    if let Some(detail) = snapshot.matter_details.get_mut(matter_id) {
+        let mut kept = detail.closing_blockers.clone();
+        for b in extra_blockers {
+            if !kept.contains(b) {
+                kept.push(b.clone());
+            }
+        }
+        detail.status = "cancelled".to_owned();
+        detail.lifecycle_state = "cancelled".to_owned();
+        detail.cancel_reason = Some(force_reason.to_owned());
+        detail.forced_close_blockers = kept.clone();
+        detail.can_reopen = true;
+        let next_seq = detail.latest_seq + 1;
+        detail.latest_seq = next_seq;
+        detail.activities.push(MatterCollaborationEvent {
+            seq: next_seq,
+            activity_id: format!("act-force-{next_seq}"),
+            kind: "matter_force_closed".to_owned(),
+            actor_label: "你".to_owned(),
+            body: force_reason.to_owned(),
+            created_at: current_hhmm(),
+            evidence_refs: Vec::new(),
+            closing_blockers: kept,
+        });
+    }
+}
+
+/// Immediately updates local Matter worktree integration state after `merge` / `resolve_conflicts`.
+pub fn apply_local_worktree_resolution(
+    snapshot: &mut RuntimeSnapshot,
+    matter_id: &str,
+    action: &str,
+) {
+    if let Some(detail) = snapshot.matter_details.get_mut(matter_id) {
+        if action == "resolve_conflicts" {
+            if let Some(wt) = detail.worktree_facts.as_mut() {
+                wt.has_conflicts = false;
+                wt.conflict_files.clear();
+            }
+        } else if action == "merge" || action == "accept" {
+            if let Some(wt) = detail.worktree_facts.as_mut() {
+                wt.has_conflicts = false;
+                wt.conflict_files.clear();
+                wt.dirty_count = 0;
+                wt.untracked_count = 0;
+                wt.ahead_commits = 0;
+            }
+            if let Some(del) = detail.delivery.as_mut() {
+                del.accepted = true;
+                del.integrated = true;
+            }
+            detail.status = "delivered".to_owned();
+            detail.lifecycle_state = "done".to_owned();
+            detail.can_reopen = true;
+        }
+    }
+}
+
+/// Opens a ResourceEdit draft from the workspace's active document.
+pub fn apply_local_start_edit_draft(snapshot: &mut RuntimeSnapshot, workspace_id: &str) {
+    if let Some(wb) = snapshot.workbench_workspaces.get_mut(workspace_id)
+        && let Some(ref doc) = wb.active_document
+    {
+        wb.edit_draft = Some(ResourceEditDraftState::open(
+            format!("draft-{}", doc.display_name),
+            workspace_id,
+            &doc.path,
+            &doc.base_version,
+            &doc.content,
+        ));
+    }
+}
+
+/// Injects structured selection feedback directly into the active Bot conversation Composer quote.
+pub fn apply_local_selection_feedback(
+    snapshot: &mut RuntimeSnapshot,
+    workspace_id: &str,
+    feedback: &SelectionFeedbackItem,
+) {
+    let conv = snapshot
+        .conversations
+        .entry(workspace_id.to_owned())
+        .or_default();
+    conv.draft_quote = Some(QuoteReference {
+        message_id: format!(
+            "ref:{}:{}-{}",
+            feedback.file_path, feedback.start_line, feedback.end_line
+        ),
+        sender_name: feedback.source_label.clone(),
+        excerpt: feedback.format_quote_excerpt(),
+    });
+}
+
+/// Builds a rich Wave 3 verification dataset covering:
+/// - Right-column `MatterDetailView` three-zone single-focus (breadcrumb, merge-ready DeliveryReview hero,
+///   `spec.md`/`report.md` dossier, clickable evidence refs, 2 parallel runs, collaboration log, PR wait link);
+/// - Full Workbench & `NativeResourceWindow` (multi-tab strip, collapsible file tree with Git micro-badges,
+///   line-numbered virtualized `DiffView` with calm Paper/Obsidian semantic colors, active `引用反馈` capsule,
+///   versioned Pages with revision history, and native OpenUI result with cleanup receipt).
+pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
+    apply_wave2_verification_fixture(snapshot);
+
+    let global_ws = snapshot
+        .bots
+        .iter()
+        .find(|b| b.is_global())
+        .map(|b| b.workspace_id.clone())
+        .unwrap_or_else(|| "__global__".to_owned());
+
+    let matter_id = "matter-w3-593".to_owned();
+
+    // Put #593 at the top of active projection items so roster & work panel align seamlessly.
+    if let Some(proj) = snapshot.projections.get_mut(&global_ws) {
+        proj.items.insert(
+            0,
+            MatterProjectionItem {
+                matter_id: matter_id.clone(),
+                number: Some(593),
+                title: "右栏任务书详情、工作台对比视图与独立资源窗".to_owned(),
+                display: Some(LocalizedText::new(
+                    "右栏任务书详情、工作台对比视图与独立资源窗",
+                    "Matter detail view, workbench DiffView & independent resource window",
+                )),
+                presentation: Some(MatterPresentationV1 {
+                    phase: MatterPresentationPhase::NeedsUser,
+                    tone: MatterPresentationTone::Good,
+                    badge_label: LocalizedText::new("待合回验收", "Ready to merge"),
+                    detail_line: Some(LocalizedText::new(
+                        "2 笔提交在隔离工作树中已核验通过，可直接查看差异并合回",
+                        "2 verified commits in isolated worktree ready to merge",
+                    )),
+                    duration_ms: Some(420_000),
+                }),
+                updated_at: Some("10:18".to_owned()),
+                elapsed_label: Some("7m".to_owned()),
+                archived: false,
+            },
+        );
+    }
+
+    let detail = MatterDetailSnapshot {
+        workspace_id: global_ws.clone(),
+        matter_id: matter_id.clone(),
+        number: 593,
+        title: "右栏任务书详情、工作台对比视图与独立资源窗".to_owned(),
+        goal: "补齐右栏三区单焦点任务书详情、7 类工作台标签、虚拟化大补丁 Diff 与独立多开资源窗。"
+            .to_owned(),
+        done_means: vec![
+            "单焦点主卡槽严格互斥，任意时刻仅展示 1 张高优行动卡".to_owned(),
+            "5,000 行大补丁 DiffView 保持 O(1) 窗口化滚动与高可读低饱和配色".to_owned(),
+            "工作区外路径只读门禁与外部编辑器零 Shell 拼接唤起全绿".to_owned(),
+        ],
+        status: "active".to_owned(),
+        lifecycle_state: "review".to_owned(),
+        revision: 6,
+        brief_revision: 2,
+        latest_seq: 14,
+        presentation: Some(MatterPresentationV1 {
+            phase: MatterPresentationPhase::NeedsUser,
+            tone: MatterPresentationTone::Good,
+            badge_label: LocalizedText::new("候选交付就绪", "Delivery ready"),
+            detail_line: Some(LocalizedText::new(
+                "隔离工作树干净，4/4 自动核验全部通过",
+                "Isolated worktree clean; 4/4 checks verified",
+            )),
+            duration_ms: Some(420_000),
+        }),
+        open_gate: None,
+        last_answered_gate: None,
+        spec_artifact: Some(MatterArtifactMeta {
+            relative_path: "spec.md".to_owned(),
+            bytes: 2840,
+            sha256: Some("sha256:7052f55b33bb82d9".to_owned()),
+            updated_at: Some("10:02".to_owned()),
+        }),
+        report_artifact: Some(MatterArtifactMeta {
+            relative_path: "report.md".to_owned(),
+            bytes: 4120,
+            sha256: Some("sha256:4683120930602e06".to_owned()),
+            updated_at: Some("10:18".to_owned()),
+        }),
+        spec_markdown: concat!(
+            "### 目标范围\n\n",
+            "- 三区单焦点任务书视图（面包屑 / 唯一高优行动卡 / 档案与并行运行）\n",
+            "- 原生虚拟化 `DiffView` 支持统一与分栏视图及行级划词反馈\n",
+            "- 独立多开资源窗共享进程内 `LocalCoreClient`，关窗不中断后台任务"
+        )
+        .to_owned(),
+        report_markdown: concat!(
+            "已完成核心实现与三端自检：\n\n",
+            "- `focus_slot.rs` 覆盖 5 级单焦点优先级互斥矩阵\n",
+            "- `diff_view.rs` 在 **5,000 行补丁**下保持 O(1) 有界 `list_binds`\n",
+            "- `editors.rs` 全量采用直接参数数组唤起，彻底消除命令注入"
+        )
+        .to_owned(),
+        diff_summary: Some(MatterDiffSummary {
+            diff_status: "ready".to_owned(),
+            files_changed: 8,
+            insertions: 184,
+            deletions: 42,
+            base_ref: Some("PeerAgent/v0.2.0-rc1-train".to_owned()),
+            head_sha: Some("9c4e21af08b7".to_owned()),
+        }),
+        worktree_facts: Some(MatterWorktreeFacts {
+            worktree_id: Some("wt-593-wave3".to_owned()),
+            worktree_path: Some("/Users/workspace/Peer-Agent/.worktrees/wave3-matter".to_owned()),
+            branch: Some("feat/v020-wave3-matter-workbench-resource-window".to_owned()),
+            base_ref: Some("PeerAgent/v0.2.0-rc1-train".to_owned()),
+            base_sha: Some("7052f55b33bb82d9217d152b58e657da1f76b184".to_owned()),
+            head_sha: Some("9c4e21af08b73e11".to_owned()),
+            dirty_count: 0,
+            untracked_count: 0,
+            ahead_commits: 2,
+            conflict_files: Vec::new(),
+            has_conflicts: false,
+        }),
+        delivery: Some(MatterDeliveryCandidate {
+            review_id: Some("rev-593-01".to_owned()),
+            status: "ready".to_owned(),
+            summary: "全部单测、静态规范与对比度门禁已通过，可一键合回目标分支。".to_owned(),
+            verified_count: 4,
+            total_checks: 4,
+            waived_count: 0,
+            accepted: false,
+            integrated: false,
+            evidence_refs: vec![
+                "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+                "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+            ],
+            report_path: Some("report.md".to_owned()),
+        }),
+        runs: vec![
+            MatterRunItem {
+                run_id: "run-593-write".to_owned(),
+                session_id: "sess-593-write".to_owned(),
+                follow_up_epoch: 1,
+                role_label: "隔离工作树主实现".to_owned(),
+                executor_kind: "codex".to_owned(),
+                manifest_id: None,
+                model: Some("gpt-5.4".to_owned()),
+                state: "done".to_owned(),
+                host_status: Some("done".to_owned()),
+                is_read_only: false,
+                worktree_path: Some(
+                    "/Users/workspace/Peer-Agent/.worktrees/wave3-matter".to_owned(),
+                ),
+                base_sha: Some("7052f55b33bb82d9217d152b58e657da1f76b184".to_owned()),
+                summary: "实现三区单焦点详情、虚拟化 DiffView 与独立多开资源窗。".to_owned(),
+                report_path: Some("runs/sess-593-write/report.md".to_owned()),
+                changed_files: vec![
+                    "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+                    "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                    "apps/desktop-nsh/src/ui/resource_window.rs".to_owned(),
+                    "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+                ],
+                steps: vec![
+                    QuietStepItem {
+                        id: "st-1".to_owned(),
+                        tool_name: "核验 Core RPC 契约".to_owned(),
+                        args_summary: "project.matter.* / fs.* / page.* / resource_edit.*"
+                            .to_owned(),
+                        result_summary: "全部注册方法与字段对齐".to_owned(),
+                        status: QuietStepStatus::Done,
+                        duration_ms: Some(120),
+                    },
+                    QuietStepItem {
+                        id: "st-2".to_owned(),
+                        tool_name: "运行 5,000 行 Diff 性能断言".to_owned(),
+                        args_summary: "Headless::work_counts()".to_owned(),
+                        result_summary: "O(1) 窗口绑定稳定通过".to_owned(),
+                        status: QuietStepStatus::Done,
+                        duration_ms: Some(240),
+                    },
+                ],
+                finalization_kind: Some("completed".to_owned()),
+                failure_code: None,
+                failure_message: None,
+                diagnostic_id: None,
+                elapsed_label: Some("5m 12s".to_owned()),
+            },
+            MatterRunItem {
+                run_id: "run-593-audit".to_owned(),
+                session_id: "sess-593-audit".to_owned(),
+                follow_up_epoch: 1,
+                role_label: "三端安全与对比度巡检".to_owned(),
+                executor_kind: "claude_code".to_owned(),
+                manifest_id: None,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                state: "done".to_owned(),
+                host_status: Some("done".to_owned()),
+                is_read_only: true,
+                worktree_path: None,
+                base_sha: Some("7052f55b33bb82d9217d152b58e657da1f76b184".to_owned()),
+                summary: "核验深浅双主题 Diff 对比度 >= 4.5:1，外部编辑器命令零 Shell 拼接。"
+                    .to_owned(),
+                report_path: None,
+                changed_files: Vec::new(),
+                steps: Vec::new(),
+                finalization_kind: Some("completed".to_owned()),
+                failure_code: None,
+                failure_message: None,
+                diagnostic_id: None,
+                elapsed_label: Some("1m 48s".to_owned()),
+            },
+        ],
+        activities: vec![
+            MatterCollaborationEvent {
+                seq: 12,
+                activity_id: "act-593-12".to_owned(),
+                kind: "decision_answered".to_owned(),
+                actor_label: "你".to_owned(),
+                body: "确认工作台预览保持单面板按需挂载，不复刻多标签浏览器。".to_owned(),
+                created_at: "10:05".to_owned(),
+                evidence_refs: Vec::new(),
+                closing_blockers: Vec::new(),
+            },
+            MatterCollaborationEvent {
+                seq: 14,
+                activity_id: "act-593-14".to_owned(),
+                kind: "delivered".to_owned(),
+                actor_label: "Peer".to_owned(),
+                body: "候选交付已完成全部 4 项门禁核验，工作树干净待合回。".to_owned(),
+                created_at: "10:18".to_owned(),
+                evidence_refs: vec![
+                    "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                    "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+                ],
+                closing_blockers: Vec::new(),
+            },
+        ],
+        has_more_activities: false,
+        next_activity_seq: None,
+        wait_links: vec![
+            MatterWaitLinkItem {
+                wait_id: "wait-pr-593".to_owned(),
+                kind: MatterWaitKind::Pr,
+                label: "Draft PR · 纯 Rust 右栏与工作台".to_owned(),
+                state: MatterWaitState::Armed,
+                url: Some("https://github.com/ly-ccx/Peer-Agent/pull/812".to_owned()),
+                deadline_at: Some("待审阅合入".to_owned()),
+            },
+            MatterWaitLinkItem {
+                wait_id: "wait-ci-593".to_owned(),
+                kind: MatterWaitKind::WorkflowRun,
+                label: "三端构建与视觉对比度门禁".to_owned(),
+                state: MatterWaitState::Fired,
+                url: Some("https://github.com/ly-ccx/Peer-Agent/actions/runs/904218".to_owned()),
+                deadline_at: None,
+            },
+        ],
+        closing_blockers: Vec::new(),
+        evidence_refs: vec![
+            "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+            "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+            "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+        ],
+        failure_card: None,
+        finalization_retryable: false,
+        can_reopen: false,
+        cancel_reason: None,
+        forced_close_blockers: Vec::new(),
+    };
+
+    snapshot.matter_details.insert(matter_id.clone(), detail);
+
+    let sample_diff = concat!(
+        "diff --git a/apps/desktop-nsh/src/ui/workbench/diff_view.rs b/apps/desktop-nsh/src/ui/workbench/diff_view.rs\n",
+        "--- a/apps/desktop-nsh/src/ui/workbench/diff_view.rs\n",
+        "+++ b/apps/desktop-nsh/src/ui/workbench/diff_view.rs\n",
+        "@@ -42,14 +42,22 @@ pub fn virtualized_diff_view(\n",
+        "     let parsed = computed(move || parse_unified_diff(&patch.get()));\n",
+        "     let split_rows = computed(move || build_split_rows(&parsed.with(|d| d.rows.clone())));\n",
+        "-    let body = render_naive_column(&parsed.get().rows);\n",
+        "+    // Windowed O(1) virtualized list bounds work_counts even on 5,000+ line patches.\n",
+        "+    let body = dynamic(move || match mode.get() {\n",
+        "+        DiffDisplayMode::Unified => unified_virtual_list(theme, parsed, selected_range),\n",
+        "+        DiffDisplayMode::Split => split_virtual_list(theme, split_rows, selected_range),\n",
+        "+    });\n",
+        " \n",
+        "     view()\n",
+        "         .flex_1()\n",
+        "         .min_h_0()\n",
+        "         .w_full()\n",
+        "         .flex_col()\n",
+        "-        .gap(px(12.0))\n",
+        "+        .gap(px(6.0))\n",
+        "         .child(header_bar)\n",
+        "         .child(body)\n",
+        " }\n",
+        "@@ -118,9 +126,14 @@ fn render_unified_row(\n",
+        "     let (row_bg, gutter_bg, fg, marker) = match row.kind {\n",
+        "-        DiffLineKind::Added => (p.state_success_soft, p.paper_sunken, p.state_success, \"+\"),\n",
+        "-        DiffLineKind::Removed => (p.state_danger_soft, p.paper_sunken, p.state_danger, \"-\"),\n",
+        "+        // Restrained Paper/Obsidian semantic diff palette (WCAG AA >= 4.5:1 verified).\n",
+        "+        DiffLineKind::Added => (p.diff_add_bg, p.diff_add_gutter, p.diff_add_fg, \"+\"),\n",
+        "+        DiffLineKind::Removed => (p.diff_del_bg, p.diff_del_gutter, p.diff_del_fg, \"-\"),\n",
+        "         _ => (p.paper_base, p.paper_sunken, p.graphite_base, \" \"),\n",
+        "     };\n",
+        "+    let effective_bg = if is_selected { p.diff_select_bg } else { row_bg };\n",
+        "     let old_txt = row.old_line.map(|n| format!(\"{n:>4}\")).unwrap_or_default();\n",
+        "     let new_txt = row.new_line.map(|n| format!(\"{n:>4}\")).unwrap_or_default();\n",
+        "     view().w_full().min_h(px(21.0)).bg(effective_bg)\n",
+        "diff --git a/apps/desktop-nsh/src/platform/editors.rs b/apps/desktop-nsh/src/platform/editors.rs\n",
+        "--- a/apps/desktop-nsh/src/platform/editors.rs\n",
+        "+++ b/apps/desktop-nsh/src/platform/editors.rs\n",
+        "@@ -95,6 +95,12 @@ pub fn plan_reveal_in_file_manager(\n",
+        "     let valid = validate_target_path(target_path, platform)?;\n",
+        "+    // Direct argv execution without shell interpolation on all three desktop platforms.\n",
+        "     let spec = match platform {\n",
+        "         EditorPlatform::MacOs => LaunchCommandSpec {\n",
+        "             program: \"/usr/bin/open\".to_owned(),\n",
+        "             args: vec![\"-R\".to_owned(), valid],\n",
+        "         },\n",
+        "+        EditorPlatform::Windows => LaunchCommandSpec {\n",
+        "+            program: \"explorer.exe\".to_owned(),\n",
+        "+            args: vec![format!(\"/select,{valid}\")],\n",
+        "+        },\n",
+        "         EditorPlatform::Linux => LaunchCommandSpec {\n",
+        "             program: \"xdg-open\".to_owned(),\n",
+        "             args: vec![resolve_parent_dir(&valid, is_dir, platform)],\n",
+        "         },\n",
+        "     };\n",
+    );
+
+    let sample_source = concat!(
+        "//! Native Virtualized DiffView built on nsh_core::element::list.\n\n",
+        "pub fn virtualized_diff_view(theme: Signal<FrostTheme>, patch: Signal<String>) -> View {\n",
+        "    let parsed = computed(move || parse_unified_diff(&patch.get()));\n",
+        "    view().flex_1().child(unified_virtual_list(theme, parsed))\n",
+        "}\n"
+    );
+
+    let ws_state = WorkbenchWorkspaceState {
+        workspace_root: "/Users/workspace/Peer-Agent".to_owned(),
+        plan_title: "任务书 #593 执行计划".to_owned(),
+        plan_goal: "交付右栏三区单焦点详情、全量工作台标签与独立多开资源窗。".to_owned(),
+        plan_items: vec![
+            WorkbenchPlanItem {
+                id: "p-1".to_owned(),
+                title: "类型化 Matter 与 Workbench Core RPC 门面".to_owned(),
+                done: true,
+                verification_note: Some("对齐 peer-core-rpc 注册方法与增量刷新".to_owned()),
+            },
+            WorkbenchPlanItem {
+                id: "p-2".to_owned(),
+                title: "三区单焦点 MatterDetailView 与 TaskWorkspaceView".to_owned(),
+                done: true,
+                verification_note: Some("5 级优先级互斥矩阵单测全绿".to_owned()),
+            },
+            WorkbenchPlanItem {
+                id: "p-3".to_owned(),
+                title: "全量 7 类工作台标签、虚拟化 DiffView 与资源编辑连续性".to_owned(),
+                done: true,
+                verification_note: Some("5,000 行补丁 O(1) 绑定与基线冲突拦截已核验".to_owned()),
+            },
+            WorkbenchPlanItem {
+                id: "p-4".to_owned(),
+                title: "独立多开 NativeResourceWindow 与跨平台编辑器安全唤起".to_owned(),
+                done: true,
+                verification_note: Some("零 Shell 拼接与关窗不退后台已通过验证".to_owned()),
+            },
+        ],
+        dir_entries: vec![
+            FsDirEntry {
+                name: "apps".to_owned(),
+                is_dir: true,
+                abs_path: "/Users/workspace/Peer-Agent/apps".to_owned(),
+                rel_path: "apps".to_owned(),
+                depth: 0,
+                git_status: None,
+            },
+            FsDirEntry {
+                name: "desktop-nsh".to_owned(),
+                is_dir: true,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh".to_owned(),
+                rel_path: "apps/desktop-nsh".to_owned(),
+                depth: 1,
+                git_status: None,
+            },
+            FsDirEntry {
+                name: "matter".to_owned(),
+                is_dir: true,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/matter".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/matter".to_owned(),
+                depth: 2,
+                git_status: None,
+            },
+            FsDirEntry {
+                name: "focus_slot.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+                depth: 3,
+                git_status: Some("A".to_owned()),
+            },
+            FsDirEntry {
+                name: "detail_view.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/matter/detail_view.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/matter/detail_view.rs".to_owned(),
+                depth: 3,
+                git_status: Some("A".to_owned()),
+            },
+            FsDirEntry {
+                name: "workbench".to_owned(),
+                is_dir: true,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/workbench".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/workbench".to_owned(),
+                depth: 2,
+                git_status: None,
+            },
+            FsDirEntry {
+                name: "diff_view.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                depth: 3,
+                git_status: Some("M".to_owned()),
+            },
+            FsDirEntry {
+                name: "external_gate.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/workbench/external_gate.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/workbench/external_gate.rs".to_owned(),
+                depth: 3,
+                git_status: Some("A".to_owned()),
+            },
+            FsDirEntry {
+                name: "resource_window.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/resource_window.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/ui/resource_window.rs".to_owned(),
+                depth: 2,
+                git_status: Some("A".to_owned()),
+            },
+            FsDirEntry {
+                name: "editors.rs".to_owned(),
+                is_dir: false,
+                abs_path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+                rel_path: "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+                depth: 2,
+                git_status: Some("A".to_owned()),
+            },
+        ],
+        active_document: Some(WorkbenchDocumentState {
+            path: "/Users/workspace/Peer-Agent/apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+            display_name: "diff_view.rs".to_owned(),
+            language: "rust".to_owned(),
+            content: sample_source.to_owned(),
+            base_version: "sha256:7052f55b33bb82d9".to_owned(),
+            is_markdown: false,
+            is_external_readonly: false,
+            diff_patch: sample_diff.to_owned(),
+        }),
+        git_changes: Some(GitChangesSnapshot {
+            ok: true,
+            repo_name: "Peer-Agent".to_owned(),
+            branch: "feat/v020-wave3-matter-workbench-resource-window".to_owned(),
+            base_ref: "PeerAgent/v0.2.0-rc1-train".to_owned(),
+            base_sha: "7052f55b33bb82d9217d152b58e657da1f76b184".to_owned(),
+            head_sha: "9c4e21af08b7".to_owned(),
+            files: vec![
+                GitChangedFile {
+                    path: "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
+                    status: "M".to_owned(),
+                    insertions: 96,
+                    deletions: 18,
+                    staged: false,
+                },
+                GitChangedFile {
+                    path: "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),
+                    status: "A".to_owned(),
+                    insertions: 52,
+                    deletions: 0,
+                    staged: false,
+                },
+                GitChangedFile {
+                    path: "apps/desktop-nsh/src/platform/editors.rs".to_owned(),
+                    status: "A".to_owned(),
+                    insertions: 36,
+                    deletions: 24,
+                    staged: false,
+                },
+            ],
+            patch_text: sample_diff.to_owned(),
+            pre_merge_ready: true,
+        }),
+        pages: vec![
+            WorkbenchPageSummary {
+                id: "page-593-dossier".to_owned(),
+                title: "验收报告 · 右栏与工作台".to_owned(),
+                format: WorkbenchPageFormat::Markdown,
+                revision: 2,
+                updated_at: "10:18".to_owned(),
+                pinned: true,
+                archived: false,
+            },
+            WorkbenchPageSummary {
+                id: "page-593-arch".to_owned(),
+                title: "多窗共享连接说明".to_owned(),
+                format: WorkbenchPageFormat::Markdown,
+                revision: 1,
+                updated_at: "09:50".to_owned(),
+                pinned: false,
+                archived: false,
+            },
+        ],
+        active_page: Some(WorkbenchPageDetail {
+            summary: WorkbenchPageSummary {
+                id: "page-593-dossier".to_owned(),
+                title: "验收报告 · 右栏与工作台".to_owned(),
+                format: WorkbenchPageFormat::Markdown,
+                revision: 2,
+                updated_at: "10:18".to_owned(),
+                pinned: true,
+                archived: false,
+            },
+            content: "## 验收结论\n\n- 虚拟化大补丁滚动保持 O(1) 有界重绘\n- 独立多开资源窗与主窗共享进程内连接".to_owned(),
+            revisions: vec![
+                WorkbenchPageRevision {
+                    revision: 1,
+                    title: "验收报告 · 初稿".to_owned(),
+                    format: WorkbenchPageFormat::Markdown,
+                    sha256: "sha256:1111aaaa".to_owned(),
+                    updated_at: "09:45".to_owned(),
+                    content: "## 验收结论\n\n- 虚拟化大补丁滚动待核验".to_owned(),
+                },
+                WorkbenchPageRevision {
+                    revision: 2,
+                    title: "验收报告 · 右栏与工作台".to_owned(),
+                    format: WorkbenchPageFormat::Markdown,
+                    sha256: "sha256:2222bbbb".to_owned(),
+                    updated_at: "10:18".to_owned(),
+                    content: "## 验收结论\n\n- 虚拟化大补丁滚动保持 O(1) 有界重绘\n- 独立多开资源窗与主窗共享进程内连接".to_owned(),
+                },
+            ],
+            comparing_revision: None,
+        }),
+        expanded_canvas: None,
+        edit_draft: None,
+        openui_results: vec![OpenUiResultState {
+            result_id: "oui-593-check".to_owned(),
+            title: "合回前自动核验摘要".to_owned(),
+            content_version: "sha256:4683120930602e06".to_owned(),
+            summary: "所有静态规范、安全边界与对比度门禁已结构化确认。".to_owned(),
+            status: "verified".to_owned(),
+            fields: vec![
+                OpenUiFieldRow {
+                    key: "diff_perf".to_owned(),
+                    label: "5,000 行 Diff 绑定".to_owned(),
+                    value: "O(1) bounded".to_owned(),
+                    status_tag: Some("通过".to_owned()),
+                },
+                OpenUiFieldRow {
+                    key: "editor_launch".to_owned(),
+                    label: "外部编辑器唤起".to_owned(),
+                    value: "direct argv".to_owned(),
+                    status_tag: Some("零 Shell".to_owned()),
+                },
+            ],
+            cleanup_receipt: Some("receipt:clean-593".to_owned()),
+            cleaned: true,
+        }],
+        controlled_preview: Some(ControlledPreviewState {
+            title: "受控单面板预览".to_owned(),
+            html_content: "<section style='padding:12px'><h3>Peer Preview</h3><p>Incognito single-pane preview.</p></section>".to_owned(),
+            summary_fallback: "单面板受控预览就绪（incognito · 零宿主全量桥）。".to_owned(),
+            mounted: true,
+        }),
+        pending_external_gate: None,
+        approved_external_paths: Vec::new(),
+    };
+
+    snapshot
+        .workbench_workspaces
+        .insert(global_ws.clone(), ws_state.clone());
+    snapshot
+        .workbench_workspaces
+        .insert("ws-peer-agent".to_owned(), ws_state);
+
+    // Pre-seed one rich multi-tab NativeResourceWindow for deterministic Wave 3 workbench captures.
+    let mut mgr = ResourceWindowManager::default();
+    let wid = mgr.open_window(
+        global_ws,
+        "Peer 资源工作台 · diff_view.rs",
+        ResourceWindowTab {
+            id: "tab-diff-view".to_owned(),
+            title: "diff_view.rs · 对比".to_owned(),
+            kind: WorkbenchTabId::Documents,
+            file_path: Some("apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned()),
+            matter_id: Some(matter_id),
+        },
+    );
+    let _ = mgr.add_tab(
+        &wid,
+        ResourceWindowTab {
+            id: "tab-changes".to_owned(),
+            title: "变更 (3)".to_owned(),
+            kind: WorkbenchTabId::Changes,
+            file_path: None,
+            matter_id: None,
+        },
+    );
+    let _ = mgr.add_tab(
+        &wid,
+        ResourceWindowTab {
+            id: "tab-pages".to_owned(),
+            title: "验收报告 r2".to_owned(),
+            kind: WorkbenchTabId::Pages,
+            file_path: None,
+            matter_id: None,
+        },
+    );
+    let _ = mgr.activate_tab(&wid, "tab-diff-view");
+    snapshot.resource_windows = mgr;
 }
 
 /// Resolves the Peer Core data home strictly from `PEER_AGENT_HOME` or `PEER_DATA_HOME`

@@ -1,4 +1,7 @@
-//! Cross-platform native NSH shell entry points (macOS / Windows / Linux).
+//! Cross-platform native NSH shell entry points (macOS / Windows / Linux)
+//! and safe external editor / file-manager launcher.
+
+pub mod editors;
 
 #[cfg(target_os = "macos")]
 mod macos;

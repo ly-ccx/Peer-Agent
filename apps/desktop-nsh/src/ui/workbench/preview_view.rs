@@ -1,0 +1,240 @@
+//! Lightweight single-panel controlled Preview `WebView` + Native OpenUI view
+//! (ADR 166 D3 focused subtraction boundary).
+//!
+//! Strict boundaries:
+//! - ZERO multi-tab embedded browser or `NativeBrowserWindow` state machine
+//!   (Agent web automation runs 100% through `crates/peer-browser` Rust CDP);
+//! - Ephemeral `incognito(true)`, empty navigation allowlist, zero full host bridge;
+//! - Mounted on demand ONLY when the `Preview` tab is active;
+//! - Coordinated with [`OverlayAirspaceCoordinator`] so any native popover/menu/modal
+//!   immediately suspends the OS WebView surface (preventing Windows WebView2 occlusion);
+//! - Honest graceful fallback when WebKitGTK is unavailable on Linux (`!webview_available`).
+
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
+use nsh_core::{
+    element::{View, WebNavigation, scroll, web_view_html},
+    geometry::px,
+    prelude::*,
+};
+
+use crate::{
+    rpc::{ControlledPreviewState, OpenUiResultState},
+    state::RuntimeBridge,
+    ui::{
+        airspace::OverlayAirspaceCoordinator,
+        canvas::{build_inline_canvas_html, parse_canvas_message},
+        controls::{neutral_badge, raised_section_card},
+        i18n::UiStrings,
+        icons::{PeerIconName, peer_icon},
+        theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_ROW},
+        workbench::openui_view::openui_results_view,
+    },
+};
+
+/// Resolves which preview surface should render given Airspace occlusion & OS WebView support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlledPreviewRenderState {
+    AirspaceSuspended,
+    WebViewUnavailableFallback,
+    LiveIncognitoWebView,
+}
+
+/// Pure testable state resolver for the controlled Preview surface.
+pub fn resolve_controlled_preview_state(
+    airspace_active: bool,
+    webview_available: bool,
+    embedded_capture: bool,
+) -> ControlledPreviewRenderState {
+    if airspace_active {
+        ControlledPreviewRenderState::AirspaceSuspended
+    } else if embedded_capture || !webview_available {
+        ControlledPreviewRenderState::WebViewUnavailableFallback
+    } else {
+        ControlledPreviewRenderState::LiveIncognitoWebView
+    }
+}
+
+/// Renders the lightweight single-panel controlled Preview + native OpenUI interactive results.
+#[allow(clippy::too_many_arguments)]
+pub fn workbench_preview_view(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    preview: Option<&ControlledPreviewState>,
+    openui_results: &[OpenUiResultState],
+    airspace: OverlayAirspaceCoordinator,
+    webview_available_override: Option<bool>,
+    on_cleanup_openui: Rc<dyn Fn(String)>,
+) -> View {
+    let p = theme.get().palette();
+    let web_ref = element_ref();
+    let embedded_capture = RuntimeBridge::global().is_embedded_capture();
+    let wv_avail = signal(webview_available_override.unwrap_or(false));
+
+    if webview_available_override.is_none() && !embedded_capture {
+        let _probe = spawn(async move {
+            let avail = web_view_available().await;
+            let _ = wv_avail.try_set(avail);
+        });
+    }
+
+    let preview_cloned = preview.cloned();
+    let preview_card =
+        raised_section_card(theme)
+            .p(px(11.0))
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(peer_icon(PeerIconName::Monitor, 14.0, p.graphite_soft))
+                            .child(
+                                text(preview.map(|pr| pr.title.clone()).unwrap_or_else(|| {
+                                    strings.wb_preview_controlled_title.to_owned()
+                                }))
+                                .text_size(px(FONT_SIZE_META))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.graphite_base),
+                            ),
+                    )
+                    .child(neutral_badge(theme, "incognito")),
+            )
+            .child(dynamic(move || {
+                let pal = theme.get().palette();
+                let dark = theme.get().is_dark();
+                let state = resolve_controlled_preview_state(
+                    airspace.is_active(),
+                    wv_avail.get(),
+                    embedded_capture,
+                );
+                match state {
+                    ControlledPreviewRenderState::AirspaceSuspended => view()
+                        .h(px(136.0))
+                        .p(px(12.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(pal.paper_sunken)
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(peer_icon(PeerIconName::Monitor, 15.0, pal.graphite_soft))
+                        .child(
+                            text(strings.wb_preview_airspace_paused)
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(pal.graphite_soft),
+                        ),
+                    ControlledPreviewRenderState::WebViewUnavailableFallback => {
+                        let summary = preview_cloned
+                            .as_ref()
+                            .map(|pr| pr.summary_fallback.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| strings.wb_preview_linux_fallback.to_owned());
+                        view()
+                            .p(px(12.0))
+                            .rounded(px(RADIUS_ROW))
+                            .bg(pal.paper_sunken)
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(peer_icon(PeerIconName::Info, 14.0, pal.graphite_soft))
+                                    .child(
+                                        text(strings.wb_preview_linux_fallback)
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.graphite_base),
+                                    ),
+                            )
+                            .child(
+                                text(summary)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(pal.graphite_soft),
+                            )
+                    }
+                    ControlledPreviewRenderState::LiveIncognitoWebView => {
+                        let raw_html = preview_cloned
+                            .as_ref()
+                            .map(|pr| pr.html_content.as_str())
+                            .unwrap_or("<div>Ready</div>");
+                        match build_inline_canvas_html(raw_html, dark) {
+                            Ok(html) => view().w_full().h(px(220.0)).child(
+                                web_view_html(html, None)
+                                    .incognito(true)
+                                    .allow_navigation(Vec::<String>::new())
+                                    .element_ref(&web_ref)
+                                    .on_load(|_: &WebNavigation| {})
+                                    .on_message(|raw: &str| {
+                                        let _ = parse_canvas_message(raw);
+                                    })
+                                    .on_error(|_: &str| {})
+                                    .flex_1(),
+                            ),
+                            Err(_) => view().p(px(10.0)).child(
+                                text(strings.canvas_oversize_notice)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(pal.state_warn),
+                            ),
+                        }
+                    }
+                }
+            }));
+
+    let openui_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            text(strings.wb_openui_heading)
+                .text_size(px(FONT_SIZE_META))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.graphite_base),
+        )
+        .child(openui_results_view(
+            theme,
+            strings,
+            openui_results,
+            on_cleanup_openui,
+        ));
+
+    view().flex_1().min_h_0().w_full().child(
+        scroll().flex_1().child(
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(preview_card)
+                .child(openui_section),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controlled_preview_suspends_on_airspace_and_falls_back_without_webkitgtk() {
+        assert_eq!(
+            resolve_controlled_preview_state(true, true, false),
+            ControlledPreviewRenderState::AirspaceSuspended
+        );
+        assert_eq!(
+            resolve_controlled_preview_state(false, false, false),
+            ControlledPreviewRenderState::WebViewUnavailableFallback
+        );
+        assert_eq!(
+            resolve_controlled_preview_state(false, true, false),
+            ControlledPreviewRenderState::LiveIncognitoWebView
+        );
+    }
+}

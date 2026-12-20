@@ -5,8 +5,10 @@
 
 pub mod conversation;
 pub mod group;
+pub mod matter;
 pub mod runtime;
 pub mod types;
+pub mod workbench;
 
 pub use conversation::{
     AnswerDecisionRequest, ApprovalDecisionState, AttachmentKind, BotActivityNotification,
@@ -24,6 +26,14 @@ pub use group::{
     GroupMentionSpan, GroupMutationResponse, GroupWindowResponse, SendGroupChatRequest,
     UpdateGroupChatRequest, decode_group_window, validate_group_editor_input,
 };
+pub use matter::{
+    MatterArtifactMeta, MatterClosePreviewResponse, MatterCloseRequest, MatterClosingBlocker,
+    MatterCollaborationEvent, MatterDeliveryCandidate, MatterDetailSnapshot, MatterDiffSummary,
+    MatterForceCloseRequest, MatterGetRequest, MatterHandoffRuntimeRequest,
+    MatterReadArtifactRequest, MatterRequestRevisionRequest, MatterRunItem, MatterWaitKind,
+    MatterWaitLinkItem, MatterWaitState, MatterWorktreeFacts, MatterWorktreeHandoffRequest,
+    decode_close_preview, decode_matter_detail, decode_matter_events,
+};
 pub use runtime::{
     GitOverviewState, GitRepoSummary, InputPredictionCandidate, InputPredictionRequest,
     ManagedWorktreeItem, RuntimeCatalogState, RuntimeEngineOption, RuntimeModelOption,
@@ -37,6 +47,16 @@ pub use types::{
     MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1, MatterProjectionItem,
     ProjectionSnapshot, ReadAvatarResponse, ReadProjectionRequest, RuntimeBinding,
     SettingsAppearance, SettingsAppearanceMode, SettingsSnapshot, WorkspaceSummary,
+};
+pub use workbench::{
+    ControlledPreviewState, DiffLineKind, DiffLineRow, DiffSplitRow, ExpandedCanvasArtifact,
+    ExternalPreviewRequest, FsDirEntry, GitChangedFile, GitChangesSnapshot, OpenUiFieldRow,
+    OpenUiResultState, ParsedDiffDocument, ReadDirResponse, ReadFileResponse,
+    ResourceEditDraftState, SelectionFeedbackItem, WorkbenchDocumentState, WorkbenchPageDetail,
+    WorkbenchPageFormat, WorkbenchPageRevision, WorkbenchPageSummary, WorkbenchPlanItem,
+    WorkbenchWorkspaceState, build_simple_unified_diff, build_split_rows, decode_file_read,
+    decode_page_list, decode_read_dir, detect_language_from_path, parse_unified_diff,
+    short_version_tag,
 };
 
 use peer_core_rpc::{
@@ -734,6 +754,508 @@ impl PeerRpcClient {
             global_preferences,
             workspaces,
         })
+    }
+
+    // ── Wave 3: Matter Detail, Collaboration, Runs, Worktree Handoff & Closing ──
+
+    /// Lists Matters in a workspace (`project.matter.list`).
+    pub async fn matter_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.matter.list",
+                json!({ "workspaceId": workspace_id, "version": 1 }),
+            )
+            .await
+    }
+
+    /// Reads complete Matter details (`project.matter.get`), including runs and paginated events.
+    pub async fn matter_get(
+        &self,
+        req: &MatterGetRequest,
+    ) -> Result<Option<MatterDetailSnapshot>, LocalCoreError> {
+        let raw = self
+            .inner
+            .request("project.matter.get", req.to_params())
+            .await?;
+        Ok(decode_matter_detail(&req.workspace_id, &raw))
+    }
+
+    /// Reads a Matter collaboration artifact such as `spec.md`, `report.md`, or `diff.json`
+    /// (`project.matter.read_artifact`).
+    pub async fn matter_read_artifact(
+        &self,
+        req: &MatterReadArtifactRequest,
+    ) -> Result<String, LocalCoreError> {
+        let raw = self
+            .inner
+            .request("project.matter.read_artifact", req.to_params())
+            .await?;
+        Ok(raw
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    /// Reads paginated collaboration & decision events (`project.matter.events`).
+    pub async fn matter_events(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<MatterCollaborationEvent>, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.matter.events",
+                json!({
+                    "workspaceId": workspace_id,
+                    "matterId": matter_id,
+                    "afterSeq": after_seq,
+                    "limit": limit,
+                    "version": 1,
+                }),
+            )
+            .await?;
+        Ok(decode_matter_events(&raw))
+    }
+
+    /// Exports a full Matter Markdown dossier (`project.matter.export_markdown`).
+    pub async fn matter_export_markdown(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+    ) -> Result<String, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.matter.export_markdown",
+                json!({
+                    "workspaceId": workspace_id,
+                    "matterId": matter_id,
+                    "version": 1,
+                }),
+            )
+            .await?;
+        Ok(raw
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    /// Previews closing requirements & active blockers (`project.matter.close_preview`).
+    pub async fn matter_close_preview(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+    ) -> Result<MatterClosePreviewResponse, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.matter.close_preview",
+                json!({
+                    "workspaceId": workspace_id,
+                    "matterId": matter_id,
+                    "version": 1,
+                }),
+            )
+            .await?;
+        Ok(decode_close_preview(&raw))
+    }
+
+    /// Closes a Matter normally once closing blockers are cleared (`project.matter.close`).
+    pub async fn matter_close(&self, req: &MatterCloseRequest) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
+        params.insert("matterId".to_owned(), json!(req.matter_id));
+        params.insert("revision".to_owned(), json!(req.revision));
+        if let Some(br) = req.brief_revision {
+            params.insert("briefRevision".to_owned(), json!(br));
+        }
+        params.insert("operationId".to_owned(), json!(req.operation_id));
+        if let Some(ref s) = req.summary {
+            params.insert("summary".to_owned(), json!(s));
+        }
+        params.insert("version".to_owned(), json!(1));
+        self.inner
+            .request("project.matter.close", Value::Object(params))
+            .await
+    }
+
+    /// Force-closes a Matter while preserving all active closing blockers in the audit log
+    /// (`project.matter.force_close`).
+    pub async fn matter_force_close(
+        &self,
+        req: &MatterForceCloseRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
+        params.insert("matterId".to_owned(), json!(req.matter_id));
+        params.insert("revision".to_owned(), json!(req.revision));
+        if let Some(br) = req.brief_revision {
+            params.insert("briefRevision".to_owned(), json!(br));
+        }
+        params.insert("operationId".to_owned(), json!(req.operation_id));
+        params.insert("force".to_owned(), json!(true));
+        params.insert("forceReason".to_owned(), json!(req.force_reason));
+        params.insert("reconcileUnknown".to_owned(), json!(req.reconcile_unknown));
+        params.insert("version".to_owned(), json!(1));
+        self.inner
+            .request("project.matter.force_close", Value::Object(params))
+            .await
+    }
+
+    /// Reopens a settled or cancelled Matter (`project.matter.reopen`).
+    pub async fn matter_reopen(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        revision: u64,
+        brief_revision: Option<u64>,
+        operation_id: &str,
+        reason: &str,
+    ) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceId".to_owned(), json!(workspace_id));
+        params.insert("matterId".to_owned(), json!(matter_id));
+        params.insert("revision".to_owned(), json!(revision));
+        if let Some(br) = brief_revision {
+            params.insert("briefRevision".to_owned(), json!(br));
+        }
+        params.insert("operationId".to_owned(), json!(operation_id));
+        params.insert("reason".to_owned(), json!(reason));
+        params.insert("version".to_owned(), json!(1));
+        self.inner
+            .request("project.matter.reopen", Value::Object(params))
+            .await
+    }
+
+    /// Requests a revision pass on a Matter (`project.matter.request_revision`).
+    pub async fn matter_request_revision(
+        &self,
+        req: &MatterRequestRevisionRequest,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.matter.request_revision",
+                json!({
+                    "workspaceId": req.workspace_id,
+                    "matterId": req.matter_id,
+                    "expectedRevision": req.expected_revision,
+                    "body": req.body,
+                    "mustFix": req.must_fix,
+                    "operationId": req.operation_id,
+                    "version": 1,
+                }),
+            )
+            .await
+    }
+
+    /// Hands off Matter execution to another configured runtime engine (`project.matter.handoff_runtime`).
+    pub async fn matter_handoff_runtime(
+        &self,
+        req: &MatterHandoffRuntimeRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
+        params.insert("matterId".to_owned(), json!(req.matter_id));
+        params.insert("operationId".to_owned(), json!(req.operation_id));
+        params.insert("targetRuntime".to_owned(), json!(req.target_runtime));
+        params.insert("instruction".to_owned(), json!(req.instruction));
+        if let Some(ref token) = req.preview_token {
+            params.insert("previewToken".to_owned(), json!(token));
+        }
+        if let Some(rev) = req.revision {
+            params.insert("revision".to_owned(), json!(rev));
+        }
+        params.insert("version".to_owned(), json!(1));
+        self.inner
+            .request("project.matter.handoff_runtime", Value::Object(params))
+            .await
+    }
+
+    /// Resolves managed worktree delivery / integration / conflict actions (`project.worktree.handoff_resolve`).
+    pub async fn worktree_handoff_resolve(
+        &self,
+        req: &MatterWorktreeHandoffRequest,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.worktree.handoff_resolve",
+                json!({
+                    "workspaceId": req.workspace_id,
+                    "matterId": req.matter_id,
+                    "operationId": req.operation_id,
+                    "action": req.action,
+                    "cleanup_worktree": req.cleanup_worktree,
+                }),
+            )
+            .await
+    }
+
+    /// Retries Matter finalization follow-up (`project.matter.retry_finalization`).
+    pub async fn matter_retry_finalization(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        operation_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.matter.retry_finalization",
+                json!({
+                    "workspaceId": workspace_id,
+                    "matterId": matter_id,
+                    "operationId": operation_id,
+                    "version": 1,
+                }),
+            )
+            .await
+    }
+
+    // ── Wave 3: Workbench FS, External Preview Gate, Git, Pages, ResourceEdit & OpenUI ──
+
+    /// Lists entries in a workspace directory (`fs.read_dir`).
+    pub async fn fs_read_dir(
+        &self,
+        abs_path: &str,
+        workspace_root: Option<&str>,
+    ) -> Result<ReadDirResponse, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("absPath".to_owned(), json!(abs_path));
+        if let Some(root) = workspace_root {
+            params.insert("workspaceRoot".to_owned(), json!(root));
+        }
+        let raw = self
+            .inner
+            .request("fs.read_dir", Value::Object(params))
+            .await?;
+        Ok(decode_read_dir(&raw, workspace_root.unwrap_or(abs_path)))
+    }
+
+    /// Reads a scoped workspace file or approved external preview file (`file.read`).
+    pub async fn file_read(
+        &self,
+        abs_path: &str,
+        workspace_root: Option<&str>,
+        preview_token: Option<&str>,
+    ) -> Result<ReadFileResponse, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("absPath".to_owned(), json!(abs_path));
+        if let Some(root) = workspace_root {
+            params.insert("workspaceRoot".to_owned(), json!(root));
+        }
+        if let Some(token) = preview_token {
+            params.insert("previewToken".to_owned(), json!(token));
+        }
+        let raw = self
+            .inner
+            .request("file.read", Value::Object(params))
+            .await?;
+        Ok(decode_file_read(&raw))
+    }
+
+    /// Requests or confirms a one-time external read-only preview token (`file.request_preview`).
+    pub async fn file_request_preview(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        path: &str,
+        challenge: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "reference".to_owned(),
+            json!({
+                "workspaceId": workspace_id,
+                "path": path,
+                "kind": "file",
+            }),
+        );
+        params.insert("conversationId".to_owned(), json!(conversation_id));
+        if let Some(ch) = challenge {
+            params.insert("challenge".to_owned(), json!(ch));
+        }
+        self.inner
+            .request("file.request_preview", Value::Object(params))
+            .await
+    }
+
+    /// Reads Git diff patch for a workspace file (`git.diff`).
+    pub async fn git_diff(
+        &self,
+        workspace_root: &str,
+        rel_path: Option<&str>,
+        comparison: Option<&str>,
+    ) -> Result<String, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceRoot".to_owned(), json!(workspace_root));
+        if let Some(rp) = rel_path {
+            params.insert("relPath".to_owned(), json!(rp));
+        }
+        if let Some(cmp) = comparison {
+            params.insert("comparison".to_owned(), json!(cmp));
+        }
+        let raw = self
+            .inner
+            .request("git.diff", Value::Object(params))
+            .await?;
+        Ok(raw
+            .get("diffText")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    /// Reads Git diff patch across a commit range (`git.diff_range`).
+    pub async fn git_diff_range(
+        &self,
+        workspace_root: &str,
+        from_ref: &str,
+        to_ref: Option<&str>,
+    ) -> Result<String, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("workspaceRoot".to_owned(), json!(workspace_root));
+        params.insert("fromRef".to_owned(), json!(from_ref));
+        if let Some(tr) = to_ref {
+            params.insert("toRef".to_owned(), json!(tr));
+        }
+        let raw = self
+            .inner
+            .request("git.diff_range", Value::Object(params))
+            .await?;
+        Ok(raw
+            .get("diffText")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    /// Reads project Git status summary (`project.git.status`).
+    pub async fn project_git_status(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("project.git.status", json!({ "workspaceId": workspace_id }))
+            .await
+    }
+
+    /// Lists versioned Pages (`page.list`).
+    pub async fn page_list(
+        &self,
+        owner_bot_id: Option<&str>,
+    ) -> Result<Vec<WorkbenchPageSummary>, LocalCoreError> {
+        let params = match owner_bot_id {
+            Some(owner) => json!({ "ownerBotId": owner }),
+            None => json!({}),
+        };
+        let raw = self.inner.request("page.list", params).await?;
+        Ok(decode_page_list(&raw))
+    }
+
+    /// Reads a Page body at optional historical revision (`page.get`).
+    pub async fn page_get(
+        &self,
+        page_id: &str,
+        revision: Option<u64>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut params = serde_json::Map::new();
+        params.insert("pageId".to_owned(), json!(page_id));
+        if let Some(rev) = revision {
+            params.insert("revision".to_owned(), json!(rev));
+        }
+        self.inner.request("page.get", Value::Object(params)).await
+    }
+
+    /// Lists revision history for a Page (`page.revisions`).
+    pub async fn page_revisions(&self, page_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("page.revisions", json!({ "pageId": page_id }))
+            .await
+    }
+
+    /// Lists persisted ResourceEdit drafts for a workspace (`resource_edit.list`).
+    pub async fn resource_edit_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "resource_edit.list",
+                json!({
+                    "request": {
+                        "recipient": {
+                            "workspaceId": workspace_id,
+                            "conversationId": format!("bot:{workspace_id}"),
+                        }
+                    }
+                }),
+            )
+            .await
+    }
+
+    /// Saves a ResourceEdit text draft (`resource_edit.save`).
+    pub async fn resource_edit_save(
+        &self,
+        draft_id: &str,
+        expected_revision: u64,
+        text: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "resource_edit.save",
+                json!({
+                    "request": {
+                        "draftId": draft_id,
+                        "expectedRevision": expected_revision,
+                        "text": text,
+                    }
+                }),
+            )
+            .await
+    }
+
+    /// Submits a ResourceEdit draft with baseline version verification (`resource_edit.submit`).
+    pub async fn resource_edit_submit(
+        &self,
+        draft_id: &str,
+        expected_revision: u64,
+        operation_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "resource_edit.submit",
+                json!({
+                    "request": {
+                        "draftId": draft_id,
+                        "expectedRevision": expected_revision,
+                        "requestId": operation_id,
+                    }
+                }),
+            )
+            .await
+    }
+
+    /// Reads OpenUI interactive result state (`interactive_results.read_state`).
+    pub async fn interactive_read_state(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        result_id: &str,
+        content_version: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "interactive_results.read_state",
+                json!({
+                    "reference": {
+                        "owner": {
+                            "workspaceId": workspace_id,
+                            "conversationId": conversation_id,
+                        },
+                        "resultId": result_id,
+                        "contentVersion": content_version,
+                    }
+                }),
+            )
+            .await
     }
 
     /// Gracefully shuts down the client (and isolated daemon if `shutdown_if_last`).

@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use nsh_core::{
     element::{View, scroll},
     geometry::px,
@@ -23,6 +25,7 @@ use crate::{
             CARD_HEADER_HEIGHT, FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
             FrostPalette, FrostTheme, RADIUS_CHIP, RADIUS_ROW, WORK_PANEL_WIDTH,
         },
+        workbench::WorkbenchTabId,
     },
 };
 
@@ -36,6 +39,8 @@ pub fn work_panel_card(
     archive_expanded: Signal<bool>,
     on_close: impl Fn() + 'static,
     on_open_history: impl Fn() + 'static,
+    on_open_matter: Rc<dyn Fn(String)>,
+    on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
 ) -> View {
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
@@ -136,11 +141,18 @@ pub fn work_panel_card(
                         strings,
                         &active_items,
                         highlighted_matter_id,
+                        on_open_matter,
                         dark,
                         p,
                     ))
                     // Section 2: 项目工作台 (`产出与文档 >` & `自动化与守望 >`)
-                    .child(workbench_section(theme, strings, dark, p))
+                    .child(workbench_section(
+                        theme,
+                        strings,
+                        on_open_workbench,
+                        dark,
+                        p,
+                    ))
                     // Section 3: 历史与归档 collapsible strip
                     .child(archive_section(
                         theme,
@@ -153,12 +165,14 @@ pub fn work_panel_card(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matters_section(
     theme: Signal<FrostTheme>,
     locale: Locale,
     strings: UiStrings,
     active_items: &[MatterProjectionItem],
     highlighted_matter_id: Signal<Option<String>>,
+    on_open_matter: Rc<dyn Fn(String)>,
     dark: bool,
     p: FrostPalette,
 ) -> View {
@@ -216,6 +230,7 @@ fn matters_section(
             locale,
             is_selected,
             highlighted_matter_id,
+            Rc::clone(&on_open_matter),
             dark,
             p,
         ));
@@ -230,6 +245,7 @@ fn matter_row(
     locale: Locale,
     is_selected: bool,
     highlighted_matter_id: Signal<Option<String>>,
+    on_open_matter: Rc<dyn Fn(String)>,
     dark: bool,
     p: FrostPalette,
 ) -> View {
@@ -255,7 +271,10 @@ fn matter_row(
             p.paper_raised.opacity(0.0)
         })
         .hover(move |s| s.bg(hover_bg))
-        .on_press(move || highlighted_matter_id.set(Some(matter_id.clone())))
+        .on_press(move || {
+            highlighted_matter_id.set(Some(matter_id.clone()));
+            on_open_matter(matter_id.clone());
+        })
         .label(title.clone())
         .child(crafted_object_icon(CraftedObjectKind::Matter, 24.0, dark))
         .child(
@@ -308,11 +327,14 @@ fn matter_row(
 fn workbench_section(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
+    on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
     dark: bool,
     p: FrostPalette,
 ) -> View {
     let hover_bg = p.paper_hover;
-    let entry_row = |leading: View, label_str: &'static str| {
+    let open_docs = Rc::clone(&on_open_workbench);
+    let open_plan = Rc::clone(&on_open_workbench);
+    let entry_row = |leading: View, label_str: &'static str, on_click: Rc<dyn Fn()>| {
         view()
             .w_full()
             .h(px(36.0))
@@ -323,6 +345,7 @@ fn workbench_section(
             .justify_between()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .on_press(move || on_click())
             .label(label_str)
             .child(
                 view()
@@ -362,8 +385,13 @@ fn workbench_section(
         .child(entry_row(
             crafted_object_icon(CraftedObjectKind::Markdown, 24.0, dark),
             strings.documents_entry,
+            Rc::new(move || open_docs(WorkbenchTabId::Files)),
         ))
-        .child(entry_row(auto_icon, strings.automations_entry))
+        .child(entry_row(
+            auto_icon,
+            strings.automations_entry,
+            Rc::new(move || open_plan(WorkbenchTabId::Plan)),
+        ))
 }
 
 fn archive_section(

@@ -11,8 +11,9 @@
 
 use crate::{
     state::{
-        AppCommand, CapturePopoverMode, RuntimeBridge, ShellViewMode,
+        AppCommand, CapturePopoverMode, RightPanelRoute, RuntimeBridge, ShellViewMode,
         apply_wave1_verification_fixture, apply_wave2_verification_fixture,
+        apply_wave3_verification_fixture,
     },
     ui::{self, theme::FrostTheme},
 };
@@ -148,6 +149,7 @@ struct ShotSpec {
     select_group: Option<&'static str>,
     select_bot_idx: Option<usize>,
     popover: CapturePopoverMode,
+    right_route: Option<RightPanelRoute>,
 }
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
@@ -234,9 +236,14 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
 
     let capture_suite = env::var("PEER_NSH_CAPTURE_SUITE").unwrap_or_default();
     let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
+    let is_wave3 = capture_suite.eq_ignore_ascii_case("wave3");
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
-    if is_wave2 {
+    if is_wave3 {
+        bridge.update_snapshot(apply_wave3_verification_fixture);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(320));
+    } else if is_wave2 {
         bridge.update_snapshot(apply_wave2_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(300));
@@ -246,7 +253,50 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs: Vec<ShotSpec> = if is_wave2 {
+    let specs: Vec<ShotSpec> = if is_wave3 {
+        vec![
+            ShotSpec {
+                key: "matterDetailPaper",
+                file: "wave3-matter-detail-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: Some(RightPanelRoute::MatterDetail("matter-w3-593".to_owned())),
+            },
+            ShotSpec {
+                key: "matterDetailObsidian",
+                file: "wave3-matter-detail-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: Some(RightPanelRoute::MatterDetail("matter-w3-593".to_owned())),
+            },
+            ShotSpec {
+                key: "workbenchDiffPaper",
+                file: "wave3-workbench-diff-paper-2x.png",
+                mode: ShellViewMode::ResourceWindowPreview,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+                right_route: None,
+            },
+            ShotSpec {
+                key: "workbenchDiffObsidian",
+                file: "wave3-workbench-diff-obsidian-2x.png",
+                mode: ShellViewMode::ResourceWindowPreview,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+                right_route: None,
+            },
+        ]
+    } else if is_wave2 {
         vec![
             ShotSpec {
                 key: "conversationPaper",
@@ -256,6 +306,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
             ShotSpec {
                 key: "conversationObsidian",
@@ -265,6 +316,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
             ShotSpec {
                 key: "groupComposerPaper",
@@ -274,6 +326,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: Some("grp-v020-train"),
                 select_bot_idx: None,
                 popover: CapturePopoverMode::MentionPicker,
+                right_route: None,
             },
             ShotSpec {
                 key: "groupComposerObsidian",
@@ -283,6 +336,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: Some("grp-v020-train"),
                 select_bot_idx: None,
                 popover: CapturePopoverMode::MentionPicker,
+                right_route: None,
             },
         ]
     } else {
@@ -295,6 +349,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
             ShotSpec {
                 key: "shellObsidian",
@@ -304,6 +359,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
             ShotSpec {
                 key: "catsIconsPaper",
@@ -313,6 +369,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
             ShotSpec {
                 key: "catsIconsObsidian",
@@ -322,6 +379,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_group: None,
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
+                right_route: None,
             },
         ]
     };
@@ -339,6 +397,9 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             bridge.send_ui_command(AppCommand::SelectBot(idx));
         }
         bridge.send_ui_command(AppCommand::SetCapturePopover(spec.popover));
+        if let Some(ref route) = spec.right_route {
+            bridge.send_ui_command(AppCommand::SetRightPanelRoute(route.clone()));
+        }
         bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
         surface.set_appearance(if spec.theme.is_dark() {
             platform::Appearance::Dark
