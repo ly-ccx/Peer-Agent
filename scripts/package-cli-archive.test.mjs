@@ -141,6 +141,10 @@ describe('macOS CLI signed helper assembly', () => {
     assert.match(cli.slice(prepare, archive), /if: matrix\.target == 'darwin-arm64'/);
     assert.doesNotMatch(cli, /setup-bun/);
     assert.doesNotMatch(cli, /@peer-agent\/tui build/);
+    const macBuild = cli.split('if [[ "$RUNNER_OS" == "macOS" ]]; then')[1].split('else')[0];
+    for (const bin of ['peer-native', 'peer-credential-helper']) {
+      assert.ok(macBuild.includes(`--bin ${bin} -- -C link-arg=-Wl,-exported_symbol,_main`));
+    }
     assert.match(cli, /cargo build --locked --release -p peer-cli --bin peer-native/);
   });
 });

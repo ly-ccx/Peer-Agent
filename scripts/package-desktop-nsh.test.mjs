@@ -10,6 +10,7 @@ import {
   computeFileSha256,
   detectMacSigningIdentity,
   packageLinux,
+  packageMacos,
   packageWindows,
   renderLinuxAppRun,
   renderLinuxDebControl,
@@ -84,6 +85,41 @@ test('signing identity resolution never silently downgrades to ad-hoc when Devel
   });
   assert.equal(detected.identity, 'Developer ID Application: Xu Chu (82672N97RP)');
   assert.equal(detected.isDeveloperId, true);
+});
+
+test('macOS stages only the bundle icon and restricts exports on final binaries', {
+  skip: process.platform !== 'darwin',
+}, (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'peer-nsh-mac-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fixture = path.join(dir, 'binary');
+  writeFileSync(fixture, 'peer-helper-version:0.2.0-rc.1!');
+  writeFileSync(path.join(dir, 'catalog.json'), '{}');
+  const builds = [];
+  const staged = new Error('stop before signing');
+  assert.throws(() => packageMacos({
+    version: '0.2.0-rc.1',
+    outDir: dir,
+    marketplaceDir: dir,
+    nshBin: fixture,
+    coreBin: fixture,
+    helperBin: fixture,
+    runner(command, args) {
+      if (command === '/usr/bin/xattr') throw staged;
+      assert.equal(command, 'cargo');
+      builds.push(args);
+    },
+  }), (error) => error === staged);
+
+  const resources = path.join(dir, 'Peer Agent.app/Contents/Resources');
+  assert.ok(existsSync(path.join(resources, 'icon.icns')));
+  assert.ok(!existsSync(path.join(resources, 'app-icons')));
+  assert.deepEqual(builds.map(args => args[args.indexOf('--bin') + 1]),
+    ['peer-desktop-nsh', 'peer-native', 'peer-credential-helper']);
+  for (const args of builds) {
+    assert.equal(args[0], 'rustc');
+    assert.deepEqual(args.slice(-3), ['--', '-C', 'link-arg=-Wl,-exported_symbol,_main']);
+  }
 });
 
 test('helper embedded version marker validator enforces exact version match fail-closed', () => {
