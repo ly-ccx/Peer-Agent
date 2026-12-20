@@ -163,6 +163,21 @@ fn reset(service: &mut UpdaterService) {
         ..Default::default()
     };
 }
+
+fn resolve_windows_install_root(executable: &Path) -> Option<PathBuf> {
+    let root = executable.parent()?;
+    // Core discovery also searches the parent of a Cargo target directory.
+    // Only a helper inside this installation may authorize replacing its root.
+    [
+        "peer-native.exe",
+        "resources/bin/peer-native.exe",
+        "bin/peer-native.exe",
+    ]
+    .iter()
+    .any(|path| root.join(path).is_file())
+    .then(|| root.to_owned())
+}
+
 fn target() -> Option<InstallTarget> {
     if cfg!(target_os = "linux") {
         return AppImageInstaller::from_env()
@@ -176,11 +191,7 @@ fn target() -> Option<InstallTarget> {
             .find(|p| p.extension().is_some_and(|v| v == "app"))?
             .to_owned()
     } else {
-        let dir = executable.parent()?;
-        if !dir.join("peer-native.exe").is_file() {
-            return None;
-        }
-        dir.to_owned()
+        resolve_windows_install_root(&executable)?
     };
     Some(InstallTarget::Directory { root, executable })
 }
@@ -218,7 +229,80 @@ fn publish(bridge: &RuntimeBridge, s: &UpdaterSnapshot) {
         center.latest_version.clone_from(&s.available_version);
         center.release_notes = s.release_notes.clone().unwrap_or_default();
         center.phase = s.phase.as_str().into();
-        center.last_checked_label = s.last_checked_at_ms.map(|t| t.to_string());
+        center.last_checked_label = s
+            .last_checked_at_ms
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|utc| {
+                let prefix = if state.locale.starts_with("zh") {
+                    "上次检查"
+                } else {
+                    "Last checked"
+                };
+                let local = utc.with_timezone(&chrono::Local);
+                format!("{prefix} {}", local.format("%Y-%m-%d %H:%M"))
+            });
         state.updater_state = s.clone();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_install_root_accepts_packaged_and_legacy_layouts() {
+        for relative in [
+            "resources/bin/peer-native.exe",
+            "bin/peer-native.exe",
+            "peer-native.exe",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let helper = dir.path().join(relative);
+            fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            fs::write(helper, []).unwrap();
+            let exe = dir.path().join("Peer Agent.exe");
+            assert_eq!(
+                resolve_windows_install_root(&exe).as_deref(),
+                Some(dir.path()),
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_install_root_rejects_unpacked_development_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("debug");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("peer-native.exe"), []).unwrap();
+        let exe = root.join("peer-desktop-nsh.exe");
+        assert_eq!(resolve_windows_install_root(&exe), None);
+        fs::create_dir(root.join("peer-native.exe")).unwrap();
+        assert_eq!(resolve_windows_install_root(&exe), None);
+    }
+
+    #[test]
+    fn published_check_time_is_localized_to_minutes_without_raw_milliseconds() {
+        let bridge = RuntimeBridge::new_isolated();
+        let timestamp = 1_797_801_900_123_i64;
+        let local = chrono::DateTime::<chrono::Local>::from(
+            std::time::UNIX_EPOCH + Duration::from_millis(timestamp as u64),
+        );
+        let mut snapshot = UpdaterSnapshot {
+            last_checked_at_ms: Some(timestamp),
+            ..Default::default()
+        };
+        for (locale, prefix) in [("zh-CN", "上次检查"), ("en-US", "Last checked")] {
+            bridge.update_snapshot(|s| s.locale = locale.into());
+            publish(&bridge, &snapshot);
+            let label = bridge.snapshot().update_center.last_checked_label.unwrap();
+            assert_eq!(label, format!("{prefix} {}", local.format("%F %R")));
+            assert!(!label.contains(&timestamp.to_string()));
+        }
+        for invalid in [None, Some(i64::MAX)] {
+            snapshot.last_checked_at_ms = invalid;
+            publish(&bridge, &snapshot);
+            assert_eq!(bridge.snapshot().update_center.last_checked_label, None);
+        }
+    }
 }
