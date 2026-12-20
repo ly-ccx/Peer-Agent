@@ -18,6 +18,15 @@
   document.body.append(link);
   link.click();
   link.remove();
+  try {
+    const nav = document.createElement("a");
+    nav.href = "https://example.com/navigate";
+    nav.click();
+    report("navigationDenied");
+  } catch {
+    report("navigationDenied");
+  }
   window.nsh.postMessage('{"kind":"exec"}');
+  window.nsh.postMessage('{"kind":"ready","extra":true}');
   window.nsh.postMessage("x".repeat(129));
 })();

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'nonce-CSP_NONCE'; style-src 'nonce-CSP_NONCE'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <style nonce="CSP_NONCE">
+      :root {
+        color-scheme: THEME;
+        background: light-dark(#fafafb, #19191c);
+        color: light-dark(#1a1b1e, #f2f3f5);
+      }
+      html, body {
+        margin: 0;
+        padding: 10px 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: light-dark(#fafafb, #19191c);
+        color: light-dark(#1a1b1e, #f2f3f5);
+      }
+      svg {
+        max-width: 100%;
+        height: auto;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="peer-mermaid-stage">MERMAID_SVG</div>
+    <script nonce="CSP_NONCE">
+      const report = (kind) => {
+        if (window.nsh && typeof window.nsh.postMessage === "function") {
+          window.nsh.postMessage(JSON.stringify({ kind }));
+        }
+      };
+      document.addEventListener("click", (event) => {
+        const anchor = event.target && event.target.closest ? event.target.closest("a") : null;
+        if (!anchor) return;
+        event.preventDefault();
+        report(anchor.hasAttribute("download") ? "downloadDenied" : "navigationDenied");
+      }, true);
+      report("ready");
+    </script>
+  </body>
+</html>

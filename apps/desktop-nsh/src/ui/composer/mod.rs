@@ -1,0 +1,573 @@
+//! Full-featured Frost v2 Composer (`BotComposer.tsx` 1:1):
+//! - Adaptive multiline input (`Enter` submits, `Shift+Enter` newline) with strict
+//!   CJK / macOS `NSTextInputClient` IME composition guard;
+//! - ADR 115 ghost input prediction (debounced one-shot request on edit, zero idle
+//!   timer, `Tab` accept, `Esc`/edit/blur cancel);
+//! - QuoteChip & Attachment strip (`+` native picker, file drop, clipboard image
+//!   paste with 48 MiB ceiling);
+//! - Bottom toolbar with narrow-column responsive compaction (left permission +
+//!   worktree baseline pills compact automatically in 3-pane `1280pt` mode so
+//!   right unified runtime+model+effort capsule & circular G-tier send/stop CTA
+//!   never overflow).
+
+#![forbid(unsafe_code)]
+
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use nsh_core::{
+    element::{View, input},
+    geometry::px,
+    picker::FilePickRequest,
+    prelude::*,
+};
+
+use crate::{
+    rpc::{
+        ComposerAttachmentPayload, GitOverviewState, InputPredictionCandidate,
+        InputPredictionRequest, QuoteReference, RuntimeBinding, RuntimeCatalogState,
+        WorkspaceAccessLevel,
+    },
+    ui::{
+        airspace::{
+            OVERLAY_ACCESS_POPOVER, OVERLAY_RUNTIME_CAPSULE, OVERLAY_WORKTREE_POPOVER,
+            OverlayAirspaceCoordinator,
+        },
+        composer::{
+            attachments::{
+                MAX_ATTACHMENT_BYTES, attachments_from_drop_uris, attachments_from_paste,
+                attachments_from_picked_files, composer_attachments_strip, composer_quote_bar,
+            },
+            ime::{GhostPredictionState, ImeCompositionGuard},
+            runtime_capsule::{unified_runtime_capsule_trigger, unified_runtime_popover_overlay},
+            worktree_pill::{
+                access_scope_popover, access_scope_trigger, worktree_baseline_popover,
+                worktree_baseline_trigger,
+            },
+        },
+        controls::icon_button,
+        i18n::UiStrings,
+        icons::{PeerIconName, peer_icon},
+        theme::{FONT_SIZE_BODY, FONT_SIZE_MICRO, FrostTheme, RADIUS_PANEL, RADIUS_PILL},
+    },
+};
+
+pub mod attachments;
+pub mod ime;
+pub mod runtime_capsule;
+pub mod worktree_pill;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Typed callback emitted when the user submits text, an optional quote, and attachments.
+pub type SendMessageCallback =
+    Rc<dyn Fn(String, Option<QuoteReference>, Vec<ComposerAttachmentPayload>)>;
+
+/// Callback bundle wired into [`bot_composer_view`].
+#[derive(Clone)]
+pub struct ComposerCallbacks {
+    pub on_send: SendMessageCallback,
+    pub on_stop: Rc<dyn Fn()>,
+    pub on_locate_quote: Rc<dyn Fn(String)>,
+    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding)>,
+    pub on_set_access: Rc<dyn Fn(WorkspaceAccessLevel)>,
+    pub on_set_git_base: Rc<dyn Fn(String, String)>,
+    pub on_request_prediction: Rc<dyn Fn(InputPredictionRequest)>,
+    pub on_cancel_prediction: Rc<dyn Fn(String)>,
+}
+
+/// Props controlling the Composer surface and its responsive 3-pane compaction.
+pub struct ComposerViewProps {
+    pub theme: Signal<FrostTheme>,
+    pub strings: UiStrings,
+    pub workspace_id: String,
+    pub conversation_id: String,
+    pub bot_name: String,
+    pub draft: Signal<String>,
+    pub quote: Signal<Option<QuoteReference>>,
+    pub attachments: Signal<Vec<ComposerAttachmentPayload>>,
+    pub prediction_from_core: Option<InputPredictionCandidate>,
+    pub generating: bool,
+    pub narrow_three_pane: bool,
+    pub access_level: WorkspaceAccessLevel,
+    pub git_overview: Option<GitOverviewState>,
+    pub runtime_catalog: RuntimeCatalogState,
+    pub active_runtime: Option<RuntimeBinding>,
+    pub runtime_popover_open: Signal<bool>,
+    pub airspace: OverlayAirspaceCoordinator,
+    pub callbacks: ComposerCallbacks,
+}
+
+/// Renders the complete Frost v2 Composer card + floating popovers.
+pub fn bot_composer_view(props: ComposerViewProps) -> View {
+    let ComposerViewProps {
+        theme,
+        strings,
+        workspace_id,
+        conversation_id,
+        bot_name,
+        draft,
+        quote,
+        attachments,
+        prediction_from_core,
+        generating,
+        narrow_three_pane,
+        access_level,
+        git_overview,
+        runtime_catalog,
+        active_runtime,
+        runtime_popover_open,
+        airspace,
+        callbacks,
+    } = props;
+
+    let ime_guard = signal(ImeCompositionGuard::new());
+    let pred_state = signal(GhostPredictionState::default());
+    let oversize_notice = signal(false);
+    let dragging_files = signal(false);
+    let access_popover_open = signal(false);
+    let worktree_popover_open = signal(false);
+    let composer_instance_id = format!("composer:{workspace_id}");
+
+    // Sync any newly arrived Core prediction matching current draft version.
+    if let Some(cand) = prediction_from_core {
+        pred_state.update(|ps| {
+            if ps.candidate.as_ref().map(|c| &c.request_id) != Some(&cand.request_id) {
+                ps.candidate = Some(cand);
+            }
+        });
+    }
+
+    let p = theme.get().palette();
+    let ring = p.focus_ring;
+    let placeholder = format!("给 {bot_name} {}", strings.composer_placeholder_suffix);
+
+    let send_action = {
+        let on_send = Rc::clone(&callbacks.on_send);
+        let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
+        let cid = composer_instance_id.clone();
+        Rc::new(move || {
+            if generating {
+                return;
+            }
+            let text_val = draft.get_untracked();
+            let atts = attachments.get_untracked();
+            if text_val.trim().is_empty() && atts.is_empty() {
+                return;
+            }
+            let q = quote.get_untracked();
+            pred_state.update(GhostPredictionState::dismiss);
+            cancel_pred(cid.clone());
+            on_send(text_val, q, atts);
+            draft.set(String::new());
+            quote.set(None);
+            attachments.set(Vec::new());
+            oversize_notice.set(false);
+        })
+    };
+
+    let send_on_submit = Rc::clone(&send_action);
+    let send_on_button = Rc::clone(&send_action);
+    let stop_on_button = Rc::clone(&callbacks.on_stop);
+
+    // One-shot debounced ADR 115 input prediction trigger (ZERO idle polling timers).
+    let ws_for_pred = workspace_id.clone();
+    let conv_for_pred = conversation_id.clone();
+    let cid_for_pred = composer_instance_id.clone();
+    let req_pred_cb = Rc::clone(&callbacks.on_request_prediction);
+    let cancel_pred_change = Rc::clone(&callbacks.on_cancel_prediction);
+    let cancel_pred_key = Rc::clone(&callbacks.on_cancel_prediction);
+    let cid_key = composer_instance_id.clone();
+
+    let card = view()
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(RADIUS_PANEL))
+        .bg(move || {
+            let pal = theme.get().palette();
+            if dragging_files.get() {
+                pal.paper_hover
+            } else {
+                pal.control_composer
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            let pal = theme.get().palette();
+            if dragging_files.get() {
+                pal.hairline_strong
+            } else {
+                pal.hairline
+            }
+        })
+        .flex_col()
+        .gap(px(8.0))
+        .on_file_drag_enter(move |_: &FileDragEvent| dragging_files.set(true))
+        .on_file_drag_leave(move || dragging_files.set(false))
+        .on_file_drop(move |ev: &FileDropEvent| {
+            dragging_files.set(false);
+            let mut added = attachments_from_drop_uris(&ev.uris, "drop");
+            let (picked, too_big) = attachments_from_picked_files(ev.files.clone(), "dropf");
+            added.extend(picked);
+            if too_big {
+                oversize_notice.set(true);
+            }
+            if !added.is_empty() {
+                attachments.update(|list| list.extend(added));
+            }
+        })
+        // Optional QuoteChip strip
+        .child(dynamic(move || {
+            let Some(q) = quote.get() else {
+                return view();
+            };
+            composer_quote_bar(
+                theme,
+                strings,
+                &q,
+                Rc::clone(&callbacks.on_locate_quote),
+                Rc::new(move || quote.set(None)),
+            )
+        }))
+        // Optional Attachment chips strip
+        .child(dynamic(move || {
+            let list = attachments.get();
+            composer_attachments_strip(
+                theme,
+                &list,
+                Rc::new(move |aid: String| {
+                    attachments.update(|items| items.retain(|it| it.id != aid));
+                }),
+            )
+        }))
+        // Optional 48 MB overflow notice
+        .child(when(
+            move || oversize_notice.get(),
+            move || {
+                let pal = theme.get().palette();
+                text(strings.composer_attachment_too_large)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(pal.state_danger)
+                    .into_element()
+            },
+        ))
+        // Multiline native editor with strict CJK IME guard & clipboard paste
+        .child(
+            input()
+                .w_full()
+                .min_h(px(40.0))
+                .max_h(px(140.0))
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
+                .paste_max_size(MAX_ATTACHMENT_BYTES)
+                .text_size(px(FONT_SIZE_BODY))
+                .text_color(p.graphite_base)
+                .placeholder(placeholder.clone())
+                .placeholder_color(p.graphite_mute)
+                .caret_color(p.graphite_base)
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
+                .value(move || draft.get())
+                .on_composition_change(move |comp: &Composition| {
+                    ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
+                })
+                .on_paste(move |ev: &PasteEvent| {
+                    let (pasted, too_big) = attachments_from_paste(ev, "clip");
+                    if too_big {
+                        oversize_notice.set(true);
+                    }
+                    if !pasted.is_empty() {
+                        attachments.update(|list| list.extend(pasted));
+                    }
+                })
+                .on_change(move |next: &str| {
+                    let next_owned = next.to_owned();
+                    draft.set(next_owned.clone());
+                    let ver = {
+                        let mut v = 0i64;
+                        pred_state.update(|ps| v = ps.on_draft_changed());
+                        v
+                    };
+                    cancel_pred_change(cid_for_pred.clone());
+
+                    // Schedule a single one-shot debounce for ADR 115 input prediction
+                    // only while non-empty and not generating (zero idle ticker).
+                    if !generating && !next_owned.trim().is_empty() {
+                        let req_cb = Rc::clone(&req_pred_cb);
+                        let ws = ws_for_pred.clone();
+                        let conv = conv_for_pred.clone();
+                        let cid = cid_for_pred.clone();
+                        let quote_id = quote.get_untracked().map(|q| q.message_id);
+                        let _one_shot = spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            let cur_ver = pred_state.with_untracked(|ps| ps.draft_version);
+                            if cur_ver != ver {
+                                return;
+                            }
+                            let cur_text = draft.get_untracked();
+                            let utf16_len = cur_text.encode_utf16().count();
+                            req_cb(InputPredictionRequest {
+                                request_id: format!("pred-{ver}"),
+                                workspace_id: ws,
+                                conversation_id: conv,
+                                composer_instance_id: cid,
+                                surface: "desktop_bot".to_owned(),
+                                mode: "continuation".to_owned(),
+                                draft_version: ver,
+                                draft_text: cur_text,
+                                selection_start: utf16_len,
+                                selection_end: utf16_len,
+                                quote_message_id: quote_id,
+                            });
+                        });
+                    }
+                })
+                .on_key_down(move |ev: &KeyEvent| {
+                    if ev.key == "Tab" {
+                        let mut accepted = None;
+                        let cur = draft.get_untracked();
+                        pred_state.update(|ps| {
+                            accepted = ps.accept(&cur);
+                        });
+                        if let Some(next_text) = accepted {
+                            draft.set(next_text);
+                        }
+                    } else if ev.key == "Escape" {
+                        pred_state.update(GhostPredictionState::dismiss);
+                        cancel_pred_key(cid_key.clone());
+                        runtime_popover_open.set(false);
+                        access_popover_open.set(false);
+                        worktree_popover_open.set(false);
+                        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+                        airspace.set_open(OVERLAY_ACCESS_POPOVER, false);
+                        airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
+                    }
+                })
+                .on_submit(move |_text: &str| {
+                    let allow = ime_guard
+                        .with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()));
+                    if allow {
+                        send_on_submit();
+                    }
+                })
+                .label(placeholder),
+        )
+        // Subtle ADR 115 ghost prediction inline hint (Tab to accept, Esc to dismiss)
+        .child(dynamic(move || {
+            let preview_opt = pred_state.with(|ps| ps.preview_text().map(str::to_owned));
+            let Some(preview) = preview_opt else {
+                return view();
+            };
+            let pal = theme.get().palette();
+            view()
+                .w_full()
+                .px(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(preview)
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .truncate()
+                        .flex_1()
+                        .text_color(pal.graphite_mute),
+                )
+                .child(
+                    text(strings.composer_prediction_hint)
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .whitespace_nowrap()
+                        .text_color(pal.graphite_mute),
+                )
+        }))
+        // Bottom toolbar: left (+ attach, permission pill, worktree pill) & right (runtime capsule + send/stop CTA)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(icon_button(
+                            theme,
+                            PeerIconName::Plus,
+                            15.0,
+                            30.0,
+                            strings.composer_add_attachment,
+                            || false,
+                            move || {
+                                let _pick = spawn(async move {
+                                    let req = FilePickRequest::new(true, 10)
+                                        .max_size(MAX_ATTACHMENT_BYTES);
+                                    let files = pick_files(req).await;
+                                    let (picked, too_big) =
+                                        attachments_from_picked_files(files, "pick");
+                                    if too_big {
+                                        oversize_notice.set(true);
+                                    }
+                                    if !picked.is_empty() {
+                                        attachments.update(|list| list.extend(picked));
+                                    }
+                                });
+                            },
+                        ))
+                        .child(access_scope_trigger(
+                            theme,
+                            strings,
+                            access_level,
+                            access_popover_open,
+                            airspace,
+                            narrow_three_pane,
+                        ))
+                        .child(worktree_baseline_trigger(
+                            theme,
+                            strings,
+                            git_overview.as_ref(),
+                            worktree_popover_open,
+                            airspace,
+                            narrow_three_pane,
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(unified_runtime_capsule_trigger(
+                            theme,
+                            strings,
+                            runtime_catalog.clone(),
+                            active_runtime.clone(),
+                            runtime_popover_open,
+                            airspace,
+                            narrow_three_pane,
+                        ))
+                        .child(if generating {
+                            // High-priority Stop circular keycap button (routes to LocalCoreClient control lane)
+                            view()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.keycap_bg)
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .focus_visible(move |s| {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(2.0))
+                                        .outline_color(ring)
+                                })
+                                .on_press(move || stop_on_button())
+                                .label(strings.composer_stop)
+                                .child(peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg))
+                        } else {
+                            // Circular G-tier neutral keycap Send button (`ArrowUp` SVG, zero blue)
+                            view()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.keycap_bg)
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .focus_visible(move |s| {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(2.0))
+                                        .outline_color(ring)
+                                })
+                                .on_press(move || send_on_button())
+                                .label(strings.composer_send)
+                                .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
+                        }),
+                ),
+        );
+
+    // Floating popovers linked to OverlayAirspaceCoordinator
+    let runtime_pop = {
+        let cat = runtime_catalog;
+        let bind = active_runtime;
+        let cb = Rc::clone(&callbacks.on_switch_runtime);
+        when(
+            move || runtime_popover_open.get(),
+            move || {
+                unified_runtime_popover_overlay(
+                    theme,
+                    strings,
+                    cat.clone(),
+                    bind.clone(),
+                    runtime_popover_open,
+                    airspace,
+                    Rc::clone(&cb),
+                )
+            },
+        )
+    };
+
+    let access_pop = {
+        let cb = Rc::clone(&callbacks.on_set_access);
+        when(
+            move || access_popover_open.get(),
+            move || {
+                access_scope_popover(
+                    theme,
+                    strings,
+                    access_level,
+                    access_popover_open,
+                    airspace,
+                    Rc::clone(&cb),
+                )
+            },
+        )
+    };
+
+    let worktree_pop = {
+        let has_git = git_overview.is_some();
+        let git_opt = git_overview;
+        let cb = Rc::clone(&callbacks.on_set_git_base);
+        when(
+            move || worktree_popover_open.get() && has_git,
+            move || {
+                if let Some(ref g) = git_opt {
+                    worktree_baseline_popover(
+                        theme,
+                        strings,
+                        g,
+                        worktree_popover_open,
+                        airspace,
+                        Rc::clone(&cb),
+                    )
+                } else {
+                    view().into_element()
+                }
+            },
+        )
+    };
+
+    view()
+        .w_full()
+        .flex_col()
+        .child(card)
+        .child(runtime_pop)
+        .child(access_pop)
+        .child(worktree_pop)
+}

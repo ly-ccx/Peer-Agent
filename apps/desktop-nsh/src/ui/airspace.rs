@@ -1,0 +1,123 @@
+//! Reactive WebView Airspace occlusion coordinator (ADR 166 R7).
+//!
+//! Tracks every open native overlay (unified runtime/model/effort popover,
+//! worktree baseline popover, access scope popover, group `@mention` picker,
+//! group editor modal, roster context menu, roster hover peek). Whenever at
+//! least one native overlay is open, inline Canvas and Mermaid WebViews suspend
+//! their native OS WebView surface and render a calm static placeholder so
+//! Windows WebView2 DirectComposition never paints over native popovers.
+
+#![forbid(unsafe_code)]
+
+use nsh_core::prelude::*;
+use std::collections::BTreeSet;
+
+/// Well-known native overlay slots coordinated across the desktop shell.
+pub const OVERLAY_RUNTIME_CAPSULE: &str = "runtime_capsule";
+pub const OVERLAY_WORKTREE_POPOVER: &str = "worktree_popover";
+pub const OVERLAY_ACCESS_POPOVER: &str = "access_popover";
+pub const OVERLAY_MENTION_PICKER: &str = "mention_picker";
+pub const OVERLAY_GROUP_EDITOR: &str = "group_editor";
+pub const OVERLAY_CONTEXT_MENU: &str = "context_menu";
+pub const OVERLAY_ROSTER_PEEK: &str = "roster_peek";
+pub const OVERLAY_DETAILS_POPOVER: &str = "details_popover";
+
+/// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
+#[derive(Clone, Copy)]
+pub struct OverlayAirspaceCoordinator {
+    active_slots: Signal<BTreeSet<&'static str>>,
+}
+
+impl OverlayAirspaceCoordinator {
+    pub fn new() -> Self {
+        Self {
+            active_slots: signal(BTreeSet::new()),
+        }
+    }
+
+    /// Marks `slot` as open or closed idempotently (never leaks refcounts).
+    pub fn set_open(&self, slot: &'static str, open: bool) {
+        self.active_slots.update(|set| {
+            if open {
+                set.insert(slot);
+            } else {
+                set.remove(slot);
+            }
+        });
+    }
+
+    /// Closes all tracked overlay slots at once (e.g. on Bot switch or Escape).
+    pub fn clear_all(&self) {
+        self.active_slots.update(|set| set.clear());
+    }
+
+    /// Returns true while any native popover/modal/menu is open and OS WebViews
+    /// must yield airspace to prevent z-order occlusion.
+    pub fn is_active(&self) -> bool {
+        self.active_slots.with(|set| !set.is_empty())
+    }
+
+    /// Number of currently open native overlay layers.
+    pub fn depth(&self) -> usize {
+        self.active_slots.with(BTreeSet::len)
+    }
+
+    /// Returns whether a specific named overlay slot is currently open.
+    pub fn is_slot_open(&self, slot: &'static str) -> bool {
+        self.active_slots.with(|set| set.contains(slot))
+    }
+}
+
+impl Default for OverlayAirspaceCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn airspace_coordinator_tracks_nested_overlays_idempotently() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let coord = OverlayAirspaceCoordinator::new();
+            assert!(!coord.is_active());
+            coord.set_open(OVERLAY_RUNTIME_CAPSULE, true);
+            coord.set_open(OVERLAY_RUNTIME_CAPSULE, true); // idempotent
+            assert_eq!(coord.depth(), 1);
+            assert!(coord.is_active());
+            coord.set_open(OVERLAY_MENTION_PICKER, true);
+            assert_eq!(coord.depth(), 2);
+            coord.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+            assert_eq!(coord.depth(), 1);
+            assert!(coord.is_active());
+            coord.clear_all();
+            assert_eq!(coord.depth(), 0);
+            assert!(!coord.is_active());
+            view().child(text("airspace-ok"))
+        }
+
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut app =
+            nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).expect("start");
+        app.wait_for("airspace-ok").expect("harness ran");
+
+        // Also validate pure BTreeSet transitions directly.
+        let mut set = BTreeSet::new();
+        set.insert(OVERLAY_RUNTIME_CAPSULE);
+        let active_after_open = !set.is_empty();
+        set.insert(OVERLAY_GROUP_EDITOR);
+        let depth_two = set.len();
+        set.remove(OVERLAY_RUNTIME_CAPSULE);
+        let active_after_one_close = !set.is_empty();
+        set.clear();
+        let active_after_all_close = !set.is_empty();
+
+        assert!(active_after_open);
+        assert_eq!(depth_two, 2);
+        assert!(active_after_one_close);
+        assert!(!active_after_all_close);
+    }
+}
