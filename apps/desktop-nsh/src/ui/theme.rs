@@ -264,6 +264,36 @@ impl FrostTheme {
             },
         }
     }
+
+    /// Tints a monochrome `#000000` macOS template tray SVG for in-window Frost v2 preview
+    /// surfaces (Paper graphite `#1A1B1E` / Obsidian warm white `#F2F3F5`).
+    pub fn tint_tray_template_svg(self, raw_svg: &str) -> String {
+        let fill = match self {
+            Self::Paper => "#1A1B1E",
+            Self::Obsidian => "#F2F3F5",
+        };
+        raw_svg.replace("#000000", fill)
+    }
+
+    /// Single-source-of-truth SVG stroke colors `(track, progress_arc)` for the sidebar
+    /// updater download ring (strictly neutral graphite / semantic status, zero blue CTA).
+    pub const fn updater_ring_svg_colors(self, tone: StatusTone) -> (&'static str, &'static str) {
+        let track = match self {
+            Self::Paper => "#D8D9DF",
+            Self::Obsidian => "#323238",
+        };
+        let stroke = match (self, tone) {
+            (Self::Paper, StatusTone::Good) => "#3E7A6B",
+            (Self::Obsidian, StatusTone::Good) => "#6BC28F",
+            (Self::Paper, StatusTone::Warn) => "#B4690E",
+            (Self::Obsidian, StatusTone::Warn) => "#D99B4E",
+            (Self::Paper, StatusTone::Danger) => "#7A3E50",
+            (Self::Obsidian, StatusTone::Danger) => "#D493A7",
+            (Self::Paper, _) => "#1A1B1E",
+            (Self::Obsidian, _) => "#E6E8EC",
+        };
+        (track, stroke)
+    }
 }
 
 /// Raw sRGB hex values for deterministic testing and convention auditing.

@@ -21,6 +21,7 @@ use crate::{
     ui::{
         airspace::{OVERLAY_GUARDED_NAV_MODAL, OverlayAirspaceCoordinator},
         controls::{floating_card, popover_card, primary_button, secondary_button},
+        fda_guide::FdaGuideAction,
         i18n::Locale,
         icons::{PeerIconName, peer_icon},
         settings::{
@@ -94,6 +95,9 @@ pub struct SettingsCenterCallbacks {
     pub on_revoke_remote_device: Rc<dyn Fn(String)>,
     pub on_set_update_channel: Rc<dyn Fn(UpdateChannelPreference)>,
     pub on_check_updates: Rc<dyn Fn()>,
+    pub on_download_update: Rc<dyn Fn(bool)>,
+    pub on_install_and_restart: Rc<dyn Fn()>,
+    pub on_fda_action: Rc<dyn Fn(FdaGuideAction)>,
     pub on_export_diagnostics: Rc<dyn Fn()>,
 }
 
@@ -430,10 +434,17 @@ pub fn settings_center_view(
                                 theme,
                                 zh,
                                 snap.update_center,
+                                snap.updater_state,
+                                snap.os_permissions,
                                 snap.server_version,
                                 UpdatesCallbacks {
                                     on_set_channel: Rc::clone(&cbs_content.on_set_update_channel),
                                     on_check_updates: Rc::clone(&cbs_content.on_check_updates),
+                                    on_download_update: Rc::clone(&cbs_content.on_download_update),
+                                    on_install_and_restart: Rc::clone(
+                                        &cbs_content.on_install_and_restart,
+                                    ),
+                                    on_fda_action: Rc::clone(&cbs_content.on_fda_action),
                                     on_export_diagnostics: Rc::clone(
                                         &cbs_content.on_export_diagnostics,
                                     ),

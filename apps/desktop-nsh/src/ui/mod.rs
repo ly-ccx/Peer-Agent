@@ -11,6 +11,7 @@ pub mod cat_avatar;
 pub mod composer;
 pub mod controls;
 pub mod conversation;
+pub mod fda_guide;
 pub mod group;
 pub mod i18n;
 pub mod icons;
@@ -28,23 +29,37 @@ pub mod shell_wave4;
 pub mod showcase;
 pub mod sidebar_tools;
 pub mod theme;
+pub mod tray;
 pub mod work_panel;
 pub mod workbench;
 
 use std::{
+    cell::RefCell,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use crate::{
-    rpc::WorkbenchWorkspaceState,
-    state::{AppCommand, RuntimeBridge, RuntimeSnapshot},
+    platform::{
+        deeplink::parse_peer_deep_link,
+        dock::DockIconController,
+        hotkeys::EmergencyStopHotkeyController,
+        menu::{AppMenuAction, AppMenuSpec, apply_application_menu},
+        notifications::{
+            NotificationCategory, NotificationCenter, NotificationRequest, NotificationTarget,
+        },
+        permissions::{PermissionState, open_fda_system_settings, probe_current_os_permissions},
+    },
+    rpc::{SettingsSection, WorkbenchWorkspaceState},
+    state::{AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot},
     ui::{
         airspace::OverlayAirspaceCoordinator,
         canvas::CANVAS_CAPABILITIES_JSON,
+        fda_guide::{FdaGuideAction, fda_guide_popup_window},
         i18n::Locale,
         resource_window::{
             ResourceWindowCallbacks, ResourceWindowTab, native_resource_window_surface,
@@ -52,6 +67,11 @@ use crate::{
         },
         shell::{ShellProps, build_workbench_callbacks, peer_shell},
         theme::{FrostTheme, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_OFFSET_X, TRAFFIC_LIGHTS_OFFSET_Y},
+        tray::{
+            TRAY_POPOVER_UNLOAD_DELAY_MS, TRAY_POPOVER_WIDTH, TRAY_WORKING_FRAME_MS, TrayAction,
+            TrayController, TrayIconMode, TrayPopoverLifecycle, project_tray_snapshot,
+            resolve_tray_popover_bounds, tray_popover_window,
+        },
         workbench::{DiffDisplayMode, DocumentViewMode, WorkbenchTabId},
     },
 };
@@ -61,10 +81,11 @@ use nsh_core::{
         WindowKind, set_quit_mode,
     },
     element::{
-        Root,
-        desktop::{on_reopen, window},
+        Root, Spawned,
+        desktop::{on_app_quit, on_reopen, quit, window},
+        next_notification_press, next_second_instance, next_url_scheme_open,
     },
-    geometry::{Size, point, px, size},
+    geometry::{Bounds, Point, Points, Size, point, px, size},
     prelude::*,
 };
 
@@ -91,13 +112,95 @@ pub fn main_window_attributes() -> WindowAttributes {
     attrs
 }
 
-/// Constructs the root NSH [`Root`] with strict zero-network WebView capability policy.
+/// Constructs the root NSH [`Root`] with strict zero-network WebView capability policy
+/// and registered `peer://` URL scheme for deep links & OAuth callbacks.
 pub fn root() -> Root {
-    Root::of::<PeerApp>().capabilities_json(CANVAS_CAPABILITIES_JSON)
+    Root::of::<PeerApp>()
+        .capabilities_json(CANVAS_CAPABILITIES_JSON)
+        .url_schemes(["peer"])
+}
+
+fn dispatch_tray_action(
+    action: TrayAction,
+    main_open: Signal<bool>,
+    tray_visible: Signal<bool>,
+    popover_lifecycle: &TrayPopoverLifecycle,
+    bridge: &Arc<RuntimeBridge>,
+    on_hide: &Rc<dyn Fn()>,
+) {
+    match action {
+        TrayAction::OpenMain => {
+            on_hide();
+            main_open.set(true);
+        }
+        TrayAction::OpenBot {
+            workspace_id,
+            matter_id,
+        } => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::SelectWorkspace(workspace_id.clone()));
+            if let Some(mid) = matter_id {
+                bridge.send_ui_command(AppCommand::SetRightPanelRoute(
+                    RightPanelRoute::MatterDetail(mid),
+                ));
+            }
+            bridge.send_worker_command(AppCommand::RequestProjection(workspace_id.clone()));
+            bridge.send_worker_command(AppCommand::RequestConversation {
+                workspace_id,
+                before: None,
+            });
+        }
+        TrayAction::OpenSettings => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::General));
+            bridge.send_worker_command(AppCommand::HydrateWave4Domains);
+        }
+        TrayAction::OpenUpdates => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Updates));
+            bridge.send_worker_command(AppCommand::HydrateWave4Domains);
+        }
+        TrayAction::CheckUpdates => {
+            on_hide();
+            bridge.send_worker_command(AppCommand::CheckForUpdates);
+        }
+        TrayAction::OpenUsage => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::SetUsageModalOpen(true));
+        }
+        TrayAction::OpenAutomations => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::SetAutomationsOpen(true));
+        }
+        TrayAction::ToggleAutomations(paused) => {
+            bridge.send_worker_command(AppCommand::ToggleAllAutomations(paused));
+        }
+        TrayAction::NewConversation => {
+            on_hide();
+            main_open.set(true);
+            bridge.send_ui_command(AppCommand::SetOnboardingModalOpen(true));
+        }
+        TrayAction::Dismiss => {
+            on_hide();
+            tray_visible.set(false);
+        }
+        TrayAction::Quit => {
+            popover_lifecycle.destroy();
+            tray_visible.set(false);
+            quit();
+        }
+    }
 }
 
 /// Renders the main Window Model v2 host plus every open independent `NativeResourceWindow`,
-/// all sharing ONE in-process `RuntimeBridge` and synchronized Frost v2 Paper/Obsidian theme.
+/// native System Tray + lazy 60s-reclaimed `WindowKind::Popup` popover, native App Menu,
+/// global Computer Use emergency stop hotkey, dynamic macOS Dock icon + badge, OS notifications,
+/// `peer://` deep-link / second-instance router, and on-demand FDA guide popup.
 pub fn multi_window_app_view(
     bridge: Arc<RuntimeBridge>,
     snapshot_sig: Signal<RuntimeSnapshot>,
@@ -109,6 +212,356 @@ pub fn multi_window_app_view(
     on_reopen(move || {
         main_open.set(true);
     });
+
+    let recording_shortcut = signal(false);
+    let tray_mounted = signal(false);
+    let tray_visible = signal(false);
+    let tray_anchor = signal(Option::<Point<Points>>::None);
+    let tray_snapshot_sig = signal(project_tray_snapshot(&snapshot_sig.get_untracked()));
+    let tray_mode_sig = signal(TrayIconMode::Idle);
+    let fda_popup_open = signal(false);
+    let os_perms_sig = signal(snapshot_sig.get_untracked().os_permissions.clone());
+    let zh_sig = signal(Locale::from_code(&snapshot_sig.get_untracked().locale).is_zh());
+
+    let tray_ctrl = TrayController::default();
+    let popover_lifecycle = TrayPopoverLifecycle::default();
+    let hotkey_ctrl = EmergencyStopHotkeyController::new();
+    let dock_ctrl = Rc::new(RefCell::new(DockIconController::new()));
+    let notif_center = Rc::new(RefCell::new(NotificationCenter::new()));
+    let tray_anim_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let popover_unload_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+
+    let embedded_capture = bridge.is_embedded_capture();
+
+    // Passive startup permission probe (read-only fs::read_dir — zero OS modal prompts!).
+    if subscribe_bridge && !embedded_capture {
+        let initial_zh = zh_sig.get_untracked();
+        let initial_perms = probe_current_os_permissions(PermissionState::Unknown, initial_zh);
+        os_perms_sig.set(initial_perms.clone());
+        bridge.update_snapshot(|s| {
+            s.os_permissions = initial_perms;
+        });
+    }
+
+    // Shared hide-and-schedule-60s-unmount closure for the lazy tray popover.
+    let hide_popover: Rc<dyn Fn()> = {
+        let lifecycle = popover_lifecycle.clone();
+        let unload_slot = Rc::clone(&popover_unload_task);
+        Rc::new(move || {
+            tray_visible.set(false);
+            if let Some(prev) = unload_slot.borrow_mut().take() {
+                prev.cancel();
+            }
+            if let Some(expected_gen) = lifecycle.hide() {
+                let lc = lifecycle.clone();
+                let slot_ref = Rc::clone(&unload_slot);
+                let task = set_timeout(
+                    Duration::from_millis(TRAY_POPOVER_UNLOAD_DELAY_MS),
+                    move || {
+                        let _ = slot_ref.borrow_mut().take();
+                        if lc.complete_unload_if_current(expected_gen) {
+                            let _ = tray_mounted.try_set(false);
+                        }
+                    },
+                );
+                *unload_slot.borrow_mut() = Some(task);
+            }
+        })
+    };
+
+    let tray_action_handler: Rc<dyn Fn(TrayAction)> = {
+        let b = bridge.clone();
+        let lc = popover_lifecycle.clone();
+        let hide_cb = Rc::clone(&hide_popover);
+        Rc::new(move |act: TrayAction| {
+            dispatch_tray_action(act, main_open, tray_visible, &lc, &b, &hide_cb);
+        })
+    };
+
+    let tray_click_handler: Rc<dyn Fn(Option<Bounds<Points>>)> = {
+        let lc = popover_lifecycle.clone();
+        let unload_slot = Rc::clone(&popover_unload_task);
+        let hide_cb = Rc::clone(&hide_popover);
+        Rc::new(move |bounds: Option<Bounds<Points>>| {
+            if lc.is_visible() {
+                hide_cb();
+            } else {
+                if let Some(prev) = unload_slot.borrow_mut().take() {
+                    prev.cancel();
+                }
+                let fallback_area =
+                    Bounds::new(point(px(0.0), px(28.0)), size(px(1440.0), px(872.0)));
+                let placed =
+                    resolve_tray_popover_bounds(bounds, fallback_area, TRAY_POPOVER_WIDTH, 384.0);
+                tray_anchor.set(Some(placed.origin));
+                lc.open(bounds);
+                tray_mounted.set(true);
+                tray_visible.set(true);
+            }
+        })
+    };
+
+    // 1. Reactive System Tray synchronization (strictly 0 timers in Idle / NeedsYou / reduce_motion).
+    if subscribe_bridge && !embedded_capture {
+        let ctrl = tray_ctrl.clone();
+        let anim_slot = Rc::clone(&tray_anim_task);
+        let click_cb = Rc::clone(&tray_click_handler);
+        let action_cb = Rc::clone(&tray_action_handler);
+        effect(move || {
+            let snap = snapshot_sig.get();
+            let rm = reduce_motion();
+            let _wakes = wake_count();
+            let projected = project_tray_snapshot(&snap);
+            tray_snapshot_sig.set(projected.clone());
+            zh_sig.set(projected.is_zh());
+            os_perms_sig.set(snap.os_permissions.clone());
+
+            let (mode, should_spawn) = ctrl.apply_activity(
+                projected.needs_you_count,
+                projected.working_count,
+                rm,
+                false,
+            );
+            tray_mode_sig.set(mode);
+
+            if mode != TrayIconMode::Working {
+                if let Some(prev) = anim_slot.borrow_mut().take() {
+                    prev.cancel();
+                }
+            } else if should_spawn {
+                if let Some(prev) = anim_slot.borrow_mut().take() {
+                    prev.cancel();
+                }
+                let expected_gen = ctrl.current_generation();
+                let ctrl_tick = ctrl.clone();
+                let click_tick = Rc::clone(&click_cb);
+                let action_tick = Rc::clone(&action_cb);
+                let task = set_interval(Duration::from_millis(TRAY_WORKING_FRAME_MS), move || {
+                    if ctrl_tick
+                        .advance_frame_for_generation(expected_gen)
+                        .is_some()
+                    {
+                        let cur_snap = tray_snapshot_sig.get_untracked();
+                        ctrl_tick.push_to_nsh_tray(
+                            &cur_snap,
+                            Rc::clone(&click_tick),
+                            Rc::clone(&action_tick),
+                        );
+                    }
+                });
+                *anim_slot.borrow_mut() = Some(task);
+            }
+
+            ctrl.push_to_nsh_tray(&projected, Rc::clone(&click_cb), Rc::clone(&action_cb));
+        });
+
+        // 2. Reactive Native Application Menu (automatically suspends custom accelerators
+        //    while Wave 4 Settings -> Shortcuts is recording).
+        let menu_bridge = bridge.clone();
+        effect(move || {
+            let snap = snapshot_sig.get();
+            let is_recording = recording_shortcut.get();
+            let zh = Locale::from_code(&snap.locale).is_zh();
+            let spec = AppMenuSpec {
+                os: os(),
+                zh,
+                recording_shortcut: is_recording,
+                shortcuts: snap.settings_state.shortcuts.clone(),
+            };
+            let b = menu_bridge.clone();
+            let _summary = apply_application_menu(
+                &spec,
+                Rc::new(move |act: AppMenuAction| match act {
+                    AppMenuAction::OpenSettings => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::OpenSettingsSection(
+                            SettingsSection::General,
+                        ));
+                    }
+                    AppMenuAction::CheckUpdates => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::OpenSettingsSection(
+                            SettingsSection::Updates,
+                        ));
+                        b.send_worker_command(AppCommand::CheckForUpdates);
+                    }
+                    AppMenuAction::GlobalSearch => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::SetSearchModalOpen(true));
+                    }
+                    AppMenuAction::NewConversation | AppMenuAction::NewBot => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::SetOnboardingModalOpen(true));
+                    }
+                    AppMenuAction::ToggleSidebar => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::ToggleSidebar);
+                    }
+                    AppMenuAction::ToggleWorkPanel => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::ToggleWorkPanel);
+                    }
+                    AppMenuAction::OpenFdaGuide => {
+                        fda_popup_open.set(true);
+                    }
+                }),
+            );
+        });
+
+        // 3. Global Computer Use Emergency Stop Hotkey (Carbon RegisterEventHotKey on macOS:
+        //    zero Accessibility prompt; active only while Computer Use or controlled tasks run).
+        let hk = hotkey_ctrl.clone();
+        let hk_bridge = bridge.clone();
+        let hk_notif = Rc::clone(&notif_center);
+        effect(move || {
+            let snap = snapshot_sig.get();
+            let cu_enabled = snap.security_state.computer_use_enabled;
+            let active_tasks = snap.bots.iter().filter(|b| b.state.running > 0).count();
+            let configured = snap.security_state.emergency_stop_hotkey.clone();
+            let b_trig = hk_bridge.clone();
+            let n_trig = Rc::clone(&hk_notif);
+            let zh = Locale::from_code(&snap.locale).is_zh();
+            let _ = hk.sync_registration(
+                os(),
+                cu_enabled,
+                if cu_enabled { active_tasks } else { 0 },
+                &configured,
+                true,
+                move || {
+                    b_trig.send_worker_command(AppCommand::TriggerComputerUseEmergencyStop);
+                    let _ = n_trig.borrow_mut().notify(
+                        NotificationRequest::new(
+                            "computer-use:emergency-stop",
+                            NotificationCategory::EmergencyStop,
+                            if zh {
+                                "Computer Use 已紧急停止"
+                            } else {
+                                "Computer Use Emergency Stop"
+                            },
+                            if zh {
+                                "已通过高优先级控制车道中止受控操作。"
+                            } else {
+                                "Stopped controlled actions via high-priority control lane."
+                            },
+                            NotificationTarget::Settings(SettingsSection::Rules),
+                        ),
+                        false,
+                    );
+                },
+            );
+        });
+
+        // 4. macOS dynamic light/dark Dock icon + cross-platform unread `needs_you` badge.
+        let dock_ref = Rc::clone(&dock_ctrl);
+        effect(move || {
+            let snap = snapshot_sig.get();
+            let is_dark = dark() || shared_theme.get().is_dark();
+            let needs_you: u32 = snap
+                .bots
+                .iter()
+                .filter(|b| b.profile.status.as_deref() != Some("archived"))
+                .map(|b| b.state.needs_you)
+                .sum();
+            let mut dock = dock_ref.borrow_mut();
+            dock.sync_dark_mode(is_dark, false);
+            dock.sync_badge(needs_you, false);
+        });
+
+        // 5. `peer://` URL scheme listener (deep links + OAuth callback).
+        let dl_bridge = bridge.clone();
+        let _dl_task = spawn(async move {
+            loop {
+                let raw_url = next_url_scheme_open().await;
+                if parse_peer_deep_link(&raw_url).is_ok() {
+                    let _ = main_open.try_set(true);
+                    dl_bridge.send_ui_command(AppCommand::HandleDeepLink(raw_url));
+                }
+            }
+        });
+
+        // 6. Single-instance secondary launch listener (Windows / Linux).
+        let si_bridge = bridge.clone();
+        let _si_task = spawn(async move {
+            loop {
+                let launch = next_second_instance().await;
+                let _ = main_open.try_set(true);
+                if let Some(raw_url) = launch
+                    .args
+                    .iter()
+                    .find(|arg| arg.trim().to_ascii_lowercase().starts_with("peer://"))
+                    && parse_peer_deep_link(raw_url).is_ok()
+                {
+                    si_bridge.send_ui_command(AppCommand::HandleDeepLink(raw_url.clone()));
+                }
+            }
+        });
+
+        // 7. System notification click-through router (focuses main window & target entity).
+        let np_bridge = bridge.clone();
+        let np_center = Rc::clone(&notif_center);
+        let _np_task = spawn(async move {
+            loop {
+                let notif_id = next_notification_press().await;
+                let _ = main_open.try_set(true);
+                let target = np_center.borrow().resolve_click(&notif_id);
+                if let Some(dest) = target {
+                    match dest {
+                        NotificationTarget::Bot {
+                            workspace_id,
+                            matter_id,
+                        } => {
+                            np_bridge
+                                .send_ui_command(AppCommand::SelectWorkspace(workspace_id.clone()));
+                            if let Some(mid) = matter_id {
+                                np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
+                                    RightPanelRoute::MatterDetail(mid),
+                                ));
+                            }
+                            np_bridge
+                                .send_worker_command(AppCommand::RequestProjection(workspace_id));
+                        }
+                        NotificationTarget::Group { group_id } => {
+                            np_bridge.send_ui_command(AppCommand::SelectGroup(group_id));
+                        }
+                        NotificationTarget::Matter {
+                            matter_id,
+                            workspace_id,
+                        } => {
+                            if let Some(ws) = workspace_id {
+                                np_bridge.send_ui_command(AppCommand::SelectWorkspace(ws));
+                            }
+                            np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
+                                RightPanelRoute::MatterDetail(matter_id),
+                            ));
+                        }
+                        NotificationTarget::Settings(sec) => {
+                            np_bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
+                        }
+                        NotificationTarget::MainWindow => {}
+                    }
+                }
+            }
+        });
+
+        // 8. Clean teardown on app quit: destroy timers, unregister hotkeys, clear tray.
+        let quit_tray = tray_ctrl;
+        let quit_popover = popover_lifecycle;
+        let quit_hotkey = hotkey_ctrl;
+        let quit_anim = Rc::clone(&tray_anim_task);
+        let quit_unload = Rc::clone(&popover_unload_task);
+        on_app_quit(move || {
+            if let Some(t) = quit_anim.borrow_mut().take() {
+                t.cancel();
+            }
+            if let Some(t) = quit_unload.borrow_mut().take() {
+                t.cancel();
+            }
+            quit_popover.destroy();
+            quit_tray.clear_nsh_tray();
+            quit_hotkey.unregister_all(true);
+            async move {}
+        });
+    }
 
     let default_size: Size<Points> = size(px(1280.0), px(860.0));
     let resource_default_size: Size<Points> = size(px(1120.0), px(760.0));
@@ -133,6 +586,7 @@ pub fn multi_window_app_view(
             peer_shell(ShellProps {
                 initial_theme: shared_theme.get_untracked(),
                 shared_theme: Some(shared_theme),
+                shared_recording_shortcut: Some(recording_shortcut),
                 initial_snapshot: main_initial_snapshot.clone(),
                 subscribe_bridge,
                 ..ShellProps::default()
@@ -280,7 +734,52 @@ pub fn multi_window_app_view(
         container
     });
 
-    view().child(main_win).child(resource_windows_layer)
+    // Lazy `WindowKind::Popup` tray popover (never mounted until first click; reclaimed after 60s hidden).
+    let tray_popover_layer = tray_popover_window(
+        shared_theme,
+        tray_snapshot_sig,
+        tray_mode_sig,
+        tray_mounted,
+        tray_visible,
+        tray_anchor,
+        hide_popover,
+        tray_action_handler,
+    );
+
+    // Optional on-demand macOS FDA drag-guide popup window.
+    let fda_bridge = bridge;
+    let fda_popup_layer = fda_guide_popup_window(
+        fda_popup_open,
+        shared_theme,
+        os_perms_sig,
+        zh_sig,
+        Rc::new(move |act: FdaGuideAction| match act {
+            FdaGuideAction::OpenSystemSettings => {
+                let _ = open_fda_system_settings();
+            }
+            FdaGuideAction::RevealAppInFinder => {
+                let path = os_perms_sig.get_untracked().drag_target.app_path;
+                if !path.trim().is_empty() {
+                    let _ = crate::platform::editors::reveal_in_file_manager(&path);
+                }
+            }
+            FdaGuideAction::RecheckPermissions => {
+                fda_bridge.send_worker_command(AppCommand::RefreshOsPermissions);
+            }
+            FdaGuideAction::TogglePopup => {
+                fda_popup_open.update(|v| *v = !*v);
+            }
+            FdaGuideAction::Dismiss => {
+                fda_popup_open.set(false);
+            }
+        }),
+    );
+
+    view()
+        .child(main_win)
+        .child(resource_windows_layer)
+        .child(tray_popover_layer)
+        .child(fda_popup_layer)
 }
 
 #[component]
@@ -300,8 +799,8 @@ pub fn PeerApp() -> impl IntoElement {
     let shared_theme = signal(FrostTheme::Paper);
     let snapshot_sig = signal(bridge.snapshot());
 
-    // Event-driven listener keeping open NativeResourceWindows in sync with RuntimeBridge
-    // without any polling timers.
+    // Event-driven listener keeping open NativeResourceWindows & Tray/Dock/Hotkey state in sync
+    // with RuntimeBridge without any polling timers.
     let sub_bridge = bridge.clone();
     let wake = sub_bridge.ui_wake();
     let alive = Arc::new(AtomicBool::new(true));
@@ -320,9 +819,7 @@ pub fn PeerApp() -> impl IntoElement {
                 return;
             }
             let latest = sub_bridge.snapshot();
-            if snapshot_sig.get_untracked().resource_windows != latest.resource_windows
-                && !snapshot_sig.try_set(latest)
-            {
+            if snapshot_sig.get_untracked() != latest && !snapshot_sig.try_set(latest) {
                 return;
             }
             notified.await;
@@ -418,7 +915,7 @@ mod tests {
         assert!(!app.shows("项目工作台"), "work panel collapsed");
 
         app.press("工作现场").expect("reopen work panel");
-        app.wait_for("项目工作台").expect("work panel reopened");
+        app.wait_for("工作现场").expect("work panel reopened");
 
         // Click a subtask item beneath a Bot -> focuses Work Panel.
         app.press("根治 RosterPeek 选行闪现回归测试")

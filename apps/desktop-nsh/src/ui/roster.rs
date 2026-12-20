@@ -70,6 +70,7 @@ pub struct RosterCallbacks {
     pub on_open_settings: Rc<dyn Fn()>,
     pub on_open_usage: Rc<dyn Fn()>,
     pub on_open_remote: Rc<dyn Fn()>,
+    pub on_open_updates: Rc<dyn Fn()>,
 }
 
 /// Resolves visible pinned keys (`pinOrder.ts#visiblePins` 1:1):
@@ -411,17 +412,22 @@ pub fn workspace_roster(
         )
         .child(dynamic(move || {
             let snap = snapshot.get();
-            let strings = UiStrings::for_locale(crate::ui::i18n::Locale::from_code(&snap.locale));
+            let loc = crate::ui::i18n::Locale::from_code(&snap.locale);
+            let strings = UiStrings::for_locale(loc);
             let s1 = footer_cb.on_open_settings.clone();
             let s2 = footer_cb.on_open_usage.clone();
             let s3 = footer_cb.on_open_remote.clone();
+            let s4 = footer_cb.on_open_updates.clone();
             sidebar_footer_tools(
                 theme,
                 strings,
+                &snap.updater_state,
+                loc.is_zh(),
                 SidebarFooterActions {
                     on_settings: Box::new(move || s1()),
                     on_usage: Box::new(move || s2()),
                     on_remote: Box::new(move || s3()),
+                    on_open_updates: Box::new(move || s4()),
                 },
             )
         }))

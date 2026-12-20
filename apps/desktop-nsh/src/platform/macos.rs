@@ -15,6 +15,7 @@ use crate::{
         AppCommand, CapturePopoverMode, RightPanelRoute, RuntimeBridge, ShellViewMode,
         apply_wave1_verification_fixture, apply_wave2_verification_fixture,
         apply_wave3_verification_fixture, apply_wave4_verification_fixture,
+        apply_wave5_downloading_fixture, apply_wave5_verification_fixture,
     },
     ui::{self, theme::FrostTheme},
 };
@@ -24,11 +25,13 @@ use nsh_platform_macos::{
     objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions,
         NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey,
-        NSColor, NSDeviceRGBColorSpace, NSEventMask, NSView, NSVisualEffectBlendingMode,
+        NSColor, NSDeviceRGBColorSpace, NSEventMask, NSImage, NSView, NSVisualEffectBlendingMode,
         NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
         NSWindowStyleMask, NSWindowTitleVisibility,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSDictionary, NSPoint, NSRect, NSSize},
+    objc2_foundation::{
+        NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSPoint, NSRect, NSSize,
+    },
 };
 use serde_json::json;
 use std::{
@@ -42,6 +45,26 @@ const WINDOW_WIDTH: i32 = 1280;
 const WINDOW_HEIGHT: i32 = 860;
 const RETINA_WIDTH: isize = 2560;
 const RETINA_HEIGHT: isize = 1720;
+
+/// Updates the macOS Dock icon using audited public AppKit APIs (`NSData`, `NSImage`,
+/// `NSApplication::setApplicationIconImage`). Must run on the macOS main thread.
+pub(crate) fn set_macos_dock_icon_bytes(png_bytes: &[u8]) -> bool {
+    if png_bytes.is_empty() {
+        return false;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let data = NSData::with_bytes(png_bytes);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `NSApplication::setApplicationIconImage` is a public AppKit selector
+    // called on the main thread (`mtm`) with a valid retained `NSImage`.
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+    true
+}
 
 pub fn run() -> ExitCode {
     if let Some(capture_dir) = env::var_os("PEER_NSH_CAPTURE_DIR").map(PathBuf::from) {
@@ -241,9 +264,14 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
     let is_wave3 = capture_suite.eq_ignore_ascii_case("wave3");
     let is_wave4 = capture_suite.eq_ignore_ascii_case("wave4");
+    let is_wave5 = capture_suite.eq_ignore_ascii_case("wave5");
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
-    if is_wave4 {
+    if is_wave5 {
+        bridge.update_snapshot(apply_wave5_downloading_fixture);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(320));
+    } else if is_wave4 {
         bridge.update_snapshot(apply_wave4_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
@@ -261,7 +289,58 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs: Vec<ShotSpec> = if is_wave4 {
+    let specs: Vec<ShotSpec> = if is_wave5 {
+        vec![
+            ShotSpec {
+                key: "trayPopoverPaper",
+                file: "wave5-tray-popover-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::TrayPopover,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "trayPopoverObsidian",
+                file: "wave5-tray-popover-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::TrayPopover,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "updaterFdaPaper",
+                file: "wave5-updater-fda-paper-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Updates),
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "updaterFdaObsidian",
+                file: "wave5-updater-fda-obsidian-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Updates),
+                bot_drawer_open: false,
+            },
+        ]
+    } else if is_wave4 {
         vec![
             ShotSpec {
                 key: "settingsEnginesPaper",
@@ -473,6 +552,13 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let mut shots_json = serde_json::Map::new();
 
     for spec in &specs {
+        if is_wave5 {
+            if spec.settings_section == Some(SettingsSection::Updates) {
+                bridge.update_snapshot(apply_wave5_verification_fixture);
+            } else {
+                bridge.update_snapshot(apply_wave5_downloading_fixture);
+            }
+        }
         if let Some(sec) = spec.settings_section {
             bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
         } else {

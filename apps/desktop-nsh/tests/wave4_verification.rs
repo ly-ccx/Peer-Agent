@@ -262,6 +262,9 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             on_revoke_remote_device: Rc::new(|_| {}),
             on_set_update_channel: Rc::new(|_| {}),
             on_check_updates: Rc::new(|| {}),
+            on_download_update: Rc::new(|_| {}),
+            on_install_and_restart: Rc::new(|| {}),
+            on_fda_action: Rc::new(|_| {}),
             on_export_diagnostics: Rc::new(|| {}),
         };
 

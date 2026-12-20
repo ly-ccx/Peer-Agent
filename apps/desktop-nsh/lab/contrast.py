@@ -571,6 +571,12 @@ def main() -> int:
         parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
+    wave5_expected = [
+        ("wave5-tray-popover-paper-2x.png", "shell", "paper"),
+        ("wave5-tray-popover-obsidian-2x.png", "shell", "obsidian"),
+        ("wave5-updater-fda-paper-2x.png", "settings", "paper"),
+        ("wave5-updater-fda-obsidian-2x.png", "settings", "obsidian"),
+    ]
     wave4_expected = [
         ("wave4-settings-engines-paper-2x.png", "settings", "paper"),
         ("wave4-settings-engines-obsidian-2x.png", "settings", "obsidian"),
@@ -595,11 +601,14 @@ def main() -> int:
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_wave5 = any((shots_dir / name).is_file() for name, _, _ in wave5_expected)
     has_wave4 = any((shots_dir / name).is_file() for name, _, _ in wave4_expected)
     has_wave3 = any((shots_dir / name).is_file() for name, _, _ in wave3_expected)
     has_wave2 = any((shots_dir / name).is_file() for name, _, _ in wave2_expected)
     has_wave1 = any((shots_dir / name).is_file() for name, _, _ in wave1_expected)
-    if has_wave4 and not has_wave1:
+    if has_wave5 and not has_wave1:
+        expected = wave5_expected
+    elif has_wave4 and not has_wave1:
         expected = wave4_expected
     elif has_wave3 and not has_wave1:
         expected = wave3_expected
