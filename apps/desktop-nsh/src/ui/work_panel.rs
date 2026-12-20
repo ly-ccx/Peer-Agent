@@ -41,6 +41,8 @@ pub fn work_panel_card(
     on_open_history: impl Fn() + 'static,
     on_open_matter: Rc<dyn Fn(String)>,
     on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
+    on_open_automations: Rc<dyn Fn()>,
+    on_open_capabilities: Rc<dyn Fn()>,
 ) -> View {
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
@@ -145,11 +147,13 @@ pub fn work_panel_card(
                         dark,
                         p,
                     ))
-                    // Section 2: 项目工作台 (`产出与文档 >` & `自动化与守望 >`)
+                    // Section 2: 项目工作台 (`产出与文档 >`, `自动化与守望 >`, `能力与扩展 >`)
                     .child(workbench_section(
                         theme,
                         strings,
                         on_open_workbench,
+                        on_open_automations,
+                        on_open_capabilities,
                         dark,
                         p,
                     ))
@@ -328,12 +332,13 @@ fn workbench_section(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
+    on_open_automations: Rc<dyn Fn()>,
+    on_open_capabilities: Rc<dyn Fn()>,
     dark: bool,
     p: FrostPalette,
 ) -> View {
     let hover_bg = p.paper_hover;
     let open_docs = Rc::clone(&on_open_workbench);
-    let open_plan = Rc::clone(&on_open_workbench);
     let entry_row = |leading: View, label_str: &'static str, on_click: Rc<dyn Fn()>| {
         view()
             .w_full()
@@ -372,6 +377,15 @@ fn workbench_section(
         .justify_center()
         .child(peer_icon(PeerIconName::Repeat, 13.0, p.graphite_soft));
 
+    let cap_icon = view()
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded(px(RADIUS_CHIP))
+        .bg(p.paper_sunken)
+        .items_center()
+        .justify_center()
+        .child(peer_icon(PeerIconName::Blocks, 13.0, p.graphite_soft));
+
     raised_section_card(theme)
         .p(px(12.0))
         .flex_col()
@@ -390,7 +404,12 @@ fn workbench_section(
         .child(entry_row(
             auto_icon,
             strings.automations_entry,
-            Rc::new(move || open_plan(WorkbenchTabId::Plan)),
+            on_open_automations,
+        ))
+        .child(entry_row(
+            cap_icon,
+            strings.bot_capabilities,
+            on_open_capabilities,
         ))
 }
 

@@ -28,6 +28,16 @@ pub const SIDEBAR_WIDTH: f32 = 264.0;
 pub const SIDEBAR_GUTTER: f32 = 10.0;
 /// Right work panel (`工作现场`) width (`--work-panel-width: 352px`).
 pub const WORK_PANEL_WIDTH: f32 = 352.0;
+/// Full-width Settings Center left category navigation width (`224pt`, ADR 166 §4.2).
+pub const SETTINGS_NAV_WIDTH: f32 = 224.0;
+/// Execution engines (`runtimes`) & model providers (`providers`) secondary list width (`276pt`).
+pub const SETTINGS_MASTER_WIDTH: f32 = 276.0;
+/// Full-width Settings Center content paper padding (`28pt 32pt 36pt`, zero centered black gutters).
+pub const SETTINGS_CONTENT_PAD_TOP: f32 = 28.0;
+pub const SETTINGS_CONTENT_PAD_X: f32 = 32.0;
+pub const SETTINGS_CONTENT_PAD_BOTTOM: f32 = 36.0;
+/// Slide-over Bot Settings Drawer width (`460pt`).
+pub const BOT_DRAWER_WIDTH: f32 = 460.0;
 /// Gap between floating cards (`--bot-float-gap: 10px`, `--work-panel-gap: 10px`).
 pub const SHELL_GAP: f32 = 10.0;
 /// Outer padding around floating cards (`10px`).
@@ -183,6 +193,17 @@ pub struct FrostPalette {
     pub switch_track_off: Hsla,
     pub switch_track_on: Hsla,
     pub switch_thumb: Hsla,
+
+    // ── Wave 4: strictly neutral sliders, high-contrast QR card, scrim & charts ──
+    pub slider_track: Hsla,
+    pub slider_fill: Hsla,
+    pub slider_thumb: Hsla,
+    pub qr_bg: Hsla,
+    pub qr_fg: Hsla,
+    pub modal_scrim: Hsla,
+    pub chart_bar: Hsla,
+    pub chart_bar_muted: Hsla,
+    pub chart_bar_active: Hsla,
 }
 
 impl FrostPalette {
@@ -349,6 +370,16 @@ impl FrostPalette {
             switch_track_off: c(0xD4D5DC),
             switch_track_on: c(PAPER_KEYCAP_BG_HEX),
             switch_thumb: c(0xFFFFFF),
+
+            slider_track: c(0xDCDDE2),
+            slider_fill: c(PAPER_KEYCAP_BG_HEX),
+            slider_thumb: c(PAPER_KEYCAP_BG_HEX),
+            qr_bg: c(0xFFFFFF),
+            qr_fg: c(PAPER_GRAPHITE_BASE_HEX),
+            modal_scrim: ca(0x14161A3D),
+            chart_bar: c(0x3A3D44),
+            chart_bar_muted: c(0xD8D9DF),
+            chart_bar_active: c(PAPER_KEYCAP_BG_HEX),
         }
     }
 
@@ -422,6 +453,16 @@ impl FrostPalette {
             switch_track_off: c(0x36363D),
             switch_track_on: c(OBSIDIAN_KEYCAP_BG_HEX),
             switch_thumb: c(OBSIDIAN_KEYCAP_FG_HEX),
+
+            slider_track: c(0x323238),
+            slider_fill: c(OBSIDIAN_KEYCAP_BG_HEX),
+            slider_thumb: c(OBSIDIAN_GRAPHITE_BASE_HEX),
+            qr_bg: c(0xFFFFFF),
+            qr_fg: c(PAPER_GRAPHITE_BASE_HEX),
+            modal_scrim: ca(0x00000070),
+            chart_bar: c(0xC9CACF),
+            chart_bar_muted: c(0x2D2D33),
+            chart_bar_active: c(OBSIDIAN_KEYCAP_BG_HEX),
         }
     }
 }

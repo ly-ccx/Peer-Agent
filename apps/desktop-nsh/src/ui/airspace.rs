@@ -25,6 +25,17 @@ pub const OVERLAY_MATTER_MENU: &str = "matter_menu";
 pub const OVERLAY_OPEN_TARGET_MENU: &str = "open_target_menu";
 pub const OVERLAY_FORCE_CLOSE_MODAL: &str = "force_close_modal";
 pub const OVERLAY_EXTERNAL_GATE: &str = "external_gate";
+// Wave 4 overlays, modals, drawers, overflow menus & isolated billing calibration
+pub const OVERLAY_SETTINGS_CENTER: &str = "settings_center";
+pub const OVERLAY_GUARDED_NAV_MODAL: &str = "guarded_nav_modal";
+pub const OVERLAY_BOT_DRAWER: &str = "bot_drawer";
+pub const OVERLAY_USAGE_MODAL: &str = "usage_modal";
+pub const OVERLAY_SEARCH_MODAL: &str = "search_modal";
+pub const OVERLAY_ONBOARDING_MODAL: &str = "onboarding_modal";
+pub const OVERLAY_AUTOMATIONS_CENTER: &str = "automations_center";
+pub const OVERLAY_CAPABILITIES_WORKBENCH: &str = "capabilities_workbench";
+pub const OVERLAY_BILLING_CALIBRATION: &str = "billing_calibration";
+pub const OVERLAY_OVERFLOW_MENU: &str = "overflow_menu";
 
 /// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
 #[derive(Clone, Copy)]
@@ -69,6 +80,14 @@ impl OverlayAirspaceCoordinator {
     /// Returns whether a specific named overlay slot is currently open.
     pub fn is_slot_open(&self, slot: &'static str) -> bool {
         self.active_slots.with(|set| set.contains(slot))
+    }
+
+    /// Returns whether any overlay slot NOT listed in `ignored` is currently open
+    /// (used by embedded surfaces inside `OVERLAY_SETTINGS_CENTER` so the host
+    /// page itself does not occlude its own inline WebView).
+    pub fn has_overlay_other_than(&self, ignored: &[&str]) -> bool {
+        self.active_slots
+            .with(|set| set.iter().any(|slot| !ignored.contains(slot)))
     }
 }
 

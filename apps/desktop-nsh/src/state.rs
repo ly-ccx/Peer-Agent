@@ -6,30 +6,35 @@
 use crate::{
     rpc::{
         AnswerDecisionRequest, ApprovalDecisionState, ArchiveGroupChatRequest, AttachmentKind,
-        BootstrapSnapshot, BotActivityNotification, BotAvatarModel, BotKind, BotListItem,
-        BotListSession, BotProfileSummary, BotStateSummary, CancelGroupTurnRequest,
+        AutomationCenterState, AutomationRoutineItem, BootstrapSnapshot, BotActivityNotification,
+        BotAvatarModel, BotKind, BotListItem, BotListSession, BotMemoryState, BotProfileSummary,
+        BotStateSummary, CancelGroupTurnRequest, CapabilityWorkbenchState,
         ComposerAttachmentPayload, ControlledPreviewState, ConversationCard, ConversationMessage,
         ConversationRole, CreateGroupChatRequest, DecideApprovalRequest, DecideObligationRequest,
         DecisionGateCardModel, DecisionGateOption, DecisionGateStatus, DeliveryReceiptState,
-        ExpandedCanvasArtifact, ExternalPreviewRequest, FsDirEntry, GitChangedFile,
-        GitChangesSnapshot, GitOverviewState, GitRepoSummary, GroupChatEventItem, GroupChatMeta,
-        GroupChatPatch, GroupChatView, GroupEventAuthorKind, GroupEventKind, GroupMentionSpan,
-        InputPredictionCandidate, InputPredictionRequest, LiveTurnStreamState, LocalizedText,
-        ManagedWorktreeItem, MatterArtifactMeta, MatterCloseRequest, MatterClosingBlocker,
-        MatterCollaborationEvent, MatterDeliveryCandidate, MatterDetailSnapshot, MatterDiffSummary,
-        MatterForceCloseRequest, MatterGetRequest, MatterHandoffRuntimeRequest,
-        MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
-        MatterProjectionItem, MatterReadArtifactRequest, MatterRunItem, MatterWaitKind,
-        MatterWaitLinkItem, MatterWaitState, MatterWorktreeFacts, MatterWorktreeHandoffRequest,
-        NeedsYouBanner, OpenUiFieldRow, OpenUiResultState, PeerRpcClient, ProjectionSnapshot,
-        QuietStepItem, QuietStepStatus, QuoteReference, ReadConversationRequest,
-        ReadConversationResponse, ReadProjectionRequest, ResourceEditDraftState, RuntimeBinding,
-        RuntimeCatalogState, RuntimeEngineOption, RuntimeModelOption, SelectionFeedbackItem,
-        SendGroupChatRequest, SetConversationRuntimeRequest, SettingsAppearanceMode,
-        SubmitInputRequest, UpdateGroupChatRequest, WorkbenchDocumentState, WorkbenchPageDetail,
-        WorkbenchPageFormat, WorkbenchPageRevision, WorkbenchPageSummary, WorkbenchPlanItem,
-        WorkbenchWorkspaceState, WorkspaceAccessLevel, WorkspaceSummary, build_client_config,
-        build_nsh_reverse_host_handler, detect_language_from_path, prune_dangling_reply_refs,
+        ExpandedCanvasArtifact, ExternalPreviewRequest, FsDirEntry, FullSettingsState,
+        GitChangedFile, GitChangesSnapshot, GitOverviewState, GitRepoSummary, GroupChatEventItem,
+        GroupChatMeta, GroupChatPatch, GroupChatView, GroupEventAuthorKind, GroupEventKind,
+        GroupMentionSpan, InputPredictionCandidate, InputPredictionRequest, LiveTurnStreamState,
+        LlmProviderRecord, LocalizedText, ManagedWorktreeItem, MatterArtifactMeta,
+        MatterCloseRequest, MatterClosingBlocker, MatterCollaborationEvent,
+        MatterDeliveryCandidate, MatterDetailSnapshot, MatterDiffSummary, MatterForceCloseRequest,
+        MatterGetRequest, MatterHandoffRuntimeRequest, MatterPresentationPhase,
+        MatterPresentationTone, MatterPresentationV1, MatterProjectionItem,
+        MatterReadArtifactRequest, MatterRunItem, MatterWaitKind, MatterWaitLinkItem,
+        MatterWaitState, MatterWorktreeFacts, MatterWorktreeHandoffRequest, McpServerRecord,
+        ModelRoutingState, NeedsYouBanner, OAuthSessionState, OpenUiFieldRow, OpenUiResultState,
+        PeerRpcClient, ProjectionSnapshot, QuietStepItem, QuietStepStatus, QuoteReference,
+        ReadConversationRequest, ReadConversationResponse, ReadProjectionRequest,
+        RemoteAccessState, ResourceEditDraftState, RuntimeBinding, RuntimeCatalogState,
+        RuntimeDirectoryState, RuntimeEngineOption, RuntimeModelOption, SecurityCenterState,
+        SelectionFeedbackItem, SendGroupChatRequest, SetConversationRuntimeRequest,
+        SettingsAppearanceMode, SettingsSection, SubmitInputRequest, UnifiedUsageState,
+        UpdateCenterState, UpdateChannelPreference, UpdateGroupChatRequest, WorkbenchDocumentState,
+        WorkbenchPageDetail, WorkbenchPageFormat, WorkbenchPageRevision, WorkbenchPageSummary,
+        WorkbenchPlanItem, WorkbenchWorkspaceState, WorkspaceAccessLevel, WorkspaceSummary,
+        build_client_config, build_nsh_reverse_host_handler, detect_language_from_path,
+        prune_dangling_reply_refs,
     },
     ui::{
         cat_avatar::{CatBgTheme, CatCoat},
@@ -40,6 +45,10 @@ use crate::{
             read_file_with_external_gate,
         },
     },
+};
+
+pub use crate::state_wave4::{
+    apply_local_wave4_mutation, apply_wave4_verification_fixture, derive_pairing_fingerprint,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use peer_core_rpc::{ConnectionState, LocalCoreEvent};
@@ -65,6 +74,8 @@ pub enum ShellViewMode {
     Showcase,
     /// Standalone NativeResourceWindow full-bleed workbench & DiffView preview (Wave 3 L2 capture).
     ResourceWindowPreview,
+    /// Full-width 11-section Settings Center (224pt nav + 100% full-width paper card, Wave 4).
+    SettingsCenter,
 }
 
 /// Active right-column route inside the main floating shell.
@@ -148,6 +159,19 @@ pub struct RuntimeSnapshot {
     pub matter_details: HashMap<String, MatterDetailSnapshot>,
     pub workbench_workspaces: HashMap<String, WorkbenchWorkspaceState>,
     pub resource_windows: ResourceWindowManager,
+    // ── Wave 4 domain states ──
+    pub settings_state: FullSettingsState,
+    pub runtime_directory: RuntimeDirectoryState,
+    pub providers: Vec<LlmProviderRecord>,
+    pub oauth_session: Option<OAuthSessionState>,
+    pub model_routing: ModelRoutingState,
+    pub usage_state: UnifiedUsageState,
+    pub security_state: SecurityCenterState,
+    pub remote_access: RemoteAccessState,
+    pub update_center: UpdateCenterState,
+    pub bot_memories: HashMap<String, BotMemoryState>,
+    pub automations: AutomationCenterState,
+    pub capabilities: CapabilityWorkbenchState,
     pub resync_count: u64,
     pub last_notification: Option<String>,
     pub last_error: Option<String>,
@@ -181,6 +205,18 @@ impl Default for RuntimeSnapshot {
             matter_details: HashMap::new(),
             workbench_workspaces: HashMap::new(),
             resource_windows: ResourceWindowManager::default(),
+            settings_state: FullSettingsState::default(),
+            runtime_directory: RuntimeDirectoryState::default(),
+            providers: Vec::new(),
+            oauth_session: None,
+            model_routing: ModelRoutingState::default(),
+            usage_state: UnifiedUsageState::default(),
+            security_state: SecurityCenterState::default(),
+            remote_access: RemoteAccessState::default(),
+            update_center: UpdateCenterState::default(),
+            bot_memories: HashMap::new(),
+            automations: AutomationCenterState::default(),
+            capabilities: CapabilityWorkbenchState::default(),
             resync_count: 0,
             last_notification: None,
             last_error: None,
@@ -403,6 +439,112 @@ pub enum AppCommand {
     },
     NavigateResourceWindowBack(String),
     NavigateResourceWindowForward(String),
+    // ── Wave 4: Settings Center, Bot Drawer, Usage, Search, Onboarding, Automations, Skills/MCP ──
+    OpenSettingsSection(SettingsSection),
+    CloseSettings,
+    SetBotDrawerOpen(bool),
+    SetUsageModalOpen(bool),
+    SetSearchModalOpen(bool),
+    SetOnboardingModalOpen(bool),
+    SetAutomationsOpen(bool),
+    SetCapabilitiesOpen(bool),
+    HydrateWave4Domains,
+    SaveFullSettings(FullSettingsState),
+    SetLocale(String),
+    SetDefaultRuntimeInstance(String),
+    InstallManagedRuntime {
+        manifest_id: String,
+    },
+    ReleaseIdleRuntimePool,
+    SaveProvider(LlmProviderRecord),
+    RemoveProvider(String),
+    TestProvider(String),
+    StartOAuthFlow {
+        domain: String,
+        target_id: String,
+        flow: String,
+    },
+    SubmitOAuthCode {
+        session_id: String,
+        code: String,
+    },
+    CancelOAuthFlow {
+        session_id: Option<String>,
+    },
+    SaveChannelBudget {
+        provider_id: String,
+        monthly_limit: String,
+        currency: String,
+        calibration_note: Option<String>,
+    },
+    UpdateModelRouting {
+        slot_id: String,
+        binding: RuntimeBinding,
+    },
+    SetUsageCurrency(String),
+    SetComputerUseEnabled(bool),
+    SetEmergencyStopHotkey(String),
+    TriggerComputerUseEmergencyStop,
+    RevokeVaultRule(String),
+    SetRemoteAccessConfig {
+        enabled: bool,
+        lan_discovery_enabled: bool,
+        relay_enabled: bool,
+        relay_url: String,
+    },
+    CreateRemotePairing,
+    RevokeRemoteDevice(String),
+    SetUpdateChannel(UpdateChannelPreference),
+    CheckForUpdates,
+    ExportRedactedDiagnostics,
+    UpdateBotProfile {
+        workspace_id: String,
+        display_name: Option<String>,
+        role: Option<String>,
+        avatar: Option<BotAvatarModel>,
+        custom_avatar_data_url: Option<Option<String>>,
+        runtime_binding: Option<RuntimeBinding>,
+    },
+    SetBotMemorySwitches {
+        workspace_id: String,
+        global_enabled: bool,
+        project_enabled: bool,
+    },
+    ResolveBotMemoryCandidate {
+        workspace_id: String,
+        candidate_id: String,
+        approve: bool,
+    },
+    CreateOnboardingBot {
+        display_name: String,
+        folder_path: Option<String>,
+        avatar: BotAvatarModel,
+    },
+    CreateAutomation(AutomationRoutineItem),
+    ToggleAutomationPaused {
+        routine_id: String,
+        paused: bool,
+    },
+    RunAutomationNow(String),
+    DecideAutomationProposal {
+        proposal_id: String,
+        approve: bool,
+    },
+    ToggleSkillEnabled {
+        skill_id: String,
+        enabled: bool,
+    },
+    InstallMarketSkill {
+        market: String,
+        slug: String,
+        workspace_id: Option<String>,
+    },
+    ToggleMcpServerEnabled {
+        server_id: String,
+        enabled: bool,
+    },
+    RefreshMcpServer(String),
+    RegisterMcpServer(McpServerRecord),
     Shutdown {
         shutdown_if_last: bool,
     },
@@ -1294,7 +1436,14 @@ impl RuntimeBridge {
                                         bridge.shutdown_done.store(true, Ordering::SeqCst);
                                         return;
                                     }
-                                    _ => {}
+                                    Some(wave4_cmd) => {
+                                        crate::state_wave4::handle_wave4_worker_command(
+                                            &rpc,
+                                            &bridge,
+                                            wave4_cmd,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             ev = events.recv() => {
@@ -1348,7 +1497,11 @@ impl RuntimeBridge {
                                         }
                                     }
                                     Ok(LocalCoreEvent::Notification { method, params }) => {
-                                        if method == "host.notification.show"
+                                        if let Some(oauth_ev) = peer_core_rpc::OAuthPromptEvent::from_notification(&method, &params) {
+                                            bridge.update_snapshot(|s| {
+                                                s.oauth_session = Some(OAuthSessionState::from_prompt_event(&oauth_ev));
+                                            });
+                                        } else if method == "host.notification.show"
                                             && let Some(note) = peer_core_rpc::HostNotificationEvent::from_notification(&method, &params)
                                         {
                                             bridge.update_snapshot(|s| {
