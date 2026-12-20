@@ -1,17 +1,37 @@
 //! Frost v2 single-source-of-truth semantic design tokens for Paper (light)
-//! and Obsidian (dark), matching `apps/desktop/renderer/src/styles/tokens.css`
-//! and `apps/desktop/electron/main/native-window-chrome.mjs:11`.
+//! and Obsidian (dark), aligned 1:1 with `apps/desktop/renderer/src/styles/tokens.css`,
+//! `apps/desktop/renderer/src/styles/bot-list.css`, `bot-work-panel.css`, and
+//! `apps/desktop/electron/main/native-window-chrome.mjs:11`.
 
-use nsh_core::color::{Hsla, rgb, rgba};
+#![forbid(unsafe_code)]
+
+use nsh_core::{
+    BoxShadow,
+    color::{Hsla, rgb, rgba},
+    geometry::px,
+};
 
 /// Frameless title bar height matching Electron `native-window-chrome.mjs:11`.
 pub const TITLE_BAR_HEIGHT: f32 = 48.0;
+/// Shared floating card header height (`--shell-card-header-height: 48px`).
+pub const CARD_HEADER_HEIGHT: f32 = 48.0;
 /// macOS traffic-light origin X matching `native-window-chrome.mjs:11`.
 pub const TRAFFIC_LIGHTS_OFFSET_X: f32 = 16.0;
 /// macOS traffic-light origin Y matching `native-window-chrome.mjs:11`.
 pub const TRAFFIC_LIGHTS_OFFSET_Y: f32 = 18.0;
-/// Left inset reserved for macOS traffic lights inside the custom title bar.
+/// Left inset reserved for macOS traffic lights inside the custom title bar
+/// (`10px` column gutter + `74px` utilbar inset = `84px`).
 pub const TRAFFIC_LIGHTS_CLEARANCE: f32 = 84.0;
+/// Left sidebar width (`--chrome-sidebar-width: 264px`).
+pub const SIDEBAR_WIDTH: f32 = 264.0;
+/// Sidebar horizontal gutter (`--bot-column-gutter: 10px`).
+pub const SIDEBAR_GUTTER: f32 = 10.0;
+/// Right work panel (`工作现场`) width (`--work-panel-width: 352px`).
+pub const WORK_PANEL_WIDTH: f32 = 352.0;
+/// Gap between floating cards (`--bot-float-gap: 10px`, `--work-panel-gap: 10px`).
+pub const SHELL_GAP: f32 = 10.0;
+/// Outer padding around floating cards (`10px`).
+pub const SHELL_PADDING: f32 = 10.0;
 
 /// Concentric radius ladder (`--ui-radius-*` from `tokens.css`).
 pub const RADIUS_DETAIL: f32 = 4.0;
@@ -24,6 +44,16 @@ pub const RADIUS_SHEET: f32 = 14.0;
 pub const RADIUS_PANEL: f32 = 16.0;
 pub const RADIUS_POPOVER: f32 = 18.0;
 pub const RADIUS_PILL: f32 = 999.0;
+
+/// Typography scale (CJK-first system sans, matching `tokens.css`).
+pub const FONT_STACK_SANS: &str = "PingFang SC";
+pub const FONT_STACK_MONO: &str = "Menlo";
+pub const FONT_SIZE_MICRO: f32 = 11.0;
+pub const FONT_SIZE_META: f32 = 12.0;
+pub const FONT_SIZE_BODY: f32 = 13.0;
+pub const FONT_SIZE_TITLE: f32 = 14.0;
+pub const FONT_SIZE_HEADING: f32 = 15.0;
+pub const FONT_SIZE_DISPLAY: f32 = 20.0;
 
 /// Semantic Frost v2 color mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,43 +90,128 @@ impl FrostTheme {
     }
 }
 
+/// Semantic tone for status dots and non-CTA status hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusTone {
+    #[default]
+    Neutral,
+    Active,
+    Good,
+    Warn,
+    Danger,
+}
+
 /// Exact RGB/RGBA semantic tokens for Frost v2 surfaces, text, controls, and
 /// neutral focus rings (zero blue focus rings, zero blue CTA fills).
 #[derive(Debug, Clone, Copy)]
 pub struct FrostPalette {
+    // ── Chrome layer ──
     pub chrome_canvas: Hsla,
     pub chrome_sunken: Hsla,
+    pub chrome_hover: Hsla,
+    pub chrome_active: Hsla,
+    pub chrome_glass_hover: Hsla,
+    pub chrome_glass_row_active: Hsla,
+    pub chrome_glass_row_border: Hsla,
+
+    // ── Paper content layer ──
     pub paper_base: Hsla,
     pub paper_sheet: Hsla,
     pub paper_raised: Hsla,
     pub paper_sunken: Hsla,
+    pub paper_hover: Hsla,
+    pub paper_active: Hsla,
+
+    // ── Control layer ──
     pub control_fill: Hsla,
     pub control_hover: Hsla,
+    pub control_active: Hsla,
     pub control_composer: Hsla,
+
+    // ── Dual-tier activation (A × G) ──
     pub row_active_bg: Hsla,
     pub keycap_bg: Hsla,
     pub keycap_fg: Hsla,
+
+    // ── Segmented & popup menus (strictly zero border) ──
     pub segment_track: Hsla,
     pub segment_active_bg: Hsla,
     pub segment_active_fg: Hsla,
+    pub menu_item_hover: Hsla,
+
+    // ── Graphite text ladder ──
     pub graphite_base: Hsla,
     pub graphite_soft: Hsla,
+    pub graphite_fade: Hsla,
     pub graphite_mute: Hsla,
+
+    // ── Hairlines & neutral focus ring ──
     pub hairline: Hsla,
     pub hairline_strong: Hsla,
     pub focus_ring: Hsla,
+
+    // ── Semantic states (status dots & hints only, never CTA/focus) ──
     pub state_success: Hsla,
+    pub state_success_soft: Hsla,
     pub state_warn: Hsla,
+    pub state_warn_soft: Hsla,
     pub state_danger: Hsla,
+    pub state_danger_soft: Hsla,
+    pub state_info: Hsla,
+    pub state_info_soft: Hsla,
+
+    // ── Attention pill, neutral badges, avatar badges, boolean controls ──
+    pub attention_bg: Hsla,
+    pub attention_fg: Hsla,
     pub badge_neutral_bg: Hsla,
     pub badge_neutral_fg: Hsla,
+    pub runtime_badge_fill: Hsla,
+    pub runtime_badge_shadow: Hsla,
+    pub star_badge_bg: Hsla,
+    pub star_badge_fg: Hsla,
+    pub switch_track_off: Hsla,
+    pub switch_track_on: Hsla,
+    pub switch_thumb: Hsla,
+}
+
+impl FrostPalette {
+    pub fn status_color(self, tone: StatusTone) -> Hsla {
+        match tone {
+            StatusTone::Neutral => self.graphite_fade,
+            StatusTone::Active => self.state_info,
+            StatusTone::Good => self.state_success,
+            StatusTone::Warn => self.state_warn,
+            StatusTone::Danger => self.state_danger,
+        }
+    }
+
+    pub fn status_soft_bg(self, tone: StatusTone) -> Hsla {
+        match tone {
+            StatusTone::Neutral => self.badge_neutral_bg,
+            StatusTone::Active => self.state_info_soft,
+            StatusTone::Good => self.state_success_soft,
+            StatusTone::Warn => self.state_warn_soft,
+            StatusTone::Danger => self.state_danger_soft,
+        }
+    }
 }
 
 /// Raw sRGB hex values for deterministic testing and convention auditing.
 pub const PAPER_CHROME_CANVAS_HEX: u32 = 0xEFEFF1;
 pub const PAPER_PAPER_BASE_HEX: u32 = 0xFAFAFB;
+pub const PAPER_PAPER_RAISED_HEX: u32 = 0xFFFFFF;
+pub const PAPER_KEYCAP_BG_HEX: u32 = 0x1A1B1E;
+pub const PAPER_KEYCAP_FG_HEX: u32 = 0xFAFAFB;
+pub const PAPER_GRAPHITE_BASE_HEX: u32 = 0x1A1B1E;
+pub const PAPER_GRAPHITE_SOFT_HEX: u32 = 0x585B64;
+
 pub const OBSIDIAN_CHROME_CANVAS_HEX: u32 = 0x151518;
 pub const OBSIDIAN_PAPER_BASE_HEX: u32 = 0x19191C;
+pub const OBSIDIAN_PAPER_RAISED_HEX: u32 = 0x212125;
+pub const OBSIDIAN_KEYCAP_BG_HEX: u32 = 0xE6E8EC;
+pub const OBSIDIAN_KEYCAP_FG_HEX: u32 = 0x121316;
+pub const OBSIDIAN_GRAPHITE_BASE_HEX: u32 = 0xF2F3F5;
+pub const OBSIDIAN_GRAPHITE_SOFT_HEX: u32 = 0xA1A5AE;
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -111,30 +226,62 @@ impl FrostPalette {
         Self {
             chrome_canvas: c(PAPER_CHROME_CANVAS_HEX),
             chrome_sunken: c(0xE4E4E8),
+            chrome_hover: c(0xE6E6EA),
+            chrome_active: c(0xDCDCE1),
+            chrome_glass_hover: ca(0x0000000C),
+            chrome_glass_row_active: ca(0xFFFFFFD1),
+            chrome_glass_row_border: ca(0x00000013),
+
             paper_base: c(PAPER_PAPER_BASE_HEX),
             paper_sheet: c(PAPER_PAPER_BASE_HEX),
-            paper_raised: c(0xFFFFFF),
+            paper_raised: c(PAPER_PAPER_RAISED_HEX),
             paper_sunken: c(0xEFEFF2),
+            paper_hover: c(0xF2F2F5),
+            paper_active: c(0xE8E8EC),
+
             control_fill: c(0xEFEFF2),
             control_hover: c(0xE6E6EB),
+            control_active: c(0xDCDCE2),
             control_composer: c(0xFFFFFF),
+
             row_active_bg: ca(0xFFFFFFD1),
-            keycap_bg: c(0x1A1B1E),
-            keycap_fg: c(0xFAFAFB),
+            keycap_bg: c(PAPER_KEYCAP_BG_HEX),
+            keycap_fg: c(PAPER_KEYCAP_FG_HEX),
+
             segment_track: ca(0x14161A11),
             segment_active_bg: c(0xFFFFFF),
-            segment_active_fg: c(0x1A1B1E),
-            graphite_base: c(0x1A1B1E),
-            graphite_soft: c(0x585B64),
+            segment_active_fg: c(PAPER_GRAPHITE_BASE_HEX),
+            menu_item_hover: ca(0x14161A0E),
+
+            graphite_base: c(PAPER_GRAPHITE_BASE_HEX),
+            graphite_soft: c(PAPER_GRAPHITE_SOFT_HEX),
+            graphite_fade: c(0x595D67),
             graphite_mute: c(0xA4A8B2),
+
             hairline: ca(0x00000016),
             hairline_strong: ca(0x0000002E),
             focus_ring: ca(0x1A1B1E8F),
+
             state_success: c(0x3E7A6B),
+            state_success_soft: ca(0x3E7A6B1A),
             state_warn: c(0xB4690E),
+            state_warn_soft: ca(0xB4690E1C),
             state_danger: c(0x7A3E50),
+            state_danger_soft: ca(0x7A3E501A),
+            state_info: c(0x3B7FAB),
+            state_info_soft: ca(0x3B7FAB1A),
+
+            attention_bg: ca(0x8D650C24),
+            attention_fg: c(0x8D650C),
             badge_neutral_bg: ca(0x18181B12),
             badge_neutral_fg: c(0x27272A),
+            runtime_badge_fill: c(0xFFFFFF),
+            runtime_badge_shadow: ca(0x0F172A29),
+            star_badge_bg: c(0xB4690E),
+            star_badge_fg: c(0xFAFAFB),
+            switch_track_off: c(0xD4D5DC),
+            switch_track_on: c(PAPER_KEYCAP_BG_HEX),
+            switch_thumb: c(0xFFFFFF),
         }
     }
 
@@ -142,32 +289,168 @@ impl FrostPalette {
         Self {
             chrome_canvas: c(OBSIDIAN_CHROME_CANVAS_HEX),
             chrome_sunken: c(0x101012),
+            chrome_hover: ca(0xFFFFFF0F),
+            chrome_active: ca(0xFFFFFF1C),
+            chrome_glass_hover: ca(0xFFFFFF0F),
+            chrome_glass_row_active: ca(0xFFFFFF17),
+            chrome_glass_row_border: ca(0xFFFFFF17),
+
             paper_base: c(OBSIDIAN_PAPER_BASE_HEX),
             paper_sheet: c(OBSIDIAN_PAPER_BASE_HEX),
-            paper_raised: c(0x212125),
+            paper_raised: c(OBSIDIAN_PAPER_RAISED_HEX),
             paper_sunken: c(0x131316),
+            paper_hover: c(0x26262B),
+            paper_active: c(0x2E2E34),
+
             control_fill: c(0x28282D),
             control_hover: c(0x313137),
+            control_active: c(0x3A3A41),
             control_composer: c(0x212125),
+
             row_active_bg: ca(0xFFFFFF17),
-            keycap_bg: c(0xE6E8EC),
-            keycap_fg: c(0x121316),
-            segment_track: ca(0xFFFFFF12),
-            segment_active_bg: c(0xE6E8EC),
-            segment_active_fg: c(0x121316),
-            graphite_base: c(0xF2F3F5),
-            graphite_soft: c(0xA1A5AE),
+            keycap_bg: c(OBSIDIAN_KEYCAP_BG_HEX),
+            keycap_fg: c(OBSIDIAN_KEYCAP_FG_HEX),
+
+            segment_track: ca(0xFFFFFF13),
+            segment_active_bg: c(0x313137),
+            segment_active_fg: c(OBSIDIAN_GRAPHITE_BASE_HEX),
+            menu_item_hover: ca(0xFFFFFF12),
+
+            graphite_base: c(OBSIDIAN_GRAPHITE_BASE_HEX),
+            graphite_soft: c(OBSIDIAN_GRAPHITE_SOFT_HEX),
+            graphite_fade: c(0xA3A7B1),
             graphite_mute: c(0x585C66),
+
             hairline: ca(0xFFFFFF16),
             hairline_strong: ca(0xFFFFFF2E),
             focus_ring: ca(0xF2F3F599),
+
             state_success: c(0x6BC28F),
+            state_success_soft: ca(0x6BC28F24),
             state_warn: c(0xD99B4E),
+            state_warn_soft: ca(0xD99B4E24),
             state_danger: c(0xD493A7),
+            state_danger_soft: ca(0xD493A724),
+            state_info: c(0x5D9CBF),
+            state_info_soft: ca(0x5D9CBF24),
+
+            attention_bg: ca(0xE4BE6829),
+            attention_fg: c(0xE4BE68),
             badge_neutral_bg: ca(0xF4F4F51A),
             badge_neutral_fg: c(0xE4E4E7),
+            runtime_badge_fill: c(0x2B2F38),
+            runtime_badge_shadow: ca(0x0000007A),
+            star_badge_bg: c(0xD99B4E),
+            star_badge_fg: c(0x121316),
+            switch_track_off: c(0x36363D),
+            switch_track_on: c(OBSIDIAN_KEYCAP_BG_HEX),
+            switch_thumb: c(OBSIDIAN_KEYCAP_FG_HEX),
         }
     }
+}
+
+/// Frost v2 Scene 1 shadow (`--shadow-card` from `tokens.css`):
+/// Paper: `0 1px 2px rgba(26,29,33,.08), 0 10px 28px rgba(26,29,33,.10)`
+/// Obsidian: `0 1px 2px rgba(0,0,0,.30), 0 12px 30px rgba(0,0,0,.34)`
+pub fn card_shadow(theme: FrostTheme) -> [BoxShadow; 2] {
+    match theme {
+        FrostTheme::Paper => [
+            BoxShadow {
+                color: rgba(0x1A1D2114).into(),
+                offset_x: px(0.0),
+                offset_y: px(1.0),
+                blur: px(2.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x1A1D211A).into(),
+                offset_x: px(0.0),
+                offset_y: px(10.0),
+                blur: px(28.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+        FrostTheme::Obsidian => [
+            BoxShadow {
+                color: rgba(0x0000004D).into(),
+                offset_x: px(0.0),
+                offset_y: px(1.0),
+                blur: px(2.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x00000057).into(),
+                offset_x: px(0.0),
+                offset_y: px(12.0),
+                blur: px(30.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+    }
+}
+
+/// Frost v2 Scene 2 shadow (`--shadow-popover` from `tokens.css`):
+/// Paper: `0 6px 20px rgba(26,29,33,.07), 0 1px 3px rgba(26,29,33,.04)`
+/// Obsidian: `0 6px 20px rgba(0,0,0,.20), 0 1px 3px rgba(0,0,0,.12)`
+pub fn popover_shadow(theme: FrostTheme) -> [BoxShadow; 2] {
+    match theme {
+        FrostTheme::Paper => [
+            BoxShadow {
+                color: rgba(0x1A1D2112).into(),
+                offset_x: px(0.0),
+                offset_y: px(6.0),
+                blur: px(20.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x1A1D210A).into(),
+                offset_x: px(0.0),
+                offset_y: px(1.0),
+                blur: px(3.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+        FrostTheme::Obsidian => [
+            BoxShadow {
+                color: rgba(0x00000033).into(),
+                offset_x: px(0.0),
+                offset_y: px(6.0),
+                blur: px(20.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x0000001F).into(),
+                offset_x: px(0.0),
+                offset_y: px(1.0),
+                blur: px(3.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+    }
+}
+
+/// Subtle 1px elevation for the selected chip inside a segmented control.
+pub fn segment_active_shadow(theme: FrostTheme) -> [BoxShadow; 1] {
+    let color = match theme {
+        FrostTheme::Paper => rgba(0x0F121817).into(),
+        FrostTheme::Obsidian => rgba(0x00000052).into(),
+    };
+    [BoxShadow {
+        color,
+        offset_x: px(0.0),
+        offset_y: px(1.0),
+        blur: px(2.0),
+        spread: px(0.0),
+        inset: false,
+    }]
 }
 
 #[cfg(test)]
@@ -186,10 +469,13 @@ mod tests {
         for hex in [
             OBSIDIAN_CHROME_CANVAS_HEX,
             OBSIDIAN_PAPER_BASE_HEX,
+            OBSIDIAN_PAPER_RAISED_HEX,
             0x101012,
-            0x212125,
             0x131316,
+            0x26262B,
             0x28282D,
+            0x2E2E34,
+            0x313137,
         ] {
             assert!(
                 rgb_spread(hex) <= 7,
@@ -199,10 +485,15 @@ mod tests {
     }
 
     #[test]
-    fn frost_v2_focus_rings_remain_neutral_graphite_and_warm_white() {
-        // Paper focus ring (#1A1B1E) and Obsidian focus ring (#F2F3F5) must stay neutral.
-        assert!(rgb_spread(0x1A1B1E) <= 7);
-        assert!(rgb_spread(0xF2F3F5) <= 7);
+    fn frost_v2_focus_rings_and_keycaps_remain_neutral_without_azure() {
+        for hex in [
+            PAPER_KEYCAP_BG_HEX,
+            PAPER_KEYCAP_FG_HEX,
+            OBSIDIAN_KEYCAP_BG_HEX,
+            OBSIDIAN_KEYCAP_FG_HEX,
+        ] {
+            assert!(rgb_spread(hex) <= 7, "keycap #{hex:06X} must stay neutral");
+        }
         let paper = FrostTheme::Paper.palette();
         let obsidian = FrostTheme::Obsidian.palette();
         assert!(
@@ -213,12 +504,41 @@ mod tests {
             obsidian.focus_ring.s <= 0.15,
             "Obsidian focus ring must stay neutral"
         );
+        assert!(
+            paper.keycap_bg.s <= 0.15,
+            "Paper CTA keycap must stay neutral"
+        );
+        assert!(
+            obsidian.keycap_bg.s <= 0.15,
+            "Obsidian CTA keycap must stay neutral"
+        );
+    }
+
+    #[test]
+    fn card_and_popover_shadows_differ_between_paper_and_obsidian() {
+        let p_card = card_shadow(FrostTheme::Paper);
+        let o_card = card_shadow(FrostTheme::Obsidian);
+        assert_eq!(p_card[1].offset_y, px(10.0));
+        assert_eq!(p_card[1].blur, px(28.0));
+        assert_eq!(o_card[1].offset_y, px(12.0));
+        assert_eq!(o_card[1].blur, px(30.0));
+
+        let p_pop = popover_shadow(FrostTheme::Paper);
+        let o_pop = popover_shadow(FrostTheme::Obsidian);
+        assert_eq!(p_pop[0].offset_y, px(6.0));
+        assert_eq!(p_pop[0].blur, px(20.0));
+        assert_eq!(o_pop[0].offset_y, px(6.0));
+        assert_eq!(o_pop[0].blur, px(20.0));
     }
 
     #[test]
     fn window_chrome_constants_match_electron_baseline() {
         assert_eq!(TITLE_BAR_HEIGHT, 48.0);
+        assert_eq!(CARD_HEADER_HEIGHT, 48.0);
         assert_eq!(TRAFFIC_LIGHTS_OFFSET_X, 16.0);
         assert_eq!(TRAFFIC_LIGHTS_OFFSET_Y, 18.0);
+        assert_eq!(TRAFFIC_LIGHTS_CLEARANCE, 84.0);
+        assert_eq!(SIDEBAR_WIDTH, 264.0);
+        assert_eq!(WORK_PANEL_WIDTH, 352.0);
     }
 }

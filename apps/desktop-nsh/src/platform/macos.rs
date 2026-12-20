@@ -3,10 +3,14 @@
 //! - Silent offscreen capture / smoke mode (`PEER_NSH_CAPTURE_DIR` or `--smoke`):
 //!   `NSApplicationActivationPolicy::Prohibited` + unshown `NSWindow`
 //!   (`windowVisible == false && windowFocused == false && !app.isActive()`),
-//!   rendering lossless 2x Retina PNGs (`2560x1720`) for Paper & Obsidian themes.
+//!   rendering 4 lossless 2x Retina PNGs (`2560x1720`):
+//!   1. `wave1-shell-paper-2x.png`
+//!   2. `wave1-shell-obsidian-2x.png`
+//!   3. `wave1-cats-icons-paper-2x.png`
+//!   4. `wave1-cats-icons-obsidian-2x.png`
 
 use crate::{
-    state::{AppCommand, RuntimeBridge},
+    state::{AppCommand, RuntimeBridge, ShellViewMode, apply_wave1_verification_fixture},
     ui::{self, theme::FrostTheme},
 };
 use nsh_platform_macos::{
@@ -133,6 +137,13 @@ fn capture_retina_png(view: &NSView, out_path: &Path) -> Result<(isize, isize), 
     Ok((rep.pixelsWide(), rep.pixelsHigh()))
 }
 
+struct ShotSpec {
+    key: &'static str,
+    file: &'static str,
+    mode: ShellViewMode,
+    theme: FrostTheme,
+}
+
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     if let Err(err) = fs::create_dir_all(capture_dir) {
         eprintln!(
@@ -215,77 +226,105 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
     }
 
-    // Ensure Paper theme is active and freshly committed.
-    bridge.send_ui_command(AppCommand::SetTheme(FrostTheme::Paper));
-    surface.set_appearance(platform::Appearance::Light);
-    pump_run_loop(&app, Duration::from_millis(450));
-
-    let paper_visible = window.isVisible();
-    let paper_focused = window.isKeyWindow();
-    let paper_active = app.isActive();
-    if paper_visible || paper_focused || paper_active {
-        eprintln!(
-            "SILENT INVARIANT VIOLATED (Paper): visible={paper_visible} focused={paper_focused} active={paper_active}"
-        );
-        surface.stop();
-        bridge.shutdown_blocking(true, Duration::from_secs(5));
-        return ExitCode::FAILURE;
+    // Hydrate rich multi-Bot + active Matters + Group Chats scene if isolated Core home
+    // has fewer than 2 Bots (preserving live Core connection/generation/PID metadata).
+    if bridge.snapshot().bots.len() < 2 {
+        bridge.update_snapshot(apply_wave1_verification_fixture);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let paper_path = capture_dir.join("wave0-paper-2x.png");
-    let (paper_w, paper_h) = match capture_retina_png(&view, &paper_path) {
-        Ok(dims) => dims,
-        Err(err) => {
-            eprintln!("Paper capture failed: {err}");
+    let specs = [
+        ShotSpec {
+            key: "shellPaper",
+            file: "wave1-shell-paper-2x.png",
+            mode: ShellViewMode::Main,
+            theme: FrostTheme::Paper,
+        },
+        ShotSpec {
+            key: "shellObsidian",
+            file: "wave1-shell-obsidian-2x.png",
+            mode: ShellViewMode::Main,
+            theme: FrostTheme::Obsidian,
+        },
+        ShotSpec {
+            key: "catsIconsPaper",
+            file: "wave1-cats-icons-paper-2x.png",
+            mode: ShellViewMode::Showcase,
+            theme: FrostTheme::Paper,
+        },
+        ShotSpec {
+            key: "catsIconsObsidian",
+            file: "wave1-cats-icons-obsidian-2x.png",
+            mode: ShellViewMode::Showcase,
+            theme: FrostTheme::Obsidian,
+        },
+    ];
+
+    let mut any_visible = false;
+    let mut any_focused = false;
+    let mut any_active = false;
+    let mut shots_json = serde_json::Map::new();
+
+    for spec in &specs {
+        bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
+        bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
+        surface.set_appearance(if spec.theme.is_dark() {
+            platform::Appearance::Dark
+        } else {
+            platform::Appearance::Light
+        });
+        pump_run_loop(&app, Duration::from_millis(500));
+
+        let visible = window.isVisible();
+        let focused = window.isKeyWindow();
+        let active = app.isActive();
+        any_visible |= visible;
+        any_focused |= focused;
+        any_active |= active;
+        if visible || focused || active {
+            eprintln!(
+                "SILENT INVARIANT VIOLATED ({}): visible={visible} focused={focused} active={active}",
+                spec.key
+            );
             surface.stop();
             bridge.shutdown_blocking(true, Duration::from_secs(5));
             return ExitCode::FAILURE;
         }
-    };
 
-    // Switch to Obsidian theme and capture 2x Retina PNG.
-    bridge.send_ui_command(AppCommand::SetTheme(FrostTheme::Obsidian));
-    surface.set_appearance(platform::Appearance::Dark);
-    pump_run_loop(&app, Duration::from_millis(450));
-
-    let obs_visible = window.isVisible();
-    let obs_focused = window.isKeyWindow();
-    let obs_active = app.isActive();
-    if obs_visible || obs_focused || obs_active {
-        eprintln!(
-            "SILENT INVARIANT VIOLATED (Obsidian): visible={obs_visible} focused={obs_focused} active={obs_active}"
+        let out_path = capture_dir.join(spec.file);
+        let (w, h) = match capture_retina_png(&view, &out_path) {
+            Ok(dims) => dims,
+            Err(err) => {
+                eprintln!("{} capture failed: {err}", spec.key);
+                surface.stop();
+                bridge.shutdown_blocking(true, Duration::from_secs(5));
+                return ExitCode::FAILURE;
+            }
+        };
+        shots_json.insert(
+            spec.key.to_owned(),
+            json!({
+                "path": out_path.to_string_lossy(),
+                "width": w,
+                "height": h,
+            }),
         );
-        surface.stop();
-        bridge.shutdown_blocking(true, Duration::from_secs(5));
-        return ExitCode::FAILURE;
     }
-
-    let obsidian_path = capture_dir.join("wave0-obsidian-2x.png");
-    let (obs_w, obs_h) = match capture_retina_png(&view, &obsidian_path) {
-        Ok(dims) => dims,
-        Err(err) => {
-            eprintln!("Obsidian capture failed: {err}");
-            surface.stop();
-            bridge.shutdown_blocking(true, Duration::from_secs(5));
-            return ExitCode::FAILURE;
-        }
-    };
 
     let snap = bridge.snapshot();
     let report = json!({
-        "windowVisible": paper_visible || obs_visible,
-        "windowFocused": paper_focused || obs_focused,
-        "appActive": paper_active || obs_active,
+        "windowVisible": any_visible,
+        "windowFocused": any_focused,
+        "appActive": any_active,
         "activationPolicy": "Prohibited",
         "connected": snap.connected,
         "generation": snap.generation,
         "serverVersion": snap.server_version,
         "daemonPid": snap.daemon_pid,
         "botCount": snap.bots.len(),
-        "shots": {
-            "paper": { "path": paper_path.to_string_lossy(), "width": paper_w, "height": paper_h },
-            "obsidian": { "path": obsidian_path.to_string_lossy(), "width": obs_w, "height": obs_h }
-        }
+        "groupCount": snap.groups.len(),
+        "shots": shots_json,
     });
 
     if let Ok(text) = serde_json::to_string_pretty(&report) {
