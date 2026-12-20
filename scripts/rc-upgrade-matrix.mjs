@@ -93,12 +93,33 @@ const entries = ['apps/desktop/electron/main/settings-store.mjs', 'packages/conv
   'apps/desktop/electron/main/workspace-application-service.mjs', 'packages/runtime-node/src/goal-plan-store.mjs',
   'packages/runtime-node/src/automation-store.mjs'];
 const betas = Array.from({ length: 5 }, (_, i) => `v0.1.0-beta.${i + 1}`);
-const candidateVersion = readFileSync(path.join(repository, 'VERSION'), 'utf8').trim();
-const releaseBase = candidateVersion.split('-')[0];
-const publishedRcVersions = execFileSync('git', ['tag', '--list', `v${releaseBase}-rc.*`], { cwd: repository, encoding: 'utf8' })
-  .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref))
-  .sort((a, b) => Number(a.split('-rc.')[1]) - Number(b.split('-rc.')[1])).map(ref => ref.slice(1));
-const updaterVersions = [...new Set([...betas.map(ref => ref.slice(1)), ...publishedRcVersions, candidateVersion])];
+export const LEGACY_CROSS_MINOR_BASELINES = Object.freeze(['0.1.0-rc.55', '0.1.0']);
+
+export function resolveUpgradeUpdaterVersions({
+  candidateVersion = readFileSync(path.join(repository, 'VERSION'), 'utf8').trim(),
+  publishedRcVersions,
+} = {}) {
+  const releaseBase = candidateVersion.split('-')[0];
+  const discoveredRcs = publishedRcVersions ?? execFileSync('git', ['tag', '--list', `v${releaseBase}-rc.*`], { cwd: repository, encoding: 'utf8' })
+    .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref))
+    .sort((a, b) => Number(a.split('-rc.')[1]) - Number(b.split('-rc.')[1])).map(ref => ref.slice(1));
+  const prereleaseGraduationVersions = [
+    ...new Set([
+      ...betas.map(ref => ref.slice(1)),
+      ...LEGACY_CROSS_MINOR_BASELINES.filter(v => v.includes('-')),
+      ...discoveredRcs,
+      ...(candidateVersion.includes('-') ? [candidateVersion] : []),
+    ]),
+  ];
+  const allBaselines = [
+    ...new Set([
+      ...prereleaseGraduationVersions,
+      ...LEGACY_CROSS_MINOR_BASELINES,
+      candidateVersion,
+    ]),
+  ];
+  return { candidateVersion, releaseBase, discoveredRcs, prereleaseGraduationVersions, allBaselines };
+}
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function tree(root) {
   const result = {};
@@ -114,17 +135,25 @@ function tree(root) {
 function verifyFiles(root, hashes) {
   for (const [file, hash] of Object.entries(hashes)) assert.equal(digest(readFileSync(path.join(root, file))), hash, `preserved ${file}`);
 }
-async function updater(version, preference = 'auto', stableVersion = '0.1.0') {
+async function updater(version, preference = 'auto', stableVersion = '0.1.0', betaVersion = version) {
   const source = path.join(repository, 'apps/desktop/electron/main/auto-updater.mjs');
   const raw = readFileSync(source, 'utf8');
   const helpers = new Map();
   for (const name of ['release-page-url','update-download-stall','update-check-schedule','update-version','updater-phase','update-github-provider','update-progress-tracker']) {
     helpers.set(`./${name}.mjs`, await import(pathToFileURL(path.join(path.dirname(source), name + '.mjs')).href));
   }
+  const { isStrictlyNewerUpdate } = helpers.get('./update-github-provider.mjs');
   const app = new EventEmitter(); Object.assign(app, { isPackaged: true, getVersion: () => version });
   const feed = new EventEmitter(), calls = [];
   Object.assign(feed, { configOnDisk: { value: Promise.resolve({ provider: 'generic' }) },
-    async checkForUpdates() { calls.push(feed.channel); return { updateInfo: { version: feed.channel === 'latest' ? stableVersion : version } }; },
+    async checkForUpdates() {
+      calls.push(feed.channel);
+      const offered = feed.channel === 'latest' ? stableVersion : betaVersion;
+      const updateInfo = { version: offered };
+      if (isStrictlyNewerUpdate(offered, version)) feed.emit('update-available', updateInfo);
+      else feed.emit('update-not-available', updateInfo);
+      return { updateInfo };
+    },
     downloadUpdate() { throw Error('Unapproved download'); }, quitAndInstall() { throw Error('Unapproved install'); } });
   const module = { exports: {} };
   const code = ts.transpileModule(raw, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText;
@@ -141,9 +170,13 @@ async function updater(version, preference = 'auto', stableVersion = '0.1.0') {
   return { status, calls, autoDownload: feed.autoDownload };
 }
 
-export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) {
+export async function runUpgradeMatrix({ output, includeRecovery = true, candidateVersionOverride } = {}) {
+  const { candidateVersion, releaseBase, prereleaseGraduationVersions } = resolveUpgradeUpdaterVersions({
+    candidateVersion: candidateVersionOverride,
+  });
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-rc-upgrade-'));
   const report = { schemaVersion: 1, installed: false, synthetic: true, scope: 'Actual immutable tagged data modules; controlled updater feed and real SIGKILL/recovery with scripted cognition. Installed clients tested separately.',
+    candidateVersion, releaseBase, crossMinorBaselines: [...LEGACY_CROSS_MINOR_BASELINES],
     startedAt: new Date().toISOString(), sourceHead: execFileSync('git', ['rev-parse','HEAD'], { cwd: repository, encoding: 'utf8' }).trim(),
     sourceDirty: Boolean(execFileSync('git', ['status','--porcelain'], { cwd: repository, encoding: 'utf8' }).trim()), checks: [], tags: [] };
   const modules = new Map();
@@ -234,10 +267,33 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const result = await loadMigratedSettings(f.settingsFile, { now, log() {} }); assert.equal(result.schemaVersion, undefined);
       assert.deepEqual(readFileSync(f.settingsFile), original); preserved(f);
     });
-    for (const version of updaterVersions) await check(`${version} auto -> GA stable updater graduation`, async () => {
-      const before = tree(consecutive.home), value = await updater(version);
-      assert.equal(value.status.channel, 'stable'); assert.equal(value.status.phase, 'available'); assert.equal(value.status.availableVersion, '0.1.0');
+    for (const version of prereleaseGraduationVersions) await check(`${version} auto -> GA stable updater graduation`, async () => {
+      const before = tree(consecutive.home), value = await updater(version, 'auto', releaseBase, version);
+      assert.equal(value.status.channel, 'stable'); assert.equal(value.status.phase, 'available'); assert.equal(value.status.availableVersion, releaseBase);
       assert.deepEqual(value.calls, ['latest']); assert.equal(value.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
+    });
+    await check('cross-minor baseline 0.1.0-rc.55 -> 0.2.0-rc.1 preview upgrade without auto-download', async () => {
+      const before = tree(consecutive.home);
+      const explicitBeta = await updater('0.1.0-rc.55', 'beta', '0.1.0', '0.2.0-rc.1');
+      assert.equal(explicitBeta.status.channel, 'beta'); assert.equal(explicitBeta.status.phase, 'available');
+      assert.equal(explicitBeta.status.availableVersion, '0.2.0-rc.1'); assert.equal(explicitBeta.autoDownload, false);
+      const autoFallback = await updater('0.1.0-rc.55', 'auto', '0.0.18', '0.2.0-rc.1');
+      assert.equal(autoFallback.status.channel, 'beta'); assert.equal(autoFallback.status.phase, 'available');
+      assert.equal(autoFallback.status.availableVersion, '0.2.0-rc.1'); assert.deepEqual(autoFallback.calls, ['latest', 'beta']);
+      assert.equal(autoFallback.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
+    });
+    await check('cross-minor baseline 0.1.0 -> 0.2.0-rc.1 (explicit beta) and 0.1.0 -> 0.2.0 (stable GA)', async () => {
+      const before = tree(consecutive.home);
+      const stableToBeta = await updater('0.1.0', 'beta', '0.1.0', '0.2.0-rc.1');
+      assert.equal(stableToBeta.status.channel, 'beta'); assert.equal(stableToBeta.status.phase, 'available');
+      assert.equal(stableToBeta.status.availableVersion, '0.2.0-rc.1'); assert.equal(stableToBeta.autoDownload, false);
+      const stableStaysStable = await updater('0.1.0', 'auto', '0.1.0', '0.2.0-rc.1');
+      assert.equal(stableStaysStable.status.channel, 'stable'); assert.equal(stableStaysStable.status.phase, 'not-available');
+      assert.deepEqual(stableStaysStable.calls, ['latest']); assert.equal(stableStaysStable.autoDownload, false);
+      const stableToNextGa = await updater('0.1.0', 'auto', '0.2.0', '0.2.0-rc.1');
+      assert.equal(stableToNextGa.status.channel, 'stable'); assert.equal(stableToNextGa.status.phase, 'available');
+      assert.equal(stableToNextGa.status.availableVersion, '0.2.0'); assert.deepEqual(stableToNextGa.calls, ['latest']);
+      assert.equal(stableToNextGa.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
     });
     await check('explicit beta stays beta; older stable feed falls back without download', async () => {
       assert.equal((await updater('0.1.0-beta.5', 'beta')).status.channel, 'beta');
@@ -246,7 +302,7 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
     });
   } catch (error) { report.setupError = String(error.message).split(root).join('<fixture>'); }
   finally {
-    report.ok = !report.setupError && report.checks.length === 13 + updaterVersions.length && report.checks.every(row => row.ok) && includeRecovery;
+    report.ok = !report.setupError && report.checks.length === 15 + prereleaseGraduationVersions.length && report.checks.every(row => row.ok) && includeRecovery;
     report.finishedAt = new Date().toISOString(); rmSync(root, { recursive: true, force: true }); report.fixtureRemoved = true;
     if (output) writeFileSync(output, JSON.stringify(report, null, 2));
   }

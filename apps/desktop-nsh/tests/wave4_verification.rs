@@ -139,7 +139,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         (SettingsSection::Instructions, "全局指示"),
         (SettingsSection::Shortcuts, "恢复默认"),
         (SettingsSection::Runtimes, "释放空闲进程"),
-        (SettingsSection::Providers, "ADR 142 渠道预算与隔离账单校准"),
+        (SettingsSection::Providers, "渠道预算与隔离账单校准"),
         (SettingsSection::Routing, "模型分工"),
         (SettingsSection::Usage, "使用统计"),
         (SettingsSection::Rules, "本机执行沙箱"),

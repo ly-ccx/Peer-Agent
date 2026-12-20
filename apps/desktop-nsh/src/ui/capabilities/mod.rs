@@ -116,9 +116,9 @@ pub fn capability_workbench_overlay(
                         )
                         .child(
                             text(if zh {
-                                "管理已安装 Skills、SkillHub 市场、Qoder 市场（ADR 136）与 MCP 投影工具服务。"
+                                "管理已安装 Skills、SkillHub 市场、Qoder 技能市场与 MCP 投影工具服务。"
                             } else {
-                                "Manage Installed Skills, SkillHub, Qoder Market (ADR 136), and MCP Services."
+                                "Manage Installed Skills, SkillHub, Qoder Market, and MCP Services."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
@@ -837,7 +837,7 @@ fn render_market_tab(
                     move || market_query.get(),
                     if market_key == "qoder" {
                         if zh {
-                            "搜索 ADR 136 Qoder 技能市场…"
+                            "搜索 Qoder 技能市场…"
                         } else {
                             "Search Qoder Skill Market…"
                         }
@@ -855,7 +855,11 @@ fn render_market_tab(
                 .child(neutral_badge(
                     theme,
                     if market_key == "qoder" {
-                        "ADR 136 · Qoder"
+                        if zh {
+                            "Qoder 技能市场"
+                        } else {
+                            "Qoder Market"
+                        }
                     } else {
                         "SkillHub"
                     },
