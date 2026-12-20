@@ -725,7 +725,8 @@ def run_all(binary: Path, output: Path):
 
             since = len(r4.captured)
             r4.send(b'/theme\r')
-            r4.wait_text('主题·PeerFrost', since=since)
+            r4.wait_text('主题', since=since)
+            r4.wait_text('[1]深色(Dark)', since=since)
             r4.send(b'\x1b')
             r4.drain(0.08)
 

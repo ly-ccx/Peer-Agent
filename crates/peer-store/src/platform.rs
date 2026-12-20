@@ -90,6 +90,56 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Inspect an optional SQLite sidecar (`-wal`, `-shm`, `-journal`) without
+/// following symlinks. On Windows NTFS, concurrent SQLite WAL teardown can
+/// leave a sidecar briefly `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32, `ERROR_DELETE_PENDING` = 303); retry a
+/// bounded number of times and still fail closed if the error persists.
+pub(crate) fn probe_sqlite_sidecar(path: &Path) -> io::Result<Option<Metadata>> {
+    probe_sqlite_sidecar_with(
+        || std::fs::symlink_metadata(path),
+        is_transient_sidecar_metadata_error,
+        12,
+        std::time::Duration::from_millis(10),
+    )
+}
+
+fn is_transient_sidecar_metadata_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 303))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn probe_sqlite_sidecar_with<F, P>(
+    mut stat: F,
+    is_transient: P,
+    max_retries: usize,
+    backoff: std::time::Duration,
+) -> io::Result<Option<Metadata>>
+where
+    F: FnMut() -> io::Result<Metadata>,
+    P: Fn(&io::Error) -> bool,
+{
+    let mut attempt = 0;
+    loop {
+        match stat() {
+            Ok(meta) => return Ok(Some(meta)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if attempt < max_retries && is_transient(&error) => {
+                attempt += 1;
+                std::thread::sleep(backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn metadata_dev_ino(meta: &Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
@@ -500,3 +550,101 @@ impl DirectoryGuard {
 
 pub(crate) mod memory;
 pub(crate) use memory::{MemoryDirectory, MemoryFile, MemoryFileKey};
+
+#[cfg(test)]
+mod sidecar_probe_tests {
+    use super::*;
+
+    #[test]
+    fn retries_transient_delete_pending_and_fails_closed_when_persistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("matters.sqlite-wal");
+        std::fs::write(&file, b"wal").unwrap();
+        let zero = std::time::Duration::ZERO;
+
+        let mut calls = 0;
+        let gone = probe_sqlite_sidecar_with(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "delete pending",
+                    ))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "removed"))
+                }
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            4,
+            zero,
+        )
+        .unwrap();
+        assert!(gone.is_none());
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let present = probe_sqlite_sidecar_with(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "delete pending",
+                    ))
+                } else {
+                    std::fs::symlink_metadata(&file)
+                }
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            4,
+            zero,
+        )
+        .unwrap()
+        .expect("recreated sidecar metadata");
+        assert!(present.file_type().is_file());
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let denied = probe_sqlite_sidecar_with(
+            || {
+                calls += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "permanent acl",
+                ))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            3,
+            zero,
+        )
+        .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 4);
+
+        let mut calls = 0;
+        let non_transient = probe_sqlite_sidecar_with(
+            || {
+                calls += 1;
+                Err(io::Error::other("hard io failure"))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            3,
+            zero,
+        )
+        .unwrap_err();
+        assert_eq!(non_transient.kind(), io::ErrorKind::Other);
+        assert_eq!(calls, 1);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("matters.sqlite-shm");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let meta = probe_sqlite_sidecar(&link)
+                .unwrap()
+                .expect("symlink metadata");
+            assert!(meta.file_type().is_symlink());
+            assert!(!meta.file_type().is_file());
+        }
+    }
+}

@@ -328,11 +328,10 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
     let sidecar = |suffix: &str| -> Result<bool> {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
-        match fs::symlink_metadata(file) {
-            Ok(meta) if meta.is_file() => Ok(true),
-            Ok(_) => Err(Error::Invalid),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+        match crate::platform::probe_sqlite_sidecar(Path::new(&file))? {
+            Some(meta) if meta.is_file() => Ok(true),
+            Some(_) => Err(Error::Invalid),
+            None => Ok(false),
         }
     };
     let is_transient = |err: &Error| {
@@ -345,6 +344,15 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
                         | rusqlite::ErrorCode::DatabaseLocked
                         | rusqlite::ErrorCode::CannotOpen
                         | rusqlite::ErrorCode::ReadOnly
+                ) || matches!(
+                    inner.extended_code,
+                    rusqlite::ffi::SQLITE_IOERR_ACCESS
+                        | rusqlite::ffi::SQLITE_IOERR_LOCK
+                        | rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK
+                        | rusqlite::ffi::SQLITE_IOERR_SHMOPEN
+                        | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+                        | rusqlite::ffi::SQLITE_IOERR_SHMLOCK
+                        | rusqlite::ffi::SQLITE_IOERR_SHMMAP
                 )
         )
     };
@@ -369,7 +377,7 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
         });
         match check {
             Ok(()) => return Ok(()),
-            Err(err) if attempt < 6 && is_transient(&err) => {
+            Err(err) if attempt < 12 && is_transient(&err) => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
