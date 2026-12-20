@@ -3,6 +3,8 @@ name: NSH Native Desktop CI
 on:
   push:
     branches:
+      - main
+      - 'PeerAgent/dev/**'
       - 'PeerAgent/v0.2.0-rc1-train'
     paths:
       - 'apps/desktop-nsh/**'
@@ -20,6 +22,8 @@ on:
       - 'scripts/rc-upgrade-matrix.test.mjs'
   pull_request:
     branches:
+      - main
+      - 'PeerAgent/dev/**'
       - 'PeerAgent/v0.2.0-rc1-train'
     paths:
       - 'apps/desktop-nsh/**'

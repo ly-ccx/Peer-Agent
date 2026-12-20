@@ -50,6 +50,38 @@ pub const DEFAULT_STABLE_MANIFEST_URL: &str =
 /// per ADR 166 §7.2.
 pub const DEFAULT_BETA_MANIFEST_URL: &str = "https://github.com/ly-ccx/Peer-Agent/releases.atom";
 
+/// Compile-time Ed25519 verifying public key (base64, 32 bytes) injected by release CI
+/// via `PEER_NSH_UPDATER_PUBLIC_KEY`.
+pub const COMPILED_UPDATER_PUBLIC_KEY: Option<&str> = option_env!("PEER_NSH_UPDATER_PUBLIC_KEY");
+
+/// Optional non-secret fallback public key file committed in `apps/desktop-nsh/build/`.
+const EMBEDDED_UPDATER_PUBLIC_KEY_FILE: &str = include_str!("../../build/updater-public-key.txt");
+
+/// Resolves the active compile-time Ed25519 verifying key:
+/// 1. `COMPILED_UPDATER_PUBLIC_KEY` (`option_env!("PEER_NSH_UPDATER_PUBLIC_KEY")`), if non-empty;
+/// 2. First non-empty, non-comment line in `apps/desktop-nsh/build/updater-public-key.txt`;
+/// 3. `None` (callers remain strictly fail-closed and never skip signature verification).
+pub fn resolve_public_key_from_sources<'a>(
+    compiled_env: Option<&'a str>,
+    embedded_file: &'a str,
+) -> Option<&'a str> {
+    if let Some(key) = compiled_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(key);
+    }
+    embedded_file
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Returns the production compile-time Ed25519 verifying key, if configured.
+pub fn compiled_updater_public_key() -> Option<&'static str> {
+    resolve_public_key_from_sources(
+        COMPILED_UPDATER_PUBLIC_KEY,
+        EMBEDDED_UPDATER_PUBLIC_KEY_FILE,
+    )
+}
+
 /// HTTP `Accept` header sent when fetching GitHub Releases Atom feeds.
 const ATOM_ACCEPT_HEADER: &str = "application/atom+xml, application/xml, text/xml, */*";
 
@@ -89,6 +121,23 @@ impl UpdaterConfig {
             stall_timeout: DEFAULT_STALL_WINDOW,
             download_dir: std::env::temp_dir().join("peer-agent-updates"),
         }
+    }
+
+    /// Production configuration that prefers the compile-time Ed25519 verifying key
+    /// (`PEER_NSH_UPDATER_PUBLIC_KEY` or `build/updater-public-key.txt`). When neither
+    /// is configured, `public_key` remains empty so [`UpdaterService::check_for_updates`]
+    /// fails closed rather than accepting unsigned manifests.
+    pub fn for_production(current_version: impl Into<String>) -> Self {
+        Self::new(
+            current_version,
+            compiled_updater_public_key().unwrap_or_default(),
+        )
+    }
+
+    /// Production configuration using the compiled package version (`CARGO_PKG_VERSION`)
+    /// and compiled Ed25519 verifying key.
+    pub fn from_compiled_defaults() -> Self {
+        Self::for_production(env!("CARGO_PKG_VERSION"))
     }
 
     pub fn feed_url(&self, channel: ResolvedFeedChannel) -> &str {
@@ -1323,5 +1372,63 @@ mod atom_tests {
         // Feed with only formal stable tags returns None (not an error).
         let stable_only = r#"<feed><entry><link href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.2.0"/></entry></feed>"#;
         assert_eq!(select_highest_preview_tag_from_atom(stable_only), None);
+    }
+
+    #[test]
+    fn compiled_updater_public_key_resolution_prioritizes_env_and_fails_closed_when_empty() {
+        let comments_only = "# comment\n\n  # another comment\n";
+        assert_eq!(resolve_public_key_from_sources(None, comments_only), None);
+        assert_eq!(
+            resolve_public_key_from_sources(Some("   "), comments_only),
+            None
+        );
+        assert_eq!(
+            resolve_public_key_from_sources(
+                None,
+                "# header\n11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n"
+            ),
+            Some("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+        );
+        assert_eq!(
+            resolve_public_key_from_sources(Some("  envKeyPreferred==  "), "fileKeyFallback==\n"),
+            Some("envKeyPreferred==")
+        );
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let cfg = UpdaterConfig::new("0.2.0-rc.1", "");
+        let mut svc = UpdaterService::new(cfg).expect("init service");
+        let err = rt
+            .block_on(svc.check_for_updates())
+            .expect_err("empty public key must fail closed");
+        assert!(matches!(err, UpdaterError::Config(_)));
+        assert_eq!(svc.snapshot().phase, UpdaterPhase::Error);
+        assert!(!svc.snapshot().signature_verified);
+    }
+
+    #[test]
+    fn compiled_defaults_load_pinned_ed25519_public_key_and_validate() {
+        const PINNED_KEY: &str = "OuwIDBPSN7mNsh2hlUeFrrRIj/g3E+5dT+2VKkiLHc4=";
+        assert_eq!(
+            resolve_public_key_from_sources(None, EMBEDDED_UPDATER_PUBLIC_KEY_FILE),
+            Some(PINNED_KEY)
+        );
+
+        let defaults = UpdaterConfig::from_compiled_defaults();
+        if COMPILED_UPDATER_PUBLIC_KEY
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert_eq!(defaults.public_key, PINNED_KEY);
+        }
+
+        let mut nsh_cfg = nsh_updater::Config::default();
+        nsh_cfg.id = defaults.app_id.clone();
+        nsh_cfg.version = defaults.current_version.clone();
+        nsh_cfg.url = Some(defaults.stable_manifest_url.clone());
+        nsh_cfg.public_key = Some(defaults.public_key.clone());
+        nsh_cfg
+            .validate()
+            .expect("pinned Ed25519 verifying key must satisfy nsh_updater::Config::validate()");
     }
 }

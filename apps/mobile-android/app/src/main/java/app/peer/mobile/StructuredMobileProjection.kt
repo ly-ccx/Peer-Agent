@@ -100,7 +100,7 @@ internal fun RuntimeFamily.nativeKind() = when (this) {
 }
 
 private fun RuntimeKind.label() = when (this) {
-    RuntimeKind.PEER -> "Peer 内置引擎"
+    RuntimeKind.PEER -> "Peer Core"
     RuntimeKind.CODEX -> "Codex CLI"
     RuntimeKind.CLAUDE_CODE -> "Claude Code"
     RuntimeKind.ACP -> "ACP 引擎"

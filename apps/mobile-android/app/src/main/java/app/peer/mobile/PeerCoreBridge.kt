@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 data class HostedId(val hostId: String, val id: String)
 enum class Channel(val label: String) { Lan("LAN 直连"), Direct("Tailscale / TLS"), Relay("Relay") }
-enum class Executor(val label: String) { Peer("Peer 内置引擎"), Codex("Codex CLI"), OpenCode("OpenCode (ACP)"), Other("外部引擎") }
+enum class Executor(val label: String) { Peer("Peer Core"), Codex("Codex CLI"), OpenCode("OpenCode (ACP)"), Other("外部引擎") }
 enum class Coat { Pearl, Ginger, Mint, Slate, Cream, Smoke, Calico, Tuxedo }
 enum class Accessory { None, Glasses, Cap, Bow, Bandana }
 data class Cat(val coat: Coat, val accessory: Accessory = Accessory.None, val executor: Executor = Executor.Peer)

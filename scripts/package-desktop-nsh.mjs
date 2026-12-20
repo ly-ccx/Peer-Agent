@@ -1104,7 +1104,8 @@ export function parseArgs(argv) {
   if (!['arm64', 'x64'].includes(opts.arch)) {
     throw new Error('--arch must be one of: arm64, x64');
   }
-  opts.version = assertValidVersion(opts.version);
+  const rawVersion = opts.version ?? readFileSync(path.join(REPOSITORY_ROOT, 'VERSION'), 'utf8').trim();
+  opts.version = assertValidVersion(rawVersion);
   if (!opts.outDir) {
     throw new Error('--out-dir is required');
   }

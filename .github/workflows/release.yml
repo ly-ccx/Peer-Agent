@@ -1,32 +1,18 @@
-# Peer Agent — Release (tag-driven)
+# Peer Agent — Release (tag-driven, pure-Rust native desktop)
 #
 # 触发：推送符合 v* 的 tag。通道由 tag 名语义分流：
-#   - v1.2.3            → 正式 Release（latest 通道）
-#   - v1.2.3-beta.N     → 预发布 Release（beta 通道，prerelease=true）
+#   - v0.2.0            → 正式 Release（latest 通道）
+#   - v0.2.0-rc.N       → 预发布 Release（beta 通道，prerelease=true）
 #
-# 链路（拆分 build / publish，消除并行发布竞态）：
-#   meta      → 从 tag 解析版本 / 通道 / releaseType / prerelease（单一事实源）
-#   build     → matrix（mac + win + linux）各自构建 Desktop，electron-builder --publish never
-#               只产出安装包与更新清单（*-mac.yml / *.yml / *-linux.yml），不直接发布，
-#               产物经 upload-artifact 上传。
-#   build-cli → 构建 CLI 归档（peer + peer-credential-helper 同目录），
-#               当前矩阵：darwin-arm64（macos-15）+ linux-x64（ubuntu-latest）。
-#               关键失败阻断整个 Release。
-#   build-android → 与 build 并行构建 Android APK。配置了正式 keystore secrets
-#               时 assembleRelease，否则 assembleDebug（可安装到 Android 9+）。
-#               产物 Peer-Mobile-<version>-android.apk。
-#   release   → 单个 job 下载 Desktop + CLI + Android 产物，一次性创建/更新同一个 GitHub Release。
-#
-# 为什么拆分：mac、win、linux 三个 matrix job 若各自 --publish 到同一 tag，会并发
-#   抢建 Release，导致同一 tag 出现多个 Release、产物被劈开（electron-builder
-#   + Actions matrix 的已知竞态）。集中到单个 release job 发布可彻底消除。
-#
-# 签名：mac 必须使用 Developer ID Application 证书（secrets MAC_CSC_LINK /
-#       MAC_CSC_KEY_PASSWORD，Team ID 82672N97RP）签名，缺失即失败——应用内更新
-#       由 Squirrel 校验新旧包签名身份一致，一旦发出 ad-hoc 包会切断后续热更新链。
-#       Windows / Linux 仍未签名（CSC_IDENTITY_AUTO_DISCOVERY=false）。
-# 公证：mac 构建以 secrets APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD 提交公证并 staple，
-#       缺失即失败，避免发出未公证的首装 dmg。
+# 链路（拆分 build-desktop / build-cli / build-android / release，消除并发发布竞态）：
+#   meta          → 从 tag 解析版本 / 通道 / releaseType / prerelease，执行 readiness 与 source-check
+#   build-desktop → 三端矩阵（macOS arm64 / Windows x64 / Linux x64）由 scripts/package-desktop-nsh.mjs 构建：
+#                   全原生桌面构建、macOS 零 JIT Hardened Runtime 签名公证
+#   build-cli     → 构建原生 Rust CLI 归档（darwin-arm64 + linux-x64），macOS 复用签名 Helper
+#   build-android → 构建 Android APK（Peer-Mobile-<version>-android.apk）
+#   release       → 汇聚全平台产物，调用 scripts/generate-nsh-update-manifests.mjs 生成双更新清单
+#                   （旧版兼容 YAML + 原生 Ed25519 签名 JSON/.sig），一次性写入 GitHub Release
+#   publish-npm   → 发布 @peer-agent/protocol 与 @peer-agent/cli
 name: Release
 
 on:
@@ -34,7 +20,6 @@ on:
     tags:
       - 'v*'
 
-# release job 需要写 Releases 的权限（GITHUB_TOKEN 自动注入）。
 permissions:
   contents: write
 
@@ -97,22 +82,30 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Tag=$TAG Version=$VERSION Channel=$CHANNEL ReleaseType=$RELEASE_TYPE Prerelease=$PRERELEASE"
 
-  build:
+  # ── 三端纯 Rust 原生桌面打包矩阵（scripts/package-desktop-nsh.mjs，零 Electron）──
+  build-desktop:
     needs: meta
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15
             platform: mac
-            ebflags: --mac
+            target: macos
+            arch: arm64
           - os: windows-latest
             platform: win
-            ebflags: --win
-          - os: ubuntu-latest
+            target: windows
+            arch: x64
+          - os: ubuntu-24.04
             platform: linux
-            ebflags: --linux --x64
+            target: linux
+            arch: x64
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: never
+      PYTHONUTF8: '1'
 
     steps:
       - name: Checkout
@@ -129,93 +122,153 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       # Both macOS outputs are arm64; fail before compiling a mismatched archive.
       - name: Verify macOS build architecture
         if: runner.os == 'macOS'
         run: node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('macOS release runner must be darwin-arm64')"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: actions/cache@v5
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          toolchain: '1.100.1'
+
+      - name: Cache Cargo workspaces
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop-nsh -> apps/desktop-nsh/target
+          shared-key: release-nsh-${{ matrix.platform }}-${{ matrix.arch }}
+          cache-on-failure: false
 
       - name: Stamp version from tag
         shell: bash
         run: node scripts/stamp-version.mjs "${{ needs.meta.outputs.version }}"
 
-      - name: Install Linux desktop build deps
+      - name: Install Linux GTK4 desktop build & AppImage packaging deps
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev pkg-config fakeroot dpkg
+          sudo apt-get install -y \
+            libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev \
+            libdbus-1-dev pkg-config fakeroot dpkg file curl
+          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "$APPIMAGETOOL_URL" -o "$RUNNER_TEMP/bin/appimagetool"
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
 
-      - name: Install dependencies
+      - name: Ensure NSIS (makensis) on Windows
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisDir = "C:\Program Files (x86)\NSIS"
+            if (-not (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path (Join-Path $nsisDir "makensis.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+            }
+          }
+
+      - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
-
-      # Rust native binaries（host 架构）。electron-builder.yml extraResources
-      # 从 target/release/ 拷贝 peer-credential-helper 与 peer-native。
-      # 注意（阶段一）：Windows arm64 安装包将打包 x64 native binaries（在 win-arm64
-      # 上以模拟方式运行）；arm64-native 交叉编译留待阶段二。
-      # Linux Desktop 阶段一仅 x64；linux-arm64 Desktop 留待后续。
-      - name: Build Rust native binaries
-        run: cargo build --locked --release --package peer-credential-helper --bin peer-credential-helper --package peer-cli --bin peer-native
 
       - name: Build built-in marketplace catalog
         run: pnpm marketplace:build
 
-      - name: Build frontend
-        run: pnpm --filter @peer-agent/desktop build
-
-      # 只构建、不发布（--publish never）。electron-builder 仍会按通道语义生成
-      # 更新清单（beta-mac.yml / beta.yml / beta-linux.yml 或
-      # latest-mac.yml / latest.yml / latest-linux.yml）。
-      # 证书只注入 mac：全局 CSC_LINK 会被 Windows 构建拿去跑 signtool。
-      - name: Build (electron-builder, no publish)
-        working-directory: apps/desktop
+      - name: Derive compile-time Ed25519 updater verifying public key
         shell: bash
         env:
-          PLATFORM: ${{ matrix.platform }}
+          NSH_UPDATER_PRIVATE_KEY: ${{ secrets.NSH_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NSH_UPDATER_PRIVATE_KEY:-}" ]; then
+            PUB_KEY="$(node --input-type=module -e "import { deriveEd25519PublicKeyB64 } from './scripts/generate-nsh-update-manifests.mjs'; process.stdout.write(deriveEd25519PublicKeyB64(process.env.NSH_UPDATER_PRIVATE_KEY));")"
+            PINNED_PUB_KEY="$(grep -vE '^[[:space:]]*(#|$)' apps/desktop-nsh/build/updater-public-key.txt | head -n 1 | tr -d '[:space:]' || true)"
+            if [ -n "$PINNED_PUB_KEY" ] && [ "$PUB_KEY" != "$PINNED_PUB_KEY" ]; then
+              echo "::error::Ed25519 updater key drift detected: derived PUB_KEY from NSH_UPDATER_PRIVATE_KEY does not match apps/desktop-nsh/build/updater-public-key.txt (fail-closed)."
+              exit 1
+            fi
+            echo "PEER_NSH_UPDATER_PUBLIC_KEY=$PUB_KEY" >> "$GITHUB_ENV"
+            echo "Derived and verified compile-time Ed25519 updater verifying key."
+          else
+            echo "::warning::NSH_UPDATER_PRIVATE_KEY is unset; binary will fall back to committed public key if present (publish job will fail closed)."
+          fi
+
+      - name: Import macOS Developer ID certificate into temporary keychain
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           MAC_APPLE_ID: ${{ secrets.APPLE_ID }}
           MAC_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ "$PLATFORM" = "mac" ]; then
-            if [ -z "$MAC_CSC_LINK" ] || [ -z "$MAC_CSC_KEY_PASSWORD" ]; then
-              echo "::error::MAC_CSC_LINK / MAC_CSC_KEY_PASSWORD secrets are required: an ad-hoc signed mac build breaks in-app updates."
-              exit 1
-            fi
-            if [ -z "$MAC_APPLE_ID" ] || [ -z "$MAC_APPLE_APP_SPECIFIC_PASSWORD" ]; then
-              echo "::error::APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD secrets are required to notarize the mac build."
-              exit 1
-            fi
-            export CSC_LINK="$MAC_CSC_LINK"
-            export CSC_KEY_PASSWORD="$MAC_CSC_KEY_PASSWORD"
-            export APPLE_ID="$MAC_APPLE_ID"
-            export APPLE_APP_SPECIFIC_PASSWORD="$MAC_APPLE_APP_SPECIFIC_PASSWORD"
-            export APPLE_TEAM_ID=82672N97RP
-          else
-            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          if [ -z "$MAC_CSC_LINK" ] || [ -z "$MAC_CSC_KEY_PASSWORD" ]; then
+            echo "::error::MAC_CSC_LINK / MAC_CSC_KEY_PASSWORD secrets are required: an ad-hoc signed mac build breaks in-app updates."
+            exit 1
           fi
-          pnpm exec electron-builder ${{ matrix.ebflags }} --publish never \
-            --config.publish.channel=${{ needs.meta.outputs.channel }} \
-            --config.publish.releaseType=${{ needs.meta.outputs.releaseType }}
+          if [ -z "$MAC_APPLE_ID" ] || [ -z "$MAC_APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            echo "::error::APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD secrets are required to notarize the mac build."
+            exit 1
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/peer-release-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 24)"
+          CERT_P12="$RUNNER_TEMP/developer-id.p12"
+          umask 077
+          printf '%s' "$MAC_CSC_LINK" | tr -d ' \t\r\n' | base64 --decode > "$CERT_P12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_P12" -P "$MAC_CSC_KEY_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_P12"
+          echo "PEER_RELEASE_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
-      # Squirrel 安装的是 zip 里的 .app，因此 .app 与 zip 解压结果都要核对 Team ID、
-      # 公证票据（stapler）与 Gatekeeper 评估。
-      - name: Verify macOS Developer ID signature and notarization
+      - name: Package pure-Rust NSH desktop (${{ matrix.target }}-${{ matrix.arch }})
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: 82672N97RP
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$PLATFORM" = "mac" ]; then
+            EXTRA_ARGS+=(--notarize)
+          fi
+          node scripts/package-desktop-nsh.mjs \
+            --target "$TARGET" \
+            --arch "$ARCH" \
+            --version "$VERSION" \
+            --out-dir dist-desktop \
+            "${EXTRA_ARGS[@]}"
+          cp dist-desktop/SHA256SUMS.txt "dist-desktop/SHA256SUMS-${TARGET}.txt"
+
+      - name: Verify macOS Developer ID signature, notarization, zero-JIT entitlements & private API audit
         if: matrix.platform == 'mac'
         shell: bash
         env:
           MAC_TEAM_ID: 82672N97RP
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           verify_app() {
@@ -243,43 +296,43 @@ jobs:
               echo "::error::$app is not accepted by Gatekeeper as Notarized Developer ID"
               exit 1
             fi
+            local entitlements
+            entitlements="$(codesign -d --entitlements :- "$app" 2>/dev/null)"
+            ENTITLEMENTS_XML="$entitlements" node --input-type=module -e "import { validateEntitlementsPlist } from './scripts/package-desktop-nsh.mjs'; validateEntitlementsPlist(process.env.ENTITLEMENTS_XML);"
+            python3 apps/desktop-nsh/lab/private_api.py "$app/Contents/MacOS/Peer Agent"
           }
-          shopt -s nullglob
-          apps=(dist-electron/mac*/"Peer Agent.app")
-          zips=(dist-electron/Peer-Agent-*-arm64.zip)
-          if [ ${#apps[@]} -eq 0 ] || [ ${#zips[@]} -eq 0 ]; then
-            echo "::error::mac .app or update zip not found in dist-electron"
-            exit 1
+          verify_app "dist-desktop/Peer Agent.app"
+          ZIP_FILE="dist-desktop/Peer-Agent-${VERSION}-arm64.zip"
+          test -f "$ZIP_FILE"
+          OUT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$OUT_DIR"' EXIT
+          ditto -x -k "$ZIP_FILE" "$OUT_DIR"
+          verify_app "$OUT_DIR/Peer Agent.app"
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && matrix.platform == 'mac'
+        shell: bash
+        run: |
+          if [ -n "${PEER_RELEASE_KEYCHAIN:-}" ] && [ -f "$PEER_RELEASE_KEYCHAIN" ]; then
+            security delete-keychain "$PEER_RELEASE_KEYCHAIN" || true
           fi
-          for app in "${apps[@]}"; do verify_app "$app"; done
-          for zip in "${zips[@]}"; do
-            out="$(mktemp -d)"
-            ditto -x -k "$zip" "$out"
-            verify_app "$out/Peer Agent.app"
-          done
 
-      - name: Verify packaged runtime entries
-        run: pnpm --filter @peer-agent/desktop verify:packaged
-
-      # 上传各平台产物（安装包 + blockmap + 更新清单）给 release job 汇总。
-      - name: Upload build artifacts
+      - name: Upload desktop release artifacts
         uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.platform }}
           path: |
-            dist-electron/*.dmg
-            dist-electron/*.zip
-            dist-electron/*.exe
-            dist-electron/*.AppImage
-            dist-electron/*.deb
-            dist-electron/*.blockmap
-            dist-electron/*.yml
+            dist-desktop/Peer-Agent-*.dmg
+            dist-desktop/Peer-Agent-*.zip
+            dist-desktop/Peer-Agent-*.tar.gz
+            dist-desktop/Peer-Agent-Setup-*.exe
+            dist-desktop/Peer-Agent-*.AppImage
+            dist-desktop/Peer-Agent-*.deb
+            dist-desktop/SHA256SUMS-*.txt
           if-no-files-found: error
           retention-days: 5
 
-  # ── Android APK 一等发布。工具链与 mobile-android.yml 相同（cargo-ndk、API 28、
-  #    NDK 28.2.13676358、peer-mobile-bindgen）。正式 keystore 四个 secrets 都存在
-  #    时签 release；否则产出可直接安装的 debug APK。──
+  # ── Android APK 一等发布 ──
   build-android:
     needs: meta
     runs-on: ubuntu-latest
@@ -401,11 +454,8 @@ jobs:
           retention-days: 5
 
   # ── CLI 一等发布：peer + peer-credential-helper 同归档 ──
-  # 当前矩阵：macos-15 → peer-darwin-arm64.tar.gz
-  #           ubuntu-latest → peer-linux-x64.tar.gz
-  # 失败策略：needs 纳入 release，任一 CLI 目标失败阻断整个 tag 发布。
   build-cli:
-    needs: [meta, build]
+    needs: [meta, build-desktop]
     strategy:
       fail-fast: false
       matrix:
@@ -429,7 +479,9 @@ jobs:
         run: node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('macOS CLI runner must be darwin-arm64')"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
 
       - name: Install Linux credential-helper build deps
         if: startsWith(matrix.target, 'linux-')
@@ -471,7 +523,6 @@ jobs:
           test -x ./cli-native-dist/peer-credential-helper
 
       # Preserve the Desktop helper's Developer ID identity for shared keychain access.
-      # This is build-time assembly; the installed CLI remains self-contained.
       - name: Download signed macOS desktop artifact
         if: matrix.target == 'darwin-arm64'
         uses: actions/download-artifact@v8
@@ -517,49 +568,82 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  # ── 单 job 集中发布：下载所有平台产物，一次性写入同一个 Release ──
+  # ── 单 job 集中发布：生成双更新清单（兼容 YAML + Ed25519 签名 JSON）并写入 GitHub Release ──
   release:
-    needs: [meta, build, build-cli, build-android]
+    needs: [meta, build-desktop, build-cli, build-android]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout (release notes source)
+      - name: Checkout (release notes & manifest generator)
         uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
 
-      - name: Flatten artifacts
+      - name: Flatten artifacts and generate dual update manifests (Ed25519 fail-closed)
         shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+          NSH_UPDATER_PRIVATE_KEY: ${{ secrets.NSH_UPDATER_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
+          if [ -z "${NSH_UPDATER_PRIVATE_KEY:-}" ]; then
+            echo "::error::Missing NSH_UPDATER_PRIVATE_KEY repository secret. Configure the base64-encoded 32-byte Ed25519 updater private key before publishing a release; unsigned or empty-signature manifests are forbidden (fail-closed)."
+            exit 1
+          fi
+          PUB_KEY="$(node --input-type=module -e "import { deriveEd25519PublicKeyB64 } from './scripts/generate-nsh-update-manifests.mjs'; process.stdout.write(deriveEd25519PublicKeyB64(process.env.NSH_UPDATER_PRIVATE_KEY));")"
+          PINNED_PUB_KEY="$(grep -vE '^[[:space:]]*(#|$)' apps/desktop-nsh/build/updater-public-key.txt | head -n 1 | tr -d '[:space:]' || true)"
+          if [ -n "$PINNED_PUB_KEY" ] && [ "$PUB_KEY" != "$PINNED_PUB_KEY" ]; then
+            echo "::error::Ed25519 updater key drift detected in publish job: derived PUB_KEY from NSH_UPDATER_PRIVATE_KEY does not match apps/desktop-nsh/build/updater-public-key.txt (fail-closed)."
+            exit 1
+          fi
           mkdir -p release-assets
           find artifacts -type f -exec cp -f {} release-assets/ \;
+
+          node scripts/generate-nsh-update-manifests.mjs \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --artifacts-dir release-assets \
+            --out-dir release-assets \
+            --private-key-env NSH_UPDATER_PRIVATE_KEY
+
           echo "=== release-assets ==="
           ls -la release-assets
-          # CLI 归档必须在 Release 资产中（当前：darwin-arm64 + linux-x64）
+
+          # CLI archives
           test -f release-assets/peer-darwin-arm64.tar.gz
           test -f release-assets/peer-linux-x64.tar.gz
-          # Desktop Linux 一等产物：AppImage + .deb + 更新清单
-          shopt -s nullglob
-          linux_appimages=(release-assets/*.AppImage)
-          linux_debs=(release-assets/*.deb)
-          test "${#linux_appimages[@]}" -ge 1
-          test "${#linux_debs[@]}" -ge 1
-          test -f release-assets/latest-linux.yml -o -f release-assets/beta-linux.yml
-          # Desktop mac：zip + 更新清单供 0.0.18 起的应用内更新；dmg 供更早版本手动安装。
-          mac_dmgs=(release-assets/Peer-Agent-*-arm64.dmg)
-          mac_zips=(release-assets/Peer-Agent-*-arm64.zip)
-          test "${#mac_dmgs[@]}" -ge 1
-          test "${#mac_zips[@]}" -ge 1
-          test -f release-assets/latest-mac.yml -o -f release-assets/beta-mac.yml
-          # Desktop Windows 一等产物：NSIS 安装包 + 更新清单
-          win_exes=(release-assets/Peer-Agent-Setup-*.exe)
-          test "${#win_exes[@]}" -ge 1
-          test -f release-assets/latest.yml -o -f release-assets/beta.yml
+          # macOS Desktop artifacts
+          test -f "release-assets/Peer-Agent-${VERSION}-arm64.dmg"
+          test -f "release-assets/Peer-Agent-${VERSION}-arm64.zip"
+          test -f "release-assets/Peer-Agent-${VERSION}-macos-arm64.tar.gz"
+          test -f release-assets/SHA256SUMS-macos.txt
+          # Windows Desktop artifacts
+          test -f "release-assets/Peer-Agent-Setup-${VERSION}.exe"
+          test -f "release-assets/Peer-Agent-${VERSION}-windows-x64.zip"
+          test -f release-assets/SHA256SUMS-windows.txt
+          # Linux Desktop artifacts
+          test -f "release-assets/Peer-Agent-${VERSION}-x64.AppImage"
+          test -f "release-assets/Peer-Agent-${VERSION}-x64.deb"
+          test -f "release-assets/Peer-Agent-${VERSION}-linux-x64.tar.gz"
+          test -f release-assets/SHA256SUMS-linux.txt
+          # Android APK
           test -f "release-assets/Peer-Mobile-${{ needs.meta.outputs.version }}-android.apk"
+          # Dual update manifests: legacy compatibility YAML + native Ed25519 signed JSON
+          test -s "release-assets/${CHANNEL}-mac.yml"
+          test -s "release-assets/${CHANNEL}-linux.yml"
+          test -s "release-assets/${CHANNEL}.yml"
+          test -s "release-assets/${CHANNEL}.json"
+          test -s "release-assets/${CHANNEL}.json.sig"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -571,11 +655,7 @@ jobs:
           files: release-assets/*
           fail_on_unmatched_files: true
 
-  # ── npm 发布：Open Runtime 库 + CLI 安装器 ──
-  # 1) @peer-agent/protocol：开放协议包（随 VERSION stamp）
-  # 2) @peer-agent/cli：CLI 薄安装器（postinstall 拉 GitHub Release 二进制）
-  # runtime-node 保持 private，永不 publish。
-  # 无 NPM_TOKEN 时跳过 npm 发布（GitHub Release 仍会发布）。
+  # ── npm 发布：Open Runtime 协议库 + CLI 薄安装器 ──
   publish-npm:
     needs: [meta, release]
     runs-on: ubuntu-latest
@@ -626,8 +706,6 @@ jobs:
             TAG=latest
           fi
           echo "Publishing open runtime packages @$VERSION with dist-tag $TAG"
-          # Publish leaf → dependent order so dependencies resolve after publish.
-          # Exact-version lookup makes release reruns idempotent: npm versions are immutable.
           for pkg in protocol; do
             SPEC="@peer-agent/$pkg@$VERSION"
             if npm view "$SPEC" version >/dev/null 2>&1; then
@@ -635,7 +713,6 @@ jobs:
               continue
             fi
             echo "→ Publishing $SPEC"
-            # pnpm publish rewrites workspace: deps to registry versions.
             pnpm --filter "@peer-agent/$pkg" publish --access public --tag "$TAG" --no-git-checks
           done
 
@@ -643,7 +720,6 @@ jobs:
         working-directory: packages/npm-cli
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          # 发布包装包本身时不要在 CI 里再下二进制（用户装包时 postinstall 才下）
           PEER_AGENT_SKIP_DOWNLOAD: '1'
         run: |
           set -euo pipefail
@@ -651,7 +727,6 @@ jobs:
             echo "NPM_TOKEN not set — skip npm publish (GitHub Release still published)."
             exit 0
           fi
-          # beta/alpha/rc → npm dist-tag；正式版走 latest
           VERSION="${{ needs.meta.outputs.version }}"
           if [[ "$VERSION" == *"-beta."* ]]; then
             TAG=beta
@@ -663,6 +738,4 @@ jobs:
             TAG=latest
           fi
           echo "Publishing @peer-agent/cli@$VERSION with dist-tag $TAG"
-          # 包装包无 build 步骤；--ignore-scripts 避免 monorepo 探测/误下
-          # scoped 包需 --access public（package.json publishConfig 已声明）
           npm publish --access public --tag "$TAG" --ignore-scripts

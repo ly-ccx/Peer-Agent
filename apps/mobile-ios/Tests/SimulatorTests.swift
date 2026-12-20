@@ -218,7 +218,7 @@ private actor MobileFixture: PeerCoreBridge {
         second.latencyMS = 82
         state.hosts.hosts = [first, second]
         state.hosts.engines = [
-            .init(id: HostedID(studio, "peer-builtin"), title: "Peer 内置引擎", detail: "v0.1.0-rc.54"),
+            .init(id: HostedID(studio, "peer-builtin"), title: "Peer Core", detail: "v0.1.0"),
             .init(id: HostedID(studio, "codex"), title: "Codex CLI", detail: "v0.174.0 · 1 空闲"),
             .init(id: HostedID(studio, "opencode"), title: "OpenCode (ACP)", detail: "v2.4.5")
         ]

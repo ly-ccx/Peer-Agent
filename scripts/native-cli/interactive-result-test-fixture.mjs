@@ -1,5 +1,5 @@
 // Test-only fixture helper for seeding and inspecting interactive-results/store.sqlite (user_version = 5).
-// Used by scripts/native-cli/cli-result.integration.test.ts and apps/desktop/scripts/interactive-{native,workspace}.test.mjs.
+// Used by scripts/native-cli/cli-result.integration.test.ts.
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';

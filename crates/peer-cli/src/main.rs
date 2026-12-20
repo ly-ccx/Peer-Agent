@@ -174,7 +174,7 @@ fn run() -> io::Result<CliExit> {
         Command::Unavailable(name) => {
             writeln!(
                 io::stderr(),
-                "peer-native: command {name:?} is not available in this migration candidate; use the existing peer"
+                "peer: unknown command {name:?}. Run 'peer --help' for usage."
             )?;
             return Ok(CliExit::Runtime);
         }

@@ -1,6 +1,0 @@
-.bot-continuous-reply { position: relative; }
-/* Keep every reference target at the reply's start without contributing flex gaps. */
-.bot-reply-alias { position: absolute; inset-block-start: 0; inset-inline-start: 0; display: block; width: 0; height: 0; }
-.bot-continuous-paragraphs:empty { display: none; }
-.bot-continuous-reply > .bot-reply-context { gap: 8px; flex-wrap: wrap; }
-.bot-reply-context > button:disabled { cursor: default; pointer-events: none; }

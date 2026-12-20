@@ -22,13 +22,9 @@ runs:
         pattern: ci-*-${{ inputs.platform-build }}
         path: ${{ runner.temp }}
         merge-multiple: true
-    - name: Install Linux Electron dependencies
-      if: inputs.platform-build != '' && runner.os == 'Linux'
-      run: bash scripts/ci-install-linux-deps.sh
-      shell: bash
     - name: Extract the build with executable modes
       if: inputs.platform-build != ''
       run: |
         tar -xf "$RUNNER_TEMP/ts-build.tar"
-        tar -xf "$RUNNER_TEMP/desktop-binaries.tar"
+        tar -xf "$RUNNER_TEMP/core-binaries.tar"
       shell: bash

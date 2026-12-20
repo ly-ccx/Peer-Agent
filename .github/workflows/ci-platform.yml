@@ -32,7 +32,7 @@ permissions:
   contents: read
 
 jobs:
-  desktop-prep:
+  workspace-prep:
     if: inputs.ts || inputs.desktop || inputs.l2
     runs-on: ${{ inputs.os }}
     timeout-minutes: 25
@@ -49,8 +49,7 @@ jobs:
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2
         with:
-          # Reuse the previous desktop binary job's warm cache.
-          shared-key: ci-${{ inputs.os }}-desktop-binaries
+          shared-key: ci-${{ inputs.os }}-core-binaries
           key: ${{ hashFiles('crates/**', 'capabilities/**', 'packages/protocol/**') }}
           cache-workspace-crates: true
           cache-on-failure: false
@@ -59,27 +58,20 @@ jobs:
         timeout-minutes: 12
         run: bash scripts/ci-install-linux-deps.sh
       - run: pnpm build
-      - name: Check packaged main imports
-        if: inputs.ts || inputs.l2
-        run: |
-          node --test scripts/check-packaged-main-imports.test.mjs
-          pnpm check:packaged-main
       - if: inputs.ts || inputs.l2
         run: pnpm typecheck
       - if: inputs.ts || inputs.l2
         run: pnpm architecture:check
       - if: inputs.ts || inputs.l2
         run: pnpm ui:check
-      - if: inputs.ts || inputs.l2
-        run: pnpm --filter @peer-agent/desktop ipc:check
       - name: Build release Peer Core and credential fixtures
         run: |
           cargo build --locked --release -p peer-cli -p peer-credential-helper --bins --examples
           cargo build --locked -p peer-credential-helper --example vault-fixture --features test-fixtures
       - name: Archive the workspace build and native binaries
         run: |
-          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/desktop/dist packages/*/dist
-          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle,examples/bot-history-fixture} target/debug/examples/vault-fixture
+          tar -cf "$RUNNER_TEMP/ts-build.tar" packages/*/dist
+          tar -cf "$RUNNER_TEMP/core-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle,examples/bot-history-fixture} target/debug/examples/vault-fixture
       - uses: actions/upload-artifact@v7
         with:
           name: ci-ts-build-${{ inputs.os }}
@@ -89,11 +81,147 @@ jobs:
           retention-days: 30
       - uses: actions/upload-artifact@v7
         with:
-          name: ci-desktop-binaries-${{ inputs.os }}
-          path: ${{ runner.temp }}/desktop-binaries.tar
+          name: ci-core-binaries-${{ inputs.os }}
+          path: ${{ runner.temp }}/core-binaries.tar
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+
+  nsh-desktop:
+    if: inputs.desktop || inputs.l2
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop-nsh -> apps/desktop-nsh/target
+          shared-key: ci-nsh-desktop-${{ inputs.os }}
+          cache-on-failure: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Verify zero QuickJS / Electron dependencies & Rust UI conventions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e apps/desktop
+          if grep -iE 'quickjs|rquickjs|nsh-js' apps/desktop-nsh/Cargo.lock; then
+            echo "ERROR: Forbidden QuickJS dependency detected in apps/desktop-nsh/Cargo.lock"
+            exit 1
+          fi
+          python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py
+          python3 apps/desktop-nsh/lab/sbom_audit.py --out apps/desktop-nsh/artifacts/sbom
+      - name: Verify NSH packaging & dual-manifest unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-desktop-nsh.test.mjs scripts/generate-nsh-update-manifests.test.mjs
+      - name: Format, Clippy, and unit tests (apps/desktop-nsh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path apps/desktop-nsh/Cargo.toml --all -- --check
+          cargo clippy --manifest-path apps/desktop-nsh/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/desktop-nsh/Cargo.toml --locked
+      - name: Build peer-native, run LocalCoreClient E2E, and build peer-desktop-nsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p peer-cli --bin peer-native
+          cargo test --locked -p peer-core-rpc --test local_core_client_e2e
+          cargo build --manifest-path apps/desktop-nsh/Cargo.toml --locked --bin peer-desktop-nsh
+      - name: macOS silent offscreen 2x Retina capture, contrast & private API audit
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop-nsh/artifacts/shots
+          BIN="apps/desktop-nsh/target/debug/peer-desktop-nsh"
+          CORE_BIN="$PWD/target/debug/peer-native"
+          python3 apps/desktop-nsh/lab/private_api.py "$BIN" --report apps/desktop-nsh/artifacts/private-api.json
+          ISO_HOME="$(mktemp -d)"
+          SHOT_DIR="$PWD/apps/desktop-nsh/artifacts/shots"
+          trap 'rm -rf "$ISO_HOME"' EXIT
+          PEER_AGENT_HOME="$ISO_HOME" \
+            PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            PEER_NSH_CAPTURE_DIR="$SHOT_DIR" \
+            "$BIN"
+          python3 -c '
+          import json, pathlib
+          r = json.loads(pathlib.Path("apps/desktop-nsh/artifacts/shots/capture-report.json").read_text(encoding="utf-8"))
+          assert r["windowVisible"] is False, r
+          assert r["windowFocused"] is False, r
+          assert r["appActive"] is False, r
+          assert r["connected"] is True, r
+          for key in ("shellPaper", "shellObsidian", "catsIconsPaper", "catsIconsObsidian"):
+              shot = r["shots"][key]
+              assert pathlib.Path(shot["path"]).is_file(), shot
+              assert (shot["width"], shot["height"]) == (2560, 1720), shot
+          print("macOS silent 4-shot capture verified:", r)
+          '
+          python3 apps/desktop-nsh/lab/contrast.py "$SHOT_DIR" --report "$SHOT_DIR/contrast-report.json"
+      - name: Linux X11 + Wayland silent smoke against isolated peer-native
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/apps/desktop-nsh/target/debug/peer-desktop-nsh"
+          CORE_BIN="$PWD/target/debug/peer-native"
+          mkdir -p apps/desktop-nsh/artifacts
+          ISO_X11="$(mktemp -d)"
+          ISO_WL="$(mktemp -d)"
+          trap 'rm -rf "$ISO_X11" "$ISO_WL"' EXIT
+
+          GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=x11 \
+            PEER_AGENT_HOME="$ISO_X11" PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            xvfb-run -a -s '-screen 0 1600x1100x24' dbus-run-session -- \
+            "$BIN" --smoke | tee apps/desktop-nsh/artifacts/linux-x11-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/linux-x11-smoke.log
+
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export WAYLAND_DISPLAY="wayland-nsh-ci"
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 \
+            --log="$PWD/apps/desktop-nsh/artifacts/weston.log" &
+          WESTON_PID=$!
+          trap 'kill "$WESTON_PID" 2>/dev/null || true; rm -rf "$ISO_X11" "$ISO_WL" "$XDG_RUNTIME_DIR"' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=wayland \
+            PEER_AGENT_HOME="$ISO_WL" PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            dbus-run-session -- "$BIN" --smoke | tee apps/desktop-nsh/artifacts/linux-wayland-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/linux-wayland-smoke.log
+      - name: Upload NSH desktop artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-nsh-desktop-${{ inputs.os }}
+          path: apps/desktop-nsh/artifacts/
+          if-no-files-found: ignore
 
   nightly-rust-properties:
     if: inputs.nightly_properties
@@ -161,9 +289,9 @@ jobs:
           if-no-files-found: warn
 
   native-contracts-and-pty:
-    needs: desktop-prep
-    # Rust-only L1 has no desktop artifacts and builds Release in verify.mjs.
-    if: always() && (inputs.rust || inputs.l2) && needs.desktop-prep.result != 'failure' && needs.desktop-prep.result != 'cancelled'
+    needs: workspace-prep
+    # Rust-only L1 has no workspace-prep artifacts and builds Release in verify.mjs.
+    if: always() && (inputs.rust || inputs.l2) && needs.workspace-prep.result != 'failure' && needs.workspace-prep.result != 'cancelled'
     runs-on: ${{ inputs.os }}
     timeout-minutes: 40
     env:
@@ -213,11 +341,11 @@ jobs:
       - uses: actions/download-artifact@v8
         if: inputs.ts || inputs.desktop || inputs.l2
         with:
-          name: ci-desktop-binaries-${{ inputs.os }}
+          name: ci-core-binaries-${{ inputs.os }}
           path: ${{ runner.temp }}
       - name: Restore this run's native binaries
         if: inputs.ts || inputs.desktop || inputs.l2
-        run: tar -xf "$RUNNER_TEMP/desktop-binaries.tar"
+        run: tar -xf "$RUNNER_TEMP/core-binaries.tar"
       - name: Native CLI contracts and PTY checks
         env:
           CARGO_BUILD_JOBS: '4'
@@ -308,7 +436,7 @@ jobs:
 
   js-tests:
     if: inputs.ts || inputs.l2
-    needs: desktop-prep
+    needs: workspace-prep
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
     steps:
@@ -323,36 +451,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.17
-      - name: Run fixed-seed Desktop properties
-        env:
-          FC_SEED: '5147'
-          FC_RUNS: '64'
-        run: pnpm --filter @peer-agent/desktop test:property
-      - name: Run daily Desktop properties
-        if: inputs.nightly_properties
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 .github/workflows/run-properties.py desktop 2>&1 | tee "$RUNNER_TEMP/desktop-property.log"
-      - uses: actions/upload-artifact@v7
-        if: failure() && inputs.nightly_properties
-        with:
-          name: desktop-fast-check-replay
-          path: ${{ runner.temp }}/desktop-property.log
-          if-no-files-found: ignore
       - name: Test
         timeout-minutes: 25
         shell: bash
         run: |
           set -o pipefail
-          # Desktop tests and retries include real Electron windows.
-          display=()
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            display=(xvfb-run -a)
-          fi
           log="${RUNNER_TEMP}/peer-test.log"
           set +e
-          "${display[@]}" pnpm test 2>&1 | tee "$log"
+          pnpm test 2>&1 | tee "$log"
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -eq 0 ]; then
@@ -370,7 +476,7 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] && [ -f "$file" ] || continue
             echo "::group::retry $file"
-            "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
+            node --test --test-reporter=tap "$file" || retry_failed=1
             echo "::endgroup::"
           done < "$RUNNER_TEMP/retry-files.txt"
           exit "$retry_failed"
@@ -385,41 +491,3 @@ jobs:
             ${{ runner.temp }}/retry-files.txt
           if-no-files-found: ignore
           overwrite: true
-
-  desktop-smoke-l1:
-    if: inputs.desktop && !inputs.l2
-    needs: desktop-prep
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.sha }}
-      - uses: ./.github/actions/ci-node
-        with:
-          platform-build: ${{ inputs.os }}
-      - uses: ./.github/actions/ci-bot-smoke
-        with:
-          label: l1-${{ inputs.os }}
-
-  desktop-e2e-l2:
-    if: inputs.l2
-    needs: desktop-prep
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: ${{ inputs.os == 'macos-15' && 30 || 16 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(inputs.os == 'macos-15' && '["1,2","3,4"]' || '["1","2","3","4"]') }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.sha }}
-      - uses: ./.github/actions/ci-node
-        with:
-          platform-build: ${{ inputs.os }}
-      - uses: ./.github/actions/ci-bot-smoke
-        with:
-          shard: ${{ matrix.shard }}
-          label: l2-${{ inputs.os }}
-          enforce-catalog-perf: ${{ inputs.enforce_catalog_performance }}

@@ -6,13 +6,13 @@ const pr = (files, headRef = 'feature/example') => classifyChanges({ event: 'pul
 const none = { l2_full: false, docs_only: false, rust: false, desktop: false, ts: false };
 
 test('documentation takes precedence in application and crate directories', () => {
-  assert.deepEqual(pr(['README.md', 'apps/desktop/README.md', 'crates/peer-cli/notes.md', 'docs/site.html', 'skills/foo/info.json', 'release-notes/v1.md', '.github/actions/ci-node/README.md']), {
+  assert.deepEqual(pr(['README.md', 'apps/desktop-nsh/README.md', 'crates/peer-cli/notes.md', 'docs/site.html', 'skills/foo/info.json', 'release-notes/v1.md', '.github/actions/ci-node/README.md']), {
     ...none, docs_only: true,
   });
   assert.deepEqual(pr(['docs/site.html', 'crates/peer-cli/src/terminal/bot_shell.rs']), { ...none, rust: true });
 });
 
-test('Rust CLI/TUI stay out of Desktop while shared crates and contracts route to their consumers', () => {
+test('Rust CLI/TUI stay out of Desktop while shared crates, NSH desktop, and contracts route to their consumers', () => {
   assert.deepEqual(pr(['crates/peer-cli/src/terminal/bot_shell.rs', 'crates/peer-tui/src/lib.rs']), { ...none, rust: true });
   for (const file of ['Cargo.toml', 'src/main.rs', 'src/lib.rs', 'src/core_rpc.rs', 'src/cancellation.rs', 'src/text.rs']) {
     assert.deepEqual(pr([`crates/peer-cli/${file}`]), { ...none, rust: true, desktop: true });
@@ -21,11 +21,11 @@ test('Rust CLI/TUI stay out of Desktop while shared crates and contracts route t
   assert.deepEqual(pr(['packages/protocol/src/index.ts']), { ...none, rust: true, desktop: true, ts: true });
   assert.deepEqual(pr(['scripts/package-cli-archive.mjs']), { ...none, rust: true, ts: true });
   assert.deepEqual(pr(['apps/gateway/src/main.mjs']), { ...none, ts: true });
-  assert.deepEqual(pr(['apps/desktop/renderer/src/app.tsx']), { ...none, desktop: true, ts: true });
+  assert.deepEqual(pr(['apps/desktop-nsh/src/main.rs']), { ...none, desktop: true });
 });
 
-test('workflow, smoke, release, development push, and Nightly force all L2 jobs', () => {
-  for (const file of ['.github/workflows/ci.yml', 'scripts/ci-test.sh', 'apps/desktop/scripts/bot-shell-electron-smoke-shards.mjs']) {
+test('workflow, packaging, release, development push, and Nightly force all L2 jobs', () => {
+  for (const file of ['.github/workflows/ci.yml', 'scripts/ci-test.sh', 'scripts/package-desktop-nsh.mjs', 'scripts/generate-nsh-update-manifests.mjs']) {
     assert.equal(pr([file]).l2_full, true);
   }
   assert.equal(pr(['README.md'], 'release/rc48').l2_full, true);

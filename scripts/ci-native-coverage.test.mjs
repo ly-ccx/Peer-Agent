@@ -170,7 +170,7 @@ test('CI keeps stable check names and pinned Rust on each platform', () => {
   for (const [id, name, needs] of [
     ['ci-macos-14', 'ci-macos-14', 'changes, docs-check, macos'],
     ['ci-ubuntu-latest', 'ci-ubuntu-latest', 'changes, docs-check, ubuntu'],
-    ['windows-rust', 'ci-windows-rust', 'changes, windows-rust-tests, windows-release-and-g08'],
+    ['windows-rust', 'ci-windows-rust', 'changes, windows-rust-tests, windows-release-and-g08, windows-nsh-desktop'],
   ]) {
     const aggregate = job(ci, id);
     assert.ok(aggregate.includes(`name: ${name}\n`));
@@ -183,47 +183,61 @@ test('CI keeps stable check names and pinned Rust on each platform', () => {
   assert.match(job(ci, 'changes'), /node scripts\/ci-changes\.mjs/);
   const installs = [...(ci + platform).matchAll(/uses: dtolnay\/rust-toolchain@(\S+)\n\s+with:\n\s+toolchain: '(\d+\.\d+\.\d+)'/g)];
   assert.equal(installs.length, (ci + platform).match(/uses: dtolnay\/rust-toolchain@/g).length);
-  assert.ok(installs.length >= 6);
+  assert.ok(installs.length >= 7);
   assert.equal(new Set(installs.map(([, action]) => action)).size, 1);
   assert.ok(installs.every(([, action, version]) => /^[0-9a-f]{40}$/.test(action) && version === '1.100.1'));
 });
 
-test('the Release artifact and Rust-only fallback use the same desktop-prep routing', () => {
-  const prep = job(platform, 'desktop-prep');
+test('workspace-prep, pure-Rust NSH desktop gates, and Rust-only fallback stay wired without Electron', () => {
+  assert.doesNotMatch(ci + platform, /electron-builder|playwright|smoke:bots|apps\/desktop\//);
+  const prep = job(platform, 'workspace-prep');
+  const nshDesktop = job(platform, 'nsh-desktop');
   const contracts = job(platform, 'native-contracts-and-pty');
   const prepRoute = 'inputs.ts || inputs.desktop || inputs.l2';
-  const binaries = 'ci-desktop-binaries-${{ inputs.os }}';
+  const binaries = 'ci-core-binaries-${{ inputs.os }}';
   assert.ok(prep.includes(`if: ${prepRoute}\n`));
   assert.ok(prep.includes(`name: ${binaries}\n`));
   assert.ok(prep.includes('cargo build --locked --release -p peer-cli -p peer-credential-helper --bins --examples'));
-  assert.match(prep, /desktop-binaries\.tar.*target\/release\/\{peer-native,peer-credential-helper,examples\/terminal-lifecycle,examples\/bot-history-fixture\} target\/debug\/examples\/vault-fixture/);
-  assert.ok(contracts.includes('needs: desktop-prep'));
-  assert.ok(contracts.includes("always() && (inputs.rust || inputs.l2) && needs.desktop-prep.result != 'failure' && needs.desktop-prep.result != 'cancelled'"));
+  assert.match(prep, /core-binaries\.tar.*target\/release\/\{peer-native,peer-credential-helper,examples\/terminal-lifecycle,examples\/bot-history-fixture\} target\/debug\/examples\/vault-fixture/);
+  assert.ok(nshDesktop.includes('if: inputs.desktop || inputs.l2\n'));
+  for (const gate of [
+    'check-nsh-ui-conventions.py',
+    'sbom_audit.py',
+    'private_api.py',
+    'contrast.py',
+    'package-desktop-nsh.test.mjs',
+    'generate-nsh-update-manifests.test.mjs',
+    'cargo test --manifest-path apps/desktop-nsh/Cargo.toml --locked',
+  ]) assert.ok(nshDesktop.includes(gate), gate);
+  assert.ok(contracts.includes('needs: workspace-prep'));
+  assert.ok(contracts.includes("always() && (inputs.rust || inputs.l2) && needs.workspace-prep.result != 'failure' && needs.workspace-prep.result != 'cancelled'"));
   assert.ok(contracts.includes(`if: ${prepRoute}\n        with:\n          name: ${binaries}\n`));
-  assert.ok(contracts.includes('tar -xf "$RUNNER_TEMP/desktop-binaries.tar"'));
+  assert.ok(contracts.includes('tar -xf "$RUNNER_TEMP/core-binaries.tar"'));
   assert.ok(contracts.includes(`PEER_NATIVE_REUSE_RELEASE_BINARIES: \${{ (${prepRoute}) && '1' || '0' }}`));
   assert.match(contracts, /components: rustfmt, clippy/);
   assert.match(contracts, /run-properties\.py fixed/);
   assert.match(contracts, /node scripts\/adr140-rc46-fixture\.mjs/);
   const ciNode = read('.github/actions/ci-node/action.yml');
   assert.ok(ciNode.includes('pattern: ci-*-${{ inputs.platform-build }}'));
-  assert.ok(ciNode.includes('tar -xf "$RUNNER_TEMP/desktop-binaries.tar"'));
-  for (const id of ['js-tests', 'desktop-smoke-l1', 'desktop-e2e-l2']) {
-    const consumer = job(platform, id);
-    assert.ok(consumer.includes('needs: desktop-prep'));
-    assert.ok(consumer.includes('platform-build: ${{ inputs.os }}'));
-  }
+  assert.ok(ciNode.includes('tar -xf "$RUNNER_TEMP/core-binaries.tar"'));
+  const jsTests = job(platform, 'js-tests');
+  assert.ok(jsTests.includes('needs: workspace-prep'));
+  assert.ok(jsTests.includes('platform-build: ${{ inputs.os }}'));
 });
 
-test('Windows runs the original debug gates and Release gates via distinct caches', () => {
+test('Windows runs the original debug gates, Release gates, and pure-Rust NSH desktop via distinct caches', () => {
   const tests = job(ci, 'windows-rust-tests');
   const release = job(ci, 'windows-release-and-g08');
+  const winNsh = job(ci, 'windows-nsh-desktop');
   for (const worker of [tests, release]) {
     assert.ok(worker.includes('needs: changes\n'));
     assert.ok(worker.includes("if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'"));
     assert.ok(worker.includes('runs-on: windows-latest'));
     assert.ok(worker.includes('ref: ${{ needs.changes.outputs.sha }}'));
   }
+  assert.ok(winNsh.includes("if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.desktop == 'true'"));
+  assert.ok(winNsh.includes('cargo test --manifest-path apps/desktop-nsh/Cargo.toml --locked'));
+  assert.ok(winNsh.includes('peer-desktop-nsh.exe'));
   assert.ok(tests.includes('shared-key: ci-windows-rust-tests'));
   assert.ok(release.includes('shared-key: ci-windows-release'));
   for (const gate of [
@@ -245,6 +259,6 @@ test('Windows runs the original debug gates and Release gates via distinct cache
   }
   for (const gate of [
     'cargo build --locked --release', 'adr140-rc46-fixture.mjs', 'peer-native.exe --version',
-    'peer-native.exe --help', 'peer-credential-helper.exe ping', './.github/actions/ci-node', 'daemon stderr|daemon upgrade|connects to real peer core --stdio',
+    'peer-native.exe --help', 'peer-credential-helper.exe ping', 'local_core_client_e2e',
   ]) assert.ok(release.includes(gate), gate);
 });
