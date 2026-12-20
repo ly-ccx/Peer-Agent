@@ -60,6 +60,10 @@ pub fn build_settings_center_callbacks(
     let b_save_prov = bridge.clone();
     let b_rm_prov = bridge.clone();
     let b_test_prov = bridge.clone();
+    let b_add_model = bridge.clone();
+    let b_rm_model = bridge.clone();
+    let b_def_model = bridge.clone();
+    let b_fetch_models = bridge.clone();
     let b_oauth_start = bridge.clone();
     let b_oauth_sub = bridge.clone();
     let b_oauth_can = bridge.clone();
@@ -128,6 +132,49 @@ pub fn build_settings_center_callbacks(
         }),
         on_test_provider: Rc::new(move |pid: String| {
             dispatch_wave4(snapshot, &b_test_prov, AppCommand::TestProvider(pid));
+        }),
+        on_add_provider_model: Rc::new(
+            move |group_id: String, model: String, label: Option<String>| {
+                dispatch_wave4(
+                    snapshot,
+                    &b_add_model,
+                    AppCommand::AddProviderModel {
+                        group_id,
+                        model,
+                        label,
+                    },
+                );
+            },
+        ),
+        on_remove_provider_model: Rc::new(move |provider_id: String, group_id: String| {
+            dispatch_wave4(
+                snapshot,
+                &b_rm_model,
+                AppCommand::RemoveProviderModel {
+                    provider_id,
+                    group_id,
+                },
+            );
+        }),
+        on_set_default_provider_model: Rc::new(move |provider_id: String, group_id: String| {
+            dispatch_wave4(
+                snapshot,
+                &b_def_model,
+                AppCommand::SetDefaultProviderModel {
+                    provider_id,
+                    group_id,
+                },
+            );
+        }),
+        on_fetch_provider_models: Rc::new(move |provider_id: String, group_id: String| {
+            dispatch_wave4(
+                snapshot,
+                &b_fetch_models,
+                AppCommand::FetchProviderModels {
+                    provider_id,
+                    group_id,
+                },
+            );
         }),
         on_start_oauth: Rc::new(move |pid: String, flow: String| {
             dispatch_wave4(

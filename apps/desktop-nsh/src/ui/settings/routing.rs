@@ -142,10 +142,14 @@ pub fn routing_settings_view(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(if zh { "模型分工" } else { "Model Routing" })
-                        .text_size(px(FONT_SIZE_DISPLAY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base),
+                    text(if zh {
+                        "引擎与模型分工"
+                    } else {
+                        "Engine & Model Routing"
+                    })
+                    .text_size(px(FONT_SIZE_DISPLAY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base),
                 )
                 .child(
                     text(if zh {

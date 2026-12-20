@@ -571,6 +571,12 @@ def main() -> int:
         parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
+    real_parity_expected = [
+        ("real-parity-providers-paper-2x.png", "settings", "paper"),
+        ("real-parity-providers-obsidian-2x.png", "settings", "obsidian"),
+        ("real-parity-composer-paper-2x.png", "shell", "paper"),
+        ("real-parity-composer-obsidian-2x.png", "shell", "obsidian"),
+    ]
     wave6_expected = [
         ("wave6-shell-paper-2x.png", "shell", "paper"),
         ("wave6-shell-obsidian-2x.png", "shell", "obsidian"),
@@ -607,13 +613,16 @@ def main() -> int:
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_real_parity = any((shots_dir / name).is_file() for name, _, _ in real_parity_expected)
     has_wave6 = any((shots_dir / name).is_file() for name, _, _ in wave6_expected)
     has_wave5 = any((shots_dir / name).is_file() for name, _, _ in wave5_expected)
     has_wave4 = any((shots_dir / name).is_file() for name, _, _ in wave4_expected)
     has_wave3 = any((shots_dir / name).is_file() for name, _, _ in wave3_expected)
     has_wave2 = any((shots_dir / name).is_file() for name, _, _ in wave2_expected)
     has_wave1 = any((shots_dir / name).is_file() for name, _, _ in wave1_expected)
-    if has_wave6 and not has_wave1:
+    if has_real_parity and not has_wave1:
+        expected = real_parity_expected
+    elif has_wave6 and not has_wave1:
         expected = wave6_expected
     elif has_wave5 and not has_wave1:
         expected = wave5_expected

@@ -10,23 +10,124 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::rpc::RuntimeBinding;
+
+/// Returns `true` when `raw` matches a standard hyphenated UUID (8-4-4-4-12 hex digits),
+/// which is an internal config/catalog key and must NEVER be displayed to end users as a model name.
+pub fn looks_like_uuid(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() != 36 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Canonical natural bucket for a reasoning effort wire token.
+/// Ensures `自动 -> 关闭 -> 低 -> 中 -> 高 -> 极高` ordering with zero duplicate UI labels.
+fn effort_canonical_bucket(raw: &str) -> Option<(u8, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "auto" | "default" => Some((0, "auto")),
+        "off" | "none" | "minimal" => Some((1, "off")),
+        "low" => Some((2, "low")),
+        "medium" | "med" => Some((3, "medium")),
+        "high" => Some((4, "high")),
+        "xhigh" | "max" | "very_high" => Some((5, "xhigh")),
+        _ => None,
+    }
+}
+
+/// Deduplicates and canonically orders reasoning effort options in natural ascending order
+/// (`自动` -> `关闭` -> `低` -> `中` -> `高` -> `极高`) while preserving one valid wire token
+/// per semantic bucket so the UI NEVER renders duplicate labels like `关闭 | 关闭` or `极高 | 极高`.
+pub fn normalize_and_dedup_efforts(raw_efforts: &[String]) -> Vec<String> {
+    let mut bucket_best: [Option<String>; 6] = [None, None, None, None, None, None];
+    let mut custom: Vec<String> = Vec::new();
+    let mut seen_custom: HashSet<String> = HashSet::new();
+
+    for raw in raw_efforts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some((rank, _)) = effort_canonical_bucket(&lower) {
+            let slot = &mut bucket_best[rank as usize];
+            match slot {
+                None => *slot = Some(trimmed.to_owned()),
+                Some(existing) => {
+                    // Prefer the cleaner wire token when both aliases exist (e.g. "default" over "auto",
+                    // "off" over "minimal", "xhigh" over "max").
+                    let existing_lower = existing.to_ascii_lowercase();
+                    let prefer_new =
+                        (rank == 0 && lower == "default" && existing_lower != "default")
+                            || (rank == 1 && lower == "off" && existing_lower == "minimal")
+                            || (rank == 5 && lower == "xhigh" && existing_lower == "max");
+                    if prefer_new {
+                        *slot = Some(trimmed.to_owned());
+                    }
+                }
+            }
+        } else if seen_custom.insert(lower) {
+            custom.push(trimmed.to_owned());
+        }
+    }
+
+    let mut out: Vec<String> = bucket_best.into_iter().flatten().collect();
+    out.extend(custom);
+    out
+}
 
 /// Single dynamically discovered model option returned by Peer Core.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeModelOption {
+    /// Canonical wire identifier sent in `RuntimeBinding.model`
+    /// (for Peer Core: `<providerId>::<modelId>`, which `resolve_harness_model` /
+    /// `resolve_catalog` resolves unambiguously even when two channels share a model slug).
     pub id: String,
+    /// Optional legacy config entry UUID (`entryId`) so pre-existing v0.1.0 bindings
+    /// that stored a raw UUID still match this option without ever displaying a UUID.
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    /// Human-readable display label (NEVER a raw UUID!).
     pub label: String,
     #[serde(default)]
     pub provider_label: Option<String>,
-    /// Supported reasoning effort tiers advertised dynamically by Core for this model.
+    /// Underlying model slug (e.g. `deepseek-chat`, `glm-5`, `gpt-5.4`) for brand/icon matching.
+    #[serde(default)]
+    pub model_slug: Option<String>,
+    /// Supported reasoning effort tiers advertised dynamically by Core for this model (deduped & ordered).
     #[serde(default)]
     pub supported_efforts: Vec<String>,
     #[serde(default)]
     pub default_effort: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+impl RuntimeModelOption {
+    /// Matches a stored `RuntimeBinding.model` key whether it is canonical
+    /// (`<providerId>::<modelId>`), a legacy v0.1.0 UUID (`entry_id`), or a bare model slug.
+    pub fn matches_key(&self, key: &str) -> bool {
+        let trimmed = key.trim();
+        !trimmed.is_empty()
+            && (self.id == trimmed
+                || self.entry_id.as_deref() == Some(trimmed)
+                || self.model_slug.as_deref() == Some(trimmed))
+    }
 }
 
 /// Single dynamically discovered execution engine entry (`Peer Core`, local Codex,
@@ -61,12 +162,50 @@ impl RuntimeEngineOption {
 
     pub fn efforts_for_model(&self, model_id: Option<&str>) -> Vec<String> {
         if let Some(mid) = model_id
-            && let Some(m) = self.models.iter().find(|m| m.id == mid)
-            && !m.supported_efforts.is_empty()
+            && let Some(m) = self.models.iter().find(|m| m.matches_key(mid))
         {
-            return m.supported_efforts.clone();
+            if !m.supported_efforts.is_empty() {
+                return normalize_and_dedup_efforts(&m.supported_efforts);
+            }
+            // If this specific model explicitly has no reasoning efforts, do not inherit unrelated
+            // efforts from other models on Peer Core.
+            if self.kind.eq_ignore_ascii_case("peer") {
+                return Vec::new();
+            }
         }
-        self.supported_efforts.clone()
+        if let Some(first_default) = self
+            .models
+            .iter()
+            .find(|m| m.is_default && !m.supported_efforts.is_empty())
+            .or_else(|| self.models.first())
+            && !first_default.supported_efforts.is_empty()
+        {
+            return normalize_and_dedup_efforts(&first_default.supported_efforts);
+        }
+        normalize_and_dedup_efforts(&self.supported_efforts)
+    }
+
+    /// Resolves a human-readable model label for a binding's `model` key (never returning a raw UUID).
+    pub fn display_model_label(&self, model_id: Option<&str>) -> Option<String> {
+        if let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = self.models.iter().find(|m| m.matches_key(mid)) {
+                return Some(found.label.clone());
+            }
+            if !looks_like_uuid(mid) {
+                return Some(
+                    mid.split_once("::")
+                        .map(|(_, slug)| slug.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(mid)
+                        .to_owned(),
+                );
+            }
+        }
+        self.models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| self.models.first())
+            .map(|m| m.label.clone())
     }
 }
 
@@ -257,7 +396,47 @@ pub fn decode_runtime_catalog(
     instances_val: Option<&Value>,
     probes: &[Value],
 ) -> RuntimeCatalogState {
+    decode_runtime_catalog_with_llm(list_val, instances_val, None, probes, None, None)
+}
+
+/// Full real-Core dynamic runtime catalog decoder combining:
+/// - `runtime.list` + `runtime.instances.list` + `runtime.manifests.list`
+/// - `runtime.instances.probe({ all: true })` / `runtime.probe`
+/// - `classic.llm.catalog` + `classic.llm.providers.groups` (human-readable Peer Core models
+///   with zero raw UUID display names and per-model deduplicated reasoning efforts).
+pub fn decode_runtime_catalog_with_llm(
+    list_val: Option<&Value>,
+    instances_val: Option<&Value>,
+    manifests_val: Option<&Value>,
+    probes: &[Value],
+    llm_catalog_val: Option<&Value>,
+    llm_providers_val: Option<&Value>,
+) -> RuntimeCatalogState {
     let mut engines: Vec<RuntimeEngineOption> = Vec::new();
+    let mut manifest_names: HashMap<String, String> = HashMap::new();
+
+    if let Some(man_root) = manifests_val {
+        let arr = man_root
+            .as_array()
+            .or_else(|| man_root.get("manifests").and_then(Value::as_array))
+            .or_else(|| man_root.get("items").and_then(Value::as_array));
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("manifestId"))
+                    .and_then(Value::as_str)
+                {
+                    let name = item
+                        .get("displayName")
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(id);
+                    manifest_names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+    }
 
     if let Some(inst_root) = instances_val {
         let mut all_entries: Vec<&Value> = Vec::new();
@@ -274,27 +453,42 @@ pub fn decode_runtime_catalog(
             else {
                 continue;
             };
-            let instance_id = item
+            let raw_instance_id = item
                 .get("instanceId")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // Keep protocol-valid instanceId (no ':' synthetic prefix); fall back to None for builtin.
+            let instance_id = raw_instance_id
+                .filter(|s| !s.contains(':'))
                 .map(str::to_owned);
             let acp_product_id = item
                 .get("acpProductId")
                 .or_else(|| item.get("manifestId"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let id = instance_id
-                .clone()
+            let id = raw_instance_id
+                .map(str::to_owned)
                 .or_else(|| acp_product_id.clone())
                 .unwrap_or_else(|| kind.to_owned());
-            if engines.iter().any(|e| e.id == id) {
+            if engines.iter().any(|e| {
+                e.id == id
+                    || (instance_id.is_some() && e.instance_id == instance_id)
+                    || (kind.eq_ignore_ascii_case("peer") && e.kind.eq_ignore_ascii_case("peer"))
+            }) {
                 continue;
             }
             let display_name = item
                 .get("displayName")
                 .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
+                .or_else(|| {
+                    acp_product_id
+                        .as_deref()
+                        .and_then(|mid| manifest_names.get(mid).cloned())
+                })
                 .unwrap_or_else(|| {
                     crate::ui::icons::runtime_brand_label(acp_product_id.as_deref().unwrap_or(kind))
                 });
@@ -323,11 +517,17 @@ pub fn decode_runtime_catalog(
             let Some(kind) = item.get("kind").and_then(Value::as_str) else {
                 continue;
             };
-            let instance_id = item
+            let raw_instance_id = item
                 .get("instanceId")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let instance_id = raw_instance_id
+                .filter(|s| !s.contains(':'))
                 .map(str::to_owned);
-            let id = instance_id.clone().unwrap_or_else(|| kind.to_owned());
+            let id = raw_instance_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| kind.to_owned());
             if engines
                 .iter()
                 .any(|e| e.id == id || e.kind.eq_ignore_ascii_case(kind))
@@ -347,16 +547,301 @@ pub fn decode_runtime_catalog(
         }
     }
 
-    // Merge capabilities (dynamic models & dynamic reasoning efforts) from each probe result.
-    for probe in probes {
-        let kind = probe.get("kind").and_then(Value::as_str).unwrap_or("");
+    // Build lookup map of Peer Core models from `classic.llm.catalog` + `classic.llm.providers.groups`
+    // so Peer Core NEVER displays raw config UUIDs as model labels!
+    type ProviderModelMeta = (String, String, bool, Vec<String>, Option<String>);
+    let mut provider_meta_by_id: HashMap<String, ProviderModelMeta> = HashMap::new();
+    if let Some(prov_root) = llm_providers_val {
+        let arr = prov_root
+            .as_array()
+            .or_else(|| prov_root.get("items").and_then(Value::as_array))
+            .or_else(|| prov_root.get("providers").and_then(Value::as_array));
+        if let Some(items) = arr {
+            for item in items {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let model_slug = item
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if model_slug.is_empty() {
+                    continue;
+                }
+                let model_label = item
+                    .get("modelLabel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                    .unwrap_or(model_slug)
+                    .to_owned();
+                let provider_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_owned();
+                let is_default = item
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let efforts: Vec<String> = item
+                    .get("reasoningEffortLevels")
+                    .or_else(|| item.get("reasoningEffortValues"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let default_effort = item
+                    .get("reasoningDefaultEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                provider_meta_by_id.insert(
+                    id.to_owned(),
+                    (
+                        model_label,
+                        provider_name,
+                        is_default,
+                        normalize_and_dedup_efforts(&efforts),
+                        default_effort,
+                    ),
+                );
+            }
+        }
+    }
+
+    let mut peer_models_from_catalog: Vec<RuntimeModelOption> = Vec::new();
+    if let Some(cat_root) = llm_catalog_val {
+        let arr = cat_root
+            .as_array()
+            .or_else(|| cat_root.get("items").and_then(Value::as_array))
+            .or_else(|| cat_root.get("models").and_then(Value::as_array));
+        if let Some(items) = arr {
+            for item in items {
+                let Some(entry_id) = item
+                    .get("entryId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let provider_group_id = item
+                    .get("providerId")
+                    .or_else(|| item.get("groupId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let model_slug = item
+                    .get("modelId")
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                    .map(str::to_owned);
+                let canonical_wire_id = match (provider_group_id, model_slug.as_deref()) {
+                    (Some(pid), Some(slug)) => format!("{pid}::{slug}"),
+                    _ => entry_id.to_owned(),
+                };
+                let provider_meta = provider_meta_by_id.get(entry_id);
+                let raw_display = item
+                    .get("displayName")
+                    .or_else(|| item.get("modelLabel"))
+                    .or_else(|| item.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !looks_like_uuid(s));
+                // `classic.llm.catalog` formats `displayName` as `"{modelLabel} · {channelName}"`.
+                // Split cleanly so `label` is the short model name and `provider_label` is the
+                // channel subtitle without repeating the channel name twice in popover rows.
+                let (split_model, split_provider) = raw_display
+                    .and_then(|s| s.split_once(" · "))
+                    .map(|(m, p)| (Some(m.trim()), Some(p.trim())))
+                    .unwrap_or((raw_display, None));
+                let provider_label = provider_meta
+                    .map(|m| m.1.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| split_provider.filter(|s| !s.is_empty()).map(str::to_owned))
+                    .or_else(|| {
+                        item.get("providerName")
+                            .or_else(|| item.get("providerLabel"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                let base_label = provider_meta
+                    .map(|m| m.0.clone())
+                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                    .or_else(|| {
+                        split_model
+                            .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| model_slug.clone())
+                    .unwrap_or_else(|| "已配置模型".to_owned());
+                let raw_efforts: Vec<String> = item
+                    .get("supportedReasoningEfforts")
+                    .or_else(|| item.get("reasoningEffortLevels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .or_else(|| provider_meta.map(|m| m.3.clone()))
+                    .unwrap_or_default();
+                let supported_efforts = normalize_and_dedup_efforts(&raw_efforts);
+                let default_effort = item
+                    .get("defaultReasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| provider_meta.and_then(|m| m.4.clone()))
+                    .or_else(|| supported_efforts.first().cloned());
+                let is_default = item
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| provider_meta.is_some_and(|m| m.2));
+                peer_models_from_catalog.push(RuntimeModelOption {
+                    id: canonical_wire_id,
+                    entry_id: Some(entry_id.to_owned()),
+                    label: base_label,
+                    provider_label,
+                    model_slug,
+                    supported_efforts,
+                    default_effort,
+                    is_default,
+                });
+            }
+        }
+    }
+    // If `classic.llm.catalog` was empty or unavailable, fall back cleanly to `classic.llm.providers.groups`.
+    if peer_models_from_catalog.is_empty()
+        && let Some(prov_root) = llm_providers_val
+        && let Some(items) = prov_root
+            .as_array()
+            .or_else(|| prov_root.get("items").and_then(Value::as_array))
+    {
+        for item in items {
+            let Some(entry_id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_slug) = item
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+            else {
+                continue;
+            };
+            let label = item
+                .get("modelLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                .unwrap_or(model_slug)
+                .to_owned();
+            let provider_label = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let efforts: Vec<String> = item
+                .get("reasoningEffortLevels")
+                .or_else(|| item.get("reasoningEffortValues"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let supported_efforts = normalize_and_dedup_efforts(&efforts);
+            let default_effort = item
+                .get("reasoningDefaultEffort")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| supported_efforts.first().cloned());
+            let group_id = item
+                .get("groupId")
+                .or_else(|| item.get("providerId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let canonical_wire_id = match group_id {
+                Some(gid) => format!("{gid}::{model_slug}"),
+                None => entry_id.to_owned(),
+            };
+            peer_models_from_catalog.push(RuntimeModelOption {
+                id: canonical_wire_id,
+                entry_id: Some(entry_id.to_owned()),
+                label,
+                provider_label,
+                model_slug: Some(model_slug.to_owned()),
+                supported_efforts,
+                default_effort,
+                is_default: item
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+
+    // Disambiguate duplicate display labels across different provider channels
+    // (e.g. `deepseek-chat · DeepSeek` vs `deepseek-chat · OpenRouter`).
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for m in &peer_models_from_catalog {
+        *label_counts.entry(m.label.clone()).or_default() += 1;
+    }
+    for m in &mut peer_models_from_catalog {
+        if label_counts.get(&m.label).copied().unwrap_or(0) > 1
+            && let Some(prov) = m.provider_label.as_deref()
+            && !prov.is_empty()
+            && !m.label.contains(prov)
+        {
+            m.label = format!("{} · {}", m.label, prov);
+        }
+    }
+
+    // Flatten probes: support both single probe objects (`runtime.probe`) and batched probe arrays
+    // (`runtime.instances.probe({ all: true })` returning `{ probes: [...] }`).
+    let mut flat_probes: Vec<&Value> = Vec::new();
+    for p in probes {
+        if let Some(arr) = p.get("probes").and_then(Value::as_array) {
+            flat_probes.extend(arr.iter());
+        } else if let Some(arr) = p.as_array() {
+            flat_probes.extend(arr.iter());
+        } else if p.is_object() {
+            flat_probes.push(p);
+        }
+    }
+
+    // Merge capabilities (dynamic models & dynamic deduplicated reasoning efforts) from each probe result.
+    for probe in flat_probes {
+        let kind = probe
+            .get("kind")
+            .or_else(|| probe.get("runtimeKind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let instance_id = probe.get("instanceId").and_then(Value::as_str);
         let admitted = probe
             .get("admitted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let caps = probe.get("capabilities");
-        let probe_efforts: Vec<String> = caps
+        let raw_probe_efforts: Vec<String> = caps
             .and_then(|c| c.get("efforts"))
             .and_then(Value::as_array)
             .map(|arr| {
@@ -366,57 +851,180 @@ pub fn decode_runtime_catalog(
                     .collect()
             })
             .unwrap_or_default();
-        let probe_models: Vec<RuntimeModelOption> = caps
-            .and_then(|c| c.get("models"))
+        let probe_efforts = normalize_and_dedup_efforts(&raw_probe_efforts);
+
+        // Prefer structured `routingModels` when returned by `runtime.instances.probe`.
+        let routing_models: Vec<RuntimeModelOption> = probe
+            .get("routingModels")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
                     .filter_map(|m| {
-                        if let Some(s) = m.as_str() {
-                            Some(RuntimeModelOption {
-                                id: s.to_owned(),
-                                label: s.to_owned(),
-                                provider_label: None,
-                                supported_efforts: probe_efforts.clone(),
-                                default_effort: probe_efforts.first().cloned(),
+                        let id = m
+                            .get("id")
+                            .or_else(|| m.get("modelId"))
+                            .and_then(Value::as_str)?
+                            .to_owned();
+                        let label = m
+                            .get("label")
+                            .or_else(|| m.get("displayName"))
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                            .map(str::to_owned)
+                            .or_else(|| provider_meta_by_id.get(&id).map(|meta| meta.0.clone()))
+                            .unwrap_or_else(|| {
+                                if looks_like_uuid(&id) {
+                                    "已配置模型".to_owned()
+                                } else {
+                                    id.clone()
+                                }
+                            });
+                        let raw_effs: Vec<String> = m
+                            .get("supportedReasoningEfforts")
+                            .or_else(|| m.get("reasoningEffortLevels"))
+                            .or_else(|| m.get("efforts"))
+                            .and_then(Value::as_array)
+                            .map(|ea| {
+                                ea.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
                             })
-                        } else if let Some(obj) = m.as_object() {
-                            let id = obj.get("id").and_then(Value::as_str)?.to_owned();
-                            let label = obj
-                                .get("label")
-                                .or_else(|| obj.get("name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(&id)
-                                .to_owned();
-                            let model_efforts: Vec<String> = obj
-                                .get("supportedReasoningEfforts")
-                                .or_else(|| obj.get("efforts"))
-                                .and_then(Value::as_array)
-                                .map(|ea| {
-                                    ea.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_owned)
-                                        .collect()
-                                })
-                                .filter(|v: &Vec<String>| !v.is_empty())
-                                .unwrap_or_else(|| probe_efforts.clone());
-                            Some(RuntimeModelOption {
-                                id,
-                                label,
-                                provider_label: obj
-                                    .get("providerLabel")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                default_effort: model_efforts.first().cloned(),
-                                supported_efforts: model_efforts,
-                            })
+                            .unwrap_or_default();
+                        let supported_efforts = if raw_effs.is_empty() {
+                            probe_efforts.clone()
                         } else {
-                            None
-                        }
+                            normalize_and_dedup_efforts(&raw_effs)
+                        };
+                        Some(RuntimeModelOption {
+                            model_slug: m
+                                .get("modelId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !looks_like_uuid(s))
+                                .map(str::to_owned)
+                                .or_else(|| (!looks_like_uuid(&id)).then(|| id.clone())),
+                            entry_id: m.get("entryId").and_then(Value::as_str).map(str::to_owned),
+                            id,
+                            label,
+                            provider_label: m
+                                .get("providerLabel")
+                                .or_else(|| m.get("providerName"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            default_effort: m
+                                .get("defaultReasoningEffort")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| supported_efforts.first().cloned()),
+                            supported_efforts,
+                            is_default: m
+                                .get("isDefault")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
                     })
                     .collect()
             })
             .unwrap_or_default();
+
+        let probe_models: Vec<RuntimeModelOption> = if !routing_models.is_empty() {
+            routing_models
+        } else {
+            caps.and_then(|c| c.get("models"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            if let Some(s) = m.as_str() {
+                                if let Some((mlabel, pname, is_def, meffs, mdef_eff)) =
+                                    provider_meta_by_id.get(s)
+                                {
+                                    return Some(RuntimeModelOption {
+                                        id: s.to_owned(),
+                                        entry_id: Some(s.to_owned()),
+                                        label: mlabel.clone(),
+                                        provider_label: (!pname.is_empty()).then(|| pname.clone()),
+                                        model_slug: Some(mlabel.clone()),
+                                        supported_efforts: meffs.clone(),
+                                        default_effort: mdef_eff
+                                            .clone()
+                                            .or_else(|| meffs.first().cloned()),
+                                        is_default: *is_def,
+                                    });
+                                }
+                                // Never expose raw unresolved UUID strings as model labels.
+                                if looks_like_uuid(s) {
+                                    return None;
+                                }
+                                Some(RuntimeModelOption {
+                                    id: s.to_owned(),
+                                    entry_id: None,
+                                    label: s.to_owned(),
+                                    provider_label: None,
+                                    model_slug: Some(s.to_owned()),
+                                    supported_efforts: probe_efforts.clone(),
+                                    default_effort: probe_efforts.first().cloned(),
+                                    is_default: false,
+                                })
+                            } else if let Some(obj) = m.as_object() {
+                                let id = obj.get("id").and_then(Value::as_str)?.to_owned();
+                                let label = obj
+                                    .get("label")
+                                    .or_else(|| obj.get("displayName"))
+                                    .or_else(|| obj.get("name"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty() && !looks_like_uuid(s))
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        provider_meta_by_id.get(&id).map(|meta| meta.0.clone())
+                                    })?;
+                                let model_efforts: Vec<String> = obj
+                                    .get("supportedReasoningEfforts")
+                                    .or_else(|| obj.get("efforts"))
+                                    .and_then(Value::as_array)
+                                    .map(|ea| {
+                                        ea.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect()
+                                    })
+                                    .filter(|v: &Vec<String>| !v.is_empty())
+                                    .map(|v| normalize_and_dedup_efforts(&v))
+                                    .unwrap_or_else(|| probe_efforts.clone());
+                                Some(RuntimeModelOption {
+                                    model_slug: obj
+                                        .get("modelId")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !looks_like_uuid(s))
+                                        .map(str::to_owned)
+                                        .or_else(|| (!looks_like_uuid(&id)).then(|| id.clone())),
+                                    entry_id: obj
+                                        .get("entryId")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    id,
+                                    label,
+                                    provider_label: obj
+                                        .get("providerLabel")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    default_effort: model_efforts.first().cloned(),
+                                    supported_efforts: model_efforts,
+                                    is_default: obj
+                                        .get("isDefault")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         if let Some(target) = engines.iter_mut().find(|e| {
             instance_id.is_some_and(|iid| e.instance_id.as_deref() == Some(iid) || e.id == iid)
@@ -429,7 +1037,71 @@ pub fn decode_runtime_catalog(
             if !probe_efforts.is_empty() {
                 target.supported_efforts = probe_efforts;
             }
+        } else if !kind.is_empty() {
+            let acp_product_id = probe
+                .get("acpProductId")
+                .or_else(|| probe.get("manifestId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let clean_inst = instance_id
+                .filter(|s| !s.is_empty() && !s.contains(':'))
+                .map(str::to_owned);
+            engines.push(RuntimeEngineOption {
+                id: instance_id.unwrap_or(kind).to_owned(),
+                kind: kind.to_owned(),
+                display_name: crate::ui::icons::runtime_brand_label(
+                    acp_product_id.as_deref().unwrap_or(kind),
+                ),
+                instance_id: clean_inst,
+                acp_product_id,
+                admitted: admitted || !probe_models.is_empty(),
+                models: probe_models,
+                supported_efforts: probe_efforts,
+            });
         }
+    }
+
+    // Ensure Peer Core engine exists and carries the human-readable `classic.llm.catalog` models
+    // (guaranteeing ZERO UUIDs displayed even if `runtime.probe({ kind: "peer" })` returned raw entryIds).
+    if !peer_models_from_catalog.is_empty() {
+        let default_peer_efforts = peer_models_from_catalog
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| peer_models_from_catalog.first())
+            .map(|m| m.supported_efforts.clone())
+            .unwrap_or_default();
+        if let Some(peer_eng) = engines
+            .iter_mut()
+            .find(|e| e.kind.eq_ignore_ascii_case("peer"))
+        {
+            peer_eng.models = peer_models_from_catalog;
+            peer_eng.admitted = true;
+            peer_eng.supported_efforts = default_peer_efforts;
+        } else {
+            engines.insert(
+                0,
+                RuntimeEngineOption {
+                    id: "peer".to_owned(),
+                    kind: "peer".to_owned(),
+                    display_name: "Peer Core".to_owned(),
+                    instance_id: None,
+                    acp_product_id: None,
+                    admitted: true,
+                    models: peer_models_from_catalog,
+                    supported_efforts: default_peer_efforts,
+                },
+            );
+        }
+    }
+
+    // Keep Peer Core pinned first so the default engine always leads cleanly.
+    if let Some(pos) = engines
+        .iter()
+        .position(|e| e.kind.eq_ignore_ascii_case("peer"))
+        && pos > 0
+    {
+        let peer_eng = engines.remove(pos);
+        engines.insert(0, peer_eng);
     }
 
     RuntimeCatalogState {

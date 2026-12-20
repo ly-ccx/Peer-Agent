@@ -80,6 +80,10 @@ pub struct SettingsCenterCallbacks {
     pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
+    pub on_add_provider_model: Rc<dyn Fn(String, String, Option<String>)>,
+    pub on_remove_provider_model: Rc<dyn Fn(String, String)>,
+    pub on_set_default_provider_model: Rc<dyn Fn(String, String)>,
+    pub on_fetch_provider_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
@@ -378,6 +382,16 @@ pub fn settings_center_view(
                                     on_save_provider: Rc::clone(&cbs_content.on_save_provider),
                                     on_remove_provider: Rc::clone(&cbs_content.on_remove_provider),
                                     on_test_provider: Rc::clone(&cbs_content.on_test_provider),
+                                    on_add_model: Rc::clone(&cbs_content.on_add_provider_model),
+                                    on_remove_model: Rc::clone(
+                                        &cbs_content.on_remove_provider_model,
+                                    ),
+                                    on_set_default_model: Rc::clone(
+                                        &cbs_content.on_set_default_provider_model,
+                                    ),
+                                    on_fetch_models: Rc::clone(
+                                        &cbs_content.on_fetch_provider_models,
+                                    ),
                                     on_start_oauth: Rc::clone(&cbs_content.on_start_oauth),
                                     on_submit_oauth_code: Rc::clone(
                                         &cbs_content.on_submit_oauth_code,

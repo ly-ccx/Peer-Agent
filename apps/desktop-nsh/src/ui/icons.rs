@@ -1278,6 +1278,351 @@ pub fn executor_brand_icon(
         .child(svg(src).w(px(size_pt)).h(px(size_pt)).text_color(color))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Official LLM Model Provider Brand SVGs (1:1 with v0.1.0 LlmBrandIcon + llmBrand)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Official vendored DeepSeek SVG mark (`assets/llm-providers/deepseek.svg`).
+pub const DEEPSEEK_BRAND_SVG: &str = include_str!("../../assets/llm-providers/deepseek.svg");
+
+/// Official vendored MiniMax SVG mark (`assets/llm-providers/minimax.svg`).
+pub const MINIMAX_BRAND_SVG: &str = include_str!("../../assets/llm-providers/minimax.svg");
+
+/// Clean vector mark for OpenRouter (multi-route branching glyph).
+pub const OPENROUTER_BRAND_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6.5" r="2.2"/><circle cx="19" cy="17.5" r="2.2"/><path d="M7.2 11.2 16.8 7.3M7.2 12.8l9.6 3.9"/></svg>"#;
+
+/// Clean vector mark for Volcengine / Ark (layered peak).
+pub const VOLCENGINE_BRAND_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 19 10.5 6.5 14 13l2.2-3.5L20.5 19Z"/><path d="M8.8 12.5h4.2"/></svg>"#;
+
+/// Clean vector mark for Meta / Llama (infinity loop).
+pub const META_BRAND_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 16.5c-2.3 0-3.8-1.9-3.8-4.5s1.5-4.5 3.8-4.5c2.2 0 3.7 2.2 5.2 4.5 1.5 2.3 3 4.5 5.2 4.5 2.3 0 3.8-1.9 3.8-4.5s-1.5-4.5-3.8-4.5c-2.2 0-3.7 2.2-5.2 4.5-1.5 2.3-3 4.5-5.2 4.5Z"/></svg>"#;
+
+/// Clean vector mark for Xiaomi MiMo (rounded M emblem).
+pub const XIAOMI_BRAND_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="4"/><path d="M7.5 15.5V9.5h4.2c1.2 0 1.8.6 1.8 1.8v4.2M10.5 15.5v-3.5M16.5 15.5v-6"/></svg>"#;
+
+/// Fallback signal glyph for custom OpenAI/Anthropic compatible providers (`LlmBrandIcon.tsx`).
+pub const CUSTOM_PROVIDER_SIGNAL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h4l2.2-4 3.6 8L16 12h4"/><circle cx="4" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="20" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>"#;
+
+/// Canonical LLM provider brand identifiers (`v0.1.0:llmBrand.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LlmBrandId {
+    OpenAi,
+    Anthropic,
+    Google,
+    Xai,
+    DeepSeek,
+    Zhipu,
+    Kimi,
+    Moonshot,
+    MiniMax,
+    Volcengine,
+    Xiaomi,
+    Bailian,
+    OpenCode,
+    OpenRouter,
+    Qwen,
+    Meta,
+    Mistral,
+    Unknown,
+}
+
+fn contains_token_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn match_llm_brand(value: &str) -> Option<LlmBrandId> {
+    if value.is_empty() {
+        return None;
+    }
+    // Specific vendor / gateway brands MUST match before generic wire-protocol words
+    // (`anthropic`, `openai`) so endpoints like `https://api.deepseek.com/anthropic`
+    // or `https://opencode.ai/zen/go/v1` never get misclassified as Anthropic or OpenAI!
+    if value.contains("opencode") || contains_token_word(value, "zen") {
+        return Some(LlmBrandId::OpenCode);
+    }
+    if value.contains("deepseek") {
+        return Some(LlmBrandId::DeepSeek);
+    }
+    if value.contains("zhipu")
+        || value.contains("bigmodel")
+        || value.contains("智谱")
+        || value.contains("glm-coding-plan")
+        || contains_token_word(value, "glm")
+        || value.contains("z.ai")
+    {
+        return Some(LlmBrandId::Zhipu);
+    }
+    if value.contains("kimi-coding-plan") || contains_token_word(value, "kimi") {
+        return Some(LlmBrandId::Kimi);
+    }
+    if value.contains("moonshot") || value.contains("月之暗面") {
+        return Some(LlmBrandId::Moonshot);
+    }
+    if value.contains("minimax") || value.contains("minimaxi") {
+        return Some(LlmBrandId::MiniMax);
+    }
+    if value.contains("volcengine")
+        || value.contains("volces")
+        || contains_token_word(value, "ark")
+        || value.contains("火山")
+        || value.contains("方舟")
+        || value.contains("doubao")
+        || value.contains("豆包")
+    {
+        return Some(LlmBrandId::Volcengine);
+    }
+    if value.contains("xiaomi")
+        || value.contains("xiaomimimo")
+        || contains_token_word(value, "mimo")
+        || value.contains("小米")
+    {
+        return Some(LlmBrandId::Xiaomi);
+    }
+    if value.contains("bailian") || value.contains("dashscope") || value.contains("百炼") {
+        return Some(LlmBrandId::Bailian);
+    }
+    if value.contains("qwen") || value.contains("tongyi") {
+        return Some(LlmBrandId::Qwen);
+    }
+    if contains_token_word(value, "google")
+        || contains_token_word(value, "gemini")
+        || contains_token_word(value, "gemma")
+        || contains_token_word(value, "vertex")
+    {
+        return Some(LlmBrandId::Google);
+    }
+    if contains_token_word(value, "xai") || contains_token_word(value, "grok") {
+        return Some(LlmBrandId::Xai);
+    }
+    if contains_token_word(value, "meta") || value.contains("llama") {
+        return Some(LlmBrandId::Meta);
+    }
+    if value.contains("mistral") || value.contains("mixtral") || value.contains("codestral") {
+        return Some(LlmBrandId::Mistral);
+    }
+    if value.contains("openrouter") {
+        return Some(LlmBrandId::OpenRouter);
+    }
+    if contains_token_word(value, "anthropic") || contains_token_word(value, "claude") {
+        return Some(LlmBrandId::Anthropic);
+    }
+    if contains_token_word(value, "openai")
+        || contains_token_word(value, "chatgpt")
+        || contains_token_word(value, "codex")
+        || contains_token_word(value, "gpt")
+        || value.contains("gpt-")
+        || contains_token_word(value, "o1")
+        || contains_token_word(value, "o3")
+        || contains_token_word(value, "o4")
+    {
+        return Some(LlmBrandId::OpenAi);
+    }
+    None
+}
+
+/// Resolves one visual brand for a provider channel or model row without remote assets.
+pub fn resolve_llm_brand(
+    channel_id: Option<&str>,
+    provider_name: Option<&str>,
+    service_template_id: Option<&str>,
+    base_url: Option<&str>,
+    model_id: Option<&str>,
+) -> LlmBrandId {
+    // Check fields in strict specificity order so an Anthropic-compatible or OpenAI-compatible
+    // base URL path (e.g. `https://api.deepseek.com/anthropic`) never overrides the channel's own brand.
+    for candidate in [
+        model_id,
+        service_template_id,
+        channel_id,
+        provider_name,
+        base_url,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lowered = candidate.trim().to_ascii_lowercase();
+        if lowered.is_empty() {
+            continue;
+        }
+        if contains_token_word(&lowered, "compatible") || lowered.contains("兼容") {
+            if let Some(hit) = match_llm_brand(&lowered)
+                && hit != LlmBrandId::OpenAi
+                && hit != LlmBrandId::Anthropic
+            {
+                return hit;
+            }
+            continue;
+        }
+        if let Some(hit) = match_llm_brand(&lowered) {
+            return hit;
+        }
+    }
+    LlmBrandId::Unknown
+}
+
+/// Human-readable brand label (`v0.1.0:llmBrand.ts`).
+pub const fn llm_brand_label(brand: LlmBrandId) -> &'static str {
+    match brand {
+        LlmBrandId::OpenAi => "OpenAI",
+        LlmBrandId::Anthropic => "Anthropic",
+        LlmBrandId::Google => "Google Gemini",
+        LlmBrandId::Xai => "xAI",
+        LlmBrandId::DeepSeek => "DeepSeek",
+        LlmBrandId::Zhipu => "智谱 GLM",
+        LlmBrandId::Kimi => "Kimi",
+        LlmBrandId::Moonshot => "Moonshot",
+        LlmBrandId::MiniMax => "MiniMax",
+        LlmBrandId::Volcengine => "Volcengine",
+        LlmBrandId::Xiaomi => "Xiaomi MiMo",
+        LlmBrandId::Bailian => "Aliyun Bailian",
+        LlmBrandId::OpenCode => "OpenCode",
+        LlmBrandId::OpenRouter => "OpenRouter",
+        LlmBrandId::Qwen => "Qwen",
+        LlmBrandId::Meta => "Meta",
+        LlmBrandId::Mistral => "Mistral AI",
+        LlmBrandId::Unknown => "自定义提供商",
+    }
+}
+
+/// Official Paper/Obsidian brand tint for an LLM provider SVG mark.
+pub fn llm_brand_ink_hex(brand: LlmBrandId, dark: bool) -> &'static str {
+    match (brand, dark) {
+        (LlmBrandId::DeepSeek, false) => "#4D6BFE",
+        (LlmBrandId::DeepSeek, true) => "#7A94FF",
+        (LlmBrandId::Anthropic, false) => "#D97757",
+        (LlmBrandId::Anthropic, true) => "#E68A6B",
+        (LlmBrandId::Google, false) => "#3B71E8",
+        (LlmBrandId::Google, true) => "#7CA7FF",
+        (LlmBrandId::Zhipu, false) => "#2A5CE6",
+        (LlmBrandId::Zhipu, true) => "#759BFF",
+        (LlmBrandId::MiniMax, false) => "#E13B5F",
+        (LlmBrandId::MiniMax, true) => "#F46D8A",
+        (LlmBrandId::Qwen | LlmBrandId::Bailian, false) => "#5C47E5",
+        (LlmBrandId::Qwen | LlmBrandId::Bailian, true) => "#9A8CFF",
+        (LlmBrandId::Mistral, false) => "#E06D1F",
+        (LlmBrandId::Mistral, true) => "#F59852",
+        (LlmBrandId::OpenRouter, false) => "#5E4AD4",
+        (LlmBrandId::OpenRouter, true) => "#9B8BFF",
+        (LlmBrandId::Volcengine, false) => "#2E6BE6",
+        (LlmBrandId::Volcengine, true) => "#7AA8FF",
+        (LlmBrandId::Xiaomi, false) => "#E66417",
+        (LlmBrandId::Xiaomi, true) => "#F5914F",
+        (LlmBrandId::Meta, false) => "#1D6CE0",
+        (LlmBrandId::Meta, true) => "#6CA8FF",
+        (_, false) => "#18191B",
+        (_, true) => "#ECEEF2",
+    }
+}
+
+fn llm_brand_ink_color(brand: LlmBrandId, dark: bool) -> Hsla {
+    let hex = match (brand, dark) {
+        (LlmBrandId::DeepSeek, false) => 0x4D6BFE,
+        (LlmBrandId::DeepSeek, true) => 0x7A94FF,
+        (LlmBrandId::Anthropic, false) => 0xD97757,
+        (LlmBrandId::Anthropic, true) => 0xE68A6B,
+        (LlmBrandId::Google, false) => 0x3B71E8,
+        (LlmBrandId::Google, true) => 0x7CA7FF,
+        (LlmBrandId::Zhipu, false) => 0x2A5CE6,
+        (LlmBrandId::Zhipu, true) => 0x759BFF,
+        (LlmBrandId::MiniMax, false) => 0xE13B5F,
+        (LlmBrandId::MiniMax, true) => 0xF46D8A,
+        (LlmBrandId::Qwen | LlmBrandId::Bailian, false) => 0x5C47E5,
+        (LlmBrandId::Qwen | LlmBrandId::Bailian, true) => 0x9A8CFF,
+        (LlmBrandId::Mistral, false) => 0xE06D1F,
+        (LlmBrandId::Mistral, true) => 0xF59852,
+        (LlmBrandId::OpenRouter, false) => 0x5E4AD4,
+        (LlmBrandId::OpenRouter, true) => 0x9B8BFF,
+        (LlmBrandId::Volcengine, false) => 0x2E6BE6,
+        (LlmBrandId::Volcengine, true) => 0x7AA8FF,
+        (LlmBrandId::Xiaomi, false) => 0xE66417,
+        (LlmBrandId::Xiaomi, true) => 0xF5914F,
+        (LlmBrandId::Meta, false) => 0x1D6CE0,
+        (LlmBrandId::Meta, true) => 0x6CA8FF,
+        (_, false) => 0x18191B,
+        (_, true) => 0xECEEF2,
+    };
+    nsh_core::color::rgb(hex).into()
+}
+
+/// Returns the vendored official SVG markup for an LLM provider brand.
+pub fn llm_brand_svg(brand: LlmBrandId) -> &'static str {
+    match brand {
+        LlmBrandId::OpenAi => runtime_brand_svg("codex-acp").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG),
+        LlmBrandId::Anthropic => {
+            runtime_brand_svg("claude-acp").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG)
+        }
+        LlmBrandId::Google => runtime_brand_svg("gemini").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG),
+        LlmBrandId::Xai => runtime_brand_svg("grok-build").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG),
+        LlmBrandId::DeepSeek => DEEPSEEK_BRAND_SVG,
+        LlmBrandId::Zhipu => {
+            runtime_brand_svg("glm-acp-agent").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG)
+        }
+        LlmBrandId::Kimi | LlmBrandId::Moonshot => {
+            runtime_brand_svg("kimi").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG)
+        }
+        LlmBrandId::MiniMax => MINIMAX_BRAND_SVG,
+        LlmBrandId::OpenCode => runtime_brand_svg("opencode").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG),
+        LlmBrandId::Qwen | LlmBrandId::Bailian => {
+            runtime_brand_svg("qwen-code").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG)
+        }
+        LlmBrandId::Mistral => {
+            runtime_brand_svg("mistral-vibe").unwrap_or(CUSTOM_PROVIDER_SIGNAL_SVG)
+        }
+        LlmBrandId::OpenRouter => OPENROUTER_BRAND_SVG,
+        LlmBrandId::Volcengine => VOLCENGINE_BRAND_SVG,
+        LlmBrandId::Meta => META_BRAND_SVG,
+        LlmBrandId::Xiaomi => XIAOMI_BRAND_SVG,
+        LlmBrandId::Unknown => CUSTOM_PROVIDER_SIGNAL_SVG,
+    }
+}
+
+/// Renders an official vector brand icon for a Model Provider channel or model row.
+pub fn llm_provider_brand_icon(
+    channel_id: Option<&str>,
+    provider_name: Option<&str>,
+    service_template_id: Option<&str>,
+    base_url: Option<&str>,
+    model_id: Option<&str>,
+    size_pt: f32,
+    dark: bool,
+) -> View {
+    let brand = resolve_llm_brand(
+        channel_id,
+        provider_name,
+        service_template_id,
+        base_url,
+        model_id,
+    );
+    let raw_svg = llm_brand_svg(brand);
+    let ink_hex = llm_brand_ink_hex(brand, dark);
+    let colored = if brand == LlmBrandId::DeepSeek && dark {
+        raw_svg.replace("#4D6BFE", ink_hex)
+    } else {
+        raw_svg.replace("currentColor", ink_hex)
+    };
+    let src = ImageSrc::svg_markup(&colored);
+    let color = llm_brand_ink_color(brand, dark);
+    view()
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(svg(src).w(px(size_pt)).h(px(size_pt)).text_color(color))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1404,5 +1749,91 @@ mod tests {
         assert_eq!(resolve_runtime_brand_id(Some("opencode")), Some("opencode"));
         assert_eq!(resolve_runtime_brand_id(Some("gemini-cli")), Some("gemini"));
         assert_eq!(resolve_runtime_brand_id(Some("cursor")), Some("cursor"));
+    }
+
+    #[test]
+    fn llm_brand_resolution_and_svgs_cover_all_major_providers() {
+        assert_eq!(
+            resolve_llm_brand(
+                Some("deepseek"),
+                Some("DeepSeek"),
+                Some("deepseek-api"),
+                Some("https://api.deepseek.com/anthropic"),
+                None
+            ),
+            LlmBrandId::DeepSeek
+        );
+        assert_eq!(
+            resolve_llm_brand(
+                Some("glm-coding-plan"),
+                Some("GLM Coding Plan (国区)"),
+                None,
+                Some("https://open.bigmodel.cn/api/coding/paas/v4"),
+                None
+            ),
+            LlmBrandId::Zhipu
+        );
+        assert_eq!(
+            resolve_llm_brand(
+                Some("opencode-go-openai"),
+                Some("OpenCode Go"),
+                Some("opencode-go"),
+                None,
+                None
+            ),
+            LlmBrandId::OpenCode
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("google"), Some("Google Gemini"), None, None, None),
+            LlmBrandId::Google
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("openai"), Some("OpenAI"), None, None, None),
+            LlmBrandId::OpenAi
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("anthropic"), Some("Anthropic"), None, None, None),
+            LlmBrandId::Anthropic
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("minimax"), Some("MiniMax"), None, None, None),
+            LlmBrandId::MiniMax
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("kimi"), Some("Kimi Coding Plan"), None, None, None),
+            LlmBrandId::Kimi
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("xai"), Some("xAI Grok"), None, None, None),
+            LlmBrandId::Xai
+        );
+        assert_eq!(
+            resolve_llm_brand(Some("openrouter"), Some("OpenRouter"), None, None, None),
+            LlmBrandId::OpenRouter
+        );
+        for brand in [
+            LlmBrandId::OpenAi,
+            LlmBrandId::Anthropic,
+            LlmBrandId::Google,
+            LlmBrandId::Xai,
+            LlmBrandId::DeepSeek,
+            LlmBrandId::Zhipu,
+            LlmBrandId::Kimi,
+            LlmBrandId::Moonshot,
+            LlmBrandId::MiniMax,
+            LlmBrandId::Volcengine,
+            LlmBrandId::Xiaomi,
+            LlmBrandId::Bailian,
+            LlmBrandId::OpenCode,
+            LlmBrandId::OpenRouter,
+            LlmBrandId::Qwen,
+            LlmBrandId::Meta,
+            LlmBrandId::Mistral,
+            LlmBrandId::Unknown,
+        ] {
+            let markup = llm_brand_svg(brand);
+            assert!(markup.contains("<svg"), "{brand:?} missing <svg");
+            assert!(markup.contains("viewBox="), "{brand:?} missing viewBox");
+        }
     }
 }

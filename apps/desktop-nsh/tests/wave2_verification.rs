@@ -813,10 +813,13 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     supported_efforts: vec!["low".to_owned(), "high".to_owned()],
                     models: vec![RuntimeModelOption {
                         id: "dyn-core-v9".to_owned(),
+                        entry_id: None,
                         label: "Dynamic Core v9".to_owned(),
                         provider_label: Some("Peer Core".to_owned()),
+                        model_slug: Some("dyn-core-v9".to_owned()),
                         supported_efforts: vec!["low".to_owned(), "high".to_owned()],
                         default_effort: Some("low".to_owned()),
+                        is_default: true,
                     }],
                 },
                 RuntimeEngineOption {
@@ -829,10 +832,13 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     supported_efforts: vec!["medium".to_owned(), "max".to_owned()],
                     models: vec![RuntimeModelOption {
                         id: "dyn-codex-ultra".to_owned(),
+                        entry_id: None,
                         label: "Dynamic Codex Ultra".to_owned(),
                         provider_label: Some("Codex".to_owned()),
+                        model_slug: Some("dyn-codex-ultra".to_owned()),
                         supported_efforts: vec!["medium".to_owned(), "max".to_owned()],
                         default_effort: Some("medium".to_owned()),
+                        is_default: true,
                     }],
                 },
             ],

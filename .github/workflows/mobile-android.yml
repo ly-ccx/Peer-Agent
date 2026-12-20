@@ -97,7 +97,7 @@ jobs:
       - name: Package and verify the Android AAR
         working-directory: apps/mobile-android
         run: |
-          ./gradlew :ffi:assembleRelease
+          ./gradlew -PpeerSkipRoborazzi=true --stacktrace :ffi:assembleRelease
           mkdir -p app/libs
           cp ffi/build/outputs/aar/ffi-release.aar app/libs/peer-mobile-ffi.aar
           for abi in arm64-v8a x86_64; do
@@ -144,7 +144,7 @@ jobs:
       - name: Build and verify the Debug APK
         working-directory: apps/mobile-android
         run: |
-          ./gradlew :app:assembleDebug
+          ./gradlew -PpeerSkipRoborazzi=true --stacktrace :app:assembleDebug
           apk=app/build/outputs/apk/debug/app-debug.apk
           for abi in arm64-v8a x86_64; do
             unzip -t "$apk" "lib/$abi/libpeer_mobile_ffi.so"

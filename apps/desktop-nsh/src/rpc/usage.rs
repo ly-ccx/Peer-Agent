@@ -181,7 +181,16 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-/// Decodes `usage.snapshot` / `classic.usage.stats` / `classic.usage.daily` payloads defensively.
+/// Reads a JSON number that may be encoded as either an integer (`u64`) or floating-point
+/// (`f64`, e.g. SQLite/JS numeric totals emitted by `classic.usage.stats` / `classic.usage.daily`).
+fn json_as_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_i64().map(|n| n.max(0) as u64))
+        .or_else(|| val.as_f64().map(|f| f.round().max(0.0) as u64))
+}
+
+/// Decodes `usage.snapshot` / `classic.usage.stats` / `classic.usage.daily` payloads defensively,
+/// aligned 1:1 with `crates/peer-runtime/src/usage_snapshot.rs` and `crates/peer-store/src/usage_queries.rs`.
 pub fn merge_usage_snapshot(
     target: &mut UnifiedUsageState,
     snapshot_val: Option<&Value>,
@@ -189,119 +198,227 @@ pub fn merge_usage_snapshot(
     daily_val: Option<&Value>,
 ) {
     if let Some(st) = stats_val {
-        if let Some(t) = st
+        let totals = st.get("totals").filter(|v| v.is_object()).unwrap_or(st);
+        if let Some(t) = totals
             .get("totalTokens")
-            .or_else(|| st.get("tokens"))
-            .and_then(Value::as_u64)
+            .or_else(|| totals.get("tokens"))
+            .and_then(json_as_u64)
         {
             target.total_tokens = t;
         }
-        if let Some(calls) = st
-            .get("totalCalls")
-            .or_else(|| st.get("calls"))
-            .and_then(Value::as_u64)
+        if let Some(calls) = totals
+            .get("requestCount")
+            .or_else(|| totals.get("totalCalls"))
+            .or_else(|| totals.get("calls"))
+            .or_else(|| totals.get("conversationCount"))
+            .and_then(json_as_u64)
         {
             target.total_calls = calls as u32;
         }
-        if let Some(cost) = st.get("estimatedCostUsd").and_then(Value::as_f64) {
+        if let Some(cost) = totals.get("estimatedCostUsd").and_then(Value::as_f64) {
             target.total_cost_usd_cents = (cost * 100.0).round().max(0.0) as u64;
         }
-    }
-    if let Some(snap) = snapshot_val
-        && let Some(l2) = snap.get("l2").or_else(|| snap.get("quota"))
-        && let Some(arr) = l2.get("channels").and_then(Value::as_array)
-        && !arr.is_empty()
-    {
-        let mut parsed = Vec::new();
-        for ch in arr {
-            let id = ch
-                .get("id")
-                .or_else(|| ch.get("channelId"))
-                .and_then(Value::as_str)
-                .unwrap_or("channel")
-                .to_owned();
-            let name = ch
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&id)
-                .to_owned();
-            let mut windows = Vec::new();
-            if let Some(w_arr) = ch.get("windows").and_then(Value::as_array) {
-                for w in w_arr {
-                    let rem = w
-                        .get("remainingPct")
-                        .or_else(|| w.get("remainingPercent"))
-                        .and_then(Value::as_u64)
-                        .map(|n| n.min(100) as u8);
-                    windows.push(QuotaWindowItem {
-                        id: w
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("window")
-                            .to_owned(),
-                        label: w
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .unwrap_or("窗口")
-                            .to_owned(),
-                        window_kind: w
-                            .get("window")
-                            .and_then(Value::as_str)
-                            .unwrap_or("rolling")
-                            .to_owned(),
-                        remaining_pct: rem,
-                        reset_countdown: w
-                            .get("resetCountdown")
-                            .or_else(|| w.get("resetAt"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        reset_at_iso: w.get("resetAt").and_then(Value::as_str).map(str::to_owned),
-                        detail_note: None,
-                        health: QuotaHealth::from_remaining_pct(rem),
-                        is_bottleneck: false,
-                    });
+        let input_tokens = totals.get("inputTokens").and_then(json_as_u64).unwrap_or(0);
+        let cache_read = totals
+            .get("cacheReadTokens")
+            .and_then(json_as_u64)
+            .unwrap_or(0);
+        let denom = input_tokens.saturating_add(cache_read);
+        if let Some(pct) = cache_read.saturating_mul(100).checked_div(denom) {
+            target.cache_hit_rate_pct = pct.min(100) as u8;
+        }
+
+        // Decode real attribution rows from `byModel` (fallback `byProvider`).
+        let mut attr_rows = Vec::new();
+        if let Some(by_model) = st.get("byModel").and_then(Value::as_array) {
+            let total_denom = target.total_tokens.max(1);
+            for row in by_model {
+                let model_name = row
+                    .get("model")
+                    .or_else(|| row.get("label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if model_name.is_empty() {
+                    continue;
                 }
+                let provider_sub = row
+                    .get("provider")
+                    .or_else(|| row.get("channelId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let tokens = row
+                    .get("totalTokens")
+                    .or_else(|| row.get("tokens"))
+                    .and_then(json_as_u64)
+                    .unwrap_or(0);
+                let cost = row
+                    .get("estimatedCostUsd")
+                    .or_else(|| row.get("costUsd"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                attr_rows.push(UsageAttributionRow {
+                    label: model_name.to_owned(),
+                    sub_label: provider_sub,
+                    tokens,
+                    cost_usd_cents: (cost * 100.0).round().max(0.0) as u64,
+                    share_pct: ((tokens.saturating_mul(100)) / total_denom).min(100) as u8,
+                });
             }
-            let min_rem = windows.iter().filter_map(|w| w.remaining_pct).min();
-            if let Some(min_val) = min_rem {
-                for w in &mut windows {
-                    if w.remaining_pct == Some(min_val) {
-                        w.is_bottleneck = true;
-                        break;
+        }
+        if !attr_rows.is_empty() {
+            target.attribution = attr_rows;
+        }
+    }
+
+    if let Some(snap) = snapshot_val {
+        // Real `usage.snapshot` exposes top-level `quotaChannels` (fallback legacy `l2.channels`).
+        let quota_arr = snap
+            .get("quotaChannels")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                snap.get("l2")
+                    .or_else(|| snap.get("quota"))
+                    .and_then(|l2| l2.get("channels"))
+                    .and_then(Value::as_array)
+            });
+        if let Some(arr) = quota_arr
+            && !arr.is_empty()
+        {
+            let mut parsed = Vec::new();
+            for ch in arr {
+                let id = ch
+                    .get("id")
+                    .or_else(|| ch.get("channelId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("channel")
+                    .to_owned();
+                let name = ch
+                    .get("displayName")
+                    .or_else(|| ch.get("name"))
+                    .or_else(|| ch.get("channelName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_owned();
+                let mut windows = Vec::new();
+                if let Some(w_arr) = ch.get("windows").and_then(Value::as_array) {
+                    for w in w_arr {
+                        let rem = w
+                            .get("remainingPct")
+                            .or_else(|| w.get("remainingPercent"))
+                            .and_then(json_as_u64)
+                            .map(|n| n.min(100) as u8)
+                            .or_else(|| {
+                                w.get("usedPercent")
+                                    .and_then(json_as_u64)
+                                    .map(|u| 100u8.saturating_sub(u.min(100) as u8))
+                            });
+                        windows.push(QuotaWindowItem {
+                            id: w
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("window")
+                                .to_owned(),
+                            label: w
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or("窗口")
+                                .to_owned(),
+                            window_kind: w
+                                .get("kind")
+                                .or_else(|| w.get("window"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("rolling")
+                                .to_owned(),
+                            remaining_pct: rem,
+                            reset_countdown: w
+                                .get("resetCountdown")
+                                .or_else(|| w.get("resetsAt"))
+                                .or_else(|| w.get("resetAt"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            reset_at_iso: w
+                                .get("resetsAt")
+                                .or_else(|| w.get("resetAt"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            detail_note: w
+                                .get("detail")
+                                .or_else(|| w.get("note"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            health: QuotaHealth::from_remaining_pct(rem),
+                            is_bottleneck: false,
+                        });
                     }
                 }
+                let min_rem = windows
+                    .iter()
+                    .filter_map(|w| w.remaining_pct)
+                    .min()
+                    .or_else(|| {
+                        ch.get("effectiveAvailabilityPercent")
+                            .and_then(json_as_u64)
+                            .map(|n| n.min(100) as u8)
+                    });
+                if let Some(min_val) = min_rem {
+                    for w in &mut windows {
+                        if w.remaining_pct == Some(min_val) {
+                            w.is_bottleneck = true;
+                            break;
+                        }
+                    }
+                }
+                let health = QuotaHealth::from_remaining_pct(min_rem);
+                parsed.push(QuotaChannelCard {
+                    id: id.clone(),
+                    name,
+                    channel_id: ch
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_owned(),
+                    runtime_kind: ch
+                        .get("runtime")
+                        .or_else(|| ch.get("runtimeKind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("peer")
+                        .to_owned(),
+                    plan_tier: ch
+                        .get("planTier")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    freshness: ch
+                        .get("freshness")
+                        .and_then(Value::as_str)
+                        .unwrap_or("fresh")
+                        .to_owned(),
+                    effective_availability_pct: min_rem,
+                    balance_display: ch
+                        .get("balanceDisplay")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    currency: ch
+                        .get("currency")
+                        .and_then(Value::as_str)
+                        .unwrap_or("USD")
+                        .to_owned(),
+                    health,
+                    summary_line: ch
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    windows,
+                });
             }
-            let health = QuotaHealth::from_remaining_pct(min_rem);
-            parsed.push(QuotaChannelCard {
-                id: id.clone(),
-                name,
-                channel_id: id,
-                runtime_kind: ch
-                    .get("runtime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("peer")
-                    .to_owned(),
-                plan_tier: ch
-                    .get("planTier")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                freshness: ch
-                    .get("freshness")
-                    .and_then(Value::as_str)
-                    .unwrap_or("fresh")
-                    .to_owned(),
-                effective_availability_pct: min_rem,
-                balance_display: None,
-                currency: "USD".to_owned(),
-                health,
-                summary_line: String::new(),
-                windows,
-            });
+            sort_quota_channels(&mut parsed);
+            target.channels = parsed;
         }
-        sort_quota_channels(&mut parsed);
-        target.channels = parsed;
     }
+
     if let Some(daily) = daily_val
         && let Some(arr) = daily
             .get("days")
@@ -309,7 +426,7 @@ pub fn merge_usage_snapshot(
             .and_then(Value::as_array)
         && !arr.is_empty()
     {
-        target.daily_points = arr
+        let points: Vec<DailyActivityPoint> = arr
             .iter()
             .filter_map(|d| {
                 let date = d.get("date").and_then(Value::as_str)?.to_owned();
@@ -317,21 +434,27 @@ pub fn merge_usage_snapshot(
                 let tokens = d
                     .get("totalTokens")
                     .or_else(|| d.get("tokens"))
-                    .and_then(Value::as_u64)
+                    .and_then(json_as_u64)
                     .unwrap_or(0);
-                let cost = d.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0);
+                let cost = d
+                    .get("estimatedCostUsd")
+                    .or_else(|| d.get("costUsd"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let calls = d
+                    .get("requestCount")
+                    .or_else(|| d.get("calls"))
+                    .and_then(json_as_u64)
+                    .unwrap_or(0) as u32;
                 Some(DailyActivityPoint {
                     date,
                     short_label,
                     total_tokens: tokens,
-                    input_tokens: d.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
-                    output_tokens: d.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
-                    cache_read_tokens: d
-                        .get("cacheReadTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
+                    input_tokens: d.get("inputTokens").and_then(json_as_u64).unwrap_or(0),
+                    output_tokens: d.get("outputTokens").and_then(json_as_u64).unwrap_or(0),
+                    cache_read_tokens: d.get("cacheReadTokens").and_then(json_as_u64).unwrap_or(0),
                     cost_usd_cents: (cost * 100.0).round().max(0.0) as u64,
-                    calls: d.get("calls").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    calls,
                     runtime_kind: d
                         .get("runtime")
                         .and_then(Value::as_str)
@@ -340,5 +463,27 @@ pub fn merge_usage_snapshot(
                 })
             })
             .collect();
+
+        // Derive heatmap cells from daily points if not already populated.
+        let max_calls = points.iter().map(|p| p.calls).max().unwrap_or(1).max(1);
+        target.heatmap = points
+            .iter()
+            .map(|p| {
+                let level = if p.calls == 0 {
+                    0
+                } else {
+                    (((p.calls as u64) * 4).div_ceil(max_calls as u64)).min(4) as u8
+                };
+                UsageHeatmapCell {
+                    date: p.date.clone(),
+                    level,
+                    calls: p.calls,
+                }
+            })
+            .collect();
+        if target.total_calls == 0 {
+            target.total_calls = points.iter().map(|p| p.calls).sum();
+        }
+        target.daily_points = points;
     }
 }

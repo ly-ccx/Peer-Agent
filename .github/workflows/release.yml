@@ -410,17 +410,20 @@ jobs:
             echo "Android release keystore secrets are unset; building the installable debug APK."
             variant=debug
           fi
-          ./gradlew :ffi:assembleRelease
+          # Release APK packaging does not execute JVM Roborazzi snapshot tests;
+          # skipping the test-only Roborazzi Gradle plugin keeps release builds
+          # deterministic on clean tag runners without cold plugin resolution flakes.
+          ./gradlew -PpeerSkipRoborazzi=true --stacktrace :ffi:assembleRelease
           mkdir -p app/libs
           cp ffi/build/outputs/aar/ffi-release.aar app/libs/peer-mobile-ffi.aar
           for abi in arm64-v8a x86_64; do
             unzip -t app/libs/peer-mobile-ffi.aar "jni/$abi/libpeer_mobile_ffi.so"
           done
           if [[ "$variant" == release ]]; then
-            ./gradlew :app:assembleRelease
+            ./gradlew -PpeerSkipRoborazzi=true --stacktrace :app:assembleRelease
             apk=app/build/outputs/apk/release/app-release.apk
           else
-            ./gradlew :app:assembleDebug
+            ./gradlew -PpeerSkipRoborazzi=true --stacktrace :app:assembleDebug
             apk=app/build/outputs/apk/debug/app-debug.apk
           fi
           test -s "$apk"

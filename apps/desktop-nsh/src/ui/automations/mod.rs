@@ -270,6 +270,7 @@ pub fn automation_center_overlay(
                                     .unwrap_or_else(|| "Peer".to_owned()),
                                 prompt: prompt_sig.get_untracked(),
                                 paused: false,
+                                revision: 0,
                                 last_run_status: Some("scheduled".to_owned()),
                                 next_run_label: Some("待首次触发".to_owned()),
                             });

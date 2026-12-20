@@ -1,0 +1,5 @@
+apply plugin: 'io.github.takahirom.roborazzi'
+
+roborazzi {
+    outputDir.set(file('build/roborazzi'))
+}

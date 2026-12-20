@@ -68,7 +68,8 @@ pub struct SettingsAppearance {
     pub mode: SettingsAppearanceMode,
 }
 
-/// Strongly typed subset of `settings.get` needed by startup and theme/locale sync.
+/// Strongly typed subset of `settings.get` needed by startup and theme/locale sync,
+/// plus raw snapshot fields for full Settings Center hydration.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
@@ -78,6 +79,8 @@ pub struct SettingsSnapshot {
     pub local_access_level: Option<String>,
     #[serde(default)]
     pub appearance: SettingsAppearance,
+    #[serde(default)]
+    pub raw_json: Option<serde_json::Value>,
 }
 
 impl SettingsSnapshot {
@@ -129,23 +132,86 @@ pub enum BotAvatarModel {
 pub struct RuntimeBinding {
     #[serde(default)]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_product_id: Option<String>,
+}
+
+impl RuntimeBinding {
+    /// Produces a protocol-valid [`RuntimeBinding`] accepted by `peer_protocol::RuntimeBinding::validate`:
+    /// strips synthetic `"local:*"` / invalid `instanceId` tokens (which contain `:`) and clears
+    /// `acpProductId` whenever `kind != "acp"`.
+    pub fn sanitized_for_rpc(&self) -> Self {
+        let kind = if self.kind.trim().is_empty() {
+            "peer".to_owned()
+        } else {
+            self.kind.trim().to_owned()
+        };
+        let valid_instance_id = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        let instance_id = self
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| valid_instance_id(id))
+            .map(str::to_owned);
+        let acp_product_id = if kind.eq_ignore_ascii_case("acp") {
+            self.acp_product_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let effort = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self {
+            kind,
+            instance_id,
+            model,
+            effort,
+            acp_product_id,
+        }
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
 }
 
 /// Bot profile fields returned inside `project.bot.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfileSummary {
-    #[serde(default, alias = "name")]
+    #[serde(default, alias = "name", deserialize_with = "deserialize_null_default")]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kind: BotKind,
     #[serde(default)]
     pub avatar: Option<BotAvatarModel>,
@@ -217,31 +283,31 @@ pub struct BotStateSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotListItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub workspace_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bot_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub logical_conversation_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub profile: BotProfileSummary,
     #[serde(default)]
     pub active_runtime_binding: Option<RuntimeBinding>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: BotStateSummary,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub preview: String,
     #[serde(default)]
     pub last_active_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active_sessions: Vec<BotListSession>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active_session_total: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub history_session_total: u32,
 }
 
