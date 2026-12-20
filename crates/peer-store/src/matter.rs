@@ -228,9 +228,9 @@ impl MatterStore {
             "matters.sqlite-shm",
             "matters.sqlite-journal",
         ] {
-            match fs::symlink_metadata(parent.join(suffix)) {
-                Ok(meta) if meta.file_type().is_file() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            match crate::platform::probe_sqlite_sidecar(&parent.join(suffix)) {
+                Ok(Some(meta)) if meta.file_type().is_file() => {}
+                Ok(None) => {}
                 _ => return Err(MatterStoreError::Unavailable),
             }
         }

@@ -1,14 +1,14 @@
 # Peer Agent terminal and CLI
 
-Install the 0.1 Project Bot preview from npm. Run `peer` in your project folder to open its Bot or bind the folder.
+Install the Peer Agent native CLI and TUI from npm. Run `peer` in your project folder to open its Bot or bind the folder, or run it from any folder to open global Peer.
 
 ```sh
-npm install -g @peer-agent/cli@rc
+npm install -g @peer-agent/cli
 peer --version
 peer
 ```
 
-The default tag, `npm install -g @peer-agent/cli`, installs the classic stable release. The npm installer requires Node.js 20 or later. The 0.1 release executable is native Rust. For a direct install, download a version-matched archive from GitHub Releases and put its directory on your PATH. Keep `peer-credential-helper` next to `peer`. [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)
+You can also run it directly via `npx @peer-agent/cli`. The npm installer requires Node.js 20 or later and downloads the native Rust executable for your platform from GitHub Releases. For a direct install, download a version-matched archive from GitHub Releases and put its directory on your PATH. Keep `peer-credential-helper` next to `peer`. [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)
 
 | Published CLI archive | Platform |
 | --- | --- |
@@ -21,14 +21,14 @@ The default tag, `npm install -g @peer-agent/cli`, installs the classic stable r
 - Select a Matter and press `Enter`. From its details, open a Run or post in the Matter’s own comment composer.
 - Press the number shown on a Needs You card with the comment composer out of focus.
 - `Ctrl+B` switches Bots. `Ctrl+T` requests execution takeover from the current host.
-- `/theme` selects Obsidian or Paper. `peer --classic` opens a regular task session.
+- `/theme` selects light, dark or system appearance.
 
 The terminal and Desktop share the local project and permission records under the same Peer data home. Run Matter commands from the bound directory or pass `--workspace <id>`. Replace `#12` below with the number of an existing Matter.
 
 ```sh
-peer bots matter list --json
-peer bots matter show '#12'
-peer bots matter comment '#12' --text "Keep the public API unchanged."
+peer matter list --json
+peer matter show '#12' --json
+peer matter comment '#12' --text "Keep the public API unchanged."
 ```
 
 See the [terminal and CLI guide](https://ly-ccx.github.io/Peer-Agent/docs.html#cli) for the Work Panel, decision keys and shared data.

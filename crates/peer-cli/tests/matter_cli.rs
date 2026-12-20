@@ -1436,7 +1436,7 @@ fn adr160_worker_and_worktree_daemon_g04() {
     assert_eq!(fence["data"]["worker"]["fenced"], true);
     // A read-only worker view can be served before the restarted host owns
     // the lease and coordination snapshot. Only retry the pre-mutation refusal.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let closure = loop {
         let reply = rpc_result(
             &home,

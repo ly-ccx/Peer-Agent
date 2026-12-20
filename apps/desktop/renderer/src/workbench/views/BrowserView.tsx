@@ -194,7 +194,7 @@ export function BrowserView({
       shotOk: isZh ? '截图已保存' : 'Screenshot saved',
       shotFail: isZh ? '截图失败' : 'Screenshot failed',
       shotUnavailable: isZh ? '当前标签页尚未就绪' : 'Current tab is not ready',
-      comingSoon: isZh ? '即将推出' : 'Coming soon',
+      comingSoon: isZh ? '当前版本暂不支持' : 'Not yet available',
     }),
     [isZh],
   );

@@ -22,4 +22,4 @@ Install `@peer-agent/protocol` when you need Peer Agent's cross-layer contracts 
 
 ## Version policy
 
-The public Open Runtime packages follow the repository root `VERSION` and the same release tag as Desktop / CLI during beta.
+The public protocol package follows the repository root `VERSION` and the same release tag as Desktop and CLI.

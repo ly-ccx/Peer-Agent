@@ -1,7 +1,7 @@
 {
   "name": "@peer-agent/desktop",
-  "version": "0.1.0-rc.55",
-  "description": "Peer Agent Desktop - local-first Task Flow Agent",
+  "version": "0.1.0",
+  "description": "Peer Agent Desktop — persistent AI colleagues for every project",
   "author": "Peer Agent Team <dev@peer-agent.local>",
   "homepage": "https://github.com/ly-ccx/Peer-Agent",
   "desktopName": "com.peeragent.desktop",
