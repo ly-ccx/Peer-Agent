@@ -1,5 +1,13 @@
 export type AttachmentContextKind = 'image' | 'text' | 'unsupported';
 
+/** Host failure facts retained with an interrupted reply; never execution authority. */
+export interface ChatStreamFailure {
+  readonly code: string;
+  readonly causeCode?: string;
+  readonly precedingCode?: string;
+  readonly retryAfterMs?: number;
+}
+
 export type AttachmentContextTransport =
   | 'provider_image_part'
   | 'user_text_part'

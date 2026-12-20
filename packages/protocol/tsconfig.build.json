@@ -2,6 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": false,
+    "resolveJsonModule": true,
     "declaration": true,
     "rewriteRelativeImportExtensions": true,
     "outDir": "dist",

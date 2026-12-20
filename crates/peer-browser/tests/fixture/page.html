@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Receipt fixture</title>
+<h1>Browser fixture</h1><button id="collect">Collect receipt</button>
+<p><label>Notes <input id="notes"></label><label>Test password <input type="password" value="fixture-password-2435"></label></p>
+<canvas width="84" height="36"></canvas><output id="count">0</output>
+<script>
+collect.onclick=()=>count.value=String(Number(count.value)+1)
+const c=document.querySelector('canvas').getContext('2d')
+c.fillStyle='rgb(24,122,145)';c.fillRect(0,0,42,36)
+c.fillStyle='rgb(210,137,52)';c.fillRect(42,0,42,36)
+</script></html>

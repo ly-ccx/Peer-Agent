@@ -2,214 +2,153 @@
 
 <h1 align="center">Peer Agent</h1>
 
-<p align="center"><strong>把工作交给 Peer，只在真正需要你的时候回来。</strong></p>
-<p align="center">每个项目一个 Bot，理解目标、组织 Agent 执行、跟进过程问题并核对结果。</p>
-<p align="center">MIT 完全开源 · 本地执行与授权 · Desktop 与 CLI</p>
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://ly-ccx.github.io/Peer-Agent/">官网</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html">使用文档</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">下载</a></p>
+<p align="center"><strong>每个项目都有自己的 AI 同事。</strong></p>
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://ly-ccx.github.io/Peer-Agent/?lang=zh">官网</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh">用户指南</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">下载</a></p>
 
-Peer 是面向代码、文档与研究工作的本地工作委托系统。把目标和边界交给项目 Bot，由它了解项目、安排有范围的执行、协调补充与工作疑问，再核对返回的工作。
+连接模型后，即可与默认置顶的全局 Bot **Peer** 对话。请它汇总各项目的进展，或在逐次批准后绑定目录、创建托管项目 Bot。你可以给 Peer 改名、换头像，或调整显隐和置顶。切换话题时可以新开对话，先前的对话仍可查阅。
 
-你保留重要判断和授权。任务、计划与成功标准在项目对话背后组织执行。
+给代码仓库或工作目录绑定自己的 **项目 Bot**，让它延续项目规则、关键决定和历史。Bot 可按当前授权使用文件、命令、网页以及已连接的 Skill 和 MCP 工具，直接处理或委派给后台执行者。
 
-> **先选择对应版本。** 项目 Bot 体验属于 **0.1 预览版**，当前为 beta 通道 **`0.1.0-rc.29`**（npm `rc`）；当前正式版：**`0.0.18`**（npm `latest`），使用经典界面。RC29 已包含近期持久监督与撤回收口补正。版本与 npm 通道事实核对于 2026-10-29。
-
-![真实项目 Bot 界面，使用虚构的官网、文档与研究项目](docs/screenshots/project-bot-showcase-light.jpg)
-
-截图来自真实 0.1 Desktop renderer，使用虚构项目与示意对话。它展示交互界面，不代表真实模型执行或安装版本验收。
-
-## 为什么选 Peer
-
-- **围绕项目持续协作。** 文件夹、目标、记忆和历史可以随着工作继续读取。
-- **保持一个沟通对象。** 主 Bot 协调工作 Agent，把补充交给对应的工作。
-- **结果带着依据交回。** 说明实际改动、执行过的检查和仍未确认的部分。
-- **执行权掌握在本机。** 工具经过本地能力与授权契约；模型回复不能产生权限或证据。
-- **开放的基础。** Desktop、CLI、运行时、协议与能力清单采用同一 MIT 许可。
+> 当前正式版：**`0.1.0`**（npm `latest`）。各平台安装包、原生 CLI 压缩包与完整更新说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) 与 [更新日志](https://ly-ccx.github.io/Peer-Agent/changelog.html)。
 
 <a id="-任务流流转继承追问"></a>
 
-## 怎样一起工作
+## 跨项目协作
 
-1. **交代目标和边界。** 例如：“查清这个请求为什么慢；改动公开接口之前先说明原因。”
-2. **由项目 Bot 组织执行。** 工作 Agent 接收有范围的目标和成功标准，独立工作可以并行推进。
-3. **过程中继续沟通。** 在项目对话中补充信息、纠正方向，或要求停止指定工作。
-4. **关键节点由你决定。** 授权、重要范围取舍和真正需要你回答的问题仍交给你。
-5. **查看结果与核对依据。** Bot 说明改了什么、核对了什么、哪些还不确定，报告、Diff 和证据可以按需打开。
+单个项目可交给项目 Bot，跨项目协作可邀请两至六个 Bot 参加**群聊**。在群聊顶栏查看成员、辨认发言者并管理成员。
 
-普通工作疑问应先交主 Bot 协调。技术中断、任务暂停和工具结果未知是不同事实；恢复保留上下文与已有工作，不盲目重放未知操作。
+同一台机器上的 Bot 可通过异步邮箱提问、交接、回复和汇报状态，按主题向符合条件的 Bot 广播，或排队获取重型构建等独占资源的租约。在桌面端和原生 TUI 可查看协作记录和租约，也可静音。[Bot 协作指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#bot-coordination)
 
-RC29 强化了持久监督与撤回收口。撤回委托保留历史，也可能保留未知的历史结果，不证明外部副作用已经回滚。安装版本实际包含的能力，以对应发布说明为准。
+在桌面对话旁打开**工作现场**，跟进带编号的任务书。活跃任务书、产出和历史都在这里。收起且仍有活跃任务书时，顶栏按钮显示中性数字。这里也提供产出、文档、一次性事件等待（Wait）与定时自动化的入口。Pages 汇集任务手册、Markdown 文档和沙箱 HTML 画布。本机后台服务调度例行任务，并追踪只读守望。可让 Bot 创建、查看、修改或触发一次性或周期任务。长期审批规则可在「设置 → 授权与权限」或机器人设置里管理。
 
-## 可以委托什么
+### 从立单到有据交付
 
-| 工作 | 示例目标 | 交回时查看什么 |
-| --- | --- | --- |
-| 问题定位与修复 | 查清请求变慢的原因并修复根因 | 原因、改动 Diff 与实际执行的检查 |
-| 工程改造 | 跨文件完成一项功能，同时保持兼容 | 关联改动、核验结论与剩余缺口 |
-| 研究与文档 | 比较几种方案，整理建议 | 结论、来源引用与待澄清问题 |
+有独立可核验成果的委派任务默认建立编号**任务书（Matter）**。在一页核对完成标准、证据、待拍板项和关键进展。列表和任务书使用同一状态。再次交代同一目标会沿用仍在进行的任务书，从未运行的空草稿可以被清掉。从链接打开执行详情。全宽和分栏切换时保留草稿。桌面与原生 CLI/TUI 读取同一份记录。
 
-0.1 预览版的“工作区”可以在对话旁打开网页、文档、代码、目录与 Diff。阅读结果、授权修改、签收工作和 Git 合回分别处理。
+在手册内发送消息可唤醒主 Bot。需要拍板时，选择编号选项或提交自由回答。静默备注只保存上下文。工具审批单独标明授权范围与修订。
+
+输入框的**工作树与基线**列出正在运行的托管工作树，以及每个仓库的默认起点。更换基线只记录这个起点，不会在主工作目录里切换或新建分支。委派的 Git 写入默认在独立 worktree 中执行，保护主工作目录中的未提交改动。一个目录含有多个仓库时，可明确选择要改动的仓库。Peer 会记录基线，隔离准备失败时会显示原因并可重试。同一份任务书同时允许一个写入 Run，只读调研及绑定固定提交的复核可以与隔离写入并行。合回前可查看核验证据和 Git 基线和分支。
+
+### 为项目 Bot 选择浏览器
+
+桌面工作现场可实时预览内置浏览器里的网页。你可以随时接管操作，再把控制权交还给 Bot。Bot 可引用特定页面元素，并用截图作为证据。终端和后台工作可使用隔离的浏览器配置。
+
+在「设置 → 授权与权限」或当前机器人设置中展开**浏览器会话与配置**。如需保留登录态，先创建命名配置，再为当前对话选择它。创建配置的 Bot 可在所属工作区内复用，同一时间仅供一个会话使用。删除配置会清除登录数据，并撤销关联授权。
+
+如要连接运行中的 Chrome 144+，在目标实例打开 `chrome://inspect/#remote-debugging` 并启用远程调试。在 Peer 输入该实例的 `DevToolsActivePort` 路径，在 Chrome 审阅连接请求，然后选择标签页，设置 1 至 900 秒的有效期。将界面显示的选择 ID 交给当前对话中的 Bot，再在 Peer 的单次审批卡上核对站点、标签页、Bot 和时限。可在「授权与权限」或 CLI 撤销。到期或断开后，Chrome 和标签页保持打开。群成员、Routine 与子 Worker 无法继承该选择。
+
+在已绑定的项目目录中运行：
+
+```sh
+peer browser status --json
+peer browser profiles --json
+peer browser create-profile --name Research --json
+peer browser select-profile <profile-id> --json
+peer browser discover --endpoint-file <DevToolsActivePort-绝对路径> --json
+peer browser attach <instance-id> --target-id <tab-id> --ttl-seconds 300 --json
+peer browser sessions --json
+peer browser revoke <selection-id> --json
+```
+
+在 Bot TUI 中，输入 `/browser` 查看守护进程持有的目标。用 `/browser run <选择 ID> <请求>` 将本回合交给持有该标签连接的守护进程。连接中断或选择失效时需要重新选择。如从本终端交出了工作区执行权，可在该回合结束后用 `/takeover` 切回本终端继续普通对话。终端少于 30 列或 10 行时仍可拒绝或取消，放大终端后才能批准。
+
+运行 `peer browser detach <selection-id>` 可主动断开。页面弹窗和文件传输均展示本次审批范围。上传文件时，请在项目 Bot 对话中选择文件并审阅传输范围。
+
+## 看得见的项目记忆
+
+打开机器人档案里的**记忆**，可管理全局和单机器人记忆、自动整理与偏好学习。直接说「记住」可以提出长期记忆，也可以在这里处理待审阅建议。保存后的设置会在下一次模型请求前生效，委派任务也受其约束。
+
+数据目录经过离线迁移后，项目导引 `MEMORY.md` 和主题笔记 `topics/*.md` 位于 `~/.peer-agent/projects/<workspaceId>/memory/`。可以用文本编辑器读写，也可以按正文、标题或路径查找主题。已有数据目录启动时会沿用当前配置的存储格式。[记忆指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#memory)
 
 <a id="-快速开始"></a>
 
 ## 开始使用
 
-### 项目 Bot Desktop 预览版
+### 桌面端
 
-1. 打开 [0.1.0-rc.29 发布页](https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.1.0-rc.29)，选择可用的平台安装包，阅读升级说明。
-2. 在设置中添加模型服务，并选择适合当前工作的模型。
-3. 绑定文件夹，或新建受管项目 Bot。
-4. 给出目标与边界；想先了解项目时，可以从只读问题开始。
-5. 在主对话中补充要求和作决定；需要材料时，再打开任务详情或工作区。
+1. 在 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) 选择对应平台的安装包。升级前备份完整的 Peer 数据目录。
+2. 打开 **Peer** 并连接模型，即可开始对话。
+3. 需要专属项目 Bot 时，可绑定目录或创建托管项目。可以从具体要求开始，例如「找出启动慢的原因。能保留公共 API 就直接修复，并给我看回归检查。」
+4. 要在同一项目发起新任务书，直接在当前 Bot 的主对话里交代新目标，再到 **工作现场** 跟进。
 
-升级前备份完整数据目录。Desktop、CLI/TUI 与 Gateway 按同一版本说明升级，回退按对应发布说明恢复备份。
+桌面端用 `⌘N` 新开对话，`⌘⇧N` 新建 Bot，`⌘K` 搜索，`⌘⇧P` 切换右侧工作现场。Windows 和 Linux 使用 Ctrl 作为主修饰键。在「设置 → 快捷键」可修改六项窗口快捷键和发送键。
 
-Linux x64 选择 `Peer-Agent-<ver>-x64.AppImage`（推荐）或 `.deb`。两者均未签名，应用内更新只支持 AppImage（`latest-linux.yml`）。AppImage 依赖和显示服务要求，以发布说明为准。
+桌面端提供 macOS、Windows 和 Linux x64 安装包。Linux 可选 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。AppImage 在正式通道通过 `latest-linux.yml` 检查更新（切到尝鲜通道时使用 `beta-linux.yml`）。
 
-[正式版 0.0.18](https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18) 使用经典工作流。
+在「设置 → 通用」切换主题。机器人设置里的小猫工坊支持搭配毛色、头饰和颈饰，也可随机搭配。主题色会同步到头像背景和聊天气泡。对话旁可打开 Markdown、带行号的源码或 Diff。符合条件的工作区外文件需确认后才能单次只读预览。回复里已经写完的 HTML 和 SVG，以及 `::peer-canvas` 文件引用，会就地打开离线预览，也可以切回源码或在工作现场全宽打开。公式和已闭合的图表在本机渲染。还没写完的内容，以及超过 512 KB 的内容，只显示源码。
 
-### CLI / TUI
+### 原生终端与 CLI
 
-预览通道：
+在 Apple 芯片 Mac 或 Linux x64 上安装原生 CLI：
 
-    npm install -g @peer-agent/cli@rc
-    peer --version
-    peer
+```sh
+npm install -g @peer-agent/cli
+peer --version
+peer
+```
 
-正式通道：
+也可无需全局安装，直接通过 `npx @peer-agent/cli` 启动。
 
-    npm install -g @peer-agent/cli
+运行 `peer` 可打开当前目录绑定的 Bot。从未绑定的目录运行时，会进入全局 Peer。如果已隐藏全局 Bot，则打开 Bot 列表。从任意目录运行 `peer --global` 可直接打开 Peer。按 `F3` 连接模型。原生终端与桌面端共享本机项目状态。
 
-npm 包安装对应平台的二进制及 helper；可用平台与安装包以对应发布页为准。npm beta 标签属于较早的 beta 通道，不是当前 RC。模式与脚本用法见 [CLI 文档](https://ly-ccx.github.io/Peer-Agent/docs.html#cli)。
-
-### 从 0.1 源码启动
-
-使用 Node.js 25（当前 CI 版本）、pnpm 10.22.0 和 Rust 工具链。TUI 还需要 Bun；原生凭证存储需要对应操作系统的构建依赖。
-
-    git clone --branch PeerAgent/dev/0.1.0 https://github.com/ly-ccx/Peer-Agent.git
-    cd Peer-Agent
-    pnpm install --frozen-lockfile
-    pnpm dev
-
-启动 TUI：
-
-    pnpm --filter @peer-agent/tui dev
-
-打包 Linux Desktop x64（AppImage 与 `.deb` 需要 libdbus-1-dev、fakeroot、dpkg）：
-
-    pnpm pack:linux    # 解包目录，用于沙箱与冒烟检查
-    pnpm dist:linux    # AppImage + .deb
-
-## 本地控制与证据
-
-模型负责认知，可以来自云端服务。Peer 本地负责能力执行、授权判断和证据。模型能收到什么，取决于所选 Provider 和允许纳入的上下文；本地优先不代表内容绝不会离开电脑。
-
-项目 Bot 保持读取与协调角色。工作 Agent 通过本地能力链和已授予的范围执行；主 Bot 不能替你批准权限。
-
-一条回复结束，不等于整件委托完成。核验、签收与合回依宿主的结构化事实和适用策略处理。连续性摘要用于接续上下文，不替代工具结果与证据。
-
-## 扩展能力
-
-| 能力 | 入口 |
+| 按键 | 操作 |
 | --- | --- |
-| 模型服务与路由 | [连接模型](https://ly-ccx.github.io/Peer-Agent/docs.html#model) |
-| 外部工具服务 | [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html#mcp) |
-| 可复用指令包 | [Skills](https://ly-ccx.github.io/Peer-Agent/docs.html#skill) |
-| 能力包与本地适配器 | [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html#plugin) |
-| 嵌入受治理运行时 | [Runtime SDK](packages/runtime-sdk/README.md) |
-| 终端与脚本访问 | [CLI](packages/npm-cli/README.md) |
+| `Ctrl+B / F2` | 打开聊天、Pages、例行任务、规则库、Bot 团队和群聊导航。 |
+| `Ctrl+P / F3` | 打开命令面板／模型连接。 |
+| `F4 / F6` | 显隐工作区／聚焦工作区。打开手册可进入全宽视图。 |
+| `F5 / Shift+F5` | 查看主 Bot 当前过程或更早的步骤。Run 焦点内 F5 打开协同记录。 |
+| `Enter / Esc` | 从输入框发给主 Bot，或打开选中的 Run。Esc 返回。 |
+| `1–5 / Ctrl+R` | 选择当前决策卡的编号选项／进入自由回答。 |
+| `Ctrl+N` | 写入任务书静默备注。 |
+| `1 / 2 / 3` | 在工具审批卡上分别允许本次、按显示范围持久允许（如可用）或拒绝。全局代建卡的 2 表示取消。 |
 
-扩展仍遵守同一条能力、投影、授权与证据链，不产生独立的执行旁路。
+原生 CLI 连接同一个本机后台服务。`peer bots matter` 与 `peer matter` 共用参数和回执。
+
+```sh
+peer matter list --json
+peer matter show '#12' --limit 20 --json
+peer matter send '#12' --text "Please review the latest evidence."
+peer matter comment '#12' --text "Keep the public API unchanged."
+peer group list --json
+peer page list --kind canvas --json
+peer routine list --json
+peer vault summary --json
+peer skills save-from-prompt --help
+```
+
+将 `#12` 换为列表中的任务书编号。Matter 命令默认使用当前目录绑定的 Bot，可通过 `--workspace <id|path>` 选择另一个已注册的工作区。群聊、Pages、Routines 和 Vault 列表由本机后台服务提供。GitHub Releases 同时提供 Apple 芯片 macOS 和 Linux x64 的原生 CLI 压缩包。[CLI 指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#cli)
 
 <a id="-架构一览"></a>
 
-## 架构一览
+## 本地执行、授权与证据
 
+桌面端与原生 CLI/TUI 共享本机 Rust Core，可在 macOS、Linux 和 Windows MSVC 构建。模型负责思考，本机运行工具，界面呈现决定和成果。本地契约执行授权，Evidence 记录实际运行的操作及返回结果。
 
-架构从一个点出发：**agent runtime**。其余一切都是从它身上剥出来的层。
+文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-### 第一层：Runtime 内核 —— 能力、授权与证据
+连接模型服务商即可开箱使用 **Peer Core**，零外部 CLI 依赖。在 **设置 → AI → 执行引擎** 可统一管理 Codex CLI、Claude Code、OpenCode、Gemini CLI 及社区 ACP 代理，各引擎享有同等一等公民体验。全局 **Peer** 与项目 Bot 均支持在同一对话内通过三合一选择器原地无缝切换引擎、模型与思考力度，后台静默续接上下文，无需拆分新线程。[执行引擎指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#execution-engines)
 
-最底层回答一个问题：*模型想用本地能力时，凭什么执行、如何证明？*
+项目 Bot 可将工作委派给使用其他引擎的异构子 Worker。**工作现场**在任务书中汇集阻塞、外部链接、执行接棒和结案决定。托管工作区执行 OS 级沙箱与确定性生命周期检查。电脑操控默认关闭，待执行助手完成实机验收。[工作现场指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#working) · [桌面安全指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#desktop-security)
 
-```text
-Capability Provider → Manifest → Runtime Projection → Tool Call → PermissionGrant → Evidence
+原生 **iOS 与 Android** 手机端通过桌面端的 **远程访问** 连接宿主，支持局域网端到端加密直连与可选零明文加密中继（`peer-relay`）。在桌面开启接入后用手机扫码，再核对两端六位安全码即可完成绑定。Android 随版本提供直装 APK；iOS TestFlight 筹备中，当前支持本机 Xcode 编译。真机硬件与正式推送仍待验收或交付。[远程访问指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#remote-access)
+
+点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」。每个渠道一张卡，综合可用度按最紧的窗口计算，同一套卡也出现在「设置 → 使用统计」。这里还可查看配额窗口、重置时间、每日活动与渠道预算。在「设置 → 使用统计」可进一步查看趋势、热力图和归因明细。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#usage-quotas)
+
+## 开发与扩展
+
+使用 Node.js 25、pnpm 10.22.0 和 Rust 1.88 或更高版本。Linux 构建需要 `libdbus-1-dev` 和 `pkg-config`。
+
+```sh
+git clone https://github.com/ly-ccx/Peer-Agent.git
+cd Peer-Agent
+pnpm install --frozen-lockfile
+pnpm dev
 ```
 
-`@peer-agent/runtime-core` 是这个内核的纯实现：能力注册、清单、投影、授权与 Evidence 原语，外加上下文压缩与记账。它不知道 Electron、不知道终端、不知道任何产品形态 —— 它只知道契约。`@peer-agent/protocol` 把契约本身（chat、execution、goal、system-context、automation、compaction 等 13 个域）定义成跨层类型，让每一层都说同一种语言。
+运行 `cargo build --locked -p peer-cli -p peer-credential-helper` 构建原生 CLI 与凭据助手。macOS 和 Linux 的源码构建产物为 `target/debug/peer-native`，发布压缩包安装为 `peer`。[npm 安装器指南](packages/npm-cli/README.md)
 
-**没有旁路。** Bash、文件、搜索、MCP、插件、技能 —— 所有能力走同一条链，这是架构的不可协商项。
+在 Linux x64 上，用 `pnpm pack:linux` 构建解包形式的桌面应用，或用 `pnpm dist:linux` 构建 AppImage 和 `.deb`。打包需要 `fakeroot` 和 `dpkg`。
 
-### 第二层：System Context —— 模型看到什么
+阅读 [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#mcp)、[Skills](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#skill) 与 [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#plugin) 指南。
 
-runtime 执行能力，但模型首先需要*上下文*。`@peer-agent/system-context` 是 System Context 的规范装配器：prompt sources 注册、分层、checksum、快照。项目指令、模式提醒、工具提示、压缩摘要都经显式 Context Source 进入 —— 而不是散落的字符串拼接。工具输出与文件内容是事实性上下文，永远不会被提升为系统指令。
-
-### 第三层：委托工作背后的执行生命周期
-
-在能力与上下文之上，是任务的运转：`@peer-agent/chat-kernel`（reducer 驱动的会话状态机）与 `@peer-agent/task-thread`（任务线程事件模型）承载流转、继承、追问；goal 契约定义 GoalPlan、子任务与成功标准；`@peer-agent/conversation-store` 把这一切持久化，任务才能跨会话存活。
-
-### 第四层：Node 宿主 —— 落到真实机器
-
-`@peer-agent/runtime-node` 把内核落到 Node 环境：MCP 服务器接入、Automation 调度器、chat runtime、加密凭证（配合 `@peer-agent/credential-helper` 与系统 Secret Service）。`@peer-agent/runtime-sdk` 则把同一套编排开放给任何 Node 宿主嵌入。
-
-### 表面层：表达与交互
-
-Desktop（`apps/desktop`）、TUI、CLI（`apps/tui` + `@peer-agent/cli`）只做表达与交互，不持有执行真值。宿主中立不是口号，是依赖事实：TUI 不依赖任何 UI 包，只依赖 `protocol + runtime-core + runtime-node + runtime-sdk + system-context`；Desktop 额外使用 `chat-kernel / task-thread / ui / i18n`。同一台机器、同一个 `~/.peer-agent`，界面不同，真值唯一。
-
-```text
-┌──────────────────────────────────────────────────────────┐
-│  Desktop / TUI / CLI        （仅表达与交互）              │
-└───────────────────────────┬──────────────────────────────┘
-                            │ protocol / IPC
-┌───────────────────────────▼──────────────────────────────┐
-│  Agent Runtime                                            │
-│  ① runtime-core + protocol   能力链 · 授权 · Evidence      │
-│  ② system-context            Context Sources · 装配       │
-│  ③ chat-kernel + task-thread 任务流 · goal · 持久化        │
-│  ④ runtime-node              MCP · Automation · 凭证      │
-│  ⑤ runtime-sdk               宿主嵌入                     │
-└───────────────────────────┬──────────────────────────────┘
-                            │ Provider 路由 / 模型 API
-┌───────────────────────────▼──────────────────────────────┐
-│  认知（你的模型栈）  官方 · OAuth/订阅 · Coding Plan · 自定义 │
-└──────────────────────────────────────────────────────────┘
-```
-
-### 仓库结构
-
-```text
-peer_agent/
-├── apps/            # Desktop、TUI/CLI 产品壳
-├── packages/        # protocol · runtime-core/node/sdk · system-context
-│                    # chat-kernel · task-thread · conversation-store
-│                    # credential-helper · i18n · ui · npm-cli
-├── capabilities/    # 能力清单（local.shell.* / local.web.* / …）
-├── crates/          # Rust 原生组件
-├── marketplace/     # 插件 / 技能 marketplace 资源
-├── skills/          # 内置技能
-├── docs/            # 站点资源（logo、页面）
-└── scripts/         # 构建 / 发布工具
-```
-
----
-
-## 当前阶段与方向
-
-| 阶段 | 代表什么 |
-| --- | --- |
-| 正式版 0.0.18 | 基于共享本地 Runtime 的经典 Desktop 与终端工作流 |
-| 预览版 0.1.0-rc.29 | 项目 Bot、工作委托、记忆、目标与并排工作区 |
-| 开发线 | 最新预览版之后合入的改动，不代表安装包已经发布 |
-
-当前重点是把个人项目委托做可靠：行动归属清楚，执行有边界，中断可恢复，结果有依据。后续协作或自动化设想不构成正式版已有能力的承诺。
-
-具体版本事实见 [Releases](https://github.com/ly-ccx/Peer-Agent/releases)、[更新日志](https://ly-ccx.github.io/Peer-Agent/changelog.html)和[使用文档](https://ly-ccx.github.io/Peer-Agent/docs.html)。
-
-## 参与贡献
-
-欢迎提交 Issue 和 PR。修改代码前请阅读 [AGENTS.md](AGENTS.md)，遵循本地能力链，将授权、执行、证据与界面表达分开。
-
-架构与持久设计知识维护在配套 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge) 仓库。软件版本发布遵循仓库发布门禁；官网更新不等于安装包验收或软件发版。
-
-## 许可证
-
-Peer Agent 采用 [MIT License](LICENSE)，完全开源。
+贡献前请阅读 [AGENTS.md](AGENTS.md)。架构决策维护于 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge)。Peer 采用 [MIT 许可证](LICENSE)。

@@ -1,9 +1,18 @@
+import { subscribeVisibleClock } from '../../../app/state/visibleClock';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { memo, useEffect, useMemo, useState } from 'react';
+import { PeerIcon, type PeerIconName } from '../../../ui/icons';
 import { formatDuration, formatTime } from '../../state/format';
-import type { ChatAttachment } from '../../state/types';
+import type { ChatAttachment, ChatTranscriptContext } from '../../state/types';
 import type { ChatTurn as ChatTurnModel } from '../../state/chatTurns';
 import { areChatTurnRenderPropsEqual } from '../../state/chatTurnRenderEquality';
+import {
+  classifySubtaskMessage,
+  isSubagentProcessOnlyMessage,
+  parseDelegatedTaskBrief,
+  resolveSubtaskRoleLabel,
+  type SubtaskMessageIdentity,
+} from '../../state/subtaskMessageIdentity';
 import { AssistantContent, CompactionSummaryCard } from './AssistantContent';
 import { quotePreviewText, splitSelectionQuotes } from '../../state/composerQuote';
 import { AttachmentStrip } from './AttachmentStrip';
@@ -32,9 +41,104 @@ interface ChatTurnProps {
   readonly readOnly?: boolean;
   /** 结果页「本任务」高亮；主聊天不传。 */
   readonly highlightedMessageId?: string | null;
+  /** 子任务会话上下文；独立单聊不传，保持原单聊渲染不变。 */
+  readonly transcriptContext?: ChatTranscriptContext;
 }
 
 function noopMeasure() {}
+
+function subtaskRoleIcon(identity: SubtaskMessageIdentity): PeerIconName {
+  switch (identity) {
+    case 'parent_brief':
+      return 'target';
+    case 'parent_steer':
+      return 'arrowRight';
+    case 'user_followup':
+      return 'userRound';
+    case 'subagent':
+      return 'agentSpark';
+  }
+}
+
+function SubtaskDispatchBody({
+  content,
+  fallbackTitle,
+  isZh,
+  i18n,
+}: {
+  readonly content: string;
+  readonly fallbackTitle?: string;
+  readonly isZh: boolean;
+  readonly i18n?: I18nRuntime;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const parsed = useMemo(
+    () => parseDelegatedTaskBrief(content, fallbackTitle),
+    [content, fallbackTitle],
+  );
+  const matterSummary = i18n
+    ? i18n.t('projectAgent.task.briefMatterSummary')
+    : (isZh ? '按当前事项规格执行并交付结果' : 'Execute against the current Matter specification');
+  const criteriaHeading = i18n
+    ? i18n.t('projectAgent.task.briefSuccessCriteria')
+    : (isZh ? '验收标准' : 'Success criteria');
+  const expandLabel = i18n
+    ? i18n.t('projectAgent.task.briefExpand')
+    : (isZh ? '展开完整指令' : 'Show full instructions');
+  const collapseLabel = i18n
+    ? i18n.t('projectAgent.task.briefCollapse')
+    : (isZh ? '收起' : 'Collapse');
+  const visibleCriteria = parsed.isLong && !expanded
+    ? parsed.criteria.slice(0, 2)
+    : parsed.criteria;
+  const displayedObjective = parsed.isGenericObjective
+    ? matterSummary
+    : (parsed.isLong && !expanded ? parsed.previewText : parsed.objective);
+  const turnBudgetLabel = parsed.turnBudget != null
+    ? (i18n
+        ? i18n.t('projectAgent.task.briefTurnBudget', { count: parsed.turnBudget })
+        : (isZh ? `轮次预算：${parsed.turnBudget} 轮` : `Turn budget: ${parsed.turnBudget} turns`))
+    : null;
+
+  return (
+    <div className="chat-subtask-brief">
+      {parsed.title ? (
+        <div className="chat-subtask-brief-title">{parsed.title}</div>
+      ) : null}
+      {displayedObjective ? (
+        <div className={`chat-subtask-brief-objective${parsed.isGenericObjective ? ' is-summary' : ''}`}>
+          {displayedObjective}
+        </div>
+      ) : null}
+      {visibleCriteria.length > 0 ? (
+        <div className="chat-subtask-brief-section">
+          <div className="chat-subtask-brief-section-label">{criteriaHeading}</div>
+          <ul className="chat-subtask-brief-criteria">
+            {visibleCriteria.map((criterion, idx) => (
+              <li key={`${criterion.kind ?? 'item'}-${idx}`} className="chat-subtask-brief-criterion">
+                {criterion.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {turnBudgetLabel && (!parsed.isLong || expanded) ? (
+        <div className="chat-subtask-brief-meta">{turnBudgetLabel}</div>
+      ) : null}
+      {parsed.isLong ? (
+        <button
+          type="button"
+          className="chat-subtask-brief-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <PeerIcon name={expanded ? 'chevronUp' : 'chevronDown'} size={13} />
+          <span>{expanded ? collapseLabel : expandLabel}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 function StreamingElapsedTime({ startedAt, isZh }: { readonly startedAt: number | null; readonly isZh: boolean }) {
   const [elapsedMs, setElapsedMs] = useState(() => Math.max(0, Date.now() - (startedAt ?? Date.now())));
@@ -44,10 +148,12 @@ function StreamingElapsedTime({ startedAt, isZh }: { readonly startedAt: number 
       setElapsedMs(0);
       return;
     }
-    const tick = () => setElapsedMs(Math.max(0, Date.now() - startedAt));
-    tick();
-    const timer = window.setInterval(tick, 1_000);
-    return () => window.clearInterval(timer);
+    return subscribeVisibleClock(now => {
+      const elapsed = Math.max(0, now - startedAt);
+      setElapsedMs(elapsed);
+      const interval = elapsed < 3_600_000 ? 1_000 : 60_000;
+      return interval - elapsed % interval;
+    });
   }, [startedAt]);
 
   return (
@@ -75,6 +181,7 @@ function ChatTurnImpl({
   onMeasure = noopMeasure,
   readOnly = false,
   highlightedMessageId = null,
+  transcriptContext,
 }: ChatTurnProps) {
   const lastMessage = turn.messages.at(-1)?.msg;
   const measureRef = useMemo(() => {
@@ -98,21 +205,41 @@ function ChatTurnImpl({
     >
       {turn.messages.map(({ msg, index: messageIndex, answeredText }) => {
         const isTarget = highlightedMessageId != null && msg.id === highlightedMessageId;
+        const subtaskContext = transcriptContext?.kind === 'subtask' ? transcriptContext : null;
+        const subtaskIdentity = subtaskContext ? classifySubtaskMessage(msg) : null;
+        const subtaskProcessOnly = subtaskIdentity === 'subagent' && isSubagentProcessOnlyMessage(msg);
+        const subtaskClass = subtaskIdentity === 'parent_brief'
+          ? ' chat-msg-subtask-dispatch'
+          : subtaskIdentity === 'parent_steer'
+            ? ' chat-msg-subtask-steer'
+            : subtaskIdentity === 'user_followup'
+              ? ' chat-msg-subtask-user'
+              : subtaskIdentity === 'subagent'
+                ? ` chat-msg-subtask-agent${subtaskProcessOnly ? ' chat-msg-subtask-process' : ''}`
+                : '';
         return (
         <div
           key={msg.id}
           data-msg-id={msg.id}
           data-task-target={isTarget ? 'true' : undefined}
-          className={`chat-msg chat-msg-${msg.role}${isTarget ? ' is-task-target' : ''}`}
+          data-subtask-role={subtaskIdentity ?? undefined}
+          className={`chat-msg chat-msg-${msg.role}${subtaskClass}${isTarget ? ' is-task-target' : ''}`}
         >
           {msg.compaction ? (
             <CompactionSummaryCard compaction={msg.compaction} isZh={isZh} />
           ) : (
             <>
               <div className="chat-msg-meta">
-                <span className="chat-msg-role-label">
-                  {msg.role === 'user' ? (isZh ? '你' : 'You') : 'Peer Agent'}
-                </span>
+                {subtaskContext && subtaskIdentity ? (
+                  <span className={`chat-msg-role-label chat-msg-role-badge chat-msg-role-badge--${subtaskIdentity}`}>
+                    <PeerIcon name={subtaskRoleIcon(subtaskIdentity)} size={12} className="chat-msg-role-icon" />
+                    <span>{resolveSubtaskRoleLabel(subtaskIdentity, subtaskContext, isZh, i18n)}</span>
+                  </span>
+                ) : (
+                  <span className="chat-msg-role-label">
+                    {msg.role === 'user' ? (isZh ? '你' : 'You') : 'Peer Agent'}
+                  </span>
+                )}
                 {isTarget ? (
                   <span className="chat-msg-target-tag">{isZh ? '本任务' : 'This task'}</span>
                 ) : null}
@@ -134,7 +261,16 @@ function ChatTurnImpl({
                               ))}
                             </div>
                           ) : null}
-                          {msg.content ? <div className="chat-msg-text">{msg.content}</div> : null}
+                          {subtaskContext && subtaskIdentity === 'parent_brief' ? (
+                            <SubtaskDispatchBody
+                              content={msg.content}
+                              fallbackTitle={subtaskContext.taskTitle}
+                              isZh={isZh}
+                              i18n={i18n}
+                            />
+                          ) : msg.content ? (
+                            <div className="chat-msg-text">{msg.content}</div>
+                          ) : null}
                           {msg.attachments && msg.attachments.length > 0 ? (
                             <AttachmentStrip
                               attachments={msg.attachments}

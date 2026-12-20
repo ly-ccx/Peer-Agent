@@ -19,6 +19,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mobileVersionFields } from './mobile-version.mjs';
+import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -43,21 +45,31 @@ if (!SEMVER.test(version)) {
 const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
-  'apps/tui/package.json',
-  'packages/chat-kernel/package.json',
+  'apps/gateway/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
   'packages/protocol/package.json',
-  'packages/runtime-core/package.json',
-  'packages/runtime-sdk/package.json',
-  'packages/runtime-node/package.json',
-  'packages/task-thread/package.json',
+  'packages/runtime-manifest/package.json',
+  'packages/interactive-content/package.json',
   'packages/ui/package.json',
 ];
 
 const cargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
+  ['peer-browser', 'crates/peer-browser/Cargo.toml'],
+  ['peer-computer-use', 'crates/peer-computer-use/Cargo.toml'],
+  ['peer-protocol', 'crates/peer-protocol/Cargo.toml'],
+  ['peer-store', 'crates/peer-store/Cargo.toml'],
+  ['peer-runtime', 'crates/peer-runtime/Cargo.toml'],
+  ['peer-sandbox', 'crates/peer-sandbox/Cargo.toml'],
+  ['peer-project-agent', 'crates/peer-project-agent/Cargo.toml'],
+  ['peer-core-rpc', 'crates/peer-core-rpc/Cargo.toml'],
+  ['peer-tui', 'crates/peer-tui/Cargo.toml'],
+  ['peer-client-core', 'crates/peer-client-core/Cargo.toml'],
+  ['peer-mobile-ffi', 'crates/peer-mobile-ffi/Cargo.toml'],
+  ['peer-relay', 'crates/peer-relay/Cargo.toml'],
+  ['peer-cli', 'crates/peer-cli/Cargo.toml'],
 ];
 
 const changed = [];
@@ -142,6 +154,36 @@ for (const [, file] of cargoPackages) {
   if (next !== lock) {
     writeFileSync(abs, next);
     changed.push(file);
+  }
+}
+
+// 6) Mobile manifests use the platform's existing version fields.
+for (const { file, key, pattern, expected } of mobileVersionFields(version)) {
+  if (!expected) continue;
+  const abs = join(root, file);
+  const content = readFileSync(abs, 'utf8');
+  if ([...content.matchAll(pattern)].length !== 1) {
+    throw new Error(`${file}: expected exactly one valid ${key}`);
+  }
+  const next = content.replace(pattern, (_, prefix, _value, suffix) => prefix + expected + suffix);
+  if (next !== content) {
+    writeFileSync(abs, next);
+    if (!changed.includes(file)) changed.push(file);
+  }
+}
+
+// 7) Native CLI help fixtures — change only the generated version markers.
+for (const { file, key, header } of shellHelpVersions) {
+  const abs = join(root, file);
+  const fixture = readFileSync(abs, 'utf8');
+  const matches = [...fixture.matchAll(header)];
+  if (matches.length !== 1) {
+    throw new Error(`${file}: expected exactly one peer version header for ${key}`);
+  }
+  const next = fixture.replace(header, (_, prefix) => `${prefix}${version}`);
+  if (next !== fixture) {
+    writeFileSync(abs, next);
+    if (!changed.includes(file)) changed.push(file);
   }
 }
 

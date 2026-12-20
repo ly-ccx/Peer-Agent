@@ -1,15 +1,21 @@
-import { useState, type ReactNode } from 'react';
+import { LocalDocumentRenderingContext } from '../../chat/components/markdown/DocumentPreviewContext';
+import { boundedPresentation, MARKDOWN_BUDGET } from './presentationBudget';
+import { SourceViewer } from './SourceViewer';
+import { DocumentCopyButton } from './DocumentCopyButton';
+import { memo, useMemo, type ReactNode } from 'react';
 import { renderInlineLines } from '../../chat/components/markdown/InlineMarkdown';
 import { parseMarkdownBlocks, type MarkdownBlock } from '../../chat/components/markdown/markdownParser';
 
 interface MarkdownDocumentProps {
   readonly content: string;
+  readonly isZh?: boolean;
   readonly emptyLabel: string;
   readonly copyLabel: string;
   readonly copiedLabel: string;
 }
 
 interface CodeBlockProps {
+  readonly isZh?: boolean;
   readonly language?: string;
   readonly content: string;
   readonly copyLabel: string;
@@ -33,26 +39,12 @@ function Heading({ depth, children }: { readonly depth: number; readonly childre
   }
 }
 
-function CodeBlock({ language, content, copyLabel, copiedLabel }: CodeBlockProps) {
-  const [copied, setCopied] = useState(false);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
-    } catch {
-      setCopied(false);
-    }
-  };
-
+function CodeBlock({ language, content, copyLabel, copiedLabel, isZh }: CodeBlockProps) {
   return (
     <div className="workbench-doc-code">
       <div className="workbench-doc-codebar">
         <span>{language || 'text'}</span>
-        <button type="button" onClick={copy}>
-          {copied ? copiedLabel : copyLabel}
-        </button>
+        <DocumentCopyButton content={content} label={copyLabel} copiedLabel={copiedLabel} failedLabel={isZh ? '复制失败' : 'Copy failed'} />
       </div>
       <pre>
         <code>{content || '\u00a0'}</code>
@@ -64,7 +56,7 @@ function CodeBlock({ language, content, copyLabel, copiedLabel }: CodeBlockProps
 function renderBlock(
   block: MarkdownBlock,
   index: number,
-  labels: Pick<MarkdownDocumentProps, 'copyLabel' | 'copiedLabel'>,
+  labels: Pick<MarkdownDocumentProps, 'copyLabel' | 'copiedLabel' | 'isZh'>,
 ) {
   const key = `doc-block-${index}`;
   switch (block.type) {
@@ -98,6 +90,7 @@ function renderBlock(
           content={block.content}
           copyLabel={labels.copyLabel}
           copiedLabel={labels.copiedLabel}
+          isZh={labels.isZh}
         />
       );
     case 'table':
@@ -132,16 +125,20 @@ function renderBlock(
   }
 }
 
-export function MarkdownDocument({ content, emptyLabel, copyLabel, copiedLabel }: MarkdownDocumentProps) {
-  const blocks = parseMarkdownBlocks(content);
+export const MarkdownDocument = memo(function MarkdownDocument({ content, emptyLabel, copyLabel, copiedLabel, isZh = false }: MarkdownDocumentProps) {
+  const bounded = useMemo(() => boundedPresentation(content, MARKDOWN_BUDGET), [content]);
+  const sourceOnly = bounded.truncated || bounded.maxLineLength > 16_000;
+  const blocks = useMemo(() => sourceOnly ? [] : parseMarkdownBlocks(content), [content, sourceOnly]);
+  if (sourceOnly) return <><p className="resource-adapter-notice" role="status">{isZh ? '文档超出富文本展示限额，改为受限源码显示。' : 'This document exceeds the rich-text display budget. A bounded source view is shown.'}</p>
+    <SourceViewer content={content} emptyLabel={emptyLabel} isZh={isZh} /></>;
 
   if (blocks.length === 0) {
     return <div className="workbench-empty-hint workbench-diff-status">{emptyLabel}</div>;
   }
 
   return (
-    <article className="workbench-document">
-      {blocks.map((block, index) => renderBlock(block, index, { copyLabel, copiedLabel }))}
-    </article>
+    <LocalDocumentRenderingContext.Provider value={true}><article className="workbench-document">
+      {blocks.map((block, index) => renderBlock(block, index, { copyLabel, copiedLabel, isZh }))}
+    </article></LocalDocumentRenderingContext.Provider>
   );
-}
+});

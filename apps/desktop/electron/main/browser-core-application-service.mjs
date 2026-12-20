@@ -27,6 +27,8 @@ export function createBrowserCoreApplicationService({
   now,
   writeFile,
   openExternal,
+  bindSelectionFeedback,
+  matchesPartition,
 } = {}) {
   const ports = {
     getActiveWebContentsId: assertFunction(getActiveWebContentsId, 'getActiveWebContentsId'),
@@ -44,6 +46,11 @@ export function createBrowserCoreApplicationService({
     openExternal: assertFunction(openExternal, 'openExternal'),
   };
 
+  const owned = new Map();
+  function ownedRegistration(sender, registration) {
+    const wc = ports.getWebContentsById(Number(registration?.webContentsId));
+    return sender && typeof sender === 'object' && wc && !wc.isDestroyed() && wc.getType?.() === 'webview' && wc.hostWebContents === sender;
+  }
   function runRegistryCommand(command, registration) {
     const hadActiveBrowser = ports.getActiveWebContentsId() != null;
     const result = command(registration);
@@ -144,10 +151,42 @@ export function createBrowserCoreApplicationService({
   }
 
   return Object.freeze({
-    registerWebContents: (registration = {}) =>
-      runRegistryCommand(ports.registerWebContents, registration),
-    unregisterWebContents: (registration = {}) =>
-      runRegistryCommand(ports.unregisterWebContents, registration),
+    getOwnedGuest: id => owned.get(id),
+    visibleGuest(payload, sender) {
+      const record = owned.get(payload.webContentsId);
+      if (!record || record.sender !== sender || record.wc.isDestroyed() || record.wc.isCrashed()
+        || ports.getActiveWebContentsId() !== record.wc.id
+        || ports.getActiveWebContentsId(payload.conversationId) !== record.wc.id
+        || record.registration.browserTabId !== payload.browserTabId
+        || record.registration.conversationId !== payload.conversationId || !record.registration.claimForeground) return null;
+      return { wc: record.wc, sender, tab: payload.browserTabId, conversation: payload.conversationId, visible: true };
+    },
+    registerWebContents: (registration = {}, sender) => {
+      if (!ownedRegistration(sender, registration)) return { ok: false, error: 'browser_owner_mismatch' };
+      const previous = owned.get(Number(registration.webContentsId));
+      if (previous && (previous.sender !== sender || previous.registration.conversationId !== registration.conversationId || previous.registration.browserTabId !== registration.browserTabId)) return { ok: false, error: 'browser_owner_mismatch' };
+      if (matchesPartition && !matchesPartition(ports.getWebContentsById(Number(registration.webContentsId)), registration)) return { ok: false, error: 'browser_partition_mismatch' };
+      const safe = Object.fromEntries(['webContentsId', 'conversationId', 'browserTabId', 'active', 'claimForeground', 'url', 'title', 'metadataOnly']
+        .filter(key => Object.hasOwn(registration, key)).map(key => [key, registration[key]]));
+      const result = runRegistryCommand(ports.registerWebContents, safe);
+      if (result?.ok) {
+        const id = Number(safe.webContentsId), wc = ports.getWebContentsById(id);
+        const previous = owned.get(id), reuseFeedback = previous?.sender === sender && previous.wc === wc;
+        if (previous) { previous.wc.removeListener?.('destroyed', previous.destroyed); if (!reuseFeedback) previous.stopFeedback?.(); }
+        const record = { sender, wc, registration: safe, stopFeedback: reuseFeedback ? previous.stopFeedback : undefined, destroyed: () => {
+          if (owned.get(id) !== record) return; record.stopFeedback?.(); owned.delete(id); runRegistryCommand(ports.unregisterWebContents, safe);
+        } };
+        owned.set(id, record); wc.once?.('destroyed', record.destroyed);
+        if (!record.stopFeedback && bindSelectionFeedback) record.stopFeedback = bindSelectionFeedback({ contents: wc, getRegistration: () => owned.get(id), sourceSender: sender });
+      }
+      return result;
+    },
+    unregisterWebContents: (registration = {}, sender) => {
+      const id = Number(registration.webContentsId), previous = owned.get(id);
+      if (!previous || previous.sender !== sender || previous.registration.browserTabId !== registration.browserTabId || previous.registration.conversationId !== registration.conversationId) return { ok: false, error: 'browser_owner_mismatch' };
+      if (previous) { previous.stopFeedback?.(); previous.wc.removeListener?.('destroyed', previous.destroyed); owned.delete(id); }
+      return runRegistryCommand(ports.unregisterWebContents, registration);
+    },
     clearSiteData,
     capturePage,
     openExternal: openExternalUrl,

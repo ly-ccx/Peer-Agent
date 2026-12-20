@@ -12,24 +12,45 @@ const UNTESTED = new Set<LlmConnectionState | undefined>([
 
 export type ModelConnectionBadge = {
   readonly text: string;
-  readonly tone: 'bad' | 'warn';
+  readonly tone: 'bad' | 'warn' | 'good' | 'neutral';
 };
 
-/**
- * 折叠模型行只标出需要处理的连接问题。
- * 不可用 → 红标；需要操作 → 黄标；可用或未测不标。
- */
-export function modelConnectionBadge(
-  state: LlmConnectionState | undefined,
-  zh: boolean,
-): ModelConnectionBadge | null {
-  if (state === 'unavailable') {
-    return { text: zh ? '不可用' : 'Unavailable', tone: 'bad' };
+export function modelConnectionBadge(state: LlmConnectionState | undefined, zh: boolean): ModelConnectionBadge | null {
+  switch (state) {
+    case 'available': return { text: zh ? '已连通' : 'Connected', tone: 'good' };
+    case 'unavailable': return { text: zh ? '连接异常' : 'Connection issue', tone: 'bad' };
+    case 'needs_attention': return { text: zh ? '连接异常' : 'Connection issue', tone: 'warn' };
+    case 'disabled': return { text: zh ? '已停用' : 'Disabled', tone: 'neutral' };
+    case 'checking': return { text: zh ? '测试中…' : 'Testing…', tone: 'neutral' };
+    default: return null;
   }
-  if (state === 'needs_attention') {
-    return { text: zh ? '需要操作' : 'Needs attention', tone: 'warn' };
+}
+
+export function connectionRepairField(category?: string) {
+  switch (category) {
+    case 'model_not_found': return 'model';
+    case 'credential_invalid': case 'credential_missing': case 'permission_denied': case 'auth_expired': return 'apiKey';
+    case 'endpoint_unreachable': case 'timeout': return 'baseUrl';
+    default: return undefined;
   }
-  return null;
+}
+
+export function connectionAdvice(category: string | undefined, zh: boolean) {
+  switch (category) {
+    case 'credential_missing': case 'credential_invalid': case 'auth_expired': case 'permission_denied':
+      return zh ? '请核对 API Key 或重新登录，并确认账号可访问此模型。' : 'Check your key or sign in again and verify model access.';
+    case 'model_not_found': case 'capability_mismatch': return zh ? '请核对模型名称与所支持的能力。' : 'Check the model ID and supported capabilities.';
+    case 'protocol_mismatch': return zh ? '请在兼容性设置中核对服务协议。' : 'Check the protocol in compatibility settings.';
+    case 'request_incompatible':
+      return zh
+        ? '请求参数或模型与当前接口协议不兼容，请检查所选模型或切换接口协议。'
+        : 'The request parameters or model are incompatible with this protocol. Check the selected model or switch the API protocol.';
+    case 'rate_limited': case 'gemini_rate_limited': return zh ? '请求过于频繁，请稍后重试。' : 'The service is rate limiting requests. Retry shortly.';
+    case 'gemini_spend_or_quota_exhausted': case 'gemini_usage_limit_unknown': case 'quota_exhausted':
+      return zh ? '请查看服务商账户的额度和用量限制。' : 'Check the quota and usage limits in your provider account.';
+    case 'local_runtime_stopped': return zh ? '请启动本机模型服务后重试。' : 'Start the local model service and retry.';
+    default: return zh ? '请检查网络和服务地址后重新测试。' : 'Check the network and endpoint, then test again.';
+  }
 }
 
 /**

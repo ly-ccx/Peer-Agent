@@ -7,7 +7,7 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag, panelReveal } = {}) {
+export function createBrowserIpcRegistrations({ browser, fdaDrag, panelReveal } = {}) {
   const ports = {
     registerWebContents: assertFunction(
       browser?.registerWebContents,
@@ -20,22 +20,6 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
     clearSiteData: assertFunction(browser?.clearSiteData, 'browser.clearSiteData'),
     capturePage: assertFunction(browser?.capturePage, 'browser.capturePage'),
     openExternal: assertFunction(browser?.openExternal, 'browser.openExternal'),
-    listSessionSources: assertFunction(
-      sessionImport?.listSessionSources,
-      'sessionImport.listSessionSources',
-    ),
-    getSessionImportPreflight: assertFunction(
-      sessionImport?.getPreflight,
-      'sessionImport.getPreflight',
-    ),
-    listSessionSites: assertFunction(
-      sessionImport?.listSessionSites,
-      'sessionImport.listSessionSites',
-    ),
-    importSiteSession: assertFunction(
-      sessionImport?.importSiteSession,
-      'sessionImport.importSiteSession',
-    ),
     openFullDiskAccessSettings: assertFunction(
       fdaDrag?.openFullDiskAccessSettings,
       'fdaDrag.openFullDiskAccessSettings',
@@ -59,23 +43,16 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
 
   return [
     owner('browser-ipc', (ipc) => {
-      ipc.handle('browser:register-webcontents', (_event, registration = {}) =>
-        ports.registerWebContents(registration));
-      ipc.handle('browser:unregister-webcontents', (_event, registration = {}) =>
-        ports.unregisterWebContents(registration));
+      ipc.handle('browser:register-webcontents', (event, registration = {}) =>
+        ports.registerWebContents(registration, event.sender));
+      ipc.handle('browser:unregister-webcontents', (event, registration = {}) =>
+        ports.unregisterWebContents(registration, event.sender));
       ipc.handle('browser:clear-site-data', (_event, payload = {}) =>
         ports.clearSiteData(payload));
       ipc.handle('browser:capture-page', (event, payload = {}) =>
         ports.capturePage({ ...payload, sender: event.sender }));
       ipc.handle('browser:open-external', (_event, payload = {}) =>
         ports.openExternal(payload));
-      ipc.handle('browser:list-session-sources', () => ports.listSessionSources());
-      ipc.handle('browser:session-import-preflight', () =>
-        ports.getSessionImportPreflight());
-      ipc.handle('browser:list-session-sites', (_event, payload = {}) =>
-        ports.listSessionSites(payload));
-      ipc.handle('browser:import-site-session', (_event, payload = {}) =>
-        ports.importSiteSession(payload));
       ipc.handle('browser:open-full-disk-access-settings', (_event, payload = {}) =>
         ports.openFullDiskAccessSettings(payload));
       ipc.handle('browser:hide-fda-drag-float', () => ports.hideDragFloat());
@@ -89,8 +66,10 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
         event.returnValue = ports.startAppDrag(payload, event.sender);
       });
       ipc.handle('browser:get-app-drag-target', () => ports.getAppDragTarget());
-      ipc.handle('browser:panel-reveal-ack', (_event, payload = {}) =>
-        ports.acknowledgePanelReveal(payload));
+      ipc.handle('browser:panel-reveal-ack', (event, payload = {}) =>
+        ports.acknowledgePanelReveal(payload, event.sender));
+      ipc.handle('browser:prepare-partition', (event, payload) => browser.preparePartition(event.sender, payload));
+      ipc.handle('browser:control', (event, payload) => browser.control(event.sender, payload));
     }),
   ];
 }

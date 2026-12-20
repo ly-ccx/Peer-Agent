@@ -1,6 +1,7 @@
-import type { UpdaterStatus } from '@peer-agent/protocol';
-import { useCallback, useEffect, useState } from 'react';
+import type { UpdaterEvent, UpdaterStatus } from '@peer-agent/protocol';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
+import { reduceUpdaterStatus } from './updaterStatus';
 
 /**
  * useUpdater —— 渲染层消费更新能力的统一入口（表达层）。
@@ -33,81 +34,55 @@ const FALLBACK: UpdaterStatus = {
   phase: 'idle',
 };
 
+const channelStatusSubscribers = new Set<(status: UpdaterStatus) => void>();
+
 export function useUpdater(): UseUpdaterResult {
   const [status, setStatus] = useState<UpdaterStatus | null>(null);
 
-  // 初始快照。
+  const eventRevision = useRef(0);
+  useEffect(() => {
+    const updateChannel = (next: UpdaterStatus) => setStatus(previous => previous
+      ? { ...previous, channel: next.channel, preference: next.preference }
+      : next);
+    channelStatusSubscribers.add(updateChannel);
+    return () => { channelStatusSubscribers.delete(updateChannel); };
+  }, []);
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      try {
-        const snapshot = await clientApi.updaterGetStatus();
-        if (!cancelled) setStatus(snapshot ?? FALLBACK);
-      } catch {
-        if (!cancelled) setStatus(FALLBACK);
-      }
-    })();
+    let duringSnapshot: UpdaterEvent[] | null = [];
+    const unsubscribe = clientApi.onUpdaterEvent((event) => {
+      eventRevision.current += 1;
+      duringSnapshot?.push(event);
+      setStatus((prev) => reduceUpdaterStatus(prev ?? FALLBACK, event));
+    });
+    const receiveSnapshot = (snapshot: UpdaterStatus | undefined) => {
+      if (cancelled) return;
+      const events = duringSnapshot ?? [];
+      duringSnapshot = null;
+      setStatus(events.reduce(reduceUpdaterStatus, snapshot ?? FALLBACK));
+    };
+    void clientApi.updaterGetStatus().then(receiveSnapshot, () => receiveSnapshot(undefined));
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
-  // 订阅主进程事件，增量合并到状态快照。
-  useEffect(() => {
-    const unsubscribe = clientApi.onUpdaterEvent((event) => {
-      setStatus((prev) => {
-        const base = prev ?? FALLBACK;
-        switch (event.type) {
-          case 'checking-for-update':
-            return { ...base, phase: 'checking', error: undefined };
-          case 'update-available':
-            return {
-              ...base,
-              phase: 'available',
-              availableVersion: event.version,
-              releaseNotes: event.releaseNotes ?? base.releaseNotes,
-              error: undefined,
-            };
-          case 'update-not-available':
-            return { ...base, phase: 'not-available', availableVersion: undefined };
-          case 'download-progress':
-            return { ...base, phase: 'downloading', percent: event.percent ?? base.percent };
-          case 'update-downloaded':
-            return {
-              ...base,
-              phase: 'downloaded',
-              percent: 100,
-              availableVersion: event.version ?? base.availableVersion,
-              releaseNotes: event.releaseNotes ?? base.releaseNotes,
-            };
-          case 'error':
-            return {
-              ...base,
-              phase: 'error',
-              error: event.message,
-              releaseUrl: event.releaseUrl ?? base.releaseUrl,
-            };
-          default:
-            return base;
-        }
-      });
-    });
-    return unsubscribe;
-  }, []);
-
   const check = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterCheck();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 错误经 updater:event(error) 反映 */
     }
   }, []);
 
   const download = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterDownload();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 错误经 updater:event(error) 反映 */
     }
@@ -122,9 +97,10 @@ export function useUpdater(): UseUpdaterResult {
   }, []);
 
   const openReleasePage = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterOpenReleasePage();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 打开外链失败，忽略 */
     }
@@ -133,7 +109,9 @@ export function useUpdater(): UseUpdaterResult {
   const setChannel = useCallback(async (preference: UpdaterStatus['preference']) => {
     try {
       const next = await clientApi.updaterSetChannel(preference);
-      if (next) setStatus(next);
+      if (next) {
+        for (const subscriber of channelStatusSubscribers) subscriber(next);
+      }
     } catch {
       /* 错误经 updater:event(error) 反映 */
     }

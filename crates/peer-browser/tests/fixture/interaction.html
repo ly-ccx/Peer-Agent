@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><title>Local dispatch receipts</title>
+<style>body{margin:0}button{position:relative;width:120px;height:40px}iframe{width:360px;height:160px;border:0}
+#holder{position:relative;width:max-content}#cover{position:absolute;inset:0;background:transparent}
+#hotcover{position:absolute;left:38px;top:0;width:70px;height:40px}
+</style>
+<div id="holder"><iframe title="Child controls" src="CHILD_ORIGIN/controls"></iframe></div>
+<div style="position:relative;display:inline-block"><button id="hot">Partial button</button><div id="hotcover"></div></div>
+<button aria-label="Repeat">Repeat</button><button aria-label="Repeat">Repeat</button>
+<button id="replace">Replaceable</button><input id="notes" aria-label="Notes">
+<script>
+window.counts={hot:0,cover:0,repeat:0,replace:0,childMask:0}
+hot.onclick=()=>counts.hot++
+hotcover.onpointerdown=()=>counts.cover++
+replace.onpointerdown=()=>counts.replace++
+document.querySelectorAll('[aria-label=Repeat]').forEach(e=>e.onclick=()=>counts.repeat++)
+window.coverChild=()=>{const mask=document.createElement('div');mask.id='cover';mask.onpointerdown=()=>counts.childMask++;holder.append(mask)}
+</script>

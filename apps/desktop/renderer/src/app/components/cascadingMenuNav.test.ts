@@ -7,7 +7,7 @@ import {
   resolveOpenGroupScrollTarget,
   stepEnabledIndex,
   type CascadingNavItem,
-} from './cascadingMenuNav.ts';
+} from '../../../../scripts/fixtures/cascading-menu/cascadingMenuNav.ts';
 
 const item = (disabled = false): CascadingNavItem => ({ disabled });
 

@@ -1,0 +1,89 @@
+.pa-overflow {
+  position: relative;
+  display: inline-flex;
+}
+.pa-overflow-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border-radius: var(--ui-radius-control);
+  border: 0;
+  background: transparent;
+  color: var(--graphite-base);
+  font-size: 0.9rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.pa-overflow-trigger:hover {
+  background: var(--chrome-hover);
+}
+.pa-overflow-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-raised);
+  box-shadow: var(--shadow-popover);
+}
+.pa-overflow-menu:focus,
+.pa-overflow-menu:focus-visible {
+  outline: none;
+}
+.pa-overflow-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--ui-radius-chip);
+  background: transparent;
+  box-shadow: none;
+  color: var(--graphite-base);
+  font-size: 0.78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+/* Beat ancestor button frames such as .llm-group-actions button and .ws-dialog button. */
+.pa-overflow-menu > button[role='menuitem'] {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  border-radius: var(--ui-radius-chip);
+  padding: 7px 10px;
+  width: 100%;
+  text-align: left;
+}
+.pa-overflow .pa-overflow-menu button[role="menuitem"]:focus-visible { outline: none; }
+.pa-overflow-menu > button[role='menuitem']:focus:not(:focus-visible) { outline: none; }
+.pa-overflow-menu button:is(:hover, :focus-visible):not(:disabled),
+.pa-overflow-menu > button[role='menuitem']:is(:hover, :focus-visible):not(:disabled) {
+  border: 0;
+  box-shadow: none;
+  background: var(--menu-item-hover);
+}
+.pa-overflow-menu button.danger,
+.pa-overflow-menu > button[role='menuitem'].danger {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--state-danger);
+}
+.pa-overflow-menu > button[role='menuitem'].danger:is(:hover, :focus-visible):not(:disabled) {
+  border: 0;
+  box-shadow: none;
+  background: var(--menu-item-hover);
+  color: var(--state-danger);
+}
+.pa-overflow-menu button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}

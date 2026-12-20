@@ -1,0 +1,73 @@
+{
+  "manifestVersion": 1,
+  "id": "custom_acp",
+  "displayName": "Custom ACP",
+  "shortDescription": "User-configured local stdio ACP agent",
+  "icon": "custom_acp",
+  "category": "custom_acp",
+  "transport": "acp_stdio",
+  "discovery": {
+    "binaryNames": [],
+    "staticDirsUnix": [],
+    "staticDirsWin": [],
+    "versionArgs": [
+      "--version"
+    ],
+    "defaultAcpArgs": [],
+    "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
+    "installHint": "Select an installed stdio ACP executable.",
+    "loginHint": "Use the agent’s native sign-in flow."
+  },
+  "authModes": [
+    {
+      "id": "byos",
+      "label": "Native account"
+    }
+  ],
+  "permissionMapping": {
+    "readonly": "Verified read-only tool set and write denial.",
+    "ask": "Core approval via ACP permission callbacks.",
+    "auto_workspace": "ACP callback checks current workspace grants.",
+    "full_access": "Core approval bridge with Vault exclusions and high-risk gates.",
+    "legacy": {
+      "approve_edits": "ask",
+      "workspace_write": "auto_workspace"
+    }
+  },
+  "capabilities": {
+    "directChat": true,
+    "workerEpisode": true,
+    "persistentThread": true,
+    "midTurnCancel": true,
+    "approvalBridge": true,
+    "modelCatalog": true,
+    "usageAccounting": true,
+    "mcpInjection": true,
+    "nativeBrowser": false
+  },
+  "settingsSchema": [
+    {
+      "key": "binaryPath",
+      "type": "path",
+      "section": "overview",
+      "hotReload": true,
+      "sensitive": false
+    },
+    {
+      "key": "launchArgs",
+      "type": "stringArray",
+      "section": "overview",
+      "hotReload": true,
+      "sensitive": false,
+      "default": []
+    },
+    {
+      "key": "idleReleaseMinutes",
+      "type": "number",
+      "section": "diagnostics",
+      "hotReload": true,
+      "sensitive": false,
+      "default": 60
+    }
+  ]
+}

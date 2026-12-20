@@ -18,13 +18,16 @@ files:
   - "dist/**/*"
   - "electron/**/*"
   - "!electron/**/*.test.*"
-  # workspace 包只需运行时的 dist 产物；排除源码与单测，避免 Node 原生加载器
-  # 读到 node_modules 下的 .ts 触发 ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING。
+  # workspace 包只需运行时的 dist 产物；排除源码、协议测试契约、测试夹具与单测，
+  # 避免 Node 原生加载器读到 node_modules 下的 .ts 触发 ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING。
+  # scripts/check-packaged-main-imports.mjs 按这份 files 列表模拟打包结果，并检查主进程入口能到达的每个模块。
   - "!node_modules/@peer-agent/*/src"
+  - "!node_modules/@peer-agent/*/contracts"
+  - "!node_modules/@peer-agent/*/test-fixtures"
   - "!node_modules/@peer-agent/*/tsconfig*.json"
-  # system-context 没有 dist：运行时入口就是 src/index.mjs，必须重新 include。
-  # 排除通配会把它整包 src 踢出 asar，导致 mac 打包后 Verify packaged runtime entries 失败。
-  - "node_modules/@peer-agent/system-context/src/**"
+  # interactive-content 的宿主运行时子路径直接指向 ESM 源码。
+  - "node_modules/@peer-agent/interactive-content/src/**/*.mjs"
+  - "!node_modules/@peer-agent/interactive-content/src/**/*.test.mjs"
 
 extraResources:
   # Dock 深浅色图标。正式包运行时由主进程根据外观模式动态选择。
@@ -36,12 +39,24 @@ extraResources:
       - "icon-macos-dock-dark.png"
       - "trayTemplate.png"
       - "trayTemplate@2x.png"
+      - "trayWorking0Template.png"
+      - "trayWorking0Template@2x.png"
+      - "trayWorking1Template.png"
+      - "trayWorking1Template@2x.png"
+      - "trayWorking2Template.png"
+      - "trayWorking2Template@2x.png"
+      - "trayWorking3Template.png"
+      - "trayWorking3Template@2x.png"
+      - "trayNeedsYouTemplate.png"
+      - "trayNeedsYouTemplate@2x.png"
   # Rust native binary (must be pre-built for target platform)
   - from: "../../target/release/"
     to: "bin/"
     filter:
       - "peer-credential-helper"
       - "peer-credential-helper.exe"
+      - "peer-native"
+      - "peer-native.exe"
   # 本地能力 Manifest
   - from: "../../capabilities/"
     to: "capabilities/"
@@ -107,7 +122,7 @@ linux:
   icon: build/icon.png
   category: Development
   executableName: peer-agent
-  synopsis: Local-first Task Flow Agent
+  synopsis: Persistent AI colleagues for every project
   # Linux ${arch} 默认是 x86_64 / amd64；阶段一只出 x64，文件名与 mac/win 的 x64 约定对齐。
   syncDesktopName: true
   desktop:

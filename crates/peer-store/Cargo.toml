@@ -1,0 +1,60 @@
+[package]
+name = "peer-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+test-fixtures = []
+
+[[example]]
+name = "fence-conformance"
+required-features = ["test-fixtures"]
+
+[[example]]
+name = "resource-conformance"
+required-features = ["test-fixtures"]
+
+[[example]]
+name = "durable-conformance"
+required-features = ["test-fixtures"]
+
+[[example]]
+name = "usage-conformance"
+required-features = ["test-fixtures"]
+
+[[example]]
+name = "model-config-conformance"
+required-features = ["test-fixtures"]
+
+[dependencies]
+fs2 = "0.4.3"
+image = { version = "=0.25.8", default-features = false, features = ["png", "webp"] }
+url = "2.5"
+hmac = "=0.12.1"
+regex = "1"
+peer-protocol = { path = "../peer-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+iana-time-zone = "0.1.65"
+sha2.workspace = true
+same-file = "1.0.6"
+rusqlite = { version = "=0.37.0", features = ["bundled", "limits", "hooks", "backup", "functions"] }
+tempfile = "3.23.0"
+time = { version = "=0.3.55", features = ["formatting", "parsing"] }
+uuid = { version = "=1.18.1", features = ["v4"] }
+yaml-rust2 = { version = "=0.13.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process", "system"] }
+
+[target.'cfg(windows)'.dependencies]
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+winsafe = { version = "=0.0.25", features = ["kernel"] }
+
+[dev-dependencies]
+peer-store = { path = "../peer-store", features = ["test-fixtures"] }
+proptest = { version = "=1.9.0", default-features = false, features = ["std"] }

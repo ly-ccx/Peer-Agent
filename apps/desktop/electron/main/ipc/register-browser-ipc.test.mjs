@@ -15,12 +15,6 @@ function createServices(calls) {
       capturePage: port('capture-page'),
       openExternal: port('open-external'),
     },
-    sessionImport: {
-      listSessionSources: port('list-session-sources'),
-      getPreflight: port('session-import-preflight'),
-      listSessionSites: port('list-session-sites'),
-      importSiteSession: port('import-site-session'),
-    },
     panelReveal: {
       acknowledge: port('acknowledge-panel-reveal'),
     },
@@ -51,7 +45,7 @@ function createHarness() {
   return { calls, registration, handlers, listeners };
 }
 
-test('browser owner registers Browser, Session Import, and FDA channels once', () => {
+test('browser owner registers Browser and FDA channels once', () => {
   const { registration, handlers, listeners } = createHarness();
 
   assert.equal(registration.owner, 'browser-ipc');
@@ -61,14 +55,12 @@ test('browser owner registers Browser, Session Import, and FDA channels once', (
     'browser:clear-site-data',
     'browser:capture-page',
     'browser:open-external',
-    'browser:list-session-sources',
-    'browser:session-import-preflight',
-    'browser:list-session-sites',
-    'browser:import-site-session',
     'browser:open-full-disk-access-settings',
     'browser:hide-fda-drag-float',
     'browser:get-app-drag-target',
     'browser:panel-reveal-ack',
+    'browser:prepare-partition',
+    'browser:control',
   ]);
   assert.deepEqual([...listeners.keys()], [
     'browser:fda-drag-float-dragging',
@@ -77,7 +69,7 @@ test('browser owner registers Browser, Session Import, and FDA channels once', (
   ]);
 });
 
-test('browser owner projects Browser and Session Import payloads', () => {
+test('browser owner projects Browser payloads', () => {
   const { calls, handlers } = createHarness();
   const sender = { id: 17 };
 
@@ -104,39 +96,13 @@ test('browser owner projects Browser and Session Import payloads', () => {
     handlers.get('browser:open-external')({ sender }, { url: 'https://example.com' }),
     'open-external-result',
   );
-  assert.equal(
-    handlers.get('browser:list-session-sources')({ sender }),
-    'list-session-sources-result',
-  );
-  assert.equal(
-    handlers.get('browser:session-import-preflight')({ sender }),
-    'session-import-preflight-result',
-  );
-  assert.equal(
-    handlers.get('browser:list-session-sites')({ sender }, { profileId: 'profile-1' }),
-    'list-session-sites-result',
-  );
-  assert.equal(
-    handlers.get('browser:import-site-session')(
-      { sender },
-      { profileId: 'profile-1', registrableDomains: ['example.com'] },
-    ),
-    'import-site-session-result',
-  );
 
   assert.deepEqual(calls, [
-    ['register', { webContentsId: 1 }],
-    ['unregister', { webContentsId: 2 }],
+    ['register', { webContentsId: 1 }, sender],
+    ['unregister', { webContentsId: 2 }, sender],
     ['clear-site-data', { url: 'https://example.com' }],
     ['capture-page', { webContentsId: 3, savePath: '/tmp/page.png', sender }],
     ['open-external', { url: 'https://example.com' }],
-    ['list-session-sources'],
-    ['session-import-preflight'],
-    ['list-session-sites', { profileId: 'profile-1' }],
-    ['import-site-session', {
-      profileId: 'profile-1',
-      registrableDomains: ['example.com'],
-    }],
   ]);
 });
 
@@ -192,7 +158,7 @@ test('browser owner preserves FDA payloads and synchronous returnValue semantics
       conversationId: 'conversation-a',
       ok: true,
       status: 'opened',
-    }],
+    }, sender],
     ['set-dragging', { dragging: true }],
     ['hide-float-sync'],
     ['start-app-drag', { appPath: '/Applications/Peer Agent.app' }, sender],
@@ -207,26 +173,18 @@ test('browser owner preserves default empty payloads', () => {
   handlers.get('browser:unregister-webcontents')({ sender });
   handlers.get('browser:clear-site-data')({ sender });
   handlers.get('browser:capture-page')({ sender });
-  handlers.get('browser:list-session-sources')({ sender });
-  handlers.get('browser:session-import-preflight')({ sender });
-  handlers.get('browser:list-session-sites')({ sender });
-  handlers.get('browser:import-site-session')({ sender });
   handlers.get('browser:open-full-disk-access-settings')({ sender });
   handlers.get('browser:panel-reveal-ack')({ sender });
   listeners.get('browser:fda-drag-float-dragging')({ sender });
   listeners.get('browser:start-app-drag')({ sender });
 
   assert.deepEqual(calls, [
-    ['register', {}],
-    ['unregister', {}],
+    ['register', {}, sender],
+    ['unregister', {}, sender],
     ['clear-site-data', {}],
     ['capture-page', { sender }],
-    ['list-session-sources'],
-    ['session-import-preflight'],
-    ['list-session-sites', {}],
-    ['import-site-session', {}],
     ['open-fda-settings', {}],
-    ['acknowledge-panel-reveal', {}],
+    ['acknowledge-panel-reveal', {}, sender],
     ['set-dragging', {}],
     ['start-app-drag', {}, sender],
   ]);

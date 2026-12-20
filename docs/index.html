@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="A project Bot that coordinates Agents, follows the work and brings back results with evidence. Open source, with local execution and authorization.">
-  <meta name="theme-color" content="#f7f8fa">
+  <meta name="description" content="Start with Peer across projects, bring Bots into group chats, and follow work in Matters with evidence you can inspect.">
+  <meta name="theme-color" content="#f4f5f8">
   <link rel="canonical" href="https://ly-ccx.github.io/Peer-Agent/">
   <link rel="icon" href="./favicon.png" type="image/png">
-  <title>Peer — hand over the work, keep the decisions</title>
+  <title>Peer — an AI colleague for each project</title>
   <script>
     try {
       var pref = localStorage.getItem('peer-theme') || 'system';
@@ -18,12 +18,19 @@
 </head>
 <body>
   <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
+
   <header class="site-header">
     <div class="wrap header-row">
-      <a class="brand" href="./" aria-label="Peer home"><img src="./logo-light.png" data-logo-light="./logo-light.png" data-logo-dark="./logo-dark.png" alt="" width="32" height="32">Peer</a>
+      <a class="brand" href="./" aria-label="Peer home">
+        <img src="./logo-light.png" data-logo-light="./logo-light.png" data-logo-dark="./logo-dark.png" alt="" width="28" height="28">
+        <span>Peer</span>
+        <span class="brand-tag" data-i18n="brand.preview">v0.1.0</span>
+      </a>
       <nav class="site-nav" aria-label="Main navigation">
         <a href="#product" data-i18n="nav.product">Product</a>
         <a href="#how" data-i18n="nav.how">How it works</a>
+        <a href="#capabilities" data-i18n="nav.capabilities">Features</a>
+        <a href="#local" data-i18n="nav.local">Local control</a>
         <a href="./docs.html" data-i18n="nav.docs">Docs</a>
         <a href="./changelog.html" data-i18n="nav.changelog">Changelog</a>
         <a href="#get" data-i18n="nav.download">Download</a>
@@ -31,129 +38,652 @@
       <div class="preferences" role="group" aria-label="Language and appearance">
         <button type="button" data-language="en" aria-pressed="true" disabled>EN</button>
         <button type="button" data-language="zh" aria-pressed="false" disabled>中文</button>
-        <button type="button" class="theme-button" data-theme-toggle data-site-control aria-label="Change appearance" disabled><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#theme"></use></svg></button>
+        <button type="button" class="theme-button" data-theme-toggle data-site-control aria-label="Change appearance" disabled>
+          <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#theme"></use></svg>
+        </button>
       </div>
     </div>
   </header>
+
   <main id="main" tabindex="-1">
-    <section class="hero wrap" id="product">
-      <p class="eyebrow" data-i18n="hero.eyebrow">Your projects. A working relationship.</p>
-      <h1><span data-i18n="hero.line1">Hand over the work.</span><span data-i18n="hero.line2">Keep the decisions.</span></h1>
-      <p class="intro" data-i18n="hero.body">One Bot for each project. Give it a goal, let it coordinate the work, and return for the decisions that need you. Execution, permissions and evidence stay under local control.</p>
-      <div class="actions">
-        <a class="button primary" href="#get"><span data-i18n="hero.download">Get the 0.1 preview</span><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg></a>
-        <a class="button" href="#how" data-i18n="hero.demo">See how work moves</a>
-      </div>
-      <p class="fine" data-i18n="hero.note">The project Bot experience is in the 0.1 preview. The 0.0 stable release uses the classic interface.</p>
-    </section>
-    <figure class="showcase wrap">
-      <div class="product-frame">
-        <img class="shot-light" src="./screenshots/project-bot-showcase-light.jpg" alt="Peer Desktop with three project Bots and a conversation about updating a website" data-i18n-alt="shot.alt" width="2560" height="1720" fetchpriority="high">
-        <img class="shot-dark" src="./screenshots/project-bot-showcase-dark.jpg" alt="Peer Desktop with three project Bots and a conversation about updating a website" data-i18n-alt="shot.alt" width="2560" height="1720">
-      </div>
-      <figcaption><span data-i18n="shot.caption">Actual Desktop interface · fictional projects and conversation</span><span data-i18n="shot.version">0.1 development build · not a real-model execution receipt</span></figcaption>
-    </figure>
+    <div class="hero-band">
+      <section class="hero wrap" id="product">
+        <p class="eyebrow eyebrow-pill" data-i18n="hero.eyebrow">Project Bot · v0.1.0</p>
+        <h1>
+          <span data-i18n="hero.line1">An AI colleague</span>
+          <span class="line-muted" data-i18n="hero.line2">for each project.</span>
+        </h1>
+        <p class="intro" data-i18n="hero.body">Start with Peer, the built-in global Bot. Check progress across projects, create a Project Bot with one-time approval, or invite two to six Bots into a group chat. Open a new conversation with Peer whenever you want to change topics.</p>
+        <div class="actions">
+          <a class="button primary" href="#get">
+            <span data-i18n="hero.download">Download Peer v0.1.0</span>
+            <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
+          </a>
+          <a class="button" href="#how" data-i18n="hero.demo">Follow an example Matter</a>
+        </div>
+        <ul class="hero-specs">
+          <li data-i18n="hero.spec1">MIT Open Source</li>
+          <li data-i18n="hero.spec2">Desktop · Native TUI &amp; CLI</li>
+          <li data-i18n="hero.spec3">Desktop on macOS, Windows and Linux x64</li>
+          <li data-i18n="hero.spec4">v0.1.0 stable · Rust Core</li>
+        </ul>
+      </section>
 
-    <section class="section wrap" id="work">
-      <div class="section-head">
-        <p class="eyebrow" data-i18n="cases.eyebrow">Start with something real</p>
-        <h2 data-i18n="cases.title">Give it the outcome you need.</h2>
-        <p data-i18n="cases.body">Code, documents and research can share the same working relationship. Start with a goal and a boundary; keep the relevant project close.</p>
-      </div>
-      <div class="case-grid">
-        <article class="case">
-          <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#terminal"></use></svg>
-          <h3 data-i18n="cases.fix.title">Investigate and repair</h3>
-          <p class="example" data-i18n="cases.fix.example">“Find why this request is slow, and fix the cause.”</p>
-          <p data-i18n="cases.fix.body">The Bot reads the project, narrows the scope and delegates bounded changes with criteria for checking the result.</p>
-          <p class="deliverable" data-i18n="cases.fix.result">Bring back: the explanation, a diff and the checks actually performed.</p>
-        </article>
-        <article class="case">
-          <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg>
-          <h3 data-i18n="cases.change.title">Move an engineering change</h3>
-          <p class="example" data-i18n="cases.change.example">“Update this feature across the project. Keep the API compatible.”</p>
-          <p data-i18n="cases.change.body">Independent work can move in parallel. Additions and corrections return to the Bot that holds the project context.</p>
-          <p class="deliverable" data-i18n="cases.change.result">Bring back: related changes, review findings and remaining gaps.</p>
-        </article>
-        <article class="case">
-          <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#search"></use></svg>
-          <h3 data-i18n="cases.research.title">Research and document</h3>
-          <p class="example" data-i18n="cases.research.example">“Compare these approaches and write down a recommendation.”</p>
-          <p data-i18n="cases.research.body">Keep sources, notes and deliverables with the project. Read documents and code alongside the main conversation.</p>
-          <p class="deliverable" data-i18n="cases.research.result">Bring back: a readable conclusion, source references and open questions.</p>
-        </article>
-      </div>
-    </section>
+      <figure class="showcase wrap" aria-label="Interactive product preview">
+        <div class="stage-bar">
+          <div class="segmented" role="tablist" aria-label="Product surfaces">
+            <button type="button" role="tab" data-stage-tab="desktop" aria-selected="true" aria-controls="panel-desktop" disabled>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#monitor"></use></svg>
+              <span data-i18n="stage.tab.desktop">Desktop · Project Bot</span>
+            </button>
+            <button type="button" role="tab" data-stage-tab="cli" aria-selected="false" tabindex="-1" aria-controls="panel-cli" disabled>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#terminal"></use></svg>
+              <span data-i18n="stage.tab.cli">Native terminal</span>
+            </button>
+            <button type="button" role="tab" data-stage-tab="capture" aria-selected="false" tabindex="-1" aria-controls="panel-capture" disabled>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg>
+              <span data-i18n="stage.tab.capture">Desktop capture</span>
+            </button>
+          </div>
+          <div class="scenario-pills" id="stage-scenarios" role="group" aria-label="Desktop workflow scenarios">
+            <button type="button" data-scenario="decision" aria-pressed="true" data-i18n="stage.sc.decision" disabled>Needs a decision</button>
+            <button type="button" data-scenario="review" aria-pressed="false" data-i18n="stage.sc.review" disabled>Work in progress</button>
+            <button type="button" data-scenario="verified" aria-pressed="false" data-i18n="stage.sc.verified" disabled>Delivered</button>
+          </div>
+        </div>
 
+        <div class="product-frame">
+          <!-- Panel 1: Interactive 3-Pane Project Bot Desktop Preview -->
+          <div id="panel-desktop" role="tabpanel" data-stage-panel="desktop">
+            <div class="sim-window">
+              <div class="sim-chrome">
+                <div class="traffic" aria-hidden="true"><span></span><span></span><span></span></div>
+                <div class="sim-title" data-i18n="sim.chromeTitle">Peer · Project Bots</div>
+                <div class="sim-badge-host" data-i18n="sim.chromeHost">Local execution</div>
+              </div>
+              <div class="sim-layout">
+                <aside class="sim-sidebar" aria-label="Project Bots">
+                  <div class="sim-sb-top">
+                    <div class="sim-sb-brand">
+                      <img src="./favicon.png" alt="" width="20" height="20">
+                      <div>
+                        <span>Peer</span>
+                        <small data-i18n="brand.preview">v0.1.0</small>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="sim-filter-row">
+                    <span data-i18n="sim.filterNeeds">Needs you</span>
+                    <span class="sim-pill-count">1</span>
+                  </div>
+                  <div class="sim-bot-list" role="listbox" aria-label="Sample project Bots">
+                    <button type="button" class="sim-bot-row" data-sim-bot="peer-agent" role="option" aria-selected="true" disabled>
+                      <span class="bot-avatar mint" aria-hidden="true">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 4v3M7 10a5 5 0 0 1 10 0v5a4 4 0 0 1-4 4h-2a4 4 0 0 1-4-4v-5Z"/><circle cx="10" cy="12" r=".8" fill="currentColor"/><circle cx="14" cy="12" r=".8" fill="currentColor"/></svg>
+                      </span>
+                      <span class="sim-bot-meta">
+                        <span class="sim-bot-head"><strong>Peer-Agent</strong><time>16:19</time></span>
+                        <span class="sim-bot-preview" data-i18n="sim.bot1.preview">Decide the scope of the fix</span>
+                        <span class="sim-bot-state needs" data-i18n="sim.bot1.state">Needs you · 1</span>
+                      </span>
+                    </button>
+                    <button type="button" class="sim-bot-row" data-sim-bot="docs-site" role="option" aria-selected="false" disabled>
+                      <span class="bot-avatar ice" aria-hidden="true">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 4v3M7 10a5 5 0 0 1 10 0v5a4 4 0 0 1-4 4h-2a4 4 0 0 1-4-4v-5Z"/><circle cx="10" cy="12" r=".8" fill="currentColor"/><circle cx="14" cy="12" r=".8" fill="currentColor"/></svg>
+                      </span>
+                      <span class="sim-bot-meta">
+                        <span class="sim-bot-head"><strong data-i18n="sim.bot2.name">Docs &amp; Website</strong><time>16:04</time></span>
+                        <span class="sim-bot-preview" data-i18n="sim.bot2.preview">One write Run and a read-only survey</span>
+                        <span class="sim-bot-state running" data-i18n="sim.bot2.state">Active · 1 Matter</span>
+                      </span>
+                    </button>
+                    <button type="button" class="sim-bot-row" data-sim-bot="research" role="option" aria-selected="false" disabled>
+                      <span class="bot-avatar plum" aria-hidden="true">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 4v3M7 10a5 5 0 0 1 10 0v5a4 4 0 0 1-4 4h-2a4 4 0 0 1-4-4v-5Z"/><circle cx="10" cy="12" r=".8" fill="currentColor"/><circle cx="14" cy="12" r=".8" fill="currentColor"/></svg>
+                      </span>
+                      <span class="sim-bot-meta">
+                        <span class="sim-bot-head"><strong data-i18n="sim.bot3.name">Research Notes</strong><time>15:42</time></span>
+                        <span class="sim-bot-preview" data-i18n="sim.bot3.preview">Report and references ready</span>
+                        <span class="sim-bot-state quiet" data-i18n="sim.bot3.state">Delivered</span>
+                      </span>
+                    </button>
+                  </div>
+                  <div class="sim-sb-footer">
+                    <span data-i18n="sim.sbFooter">Settings</span>
+                    <span>MIT</span>
+                  </div>
+                </aside>
+
+                <div class="sim-thread">
+                  <div class="sim-thread-head">
+                    <div class="sim-thread-id">
+                      <strong id="sim-thread-title">Peer-Agent</strong>
+                      <span id="sim-thread-sub">~/Develop/Peer-Agent · main</span>
+                    </div>
+                    <div class="sim-thread-tools">
+                      <span class="sim-chip" data-i18n="sim.wpBtn">Work Panel</span>
+                      <span class="sim-chip" data-i18n="sim.paneBtn">Documents</span>
+                    </div>
+                  </div>
+
+                  <div class="sim-stream">
+                    <div class="sim-user-msg" id="sim-user-msg">Find why the API router stalls on cold start. Keep public exports stable.</div>
+
+                    <div class="sim-bot-reply">
+                      <div class="sim-bot-label">
+                        <span data-i18n="sim.botRole">Project Bot</span>
+                      </div>
+                      <div class="sim-reply-body">
+                        <p id="sim-reply-body">I found a way to shorten startup. The Matter has one decision for you about plugin load order.</p>
+                      </div>
+                      <div class="sim-card" id="sim-delivery" hidden></div>
+                    </div>
+                  </div>
+
+                  <div class="sim-composer">
+                    <div class="sim-composer-text" id="sim-composer-text">Add context or reply to Peer-Agent…</div>
+                    <div class="sim-composer-bar">
+                      <div class="sim-composer-chips"><code>main</code></div>
+                      <span class="sim-send-circle" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <aside class="sim-workpanel" aria-label="Work Panel preview">
+                  <div class="sim-wp-head">
+                    <span data-i18n="sim.wpTitle">Work Panel</span>
+                  </div>
+                  <div class="sim-wp-attention">
+                    <span id="sim-wp-focus-label">Needs you</span>
+                    <strong id="sim-wp-focus-text">#12 · Router startup</strong>
+                  </div>
+                  <div class="sim-wp-section">
+                    <div class="sim-card">
+                      <div class="sim-card-head">
+                        <span id="sim-card-title">Quick decision</span>
+                        <span class="sim-card-tag warn" id="sim-card-tag">Needs you</span>
+                      </div>
+                      <div class="sim-card-detail" id="sim-card-detail">Can the fix defer loading optional plugins?</div>
+                      <div class="sim-card-actions" id="sim-card-actions">
+                        <span class="sim-btn-mini primary">Defer optional plugins</span>
+                        <span class="sim-btn-mini">Keep load order</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="sim-wp-section">
+                    <h4 data-i18n="sim.wpTasks">Selected Matter</h4>
+                    <div id="sim-wp-tasks">
+                      <div class="sim-task-item">
+                        <div class="sim-task-top"><span id="sim-matter-name">#12 · Router startup</span></div>
+                        <div class="sim-task-sub" id="sim-matter-status">Waiting for your decision</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="sim-wp-section">
+                    <h4 data-i18n="sim.wpAgents">Runs for this Matter</h4>
+                    <div id="sim-wp-agents">
+                      <div class="sim-task-item"><div class="sim-task-top"><span>Run · startup trace</span><span class="cli-muted">Completed</span></div></div>
+                      <div class="sim-task-item"><div class="sim-task-top"><span>Run · router fix</span><span class="cli-muted">Waiting for scope</span></div></div>
+                    </div>
+                  </div>
+                  <div class="sim-wp-section">
+                    <h4 data-i18n="sim.wpMaterials">Deliverables for this Matter</h4>
+                    <div id="sim-wp-materials">
+                      <div class="sim-material-row"><span>startup-trace.md</span><span>Preview</span></div>
+                    </div>
+                  </div>
+                </aside>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 2: CLI / peer TUI -->
+          <div id="panel-cli" role="tabpanel" data-stage-panel="cli" hidden>
+            <div class="cli-sim">
+              <div class="cli-chrome">
+                <div class="traffic" aria-hidden="true"><span></span><span></span><span></span></div>
+                <span>peer · Native terminal</span>
+                <span class="cli-good" data-i18n="sim.cliHost">Desktop holds execution</span>
+              </div>
+              <div class="cli-grid">
+                <div class="cli-pane-left">
+                  <div class="cli-heading"><span data-i18n="sim.cliBots">Bots</span><span>3</span></div>
+                  <div class="cli-bot-entry active">
+                    <div>› Peer-Agent <span class="cli-muted">16:19</span></div>
+                    <div class="cli-accent" data-i18n="sim.cliNeeds1">Needs you · 1</div>
+                    <div class="cli-muted" data-i18n="sim.cliPreview1">#12 · Router startup</div>
+                  </div>
+                  <div class="cli-bot-entry">
+                    <div>  <span data-i18n="sim.bot2.name">Docs &amp; Website</span> <span class="cli-muted">16:04</span></div>
+                    <div class="cli-muted" data-i18n="sim.cliNeeds2">Active · 1</div>
+                    <div class="cli-muted" data-i18n="sim.cliPreview2">#7 · Update the guide</div>
+                  </div>
+                  <div class="cli-bot-entry">
+                    <div>  <span data-i18n="sim.bot3.name">Research Notes</span> <span class="cli-muted">15:42</span></div>
+                    <div class="cli-muted" data-i18n="sim.cliNeeds3">Delivered · 1</div>
+                    <div class="cli-muted" data-i18n="sim.cliPreview3">#3 · Compare indexing options</div>
+                  </div>
+                </div>
+                <div class="cli-pane-right">
+                  <div class="cli-heading">
+                    <span data-i18n="sim.cliMatter">Peer-Agent › #12 Router startup</span>
+                  </div>
+                  <div class="cli-matter-section">
+                    <strong data-i18n="sim.cliAgreement">Agreement and deliverables</strong>
+                    <div data-i18n="sim.cliRequest">Keep public exports stable and verify cold-start behavior.</div>
+                    <code class="cli-muted">Peer-Agent · main@a4c921b → fix/router-startup</code>
+                  </div>
+                  <div class="cli-matter-section">
+                    <strong data-i18n="sim.cliExecution">Execution and evidence</strong>
+                    <div class="cli-muted" data-i18n="sim.cliRun">Run · startup trace · completed</div>
+                  </div>
+                  <div class="cli-matter-section">
+                    <strong data-i18n="sim.cliDiscussion">Discussion and decisions</strong>
+                    <div class="cli-card-box">
+                      <strong data-i18n="sim.cliCardTitle">Needs You · Quick decision</strong>
+                      <div data-i18n="sim.cliCardQuestion">Can the fix defer loading optional plugins?</div>
+                      <div class="cli-accent" data-i18n="sim.cliCardActions">[1] Defer optional plugins   [2] Keep load order</div>
+                    </div>
+                  </div>
+                  <div class="cli-status-bar"><span data-i18n="sim.cliHints">F4 Work Panel · F6 Focus · Ctrl+B Bots · Ctrl+T Take over</span></div>
+                  <div class="cli-prompt-box">
+                    <span data-i18n="sim.cliPrompt">› Comment on #12…</span>
+                    <span class="cli-muted" data-i18n="sim.cliTabHint">Tab · focus</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 3: Desktop renderer capture -->
+          <div id="panel-capture" role="tabpanel" data-stage-panel="capture" hidden>
+            <div class="capture-wrap" id="capture-home">
+              <img class="shot-light" src="./screenshots/project-bot-showcase-light.jpg" alt="Earlier Peer Desktop layout with three sample Project Bots" data-i18n-alt="shot.alt" width="1280" height="860">
+              <img class="shot-dark" src="./screenshots/project-bot-showcase-dark.jpg" alt="Earlier Peer Desktop layout with three sample Project Bots" data-i18n-alt="shot.alt" width="1280" height="860">
+            </div>
+          </div>
+        </div>
+
+        <figcaption>
+          <span id="stage-caption" data-i18n="stage.caption.interactive">Illustrated example of Peer’s 0.1 workflow</span>
+        </figcaption>
+      </figure>
+    </div>
+
+    <!-- Section 2: 5-Step Delegation Walkthrough -->
     <section class="section wrap" id="how">
       <div class="section-head">
-        <p class="eyebrow" data-i18n="how.eyebrow">How you work together</p>
-        <h2 data-i18n="how.title">One conversation. Work that keeps its context.</h2>
-        <p data-i18n="how.body">You should not have to manage every Agent turn. The project Bot is your point of contact as work is delegated, corrected and reviewed.</p>
+        <p class="eyebrow" data-i18n="how.eyebrow">A Matter from request to delivery</p>
+        <h2 data-i18n="how.title">Follow one piece of work.</h2>
+        <p data-i18n="how.body">A Matter ties the agreement, Runs, decisions and evidence to one numbered brief.</p>
       </div>
       <div class="walkthrough">
-        <div class="step-list" role="tablist" aria-label="Illustrated workflow">
-          <button type="button" role="tab" id="step-0" aria-controls="story-panel" aria-selected="true" data-story="0" disabled><span class="step-number">01</span><span data-i18n="story.0">Set the goal</span></button>
-          <button type="button" role="tab" id="step-1" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="1" disabled><span class="step-number">02</span><span data-i18n="story.1">Delegate the work</span></button>
-          <button type="button" role="tab" id="step-2" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="2" disabled><span class="step-number">03</span><span data-i18n="story.2">Add or correct</span></button>
-          <button type="button" role="tab" id="step-3" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="3" disabled><span class="step-number">04</span><span data-i18n="story.3">Review the result</span></button>
-          <button type="button" role="tab" id="step-4" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="4" disabled><span class="step-number">05</span><span data-i18n="story.4">Keep continuity</span></button>
+        <div class="step-list" role="tablist" aria-label="Delegation workflow stages">
+          <button type="button" role="tab" id="step-0" aria-controls="story-panel" aria-selected="true" data-story="0" disabled><span class="step-number">01</span><span data-i18n="story.0">Agree on done</span></button>
+          <button type="button" role="tab" id="step-1" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="1" disabled><span class="step-number">02</span><span data-i18n="story.1">Follow the Runs</span></button>
+          <button type="button" role="tab" id="step-2" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="2" disabled><span class="step-number">03</span><span data-i18n="story.2">Make a decision</span></button>
+          <button type="button" role="tab" id="step-3" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="3" disabled><span class="step-number">04</span><span data-i18n="story.3">Review the delivery</span></button>
+          <button type="button" role="tab" id="step-4" aria-controls="story-panel" aria-selected="false" tabindex="-1" data-story="4" disabled><span class="step-number">05</span><span data-i18n="story.4">Recover if interrupted</span></button>
         </div>
         <div>
-          <article class="story-panel" id="story-panel" role="tabpanel" aria-labelledby="story-title" tabindex="0">
-            <span class="badge" id="story-version">0.1 preview workflow</span>
-            <h3 id="story-title">Set the goal</h3>
-            <dl>
-              <dt data-i18n="story.goal">Your request</dt><dd id="story-request">Update the website for the current product. Keep the CLI entry point.</dd>
-              <dt data-i18n="story.bot">What the project Bot does</dt><dd id="story-bot">The project Bot reads the folder and existing rules, clarifies the outcome and identifies the boundaries before arranging execution.</dd>
-              <dt data-i18n="story.owner">Your part</dt><dd id="story-owner">State the goal and any constraints. Clarify only the decisions that change the outcome.</dd>
-            </dl>
+          <article class="story-panel" id="story-panel" role="tabpanel" aria-labelledby="step-0" tabindex="0">
+            <div>
+              <span class="badge" id="story-version">Example Matter</span>
+              <h3 id="story-title">Agree on done</h3>
+              <dl>
+                <dt data-i18n="story.goal">Your instruction</dt>
+                <dd id="story-request">“Investigate why this API endpoint stalls on cold start, and fix it without breaking public types.”</dd>
+                <dt data-i18n="story.bot">What the Bot does</dt>
+                <dd id="story-bot">The Bot gathers project context and opens a Matter with a goal and completion criteria.</dd>
+                <dt data-i18n="story.owner">What you can do</dt>
+                <dd id="story-owner">Set the outcome and name what you want to review.</dd>
+              </dl>
+            </div>
+            <div class="story-visual" id="story-visual" aria-label="Projected state for selected step">
+              <div class="sv-head"><span>Matter #12</span><span class="badge">Pending</span></div>
+              <div class="sv-row"><strong>Goal</strong><span>Reduce startup delay.</span></div>
+              <div class="sv-row"><strong>Done means</strong><span>Public exports stay stable and the regression check passes.</span></div>
+            </div>
           </article>
-          <p class="story-caption" data-i18n="story.caption">Choose a stage to read the example. This walkthrough is illustrative; it does not start Agents or execute commands.</p>
+          <p class="story-caption" data-i18n="story.caption">Choose a step to see how the Matter changes.</p>
           <noscript><p><a href="./docs.html#working">Read the complete workflow guide.</a></p></noscript>
         </div>
       </div>
     </section>
 
-    <section class="section wrap" id="mechanisms">
+    <!-- Section 3: Core Capabilities Bento Grid -->
+    <section class="section wrap" id="capabilities">
       <div class="section-head">
-        <p class="eyebrow" data-i18n="working.eyebrow">A project, not a disposable chat</p>
-        <h2 data-i18n="working.title">Less supervision. Clearer handoffs.</h2>
+        <p class="eyebrow" data-i18n="cap.eyebrow">Working with Peer</p>
+        <h2 data-i18n="cap.title">Find the right detail when you need it.</h2>
+        <p data-i18n="cap.body">Each project has a place for current work, its records and what the Bot has learned.</p>
       </div>
-      <div class="working-grid">
-        <article><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#history"></use></svg><div><h3 data-i18n="working.context.title">The project stays with you</h3><p data-i18n="working.context.body">The folder, project memory, goals and history remain available. Long work uses governed context and retrieval rather than relying on one endless transcript.</p></div></article>
-        <article><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg><div><h3 data-i18n="working.agents.title">Independent execution</h3><p data-i18n="working.agents.body">Work Agents have their own context and bounded goals. The main Bot coordinates additions and questions; execution still follows local permissions.</p></div></article>
-        <article><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#check"></use></svg><div><h3 data-i18n="working.result.title">Results with a basis</h3><p data-i18n="working.result.body">The Bot explains what changed, what was checked and what remains uncertain. Verification, acceptance and Git integration are distinct facts.</p></div></article>
-        <article><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#hand"></use></svg><div><h3 data-i18n="working.control.title">You keep control</h3><p data-i18n="working.control.body">Add context, change direction or ask to stop. User decisions and permissions are not replaced by an Agent saying it can handle them.</p></div></article>
+
+      <div class="bento-grid">
+        <article class="bento-card bento-span-7">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg><span data-i18n="bento.radar.kicker">Work Panel</span></div>
+            <h3 data-i18n="bento.radar.title">Start with what needs you.</h3>
+            <p data-i18n="bento.radar.body">Find numbered Matters first in the Work Panel. Open a Matter to review completion criteria, evidence and decisions, or leave a note in its own thread. Older history starts collapsed.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><a href="./docs.html#bot-coordination" data-i18n="bento.radar.coordination">Bot coordination and Routines</a></div>
+            <div class="mini-row">
+              <div><strong>Peer-Agent</strong> <span class="fine" data-i18n="bento.radar.row1Sub">Choose the scope of the fix</span></div>
+              <span class="mini-tag azure" data-i18n="bento.radar.row1">Needs You</span>
+            </div>
+            <div class="mini-row">
+              <div><strong>Docs &amp; Website</strong> <span class="fine" data-i18n="bento.radar.row2Sub">Waiting for the compatibility check</span></div>
+              <span class="mini-tag" data-i18n="bento.radar.row2">In Progress</span>
+            </div>
+            <div class="mini-row">
+              <div><strong>Architecture Research</strong> <span class="fine" data-i18n="bento.radar.row3Sub">Open the report and references</span></div>
+              <span class="mini-tag good" data-i18n="bento.radar.row3">Closed</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-5">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#git-branch"></use></svg><span data-i18n="bento.wt.kicker">Git lineage</span></div>
+            <h3 data-i18n="bento.wt.title">Keep Git writes in a separate worktree.</h3>
+            <p data-i18n="bento.wt.body">Delegated Git writes use a separate worktree by default, protecting uncommitted changes in your main folder. For multi-repository work, choose which repositories may change. Review the recorded base commit and evidence before integrating the result.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><code>main@a4c921b</code><span class="mini-tag" data-i18n="bento.wt.base">Base branch and commit</span></div>
+            <div class="mini-row"><code>fix/router-startup</code><span class="mini-tag azure" data-i18n="bento.wt.branch">Execution branch</span></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-4">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layers"></use></svg><span data-i18n="bento.route.kicker">From the terminal</span></div>
+            <h3 data-i18n="bento.route.title">The same work, in a native terminal.</h3>
+            <p data-i18n="bento.route.body">Run peer to open the native terminal. Ctrl+B opens Bots, group chats, Pages and Routines. Open a Matter to inspect a Run, answer a decision or message its main Bot. Ctrl+N adds a silent note.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><span data-i18n="bento.route.r1">Open or focus the Work Panel</span><kbd class="mini-tag">F4 / F6</kbd></div>
+            <div class="mini-row"><span data-i18n="bento.route.r2">Choose the shown decision option</span><kbd class="mini-tag">1 / 2</kbd></div>
+            <div class="mini-row"><span data-i18n="bento.route.r3">Switch Bots</span><kbd class="mini-tag">Ctrl+B</kbd></div>
+            <div class="mini-row"><span data-i18n="bento.route.r4">Request execution takeover</span><kbd class="mini-tag">Ctrl+T</kbd></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-4">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg><span data-i18n="bento.pane.kicker">Desktop work panel</span></div>
+            <h3 data-i18n="bento.pane.title">Watch a browser task or take over.</h3>
+            <p data-i18n="bento.pane.body">Follow a browser task beside the conversation and take over when needed. The Work Panel also shows Matter blockers, external links and engine handoffs.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><a href="./docs.html#workspace" data-i18n="bento.pane.pages">Markdown and HTML canvases</a></div>
+            <div class="mini-row"><a href="./docs.html#working" data-i18n="bento.pane.matter">Runs and evidence</a></div>
+            <div class="mini-row"><a href="./docs.html#desktop-shortcuts" data-i18n="bento.pane.shortcuts">Window shortcuts and send key</a></div>
+            <div class="mini-row"><a href="./docs.html#browser-sessions" data-i18n="bento.pane.browser">Browser sessions and profiles</a></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-4">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#target"></use></svg><span data-i18n="bento.mem.kicker">Project memory</span></div>
+            <h3 data-i18n="bento.mem.title">See what the Bot remembers.</h3>
+            <p data-i18n="bento.mem.body">Choose what Peer can remember and review pending suggestions. With Markdown-migrated data, open the project memory guide and topic notes in any text editor.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><code>MEMORY.md</code><span class="mini-tag" data-i18n="bento.mem.guide">Memory guide</span></div>
+            <div class="mini-row"><code>topics/&lt;slug&gt;.md</code><span class="mini-tag" data-i18n="bento.mem.topics">Topic details</span></div>
+            <div class="mini-row"><a href="./docs.html#memory" data-i18n="bento.mem.policy">Memory settings</a></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-7">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layers"></use></svg><span data-i18n="bento.engines.kicker">Execution engines</span></div>
+            <h3 data-i18n="bento.engines.title">Peer Core and local execution engines.</h3>
+            <p data-i18n="bento.engines.body">Use Peer Core with any configured model provider, or connect Codex CLI, Claude Code, OpenCode, Gemini CLI and other ACP agents. Switch engines, models and reasoning effort in place within the same conversation while context carries forward quietly.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><a href="./docs.html#execution-engines" data-i18n="bento.engines.link">Configure execution engines</a></div>
+            <div class="mini-row"><a data-i18n="bento.engines.mobile" href="./docs.html#remote-access">Native mobile apps and Remote Access</a></div>
+            <div class="mini-row"><a data-i18n="bento.engines.security" href="./docs.html#desktop-security">Execution sandbox and Computer Use</a></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-5">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#target"></use></svg><span data-i18n="bento.usage.kicker">Usage and budgets</span></div>
+            <h3 data-i18n="bento.usage.title">See usage and quotas in the sidebar.</h3>
+            <p data-i18n="bento.usage.body">See quota resets, budgets and activity beside your conversation. An offline price catalog keeps USD and CNY totals separate, with labeled estimates for opt-in subscription logs.</p>
+          </div>
+          <div class="bento-artifact">
+            <div class="mini-row"><a href="./docs.html#usage-quotas" data-i18n="bento.usage.link">Open the usage guide</a></div>
+          </div>
+        </article>
+
+        <article class="bento-card bento-span-12">
+          <div>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#check-circle"></use></svg><span data-i18n="cases.eyebrow">Example requests</span></div>
+            <h3 data-i18n="cases.title">Start with the result you want.</h3>
+          </div>
+          <div class="case-grid">
+            <div class="case">
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#terminal"></use></svg>
+              <h3 data-i18n="cases.fix.title">Investigate and repair</h3>
+              <p class="example" data-i18n="cases.fix.example">“Find why this request is slow, and fix the cause.”</p>
+              <p data-i18n="cases.fix.body">The Bot inspects the project and records what will count as done.</p>
+              <p class="deliverable" data-i18n="cases.fix.result">Review the cause, diff and regression check.</p>
+            </div>
+            <div class="case">
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg>
+              <h3 data-i18n="cases.change.title">Move an engineering change</h3>
+              <p class="example" data-i18n="cases.change.example">“Update this feature across the project. Keep the API compatible.”</p>
+              <p data-i18n="cases.change.body">Follow the write Run and use the Matter thread to give feedback on that change.</p>
+              <p class="deliverable" data-i18n="cases.change.result">Review the diff, verification and any open issues.</p>
+            </div>
+            <div class="case">
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#search"></use></svg>
+              <h3 data-i18n="cases.research.title">Research and document</h3>
+              <p class="example" data-i18n="cases.research.example">“Compare these approaches and write down a recommendation.”</p>
+              <p data-i18n="cases.research.body">Read the report and source material from the Matter.</p>
+              <p class="deliverable" data-i18n="cases.research.result">Review the conclusion, references and open questions.</p>
+            </div>
+          </div>
+        </article>
       </div>
     </section>
 
+    <!-- Section 4: Local Authority & Contract Chain -->
     <section class="section wrap" id="local">
-      <div class="boundary">
-        <div><p class="eyebrow" data-i18n="boundary.eyebrow">Local authority</p><h2 data-i18n="boundary.title">Your machine keeps the authority.</h2><p data-i18n="boundary.body">Models provide cognition and may run with a cloud provider. Peer handles local capability execution, permission decisions and evidence. What a model may receive follows the configured provider and context permissions.</p></div>
-        <ul><li data-i18n="boundary.permission">Operations stay within the granted scope. Project Agents do not approve permissions on your behalf.</li><li data-i18n="boundary.evidence">A completed reply is not proof of completed work. Checks and evidence determine what can be handed back.</li><li data-i18n="boundary.recovery">Recovery keeps the original context and history. Unknown operations are reconciled before any replay.</li></ul>
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="local.eyebrow">Local execution</p>
+        <h2 data-i18n="local.title">Your computer runs the tools.</h2>
+        <p data-i18n="local.body">The model works through the request. The interface keeps decisions and results in view. Local contracts enforce permission boundaries, and Evidence records what actually happened.</p>
       </div>
+
+      <div class="chain-rail" aria-label="Enforced capability execution chain">
+        <div class="chain-node">
+          <strong data-i18n="chain.1.title">Capability Provider</strong>
+          <span data-i18n="chain.1.desc">Local files, shell or connected tools</span>
+        </div>
+        <div class="chain-node">
+          <strong data-i18n="chain.2.title">Manifest</strong>
+          <span data-i18n="chain.2.desc">Declared scope and risk</span>
+        </div>
+        <div class="chain-node is-gate">
+          <strong data-i18n="chain.3.title">Runtime Projection</strong>
+          <span data-i18n="chain.3.desc">Available tools for this context</span>
+        </div>
+        <div class="chain-node">
+          <strong data-i18n="chain.4.title">Tool Call</strong>
+          <span data-i18n="chain.4.desc">A structured request to run a tool</span>
+        </div>
+        <div class="chain-node is-gate">
+          <strong data-i18n="chain.5.title">PermissionGrant</strong>
+          <span data-i18n="chain.5.desc">Local authorization before execution</span>
+        </div>
+        <div class="chain-node is-gate">
+          <strong data-i18n="chain.6.title">Evidence</strong>
+          <span data-i18n="chain.6.desc">Recorded execution and return values</span>
+        </div>
+      </div>
+
+      <div class="boundary-grid">
+        <article class="boundary-card">
+          <h3><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#shield"></use></svg><span data-i18n="boundary.local.title">One local core across Desktop and terminal</span></h3>
+          <p data-i18n="boundary.local.body">Desktop and the native terminal share the same local core. The core builds for macOS, Linux and Windows MSVC.</p>
+          <ul>
+            <li data-i18n="boundary.local.1">Your project files, memory, credentials and authorization records are managed on your machine.</li>
+            <li data-i18n="boundary.local.2">Open a Run to see its evidence, including the commands and results it recorded.</li>
+            <li data-i18n="boundary.local.3">Shell input diagnostics let a worker correct a rejected request. Recovery keeps interrupted work and its evidence available.</li>
+          </ul>
+        </article>
+        <article class="boundary-card">
+          <h3><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#lock"></use></svg><span data-i18n="boundary.cloud.title">Choose how to connect a model</span></h3>
+          <p data-i18n="boundary.cloud.body">Connect a cloud API or a local endpoint. A selected cloud provider receives the context admitted to its model request.</p>
+          <ul>
+            <li data-i18n="boundary.cloud.1">Use the provider’s credential field to store keys through Peer’s native credential helper.</li>
+            <li data-i18n="boundary.cloud.2">Set a monthly spend budget for Gemini API-key channels and calibrate it against AI Studio spend.</li>
+          </ul>
+          <p><a href="./docs.html#model-budget" data-i18n="boundary.cloud.guide">Model and budget setup</a></p>
+        </article>
+      </div>
+
       <div class="ecosystem">
-        <strong data-i18n="ecosystem.title">Build on an open runtime</strong>
-        <a href="./docs.html#cli">CLI</a><a href="./docs.html#mcp">MCP</a><a href="./docs.html#skill">Skills</a><a href="./docs.html#plugin">Plugins</a><a href="./docs.html#model">Models</a><a href="./docs.html#runtime">Runtime SDK</a>
+        <strong data-i18n="ecosystem.title">Explore the guides</strong>
+        <a href="./docs.html#cli">CLI</a>
+        <a href="./docs.html#mcp">MCP</a>
+        <a href="./docs.html#skill">Skills</a>
+        <a href="./docs.html#plugin">Plugins</a>
+        <a href="./docs.html#model">Models</a>
+        <a href="./docs.html#runtime">Rust Core</a>
       </div>
-      <p class="fine" data-i18n="ecosystem.body">Desktop and CLI share the same local runtime. Models, MCP, Skills and Plugins add capabilities through governed contracts.</p>
     </section>
 
+    <!-- Section 5: Download & Entry Points -->
     <section class="section wrap" id="get">
-      <div class="section-head"><p class="eyebrow" data-i18n="download.eyebrow">Choose your entry point</p><h2 data-i18n="download.title">Start a working relationship.</h2><p data-i18n="download.body">Choose the project Bot preview, the classic stable release, or the terminal. Read the release notes for platform availability and upgrade guidance.</p></div>
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="download.eyebrow">Desktop or terminal</p>
+        <h2 data-i18n="download.title">Install Peer.</h2>
+        <p data-i18n="download.body">Install Peer v0.1.0 on Desktop or in the terminal. Back up your Peer data before upgrading from an earlier release.</p>
+      </div>
+
       <div class="download-grid">
-        <article class="release-card"><span class="badge" data-i18n="release.preview">Project Bot preview</span><p class="version">0.1.0-rc.29</p><p data-i18n="release.preview.body">The 0.1 interface shown here: project Bots, delegated work, memory, goals and a side-by-side workspace. Preview software is still evolving.</p><a class="button primary" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.1.0-rc.29"><span data-i18n="release.preview.action">Open preview downloads</span><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg></a><p class="fine" data-i18n="release.preview.note">Back up the full data directory before upgrading. Follow the release-specific compatibility notes.</p></article>
-        <article class="release-card"><span class="badge" data-i18n="release.stable">Classic stable release</span><p class="version">0.0.18</p><p data-i18n="release.stable.body">The 0.0 release uses the classic workflow interface. It does not include the default 0.1 project Bot experience shown above.</p><a class="button" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18"><span data-i18n="release.stable.action">Open stable downloads</span><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg></a><p class="fine" data-i18n="release.stable.note">The current stable and preview channels are separate. Choose the one that matches the experience you need.</p></article>
+        <article class="release-card is-featured">
+          <div class="release-top">
+            <span class="badge" data-i18n="release.preview">Stable release</span>
+          </div>
+          <p class="version" data-i18n="release.preview.ver">v0.1.0</p>
+          <p data-i18n="release.preview.body">Use global Peer, Project Bots, group chats and Matters on Desktop or in the native terminal. Built on one unified Rust Core with Peer Core and local CLI/ACP engines.</p>
+          <div class="platform-tags">
+            <span>macOS (.dmg)</span>
+            <span>Windows (.exe)</span>
+            <span>Linux x64 (.AppImage / .deb)</span>
+          </div>
+          <a class="button primary" href="https://github.com/ly-ccx/Peer-Agent/releases/latest">
+            <span data-i18n="release.preview.action">Download v0.1.0</span>
+            <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
+          </a>
+          <p class="fine" data-i18n="release.preview.note">Desktop builds on rc.55 with automatic updates graduate directly to v0.1.0. Back up ~/.peer-agent before upgrading.</p>
+        </article>
+
+        <article class="release-card">
+          <div class="release-top">
+            <span class="badge" data-i18n="release.stable">Pre-release channel</span>
+          </div>
+          <p class="version" data-i18n="release.stable.ver">beta / rc</p>
+          <p data-i18n="release.stable.body">Early builds for upcoming releases before they reach the stable channel. Opt in from Desktop Settings → Updates &amp; About or npm @rc.</p>
+          <div class="platform-tags">
+            <span>npm @rc</span>
+          </div>
+          <a class="button" href="https://github.com/ly-ccx/Peer-Agent/releases">
+            <span data-i18n="release.stable.action">Browse all releases</span>
+            <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
+          </a>
+          <p class="fine" data-i18n="release.stable.note">Stable and pre-release are separate channels. Back up local state before switching.</p>
+        </article>
       </div>
+
+      <div class="mobile-download" id="download-mobile">
+        <div class="mobile-download-head">
+          <p class="eyebrow" data-i18n="mobile.eyebrow">On your phone</p>
+          <h3 data-i18n="mobile.title">Get Peer on your phone.</h3>
+          <p data-i18n="mobile.body">Android ships a direct-install APK with each release. iOS TestFlight is in preparation; you can build the iOS app from source with Xcode.</p>
+        </div>
+        <div class="mobile-download-grid">
+          <article class="release-card">
+            <div class="release-top">
+              <span class="badge">Android</span>
+            </div>
+            <p data-i18n="mobile.android.note">Android 9+ (arm64-v8a and x86_64). On first install, allow unknown apps when the system asks.</p>
+            <a class="button primary" id="download-android" href="https://github.com/ly-ccx/Peer-Agent/releases">
+              <span data-i18n="mobile.android.action">Download Android APK</span>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
+            </a>
+          </article>
+          <article class="release-card">
+            <div class="release-top">
+              <span class="badge">iOS</span>
+            </div>
+            <p data-i18n="mobile.ios.status">TestFlight in preparation · Build from source with Xcode</p>
+            <a class="button" id="download-ios-source" href="https://github.com/ly-ccx/Peer-Agent/tree/main/apps/mobile-ios">
+              <span data-i18n="mobile.ios.action">View iOS source</span>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
+            </a>
+          </article>
+        </div>
+      </div>
+
       <div class="cli-install" id="download-cli">
-        <div><h3 data-i18n="cli.title">Prefer the terminal?</h3><p class="fine" data-i18n="cli.body">Install peer for the TUI and scripted entry points. The rc channel corresponds to the project Bot preview.</p><a class="fine" href="./docs.html#cli" data-i18n="cli.guide">CLI guide</a></div>
-        <div><div class="cli-choice" role="group" aria-label="CLI release channel"><button type="button" data-cli-channel="rc" aria-pressed="true" data-i18n="cli.preview" disabled>Preview · @rc</button><button type="button" data-cli-channel="latest" aria-pressed="false" data-i18n="cli.stable" disabled>Stable · @latest</button></div><div class="command"><code id="cli-command">npm install -g @peer-agent/cli@rc</code><button type="button" class="copy-button" data-copy-target="cli-command" data-copy-status="copy-status" disabled><svg class="icon" aria-hidden="true"><use href="./site/icons.svg#copy"></use></svg><span data-i18n="copy">Copy</span></button></div><p class="fine" id="copy-status" aria-live="polite"></p></div>
+        <div>
+          <h3 data-i18n="cli.title">Open Peer from the terminal</h3>
+          <p class="fine" data-i18n="cli.body">Run peer to open the Bot bound to your folder or, from an unbound folder, the global Peer Bot. If it’s hidden, peer opens the Bot list. Use peer --global to open it from anywhere, even when hidden. The terminal and Desktop share your Bots and local work.</p>
+          <a class="fine" href="./docs.html#cli" data-i18n="cli.guide">CLI guide</a>
+        </div>
+        <div>
+          <div class="cli-choice" role="group" aria-label="CLI release channel">
+            <button type="button" data-cli-channel="latest" aria-pressed="true" data-i18n="cli.stable" disabled>Stable · @latest</button>
+            <button type="button" data-cli-channel="rc" aria-pressed="false" data-i18n="cli.preview" disabled>Pre-release · @rc</button>
+          </div>
+          <div class="command">
+            <code id="cli-command">npm install -g @peer-agent/cli</code>
+            <button type="button" class="copy-button" data-copy-target="cli-command" data-copy-status="copy-status" disabled>
+              <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#copy"></use></svg>
+              <span data-i18n="copy">Copy</span>
+            </button>
+          </div>
+          <div class="cli-presets" aria-label="Common peer commands">
+            <code>peer</code>
+            <code>peer --global</code>
+            <code>peer matter list</code>
+            <code>peer doctor</code>
+            <code>peer models</code>
+            <code>peer sessions</code>
+          </div>
+          <p class="fine" id="copy-status" aria-live="polite"></p>
+        </div>
       </div>
-      <div class="release-status"><p data-i18n="release.status">Release facts checked on 2026-10-29: stable 0.0.18; preview 0.1.0-rc.29, which includes the recent supervision and withdrawal fixes.</p><a href="https://github.com/ly-ccx/Peer-Agent/releases" data-i18n="release.all">All releases and current assets</a></div>
+
+      <div class="release-status">
+        <span data-i18n="release.status">Download availability is determined by published GitHub Releases and npm dist-tags.</span>
+        <a href="https://github.com/ly-ccx/Peer-Agent/releases" data-i18n="release.all">All releases and assets</a>
+      </div>
     </section>
   </main>
-  <footer class="site-footer"><div class="wrap footer-row"><span data-i18n="footer.copy">Peer · open source under MIT</span><nav class="footer-links" aria-label="Footer"><a href="./docs.html" data-i18n="nav.docs">Docs</a><a href="./changelog.html" data-i18n="footer.notes">Release notes</a><a href="https://github.com/ly-ccx/Peer-Agent" data-i18n="footer.source">Source code</a><a href="https://github.com/ly-ccx/Peer-Agent/issues" data-i18n="footer.issues">Feedback</a></nav></div></footer>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <span data-i18n="footer.copy">Peer · open source under MIT</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+        <a href="./changelog.html" data-i18n="footer.notes">Release notes</a>
+        <a href="https://github.com/ly-ccx/Peer-Agent" data-i18n="footer.source">Source code</a>
+        <a href="https://github.com/ly-ccx/Peer-Agent/issues" data-i18n="footer.issues">Feedback</a>
+      </nav>
+    </div>
+  </footer>
+
   <script type="module" src="./site/home.mjs"></script>
 </body>
 </html>

@@ -11,9 +11,11 @@ function createHarness() {
   const registrations = createSkillsIpcRegistrations({
     skills: {
       list: port('list'),
+      listInstallTargets: port('list-install-targets'),
       getDetail: port('get-detail'),
       refresh: port('refresh'),
       upload: port('upload'),
+      saveFromPrompt: port('save-from-prompt'),
       enable: port('enable'),
       disable: port('disable'),
       listAvailable: port('list-available'),
@@ -57,6 +59,7 @@ test('skills IPC has one owner for the exact canonical channel set', () => {
     'skills:link',
     'skills:list',
     'skills:list-available',
+    'skills:list-install-targets',
     'skills:marketplace:get-detail',
     'skills:marketplace:install',
     'skills:marketplace:list',
@@ -65,6 +68,7 @@ test('skills IPC has one owner for the exact canonical channel set', () => {
     'skills:qoder:list-taxonomies',
     'skills:qoder:query',
     'skills:refresh',
+    'skills:save-from-prompt',
     'skills:skillhub:get-detail',
     'skills:skillhub:get-status',
     'skills:skillhub:install',
@@ -80,11 +84,13 @@ test('skills IPC has one owner for the exact canonical channel set', () => {
 test('skills IPC preserves payload and result projection', async () => {
   const { calls, handlers } = createHarness();
 
+  assert.equal(await handlers.get('skills:list-install-targets')(), 'list-install-targets');
   assert.equal(await handlers.get('skills:list')(null, { workspacePaths: ['/workspace/a', '/workspace/b'] }), 'list');
   assert.equal(await handlers.get('skills:get-detail')(null, { skillId: 'skill-1', workspacePath: '/workspace/b' }), 'get-detail');
   assert.equal(await handlers.get('skills:get-detail')(null), 'get-detail');
   assert.equal(await handlers.get('skills:refresh')(null, { workspacePaths: ['/workspace/a'] }), 'refresh');
   assert.equal(await handlers.get('skills:upload')(null, { zipBase64: 'emlw' }), 'upload');
+  assert.equal(await handlers.get('skills:save-from-prompt')(null, { operationId: 'op' }), 'save-from-prompt');
   assert.equal(await handlers.get('skills:enable')(null, { skillId: 'skill-1', workspacePath: '/workspace/a' }), 'enable');
   assert.equal(await handlers.get('skills:disable')(null, { skillId: 'skill-1', workspacePath: '/workspace/b' }), 'disable');
   assert.equal(await handlers.get('skills:list-available')(), 'list-available');
@@ -102,15 +108,18 @@ test('skills IPC preserves payload and result projection', async () => {
   assert.equal(await handlers.get('skills:skillhub:list-categories')(), 'skillhub-list-categories');
   assert.equal(await handlers.get('skills:qoder:query')(null, { page: 1, keyword: 'pdf' }), 'qoder-query');
   assert.equal(await handlers.get('skills:qoder:get-detail')(null, { skillId: 'official03866510' }), 'qoder-get-detail');
-  assert.equal(await handlers.get('skills:qoder:install')(null, { skillId: 'official03866510' }), 'qoder-install');
+  const batch = { skillId: 'official03866510', scope: 'workspace', targets: [{ workspaceId: 'peer-dev' }, { workspaceId: 'st' }] };
+  assert.equal(await handlers.get('skills:qoder:install')(null, batch), 'qoder-install');
   assert.equal(await handlers.get('skills:qoder:list-taxonomies')(), 'qoder-list-taxonomies');
 
   assert.deepEqual(calls, [
+    ['list-install-targets'],
     ['list', ['/workspace/a', '/workspace/b']],
     ['get-detail', 'skill-1', '/workspace/b'],
     ['get-detail', undefined, undefined],
     ['refresh', ['/workspace/a']],
     ['upload', 'emlw'],
+    ['save-from-prompt', { operationId: 'op' }],
     ['enable', 'skill-1', '/workspace/a'],
     ['disable', 'skill-1', '/workspace/b'],
     ['list-available'],
@@ -128,7 +137,7 @@ test('skills IPC preserves payload and result projection', async () => {
     ['skillhub-list-categories'],
     ['qoder-query', { page: 1, keyword: 'pdf' }],
     ['qoder-get-detail', { skillId: 'official03866510' }],
-    ['qoder-install', { skillId: 'official03866510' }],
+    ['qoder-install', batch],
     ['qoder-list-taxonomies'],
   ]);
 });

@@ -1,0 +1,9 @@
+/* Official registry marks paint with the catalog ink. Paper and Obsidian swap the same variable. */
+svg.runtime-brand-icon {
+  display: block;
+  color: var(--runtime-brand-paper, var(--graphite-base));
+}
+
+[data-theme="dark"] svg.runtime-brand-icon {
+  color: var(--runtime-brand-obsidian, var(--graphite-base));
+}

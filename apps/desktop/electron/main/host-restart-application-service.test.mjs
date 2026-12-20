@@ -46,7 +46,7 @@ test('explicit hostDir wins and pending-task persistence failure does not block 
     },
   });
 
-  const result = service.restart({
+  const result = await service.restart({
     hostDir: '/explicit/host',
     pendingTask: { prompt: 'continue' },
   });
@@ -59,7 +59,7 @@ test('explicit hostDir wins and pending-task persistence failure does not block 
   assert.deepEqual(result, { hostDir: '/explicit/host', port: undefined });
 });
 
-test('workspace fallback remains unchanged when it is not a lab workspace', () => {
+test('workspace fallback remains unchanged when it is not a lab workspace', async () => {
   const service = createHostRestartApplicationService({
     workspaceRoot: '/work/peer-agent',
     writePendingTask: () => assert.fail('no pending task should be persisted'),
@@ -67,7 +67,7 @@ test('workspace fallback remains unchanged when it is not a lab workspace', () =
     restartHost: (options) => options,
   });
 
-  assert.deepEqual(service.restart(), {
+  assert.deepEqual(await service.restart(), {
     hostDir: '/work/peer-agent',
     port: undefined,
   });

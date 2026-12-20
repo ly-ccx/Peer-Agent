@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-const readSource = () => readFile(new URL('./CascadingMenu.tsx', import.meta.url), 'utf8');
+const readSource = () => readFile(new URL('../../../../scripts/fixtures/cascading-menu/CascadingMenu.tsx', import.meta.url), 'utf8');
 
 test('submenu open/group scroll effect does not depend on activeItemIndex', async () => {
   const source = await readSource();

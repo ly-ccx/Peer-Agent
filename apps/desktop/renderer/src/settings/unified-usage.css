@@ -1,0 +1,5 @@
+.usage-official-window { display: grid; gap: 4px; font-size: 12px; }
+.usage-official-window progress { width: 100%; height: 6px; appearance: none; }
+.usage-official-window progress::-webkit-progress-bar { background: var(--control-fill); border-radius: var(--ui-radius-pill); }
+.usage-official-window progress::-webkit-progress-value { background: var(--graphite-soft); border-radius: var(--ui-radius-pill); }
+.usage-soft-warning { color: var(--state-warning); }

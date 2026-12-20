@@ -1,6 +1,11 @@
+import type { TranslationKey } from '@peer-agent/i18n';
+import { useDesktopI18n } from '../../app/I18nContext';
+import { useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
 import type { CapabilityManifest } from '@peer-agent/protocol';
-import { useEffect, useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
+import { useResourceRead } from '../../ui/resources/useResourceState';
 import { clientApi } from '../../clientApi';
+import { readInstalledSkills } from './read-installed-skills';
 import { PeerIcon } from '../../ui/icons';
 import {
   buildCapabilityWorkbenchItems,
@@ -15,9 +20,9 @@ import { CapabilityTabs } from './CapabilityTabs';
 import { McpSettingsPanel } from '../../app/components/McpSettingsPanel';
 import { SkillsPanel } from './SkillsPanel';
 
-const TAB_DESCRIPTIONS: Record<CapabilityWorkbenchTab, string> = {
-  skills: 'Skill 由云端 Agent 调度，描述任务编排、确认点和所需能力；本地 Skill 依赖客户端授权能力执行。',
-  mcp: 'MCP 是工具/资源/提示通信协议；云端 MCP 直连云 Agent，本地 MCP 通过客户端授权链调度。',
+const TAB_DESCRIPTIONS: Record<CapabilityWorkbenchTab, TranslationKey> = {
+  skills: 'skillMarket.skillIntro',
+  mcp: 'skillMarket.mcpIntro',
 };
 
 function firstItemForTab(items: readonly CapabilityWorkbenchItem[], tab: CapabilityWorkbenchTab) {
@@ -29,49 +34,53 @@ export function CapabilityWorkbench({
 }: {
   readonly capabilities: readonly CapabilityManifest[];
 }) {
+  const i18n = useDesktopI18n();
+  const navigate = useGuardedNavigation();
   const items = useMemo(() => buildCapabilityWorkbenchItems(capabilities), [capabilities]);
   const baseCounts = useMemo(() => countCapabilityWorkbenchItems(items), [items]);
+  const tabsId = useId();
   const [activeTab, setActiveTab] = useState<CapabilityWorkbenchTab>('skills');
   const [selectedItem, setSelectedItem] = useState<CapabilityWorkbenchItem | null>(() =>
     firstItemForTab(items, 'skills'),
   );
   const [skillsUploadOpen, setSkillsUploadOpen] = useState(false);
-  const [skillsCount, setSkillsCount] = useState(0);
-  const [mcpCount, setMcpCount] = useState(0);
-  useEffect(() => {
-    void clientApi.mcpListInstalled().then((list) => setMcpCount(list.length)).catch(() => {});
-  }, []);
+  const installed = useResourceRead('capability-counts', async () => {
+    const [skills, mcp] = await Promise.all([readInstalledSkills(), clientApi.mcpListInstalled()]);
+    return { skills: skills.list.length, mcp: mcp.length };
+  });
+  const [skillsCount, setSkillsCount] = useState<number | null>(null);
+  const [mcpCount, setMcpCount] = useState<number | null>(null);
   const counts = useMemo(
-    () => ({ ...baseCounts, skills: skillsCount, mcp: mcpCount }),
-    [baseCounts, skillsCount, mcpCount],
+    () => ({ ...baseCounts, skills: skillsCount ?? installed.value?.skills ?? null, mcp: mcpCount ?? installed.value?.mcp ?? null }),
+    [baseCounts, skillsCount, mcpCount, installed.value],
   );
   const sections = useMemo(() => groupCapabilityItems(items, activeTab), [activeTab, items]);
 
   const changeTab = (tab: CapabilityWorkbenchTab) => {
-    setActiveTab(tab);
-    setSelectedItem(firstItemForTab(items, tab));
+    navigate(() => { setActiveTab(tab); setSelectedItem(firstItemForTab(items, tab)); });
   };
 
   return (
     <section className={`capability-workbench ${activeTab === 'skills' || activeTab === 'mcp' ? 'skills-active' : ''} ${activeTab === 'skills' ? 'marketplace' : ''}`}>
       <main className="capability-workbench-main">
         <div className="capability-tabs-row">
-          <CapabilityTabs activeTab={activeTab} counts={counts} onChange={changeTab} />
+          <CapabilityTabs idPrefix={tabsId} activeTab={activeTab} counts={counts} onChange={changeTab} />
           {activeTab === 'skills' && (
             <button
               type="button"
-              className="skill-upload-btn"
+              className="ui-button is-compact skill-upload-btn"
               onClick={() => setSkillsUploadOpen(true)}
             >
               <PeerIcon name="plus" size={14} />
-              上传技能
+              {i18n.t('skillMarket.fromFile')}
             </button>
           )}
         </div>
 
-        <p className="capability-hero-copy">{TAB_DESCRIPTIONS[activeTab]}</p>
+        {installed.error ? <p className="ui-form-feedback" role="status">{i18n.t('skillMarket.countStale')} <button type="button" className="ui-button is-compact" onClick={() => void installed.reload()}>{i18n.t('skillMarket.reload')}</button></p> : null}
+        <p className="capability-hero-copy">{i18n.t(TAB_DESCRIPTIONS[activeTab])}</p>
 
-        <div className="capability-sections">
+        <div className="capability-sections" role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-tab-${activeTab}`} tabIndex={0}>
           {activeTab === 'skills' ? (
             <SkillsPanel
               uploadOpen={skillsUploadOpen}

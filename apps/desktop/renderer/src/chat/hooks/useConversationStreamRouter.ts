@@ -1,3 +1,4 @@
+import { isGeminiUsageLimit } from '../state/streamResume';
 // 应用级单例流订阅路由器（方案 C / 甲-1）。
 //
 // 根因背景：
@@ -11,11 +12,11 @@
 //   把每个事件路由到对应会话桶。于是：
 //     - 前台会话（cid === activeConversationId）的正文/思考 delta 走打字机平滑吐字；
 //     - 后台会话（cid !== activeConversationId）的 delta 直接整段写入其桶（不做逐字动画）；
-//     - 终结类事件（done/aborted/error）清理对应桶的运行态并把表达层落回主进程持久化。
+//     - 终结类事件（done/aborted/error）只清理对应桶的表达层运行态。
 //   组件不再持有会话运行态，切会话只是「换订阅 key」，物理上不存在被复用的 messages 槽位。
 //
-// 真值边界：发送链路与用量账本真值仍在主进程；本路由器只把主进程下发的事件映射到表达层，
-//   并通过 conversationsReplaceMessages 把内存消息回写主进程的开放袋（与原 hook 一致）。
+// 真值边界：发送、终态消息持久化与用量账本真值仍在主进程；本路由器只映射表达层。
+//   迟到的终止事件不得用旧的全量消息快照覆盖主进程已追加的下一轮占位。
 
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 
@@ -41,7 +42,6 @@ import {
   EMPTY_VISIBLE_MODEL_RESPONSE_ERROR,
   getTextContent,
   isEmptyAssistantPlaceholder,
-  isEmptyUserMessage,
   isStaleStreamTerminal,
   isSuccessorEmptyAssistantPlaceholder,
   markDanglingToolCallsInterrupted,
@@ -50,7 +50,8 @@ import {
 import type { ChatMsg, ThinkingKind } from '../state/types';
 import { joinSummaryThinkingContent } from '../state/thinkingSummaryJoin';
 import type { ContextAccountingSnapshot } from '@peer-agent/protocol';
-import { THINKING_TYPEWRITER_OPTIONS, useTypewriterStream } from './useTypewriterStream';
+import { nextStreamingTextSegment } from '../state/streamingMarkdownSlot.ts';
+import { THINKING_TYPEWRITER_OPTIONS, VISIBLE_TYPEWRITER_OPTIONS, useTypewriterStream } from './useTypewriterStream';
 import { getStreamProfiler } from '../state/streamProfiler.ts';
 import { createLatestValueThrottle } from '../state/latestValueThrottle';
 
@@ -79,9 +80,9 @@ function appendText(messages: readonly ChatMsg[], chunk: string): ChatMsg[] {
   const segments = [...(last.segments || [])];
   const lastSeg = segments[segments.length - 1];
   if (lastSeg && lastSeg.type === 'text') {
-    segments[segments.length - 1] = { ...lastSeg, content: (lastSeg.content || '') + chunk };
+    segments[segments.length - 1] = nextStreamingTextSegment(lastSeg, (lastSeg.content || '') + chunk);
   } else {
-    segments.push({ type: 'text', content: chunk });
+    segments.push(nextStreamingTextSegment(undefined, chunk));
   }
   return [...prev.slice(0, -1), { ...last, content: getTextContent(segments), segments }];
 }
@@ -126,31 +127,6 @@ function normalizeThinkingKind(value: unknown): ThinkingKind | undefined {
   return value === 'summary' || value === 'reasoning' ? value : undefined;
 }
 
-/** 把内存消息映射回主进程持久化（与原 hook persistMessages 逐字一致，按会话 id）。 */
-function persistMessages(conversationId: string, msgs: readonly ChatMsg[]): void {
-  // A stream can finish after its bucket was reset during a page/mode switch. That empty
-  // snapshot is not an intentional clear and must never replace persisted history.
-  // Also drop empty user bubbles (no text, no attachments): they are residual noise and
-  // must not be re-written by stream-end full-list replace after the user deleted them.
-  if (!conversationId || msgs.length === 0) return;
-  const durable = msgs.filter((m) => !isEmptyUserMessage(m));
-  if (durable.length === 0) return;
-  void clientApi.conversationsReplaceMessages({
-    id: conversationId,
-    messages: durable.map((m) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content,
-      segments: m.segments,
-      usage: m.usage,
-      durationMs: m.durationMs,
-      _compaction: m.compaction,
-      attachments: m.attachments,
-      interrupted: m.interrupted,
-    })),
-  });
-}
-
 /**
  * 在 App 顶层挂载一次的全局流路由器。返回前台打字机控制器，供前台 ChatSurface 在发送时
  * reset（切流时清空残留缓冲），其余调用方无需关心。
@@ -187,7 +163,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       messages: appendThinking(prev.messages, chunk, kind),
     }));
   }, []);
-  const textTypewriter = useTypewriterStream(appendActiveText);
+  const textTypewriter = useTypewriterStream(appendActiveText, VISIBLE_TYPEWRITER_OPTIONS);
   const thinkingTypewriter = useTypewriterStream(appendActiveThinking, THINKING_TYPEWRITER_OPTIONS);
   const flushTextTypewriter = textTypewriter.flush;
   const flushThinkingTypewriter = thinkingTypewriter.flush;
@@ -251,6 +227,9 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       return;
     }
     streamRouterOwner = lease.occupiedBy;
+    conversationStore.setWorkerBackgroundDiscarder((cid) => {
+      backgroundStreamBufferRef.current.drain(cid);
+    });
 
     // 按会话保存「完成后短暂停顿再隐藏」的 timer，并绑定触发它的 streamId。
     // 单例 timer 会让会话 A / 旧压缩流的迟到收尾误清会话 B / 新压缩流。
@@ -293,9 +272,22 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       }
     });
 
-    const offDelta = clientApi.onChatStreamDelta(({ streamId, content }) => {
+    const routeChunk = <T extends { streamId: string }>(event: T, apply: (event: T) => void) =>
+      conversationStore.routeWorkerEvent(event, () => apply(event),
+        conversationId => clientApi.chatStreamReattach({ conversationId }));
+
+    const offDelta = clientApi.onChatStreamDelta(event => routeChunk(event, ({ streamId, content }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
+      if ('resetPreview' in event && event.resetPreview === true) {
+        flushBackgroundStream(cid);
+        if (cid === activeRef.current) {
+          flushThinkingTypewriter();
+          flushTextTypewriter();
+        }
+        conversationStore.resetWorkerPreview(cid, streamId);
+        return;
+      }
       // 观测：分别统计正文/思考 delta 到达速率——两者是否逐 delta 交替，
       // 决定了跨泵交接的写入成本（交替流无法靠节流降频）。
       getStreamProfiler().bump('renderer.delta.text');
@@ -313,9 +305,9 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         backgroundStreamBufferRef.current.pushText(cid, content);
         scheduleBackgroundFlush();
       }
-    });
+    }));
 
-    const offThinking = clientApi.onChatStreamThinking(({ streamId, content, kind: rawKind }) => {
+    const offThinking = clientApi.onChatStreamThinking(event => routeChunk(event, ({ streamId, content, kind: rawKind }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       getStreamProfiler().bump('renderer.delta.thinking');
@@ -335,11 +327,20 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         backgroundStreamBufferRef.current.pushThinking(cid, content, kind);
         scheduleBackgroundFlush();
       }
-    });
+    }));
+
+    const resolveTerminal = (streamId: string, conversationId?: string | null) => {
+      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+      if (cid && streamId.startsWith('worker-')) {
+        conversationStore.flushWorkerAttach(cid);
+        conversationStore.clearStream(streamId);
+      }
+      return cid;
+    };
 
     const offDone = clientApi.onChatStreamDone(
       ({ streamId, conversationId, reason, usage, lifetimeUsage, contextAccounting }) => {
-        const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+        const cid = resolveTerminal(streamId, conversationId);
         if (!cid) return;
         // Goal 交接后 Runner 可能已换上新 streamId；迟到的 intake 终态不能再改写当前流。
         if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
@@ -403,7 +404,6 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
           };
           if (shouldReportEmptyVisibleModelResponse({ reason, lastMessage: last, messages: msgs })) {
             const next = msgs.slice(0, -1);
-            persistMessages(cid, next);
             return {
               ...settled,
               messages: next,
@@ -451,7 +451,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
     });
 
     const offAborted = clientApi.onChatStreamAborted(({ streamId, conversationId }) => {
-      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+      const cid = resolveTerminal(streamId, conversationId);
       if (!cid) return;
       if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
       flushBackgroundStream(cid);
@@ -482,7 +482,6 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         if (isSuccessorEmptyAssistantPlaceholder(msgs)) return {};
         if (last && isEmptyAssistantPlaceholder(last)) {
           const next = msgs.slice(0, -1);
-          persistMessages(cid, next);
           return { ...settled, messages: next };
         }
         // 停止时留痕：记录整轮耗时，并给未回填的 tool-call 段补写中断标记。
@@ -493,10 +492,8 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
             segments: markDanglingToolCallsInterrupted(last.segments, '工具调用已中断（生成停止）'),
           };
           const updated = [...msgs.slice(0, -1), patched];
-          persistMessages(cid, updated);
           return { ...settled, messages: updated };
         }
-        persistMessages(cid, msgs);
         return settled;
       });
       onUpdatedRef.current?.(cid);
@@ -514,7 +511,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       conversationStore.setState(cid, { toolProgress: { tool, path, receivedLines } });
     });
 
-    const offToolCall = clientApi.onChatStreamToolCall(({ streamId, tool, displayName, args, toolCallId, startedAtMs }) => {
+    const offToolCall = clientApi.onChatStreamToolCall(event => routeChunk(event, ({ streamId, tool, displayName, args, toolCallId, startedAtMs }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       // 内置浏览器工具：通知上层自动展开 Workbench。仅前台触发，避免后台会话抢占视图。
@@ -532,13 +529,30 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         const last = msgs[msgs.length - 1];
         if (!last || last.role !== 'assistant') return {};
         const segments = [...(last.segments || [])];
-        segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        const existingIndex = toolCallId
+          ? segments.findIndex((seg) => seg.type === 'tool-call' && seg.toolCallId === toolCallId)
+          : -1;
+        if (existingIndex >= 0) {
+          const existing = segments[existingIndex];
+          if (existing.type === 'tool-call') {
+            const hasArgs = Boolean(args && Object.keys(args).length > 0);
+            segments[existingIndex] = {
+              ...existing,
+              tool: tool || existing.tool,
+              displayName: displayName ?? existing.displayName,
+              args: hasArgs ? args : existing.args,
+              startedAtMs: existing.startedAtMs ?? startedAtMs,
+            };
+          }
+        } else {
+          segments.push({ type: 'tool-call', tool, displayName, args, toolCallId, result: undefined, startedAtMs });
+        }
         // 持久化真值由主进程累积代理负责，渲染端仅更新表达层，避免双写。
         return { messages: [...msgs.slice(0, -1), { ...last, segments }] };
       });
-    });
+    }));
 
-    const offToolResult = clientApi.onChatStreamToolResult(({ streamId, toolCallId, result, startedAtMs, endedAtMs, durationMs }) => {
+    const offToolResult = clientApi.onChatStreamToolResult(event => routeChunk(event, ({ streamId, toolCallId, result, startedAtMs, endedAtMs, durationMs }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
       flushBackgroundStream(cid);
@@ -560,15 +574,12 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         );
         return { messages: [...msgs.slice(0, -1), { ...last, segments }], toolProgress: null };
       });
-    });
+    }));
 
     const offPermissionRequest = clientApi.onChatStreamPermissionRequest(({ streamId, call }) => {
       const cid = conversationStore.resolveConversation(streamId);
       if (!cid) return;
-      conversationStore.setState(cid, (prev) => {
-        if (prev.pendingPermissionCalls.some((item) => item.toolCallId === call.toolCallId)) return {};
-        return { pendingPermissionCalls: [...prev.pendingPermissionCalls, call] };
-      });
+      conversationStore.restorePendingPermissions(cid, [{ streamId, call }]);
     });
 
     const offPermissionSettled = clientApi.onChatStreamPermissionSettled(({ streamId, toolCallIds }) => {
@@ -580,8 +591,8 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       }));
     });
 
-    const offError = clientApi.onChatStreamError(({ streamId, conversationId, error, usage, lifetimeUsage }) => {
-      const cid = conversationStore.resolveEventConversation(streamId, conversationId);
+    const offError = clientApi.onChatStreamError(({ streamId, conversationId, error, streamFailure, usage, lifetimeUsage }) => {
+      const cid = resolveTerminal(streamId, conversationId);
       if (!cid) return;
       if (isStaleStreamTerminal(conversationStore.getSnapshot(cid).streamId, streamId)) return;
       flushBackgroundStream(cid);
@@ -614,7 +625,11 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         if (isStaleStreamTerminal(prev.streamId, streamId)) return {};
         const msgs = prev.messages as ChatMsg[];
         const last = msgs[msgs.length - 1];
+        const retry = streamFailure?.retryAfterMs;
         const settled = {
+          geminiRetryHint: isGeminiUsageLimit(error) && typeof retry === 'number' && Number.isFinite(retry) && retry > 0
+            ? { code: error, seconds: Math.ceil(retry / 1000) }
+            : null,
           isStreaming: false,
           compactionState: IDLE_COMPACTION_STATE,
           activeUsage: null,
@@ -627,7 +642,6 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         if (isSuccessorEmptyAssistantPlaceholder(msgs)) return {};
         if (last && isEmptyAssistantPlaceholder(last)) {
           const next = msgs.slice(0, -1);
-          persistMessages(cid, next);
           return { ...settled, messages: next, streamError: error };
         }
         // 长流中断保留：已产出内容的 assistant 消息因连接中断未自然收尾，标记 interrupted。
@@ -636,13 +650,12 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
             ...last,
             ...(turnDurationMs != null ? { durationMs: turnDurationMs } : {}),
             interrupted: true,
-            segments: markDanglingToolCallsInterrupted(last.segments, '工具调用已中断（连接错误）'),
+            streamFailure: streamFailure || { code: error },
+            segments: markDanglingToolCallsInterrupted(last.segments, '工具调用已中断'),
           };
           const updated = [...msgs.slice(0, -1), patched];
-          persistMessages(cid, updated);
           return { ...settled, messages: updated, streamError: error };
         }
-        persistMessages(cid, msgs);
         return { ...settled, streamError: error };
       });
       onUpdatedRef.current?.(cid);
@@ -675,32 +688,6 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
             maxRetries,
             delayMs,
             reason,
-          },
-        });
-      },
-    );
-
-    const offStreamStatus = clientApi.onChatStreamStatus(
-      ({ streamId, conversationId, status, provider, code, queueType, queueCount, serviceAvailable, waitMs, upstreamWaitTimeMs, waitedMs, budgetMs, attempt, maxAttempts, reason, message }) => {
-        if (!streamId) return;
-        const cid = conversationStore.resolveEventConversation(streamId, conversationId ?? null);
-        if (!cid) return;
-        conversationStore.setState(cid, {
-          providerRecoveryNotice: {
-            kind: status === 'queued' ? 'queue' : 'connection',
-            provider,
-            status: status === 'queued' ? 'queued' : 'retrying',
-            reason: reason ?? code,
-            queueType,
-            queueCount,
-            serviceAvailable,
-            waitMs,
-            upstreamWaitTimeMs,
-            waitedMs,
-            budgetMs,
-            attempt,
-            maxRetries: maxAttempts,
-            message,
           },
         });
       },
@@ -854,6 +841,7 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
 
     return () => {
       streamRouterOwner = releaseStreamRouterLease(streamRouterOwner, ownerId);
+      conversationStore.setWorkerBackgroundDiscarder(null);
       for (const { timer } of compactionDoneTimers.values()) clearTimeout(timer);
       compactionDoneTimers.clear();
       // 先把待提交的 accounting 落库，再丢弃订阅：否则最后一次快照会丢。
@@ -874,7 +862,6 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
       offError();
       offProviderRecovery();
       offConnectionRecovery();
-      offStreamStatus();
       offCompaction();
     };
     // 处理闭包只读 ref，无外部依赖：整份订阅「挂载一次」即可，切会话不重绑。

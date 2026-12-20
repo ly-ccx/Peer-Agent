@@ -26,8 +26,20 @@ export type UpdaterPhase =
   | 'downloaded'
   | 'error';
 
+export type UpdaterDownloadStage = 'connecting' | 'downloading' | 'verifying';
+
+/** Download facts projected by the desktop host. The package estimate is independent of the transfer total. */
+export interface UpdaterDownloadTelemetry {
+  readonly transferredBytes?: number;
+  readonly totalBytes?: number;
+  readonly bytesPerSecond?: number;
+  readonly downloadStage?: UpdaterDownloadStage;
+  readonly packageSizeBytes?: number;
+  readonly isFallbackFull?: boolean;
+}
+
 /** 主进程向渲染层广播的更新事件（与 auto-updater 的 onEvent 一一对应）。 */
-export interface UpdaterEvent {
+export interface UpdaterEvent extends UpdaterDownloadTelemetry {
   readonly type:
     | 'checking-for-update'
     | 'update-available'
@@ -37,7 +49,7 @@ export interface UpdaterEvent {
     | 'error';
   /** 目标/可用版本号（available / downloaded / not-available 时携带）。 */
   readonly version?: string;
-  /** 下载进度百分比（download-progress 时携带，0–100 整数）。 */
+  /** 下载进度百分比（download-progress 时携带，0–100，最多一位小数）。 */
   readonly percent?: number;
   /** 错误信息（error 时携带）。 */
   readonly message?: string;
@@ -48,7 +60,7 @@ export interface UpdaterEvent {
 }
 
 /** 渲染层订阅 / 主动查询时获得的更新状态快照。 */
-export interface UpdaterStatus {
+export interface UpdaterStatus extends UpdaterDownloadTelemetry {
   /** 当前应用版本号（来自 app.getVersion）。 */
   readonly currentVersion: string;
   /** 实际生效的更新通道（preference=auto 时为版本号推断结果）。 */

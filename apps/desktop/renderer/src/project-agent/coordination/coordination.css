@@ -1,0 +1,276 @@
+.bot-task-coordination-facts {
+  display: grid;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+  max-block-size: 68%;
+  overflow: auto;
+  padding: var(--space-2) var(--space-4);
+  scrollbar-gutter: stable;
+}
+
+.bot-coordination-decision {
+  min-inline-size: 0;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-detail);
+  background: var(--paper-sheet);
+  color: var(--graphite-base);
+  font-size: 12px;
+  line-height: 1.5;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-inline-start-color: var(--azure-seal);
+}
+
+.bot-coordination-card-label,
+.bot-coordination-handoff,
+.bot-coordination-entry-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.bot-coordination-card-label {
+  color: var(--azure-seal);
+  font-weight: 600;
+}
+
+.bot-coordination-decision h3,
+.bot-coordination-decision h4,
+.bot-coordination-decision p,
+.bot-coordination-context,
+.bot-coordination-context dd,
+.bot-coordination-log p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.bot-coordination-decision h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.bot-coordination-context {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.bot-coordination-context dt,
+.bot-coordination-recent h4 {
+  color: var(--graphite-soft);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bot-coordination-recent ol,
+.bot-coordination-entries ul {
+  margin-block: var(--space-1) 0;
+  padding-inline-start: var(--space-5);
+}
+
+.bot-coordination-actions,
+.bot-coordination-log-controls,
+.bot-coordination-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.bot-coordination-log-controls button[aria-disabled='true'] {
+  color: var(--graphite-soft);
+  cursor: default;
+}
+
+.bot-coordination-actions button {
+  max-inline-size: 100%;
+  white-space: normal;
+}
+
+.bot-coordination-actions [data-action='cancel'],
+.bot-coordination-error {
+  color: var(--state-danger);
+}
+
+.bot-coordination-reply textarea {
+  flex: 1 1 12rem;
+  min-inline-size: 0;
+  resize: vertical;
+  padding: var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-base);
+  color: var(--graphite-base);
+  font: inherit;
+}
+
+.bot-coordination-recommended,
+.bot-coordination-badge,
+.bot-coordination-disposition {
+  padding-inline: var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-pill);
+  background: var(--paper-base);
+  color: var(--graphite-soft);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.bot-coordination-recommended {
+  color: var(--azure-seal);
+}
+
+.bot-coordination-handoff {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sheet);
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-coordination-log {
+  /* Match the conversation's tool-detail chevron, and share its track with the body inset. */
+  --coordination-chevron-slot: var(--space-3);
+  --coordination-chevron-gap: var(--space-2);
+  min-inline-size: 0;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  line-height: var(--ui-line-body);
+  overflow-wrap: anywhere;
+}
+
+.bot-coordination-log > summary {
+  display: grid;
+  grid-template-columns: var(--coordination-chevron-slot) minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--coordination-chevron-gap);
+  padding: var(--space-2);
+  border-radius: var(--ui-radius-control-compact);
+  list-style: none;
+  line-height: var(--ui-line-control);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bot-coordination-log > summary::-webkit-details-marker {
+  display: none;
+}
+
+.bot-coordination-log > summary:hover {
+  background: var(--paper-hover);
+}
+
+.bot-coordination-log > summary > .peer-icon {
+  justify-self: center;
+  color: var(--graphite-soft);
+  transition: transform var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-coordination-log[open] > summary > .peer-icon {
+  transform: rotate(90deg);
+}
+
+.bot-coordination-log-content {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: 0 var(--space-2);
+  padding-inline: calc(var(--space-2) + var(--coordination-chevron-slot) + var(--coordination-chevron-gap)) var(--space-2);
+}
+
+.bot-coordination-log-content > p {
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+}
+
+.bot-coordination-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.bot-coordination-entries {
+  overflow: auto;
+  overflow-anchor: none;
+  max-block-size: 36vh;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  scrollbar-gutter: stable;
+}
+
+.bot-coordination-entries > li {
+  display: grid;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+}
+
+.bot-coordination-entries > li + li {
+  border-block-start: 1px solid var(--chrome-hairline);
+}
+
+.bot-coordination-entry-meta {
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  line-height: var(--ui-line-control);
+}
+
+.bot-coordination-entry-meta :is(.bot-coordination-badge, .bot-coordination-disposition) {
+  font-size: var(--ui-font-caption);
+}
+
+.bot-coordination-detail,
+.bot-coordination-ref-unavailable {
+  color: var(--graphite-soft);
+}
+
+.bot-coordination-reference button {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.bot-coordination-reference img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: 12rem;
+  object-fit: contain;
+  margin-block-start: var(--space-2);
+}
+
+.bot-coordination-reference pre,
+.bot-coordination-reference ul {
+  max-block-size: 12rem;
+  overflow: auto;
+  padding: var(--space-2);
+  background: var(--paper-base);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bot-coordination-entries:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.bot-coordination-log > summary:focus-visible,
+.bot-coordination-entries:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
+}
+
+.bot-coordination-reply textarea:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-coordination-log > summary .peer-icon {
+    transition: none;
+  }
+}

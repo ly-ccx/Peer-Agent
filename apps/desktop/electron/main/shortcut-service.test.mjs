@@ -1,128 +1,67 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createShortcutService, DEFAULT_SHORTCUTS, validateShortcut } from './shortcut-service.mjs';
+import { createShortcutService } from './shortcut-service.mjs';
+import { DEFAULT_SHORTCUT_SNAPSHOT, WINDOW_SHORTCUTS } from '../shared/desktop-shortcuts.mjs';
 
-function fixture(initial = {}) {
-  const registered = new Map();
-  let settings = initial;
-  const globalShortcut = {
-    register(accelerator, handler) {
-      if (accelerator.includes('Taken')) return false;
-      registered.set(accelerator, handler);
-      return true;
-    },
-    unregister(accelerator) { registered.delete(accelerator); },
-    isRegistered(accelerator) { return registered.has(accelerator); },
-  };
+function fixture(_t, initial = {}, isMac = true) {
+  let state = { schemaVersion: 3, ...structuredClone(initial) };
   const settingsStore = {
-    getAll: () => settings,
-    merge(partial) {
-      // Mirror settings-store shallow top-level merge; nested objects replace.
-      settings = { ...settings, ...partial };
-      return settings;
+    getAll: () => structuredClone(state),
+    merge: (patch) => {
+      state = { ...state, ...structuredClone(patch) };
+      return structuredClone(state);
     },
   };
-  return { registered, settingsStore, service: createShortcutService({ globalShortcut, settingsStore, onQuickChat() {} }), getSettings: () => settings };
+  const open = () => createShortcutService({ settingsStore, isMac });
+  return { service: open(), open, read: () => structuredClone(state) };
 }
 
-test('rejects shortcuts without a non-modifier key', () => {
-  assert.equal(validateShortcut('CommandOrControl').valid, false);
+test('default shortcuts are window-local and retire Classic newTask, Quick Chat and Appshots', t => {
+  const source = readFileSync(new URL('./main.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /globalShortcut\.register|shortcutService\.register\(/);
+  for (const accelerator of ['CommandOrControl+Shift+N', 'Control+Shift+N']) {
+    const shortcuts = { quickChat: accelerator, newTask: 'CommandOrControl+T', appshot: 'CommandOrControl+Shift+A' };
+    const { service, read } = fixture(t, { shortcuts });
+    assert.deepEqual(service.status(), DEFAULT_SHORTCUT_SNAPSHOT);
+    assert.equal(WINDOW_SHORTCUTS.newConversation, 'CommandOrControl+N');
+    assert.equal(WINDOW_SHORTCUTS.newBot, 'CommandOrControl+Shift+N');
+    for (const retired of Object.keys(shortcuts)) {
+      assert.equal(service.update(retired, accelerator).error, 'unknown-action');
+      assert.equal(service.reset(retired).error, 'unknown-action');
+    }
+    assert.deepEqual(read().shortcuts, shortcuts);
+    assert.equal(service.update('newBot', 'CommandOrControl+Shift+A').success, true);
+  }
 });
 
-test('registers the configured default shortcut', () => {
-  const { service, registered } = fixture();
-  const result = service.register();
-  assert.equal(result.success, true);
-  assert.equal(registered.has(result.accelerator), true);
+test('shortcuts persist, reject normalized conflicts and reserve fixed or system actions', t => {
+  const { service, open, read } = fixture(t, { shortcuts: { newTask: 'CommandOrControl+T' }, locale: 'zh-CN' });
+  assert.equal(service.update('globalSearch', 'Shift + Cmd + J').success, true);
+  assert.equal(service.update('filterBots', 'CmdOrCtrl+Shift+j').error, 'conflict');
+  assert.equal(service.update('filterBots', 'Command+N').error, 'conflict');
+  for (const chord of ['Command+Space', 'Command+Q', 'Command+,', 'Command+.', 'Command+Shift+.', 'Command+1', 'Command+Enter']) {
+    assert.equal(service.update('newConversation', chord).error, 'system-reserved', chord);
+  }
+  assert.equal(service.update('newConversation', 'Shift').error, 'invalid');
+  assert.equal(service.update('newConversation', 'CommandOrControl+☃').error, 'invalid');
+  assert.equal(service.update('sendMessage', 'mod-enter').success, true);
+  assert.equal(open().status().bindings.globalSearch.accelerator, 'CommandOrControl+Shift+J');
+  assert.equal(open().status().sendMessage, 'mod-enter');
+  assert.equal(service.reset('globalSearch').snapshot.bindings.globalSearch.isDefault, true);
+  assert.equal(open().status().sendMessage, 'mod-enter');
+  assert.deepEqual(service.reset('all').snapshot, DEFAULT_SHORTCUT_SNAPSHOT);
+  assert.deepEqual(read().shortcuts, { newTask: 'CommandOrControl+T' });
+  assert.equal(read().locale, 'zh-CN');
 });
 
-test('keeps previous binding when the next accelerator fails', () => {
-  const { service, registered } = fixture({ shortcuts: { quickChat: 'CommandOrControl+Shift+N' } });
-  service.register();
-  const failed = service.update('quickChat', 'CommandOrControl+Taken');
-  assert.equal(failed.success, false);
-  assert.equal(registered.has('CommandOrControl+Shift+N'), true);
-});
-
-test('reset restores the platform default for quickChat', () => {
-  const { service } = fixture({ shortcuts: { quickChat: 'CommandOrControl+Shift+K' } });
-  service.register();
-  const result = service.reset('quickChat');
-  assert.equal(result.quickChat.isDefault, true);
-  assert.equal(result.quickChat.registered, true);
-});
-
-test('defaults include newTask as CommandOrControl+N', () => {
-  assert.equal(DEFAULT_SHORTCUTS.newTask, 'CommandOrControl+N');
-});
-
-test('status exposes newTask with default when unset', () => {
-  const { service } = fixture();
-  const result = service.status();
-  assert.equal(result.newTask.configured, 'CommandOrControl+N');
-  assert.equal(result.newTask.isDefault, true);
-  assert.equal(result.newTask.registered, true);
-});
-
-test('update newTask persists without touching global registration', () => {
-  const { service, registered, getSettings } = fixture({ shortcuts: { quickChat: 'CommandOrControl+Shift+N' } });
-  service.register();
-  const before = registered.size;
-  const result = service.update('newTask', 'CommandOrControl+T');
-  assert.equal(result.newTask.configured, 'CommandOrControl+T');
-  assert.equal(result.newTask.isDefault, false);
-  assert.equal(registered.size, before);
-  assert.equal(getSettings().shortcuts.newTask, 'CommandOrControl+T');
-  assert.equal(getSettings().shortcuts.quickChat, 'CommandOrControl+Shift+N');
-});
-
-test('update quickChat preserves existing newTask config', () => {
-  const { service, getSettings } = fixture({
-    shortcuts: { quickChat: 'CommandOrControl+Shift+N', newTask: 'CommandOrControl+T' },
-  });
-  service.register();
-  service.update('quickChat', 'CommandOrControl+Shift+M');
-  assert.equal(getSettings().shortcuts.quickChat, 'CommandOrControl+Shift+M');
-  assert.equal(getSettings().shortcuts.newTask, 'CommandOrControl+T');
-});
-
-test('reset newTask restores CommandOrControl+N', () => {
-  const { service } = fixture({ shortcuts: { newTask: 'CommandOrControl+T' } });
-  const result = service.reset('newTask');
-  assert.equal(result.newTask.configured, 'CommandOrControl+N');
-  assert.equal(result.newTask.isDefault, true);
-});
-
-test('backward-compatible update(accelerator) still targets quickChat', () => {
-  const { service, getSettings } = fixture();
-  service.register();
-  service.update('CommandOrControl+Shift+Y');
-  assert.equal(getSettings().shortcuts.quickChat, 'CommandOrControl+Shift+Y');
-});
-
-test('appshot has no default global shortcut and does not occupy CommandOrControl+Shift+A', () => {
-  assert.equal(Object.prototype.hasOwnProperty.call(DEFAULT_SHORTCUTS, 'appshot'), false);
-  const registered = new Map();
-  const globalShortcut = {
-    register(accelerator, handler) { registered.set(accelerator, handler); return true; },
-    unregister(accelerator) { registered.delete(accelerator); },
-    isRegistered(accelerator) { return registered.has(accelerator); },
-  };
-  let settings = { shortcuts: { appshot: 'CommandOrControl+Shift+A' } };
-  const settingsStore = {
-    getAll: () => settings,
-    merge: (patch) => { settings = { ...settings, ...patch }; },
-  };
-  const service = createShortcutService({
-    globalShortcut,
-    settingsStore,
-    onQuickChat: () => {},
-  });
-  const result = service.register();
-  assert.equal(result.actions.quickChat.success, true);
-  assert.equal(result.actions.appshot, undefined);
-  assert.equal(registered.has('CommandOrControl+Shift+A'), false);
-  assert.equal(service.status().appshot.registered, false);
-  assert.equal(service.status().appshot.configured, '');
-  assert.equal(service.status().appshot.active, null);
+test('legacy malformed and duplicate overrides have a deterministic usable projection', t => {
+  const { service } = fixture(t, { shortcuts: { globalSearch: 'Ctrl+J', toggleSidebar: 'CommandOrControl+J',
+    newBot: 'Cmd+Q', newConversation: null, sendMessage: 'invalid' } }, false);
+  assert.equal(service.status().bindings.globalSearch.accelerator, 'CommandOrControl+J');
+  assert.equal(service.status().bindings.toggleSidebar.accelerator, WINDOW_SHORTCUTS.toggleSidebar);
+  assert.equal(service.status().bindings.newBot.isDefault, true);
+  assert.equal(service.status().bindings.newConversation.isDefault, true);
+  assert.equal(service.status().sendMessage, 'enter');
+  assert.equal(service.update('sendMessage', 'nope').success, false);
 });

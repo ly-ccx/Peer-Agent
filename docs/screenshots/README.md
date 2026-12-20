@@ -1,8 +1,3 @@
-# Project Bot showcase assets
+# Historical Desktop captures
 
-Captured on 2026-10-29 from the actual 0.1 Desktop renderer at development revision `e6ba6f4f`.
-
-- `project-bot-showcase-light.jpg` and `project-bot-showcase-dark.jpg`: original 2560 × 1720 window captures, light and dark appearance.
-- The three projects and the conversation are fictional demonstration data in an isolated local home. No personal conversations, model credentials or real task execution are included.
-- The source build retains its visible RC28/development label. These images are interface illustrations, not installed-build acceptance or evidence of model execution.
-- No interface elements, execution results or model selections have been composited into the images.
+The light and dark `project-bot-showcase-*.jpg` files show the actual 0.1 Desktop renderer as captured on 2026-11-14. Each image is 1280 × 860 and shows fictional project data in an isolated data home. The visible version identifies the source build used for the capture. For a walkthrough of the current Matter presentation, see the [interactive website example](../index.html#how).

@@ -1,0 +1,55 @@
+.cu-live-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--chrome-hairline);
+  color: var(--graphite-base);
+  background: var(--state-warning-soft);
+  font-size: 12px;
+}
+
+.cu-live-bar[data-state='stopped'] {
+  justify-content: flex-start;
+  background: var(--state-success-soft);
+}
+
+.cu-live-window, .cu-live-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 6px 8px;
+}
+
+.cu-live-window strong { font-weight: 600; overflow-wrap: anywhere; }
+.cu-live-detail { color: var(--graphite-soft); }
+.cu-live-dot { flex: 0 0 7px; width: 7px; height: 7px; border-radius: var(--ui-radius-circle); background: var(--state-warning); }
+.cu-live-bar[data-state='stopped'] .cu-live-dot { background: var(--state-success); }
+.cu-live-actions kbd {
+  padding: 2px 7px;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sunken);
+  font-family: var(--ui-font-mono, monospace);
+}
+
+.cu-live-actions button {
+  padding: 4px 12px;
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+
+.cu-live-actions button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+  box-shadow: none;
+}

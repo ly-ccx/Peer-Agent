@@ -1,0 +1,6 @@
+peer completions — print a shell completion script
+
+Usage:
+  peer completions <bash|zsh|fish>
+
+The script is written to stdout. This command does not edit your shell configuration.

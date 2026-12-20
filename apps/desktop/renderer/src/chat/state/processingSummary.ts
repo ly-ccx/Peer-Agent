@@ -32,27 +32,30 @@ export function buildProcessingSummary(
 ): string {
   if (isActive) return isZh ? '正在思考' : 'Thinking';
 
+  const tools = groups.flatMap((group) => group.type === 'tool-call-group' ? group.calls : []);
+  const callCount = tools.length;
+  // Legacy results are text and can be empty. A missing result carries no
+  // completion fact, even if the enclosing assistant message has ended.
+  const resultCount = tools.filter((tool) => typeof tool.result === 'string').length;
+  const callLabel = isZh
+    ? `${callCount} 次工具调用`
+    : `${callCount} tool call${callCount === 1 ? '' : 's'}`;
+  const incompleteLabel = resultCount < callCount
+    ? isZh
+      ? `${callLabel}（${resultCount} 次已有结果）`
+      : `${callLabel} (${resultCount} with results)`
+    : undefined;
+
   if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
-    const tools = groups.flatMap((group) => group.type === 'tool-call-group' ? group.calls : []);
     const toolWallClockMs = calculateToolWallClockMs(tools);
     const totalLabel = isZh ? `总耗时 ${formatDuration(durationMs)}` : `Total time ${formatDuration(durationMs)}`;
-    if (toolWallClockMs > 0) {
-      return isZh
-        ? `${totalLabel} · 工具 ${formatDuration(toolWallClockMs)}`
-        : `${totalLabel} · Tools ${formatDuration(toolWallClockMs)}`;
-    }
-    return totalLabel;
+    const toolTimeLabel = toolWallClockMs > 0
+      ? `${isZh ? '工具' : 'Tools'} ${formatDuration(toolWallClockMs)}`
+      : undefined;
+    return [totalLabel, toolTimeLabel, incompleteLabel].filter(Boolean).join(' · ');
   }
 
-  const toolCallCount = groups.reduce(
-    (count, group) => count + (group.type === 'tool-call-group' ? group.calls.length : 0),
-    0,
-  );
-  if (toolCallCount > 0) {
-    return isZh
-      ? `已完成 ${toolCallCount} 次工具调用`
-      : `Completed ${toolCallCount} tool call${toolCallCount > 1 ? 's' : ''}`;
-  }
+  if (callCount > 0) return incompleteLabel ?? callLabel;
 
   return isZh ? '处理完成' : 'Completed';
 }

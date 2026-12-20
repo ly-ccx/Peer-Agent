@@ -6,11 +6,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from '../../scripts/electron-test-launch.mjs';
 
 // Opt-in UI test: a display and the Desktop build are required. The default
 // suite still exercises real HTTP services in global-background-tasks.test.mjs.
-test('isolated Electron: projected service appears globally and UI stop releases its port', {
+test('isolated Electron: current production background panel via test entry stops a projected service and releases its port', {
   skip: process.env.PEER_BACKGROUND_UI_SMOKE !== '1', timeout: 90_000,
 }, async (t) => {
   const home = mkdtempSync(path.join(tmpdir(), 'peer-background-ui-'));
@@ -30,7 +30,7 @@ test('isolated Electron: projected service appears globally and UI stop releases
       finally { await new Promise((resolve) => probe.close(resolve)); }
     }
   });
-  app = await electron.launch({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10_000 });
+  app = await launchElectronTest({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10_000 });
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -92,7 +92,7 @@ test('isolated Electron: projected service appears globally and UI stop releases
   await detail.locator('summary').getByText('日志', { exact: true }).click();
   await detail.locator('.background-run-output').getByText(/request:\/ui-proof/).waitFor();
   await detail.locator('summary').getByText('技术信息', { exact: true }).click();
-  assert.match(await detail.innerText(), new RegExp(row.toolCallId));
+  await detail.getByText(row.toolCallId, { exact: true }).waitFor();
   assert.equal(row.conversationId, 'source-A');
   for (const [width, height] of [[1120, 850], [760, 640]]) {
     await page.setViewportSize({ width, height });
@@ -220,5 +220,5 @@ test('isolated Electron: projected service appears globally and UI stop releases
     await closePanel();
   }
   assert.deepEqual(errors, []);
-  t.diagnostic(`Production component + preload + IPC: ${id}, source retained, live TCP ${port}, log evidence, stop-feedback cross product and explicit stop verified.`);
+  t.diagnostic(`Test-only entry + production provider/panel/preload/IPC: ${id}, source retained, live TCP ${port}, log evidence, stop-feedback cross product and explicit stop verified. Product entry is the task monitor.`);
 });

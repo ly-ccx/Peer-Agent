@@ -5,15 +5,33 @@ import { createSettingsIpcRegistrations } from './register-settings-ipc.mjs';
 function createServices(calls) {
   return {
     settings: {
-      get: () => ({ appearance: 'dark' }),
-      update: (payload) => ({ ...payload, updated: true }),
-      exportSettings: () => ({ canceled: false, exported: ['settings.json'] }),
-      importSettings: () => ({ canceled: false, imported: ['settings.json'] }),
-      getDeveloperSettings: () => ({ trace: false }),
-      updateDeveloperSettings: (payload) => ({ ...payload, updated: true }),
-      resetDeveloperSettings: () => ({}),
-      diagnostics: () => ({ isDev: true }),
-      updateLocale: (payload) => ({ locale: payload.locale }),
+      get: async () => ({ appearance: 'dark', locale: 'zh-CN', extra: 'persisted' }),
+      getSyncMirror: () => ({ appearance: 'dark', locale: 'zh-CN', shortcuts: {} }),
+      update: async (payload) => {
+        calls.push(['settings:update', payload]);
+        return { ...payload, updated: true };
+      },
+      exportSettings: async () => ({ canceled: false, exported: ['settings.json'] }),
+      importSettings: async () => ({ canceled: false, imported: ['settings.json'] }),
+      getDeveloperSettings: async () => ({ trace: false }),
+      updateDeveloperSettings: async (payload) => ({ ...payload, updated: true }),
+      resetDeveloperSettings: async () => ({}),
+      diagnostics: async () => ({ isDev: true }),
+      updateLocale: async (payload) => ({ locale: payload.locale }),
+    },
+    modelRouting: {
+      get: async () => {
+        calls.push(['model-routing:get']);
+        return { routing: {}, providers: [], singleModel: true };
+      },
+      update: async (payload) => {
+        calls.push(['model-routing:update', payload]);
+        return { routing: payload, providers: [], singleModel: false };
+      },
+      preview: async () => {
+        calls.push(['model-routing:preview']);
+        return { routing: {}, providers: [], singleModel: true, resolutions: [] };
+      },
     },
     permissions: {
       approve: (payload) => {
@@ -54,6 +72,7 @@ test('settings registrations expose exact owners and channel transport types', (
 
   assert.deepEqual(owners, [
     'settings-ipc',
+    'model-routing-ipc',
     'developer-settings-ipc',
     'locale-ipc',
     'permission-ipc',
@@ -64,6 +83,9 @@ test('settings registrations expose exact owners and channel transport types', (
     'developer-settings:reset',
     'developer-settings:update',
     'locale:set',
+    'model-routing:get',
+    'model-routing:preview',
+    'model-routing:update',
     'permission:approve',
     'permission:deny',
     'settings:export',
@@ -74,7 +96,7 @@ test('settings registrations expose exact owners and channel transport types', (
   assert.deepEqual([...listeners.keys()], ['settings:get-sync']);
 });
 
-test('settings transport preserves payloads, result shapes, and synchronous returnValue', async () => {
+test('settings:get-sync returns strict 3-field mirror and async channels forward to Rust RPC', async () => {
   const calls = [];
   const { handlers, listeners } = registerAll(
     createSettingsIpcRegistrations(createServices(calls)),
@@ -82,7 +104,9 @@ test('settings transport preserves payloads, result shapes, and synchronous retu
 
   const syncEvent = {};
   listeners.get('settings:get-sync')(syncEvent);
-  assert.deepEqual(syncEvent.returnValue, { appearance: 'dark' });
+  assert.deepEqual(syncEvent.returnValue, { appearance: 'dark', locale: 'zh-CN', shortcuts: {} });
+  assert.deepEqual(Object.keys(syncEvent.returnValue).sort(), ['appearance', 'locale', 'shortcuts']);
+
   assert.deepEqual(await handlers.get('settings:update')({}, { appearance: 'light' }), {
     appearance: 'light',
     updated: true,
@@ -94,6 +118,22 @@ test('settings transport preserves payloads, result shapes, and synchronous retu
   assert.deepEqual(await handlers.get('locale:set')({}, { locale: 'en-US' }), {
     locale: 'en-US',
   });
+  assert.deepEqual(await handlers.get('model-routing:get')({}), {
+    routing: {},
+    providers: [],
+    singleModel: true,
+  });
+  assert.deepEqual(await handlers.get('model-routing:update')({}, { verifierPreferDifferentFamily: false }), {
+    routing: { verifierPreferDifferentFamily: false },
+    providers: [],
+    singleModel: false,
+  });
+  assert.deepEqual(await handlers.get('model-routing:preview')({}), {
+    routing: {},
+    providers: [],
+    singleModel: true,
+    resolutions: [],
+  });
   assert.deepEqual(await handlers.get('permission:approve')({}, { toolCallId: 'call-1' }), {
     granted: true,
     toolCallId: 'call-1',
@@ -103,6 +143,10 @@ test('settings transport preserves payloads, result shapes, and synchronous retu
     toolCallId: 'call-2',
   });
   assert.deepEqual(calls, [
+    ['settings:update', { appearance: 'light' }],
+    ['model-routing:get'],
+    ['model-routing:update', { verifierPreferDifferentFamily: false }],
+    ['model-routing:preview'],
     ['approve', { toolCallId: 'call-1' }],
     ['deny', { toolCallId: 'call-2' }],
   ]);

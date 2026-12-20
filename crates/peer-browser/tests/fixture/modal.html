@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Shipment validation</title>
+<button id="confirmShipment">Confirm shipment</button><button id="promptNotes">Request notes</button>
+<p id="receipt">Awaiting choice</p>
+<script>
+confirmShipment.onclick = () => { receipt.textContent = confirm('Shipment?') ? 'Shipment accepted' : 'Shipment declined'; };
+promptNotes.onclick = () => {
+  const value = prompt('Shipment notes', 'synth-modal-default-private');
+  receipt.textContent = value === 'synth-modal-input-private' ? 'Notes received' : 'Notes absent';
+};
+</script></html>

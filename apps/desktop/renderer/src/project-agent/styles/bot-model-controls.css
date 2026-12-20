@@ -1,0 +1,232 @@
+.bot-model-control { min-width: 0; }
+.bot-model-control-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bot-model-picker { flex: 1; min-width: 0; }
+.bot-model-picker > .model-selection-trigger { width: 100%; min-width: 0; font-size: var(--ui-font-control); }
+.bot-model-picker > .model-selection-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-model-picker > .model-selection-trigger > .pa-cascading-value { display: inline-flex; align-items: center; gap: 4px; text-overflow: clip; }
+.bot-model-picker .model-selection-trigger-label { color: var(--graphite-base); font-weight: 560; }
+.bot-model-picker .model-selection-trigger-effort {
+  flex: none;
+  color: color-mix(in srgb, var(--graphite-mute) 92%, transparent);
+  font-size: 0.84em;
+  font-weight: 420;
+  letter-spacing: 0.02em;
+}
+.bot-model-source { margin: 5px 0 0; color: var(--graphite-soft); font-size: var(--ui-font-meta); line-height: 1.5; }
+.bot-model-control .reasoning-effort-trigger { color: var(--graphite-soft); font-size: var(--ui-font-control); flex-shrink: 0; }
+.bot-model-control:not(.is-compact) .bot-model-picker > .model-selection-trigger { max-width: none; justify-content: space-between; border: 0; border-radius: var(--ui-radius-control); padding: 9px 10px; background: var(--control-fill); }
+.bot-model-control:not(.is-compact) .bot-model-picker .pa-cascading-value { flex: 1; text-align: left; }
+.bot-settings-row.bot-model-settings-row { align-items: start; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.bot-model-settings-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.bot-model-settings-head > .bot-model-source { flex: none; margin: 0; color: var(--graphite-fade); font-size: var(--ui-font-meta); line-height: 1.4; white-space: nowrap; }
+.bot-model-toolbar { display: flex; min-width: 0; max-width: 100%; align-items: center; }
+.bot-model-toolbar .bot-model-picker > .model-selection-trigger { padding: 5px 6px; border: 0; border-radius: var(--ui-radius-control); background: transparent; color: var(--graphite-soft); }
+.bot-model-toolbar .bot-model-picker > .model-selection-trigger:hover:not([aria-disabled=true]) { background: var(--composer-addon-hover-bg); color: var(--graphite-base); }
+.bot-model-toolbar .bot-model-control-row { gap: 3px; }
+.bot-model-error { margin: 4px 0; color: var(--graphite-soft); font-size: var(--ui-font-control); }
+.bot-composer-actions .bot-model-toolbar { flex: 0 0 auto; flex-wrap: wrap; }
+.bot-composer-actions .bot-model-control { min-width: 0; max-width: 100%; }
+/* At the normal 1280 window the push drawer is open and the bar does not wrap.
+   A shrinkable name then ellipsizes on macOS (measured 77px box, 99px text).
+   The composer control keeps the full model name. */
+.bot-composer-bar .bot-model-toolbar .bot-model-control,
+.bot-composer-bar .bot-model-toolbar .bot-model-picker,
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  flex: none;
+  width: max-content;
+  min-width: max-content;
+  max-width: 100%;
+}
+.bot-composer-bar .bot-model-toolbar .pa-cascading-value {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  flex: none;
+  width: max-content;
+  max-width: none;
+  min-width: max-content;
+  overflow: visible;
+  text-overflow: clip;
+}
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger-label {
+  flex: none;
+  width: max-content;
+  max-width: none;
+  min-width: max-content;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1;
+}
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger-effort,
+.bot-composer-bar .bot-model-toolbar .pa-cascading-caret {
+  flex: none;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.bot-composer-bar .bot-model-control-row { gap: 2px; }
+.bot-runtime-lock { color: var(--graphite-mute); flex: none; }
+.bot-branch-count { display: none; }
+@container composer (max-width: 500px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar { flex-wrap: nowrap; }
+  .bot-composer-leading { flex: 0 0 auto; min-width: 0; }
+  .bot-composer-actions { flex: 1 1 auto; min-width: 0; }
+  .bot-composer-actions .bot-model-toolbar,
+  .bot-composer-bar .bot-locked-runtime { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .bot-composer-bar .bot-locked-runtime { flex: 0 0 auto; }
+  .bot-branch-count { display: inline; }
+  .bot-composer-bar .bot-access-picker .pa-dropdown-value,
+  .bot-composer-bar .bot-access-picker .pa-dropdown-caret,
+  .bot-composer-bar .bot-branch-ref,
+  .bot-composer-bar .bot-branch-dot { display: none; }
+  /* Name, effort, and caret stay on one baseline. Only the name ellipsizes. */
+  .bot-composer-bar .bot-model-toolbar .bot-model-control,
+  .bot-composer-bar .bot-model-toolbar .bot-model-picker,
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger,
+  .bot-composer-bar .bot-model-control-row {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-value {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: clip;
+    white-space: nowrap;
+  }
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-value > .model-selection-trigger-label {
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1;
+  }
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger .model-selection-trigger-effort,
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-caret {
+    flex: none;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .bot-composer-actions > button { flex: none; }
+}
+.bot-composer-leading > p { display: none; }
+@media (max-width: 600px) {
+  .bot-model-settings-row { grid-template-columns: 68px minmax(0, 1fr); }
+  .bot-model-control-row { gap: 2px; }
+}
+
+.bot-composer-bar .bot-model-picker > .model-selection-trigger { width: 100%; min-height: var(--ui-control-height-compact); height: auto; justify-content: flex-start; gap: 5px; background: transparent; color: var(--graphite-soft); font-size: var(--ui-font-control); border-radius: var(--ui-radius-control); }
+.bot-composer-bar .reasoning-effort-trigger { display: inline-grid; width: auto; min-height: var(--ui-control-height-compact); height: auto; background: transparent; color: var(--graphite-soft); font-size: var(--ui-font-control); border-radius: var(--ui-radius-control); }
+.bot-composer-bar .reasoning-effort-trigger:active:not(:disabled) { transform: none; }
+
+.bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-control-row,
+.bot-drawer-body .bot-model-captions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-control-row.has-effort,
+.bot-drawer-body .bot-model-captions.has-effort { grid-template-columns: minmax(0, 1fr) 112px; }
+.bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-picker > .model-selection-trigger,
+.bot-drawer-body .bot-model-control:not(.is-compact) .reasoning-effort-trigger { height: auto; min-height: var(--ui-control-height); width: 100%; padding: 6px 12px; border: 0; border-radius: var(--ui-radius-control); background: var(--control-fill); color: var(--graphite-base); font-size: var(--ui-font-control); }
+.bot-drawer-body .bot-model-control:not(.is-compact) .reasoning-effort-trigger:hover:not(:disabled) { background: var(--control-fill-hover); }
+.bot-model-captions .bot-model-source { margin-top: 5px; font-size: .6875rem; }
+.bot-model-captions .bot-model-source:last-child:not(:first-child) { text-align: center; }
+
+.bot-composer-bar .bot-model-picker > .model-selection-trigger { min-height: var(--ui-control-height-compact); height: auto; padding: 6px; border-radius: var(--ui-radius-control); }
+.bot-composer-bar .bot-model-picker > .model-selection-trigger:is(:hover, .open):not(:disabled, [aria-disabled=true]) { background: var(--control-fill); }
+.bot-composer-bar :is(.bot-model-picker > .model-selection-trigger, .reasoning-effort-trigger):disabled { background: transparent; box-shadow: none; }
+.bot-composer-bar .reasoning-effort-trigger { min-height: var(--ui-control-height-compact); height: auto; padding: 0; border-radius: var(--ui-radius-control); }
+.bot-composer-bar .reasoning-effort-trigger:is(:hover, .open):not(:disabled) { background: transparent; }
+.bot-composer-bar .reasoning-effort-trigger-size { padding: 6px; }
+.bot-composer-bar .reasoning-effort-trigger-content {
+  justify-self: start; max-width: 100%; min-height: var(--ui-control-height-compact); height: auto; box-sizing: border-box;
+  padding: 6px; border-radius: var(--ui-radius-control);
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-composer-bar .reasoning-effort-trigger:is(:hover, .open):not(:disabled) .reasoning-effort-trigger-content { background: var(--control-fill); }
+@media (prefers-reduced-motion: reduce) {
+  .bot-composer-bar .reasoning-effort-trigger-content { transition-duration: 1ms; }
+}
+@supports (corner-shape: superellipse(1.4)) {
+  .bot-model-control :is(.pa-cascading-trigger, .reasoning-effort-trigger, .reasoning-effort-trigger-content) { corner-shape: var(--control-corner); }
+}
+
+.bot-model-feedback { padding: var(--space-2); }
+.model-selection-panel > .bot-model-feedback {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 0;
+}
+.bot-model-control .bot-model-source { overflow-wrap: anywhere; }
+
+@media (max-width: 420px) { .bot-settings-row.bot-model-settings-row { grid-template-columns: minmax(0, 1fr); } }
+
+.bot-composer-runtime { display: inline-flex; align-items: center; min-width: 0; flex: 0 0 auto; border-radius: var(--ui-radius-control); }
+.bot-composer-runtime-picker.pa-dropdown { min-width: 0; }
+.bot-composer-runtime-picker .pa-dropdown-prefix { gap: var(--space-1); white-space: nowrap; }
+.bot-composer-runtime .pa-dropdown-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--ui-control-height-compact);
+  min-height: 0;
+  width: auto;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-control);
+  cursor: pointer;
+}
+.bot-composer-runtime .pa-dropdown-trigger:hover,
+.bot-composer-runtime .pa-dropdown-trigger.open { background: var(--control-fill-hover); color: var(--graphite-base); }
+.bot-composer-runtime-picker .pa-dropdown-value:empty,
+.bot-composer-runtime .pa-dropdown-value:empty + .pa-dropdown-caret { display: none; }
+.bot-composer-runtime-picker.pa-dropdown-menu { width: min(23rem, calc(100vw - var(--space-4))); }
+.bot-composer-runtime-picker .pa-dropdown-item {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  min-height: var(--ui-control-height-compact);
+  border: 0;
+}
+.bot-composer-runtime-picker .pa-dropdown-item.is-disabled { opacity: 1; color: var(--graphite-soft); }
+.bot-composer-runtime-picker .pa-dropdown-item-label { grid-column: 2; }
+.bot-composer-runtime-picker .pa-dropdown-item-hint { grid-column: 3; color: var(--graphite-soft); }
+.bot-composer-runtime-picker .pa-dropdown-item-description {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-meta);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.bot-composer-runtime-picker.pa-dropdown-menu {
+  background: var(--paper-sheet);
+  color: var(--graphite-base);
+}
+.bot-composer-runtime-picker .pa-dropdown-trigger:focus-visible {
+  outline: 2px solid var(--graphite-soft);
+  outline-offset: 2px;
+}
+.bot-runtime-picker-error { max-width: 16rem; color: var(--graphite-base); font-size: var(--ui-font-meta); }

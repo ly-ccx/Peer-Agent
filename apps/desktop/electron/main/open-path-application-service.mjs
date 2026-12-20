@@ -1,9 +1,18 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
+import { createEditorLaunchService } from './editor-launch-service.mjs';
+import { createEditorPreferenceService } from './editor-preference-service.mjs';
+import { planMacAppIconRead } from './mac-app-icon.mjs';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
+}
+
+function isWithin(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /**
@@ -37,13 +46,8 @@ export function createOpenPathApplicationService({
         if (!path.isAbsolute(normalized)) {
           return { ok: false, reason: 'not_absolute' };
         }
-        if (workspaceRoot && typeof workspaceRoot === 'string') {
-          const root = path.resolve(workspaceRoot);
-          const relative = path.relative(root, normalized);
-          if (relative.startsWith('..') || path.isAbsolute(relative)) {
-            return { ok: false, reason: 'out_of_workspace' };
-          }
-        }
+        const root = typeof workspaceRoot === 'string' && workspaceRoot ? path.resolve(workspaceRoot) : null;
+        if (root && !isWithin(root, normalized)) return { ok: false, reason: 'out_of_workspace' };
         if (!existsSync(normalized)) {
           return { ok: false, reason: 'not_found' };
         }
@@ -62,6 +66,12 @@ export function createOpenPathApplicationService({
           isDirectory = true;
         } else if (target !== 'self') {
           return { ok: false, reason: 'invalid_target' };
+        }
+
+        if (root) {
+          const physicalRoot = realpathSync(root);
+          if (!isWithin(physicalRoot, realpathSync(normalized)) || !isWithin(root, resolved)
+            || resolved !== normalized && !isWithin(physicalRoot, realpathSync(resolved))) return { ok: false, reason: 'out_of_workspace' };
         }
 
         const kind = isDirectory ? 'directory' : 'file';
@@ -98,5 +108,48 @@ export function createOpenPathApplicationService({
         return { ok: false, reason: 'error', message: error?.message || String(error) };
       }
     },
+  });
+}
+
+/** Class A OS editor detection, preference & path-opening bundle for Electron shell. */
+export function createDesktopEditorOpenHost({ app, nativeImage, shell, settingsStore }) {
+  const editorLaunchService = createEditorLaunchService({
+    spawnDetached: (command, args) => new Promise((resolve) => {
+      try {
+        const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+        child.once('error', (error) => resolve({ ok: false, message: error?.message || '' }));
+        child.unref();
+        resolve({ ok: true });
+      } catch (error) { resolve({ ok: false, message: error?.message || String(error) }); }
+    }),
+    readBundleId: (appPath) => {
+      try {
+        return execFileSync('defaults', ['read', `${appPath}/Contents/Info`, 'CFBundleIdentifier'], { encoding: 'utf8', timeout: 2000 }).trim() || null;
+      } catch { return null; }
+    },
+    readAppIcon: async (appOrExePath) => {
+      const plan = planMacAppIconRead(appOrExePath);
+      if (plan.kind === 'none') return null;
+      const toDataUrl = (img) => (img && typeof img.isEmpty === 'function' && !img.isEmpty() ? img.resize({ width: 32, height: 32 }).toDataURL() : null);
+      try {
+        return toDataUrl(plan.kind === 'file' ? nativeImage.createFromPath(plan.path) : await app.getFileIcon(plan.path, { size: 'normal' }));
+      } catch { return null; }
+    },
+  });
+  const editorPreferenceService = createEditorPreferenceService({
+    getSettings: () => settingsStore.getAll(),
+    mergeSettings: (patch) => settingsStore.merge(patch),
+    detectEditors: () => editorLaunchService.detect(),
+  });
+  const openPathApplicationService = createOpenPathApplicationService({
+    openPath: (target) => shell.openPath(target),
+    showItemInFolder: (target) => shell.showItemInFolder(target),
+    launchEditor: ({ editorId, absPath }) =>
+      editorLaunchService.launch({ editorId: editorId || editorPreferenceService.resolve().defaultEditorId, absPath }),
+  });
+  return Object.freeze({
+    openPath: (payload) => openPathApplicationService.open(payload),
+    listEditors: async () => ({ ...editorPreferenceService.resolve(), editors: await editorLaunchService.detectWithIcons() }),
+    setDefaultEditor: (editorId) => editorPreferenceService.setDefault(editorId),
   });
 }

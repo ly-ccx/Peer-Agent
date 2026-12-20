@@ -37,7 +37,7 @@ test('Automation create flow selects a detection model and opens a confirmation 
   assert.doesNotMatch(onPrimary.replace(/if \(editing\) \{[\s\S]*?return;\n\s*\}/, ''), /onSave\(/);
 
   assert.match(i18n, /detectModel: 'Detection model'/);
-  assert.match(i18n, /detectModel: '检测模型'/);
+  assert.match(i18n, /detectModel: '用哪个模型提取计划'/);
   assert.match(i18n, /confirmAndEnable: 'Confirm & enable'/);
   assert.match(i18n, /confirmAndEnable: '确认并启用'/);
 

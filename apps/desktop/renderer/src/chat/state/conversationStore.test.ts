@@ -7,7 +7,9 @@ import {
   createConversationSurfaceSnapshotReader,
   DRAFT_CONVERSATION_ID,
   EMPTY_CONVERSATION_STATE,
+  type ConversationRuntimeState,
   resolveConversationBucketId,
+  restorePendingPermissionCalls,
 } from './conversationStore.ts';
 import type { ChatMsg, QueuedMessage } from './types.ts';
 
@@ -496,12 +498,14 @@ describe('conversationStore', () => {
     assert.equal(permissionNotifications, 1);
   });
 
-  it('surface equality ignores draft and tool progress but keeps all other state changes visible', () => {
+  it('surface equality ignores draft, tool progress, active usage, and context accounting', () => {
     const base = { ...EMPTY_CONVERSATION_STATE, isStreaming: true };
     const withProgressAndDraft = {
       ...base,
       draft: 'local composer text',
       toolProgress: { tool: 'edit_file', path: 'src/a.ts', receivedLines: 40 },
+      activeUsage: { input: 3, output: 4, cacheWrite: 0, cacheRead: 0 },
+      contextAccounting: { version: 1 } as NonNullable<ConversationRuntimeState['contextAccounting']>,
     };
     assert.equal(areConversationStatesEqualForSurface(base, withProgressAndDraft), true);
     assert.equal(
@@ -538,6 +542,31 @@ describe('conversationStore', () => {
 
     store.setState('A', { messages: [msg('stream', 'visible update')] });
     assert.equal(surfaceNotifications, 1);
+  });
+
+  it('keeps rapid usage and context accounting writes out of the surface subscription', () => {
+    const store = new ConversationStore();
+    let surfaceNotifications = 0;
+    let usageNotifications = 0;
+    let accountingNotifications = 0;
+    store.subscribeSelector(
+      'A',
+      (state) => state,
+      () => { surfaceNotifications += 1; },
+      areConversationStatesEqualForSurface,
+    );
+    store.subscribeSelector('A', (state) => state.activeUsage, () => { usageNotifications += 1; });
+    store.subscribeSelector('A', (state) => state.contextAccounting, () => { accountingNotifications += 1; });
+
+    for (let output = 1; output <= 40; output += 1) {
+      store.setState('A', { activeUsage: { input: 1, output, cacheWrite: 0, cacheRead: 0 } });
+      store.setState('A', {
+        contextAccounting: { version: 1, revision: output } as NonNullable<ConversationRuntimeState['contextAccounting']>,
+      });
+    }
+    assert.equal(surfaceNotifications, 0);
+    assert.equal(usageNotifications, 40);
+    assert.equal(accountingNotifications, 40);
   });
 
   it('keeps rapid draft writes in the composer leaf subscription', () => {
@@ -609,5 +638,38 @@ describe('conversationStore', () => {
     assert.equal(store.getSnapshot('real-child').draft, 'child question');
     assert.equal(store.getSnapshot('real-child').loadStatus, 'ready');
     assert.equal(store.getSnapshot('real-child').messages[0]?.id, 'u1');
+  });
+
+  it('restores permission cards from a reattach snapshot without duplicating them', () => {
+    const call = {
+      toolCallId: 'chat-permission:1',
+      capabilityId: 'local.shell.exec',
+      displayName: 'bash',
+      reason: 'confirm',
+      argumentsPreview: { command: 'echo hi' },
+      riskLevel: 'L1_local_read' as const,
+      dataLevel: 'D0_public' as const,
+      requestedAt: '2026-09-26T00:00:00.000Z',
+    };
+    const restored = restorePendingPermissionCalls(
+      [{ toolCallId: call.toolCallId, streamId: 's1', call }],
+      [],
+    );
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0]?.toolCallId, call.toolCallId);
+    assert.equal(
+      restorePendingPermissionCalls([{ toolCallId: call.toolCallId, streamId: 's1', call }], restored),
+      restored,
+    );
+    assert.equal(restorePendingPermissionCalls(null, restored), restored);
+    assert.equal(restorePendingPermissionCalls([{ call: null }], restored), restored);
+
+    const store = new ConversationStore();
+    store.restorePendingPermissions('c1', [{ streamId: 's1', call }]);
+    assert.equal(store.getSnapshot('c1').pendingPermissionCalls.length, 1);
+    store.restorePendingPermissions('c1', [{ streamId: 's1', call }]);
+    assert.equal(store.getSnapshot('c1').pendingPermissionCalls.length, 1);
+    store.restorePendingPermissions('c1', []);
+    assert.equal(store.getSnapshot('c1').pendingPermissionCalls.length, 1);
   });
 });

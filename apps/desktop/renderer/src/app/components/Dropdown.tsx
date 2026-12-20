@@ -1,3 +1,9 @@
+import './dropdown.css';
+import { PeerIcon } from '../../ui/icons';
+import { MotionSurface } from './MotionSurface';
+import { selectionNavigation } from './selectionNavigation';
+import { useInteractionLayer } from '../hooks/useInteractionLayer';
+import { isImeKey } from '../../chat/state/compositionGuard';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -26,6 +32,19 @@ export interface DropdownFooterAction {
   readonly disabled?: boolean | ((query: string) => boolean);
 }
 
+function moveEnabledIndex(
+  options: readonly { readonly disabled?: boolean }[],
+  from: number,
+  delta: 1 | -1,
+): number {
+  let index = from;
+  while (index + delta >= 0 && index + delta < options.length) {
+    index += delta;
+    if (!options[index]?.disabled) return index;
+  }
+  return from;
+}
+
 interface MenuCoords {
   readonly left: number;
   readonly top: number;
@@ -42,15 +61,19 @@ interface MenuCoords {
 // 展开时不会把容器撑高、冒出滚动条；同时按视口可用空间自适应向上/向下展开。
 export function Dropdown({
   value,
+  selectedValues,
   options,
   onChange,
+  onOpen,
   disabled = false,
   placeholder,
   ariaLabel,
   className,
   title,
   prefix,
+  suffix,
   triggerLabel: triggerLabelOverride,
+  menuLabel,
   menuPlacement = 'down',
   searchable = false,
   searchPlaceholder,
@@ -60,16 +83,22 @@ export function Dropdown({
   tabsAriaLabel,
 }: {
   readonly value: string;
+  /** In multi-select mode onChange toggles the activated option and keeps the list open. */
+  readonly selectedValues?: readonly string[];
   readonly options: readonly DropdownOption[];
   readonly onChange: (value: string) => void;
+  readonly onOpen?: () => void;
   readonly disabled?: boolean;
   readonly placeholder?: string;
   readonly ariaLabel?: string;
   readonly className?: string;
   readonly title?: string;
   readonly prefix?: ReactNode;
+  readonly suffix?: ReactNode;
   /** Closed trigger text. Menu items still use each option's own label. */
   readonly triggerLabel?: string;
+  /** Optional visible heading above the choices. */
+  readonly menuLabel?: string;
   readonly menuPlacement?: 'down' | 'up';
   readonly searchable?: boolean;
   readonly searchPlaceholder?: string;
@@ -88,6 +117,9 @@ export function Dropdown({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const listId = useId();
+  const multiSelect = selectedValues !== undefined;
+  useInteractionLayer(open, { roots: [menuRef], trigger: triggerRef, outside: true, closeOnTriggerRemoval: true, dismissOnTab: true, restoreFocusOnOutside: multiSelect,
+    onClose: () => setOpen(false), onEnter: () => (searchRef.current ?? menuRef.current?.querySelector<HTMLElement>('[role=listbox]'))?.focus({ preventScroll: true }) });
 
   const selected = options.find((o) => o.value === value);
   const triggerLabel = triggerLabelOverride ?? selected?.label ?? placeholder ?? value;
@@ -131,38 +163,25 @@ export function Dropdown({
     setCoords({ left: placed.left, top: placed.top, width: rect.width, placement: placed.placement });
   }, [menuPlacement]);
 
-  // 点击/触摸组件外部时关闭。菜单已被 portal 移出 root，需同时排除菜单自身。
-  useEffect(() => {
-    if (!open) return undefined;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      const inRoot = rootRef.current?.contains(target) ?? false;
-      const inMenu = menuRef.current?.contains(target) ?? false;
-      if (!inRoot && !inMenu) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [open]);
+
 
   useEffect(() => {
     if (!open) {
       setQuery('');
       setActiveTab('');
+      if (multiSelect) setActiveIndex(-1);
       return;
     }
-    const idx = visibleOptions.findIndex((o) => o.value === value);
-    setActiveIndex(idx >= 0 ? idx : (visibleOptions.length > 0 ? 0 : -1));
-  }, [open, value, visibleOptions]);
+    const idx = visibleOptions.findIndex((o) => o.value === value && !o.disabled);
+    const firstEnabled = visibleOptions.findIndex((o) => !o.disabled);
+    setActiveIndex((current) => multiSelect && visibleOptions[current] && !visibleOptions[current].disabled
+      ? current : idx >= 0 ? idx : firstEnabled);
+  }, [open, value, visibleOptions, multiSelect]);
 
   useLayoutEffect(() => {
     if (!open) return;
     if (tabList) {
       setActiveTab(resolveDropdownActiveTab({ tabs: tabList, options, value }));
-    }
-    if (searchable) {
-      searchRef.current?.focus();
     }
     // Snap the tab only when the menu opens, not when the user switches tabs.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- open is the intended trigger
@@ -192,10 +211,11 @@ export function Dropdown({
   const commit = useCallback(
     (index: number) => {
       const opt = visibleOptions[index];
-      if (opt) onChange(opt.value);
-      setOpen(false);
+      if (!opt || opt.disabled) return;
+      onChange(opt.value);
+      if (!multiSelect) setOpen(false);
     },
-    [visibleOptions, onChange],
+    [visibleOptions, onChange, multiSelect],
   );
 
   const runFooter = useCallback(() => {
@@ -206,19 +226,22 @@ export function Dropdown({
   }, [footerAction, footerDisabled, query]);
 
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented || isImeKey(event.nativeEvent)) return;
+    if ((event.target as HTMLElement).closest('.pa-dropdown-footer,[role=radio]')) return;
     switch (event.key) {
-      case 'Escape':
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-        break;
+      case 'Home':
+        if (event.target instanceof HTMLInputElement) break;
+        event.preventDefault(); setActiveIndex(visibleOptions.findIndex(item => !item.disabled)); break;
+      case 'End':
+        if (event.target instanceof HTMLInputElement) break;
+        event.preventDefault(); setActiveIndex(visibleOptions.map(item => !item.disabled).lastIndexOf(true)); break;
       case 'ArrowDown':
         event.preventDefault();
-        setActiveIndex((i) => Math.min(Math.max(i, -1) + 1, visibleOptions.length - 1));
+        setActiveIndex((i) => moveEnabledIndex(visibleOptions, i, 1));
         break;
       case 'ArrowUp':
         event.preventDefault();
-        setActiveIndex((i) => Math.max(i - 1, 0));
+        setActiveIndex((i) => moveEnabledIndex(visibleOptions, i, -1));
         break;
       case 'Enter':
         event.preventDefault();
@@ -229,7 +252,7 @@ export function Dropdown({
         }
         break;
       case ' ':
-        if (event.currentTarget instanceof HTMLInputElement) break;
+        if (event.target instanceof HTMLInputElement) break;
         event.preventDefault();
         commit(activeIndex);
         break;
@@ -239,11 +262,13 @@ export function Dropdown({
   };
 
   const onTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (isImeKey(event.nativeEvent)) return;
     if (disabled) return;
     if (!open) {
       if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         setOpen(true);
+        onOpen?.();
       }
       return;
     }
@@ -272,6 +297,7 @@ export function Dropdown({
 
   let lastGroup: string | undefined;
   const optionNodes = visibleOptions.map((opt, index) => {
+    const checked = selectedValues ? selectedValues.includes(opt.value) : opt.value === value;
     const showGroup = Boolean(opt.group) && opt.group !== lastGroup;
     lastGroup = opt.group;
     return (
@@ -279,19 +305,27 @@ export function Dropdown({
         {showGroup ? <div className="pa-dropdown-group">{opt.group}</div> : null}
         <button
           type="button"
+          id={`${listId}-option-${index}`}
           role="option"
-          aria-selected={opt.value === value}
-          className={`pa-dropdown-item ${index === activeIndex ? 'active' : ''} ${opt.value === value ? 'selected' : ''} ${opt.tone === 'danger' ? 'danger' : ''}`}
-          onMouseEnter={() => setActiveIndex(index)}
-          onMouseDown={(event) => {
-            event.preventDefault();
-            commit(index);
+          tabIndex={-1}
+          aria-selected={checked}
+          aria-label={opt.description ? opt.label : undefined}
+          aria-describedby={opt.description ? `${listId}-description-${index}` : undefined}
+          aria-disabled={opt.disabled || undefined}
+          disabled={opt.disabled === true}
+          className={`pa-dropdown-item ${index === activeIndex && !opt.disabled ? 'active' : ''} ${checked ? 'selected' : ''} ${opt.tone === 'danger' ? 'danger' : ''} ${opt.disabled ? 'is-disabled' : ''}`}
+          onMouseEnter={() => {
+            if (!opt.disabled) setActiveIndex(index);
           }}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => commit(index)}
         >
           <span className="pa-dropdown-check" aria-hidden>
-            {opt.value === value ? '✓' : ''}
+            {checked ? <PeerIcon name="check" size={14} /> : null}
           </span>
+          {opt.icon ? <span className="pa-dropdown-item-icon" aria-hidden>{opt.icon}</span> : null}
           <span className="pa-dropdown-item-label">{opt.label}</span>
+          {opt.description ? <span className="pa-dropdown-item-description" id={`${listId}-description-${index}`}>{opt.description}</span> : null}
           {opt.hint ? <span className="pa-dropdown-item-hint">{opt.hint}</span> : null}
         </button>
       </div>
@@ -300,16 +334,14 @@ export function Dropdown({
 
   // 菜单已被 portal 移出 root，需把消费方 className 透传到菜单上，
   // 使原先依赖祖先关系的样式(如 .composer-dropdown .pa-dropdown-menu)改写为复合选择器后仍生效。
-  const menu = open
-    ? createPortal(
-        <div
+  const menu = createPortal(<MotionSurface>{open ? (<div
           ref={menuRef}
           className={`pa-dropdown-menu ${className ?? ''} ${searchable ? 'is-searchable' : ''} ${coords?.placement === 'up' ? 'is-up' : 'is-down'}`.trim()}
-          role="listbox"
-          id={listId}
+          onKeyDown={onListKeyDown}
           aria-label={ariaLabel}
           style={menuStyle}
         >
+          {menuLabel ? <div className="pa-dropdown-heading">{menuLabel}</div> : null}
           {searchable ? (
             <div className="pa-dropdown-search">
               <input
@@ -319,23 +351,30 @@ export function Dropdown({
                 placeholder={searchPlaceholder}
                 aria-label={searchPlaceholder || ariaLabel}
                 onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={onListKeyDown}
+                role="combobox" aria-expanded={open} aria-controls={listId}
+                aria-activedescendant={activeIndex >= 0 ? `${listId}-option-${activeIndex}` : undefined}
               />
             </div>
           ) : null}
           {tabList ? (
-            <div className="pa-dropdown-tabs" role="tablist" aria-label={tabsAriaLabel}>
+            <div className="pa-dropdown-tabs" role="radiogroup" aria-label={tabsAriaLabel}>
               {tabList.map((tab) => {
                 const selectedTab = tab.id === menuTab;
                 return (
                   <button
                     key={tab.id}
                     type="button"
-                    role="tab"
+                    role="radio"
                     className={`pa-dropdown-tab${selectedTab ? ' is-active' : ''}`}
-                    aria-selected={selectedTab}
+                    aria-checked={selectedTab}
                     tabIndex={selectedTab ? 0 : -1}
                     onMouseDown={(event) => event.preventDefault()}
+                    onKeyDown={event => {
+                      if (isImeKey(event.nativeEvent)) return;
+                      const next = selectionNavigation(tabList.map(() => ({})), tabList.findIndex(item => item.id === tab.id), event.key, 'horizontal', getComputedStyle(event.currentTarget).direction === 'rtl');
+                      if (next === null) return; event.preventDefault(); setActiveTab(tabList[next]!.id);
+                      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=radio]')[next]?.focus({ preventScroll: true });
+                    }}
                     onClick={() => setActiveTab(tab.id)}
                   >
                     {tab.label}
@@ -344,7 +383,9 @@ export function Dropdown({
               })}
             </div>
           ) : null}
-          <div className="pa-dropdown-list">
+          <div className="pa-dropdown-list" role="listbox" id={listId} tabIndex={-1} aria-label={ariaLabel}
+            aria-multiselectable={multiSelect || undefined}
+            aria-activedescendant={activeIndex >= 0 ? `${listId}-option-${activeIndex}` : undefined}>
             {optionNodes}
             {visibleOptions.length === 0 ? (
               <div className="pa-dropdown-empty">{emptyLabel || 'No matches'}</div>
@@ -355,18 +396,12 @@ export function Dropdown({
               type="button"
               className="pa-dropdown-footer"
               disabled={footerDisabled}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                runFooter();
-              }}
+              onClick={runFooter}
             >
               {footerLabel}
             </button>
           ) : null}
-        </div>,
-        document.body,
-      )
-    : null;
+        </div>) : null}</MotionSurface>, document.body);
 
   return (
     <div className={rootClassName} ref={rootRef} title={title}>
@@ -377,27 +412,19 @@ export function Dropdown({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listId}
+        aria-controls={open ? listId : undefined}
         aria-label={ariaLabel}
-        onClick={() => !disabled && setOpen((v) => !v)}
+        onClick={() => {
+          if (disabled) return;
+          setOpen(!open);
+          if (!open) onOpen?.();
+        }}
         onKeyDown={onTriggerKeyDown}
       >
         {prefix ? <span className="pa-dropdown-prefix" aria-hidden>{prefix}</span> : null}
         <span className="pa-dropdown-value">{triggerLabel}</span>
-        <svg
-          className="pa-dropdown-caret"
-          aria-hidden
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        {suffix ? <span className="pa-dropdown-suffix" aria-hidden>{suffix}</span> : null}
+        <PeerIcon name="chevronDown" size={16} className="pa-dropdown-caret" />
       </button>
       {menu}
     </div>

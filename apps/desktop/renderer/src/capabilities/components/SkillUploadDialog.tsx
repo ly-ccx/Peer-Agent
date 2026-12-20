@@ -34,7 +34,7 @@ export function SkillUploadDialog({
             await clientApi.uploadSkill(base64);
             onDone();
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : '上传失败');
+            setError(err instanceof Error ? err.message : '安装失败');
         } finally {
             setUploading(false);
         }
@@ -43,19 +43,19 @@ export function SkillUploadDialog({
     return (
         <Overlay
             onClose={onClose}
-            ariaLabel="上传技能"
+            ariaLabel="从本地文件安装"
             panelClassName="skill-upload-dialog"
         >
             {({ requestClose }) => (
                 <>
                     <header>
-                        <h3>上传技能</h3>
-                        <button type="button" className="skill-upload-close" onClick={requestClose}>×</button>
+                        <h3>从本地文件安装</h3>
+                        <button type="button" className="skill-upload-close" aria-label="关闭" onClick={requestClose}><PeerIcon name="close" size={16} /></button>
                     </header>
 
                     {showBanner && (
                         <div className="skill-upload-banner">
-                            <span className="skill-upload-banner-icon">i</span>
+                            <span className="skill-upload-banner-icon"><PeerIcon name="info" size={14} /></span>
                             <span>个人技能为仅供个人在本地安装使用的技能</span>
                         </div>
                     )}
@@ -75,7 +75,7 @@ export function SkillUploadDialog({
                                 className="skill-upload-file-btn"
                                 onClick={() => inputRef.current?.click()}
                             >
-                                {file ? file.name : <><PeerIcon name="plus" size={14} /> 上传技能</>}
+                                {file ? file.name : <><PeerIcon name="plus" size={14} /> 选择文件</>}
                             </button>
                             <span className="skill-upload-tip">.zip格式，且解压后必须包含 SKILL.md</span>
                         </div>
@@ -91,7 +91,7 @@ export function SkillUploadDialog({
                             disabled={!file || uploading}
                             onClick={handleUpload}
                         >
-                            {uploading ? '上传中…' : '确定'}
+                            {uploading ? '安装中…' : '从本地文件安装'}
                         </button>
                     </footer>
                 </>

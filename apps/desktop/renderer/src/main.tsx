@@ -1,5 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { observeRendererFrames, observeRendererLongTasks } from './diagnostics/longTaskProbe';
 import { AppearanceProvider } from './appearance/AppearanceProvider';
 import { AppErrorBoundary } from './app/components/AppErrorBoundary';
 import { ConfirmProvider } from './app/components/ConfirmProvider';
@@ -16,7 +17,16 @@ if (/Macintosh|Mac OS X/.test(navigator.userAgent)) {
 
 // 平台标记：CSS 用它门控 macOS 交通灯专属的窗口留白（侧栏顶部、折叠页头左缘）。
 // 非 darwin 平台上 hiddenInset 窗口没有系统交通灯，保留这些预留只会得到一段死空白。
-document.documentElement.dataset.os = detectRendererOs(navigator.userAgent);
+const nativePlatform = window.peerResource?.platform ?? window.peerBrowserWindow?.platform;
+document.documentElement.dataset.os = nativePlatform
+  ? (nativePlatform === 'darwin' ? 'darwin' : 'other')
+  : detectRendererOs(navigator.userAgent);
+
+const frames = observeRendererFrames(window.requestAnimationFrame.bind(window));
+if (typeof PerformanceObserver === 'function') observeRendererLongTasks(PerformanceObserver, undefined, frames.sample);
+for (const eventType of ['pointerdown', 'keydown', 'wheel']) {
+  window.addEventListener(eventType, frames.sample, { capture: true, passive: true });
+}
 
 createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>

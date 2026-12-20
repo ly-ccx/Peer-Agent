@@ -7,11 +7,11 @@
   align-items: center;
   padding: 1px;
   border: 1px solid var(--graphite-hairline);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-pill);
   background: var(--control-fill);
   color: var(--graphite-mute);
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-switch:hover:not(:disabled) {
@@ -21,7 +21,7 @@
 
 .peer-switch:focus-visible,
 .peer-checkbox-input:focus-visible + .peer-checkbox-box {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 
@@ -40,10 +40,10 @@
   display: block;
   width: 16px;
   height: 16px;
-  border-radius: 50%;
+  border-radius: var(--ui-radius-circle);
   background: var(--paper-sheet);
   transform: translateX(0);
-  transition: transform 160ms ease;
+  transition: transform var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-switch[data-state="checked"] .peer-switch-thumb {
@@ -75,16 +75,17 @@
 }
 
 .peer-checkbox-box {
+  pointer-events: none;
   display: grid;
   width: 18px;
   height: 18px;
   place-items: center;
   border: 1px solid var(--graphite-hairline);
-  border-radius: 5px;
+  border-radius: var(--ui-radius-chip);
   background: var(--control-fill);
   /* Keep the mark legible on the selected fill in every governed palette. */
-  color: var(--za-primary-control-ink);
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  color: var(--chrome-keycap-fg);
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-checkbox-input:hover:not(:disabled):not(:checked) + .peer-checkbox-box {
@@ -96,14 +97,14 @@
   /* Brand fill + white check works in both light and dark themes. */
   border-color: var(--azure-seal);
   background: var(--azure-seal);
-  color: var(--za-primary-control-ink);
+  color: var(--chrome-keycap-fg);
 }
 
 /* Keep the selected surface when hovering a checked box; hover must not paint over it. */
 .peer-checkbox-input:checked:hover:not(:disabled) + .peer-checkbox-box {
   border-color: var(--azure-seal);
   background: var(--azure-seal);
-  color: var(--za-primary-control-ink);
+  color: var(--chrome-keycap-fg);
 }
 
 .peer-checkbox-box svg {
@@ -116,13 +117,13 @@
   stroke-linejoin: round;
   opacity: 0;
   transform: scale(0.75);
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard), transform var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-checkbox-input:checked + .peer-checkbox-box svg {
   opacity: 1;
   transform: scale(1);
-  stroke: var(--za-primary-control-ink);
+  stroke: var(--chrome-keycap-fg);
 }
 
 @media (prefers-reduced-motion: reduce) {

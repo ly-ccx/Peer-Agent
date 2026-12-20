@@ -1,8 +1,9 @@
 const TRUSTED_WINDOW_ROLES = new Set([
   'main',
-  'quick-chat',
-  'quick-chat-popover',
+  'resource',
+  'browser-resource',
   'permission-drag-float',
+  'tray-popover',
 ]);
 const EXTERNAL_PROTOCOLS = new Set(['http:', 'https:']);
 

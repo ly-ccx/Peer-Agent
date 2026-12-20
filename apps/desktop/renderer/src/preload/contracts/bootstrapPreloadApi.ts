@@ -1,6 +1,19 @@
-import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
+import type { ModelRoutingPreview, ModelRoutingView } from '@peer-agent/protocol';
+import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
+import type { RuntimeInstallProgress, RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
+import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
+import type { RuntimeSdkEvent } from '@peer-agent/protocol';
 import type {
   CapabilityManifest,
+  CoordinationLogPage,
+  CoordinationLogQuery,
+  SubmitCoordinationDecision,
+  UserDecisionReceipt,
+  ProjectAgentActivity,
+  ProjectAgentEvidenceReadRequest,
+  ProjectAgentEvidenceReadResult,
+  ProjectAgentStopResponseRequest,
+  ProjectAgentStopResponseResult,
   ChatSendRequest,
   ChatStartTaskRequest,
   ChatStartTaskResult,
@@ -33,15 +46,41 @@ import type {
   LlmServiceTemplateDescriptor,
   LlmProviderConfigView,
   LlmProviderTestResult, LlmSubscriptionQuota,
+  BillingSyncConfirm, BillingSyncPreview, BillingSyncResult, ChannelBudgetView, ChannelBudgetUpdate,
   LocalMcpServerUpsertRequest,
   LocalMcpServerView,
   LocaleCode,
+  ModelRole,
+  ModelRoutingMenuOption,
+  ModelTier,
+  ModelTierBinding,
+  RoleSetting,
   McpConnectionProbeResult,
   McpConnectionTestResult,
   McpCredentialMetadataView,
   McpCredentialPutRequest,
   McpManifestRefreshResult,
   PermissionGrant,
+  ProjectObjectiveListRequest,
+  ProjectObjectiveUpdateRequest,
+  ProjectObjectiveCommandRequest,
+  ProjectObjectiveListResult,
+  ProjectObjectiveItemResult,
+  MemoryReviewCandidate, MemoryCandidateChoice, MemoryLearnedRequest,
+  ProjectMemoryEditRequest,
+  ProjectMemoryExportRequest,
+  ProjectMemoryExportResult,
+  ProjectMemoryForgetRequest,
+  ProjectMemoryPurgeRequest,
+  MemoryGovernanceResult,
+  ProjectMemoryItemResult,
+  ProjectMemoryPolicyResult,
+  ProjectMemoryListRequest,
+  ProjectMemoryListResult,
+  ProjectMemoryPinRequest,
+  ProjectMemoryRestoreRequest,
+  ProjectMemorySetSwitchesRequest,
+  ProjectMemorySetSwitchesResult,
   PromptContextEpochEventRecord,
   PromptContextEpochRecord,
   PromptSnapshotIndexEntry,
@@ -49,6 +88,8 @@ import type {
   RuntimeProjection,
   SkillDetail,
   SkillSummary,
+  SavePromptSkill,
+  SavePromptSkillResult,
   AvailableSkillSummary,
   SkillLinkResult,
   SkillMarketplaceCatalog,
@@ -76,74 +117,6 @@ import type {
  */
 
 // ADR 75 M1 — remote access IPC types
-export type RemoteAccessSettings = {
-  enabled: boolean;
-  gatewayOrigin: string;
-  workspaceId: string;
-};
-export type RemoteAccessFailure = {
-  /** Supervisor category: transport_failure, local_failure, network_unavailable, … */
-  reason: string;
-  /** Raw transport code when the dialer had one, e.g. SELF_SIGNED_CERT_IN_CHAIN. */
-  code?: string;
-  message?: string;
-};
-/** What the user carries to the gateway page to bind this device. Issued by the
- * server, present only while the connection is parked in 'pairing'. */
-export type RemoteAccessPairing = {
-  challengeId: string;
-  pairingKey: string;
-  deviceId: string;
-  expiresAt: number;
-};
-export type RemoteAccessIpcResult = {
-  ok: boolean;
-  status?: {
-    settings: RemoteAccessSettings;
-    active: boolean;
-    online: boolean;
-    deviceId: string | null;
-    connectionEpoch: number;
-    /** Set once dialing has given up, so a failed connect is not shown as pending. */
-    lastFailure?: RemoteAccessFailure | null;
-    /** Set while the server waits for this device to be claimed. */
-    pairing?: RemoteAccessPairing | null;
-  };
-  error?: string;
-};
-export type RemoteAccessPatch = {
-  enabled?: boolean;
-  gatewayOrigin?: string;
-  workspaceId?: string;
-};
-export type BrowserSessionImportPreflightCheck = {
-  readonly id: string;
-  readonly status: 'ok' | 'missing' | 'blocked' | 'warn' | 'unsupported' | 'info';
-  readonly title: string;
-  readonly detail: string;
-  readonly action?: 'open_full_disk_access' | 'install_browser' | 'none';
-  readonly path?: string;
-};
-
-export type BrowserSessionImportPreflight = {
-  readonly ok: boolean;
-  readonly ready?: boolean;
-  readonly blocked?: boolean;
-  readonly checks: readonly BrowserSessionImportPreflightCheck[];
-  readonly openFullDiskAccessSupported?: boolean;
-  readonly guidance?: { readonly fullDiskAccess?: string };
-  readonly error?: string;
-  readonly dragTarget?: {
-    readonly ok: boolean;
-    readonly appPath?: string;
-    readonly displayName?: string;
-    readonly kind?: string;
-    readonly isPackagedApp?: boolean;
-    readonly iconDataUrl?: string | null;
-    readonly error?: string;
-  };
-};
-
 export interface PendingTask {
   readonly sessionId: string;
   readonly task: string;
@@ -198,6 +171,12 @@ export type StreamReattachResult =
         readonly cacheWriteTokens?: number;
         readonly cacheReadTokens?: number;
       } | null;
+      /** 仍开放的权限请求。窗口重开后用它恢复权限卡；进程重启后这里为空。 */
+      readonly pendingPermissions?: readonly {
+        readonly toolCallId: string;
+        readonly streamId: string;
+        readonly call: ClientToolCall;
+      }[];
     };
 
 export interface GoalRunnerStateView {
@@ -263,12 +242,27 @@ export interface UsageStatsSnapshot {
   };
   readonly byProvider: readonly UsageStatsGroupRow[];
   readonly byModel: readonly UsageStatsGroupRow[];
+  readonly byRole: readonly UsageStatsGroupRow[];
   readonly notes: {
     readonly unpricedConversationCount: number;
     readonly missingProviderCount: number;
     readonly pricingUnit: string;
     readonly scope: string;
   };
+}
+
+/** 设置页「模型分工」。真相在 main 的 settings.modelRouting，这里只是投影。 */
+export type ModelRoutingProviderOption = ModelRoutingMenuOption;
+
+export type { ModelRoutingPreview, ModelRoutingPreviewRow, ModelRoutingView } from '@peer-agent/protocol';
+
+export interface ModelRoutingPatch {
+  readonly tiers?: Partial<Record<ModelTier, ModelTierBinding>>;
+  /** Null removes the explicit role setting so the default applies. */
+  readonly roles?: Partial<Record<ModelRole, RoleSetting | null>>;
+  readonly verifierPreferDifferentFamily?: boolean;
+  readonly dailySpendCapUsd?: number;
+  readonly roleSpendCaps?: Partial<Record<ModelRole, number | null>>;
 }
 
 /** 请求日志按天聚合（Token 热力图 / 趋势，对应 main `usage:daily`）。 */
@@ -370,49 +364,75 @@ export interface ActiveStreamProjection {
   readonly originWorkspacePath?: string | null;
 }
 
-export type QuickChatPopoverKind = 'workspace' | 'model' | 'effort' | 'mode' | 'access';
-
-export interface QuickChatPopoverItem {
-  readonly value: string;
-  readonly label: string;
-  readonly detail?: string;
-  /** Optional menu group title (e.g. model provider name → submenu). */
-  readonly group?: string;
+/** `settings.json` 的 `developer` 对象。缺省的 projectAgentMode 视为关闭。 */
+/** Read-only diagnostics for the default Core sandbox probe. */
+export interface SandboxStatus {
+  readonly probe: {
+    readonly availability: 'verified_full'
+      | { readonly partial_or_unavailable: { readonly reason: string } }
+      | { readonly unavailable: { readonly reason: string } };
+  };
+  readonly claudeShell: {
+    readonly enabled: boolean;
+    readonly checks: { readonly egress: { readonly verified: boolean } };
+  };
 }
 
-export interface QuickChatPopoverState {
-  readonly kind: QuickChatPopoverKind;
-  readonly items: readonly QuickChatPopoverItem[];
-  readonly selectedValue: string;
+export type SandboxHookPhase = 'pre_dispatch' | 'pre_tool_use' | 'post_tool_use' | 'pre_commit' | 'pre_handoff';
+
+export interface SandboxHooks {
+  readonly layers: readonly {
+    readonly source: 'global_read_only' | 'workspace_reviewed' | 'bot_policy';
+    readonly rules: readonly { readonly phase: SandboxHookPhase; readonly id: string }[];
+  }[];
 }
 
-export interface QuickChatPopoverAnchorRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
+export interface DeveloperSettingsView {
+  readonly projectAgentMode?: boolean;
 }
+
+export interface DeveloperDiagnosticsView {
+  readonly dataHome?: string;
+  readonly isDev?: boolean;
+}
+
+// Actor attribution is supplied by the desktop host, after crossing the trusted IPC boundary.
+type WithoutActor<T> = T extends unknown ? Omit<T, 'actorRef'> : never;
+export type DesktopCoordinationDecision = WithoutActor<SubmitCoordinationDecision>;
+type CoordinationFailure = { ok: false; code: string };
 
 export interface BootstrapPreloadApi {
+  readonly interactiveResults?: import('@peer-agent/protocol').InteractiveResultsApi;
+  readonly resourcePresentation?: import('@peer-agent/protocol').ResourcePresentationApi;
+  readonly resourceEdits?: import('@peer-agent/protocol').ResourceEditsApi;
+  readonly browserWindowCopy?: (request: import('@peer-agent/protocol').BrowserWindowCopyRequest) => Promise<import('@peer-agent/protocol').BrowserWindowResult>;
+  readonly onBrowserWindowReturn?: (listener: (request: import('@peer-agent/protocol').BrowserWindowReturnRequest) => void) => () => void;
+  readonly browserWindowAcknowledgeReturn?: (request: import('@peer-agent/protocol').BrowserWindowReturnAck) => Promise<{ readonly ok: boolean }>;
+  readonly claimResourceFeedbackPreparation?: (request: import('@peer-agent/protocol').ResourceFeedbackPreparationKey) => Promise<import('@peer-agent/protocol').ResourceFeedbackPreparationResult>;
+  readonly acknowledgeResourceFeedbackPreparation?: (request: import('@peer-agent/protocol').ResourceFeedbackPreparationAck) => Promise<{ readonly ok: boolean }>;
+  readonly onBrowserResourceFeedbackNotice?: (listener: (notice: import('@peer-agent/protocol').BrowserResourceFeedbackNotice) => void) => () => void;
+  readonly onResourceFeedbackPreparation?: (listener: (request: import('@peer-agent/protocol').ResourceFeedbackPreparationRequest) => void) => () => void;
+  readonly resourceWindowOpen?: (request: import('@peer-agent/protocol').ResourceWindowOpenRequest) => Promise<import('@peer-agent/protocol').ResourceWindowResult>;
+  readonly onResourceWindowReturn?: (listener: (request: import('@peer-agent/protocol').ResourceWindowReturnRequest) => void) => () => void;
+  readonly resourceWindowAcknowledgeReturn?: (request: import('@peer-agent/protocol').ResourceWindowReturnAck) => Promise<{ readonly ok: boolean }>;
+  readonly resourceWindowHistory?: (request: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').ResourceWindowHistoryResult>;
+  readonly resourceWindowRestore?: (request: { readonly workspaceId: string; readonly id: string }) => Promise<import('@peer-agent/protocol').ResourceWindowResult>;
+  readonly resourceWindowForget?: (request: { readonly workspaceId: string; readonly id: string }) => Promise<{ readonly ok: boolean }>;
   readonly getBootstrap: () => Promise<ClientBootstrap>;
   readonly getClientSession: () => Promise<ClientSessionState>;
   readonly listCapabilities: () => Promise<readonly CapabilityManifest[]>;
   readonly listProjects: () => Promise<readonly WorkspaceProject[]>;
   readonly getRuntimeProjection: () => Promise<RuntimeProjection>;
   readonly setLocale: (locale: LocaleCode) => Promise<ClientSessionState>;
+  readonly getDeveloperSettings: () => Promise<DeveloperSettingsView>;
+  readonly updateDeveloperSettings: (partial: DeveloperSettingsView) => Promise<DeveloperSettingsView>;
+  readonly resetDeveloperSettings: () => Promise<DeveloperSettingsView>;
+  readonly getDeveloperDiagnostics: () => Promise<DeveloperDiagnosticsView>;
   readonly approveLocalAction: (
     toolCallId: string,
     options?: { duration?: PermissionGrant['duration']; scope?: string }
   ) => Promise<PermissionGrant>;
   readonly denyLocalAction: (toolCallId: string) => Promise<PermissionGrant>;
-  readonly executeClientToolCall: (
-    call: ClientToolCall,
-    grant?: PermissionGrant
-  ) => Promise<{
-    readonly call: ClientToolCall;
-    readonly grant: PermissionGrant;
-    readonly result: ClientToolResult;
-  }>;
   /**
    * 用系统默认方式打开指定文件/目录（点击聊天消息中的文件路径时调用）。
    * - absPath 必须是绝对路径；相对路径需调用方先基于 workspacePath 解析。
@@ -472,6 +492,9 @@ export interface BootstrapPreloadApi {
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
+    documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+    comparison?: 'working' | 'staged',
+    previewToken?: string,
   ) => Promise<{
     readonly ok: boolean;
     readonly status:
@@ -481,9 +504,11 @@ export interface BootstrapPreloadApi {
       | 'untracked'
       | 'no_changes'
       | 'not_git_repo'
+      | 'not_file'
       | 'not_found'
       | 'invalid_path'
-      | 'error';
+      | 'sensitive_path' | 'permission_denied' | 'scope_denied' | 'workspace_unavailable' | 'ambiguous_path' | 'relative_base_required'
+      | 'too_large' | 'binary' | 'source_changed' | 'unsupported_entry' | 'error';
     readonly diffText: string;
     readonly error?: string;
     /**
@@ -491,11 +516,14 @@ export interface BootstrapPreloadApi {
      * 标注实际命中的仓库根目录，便于在 UI 上提示「已在其他仓库找到该文件」。
      */
     readonly resolvedFrom?: string;
+    readonly resolvedPath?: string;
   }>;
   readonly gitDiffRange: (params: {
     readonly workspaceRoot: string;
     readonly fromRef: string;
     readonly toRef?: string;
+    readonly documentReference?: import('@peer-agent/protocol').BotDocumentReference;
+    readonly comparison?: 'working' | 'staged';
   }) => Promise<{
     readonly ok: boolean;
     readonly status: 'ok' | 'no_changes' | 'not_git_repo' | 'invalid_ref' | 'error';
@@ -503,6 +531,10 @@ export interface BootstrapPreloadApi {
     readonly error?: string;
     readonly fromRef?: string;
     readonly toRef?: string | null;
+    readonly untracked?: readonly string[];
+    readonly untrackedTruncated?: boolean;
+    readonly workspaceRoot?: string;
+    readonly resolvedPath?: string;
   }>;
   readonly gitListBranches: (params: {
     readonly workspaceRoot: string;
@@ -549,31 +581,22 @@ export interface BootstrapPreloadApi {
     relPath?: string,
   ) => Promise<{ readonly exists: boolean; readonly isDir?: boolean; readonly resolvedFrom?: string }>;
   /**
-   * 读取指定文件的完整文本内容，供 Workbench 的 Diff 视图「文件内容」分段查看。
+   * 读取文件文本供现有文档/源码预览；Bot 引用由宿主按已确认根解析。
    * - absPath 必须是绝对路径；在当前 workspace 找不到时，会用 relPath 在其他已知 workspace 回退查找。
    * - status：ok（读取成功）、not_found（不存在）、not_file（是目录等非普通文件）、too_large（超过 2MB 上限）、
    *   binary（检测到二进制内容，不预览）、invalid_path / error（异常）。
    * - content 为 UTF-8 文本（仅 status=ok 时有内容，其余为空串）；size 为字节数；resolvedFrom 标注跨仓库命中的仓库根。
    */
+  readonly requestDocumentPreview: (request: import('@peer-agent/protocol').DocumentPreviewRequest) =>
+    Promise<import('@peer-agent/protocol').DocumentPreviewAccessResult>;
   readonly readFile: (
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
-  ) => Promise<{
-    readonly ok: boolean;
-    readonly status:
-      | 'ok'
-      | 'not_found'
-      | 'not_file'
-      | 'too_large'
-      | 'binary'
-      | 'invalid_path'
-      | 'error';
-    readonly content: string;
-    readonly size?: number;
-    readonly resolvedFrom?: string;
-    readonly error?: string;
-  }>;
+    /** Human-clicked Bot references are scoped by the host, never by a renderer root. */
+    documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+    previewToken?: string,
+  ) => Promise<import('@peer-agent/protocol').LocalDocumentReadResult>;
   /**
    * 按需读取本地图片为 dataUrl，供聊天气泡缩略图/放大预览。
    * ADR 59：会话存储不内联整图；仅在用户可见预览时临时加载。
@@ -582,6 +605,8 @@ export interface BootstrapPreloadApi {
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
+    documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+    previewToken?: string,
   ) => Promise<{
     readonly ok: boolean;
     readonly status:
@@ -591,8 +616,15 @@ export interface BootstrapPreloadApi {
       | 'too_large'
       | 'unsupported_type'
       | 'invalid_path'
-      | 'error';
+      | 'error'
+      | 'sensitive_path' | 'permission_denied' | 'scope_denied' | 'ambiguous_path' | 'workspace_unavailable' | 'relative_base_required'
+      | 'version_changed' | 'source_changed' | 'version_unavailable'
+      | 'not_git_repo' | 'invalid_ref' | 'revision_unavailable' | 'unsupported_entry';
     readonly dataUrl: string;
+    readonly identity?: import('@peer-agent/protocol').LocalDocumentIdentity;
+    readonly observation?: import('@peer-agent/protocol').LocalDocumentObservation;
+    readonly revision?: import('@peer-agent/protocol').ConfirmedGitDocumentRevision;
+    readonly resolvedPath?: string;
     readonly mimeType?: string;
     readonly size?: number;
     readonly path?: string;
@@ -653,15 +685,18 @@ export interface BootstrapPreloadApi {
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
+    documentReference?: import('@peer-agent/protocol').BotDocumentReference,
   ) => Promise<{
     readonly ok: boolean;
-    readonly status: 'ok' | 'not_found' | 'not_dir' | 'invalid_path' | 'error';
+    readonly status: import('@peer-agent/protocol').LocalDocumentReadResult['status'] | 'not_dir';
+    readonly truncated?: boolean;
     readonly entries: readonly {
       readonly name: string;
       readonly isDir: boolean;
       readonly absPath: string;
     }[];
     readonly resolvedFrom?: string;
+    readonly resolvedPath?: string;
     readonly error?: string;
   }>;
   /**
@@ -672,17 +707,8 @@ export interface BootstrapPreloadApi {
     workspacePath: string,
     query?: string,
     limit?: number,
-  ) => Promise<{
-    readonly ok: boolean;
-    readonly status: 'ok' | 'not_found' | 'not_dir' | 'invalid_path' | 'error';
-    readonly files: readonly {
-      readonly relPath: string;
-      readonly name: string;
-      readonly kind: 'file' | 'directory';
-    }[];
-    readonly workspacePath?: string;
-    readonly error?: string;
-  }>;
+    documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+  ) => Promise<import('@peer-agent/protocol').BotResourceSearchResult>;
   /**
    * 同步文件树轻量监听目录集合（根 + 已展开）。传空数组清空。
    * main 侧按 webContents 维护 fs.watch，不递归整仓。
@@ -709,6 +735,7 @@ export interface BootstrapPreloadApi {
     readonly browserTabId: string;
     readonly active: boolean;
     readonly claimForeground?: boolean;
+    readonly metadataOnly?: boolean;
     readonly url?: string;
     readonly title?: string;
   }) => Promise<{
@@ -718,11 +745,15 @@ export interface BootstrapPreloadApi {
     readonly browserTabId?: string;
     readonly error?: string;
   }>;
+  readonly prepareBrowserPartition: (conversationId: string) => Promise<{ partition?: string }>;
+  readonly browserControl: (payload: { tab: string, action: 'status' | 'takeover' | 'handback' | 'pick' | 'revoke' }) => Promise<{ ok: boolean, phase?: string }>;
+  readonly onBrowserControlState: (listener: (state: { tab: string, phase: string }) => void) => () => void;
   readonly onBrowserPanelRevealRequest: (listener: (request: {
     readonly requestId: string;
     readonly conversationId: string;
     readonly focus: boolean;
     readonly sessionPolicy: 'reuse-or-create';
+    readonly requireVisible?: boolean;
   }) => void) => () => void;
   readonly acknowledgeBrowserPanelReveal: (payload: {
     readonly requestId: string;
@@ -731,6 +762,9 @@ export interface BootstrapPreloadApi {
     readonly status?: 'opened' | 'activated' | 'already_active';
     readonly sessionId?: string;
     readonly focused?: boolean;
+    readonly visible?: boolean;
+    readonly webContentsId?: number;
+    readonly browserTabId?: string;
     readonly error?: string;
   }) => Promise<boolean>;
   readonly unregisterBrowserWebContents: (registration: {
@@ -760,28 +794,8 @@ export interface BootstrapPreloadApi {
     readonly url?: string;
     readonly error?: string;
   }>;
-  /** 列出可导入会话的浏览器 Profile（无 Cookie value）。 */
-  readonly listBrowserSessionSources: () => Promise<{
-    readonly ok: boolean;
-    readonly sources?: readonly {
-      readonly adapterId: string;
-      readonly browserName: string;
-      readonly bundleId: string;
-      readonly profiles: readonly {
-        readonly profileId: string;
-        readonly displayName: string;
-        readonly directory: string;
-        readonly hasCookieDb: boolean;
-      }[];
-    }[];
-    readonly error?: string;
-    readonly preflight?: BrowserSessionImportPreflight;
-  }>;
-  /** 导入前权限/环境自检清单。 */
-  
   /**
    * Agent 启动必需权限快照（macOS Full Disk Access 等）。
-   * 与站点会话导入 preflight 解耦，不绑死 Chrome。
    */
   readonly getStartupOsPermissions: () => Promise<{
     readonly ok: boolean;
@@ -816,7 +830,6 @@ export interface BootstrapPreloadApi {
       readonly error?: string;
     };
   }>;
-  readonly getBrowserSessionImportPreflight: () => Promise<BrowserSessionImportPreflight>;
   /** 打开 macOS 完全磁盘访问权限设置页，并弹出设置下方的拖拽浮窗。 */
   readonly openFullDiskAccessSettings: (payload?: {
     readonly isZh?: boolean;
@@ -847,90 +860,9 @@ export interface BootstrapPreloadApi {
    */
   readonly hideFdaDragFloat?: () => { readonly ok?: boolean; readonly error?: string };
   readonly startAppDrag: (payload?: { readonly appPath?: string }) => void;
-  /** 扫描 Profile 站点聚合（无 Cookie value）。 */
-  readonly listBrowserSessionSites: (profileId: string) => Promise<{
-    readonly ok: boolean;
-    readonly profileId?: string;
-    readonly browserName?: string;
-    readonly displayName?: string;
-    readonly sites?: readonly {
-      readonly registrableDomain: string;
-      readonly cookieCount: number;
-      readonly hostCount: number;
-      readonly hosts: readonly string[];
-    }[];
-    readonly totalCookies?: number;
-    readonly error?: string;
-  }>;
-  /** 导入选定站点 Cookie（不含密码）到 peer-browser 分区。 */
-  readonly importBrowserSiteSession: (payload: {
-    readonly profileId: string;
-    readonly registrableDomains: readonly string[];
-    readonly includeSubdomains?: boolean;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly status?: string;
-    readonly added?: number;
-    readonly failed?: number;
-    readonly stats?: Record<string, unknown>;
-    readonly error?: string;
-  }>;
-  /** Password manager：列表仅 meta。 */
-  readonly listPasswordVaultEntries: (origin?: string) => Promise<{
-    readonly ok: boolean;
-    readonly entries?: readonly {
-      readonly id: string;
-      readonly origin: string;
-      readonly username: string;
-      readonly createdAt: string;
-      readonly updatedAt: string;
-      readonly lastUsedAt?: string;
-    }[];
-    readonly error?: string;
-  }>;
-  readonly upsertPasswordVaultEntry: (payload: {
-    readonly id?: string;
-    readonly origin: string;
-    readonly username: string;
-    readonly password: string;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly entry?: {
-      readonly id: string;
-      readonly origin: string;
-      readonly username: string;
-      readonly createdAt: string;
-      readonly updatedAt: string;
-    };
-    readonly error?: string;
-  }>;
-  readonly deletePasswordVaultEntry: (id: string) => Promise<{
-    readonly ok: boolean;
-    readonly error?: string;
-  }>;
-  readonly revealPasswordVaultEntry: (id: string) => Promise<{
-    readonly ok: boolean;
-    readonly id?: string;
-    readonly origin?: string;
-    readonly username?: string;
-    readonly password?: string;
-    readonly error?: string;
-  }>;
-  readonly fillPasswordVaultEntry: (payload: {
-    readonly id: string;
-    readonly webContentsId: number;
-    readonly fillUsername?: boolean;
-  }) => Promise<{
-    readonly ok: boolean;
-    readonly filledUsername?: boolean;
-    readonly error?: string;
-  }>;
-  readonly listShellTasks: () => Promise<readonly import('@peer-agent/protocol').ManagedShellTask[]>;
-  readonly stopActiveShellTask: () => Promise<Record<string, unknown>>;
-  readonly stopShellTask: (taskId: string) => Promise<Record<string, unknown>>;
-  readonly listShellPermissionRules: () => Promise<readonly Record<string, unknown>[]>;
-  readonly addShellPermissionRule: (rule: Record<string, unknown>) => Promise<readonly Record<string, unknown>[]>;
+  readonly listSkillInstallTargets: () => Promise<readonly import('@peer-agent/protocol').SkillInstallTarget[]>;
   readonly listSkills: (workspacePaths?: readonly string[]) => Promise<readonly SkillSummary[]>;
+  readonly saveSkillFromPrompt: (request: SavePromptSkill) => Promise<SavePromptSkillResult>;
   readonly getSkillDetail: (skillId: string, workspacePath?: string | null) => Promise<SkillDetail | null>;
   readonly refreshSkills: (workspacePaths?: readonly string[]) => Promise<readonly SkillSummary[]>;
   readonly uploadSkill: (zipBase64: string) => Promise<SkillSummary | null>;
@@ -956,7 +888,7 @@ export interface BootstrapPreloadApi {
   readonly getSkillHubSkillDetail: (identity: Omit<SkillHubInstallRequest, 'version'>) => Promise<Record<string, unknown>>;
   readonly getSkillHubSyncStatus: () => Promise<SkillHubSyncStatus>;
   readonly syncSkillHubSkills: (options?: { readonly maxPages?: number }) => Promise<SkillHubSyncStatus>;
-  readonly installSkillHubSkill: (identity: SkillHubInstallRequest) => Promise<SkillMarketplaceInstallResult>;
+  readonly installSkillHubSkill: (identity: SkillHubInstallRequest) => Promise<import('@peer-agent/protocol').SkillHubInstallResult>;
   readonly listSkillHubCategories: () => Promise<readonly import('@peer-agent/protocol').SkillHubCategory[]>;
   readonly queryQoderSkills: (query?: import('@peer-agent/protocol').QoderMarketplaceQuery) => Promise<import('@peer-agent/protocol').QoderMarketplacePage>;
   readonly getQoderSkillDetail: (identity: { readonly skillId: string }) => Promise<import('@peer-agent/protocol').QoderMarketplaceSkillDetail & { readonly skillMd: string | null }>;
@@ -979,8 +911,159 @@ export interface BootstrapPreloadApi {
   readonly mcpReadResource: (params: { mcpId?: string | number; serverId?: string | number; uri: string }) => Promise<unknown>;
   readonly mcpGetPrompt: (params: { mcpId?: string | number; serverId?: string | number; name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
   readonly mcpConnectAndRegister: (params: { serverUrl: string; serverName: string }) => Promise<McpConnectionProbeResult & { readonly success: boolean; readonly toolCount: number }>;
+  readonly computerUseHotkeyStatus: () => Promise<boolean>;
+  readonly sandboxStatus: () => Promise<SandboxStatus>;
+  readonly sandboxHooksList: () => Promise<SandboxHooks>;
+  readonly computerUse: import('@peer-agent/protocol').ComputerUseApi;
+  readonly botBus: import('@peer-agent/protocol').BotBusApi;
+  readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
+  readonly projectAgentCreateDirectConversation: (payload: { readonly workspaceId: string; readonly targetInstanceId?: string }) => Promise<import('@peer-agent/protocol').CreateDirectConversationResult>;
+  readonly projectAgentSetConversationRuntime: (payload: {
+    readonly workspaceId: string;
+    readonly conversationId?: string;
+    readonly runtimeBinding: import('@peer-agent/protocol').RuntimeBinding;
+  }) => Promise<{ readonly ok: true; readonly conversationId: string; readonly threadRuntime: import('@peer-agent/protocol').DirectConversationRuntime } | { readonly ok: false; readonly code: string; readonly message?: string }>;
+  readonly projectConversationHandoffPreview: (payload: import('@peer-agent/protocol').ConversationHandoffPreviewRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffPreviewResult>;
+  readonly projectConversationHandoffCommit: (payload: import('@peer-agent/protocol').ConversationHandoffCommitRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffCommitResult>;
+  readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;
+  readonly projectAgentEnsureGlobal: () => Promise<import('@peer-agent/protocol').EnsureGlobalBotResult>;
+  readonly projectAgentGlobalPreferencesGet: () => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
+  readonly projectAgentGlobalPreferencesUpdate: (params: import('@peer-agent/protocol').GlobalBotPreferencesUpdate) => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
+  readonly resolveChromeEndpoint: (mode: 'auto' | 'pick') => Promise<string | null>;
+  readonly preparePageCanvas: (params: {pageId: string; revision: number}) => Promise<{ok: true; partition: string} | {ok: false; code: string}>;
+  readonly readInlineCanvas: (params: { readonly workspaceId: string; readonly file: string }) => Promise<{ ok: true; html: string; bytes: number; fileName: string } | { ok: false; code: string; bytes?: number }>;
+  readonly projectAgentWorkspaceRequest: <M extends keyof import('@peer-agent/protocol').PersistentWorkspaceRpc>(method: M, params: import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['params']) => Promise<import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['result']>;
+  readonly onProjectAgentPresenceChanged: (callback: (update: import('@peer-agent/protocol').PresenceChanged) => void) => () => void;
+  readonly onProjectAgentVaultChanged: (callback: (update: import('@peer-agent/protocol').VaultChanged) => void) => () => void;
+  readonly onProjectAgentPageUpdated: (callback: (update: import('@peer-agent/protocol').PageUpdated) => void) => () => void;
+  readonly onProjectAgentGroupChatChanged: (callback: (update: import('@peer-agent/protocol').GroupChatChanged) => void) => () => void;
+  readonly onProjectAgentRoutineChanged: (callback: (update: import('@peer-agent/protocol').RoutineChanged) => void) => () => void;
+  readonly projectAgentBotTeamsGet: () => Promise<import('@peer-agent/protocol').BotTeamsResult>;
+  readonly projectAgentBotTeamsUpdate: (params: import('@peer-agent/protocol').UpdateBotTeams) => Promise<import('@peer-agent/protocol').BotTeamsResult>;
+  readonly onProjectAgentBotTeamsChanged: (callback: (teams: import('@peer-agent/protocol').BotTeams) => void) => () => void;
+  readonly onProjectAgentGlobalPreferencesChanged: (callback: (preferences: import('@peer-agent/protocol').GlobalBotPreferences) => void) => () => void;
+  readonly projectAgentList: (params?: { query?: string; needsYouOnly?: boolean }) => Promise<{ ok: boolean; code?: string; userVersion?: number; items?: readonly import('@peer-agent/protocol').BotListItem[] }>;
+  readonly projectAgentGet: (params: { workspaceId: string }) => Promise<{ ok: boolean; code?: string; item?: import('@peer-agent/protocol').BotListItem; path?: string; pathExists?: boolean; profile?: import('@peer-agent/protocol').BotProfile; modelOptions?: readonly import('@peer-agent/protocol').ModelRoutingMenuOption[]; modelViews?: import('@peer-agent/protocol').BotModelViews }>;
+  readonly projectAgentReadAvatar: (params: { workspaceId: string }) => Promise<import('@peer-agent/protocol').BotAvatarReadResult>;
+  readonly projectAgentReadAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyReadRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
+  readonly projectAgentUpdateAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyUpdateRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
+  readonly projectAgentCreate: (params: { kind: 'bind' } | { kind: 'managed'; name: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
+  readonly projectAgentUpdateProfile: (params: { workspaceId: string; runtimeBinding?: import('@peer-agent/protocol').RuntimeBinding | null; displayName?: string; proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted'; communicationStyle?: import('@peer-agent/protocol').BotProfileCommunicationStyle; regenerateAvatar?: boolean; avatarColor?: string; avatarParts?: import('@peer-agent/protocol').BotAvatarPartsPatch; chooseAvatar?: boolean; planApproval?: 'never' | 'writes' | 'always'; acceptancePolicy?: 'auto' | 'confirm'; autoHandoffOnPolicyAccept?: boolean; modelPolicy?: import('@peer-agent/protocol').ProjectModelPolicy | null; capabilityPolicy?: import('@peer-agent/protocol').BotCapabilityPolicy | null }) => Promise<{ ok: boolean; code?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
+  readonly projectAgentRebindFolder: (params: { workspaceId: string; workspacePath?: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; previousPath?: string; pathExists?: boolean; unchanged?: boolean; profile?: import('@peer-agent/protocol').BotProfile }>;
+  readonly projectAgentDelete: (params: { workspaceId: string; confirmManaged?: boolean }) => Promise<{ ok: boolean; code?: string }>;
+  readonly projectAgentReadInputDraft: (params: import('@peer-agent/protocol').ProjectInputDraftReadRequest) => Promise<import('@peer-agent/protocol').ProjectInputDraftReadResult>;
+  readonly projectAgentWriteInputDraft: (params: import('@peer-agent/protocol').ProjectInputDraftWriteRequest) => Promise<import('@peer-agent/protocol').ProjectInputDraftWriteResult>;
+  readonly projectMatter: import('@peer-agent/protocol').ProjectMatterRpc;
+  readonly onProjectMatterChanged: (listener: (event: import('@peer-agent/protocol').MatterChanged) => void) => () => void;
+  readonly projectAgentActHandoffCard: (params: import('@peer-agent/protocol').HandoffCardRequest) => Promise<import('@peer-agent/protocol').HandoffCardResult>;
+  readonly projectAgentSubmitInput: (params: {
+    runtimeOverride?: import('@peer-agent/protocol').RuntimeBinding;
+    workspaceId: string;
+    conversationId?: string;
+    matterId?: string;
+    runRef?: import('@peer-agent/protocol').MatterRunRef;
+    inputId: string;
+    text: string;
+    surface?: string;
+    attachments?: readonly import('@peer-agent/protocol').ProjectInputAttachment[];
+    resourceFeedback?: readonly import('@peer-agent/protocol').ResourceFeedback[];
+    quoteRefs?: readonly string[];
+    anchorRefs?: readonly string[];
+    taskRefs?: readonly (string | import('@peer-agent/protocol').InputDraftTaskRef)[];
+    attachmentRefs?: readonly string[];
+    createdAt?: string;
+    answerTo?: string;
+  }) => Promise<import('@peer-agent/protocol').ProjectAgentSubmitInputResult>;
+  readonly projectAgentReadProjectionV1: (params: import('@peer-agent/protocol').ReadProjectionV1Request) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ReadProjectionV1Response>>;
+  readonly projectAgentRetryAttempt: (params: import('@peer-agent/protocol').ProjectionActionCommand) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ProjectionActionResponse>>;
+  readonly projectAgentReopenFinalization: (params: import('@peer-agent/protocol').ProjectionActionCommand) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ProjectionActionResponse>>;
+  readonly projectAgentAnswerDecisionGate: (params: import('@peer-agent/protocol').ProjectionActionCommand) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ProjectionActionResponse>>;
+  readonly projectAgentReconcileEffectUnknown: (params: import('@peer-agent/protocol').ProjectionActionCommand) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ProjectionActionResponse>>;
+  readonly projectAgentResolveLegacyDeepLink: (params: import('@peer-agent/protocol').ResolveLegacyDeepLinkRequest) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ResolveLegacyDeepLinkResponse>>;
+  readonly projectAgentReadArchivedMatter: (params: import('@peer-agent/protocol').ReadArchivedMatterRequest) => Promise<import('@peer-agent/protocol').ProjectionRpcResult<import('@peer-agent/protocol').ReadArchivedMatterResponse>>;
+  readonly projectAgentReadConversation: (params: import('@peer-agent/protocol').BotConversationWindowCondition & { workspaceId: string; conversationId?: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotConversationWindowVersion & import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; threadRuntime?: import('@peer-agent/protocol').DirectConversationRuntime; processMessageId?: string | null; conciergeSteps?: readonly import('../../project-agent/state/globalConcierge').ConciergeStep[]; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
+  readonly projectBotReadQuietItemDetail: (params: { workspaceId: string; target: import('@peer-agent/protocol').QuietInspectTarget }) => Promise<{ ok: true; detail: import('@peer-agent/protocol').QuietItemDetail } | { ok: false; code: string }>;
+  readonly projectAgentReadInputImage: (params: { workspaceId: string; blobDigest: string; mimeType: string }) => Promise<{ ok: true; dataUrl: string } | { ok: false; code?: string }>;
+  readonly projectAgentReadEvidence: (params: ProjectAgentEvidenceReadRequest) => Promise<ProjectAgentEvidenceReadResult>;
+  readonly projectAgentListSessions: (params?: { workspaceId?: string; includeMatterOwners?: boolean; foldMatterOwners?: boolean; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;
+  readonly projectAgentGetSession: (params: { sessionId: string; detail?: 'report' }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
+  readonly projectAgentReadCoordinationLog: (params: CoordinationLogQuery) => Promise<CoordinationLogPage | CoordinationFailure>;
+  readonly projectAgentSubmitCoordinationDecision: (params: DesktopCoordinationDecision) => Promise<{ ok: true; receipt: UserDecisionReceipt } | CoordinationFailure>;
+  readonly projectAgentCancelSession: (params: { sessionId: string; workspaceId?: string; reason?: string }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
+  readonly projectAgentListObligationGrants: (params: { workspaceId: string; parentConversationId?: string }) => Promise<{ ok: boolean; code?: string; grants?: readonly { grantId: string; status: string; items: readonly { sessionId: string; title?: string; displayTitle?: string | null; shortId?: string | null; gaps?: readonly string[]; actions?: readonly string[]; resourceRef?: string; unknownCallIds?: readonly string[] }[] }[]; writer?: { ok: boolean; code?: string | null; check?: string | null; seal?: string | null; change?: string | null; file?: string | null } }>;
+  readonly projectAgentDecideObligation: (params: { workspaceId: string; grantId: string; decision: 'confirm' | 'revoke'; parentConversationId?: string }) => Promise<{ ok: boolean; code?: string; error?: string; legacy?: { check?: string | null; seal?: string | null; change?: string | null; file?: string | null } }>;
+  readonly projectAgentRequestClaimClosure: (params: { workspaceId: string; parentConversationId?: string } & ({ sessionId: string } | { claimId: string })) => Promise<{ ok: boolean; code?: string; error?: string; grantId?: string; items?: readonly unknown[] }>;
+  readonly projectAgentReadUnknownOutcomePolicy: (params: { workspaceId: string }) => Promise<{ ok: boolean; code?: string; policy?: { tier: 'ask' | 'bot_verified'; policyId: string; revision: number; delegatedAt?: string; updatedAt: string } | null }>;
+  readonly projectAgentSetUnknownOutcomePolicy: (params: { workspaceId: string; tier: 'ask' | 'bot_verified' }) => Promise<{ ok: boolean; code?: string; policy?: { tier: 'ask' | 'bot_verified'; policyId: string; revision: number; delegatedAt?: string; updatedAt: string } | null }>;
+  readonly projectAgentResumeSession: (params: { sessionId: string; workspaceId: string; requestId: string }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
+  readonly projectAgentVerifySession: (params: { sessionId: string; workspaceId: string; focus?: string }) => Promise<{ ok: boolean; code?: string; message?: string; sessionId?: string; result?: unknown }>;
+  readonly projectAgentListApprovals: (params?: { workspaceId?: string; conversationId?: string; directTurn?: boolean }) => Promise<{ ok: boolean; code?: string; approvals?: readonly unknown[]; directCards?: readonly unknown[] }>;
+  readonly projectAgentDecideApproval: (params: import('@peer-agent/protocol').DecideBotApproval) => Promise<import('@peer-agent/protocol').DecideBotApprovalResult>;
+  readonly projectAgentMarkRead: (params: { workspaceId: string; viewing?: boolean }) => Promise<{ ok: boolean; code?: string; at?: string; messageId?: string | null; viewing?: boolean }>;
+  readonly projectAgentSearch: (params?: { query?: string }) => Promise<{
+    ok: boolean;
+    code?: string;
+    items?: readonly import('@peer-agent/protocol').BotListItem[];
+    hits?: readonly {
+      id: string;
+      kind: 'bot' | 'message' | 'task' | 'memory';
+      workspaceId: string;
+      title: string;
+      text: string;
+      messageId?: string;
+      sessionId?: string;
+      memoryId?: string;
+      updatedAt?: string;
+    }[];
+  }>;
+  readonly projectAgentListHistory: (params?: { workspaceId?: string; workspacePath?: string; unscoped?: boolean }) => Promise<{
+    ok: boolean;
+    code?: string;
+    history?: readonly { id: string; title: string; workspacePath: string | null; updatedAt: string; status: string }[];
+    goals?: readonly { planId: string; conversationId: string; title: string; status: string; waitingUser: boolean; updatedAt: string }[];
+  }>;
+  readonly projectAgentContinueHistory: (params: { workspaceId: string; conversationId: string; inputId?: string; text?: string; confirmMissing?: boolean }) => Promise<{ ok: boolean; code?: string; input?: { inputId: string; text: string; historyRef?: string; historySnapshotId?: string; historyConfirmed?: boolean }; snapshot?: { snapshotId: string } }>;
+  readonly projectAgentStartFamiliarize: (params: { workspaceId: string }) => Promise<{ ok: boolean; code?: string }>;
+  readonly projectAgentConfirmResult: (params: import('@peer-agent/protocol').SessionConfirmationInput) => Promise<{ ok: boolean; code?: string }>;
+  readonly projectAgentAcceptReadme: (params: { workspaceId: string }) => Promise<{ ok: boolean; code?: string }>;
+  readonly projectAgentTakeoverHost: (params: import('@peer-agent/protocol').ProjectHostTakeoverRequest) => Promise<import('@peer-agent/protocol').ProjectHostTakeoverResult>;
+  readonly projectAgentRecovery: (params: import('@peer-agent/protocol').ProjectRecoveryRequest) => Promise<import('@peer-agent/protocol').ProjectRecoveryResult>;
+  readonly projectAgentDiagnostics: (params: import('@peer-agent/protocol').ProjectDiagnosticsRequest) => Promise<import('@peer-agent/protocol').ProjectDiagnosticsResult>;
+  readonly projectAgentRetry: (params: { workspaceId: string } & ({ turnId: string } | { delivery: true; matterId?: string })) => Promise<{ ok: boolean; code?: string }>;
+  readonly projectAgentStopResponse: (params: ProjectAgentStopResponseRequest) => Promise<ProjectAgentStopResponseResult>;
+  readonly projectAgentReadGitStatus: (params: import('@peer-agent/protocol').BotGitOverviewRequest) => Promise<import('../../project-agent/gitStatusTypes').WorkPanelGitStatus>;
+  readonly projectAgentGitOverview: (params: import('@peer-agent/protocol').BotGitOverviewRequest) => Promise<import('@peer-agent/protocol').BotGitOverview>;
+  readonly projectAgentGitBranches: (params: import('@peer-agent/protocol').BotGitRepositoryRequest) => Promise<import('@peer-agent/protocol').BotGitBranches>;
+  readonly projectAgentGitSwitchBranch: (params: import('@peer-agent/protocol').BotGitSwitchRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
+  readonly projectAgentGitCreateBranch: (params: import('@peer-agent/protocol').BotGitCreateRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
+  readonly projectAgentGitSetDefaultBase: (params: import('@peer-agent/protocol').BotGitSetBaseRequest) => Promise<import('@peer-agent/protocol').BotGitSetBaseResult>;
+  readonly projectObjectivesList: (params: ProjectObjectiveListRequest) => Promise<ProjectObjectiveListResult>;
+  readonly projectObjectivesUpdate: (params: ProjectObjectiveUpdateRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectObjectivesPause: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectObjectivesResume: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectObjectivesDelete: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectMemoryPolicy: (params: { readonly workspaceId: string }) => Promise<ProjectMemoryPolicyResult>;
+  readonly projectMemoryList: (params: ProjectMemoryListRequest) => Promise<ProjectMemoryListResult>;
+  readonly projectMemoryPin: (params: ProjectMemoryPinRequest) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryCandidatesList: (params: {workspaceId: string}) => Promise<{ok: boolean; code?: string; pendingCount?: number; candidates?: readonly MemoryReviewCandidate[]}>;
+  readonly projectMemoryCandidatesResolve: (params: {workspaceId: string; id: string; revision: number; choice: MemoryCandidateChoice}) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryProposeUndo: (params: MemoryLearnedRequest) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryProposeRescope: (params: MemoryLearnedRequest & { target: 'global' }) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryLearnedReceipt: (params: MemoryLearnedRequest) => Promise<ProjectMemoryItemResult & { canPromote?: boolean }>;
+  readonly projectMemoryPurge: (params: ProjectMemoryPurgeRequest) => Promise<MemoryGovernanceResult>;
+  readonly projectMemoryConsolidate: (params: { workspaceId: string }) => Promise<MemoryGovernanceResult>;
+  readonly projectMemoryForget: (params: ProjectMemoryForgetRequest) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryRestore: (params: ProjectMemoryRestoreRequest) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryEdit: (params: ProjectMemoryEditRequest) => Promise<ProjectMemoryItemResult>;
+  readonly projectMemoryExport: (params: ProjectMemoryExportRequest) => Promise<ProjectMemoryExportResult>;
+  readonly projectMemorySetSwitches: (params: ProjectMemorySetSwitchesRequest) => Promise<ProjectMemorySetSwitchesResult>;
+  readonly onProjectAgentChanged: (listener: (event: { workspaceIds: readonly string[]; memoryPolicyChanged?: boolean }) => void) => () => void;
+  readonly onProjectAgentObligationGrants: (listener: (event: { workspaceId?: string; grantId?: string | null; status?: string | null }) => void) => () => void;
+  readonly onProjectAgentConversationChanged: (listener: (event: { workspaceIds: readonly string[] }) => void) => () => void;
+  readonly onProjectAgentActivity: (listener: (event: ProjectAgentActivity) => void) => () => void;
   readonly workspaceList: () => Promise<{
     workspaces: readonly {
+      id: string;
       path: string;
       name: string;
       addedAt: string;
@@ -988,20 +1071,9 @@ export interface BootstrapPreloadApi {
     }[];
     activeWorkspace: string | null;
   }>;
-  readonly quickChatHide: () => Promise<{ ok: true }>;
-  readonly quickChatSetTaskCardVisible: (visible: boolean) => Promise<{ ok: boolean }>;
-  readonly quickChatSetContentHeight: (height: number) => Promise<{ ok: boolean; height: number }>;
-  readonly quickChatShowPopover: (payload: QuickChatPopoverState & { anchorRect: QuickChatPopoverAnchorRect }) => Promise<{ ok: boolean }>;
-  readonly quickChatHidePopover: () => Promise<{ ok: true }>;
-  readonly quickChatSelectPopoverValue: (value: string) => Promise<{ ok: boolean }>;
-  readonly quickChatSubmit: (params: { conversationId: string; workspacePath: string; openMainWindow: boolean; streamId: string }) => Promise<{ ok: true }>;
-  readonly onQuickChatShown: (listener: () => void) => () => void;
-  readonly onQuickChatPopoverState: (listener: (payload: QuickChatPopoverState) => void) => () => void;
-  readonly onQuickChatPopoverSelected: (listener: (payload: { kind: QuickChatPopoverKind; value: string }) => void) => () => void;
-  readonly onQuickChatPopoverClosed: (listener: () => void) => () => void;
-  readonly workspaceEnsureDefault: () => Promise<{ path: string; name: string; created: boolean }>;
+  readonly workspaceEnsureDefault: () => Promise<{ id: string | null; path: string | null; name: string; created: boolean }>;
   readonly workspacePreviewDefault: () => Promise<{ path: string; name: string; exists: boolean }>;
-  readonly workspaceAdd: () => Promise<{ path: string; name: string; existing: boolean } | null>;
+  readonly workspaceAdd: () => Promise<{ id: string; path: string; name: string; existing: boolean } | null>;
   readonly workspaceSetActive: (params: { path: string | null }) => Promise<{ activeWorkspace: string | null }>;
   readonly workspaceRemove: (params: { path: string }) => Promise<unknown>;
   readonly workspaceUpdate: (params: {
@@ -1026,7 +1098,35 @@ export interface BootstrapPreloadApi {
     folderPath: string;
   }) => Promise<{ ok: boolean; reason?: string; workspace?: unknown }>;
   readonly workspaceInfo: (params: { path: string }) => Promise<{ name: string; absolutePath: string; git?: { branch?: string; isDirty?: boolean } } | null>;
+  readonly runtimeManifestsList: () => Promise<RuntimeManifestRpc['runtime.manifests.list']['result']>;
+  readonly remoteAccessStatus: () => Promise<DaemonRemoteAccessRpc['remoteAccess.status']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessSetConfig: (params: DaemonRemoteAccessRpc['remoteAccess.setConfig']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.setConfig']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessCreatePairing: () => Promise<DaemonRemoteAccessRpc['remoteAccess.createPairing']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessConfirmPairing: (params: DaemonRemoteAccessRpc['remoteAccess.confirmPairing']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.confirmPairing']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessListDevices: () => Promise<DaemonRemoteAccessRpc['remoteAccess.listDevices']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessRevokeDevice: (params: DaemonRemoteAccessRpc['remoteAccess.revokeDevice']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.revokeDevice']['result'] | DaemonRemoteAccessFailure>;
+
+  readonly runtimeInstancesList: () => Promise<RuntimeManifestRpc['runtime.instances.list']['result']>;
+  readonly runtimeInstancesUpsert: (params: RuntimeManifestRpc['runtime.instances.upsert']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.upsert']['result']>>;
+  readonly runtimeInstancesDelete: (params: RuntimeManifestRpc['runtime.instances.delete']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.delete']['result']>>;
+  readonly runtimeInstancesSetDefault: (params: RuntimeManifestRpc['runtime.instances.setDefault']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.setDefault']['result']>>;
+  readonly runtimeInstancesProbe: (params: RuntimeManifestRpc['runtime.instances.probe']['params']) => Promise<RuntimeManifestRpc['runtime.instances.probe']['result']>;
+  readonly runtimeList: () => Promise<{
+    schemaVersion: 1;
+    kinds: readonly import('@peer-agent/protocol').RuntimeKind[];
+    instances: readonly { kind: import('@peer-agent/protocol').RuntimeKind; instanceId: string; protocol: string; default?: boolean }[];
+    diagnostic?: string;
+  }>;
+  readonly runtimePoolStatus: () => Promise<import('@peer-agent/protocol').RuntimePoolStatus>;
+  readonly runtimePoolRelease: (params: import('@peer-agent/protocol').RuntimePoolReleaseInput) => Promise<import('@peer-agent/protocol').RuntimePoolReleaseResult>;
+  readonly runtimeProbe: (params: { kind: import('@peer-agent/protocol').RuntimeKind }) => Promise<import('@peer-agent/protocol').RuntimeProbeResult>;
+  readonly runtimeInstall: (params: RuntimeManifestRpc['runtime.install']['params']) => Promise<RuntimeManifestRpc['runtime.install']['result']>;
+  readonly onRuntimeInstallProgress: (listener: (payload: RuntimeInstallProgress) => void) => () => void;
+  readonly usageGetSnapshot: (query: import('@peer-agent/protocol').UnifiedUsageQuery) => Promise<import('@peer-agent/protocol').UnifiedUsageSnapshot>;
   readonly usageGetStats: () => Promise<UsageStatsSnapshot>;
+  readonly modelRoutingGet: () => Promise<ModelRoutingView>;
+  readonly modelRoutingUpdate: (partial: ModelRoutingPatch) => Promise<ModelRoutingView>;
+  readonly modelRoutingPreview: () => Promise<ModelRoutingPreview>;
   readonly usageGetDaily: (params?: { range?: UsageDailyRange }) => Promise<UsageDailySnapshot>;
   readonly usageGetDay: (params: { date: string }) => Promise<UsageDaySnapshot>;
   readonly conversationsList: (params?: {
@@ -1063,7 +1163,33 @@ export interface BootstrapPreloadApi {
     lifetimeUsage?: unknown;
   }[]>;
 readonly conversationsCreate: (params?: { title?: string; workspacePath?: string | null; mode?: string }) => Promise<{ id: string; title: string; mode?: string; effort?: string; modelProviderId?: string | null; status?: 'active' | 'archived'; archivedAt?: string | null; pinnedAt?: string | null; pinnedOrder?: number | null; messageCount: number; createdAt: string; updatedAt: string }>;
-  readonly conversationsGet: (params: { id: string }) => Promise<{ id: string; contentRevision: number; selectionDraft?: import('@peer-agent/protocol').SelectionDraft; selectionOrigin?: import('@peer-agent/protocol').SelectionOrigin; title: string; mode?: string; fastMode?: boolean; preferredExecutionIsolation?: 'none' | 'worktree'; effort?: string; modelProviderId?: string | null; status?: 'active' | 'archived'; archivedAt?: string | null; pinnedAt?: string | null; pinnedOrder?: number | null; messages: readonly Record<string, unknown>[]; createdAt: string; updatedAt: string; lifetimeUsage?: LifetimeUsage; contextSnapshot?: ContextAccountingSnapshot | null; automationCreateContext?: AutomationCreateContext | null } | null>;
+  readonly conversationsGet: (params: { id: string; limit?: number; before?: string; full?: boolean }) => Promise<{
+    meta: {
+      id: string;
+      contentRevision: number;
+      selectionDraft?: import('@peer-agent/protocol').SelectionDraft;
+      selectionOrigin?: import('@peer-agent/protocol').SelectionOrigin;
+      title: string;
+      mode?: string;
+      fastMode?: boolean;
+      preferredExecutionIsolation?: 'none' | 'worktree';
+      effort?: string;
+      modelProviderId?: string | null;
+      status?: 'active' | 'archived';
+      archivedAt?: string | null;
+      pinnedAt?: string | null;
+      pinnedOrder?: number | null;
+      createdAt: string;
+      updatedAt: string;
+      messageCount?: number;
+      lifetimeUsage?: LifetimeUsage;
+      contextSnapshot?: ContextAccountingSnapshot | null;
+      automationCreateContext?: AutomationCreateContext | null;
+    };
+    window: readonly Record<string, unknown>[];
+    cursor: string | null;
+    hasMore: boolean;
+  } | null>;
   readonly onConversationsChanged: (listener: (event: { conversationId: string; workspacePath: string | null; changeType: 'created' | 'messages-updated' | 'metadata-updated' | 'deleted'; revision: string; writerPid: number; changedAt: string }) => void) => () => void;
   readonly onWorkspacesChanged: (listener: (event: { workspacePath: string }) => void) => () => void;
   readonly conversationsUpdateTitle: (params: { id: string; title: string }) => Promise<unknown>;
@@ -1117,9 +1243,6 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   }) => Promise<AutomationProposalActionResult>;
   readonly onAutomationsChanged: (listener: (event: AutomationEvent) => void) => () => void;
   readonly onAutomationOpenRun: (listener: (event: { automationId: string; runId: string; conversationId?: number | null }) => void) => () => void;
-  // Goal 模式计划（见 Goal 模式设计）。
-  // 完成状态由 Evidence 自底向上聚合，渲染层只读展示 + 治理操作（批准/驳回/修订），不可手填进度。
-  readonly goalPlansList: (params?: { conversationId?: string }) => Promise<readonly GoalPlan[]>;
   readonly taskOverviewList: (params?: {
     workspacePath?: string | null;
     conversationId?: string;
@@ -1130,126 +1253,11 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly taskOverviewMarkRead: (params: {
     conversationIds: readonly string[];
   }) => Promise<{ markedCount: number }>;
-  readonly goalPlansAwaitingCounts: () => Promise<Record<string, number>>;
-  readonly goalPlansGet: (params: { planId: string }) => Promise<GoalPlan | null>;
-  readonly goalPlansCreate: (params: { draft: Partial<GoalPlan> }) => Promise<GoalPlan>;
-  readonly goalPlansRevise: (params: {
-    planId: string;
-    patch: Partial<GoalPlan>;
-    reason: string;
-    changedBy?: string;
-  }) => Promise<GoalPlan>;
-  readonly goalPlansRetryHandoff: (params: { planId: string }) => Promise<GoalPlan | null>;
-  readonly goalPlansInspectSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-  }) => Promise<{
-    ok: boolean;
-    branch?: string;
-    files?: ReadonlyArray<{ path: string; status: string }>;
-    reason?: string;
-  }>;
-  readonly goalPlansCommitSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-    message?: string;
-    permissionConfirmed?: boolean;
-  }) => Promise<{ ok: boolean; reason?: string; detail?: string }>;
-  readonly goalPlansStashSourceCheckout: (params: {
-    planId?: string;
-    workspacePath?: string;
-    permissionConfirmed?: boolean;
-  }) => Promise<{ ok: boolean; reason?: string; detail?: string }>;
-  readonly goalPlansRetrySourceHandoffs: (params: { planIds: readonly string[] }) => Promise<{
-    ok: boolean;
-    results?: ReadonlyArray<{ planId: string; ok: boolean; status?: string; verdict?: string; reason?: string }>;
-    reason?: string;
-  }>;
-  readonly goalPlansDeclineSourceHandoffs: (params: { planIds: readonly string[] }) => Promise<{
-    ok: boolean;
-    results?: ReadonlyArray<{ planId: string; ok: boolean; status?: string; reason?: string }>;
-    reason?: string;
-  }>;
-  /** ADR 69 P2：收口决断执行。keep_taskline 需渲染层先弹确认并回传 permissionConfirmed。 */
-  readonly goalPlansResolveHandoffConflicts: (params: {
-    planId: string;
-    resolutions: ReadonlyArray<{ path: string; choice: 'keep_taskline' | 'keep_worktree' | 'keep_both' }>;
-    permissionConfirmed?: boolean;
-  }) => Promise<{
-    ok: boolean;
-    reason?: string;
-    delivered?: boolean;
-    applied?: ReadonlyArray<{ path: string; choice: string }>;
-    plan?: GoalPlan | null;
-  }>;
-  /** ADR 69 P2：真机预览「合并后的目标线」，返回临时 worktree 路径。 */
-  readonly goalPlansPreviewHandoffMerge: (params: {
-    planId: string;
-    resolutions?: ReadonlyArray<{ path: string; choice: string }>;
-  }) => Promise<{ ok: boolean; previewPath?: string; targetBranch?: string; reason?: string }>;
-  readonly goalPlansCleanupHandoffPreview: (params: {
-    planId: string;
-    previewPath: string;
-  }) => Promise<{ ok: boolean; reason?: string }>;
-  readonly goalPlansIsolate: (params: { planId: string }) => Promise<{
-    ok: boolean;
-    plan: GoalPlan | null;
-    reason?: string;
-  }>;
-  readonly goalPlansOpenSite: (params: {
-    planId: string;
-    mode?: 'reveal' | 'editor';
-  }) => Promise<{ ok: boolean; path?: string; reason?: string }>;
-  readonly goalPlansDiscardLine: (params: {
-    planId: string;
-    deleteBranch?: boolean;
-  }) => Promise<{
-    ok: boolean;
-    plan: GoalPlan | null;
-    reason?: string;
-  }>;
-  readonly goalPlansExportEvidence: (params: { planId: string }) => Promise<{
-    ok: boolean;
-    path?: string;
-    reason?: string;
-  }>;
-  readonly goalPlansApprove: (params: { planId: string; approval: GoalApproval }) => Promise<GoalPlan>;
-  readonly goalPlansSetStatus: (params: { planId: string; status: GoalPlanStatus }) => Promise<GoalPlan>;
-  /**
-   * 待验收点「继续讨论」：验收未通过，重开同一 plan（completed → executing + waiting_user）。
-   */
-  readonly goalPlansMarkRequestedUserInput: (params: {
-    planId: string;
-    runnerPatch?: Record<string, unknown>;
-  }) => Promise<GoalPlan | null>;
-  readonly goalPlansRecordManualConfirmation: (params: {
-    planId: string;
-    confirmation: GoalManualConfirmation;
-  }) => Promise<GoalPlan>;
   readonly goalRunnerGetState: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerStart: (params: { planId: string; options?: Record<string, unknown> }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerPause: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerResume: (params: { planId: string; options?: Record<string, unknown> }) => Promise<GoalRunnerStateView | null>;
   readonly goalRunnerClear: (params: { planId: string }) => Promise<GoalRunnerStateView | null>;
-  readonly goalPlansRecordTaskEvidence: (params: {
-    planId: string;
-    taskId: string;
-    change: { status?: ExecutionStatus; evidenceRefs?: string[]; result?: string; failureReason?: string; blockedReason?: string };
-  }) => Promise<GoalPlan>;
-  readonly goalPlansDelete: (params: { planId: string }) => Promise<readonly GoalPlan[]>;
-  // 任一写路径（IPC 或 AI 工具）改动计划后由 main 推送，renderer 据此实时重拉，
-  // 无需切换会话/重挂载。reason: 'persist'（创建/修订/审批/状态/证据）或 'delete'。
-  // conversationId / changeKind 用于会话域过滤与分级刷新（runner-progress 可本地 patch）。
-  readonly onGoalPlansChanged: (
-    listener: (payload: {
-      reason: string;
-      planId: string | null;
-      conversationId?: string | null;
-      changeKind?: string | null;
-      /** runner-progress 时附带最新 runner，便于 UI 本地 patch */
-      runner?: GoalPlan['runner'] | null;
-    }) => void,
-  ) => () => void;
   readonly onTaskOverviewChanged: (
     listener: (payload: { reason?: string }) => void,
   ) => () => void;
@@ -1339,12 +1347,13 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   // 流式工具参数进度(Codex 式实时体感)。仅是 provider 流式提示,不替代 Tool Result / Evidence。
   readonly onChatStreamToolProgress: (listener: (payload: { streamId: string; toolCallId: string; tool: string; path: string | null; receivedChars: number; receivedLines: number }) => void) => () => void;
   readonly onChatStreamToolResult: (listener: (payload: { streamId: string; toolCallId: string; result: string; startedAtMs?: number; endedAtMs?: number; durationMs?: number }) => void) => () => void;
-  readonly onChatStreamPermissionRequest: (listener: (payload: { streamId: string; call: ClientToolCall }) => void) => () => void;
-  readonly onChatStreamPermissionSettled: (listener: (payload: { streamId: string; toolCallIds: readonly string[] }) => void) => () => void;
+  readonly onChatStreamPermissionRequest: (listener: (payload: import('@peer-agent/protocol').ChatPermissionRequest) => void) => () => void;
+  readonly onChatStreamPermissionSettled: (listener: (payload: import('@peer-agent/protocol').ChatPermissionSettled) => void) => () => void;
   readonly onChatStreamError: (listener: (payload: {
     streamId: string;
     conversationId?: string;
     error: string;
+    streamFailure?: import('@peer-agent/protocol').ChatStreamFailure;
     usage?: { inputTokens?: number; outputTokens?: number; cacheWriteTokens?: number; cacheReadTokens?: number };
     lifetimeUsage?: LifetimeUsage;
   }) => void) => () => void;
@@ -1378,24 +1387,6 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     maxRetries?: number;
     delayMs?: number;
     reason?: string;
-  }) => void) => () => void;
-  readonly onChatStreamStatus: (listener: (payload: {
-    streamId?: string;
-    conversationId?: string;
-    status?: 'queued' | 'retrying';
-    provider?: string;
-    code?: string;
-    queueType?: string | null;
-    queueCount?: number | null;
-    serviceAvailable?: boolean | null;
-    waitMs?: number;
-    upstreamWaitTimeMs?: number | null;
-    waitedMs?: number;
-    budgetMs?: number;
-    attempt?: number;
-    maxAttempts?: number;
-    reason?: string | null;
-    message?: string;
   }) => void) => () => void;
   readonly onChatCompaction: (listener: (payload: {
     conversationId: string;
@@ -1458,6 +1449,15 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     readonly providerId?: string;
     readonly latencyMs?: number;
   }>;
+  readonly usageGetChannelBudget: (params: { groupId: string; nowUtc?: string }) => Promise<ChannelBudgetView>;
+  readonly llmSaveSpendBudget: (params: ChannelBudgetUpdate) => Promise<{ revision: string }>;
+  readonly onBillingSyncInvalidated: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly onBillingSyncClosed: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly llmOpenBillingSync: (params: { groupId: string }) => Promise<BillingSyncResult<{ syncId: string }>>;
+  readonly llmReadBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult<BillingSyncPreview>>;
+  readonly llmConfirmBillingSync: (params: BillingSyncConfirm) => Promise<BillingSyncResult<{ revision: string }>>;
+  readonly llmCloseBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult>;
+  readonly llmClearBillingSyncSession: () => Promise<BillingSyncResult>;
   readonly llmGetSubscriptionQuota: (params: { id: string; force?: boolean }) => Promise<LlmSubscriptionQuota>;
   // ADR 28: 启动 ChatGPT 订阅 OAuth 登录(browser 模式)。
   // 链路契约:"先登录、成功后才落盘"。
@@ -1483,39 +1483,19 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     refreshed: number;
   }) => void) => () => void;
   // ADR 28(方案 B): 列出订阅可用模型(远程拉取,失败回退内置清单)。
-  readonly llmListModels: (params: { id: string }) => Promise<LlmModelListResult>;
+  readonly llmListModels: (params: { id: string; force?: boolean }) => Promise<LlmModelListResult>;
   // 用表单临时配置(未落盘)直接拉模型,供"添加渠道"弹窗预览/多选。
   readonly llmFetchModels: (params: LlmModelFetchRequest) => Promise<LlmModelListResult>;
   readonly initialSettings: Record<string, unknown>;
   readonly getSettings: () => Promise<Record<string, unknown>>;
   readonly updateSettings: (partial: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  /** ADR 75 M1 远程访问：状态查询、设置更新、按已保存设置重连。 */
-  readonly getRemoteAccess: () => Promise<RemoteAccessIpcResult>;
-  readonly updateRemoteAccess: (patch: RemoteAccessPatch) => Promise<RemoteAccessIpcResult>;
-  readonly applyRemoteAccess: () => Promise<RemoteAccessIpcResult>;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
-  readonly getShortcutStatus: () => Promise<{
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly updateShortcut: (
-    action: 'quickChat' | 'newTask' | 'appshot',
-    accelerator: string,
-  ) => Promise<{
-    success?: boolean;
-    error?: string | null;
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly resetShortcut: (action?: 'quickChat' | 'newTask' | 'appshot') => Promise<{
-    success?: boolean;
-    error?: string | null;
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
+  readonly getShortcutStatus: () => Promise<ShortcutSnapshot>;
+  readonly updateShortcut: (...change: [WindowShortcut, string] | ['sendMessage', SendMessageShortcut]) => Promise<ShortcutSaveResult>;
+  readonly setShortcutRecording: (active: boolean) => Promise<boolean>;
+  readonly resetShortcut: (action: WindowShortcut | 'all') => Promise<ShortcutSaveResult>;
+  readonly onShortcutsChanged: (listener: (snapshot: ShortcutSnapshot) => void) => () => void;
+  readonly onShortcutAction: (listener: (action: MenuShortcut) => void) => () => void;
   // ── Appshots（P0a：ADR 59，用户手势捕获前台窗口）──
   readonly appshotCapture: () => Promise<{
     ok: boolean;
@@ -1547,26 +1527,50 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly updaterOpenReleasePage: () => Promise<UpdaterStatus>;
   readonly updaterSetChannel: (preference: UpdateChannelPreference) => Promise<UpdaterStatus>;
   readonly onUpdaterEvent: (listener: (payload: UpdaterEvent) => void) => () => void;
-  readonly onQuickChatConversationCreated: (listener: (payload: {
-    conversationId: string;
-    workspacePath: string;
-  }) => void) => () => void;
-  readonly onQuickChatOpenConversation: (listener: (payload: {
+  readonly onOpenConversationFromNotification: (listener: (payload: {
     conversationId: string;
     workspacePath: string;
     planId?: string | null;
     messageId?: string | null;
     attentionVersion?: number | null;
     source?: string;
+    workspaceId?: string | null;
   }) => void) => () => void;
-  /** 菜单栏托盘：New Chat。 */
-  readonly onTrayNewChat: (listener: (payload?: { source?: string }) => void) => () => void;
-  /** 菜单栏托盘：More → 聚焦主窗会话列表。 */
-  readonly onTrayMore: (listener: (payload?: { source?: string }) => void) => () => void;
   /** 上报主窗口当前前台会话，供任务系统通知做同会话抑制。 */
   readonly setActiveConversation: (payload: {
     conversationId: string | null;
     planId?: string | null;
   }) => Promise<{ ok: boolean; conversationId: string | null }>;
   readonly onRuntimeEvent: (listener: (payload: RuntimeSdkEvent) => void) => () => void;
+  readonly traySnapshot: () => Promise<{
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }>;
+  readonly trayAct: (action:
+    | { readonly action: 'dismiss' | 'open-main' | 'open-automations' | 'ask-peer' | 'quota' | 'settings' | 'quit' }
+    | { readonly action: 'open-bot'; readonly workspaceId: string }
+    | { readonly action: 'toggle-automations'; readonly paused: boolean }
+  ) => Promise<{ readonly ok?: boolean }>;
+  readonly trayLayout: (payload: { readonly height: number }) => void;
+  readonly onTraySnapshotChanged: (listener: (payload: {
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }) => void) => () => void;
+  readonly onTrayNavigate: (listener: (payload: { readonly kind?: 'settings' | 'quota' }) => void) => () => void;
+}
+
+interface TrayPopoverBot {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly avatar?: { readonly kind: string } | null;
+  readonly summary?: string;
+  readonly mood?: string;
 }

@@ -1,0 +1,17 @@
+@layer components {
+  .gwb-chip {
+    @apply inline-flex h-6 items-center rounded-[var(--ui-radius-pill)] px-2 font-semibold;
+    font-size: var(--ui-font-caption, 11px);
+    background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
+    color: var(--graphite-soft);
+  }
+
+  .gwb-btn {
+    @apply inline-flex h-9 items-center justify-center rounded-[var(--ui-radius-pill)] px-3.5 text-xs font-semibold;
+  }
+
+  .gwb-btn-primary {
+    background: var(--chrome-keycap-bg);
+    color: var(--chrome-keycap-fg);
+  }
+}

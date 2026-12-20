@@ -1,0 +1,14 @@
+[
+  {
+    "input": { "kind": "interval_secs", "seconds": 60 },
+    "canonical": { "kind": "interval_secs", "seconds": 60 }
+  },
+  {
+    "input": { "kind": "interval_secs", "seconds": 60, "anchorAt": null },
+    "canonical": { "kind": "interval_secs", "seconds": 60 }
+  },
+  {
+    "input": { "kind": "interval_secs", "seconds": 60, "anchorAt": "2026-12-03T00:00:00.000Z" },
+    "canonical": { "kind": "interval_secs", "seconds": 60, "anchorAt": "2026-12-03T00:00:00.000Z" }
+  }
+]

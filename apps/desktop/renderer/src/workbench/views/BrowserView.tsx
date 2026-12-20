@@ -1,16 +1,24 @@
+import { useConfirm } from '../../app/components/ConfirmProvider';
+import { useResourceWorkspace } from '../ResourceWorkspaceContext';
+import { BrowserControls } from '../../project-agent/workspace/BrowserControls';
+import { browserFeedbackNoticeText } from '../feedback/browserFeedbackNotice';
+import { createCompositionGuard } from '../../chat/state/compositionGuard';
+import { MotionSurface } from '../../app/components/MotionSurface';
+import { PeerIcon } from '../../ui/icons';
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  type DetailedHTMLProps,
-  type HTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
-  type Ref,
 } from 'react';
 import { clientApi } from '../../clientApi';
 import { ResourceTabStrip } from '../ResourceTabStrip';
+import { BrowserPage, initialRuntime, safeGetWebContentsId, type WebviewElement, type BrowserTabRuntimeState } from './BrowserPage';
+import { browserRecoveryDescription } from '../browserRecoveryState';
+import { MotionDetails } from '../../app/components/MotionDetails';
 import {
   BROWSER_HOME_URL,
   activateBrowserTab,
@@ -25,40 +33,11 @@ import {
   buildBrowserOverflowMenu,
   type BrowserMenuActionId,
 } from '../browserMenuModel';
-import { SessionImportWizard } from './SessionImportWizard';
-import { PasswordManagerPanel } from './PasswordManagerPanel';
-
-interface WebviewElement extends HTMLElement {
-  src: string;
-  loadURL(url: string): Promise<void>;
-  getURL(): string;
-  getTitle(): string;
-  goBack(): void;
-  goForward(): void;
-  canGoBack(): boolean;
-  canGoForward(): boolean;
-  reload(): void;
-  stop(): void;
-  getWebContentsId(): number;
-}
-
-interface WebviewProps
-  extends DetailedHTMLProps<HTMLAttributes<HTMLElement>, HTMLElement> {
-  readonly src?: string;
-  readonly partition?: string;
-  readonly allowpopups?: string;
-}
-
-declare global {
-  // eslint-disable-next-line @typescript-eslint/no-namespace
-  namespace JSX {
-    interface IntrinsicElements {
-      webview: WebviewProps;
-    }
-  }
-}
 
 interface BrowserViewProps {
+  readonly hideTabStrip?: boolean;
+  readonly suspendBlank?: boolean;
+  readonly lazyTabs?: boolean;
   readonly isZh: boolean;
   readonly conversationId: string | null;
   readonly session: BrowserSessionState;
@@ -67,61 +46,6 @@ interface BrowserViewProps {
   ) => void;
   /** 只有前台可见会话才能改窗口菜单绑定的 Browser 目标。 */
   readonly claimForeground?: boolean;
-}
-
-interface BrowserFailure {
-  readonly code: number;
-  readonly desc: string;
-  readonly url: string;
-}
-
-interface BrowserTabRuntimeState {
-  readonly currentUrl: string;
-  readonly loading: boolean;
-  readonly canBack: boolean;
-  readonly canForward: boolean;
-  readonly failure: BrowserFailure | null;
-  /** guest webContents id；仅在 webview dom-ready 后可用。 */
-  readonly webContentsId: number | null;
-}
-
-interface BrowserPageProps {
-  readonly tab: BrowserTabSession;
-  readonly active: boolean;
-  readonly conversationId: string | null;
-  readonly claimForeground?: boolean;
-  readonly onHandleChange: (tabId: string, handle: WebviewElement | null) => void;
-  readonly onMetadataChange: (
-    tabId: string,
-    patch: Partial<Pick<BrowserTabSession, 'url' | 'title'>>,
-  ) => void;
-  readonly onRuntimeChange: (tabId: string, patch: Partial<BrowserTabRuntimeState>) => void;
-}
-
-// Cookie / localStorage 在所有会话和标签间共享，浏览器身份与主应用 renderer 隔离。
-const BROWSER_PARTITION = 'persist:peer-browser';
-
-function initialRuntime(tab: BrowserTabSession): BrowserTabRuntimeState {
-  return {
-    currentUrl: tab.url || BROWSER_HOME_URL,
-    loading: false,
-    canBack: false,
-    canForward: false,
-    failure: null,
-    webContentsId: null,
-  };
-}
-
-/** webview guest API：未 attach / 未 dom-ready 时会 throw，不能直接在 render 里调。 */
-function safeGetWebContentsId(wv: WebviewElement | null | undefined): number | null {
-  if (!wv) return null;
-  try {
-    const id = wv.getWebContentsId();
-    if (!Number.isInteger(id) || id <= 0) return null;
-    return id;
-  } catch {
-    return null;
-  }
 }
 
 function normalizeInput(raw: string): string {
@@ -139,7 +63,10 @@ function normalizeInput(raw: string): string {
 
 function displayUrl(url: string): string {
   if (!url || url === BROWSER_HOME_URL) return '';
-  return url;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === 'null' ? '' : parsed.origin;
+  } catch { return ''; }
 }
 
 function tabLabel(tab: BrowserTabSession, untitled: string): string {
@@ -154,212 +81,45 @@ function tabLabel(tab: BrowserTabSession, untitled: string): string {
   return untitled;
 }
 
-const ICON_PROPS = {
-  width: 16,
-  height: 16,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function IconBack() {
-  return <svg {...ICON_PROPS}><path d="m15 18-6-6 6-6" /></svg>;
+  return <PeerIcon name="chevronLeft" size={16} />;
 }
 
 function IconForward() {
-  return <svg {...ICON_PROPS}><path d="m9 18 6-6-6-6" /></svg>;
+  return <PeerIcon name="chevronRight" size={16} />;
 }
 
 function IconReload() {
-  return <svg {...ICON_PROPS}><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>;
+  return <PeerIcon name="refresh" size={16} />;
 }
 
 function IconStop() {
-  return <svg {...ICON_PROPS}><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
+  return <PeerIcon name="close" size={16} />;
 }
 
 function IconGo() {
-  return <svg {...ICON_PROPS}><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>;
+  return <PeerIcon name="arrowRight" size={16} />;
 }
 
 function IconOpenExternal() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M7 17 17 7" />
-      <path d="M8 7h9v9" />
-    </svg>
+    <PeerIcon name="externalLink" size={16} />
   );
 }
 
 function IconGlobe() {
   return (
-    <svg {...ICON_PROPS} width={14} height={14}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18" />
-      <path d="M12 3a14 14 0 0 1 0 18" />
-      <path d="M12 3a14 14 0 0 0 0 18" />
-    </svg>
+    <PeerIcon name="globe" size={14} />
   );
 }
 
 function IconPlus() {
-  return <svg {...ICON_PROPS}><path d="M12 5v14M5 12h14" /></svg>;
+  return <PeerIcon name="plus" size={16} />;
 }
 
 function IconMore() {
   return (
-    <svg {...ICON_PROPS}>
-      <circle cx="12" cy="5" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="19" r="1.2" fill="currentColor" stroke="none" />
-    </svg>
-  );
-}
-
-function BrowserPage({
-  tab,
-  active,
-  conversationId,
-  claimForeground = true,
-  onHandleChange,
-  onMetadataChange,
-  onRuntimeChange,
-}: BrowserPageProps) {
-  const webviewRef = useRef<WebviewElement | null>(null);
-  // src 只负责 guest 首次挂载；后续导航由 WebContents 自己维护，避免 redirect 后
-  // 元数据回写再次改 src，造成重复加载和 history 被重置。
-  const initialUrlRef = useRef(tab.url || BROWSER_HOME_URL);
-  const registeredIdRef = useRef<number | null>(null);
-  const activeRef = useRef(active);
-  activeRef.current = active;
-
-  const publishRegistration = useCallback((isActive = activeRef.current) => {
-    const wv = webviewRef.current;
-    if (!wv) return;
-    const webContentsId = safeGetWebContentsId(wv);
-    if (webContentsId == null) return;
-    registeredIdRef.current = webContentsId;
-    onRuntimeChange(tab.id, { webContentsId });
-    try {
-      void clientApi.registerBrowserWebContents({
-        webContentsId,
-        conversationId,
-        browserTabId: tab.id,
-        active: isActive,
-        claimForeground,
-        url: wv.getURL(),
-        title: wv.getTitle(),
-      }).catch(() => {});
-    } catch {
-      // 非 Electron 环境或 guest 尚未就绪，dom-ready 后会再次发布。
-    }
-  }, [claimForeground, conversationId, onRuntimeChange, tab.id]);
-
-  useEffect(() => {
-    const wv = webviewRef.current;
-    if (!wv) return;
-    onHandleChange(tab.id, wv);
-
-    const syncNavState = () => {
-      try {
-        onRuntimeChange(tab.id, {
-          canBack: wv.canGoBack(),
-          canForward: wv.canGoForward(),
-        });
-      } catch {
-        // guest 尚未就绪。
-      }
-    };
-    const updateUrl = () => {
-      const url = wv.getURL() || BROWSER_HOME_URL;
-      onRuntimeChange(tab.id, { currentUrl: url });
-      onMetadataChange(tab.id, { url });
-      syncNavState();
-      publishRegistration();
-    };
-    const onStartLoading = () => {
-      onRuntimeChange(tab.id, { loading: true, failure: null });
-    };
-    const onStopLoading = () => {
-      onRuntimeChange(tab.id, { loading: false });
-      syncNavState();
-      publishRegistration();
-    };
-    const onTitle = (event: Event) => {
-      const detail = (event as unknown as { title?: string }).title;
-      onMetadataChange(tab.id, { title: detail ?? wv.getTitle() });
-      publishRegistration();
-    };
-    const onFailLoad = (event: Event) => {
-      const ev = event as unknown as {
-        errorCode: number;
-        errorDescription: string;
-        validatedURL: string;
-        isMainFrame: boolean;
-      };
-      if (ev.isMainFrame === false || ev.errorCode === -3) return;
-      onRuntimeChange(tab.id, {
-        loading: false,
-        failure: { code: ev.errorCode, desc: ev.errorDescription, url: ev.validatedURL },
-      });
-    };
-    const onDomReady = () => {
-      updateUrl();
-      onMetadataChange(tab.id, { title: wv.getTitle() });
-      publishRegistration();
-    };
-
-    wv.addEventListener('did-start-loading', onStartLoading);
-    wv.addEventListener('did-stop-loading', onStopLoading);
-    wv.addEventListener('did-navigate', updateUrl);
-    wv.addEventListener('did-navigate-in-page', updateUrl);
-    wv.addEventListener('page-title-updated', onTitle);
-    wv.addEventListener('did-fail-load', onFailLoad);
-    wv.addEventListener('dom-ready', onDomReady);
-
-    return () => {
-      wv.removeEventListener('did-start-loading', onStartLoading);
-      wv.removeEventListener('did-stop-loading', onStopLoading);
-      wv.removeEventListener('did-navigate', updateUrl);
-      wv.removeEventListener('did-navigate-in-page', updateUrl);
-      wv.removeEventListener('page-title-updated', onTitle);
-      wv.removeEventListener('did-fail-load', onFailLoad);
-      wv.removeEventListener('dom-ready', onDomReady);
-      onHandleChange(tab.id, null);
-      onRuntimeChange(tab.id, { webContentsId: null });
-      if (registeredIdRef.current != null) {
-        void clientApi.unregisterBrowserWebContents({
-          webContentsId: registeredIdRef.current,
-          conversationId,
-          browserTabId: tab.id,
-        }).catch(() => {});
-      }
-    };
-  }, [
-    conversationId,
-    onHandleChange,
-    onMetadataChange,
-    onRuntimeChange,
-    publishRegistration,
-    tab.id,
-  ]);
-
-  useEffect(() => {
-    if (active) publishRegistration(true);
-  }, [active, publishRegistration]);
-
-  return (
-    <webview
-      ref={webviewRef as unknown as Ref<HTMLElement>}
-      className="browser-webview"
-      data-active={active}
-      src={initialUrlRef.current}
-      partition={BROWSER_PARTITION}
-    />
+    <PeerIcon name="ellipsis" size={16} />
   );
 }
 
@@ -369,8 +129,29 @@ export function BrowserView({
   session,
   onSessionChange,
   claimForeground = true,
+  hideTabStrip = false,
+  suspendBlank = false,
+  lazyTabs = false,
 }: BrowserViewProps) {
+  const owner = useResourceWorkspace()?.owner;
+  const tabsId = useId();
+  const [prepared, setPrepared] = useState<{ conversation: string, partition: string } | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (conversationId) void clientApi.prepareBrowserPartition(conversationId).then(result => {
+      if (active && result.partition) setPrepared({ conversation: conversationId, partition: result.partition });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [conversationId]);
+  const partition = prepared?.conversation === conversationId ? prepared?.partition : null;
+  const mountedTabs = useRef(new Set<string>());
+  const availableIds = new Set(session.tabs.map(tab => tab.id));
+  for (const id of mountedTabs.current) if (!availableIds.has(id)) mountedTabs.current.delete(id);
+  const selected = session.tabs.find(tab => tab.id === session.activeTabId);
+  if (selected && !(suspendBlank && selected.url === 'about:blank' && !selected.title)) mountedTabs.current.add(selected.id);
+  const renderedTabs = lazyTabs ? session.tabs.filter(tab => mountedTabs.current.has(tab.id)) : session.tabs;
   const handlesRef = useRef(new Map<string, WebviewElement>());
+  const navigationRequests = useRef(new Map<string, number>());
   const sessionTabsRef = useRef(session.tabs);
   sessionTabsRef.current = session.tabs;
   const [runtimeByTab, setRuntimeByTab] = useState<Record<string, BrowserTabRuntimeState>>(() =>
@@ -378,12 +159,13 @@ export function BrowserView({
   );
   const activeTab = session.tabs.find((tab) => tab.id === session.activeTabId) ?? session.tabs[0];
   const activeRuntime = runtimeByTab[activeTab.id] ?? initialRuntime(activeTab);
+  const confirm = useConfirm();
   const [address, setAddress] = useState(() => displayUrl(activeRuntime.currentUrl));
   const editingRef = useRef(false);
+  const composition = useRef(createCompositionGuard());
+  const [copying, setCopying] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuNotice, setMenuNotice] = useState<string | null>(null);
-  const [importWizardOpen, setImportWizardOpen] = useState(false);
-  const [passwordManagerOpen, setPasswordManagerOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   const t = useMemo(
@@ -405,14 +187,14 @@ export function BrowserView({
       more: isZh ? '更多' : 'More',
       menu: isZh ? '浏览器菜单' : 'Browser menu',
       clearConfirm: isZh
-        ? '清除当前站点在 Peer Browser 中的 Cookie 与本地数据？不会删除密码库。'
-        : 'Clear cookies and site data for this origin in Peer Browser? Password vault is not affected.',
+        ? '清除当前站点在 Peer Browser 中的 Cookie 与本地数据？'
+        : 'Clear cookies and site data for this origin in Peer Browser?',
       clearOk: isZh ? '已清除此站点数据' : 'Site data cleared',
       clearFail: isZh ? '清除失败' : 'Failed to clear site data',
       shotOk: isZh ? '截图已保存' : 'Screenshot saved',
       shotFail: isZh ? '截图失败' : 'Screenshot failed',
       shotUnavailable: isZh ? '当前标签页尚未就绪' : 'Current tab is not ready',
-      comingSoon: isZh ? '即将推出' : 'Coming soon',
+      comingSoon: isZh ? '当前版本暂不支持' : 'Not yet available',
     }),
     [isZh],
   );
@@ -490,25 +272,22 @@ export function BrowserView({
     }
   }, [externalUrl, isZh]);
 
+  useEffect(() => window.peerAgent?.onBrowserResourceFeedbackNotice?.(notice => {
+    const actual = safeGetWebContentsId(activeWebview());
+    if (notice.conversationId === conversationId && notice.browserTabId === activeTab.id && notice.webContentsId === actual) setMenuNotice(browserFeedbackNoticeText(notice, isZh));
+  }), [conversationId, activeTab.id, activeWebview, isZh]);
+
   const handleMenuAction = useCallback(
     async (id: BrowserMenuActionId) => {
       setMenuOpen(false);
       setMenuNotice(null);
-      if (id === 'import_site_session') {
-        setImportWizardOpen(true);
-        return;
-      }
-      if (id === 'password_manager') {
-        setPasswordManagerOpen(true);
-        return;
-      }
       if (id === 'clear_site_data') {
         const url = activeRuntime.currentUrl || '';
         if (!url || url === 'about:blank') {
           setMenuNotice(isZh ? '当前无有效站点可清除' : 'No active site to clear');
           return;
         }
-        if (!window.confirm(t.clearConfirm)) return;
+        if (!await confirm({ message: t.clearConfirm, tone: 'danger', confirmText: (isZh ? '清除' : 'Clear'), cancelText: isZh ? '取消' : 'Cancel' })) return;
         try {
           const res = await clientApi.clearBrowserSiteData(url);
           setMenuNotice(res?.ok ? t.clearOk : `${t.clearFail}${res?.error ? `: ${res.error}` : ''}`);
@@ -543,14 +322,55 @@ export function BrowserView({
   const navigate = useCallback((url: string) => {
     const wv = activeWebview();
     if (!wv || !url) return;
-    handleRuntimeChange(activeTab.id, { failure: null });
+    handleRuntimeChange(activeTab.id, { failure: null, reopenedFromUrl: false });
     try {
-      void wv.loadURL(url);
+      const request = (navigationRequests.current.get(activeTab.id) ?? 0) + 1;
+      navigationRequests.current.set(activeTab.id, request);
+      void wv.loadURL(url).catch((error: unknown) => {
+        const failure = error as { code?: string; errno?: number } | null;
+        if (failure?.code === 'ERR_ABORTED' || failure?.errno === -3) return;
+        if (navigationRequests.current.get(activeTab.id) !== request || handlesRef.current.get(activeTab.id) !== wv) return;
+        handleRuntimeChange(activeTab.id, { loading: false, failure: { code: -1, url,
+          desc: isZh ? '无法打开此页面，请重试。' : 'Unable to open this page. Please retry.' } });
+      });
     } catch {
       wv.src = url;
     }
-  }, [activeTab.id, activeWebview, handleRuntimeChange]);
+  }, [activeTab.id, activeWebview, handleRuntimeChange, isZh]);
 
+  useEffect(() => clientApi.onBrowserPanelRevealRequest(request => {
+    if (!request.requireVisible || request.conversationId !== conversationId || !claimForeground) return;
+    const guest = activeWebview();
+    const id = safeGetWebContentsId(guest);
+    if (!guest || !id || !conversationId || document.visibilityState !== 'visible' || guest.closest('[inert], [aria-hidden=true]')) return;
+    const rect = guest.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (rect.width < 1 || rect.height < 1 || document.elementFromPoint(x, y) !== guest && !guest.parentElement?.querySelector('.browser-blank')?.contains(document.elementFromPoint(x, y))) return;
+    void clientApi.acknowledgeBrowserPanelReveal({ requestId: request.requestId, conversationId, ok: true,
+      visible: true, webContentsId: id, browserTabId: activeTab.id });
+  }), [activeWebview, activeTab.id, conversationId, claimForeground]);
+
+  const [control, setControl] = useState<{ tab: string, phase: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    const apply = (state: { tab: string, phase: string }) => {
+      if (live && state.tab === activeTab.id) setControl(state);
+    };
+    const unsubscribe = clientApi.onBrowserControlState(apply);
+    void clientApi.browserControl({ tab: activeTab.id, action: 'status' }).then(state => {
+      if (state.ok && state.phase) apply({ tab: activeTab.id, phase: state.phase });
+    }).catch(() => {});
+    return () => { live = false; unsubscribe(); };
+  }, [activeTab.id]);
+  const phase = control?.tab === activeTab.id ? control.phase : null;
+  const governed = !!phase && phase !== 'TargetClosed';
+  const agentInput = governed && phase !== 'UserTakeover';
+  const canTakeOver = phase === 'AgentRunning' || phase === 'waiting_user';
+  const phaseLabel = phase === 'AgentRunning' ? (isZh ? '机器人正在操作' : 'Bot in control')
+    : phase === 'waiting_user' ? (isZh ? '需要你完成网站验证' : 'Site verification needs you')
+    : phase === 'PauseAndDrain' ? (isZh ? '等待操作停稳' : 'Waiting for actions to settle')
+    : phase === 'UserTakeover' ? (isZh ? '已停稳 · 你在操作' : 'Settled · You are in control')
+    : (isZh ? '等待已授权的新观测' : 'Waiting for an approved observation');
   const handleSubmit = useCallback(() => {
     const url = normalizeInput(address);
     if (!url) return;
@@ -559,6 +379,7 @@ export function BrowserView({
   }, [address, navigate]);
 
   const handleAddressKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (composition.current.keyDown(event.nativeEvent)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       handleSubmit();
@@ -599,7 +420,7 @@ export function BrowserView({
 
   return (
     <div className="browser-view">
-      <ResourceTabStrip
+      <ResourceTabStrip hidden={hideTabStrip} idPrefix={tabsId}
         ariaLabel={isZh ? '网页标签' : 'Browser tabs'}
         items={tabItems}
         activeId={session.activeTabId}
@@ -609,7 +430,29 @@ export function BrowserView({
         action={{ label: t.newTab, icon: <IconPlus />, onClick: createTab }}
       />
 
-      <div className="browser-toolbar">
+      {governed && <div className="browser-control-bar" data-phase={phase}>
+        <span><PeerIcon name="globe" size={14} />{isZh ? '内嵌工作台' : 'Embedded workbench'}</span>
+        <span role="status">{phaseLabel}</span>
+        {(canTakeOver || phase === 'UserTakeover') && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: canTakeOver ? 'takeover' : 'handback' })
+            .catch(() => setMenuNotice(isZh ? '还没收到执行端的确认' : 'No host receipt'))}>
+          {canTakeOver ? (isZh ? '接管' : 'Take over') : (isZh ? '交还给机器人' : 'Hand back to Bot')}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({tab:activeTab.id, action:'pick'}).then(result => setMenuNotice(result.ok
+            ? (isZh ? '请点选网页元素' : 'Select an element on the page') : (isZh ? '此页面的选区已失效' : 'Selection is unavailable for this page'))).catch(() => setMenuNotice(isZh ? '与执行端的连接已断开' : 'Host disconnected'))}>
+          {isZh ? '设计拾取' : 'Design Mode'}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button browser-revoke-observation" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: 'revoke' }).then(result => {
+            if (result.ok) window.dispatchEvent(new Event('browser-observation-revoked'));
+            setMenuNotice(result.ok ? (isZh ? '本次观测授权已撤销' : 'Observation grant revoked')
+              : (isZh ? '没有可撤销的本次观测' : 'No active observation grant'));
+          }).catch(() => setMenuNotice(isZh ? '还没确认是否已撤销权限' : 'No revocation receipt'))}>
+          {isZh ? '撤销观测授权' : 'Revoke observation'}
+        </button>}
+      </div>}
+      <div className="browser-toolbar" inert={agentInput}>
         <div className="browser-nav-group">
           <button
             type="button"
@@ -669,6 +512,9 @@ export function BrowserView({
               editingRef.current = false;
               setAddress(displayUrl(activeRuntime.currentUrl));
             }}
+            onCompositionStart={event => composition.current.start(event.currentTarget)}
+            onCompositionEnd={event => composition.current.end(event.currentTarget)}
+            onKeyUp={event => composition.current.keyUp(event.nativeEvent)}
             onKeyDown={handleAddressKeyDown}
           />
           <button
@@ -691,6 +537,18 @@ export function BrowserView({
         >
           <IconOpenExternal />
         </button>
+        {typeof window.peerAgent?.browserWindowCopy === 'function' ? <button type="button" className="browser-nav-btn"
+          aria-label={isZh ? '另开网址副本' : 'Open address copy in a new window'} title={isZh ? '另开网址副本，不移动原页面' : 'Open an address copy; keep the original page'}
+          disabled={copying || !canOpenExternal || activeRuntime.webContentsId == null || !conversationId}
+          onClick={() => {
+            const webContentsId = safeGetWebContentsId(activeWebview());
+            if (!conversationId || !webContentsId || copying) return;
+            setCopying(true);
+            void window.peerAgent!.browserWindowCopy!({ conversationId, browserTabId: activeTab.id, webContentsId })
+              .then(result => { if (!result.ok) setMenuNotice(result.status === 'limit_reached' ? (isZh ? '独立网页窗口已达上限，请先关闭一个窗口。' : 'Close a browser window before opening another.')
+                : (isZh ? '无法另开此页面，原页面保持不变。' : 'Unable to open a copy. The original page is preserved.')); })
+              .catch(() => setMenuNotice(isZh ? '暂时无法另开页面，可重试。' : 'Unable to open a copy. Retry.')).finally(() => setCopying(false));
+          }}><PeerIcon name="arrowUpRight" size={16} /></button> : null}
         <div className="browser-menu-wrap" ref={menuWrapRef}>
           <button
             type="button"
@@ -703,7 +561,7 @@ export function BrowserView({
           >
             <IconMore />
           </button>
-          {menuOpen ? (
+          <MotionSurface>{menuOpen ? (
             <div className="browser-overflow-menu" role="menu" aria-label={t.menu}>
               {overflowMenu.map((item, index) =>
                 item.kind === 'separator' ? (
@@ -722,15 +580,15 @@ export function BrowserView({
                 ),
               )}
             </div>
-          ) : null}
+          ) : null}</MotionSurface>
         </div>
       </div>
 
-      <div className="browser-stage">
+      <div className="browser-stage" inert={agentInput}>
         <div className={`browser-progress${activeRuntime.loading ? ' browser-progress--active' : ''}`} />
 
-        {session.tabs.map((tab) => (
-          <BrowserPage
+        {partition && renderedTabs.map((tab) => (
+          <BrowserPage partition={partition} isZh={isZh} idPrefix={tabsId}
             key={tab.id}
             tab={tab}
             active={tab.id === session.activeTabId}
@@ -744,13 +602,13 @@ export function BrowserView({
 
         {activeRuntime.failure ? (
           <div className="browser-error">
-            <div className="browser-error-icon">⚠️</div>
+            <div className="browser-error-icon"><PeerIcon name="warning" size={32} /></div>
             <div className="browser-error-title">{t.failTitle}</div>
             <div className="browser-error-desc">
               {activeRuntime.failure.desc} ({activeRuntime.failure.code})
             </div>
             {activeRuntime.failure.url ? (
-              <div className="browser-error-url">{activeRuntime.failure.url}</div>
+              <div className="browser-error-url">{displayUrl(activeRuntime.failure.url)}</div>
             ) : null}
             <button
               type="button"
@@ -767,6 +625,11 @@ export function BrowserView({
         ) : null}
       </div>
 
+      {activeRuntime.reopenedFromUrl ? <MotionDetails key={activeTab.id} className="browser-recovery-notice">
+        <summary><PeerIcon name="chevronRight" size={12} />{isZh ? '按网址恢复的网页' : 'Page restored from URL'}</summary>
+        <p>{browserRecoveryDescription(isZh)}</p>
+      </MotionDetails> : null}
+      {owner && conversationId && owner.conversationId === conversationId && <BrowserControls workspaceId={owner.workspaceId} conversationId={conversationId} zh={isZh} />}
       <div className="browser-statusbar" data-loading={activeRuntime.loading}>
         <span className="browser-status-text">
           {menuNotice
@@ -776,31 +639,6 @@ export function BrowserView({
               : activeTab.title || displayUrl(activeRuntime.currentUrl)}
         </span>
       </div>
-
-      <SessionImportWizard
-        open={importWizardOpen}
-        isZh={isZh}
-        onClose={() => setImportWizardOpen(false)}
-        onImported={(result) => {
-          if (result.ok) {
-            setMenuNotice(
-              isZh
-                ? `已导入 ${result.added ?? 0} 条 Cookie`
-                : `Imported ${result.added ?? 0} cookies`,
-            );
-            activeWebview()?.reload();
-          }
-        }}
-      />
-
-      <PasswordManagerPanel
-        open={passwordManagerOpen}
-        isZh={isZh}
-        pageUrl={activeRuntime.currentUrl}
-        webContentsId={activeRuntime.webContentsId}
-        onClose={() => setPasswordManagerOpen(false)}
-        onStatus={(message) => setMenuNotice(message)}
-      />
     </div>
   );
 }

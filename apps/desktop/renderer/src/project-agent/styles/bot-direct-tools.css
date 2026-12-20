@@ -1,0 +1,261 @@
+.bot-thread-tail > .bot-direct-approval-lane {
+  width: var(--bot-column-width);
+  align-self: center;
+}
+
+.bot-direct-approval-lane:empty { display: none; }
+
+.bot-card.bot-direct-approval {
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--ui-radius-sheet);
+  background: var(--paper-raised);
+  box-shadow: var(--chrome-glass-row-shadow);
+}
+
+.bot-direct-approval-heading,
+.bot-direct-approval-title {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.bot-direct-approval-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.bot-direct-approval-title {
+  gap: 8px;
+  font-size: 14px;
+  color: var(--graphite-base);
+}
+
+.bot-direct-approval-title strong { min-width: 0; overflow-wrap: anywhere; }
+
+.bot-direct-approval-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: var(--ui-radius-circle);
+  background: var(--state-warning);
+}
+
+.bot-direct-approval .bot-card-actions { gap: 8px; padding-top: 2px; }
+.bot-direct-approval .bot-card-actions button { transition: none; transform: none; }
+.bot-direct-approval .bot-card-actions button[data-action="cancel"] { border-color: transparent; background: transparent; }
+
+.bot-direct-process {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+}
+
+.bot-direct-process-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  height: 28px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  padding: 0 10px;
+  color: var(--graphite-secondary);
+  background: var(--paper-hover);
+  font-weight: 500;
+}
+
+.bot-direct-process-toggle:hover,
+.bot-direct-process-toggle[aria-expanded="true"] { color: var(--graphite-base); }
+
+.bot-direct-process-toggle:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 2px;
+}
+
+.bot-direct-caret { flex: none; }
+
+.bot-direct-process-summary,
+.bot-direct-step-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-direct-step-list {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-row);
+  background: var(--paper-hover);
+  list-style: none;
+}
+
+.bot-direct-step-list[hidden] { display: none; }
+
+.bot-direct-step {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 28px;
+  gap: 7px;
+  padding: 3px 6px;
+  color: var(--graphite-base);
+  font-size: 12px;
+}
+
+.bot-direct-step-status { flex: none; font-weight: 700; color: var(--state-success); }
+.bot-direct-step[data-status="failed"] .bot-direct-step-status { color: var(--state-danger); }
+.bot-direct-step[data-status="skipped"] .bot-direct-step-status { color: var(--state-warning); }
+.bot-direct-step-label { flex: none; }
+.bot-direct-step-target { font-family: var(--font-mono); font-size: 11px; }
+.bot-direct-step-duration { margin-inline-start: auto; flex: none; color: var(--graphite-soft); font-size: 11px; }
+
+.bot-project-creation-approval .bot-direct-approval-title strong {
+  flex: initial;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.bot-project-creation-approval .bot-direct-approval-heading {
+  gap: 8px;
+}
+
+.bot-direct-creation-status {
+  color: var(--state-warning);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bot-project-creation-approval [data-status="approved"] :is(.bot-direct-creation-status, .bot-direct-approval-dot) {
+  --state-warning: var(--state-success);
+}
+
+.bot-project-creation-approval :is([data-status="denied"], [data-status="cancelled"], [data-status="expired"])
+  :is(.bot-direct-creation-status, .bot-direct-approval-dot) {
+  --state-warning: var(--state-danger);
+}
+
+.bot-direct-creation-path,
+.bot-direct-creation-preview {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-direct-creation-path {
+  flex-wrap: wrap;
+}
+
+.bot-direct-creation-path code {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 180px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 2px 7px;
+  border-radius: var(--ui-radius-chip);
+  background: var(--paper-hover);
+  color: var(--graphite-base);
+  font: 12px/1.5 var(--font-mono);
+}
+
+.bot-direct-creation-preview .bot-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.bot-direct-creation-preview strong {
+  color: var(--graphite-base);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.bot-direct-creation-preview p,
+.bot-direct-creation-scope {
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-project-creation-approval .bot-card-actions {
+  flex-wrap: wrap;
+}
+
+.bot-project-creation-approval .bot-card-actions button {
+  min-height: 32px;
+  border-radius: var(--ui-radius-control-compact);
+}
+
+.bot-project-creation-approval .bot-card-actions button[data-action="allow"] {
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+}
+
+.bot-concierge-handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 2px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-concierge-jump {
+  display: inline-flex;
+  min-height: 28px;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-chip);
+  background: var(--paper-raised);
+  color: var(--graphite-base);
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.bot-concierge-jump svg {
+  flex: none;
+}
+
+.bot-concierge-jump:hover {
+  background: var(--paper-hover);
+}
+
+.bot-concierge-jump:focus-visible,
+.bot-direct-creation-path code:focus-visible {
+  outline: 2px solid var(--ui-focus-color);
+  outline-offset: 3px;
+}
+
+.bot-continuous-reply > .bot-concierge-handoff {
+  margin-top: 0;
+}

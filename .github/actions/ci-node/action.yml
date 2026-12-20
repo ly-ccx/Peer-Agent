@@ -1,0 +1,34 @@
+name: Set up platform CI dependencies
+description: Install workspace dependencies and optionally restore this run's build
+inputs:
+  platform-build:
+    description: Runner label of this run's JavaScript and native artifacts, or empty
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+    - uses: actions/setup-node@v6
+      with:
+        # Node 22 can cancel tests whose only pending timer is unref'd.
+        node-version: 25
+        cache: pnpm
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+    - name: Download platform build artifacts
+      if: inputs.platform-build != ''
+      uses: actions/download-artifact@v8
+      with:
+        pattern: ci-*-${{ inputs.platform-build }}
+        path: ${{ runner.temp }}
+        merge-multiple: true
+    - name: Install Linux Electron dependencies
+      if: inputs.platform-build != '' && runner.os == 'Linux'
+      run: bash scripts/ci-install-linux-deps.sh
+      shell: bash
+    - name: Extract the build with executable modes
+      if: inputs.platform-build != ''
+      run: |
+        tar -xf "$RUNNER_TEMP/ts-build.tar"
+        tar -xf "$RUNNER_TEMP/desktop-binaries.tar"
+      shell: bash

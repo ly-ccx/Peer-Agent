@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { aggregateGroupConnectionState, modelConnectionBadge } from './llmConnectionStatus.ts';
+import { aggregateGroupConnectionState, connectionAdvice, modelConnectionBadge } from './llmConnectionStatus.ts';
 
 describe('aggregateGroupConnectionState', () => {
   it('returns available when every model is available', () => {
@@ -63,27 +63,26 @@ describe('aggregateGroupConnectionState', () => {
 });
 
 describe('modelConnectionBadge', () => {
-  it('marks unavailable models with a bad badge', () => {
-    assert.deepEqual(modelConnectionBadge('unavailable', true), {
-      text: '不可用',
-      tone: 'bad',
-    });
+  it('leaves untested models quiet in both locales', () => {
+    for (const state of [undefined, 'draft', 'pending_verification'] as const) {
+      assert.equal(modelConnectionBadge(state, true), null);
+      assert.equal(modelConnectionBadge(state, false), null);
+    }
   });
 
-  it('marks needs_attention models with a warn badge', () => {
-    assert.deepEqual(modelConnectionBadge('needs_attention', true), {
-      text: '需要操作',
-      tone: 'warn',
-    });
+  it('reports actual test and connection states', () => {
+    assert.deepEqual(modelConnectionBadge('available', true), { text: '已连通', tone: 'good' });
+    assert.deepEqual(modelConnectionBadge('unavailable', true), { text: '连接异常', tone: 'bad' });
+    assert.deepEqual(modelConnectionBadge('needs_attention', true), { text: '连接异常', tone: 'warn' });
+    assert.deepEqual(modelConnectionBadge('checking', true), { text: '测试中…', tone: 'neutral' });
+    assert.equal(modelConnectionBadge('disabled', false)?.text, 'Disabled');
   });
+});
 
-  it('does not mark available models', () => {
-    assert.equal(modelConnectionBadge('available', true), null);
-  });
-
-  it('does not mark untested models', () => {
-    assert.equal(modelConnectionBadge(undefined, true), null);
-    assert.equal(modelConnectionBadge('pending_verification', true), null);
-    assert.equal(modelConnectionBadge('draft', true), null);
+describe('connectionAdvice', () => {
+  it('points parameter rejections at the model and protocol', () => {
+    const advice = connectionAdvice('request_incompatible', true);
+    assert.match(advice, /请求参数或模型与当前接口协议不兼容，请检查所选模型或切换接口协议/);
+    assert.equal(advice.includes('请检查网络和服务地址'), false);
   });
 });

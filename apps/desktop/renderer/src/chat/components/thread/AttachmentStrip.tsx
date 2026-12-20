@@ -1,18 +1,12 @@
+import { PeerIcon } from '../../../ui/icons';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { formatBytes } from '../../state/format';
+import { getCachedAttachmentThumb, invalidateAttachmentThumb, loadAttachmentThumb } from '../../state/attachmentThumbCache';
 import { isSelectionQuoteAttachment } from '../../state/composerQuote';
 import { loadLocalImageDataUrl } from '../../state/localImagePreview';
 import type { ChatAttachment } from '../../state/types';
 
 export const PEER_ATTACHMENT_DND_TYPE = 'application/x-peer-attachment-id';
-
-/** 按附件 id 缓存已降采样的缩略图，避免每字输入反复解码 2MB 原图 dataUrl。 */
-const attachmentThumbCache = new Map<string, string>();
-
-/** 输入区与已发送消息都是 88px 小图；缓存 360px 边长覆盖 2x 屏。 */
-const THUMB_EDGE_PX = 360;
-/** 小于约 64KB 的 dataUrl 直接用原图，跳过 canvas。 */
-const THUMB_SKIP_BYTES = 64 * 1024;
 
 function fileExtensionLabel(name: string): string {
   const base = name.trim().split(/[/\\]/).pop() ?? name;
@@ -25,54 +19,6 @@ function fileExtensionLabel(name: string): string {
 
 function attachmentChipSurface(attachment: ChatAttachment): 'attachment-chip--media' | 'attachment-chip--doc' {
   return attachment.kind === 'image' ? 'attachment-chip--media' : 'attachment-chip--doc';
-}
-
-function estimateDataUrlBytes(dataUrl: string): number {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) return dataUrl.length;
-  // base64 ≈ 3/4 of encoded length
-  return Math.floor(((dataUrl.length - comma - 1) * 3) / 4);
-}
-
-/**
- * 把大图 dataUrl 降采样成小 JPEG dataUrl。
- * 失败时回落原图，不阻塞预览。
- */
-function downscaleDataUrl(dataUrl: string): Promise<string> {
-  return new Promise((resolve) => {
-    if (estimateDataUrlBytes(dataUrl) <= THUMB_SKIP_BYTES) {
-      resolve(dataUrl);
-      return;
-    }
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const srcW = img.naturalWidth || 1;
-        const srcH = img.naturalHeight || 1;
-        const scale = Math.min(1, THUMB_EDGE_PX / Math.max(srcW, srcH));
-        if (scale >= 1) {
-          resolve(dataUrl);
-          return;
-        }
-        const w = Math.max(1, Math.round(srcW * scale));
-        const h = Math.max(1, Math.round(srcH * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
-      } catch {
-        resolve(dataUrl);
-      }
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
 }
 
 /**
@@ -165,12 +111,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
                 title={isZh ? '截图不可用' : 'Screenshot unavailable'}
                 aria-label={isZh ? '截图不可用' : 'Screenshot unavailable'}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                  <circle cx="8.5" cy="8.5" r="1.5" />
-                  <path d="m21 15-5-5L5 21" />
-                  <path d="m3 3 18 18" />
-                </svg>
+                <PeerIcon name="image" size={16} />
               </span>
             ) : (
               <span className="attachment-kind-badge" aria-hidden="true">
@@ -197,10 +138,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
                 title={isZh ? '移除' : 'Remove'}
                 aria-label={isZh ? `移除 ${attachment.name}` : `Remove ${attachment.name}`}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
+                <PeerIcon name="close" size={14} />
               </button>
             ) : null}
           </div>
@@ -266,7 +204,7 @@ const ResolvedImageChip = memo(function ResolvedImageChip({
     return (
       <button
         type="button"
-        className="attachment-thumb-btn"
+        className="attachment-thumb-btn" disabled={!onPreviewImage}
         onClick={() => onPreviewImage?.(previewAttachment)}
         title={attachment.name}
         aria-label={isZh ? `预览图片 ${attachment.name}` : `Preview image ${attachment.name}`}
@@ -282,23 +220,18 @@ const ResolvedImageChip = memo(function ResolvedImageChip({
 
   if (attachment.appshot || loadFailed) {
     return (
-      <span
+      <button type="button" disabled={!onPreviewImage} onClick={() => onPreviewImage?.(attachment)}
         className="attachment-kind-badge attachment-appshot-missing"
         title={
           isZh
-            ? `截图不可用：${attachment.name}${attachment.artifactRef ? `（${attachment.artifactRef}）` : ''}`
-            : `Screenshot unavailable: ${attachment.name}${attachment.artifactRef ? ` (${attachment.artifactRef})` : ''}`
+            ? `图片不可用：${attachment.name}${attachment.artifactRef ? `（${attachment.artifactRef}）` : ''}`
+            : `Image unavailable: ${attachment.name}${attachment.artifactRef ? ` (${attachment.artifactRef})` : ''}`
         }
-        aria-label={isZh ? `截图不可用 ${attachment.name}` : `Screenshot unavailable ${attachment.name}`}
+        aria-label={isZh ? `重新查看图片 ${attachment.name}` : `Retry image preview ${attachment.name}`}
       >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="14" rx="2" />
-          <circle cx="8.5" cy="10" r="1.5" />
-          <path d="M21 16l-5-5-4 4-2-2-5 5" />
-          <path d="M4 4l16 16" />
-        </svg>
+        <PeerIcon name="image" size={14} />
         <span className="attachment-name">{isZh ? '截图不可用' : 'Unavailable'}</span>
-      </span>
+      </button>
     );
   }
 
@@ -314,25 +247,31 @@ const AttachmentThumb = memo(function AttachmentThumb({
   readonly dataUrl: string;
   readonly loading: 'lazy' | 'eager';
 }) {
-  const [thumbSrc, setThumbSrc] = useState<string>(() => attachmentThumbCache.get(attachmentId) ?? '');
+  const [decodeFailed, setDecodeFailed] = useState(false);
+  useEffect(() => setDecodeFailed(false), [dataUrl]);
+  const cachedThumb = getCachedAttachmentThumb(attachmentId, dataUrl);
+  const [thumb, setThumb] = useState<{ readonly source: string; readonly thumbnail: string } | null>(
+    () => (cachedThumb ? { source: dataUrl, thumbnail: cachedThumb } : null),
+  );
+  const thumbSrc = cachedThumb ?? (thumb?.source === dataUrl ? thumb.thumbnail : '');
 
   useEffect(() => {
-    const cached = attachmentThumbCache.get(attachmentId);
+    const cached = getCachedAttachmentThumb(attachmentId, dataUrl);
     if (cached) {
-      setThumbSrc(cached);
+      setThumb((prev) => (prev?.source === dataUrl && prev.thumbnail === cached ? prev : { source: dataUrl, thumbnail: cached }));
       return;
     }
     let cancelled = false;
     // 先占位空 src，避免首帧直接解码 2MB 原图；降采样完成后写入缓存。
-    void downscaleDataUrl(dataUrl).then((thumb) => {
-      attachmentThumbCache.set(attachmentId, thumb);
-      if (!cancelled) setThumbSrc(thumb);
+    void loadAttachmentThumb(attachmentId, dataUrl).then((thumbnail) => {
+      if (!cancelled) setThumb({ source: dataUrl, thumbnail });
     });
     return () => {
       cancelled = true;
     };
   }, [attachmentId, dataUrl]);
 
+  if (decodeFailed) return <svg className="attachment-thumb" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"><path d="M4 4h16v16H4zM4 4l16 16" /></svg>;
   if (!thumbSrc) {
     return <span className="attachment-thumb attachment-thumb-pending" aria-hidden="true" />;
   }
@@ -340,6 +279,7 @@ const AttachmentThumb = memo(function AttachmentThumb({
   return (
     <img
       src={thumbSrc}
+      onError={() => { invalidateAttachmentThumb(attachmentId); setDecodeFailed(true); }}
       alt=""
       className="attachment-thumb"
       loading={loading}

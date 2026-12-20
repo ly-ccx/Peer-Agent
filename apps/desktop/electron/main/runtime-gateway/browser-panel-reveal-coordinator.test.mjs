@@ -171,3 +171,56 @@ test('browser panel reveal coordinator returns renderer rejection and ignores du
   await assert.rejects(pending, /conversation_not_foreground/);
   assert.equal(coordinator.acknowledge(ack), false);
 });
+
+test('native ready receipt bypasses renderer reveal; native failure cannot fall through to another instance', async () => {
+  const sent = [];
+  const coordinator = createBrowserPanelRevealCoordinator({ broadcast: (...args) => sent.push(args),
+    revealNative: ({ conversationId }) => { if (conversationId === 'broken') throw Error('native_browser_unavailable');
+      return { status: 'already_active', sessionId: 'copy', focused: false, windowId: 'w', generation: 'g' }; } });
+  try {
+    const receipt = await coordinator.ensureBrowserReady({ conversationId: 'c' });
+    assert.equal(receipt.windowId, 'w'); assert.equal(receipt.focused, false); assert.deepEqual(sent, []);
+    await assert.rejects(coordinator.ensureBrowserReady({ conversationId: 'broken' }), /native_browser_unavailable/);
+    assert.deepEqual(sent, []);
+  } finally { coordinator.dispose(); }
+});
+
+test('one cancelled waiter cannot cancel another caller for the registered guest', async () => {
+  let payload;
+  const reveal = createBrowserPanelRevealCoordinator({
+    broadcast: (_channel, request) => { payload = request; },
+    visibleGuest: () => ({ tab: 'live' }),
+  });
+  const args = { conversationId: 'chat', requireVisible: true };
+  const controller = new AbortController();
+  const first = reveal.ensureBrowserReady({ ...args, signal: controller.signal });
+  const second = reveal.ensureBrowserReady(args);
+  controller.abort();
+  await assert.rejects(first, /BROWSER_CANCELLED/);
+  assert.ok(reveal.acknowledge({ ...payload, visible: true }, {}));
+  assert.deepEqual(await second, { tab: 'live' });
+  reveal.dispose();
+});
+
+test('a stale abort or a failed reveal cannot remove the next request', async () => {
+  let payload, lost = true;
+  const reveal = createBrowserPanelRevealCoordinator({
+    broadcast: (_channel, request) => {
+      if (lost) throw Error('lost renderer');
+      payload = request;
+    },
+    visibleGuest: () => ({ visible: true }),
+  });
+  const args = { conversationId: 'chat', requireVisible: true };
+  await assert.rejects(reveal.ensureBrowserReady(args), /BROWSER_HOST_UNAVAILABLE/);
+  lost = false;
+  const controller = new AbortController();
+  const previous = reveal.ensureBrowserReady({ ...args, signal: controller.signal });
+  reveal.acknowledge({ ...payload, visible: true }, {});
+  const fresh = reveal.ensureBrowserReady(args);
+  controller.abort();
+  assert.equal(reveal.ensureBrowserReady(args), fresh);
+  reveal.acknowledge({ ...payload, visible: true }, {});
+  assert.deepEqual(await previous, await fresh);
+  reveal.dispose();
+});

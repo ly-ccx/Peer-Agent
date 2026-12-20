@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), 'main.mjs');
 const indexHtml = join(dirname(fileURLToPath(import.meta.url)), '../../index.html');
@@ -32,9 +33,32 @@ test('main window pins macOS traffic light position for hiddenInset titlebar', (
 
 test('index.html provides first-paint background fallback before CSS bundle', () => {
   const html = readFileSync(indexHtml, 'utf8');
-  assert.match(html, /background:\s*#F4F6F9/i);
+  assert.match(html, /--boot-background:\s*#FAFAFB/i);
   assert.match(html, /prefers-color-scheme:\s*dark/);
-  assert.match(html, /background:\s*#16191D/i);
+  assert.match(html, /--boot-background:\s*#151518/i);
   assert.match(html, /html, body, #root/);
   assert.match(html, /data-boot-shell|Starting Peer Agent/);
+});
+
+test('initial paint uses persisted appearance before loading the renderer', () => {
+  const script = readFileSync(indexHtml, 'utf8').match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script);
+  for (const [mode, systemDark, expected] of [
+    ['dark', false, 'dark'],
+    ['light', true, 'light'],
+    ['system', true, 'dark'],
+    [undefined, false, 'light'],
+  ]) {
+    const root = { dataset: {} };
+    const meta = { content: '' };
+    runInNewContext(script, {
+      document: { documentElement: root, querySelector: () => meta },
+      window: { peerAgent: { initialSettings: { appearance: mode ? { mode } : undefined, locale: 'en-US' } } },
+      localStorage: { getItem: () => '{invalid' },
+      matchMedia: () => ({ matches: systemDark }),
+    });
+    assert.equal(root.dataset.theme, expected);
+    assert.equal(root.lang, 'en-US');
+    assert.equal(meta.content, expected === 'dark' ? '#151518' : '#FAFAFB');
+  }
 });

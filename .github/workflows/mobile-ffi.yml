@@ -1,0 +1,153 @@
+name: Mobile native libraries
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/mobile-ffi.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/peer-client-core/**'
+      - 'crates/peer-mobile-ffi/**'
+      - 'crates/peer-relay/**'
+      - 'apps/mobile-*/**'
+
+permissions:
+  contents: read
+
+jobs:
+  rust-contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+      - run: cargo test --locked -p peer-client-core -p peer-mobile-ffi -p peer-relay
+
+  ios-xcframework:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Build the Swift bindings and both iOS slices
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+        shell: bash
+        run: |
+          cargo build --locked -p peer-mobile-ffi --features bindgen
+          cargo build --locked --release -p peer-mobile-ffi --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          output="$RUNNER_TEMP/peer-mobile-ios"
+          headers="$RUNNER_TEMP/peer-mobile-headers"
+          mkdir -p "$output/swift" "$headers"
+          target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.dylib \
+            --language swift --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$output/swift"
+          xcrun --sdk iphonesimulator swiftc -swift-version 6 -typecheck \
+            -target arm64-apple-ios16.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -Xcc "-fmodule-map-file=$output/swift/peer_mobile_ffiFFI.modulemap" \
+            "$output/swift/peer_mobile_ffi.swift"
+          cp "$output/swift/peer_mobile_ffiFFI.h" "$headers/"
+          cp "$output/swift/peer_mobile_ffiFFI.modulemap" "$headers/module.modulemap"
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libpeer_mobile_ffi.a -headers "$headers" \
+            -library target/aarch64-apple-ios-sim/release/libpeer_mobile_ffi.a -headers "$headers" \
+            -output "$output/PeerMobileFFI.xcframework"
+          wc -l "$output"/swift/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-mobile-ios
+          path: ${{ runner.temp }}/peer-mobile-ios/
+          if-no-files-found: error
+
+  android-aar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build the Android native libraries and Kotlin bindings
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ||
+                ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          fi
+          cargo install --locked --version 4.1.2 cargo-ndk
+          cargo build --locked -p peer-mobile-ffi --features bindgen
+          project="$RUNNER_TEMP/peer-mobile-aar"
+          mkdir -p "$project/src/main/kotlin" "$project/src/main/jniLibs"
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output-dir "$project/src/main/jniLibs" \
+            build --locked --release -p peer-mobile-ffi
+          target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
+            --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$project/src/main/kotlin"
+          test -f "$project/src/main/jniLibs/arm64-v8a/libpeer_mobile_ffi.so"
+          test -f "$project/src/main/jniLibs/x86_64/libpeer_mobile_ffi.so"
+      - name: Compile Kotlin and package the AAR
+        shell: bash
+        run: |
+          project="$RUNNER_TEMP/peer-mobile-aar"
+          output="$RUNNER_TEMP/peer-mobile-android"
+          cat > "$project/settings.gradle.kts" <<'GRADLE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "peer-mobile-ffi"
+          GRADLE
+          cat > "$project/build.gradle.kts" <<'GRADLE'
+          plugins {
+              id("com.android.library") version "8.9.2"
+              id("org.jetbrains.kotlin.android") version "2.1.21"
+          }
+          android {
+              namespace = "uniffi.peer_mobile_ffi"
+              compileSdk = 35
+              ndkVersion = "28.2.13676358"
+              defaultConfig { minSdk = 28 }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies {
+              implementation("net.java.dev.jna:jna:5.17.0@aar")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+          }
+          GRADLE
+          printf '<manifest />\n' > "$project/src/main/AndroidManifest.xml"
+          gradle --no-daemon --project-dir "$project" assembleRelease
+          mkdir -p "$output"
+          cp "$project/build/outputs/aar/peer-mobile-ffi-release.aar" "$output/peer-mobile-ffi.aar"
+          cp -R "$project/src/main/kotlin" "$output/kotlin"
+          # Apps using the standalone AAR declare its runtime dependencies.
+          printf '%s\n' 'net.java.dev.jna:jna:5.17.0@aar' \
+            'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2' > "$output/runtime-dependencies.txt"
+          unzip -l "$output/peer-mobile-ffi.aar"
+          wc -l "$output"/kotlin/uniffi/peer_mobile_ffi/*.kt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-mobile-android
+          path: ${{ runner.temp }}/peer-mobile-android/
+          if-no-files-found: error

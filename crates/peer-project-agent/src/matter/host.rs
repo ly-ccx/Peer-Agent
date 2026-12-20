@@ -1,0 +1,1013 @@
+//! Settle Matter outbox intents from canonical host facts.
+
+use super::*;
+use crate::{ProjectError, SessionSupervisor};
+#[cfg(test)]
+use peer_store::ConversationStore;
+use peer_store::matter::OutboxIntent;
+
+#[cfg(all(test, unix))]
+mod external_checkout_tests;
+#[cfg(test)]
+mod idle_tests;
+
+impl MatterError {
+    pub(crate) fn project_error(self) -> ProjectError {
+        let code = match self {
+            Self::RuntimeRejected(error) => return error,
+            Self::ClosingBlocked(blockers) => {
+                return ProjectError::new(
+                    "MATTER_CLOSING_BLOCKED",
+                    json!({"closingBlockers":blockers}).to_string(),
+                );
+            }
+            Self::ArtifactTooLarge {
+                field,
+                bytes,
+                limit,
+            } => {
+                return ProjectError::new(
+                    "matter_artifact_too_large",
+                    json!({"recoverable": true, "field": field, "bytes": bytes, "limit": limit})
+                        .to_string(),
+                );
+            }
+            Self::Rejected(code) => code,
+            Self::Store(MatterStoreError::ErasurePending) => "MATTER_ERASURE_PENDING",
+            Self::Store(MatterStoreError::Schema { .. }) => "MATTER_SCHEMA_UNSUPPORTED",
+            Self::Store(_) => "MATTER_UNAVAILABLE",
+        };
+        ProjectError::code(code)
+    }
+}
+
+impl MatterService {
+    pub(crate) fn is_matter_active(&self, scope: &str, matter_id: &str) -> bool {
+        self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(false);
+            };
+            match read.get(matter_id) {
+                Ok(doc) => Ok(require_active(&doc).is_ok()),
+                Err(MatterStoreError::NotFound) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn require_active_for_handoff_repair(
+        &self,
+        scope: &str,
+        matter_id: &str,
+    ) -> std::result::Result<(), ProjectError> {
+        self.read(scope, |read| {
+            let Some(read) = read else {
+                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+            };
+            let doc = match read.get(matter_id) {
+                Ok(doc) => doc,
+                Err(MatterStoreError::NotFound) => {
+                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if require_active(&doc).is_err() {
+                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+            }
+            Ok(())
+        })
+        .map_err(MatterError::project_error)
+    }
+
+    pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
+        let Some((id, _)) = super::bound_matter_ref(plan) else {
+            return true;
+        };
+        let origin = &plan["delegationOrigin"];
+        let Some(session) = origin["sessionId"].as_str() else {
+            return false;
+        };
+        self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            crate::orchestration::workbench::check_plan(read, id, plan)?;
+            let doc = read.get(id)?;
+            require_active(&doc)?;
+            let Some(run) = plan["checkpointRun"].as_str() else {
+                return Ok(false);
+            };
+            let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+            Ok(read.is_live_worker_slot(id, session, epoch, run)?)
+        })
+        .unwrap_or(false)
+    }
+
+    pub(super) fn outbox(&self, scope: &str) -> Result<Vec<OutboxIntent>> {
+        self.read(scope, |read| match read {
+            Some(read) => Ok(read.outbox(100)?),
+            None => Ok(vec![]),
+        })
+    }
+
+    pub(crate) fn has_work(&self, scope: &str) -> bool {
+        let now_ms = crate::parse_iso_ms(&now()).unwrap_or_default();
+        self.has_work_at(scope, now_ms)
+    }
+
+    pub(crate) fn has_work_at(&self, scope: &str, now_ms: i64) -> bool {
+        let at = now_ms.to_string();
+        if self
+            .read(scope, |read| match read {
+                Some(read) => Ok(!read.pending_handoffs()?.is_empty()
+                    || !read.waiting_for("timer", &at)?.is_empty()),
+                None => Ok(false),
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.outbox(scope).is_ok_and(|intents| {
+            intents.iter().any(|intent| {
+                intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                    || intent.kind == "dispatch_run"
+                        && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                        && self
+                            .rejected_initial_dispatch(scope, intent)
+                            .unwrap_or(false)
+            })
+        })
+    }
+
+    /// Only control intents may execute here. Worker outcomes enter through
+    /// the supervisor's receipt transaction, never through plan enumeration.
+    pub(crate) fn reconcile_controls(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+    ) -> Result<Vec<Value>> {
+        let mut changed = self.resume_handoffs(supervisor, scope)?;
+        for intent in self.outbox(scope)? {
+            match intent.kind.as_str() {
+                "dispatch_run" => {
+                    if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, &intent)? {
+                        changed.push(receipt);
+                    }
+                }
+                "stop_run" => {
+                    self.stop_runs(supervisor, scope, &intent)?;
+                    if let Some(change) = self.finish_cancellation(scope, &intent.matter_id)? {
+                        changed.push(change);
+                    }
+                }
+                _ => return Err(MatterError::Rejected("UNKNOWN_CONTROL_OPERATION")),
+            }
+        }
+        Ok(changed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pump(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        _main: &str,
+    ) -> Result<Vec<Value>> {
+        self.reconcile_controls(supervisor, scope)
+    }
+
+    fn rejected_initial_dispatch(&self, scope: &str, intent: &OutboxIntent) -> Result<bool> {
+        self.read(scope, |read| {
+            let doc = read
+                .ok_or(MatterStoreError::NotFound)?
+                .get(&intent.matter_id)?;
+            Ok(execution::rejected_initial_dispatch(&doc, &intent.payload))
+        })
+    }
+
+    fn reconcile_dispatch(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        intent: &OutboxIntent,
+    ) -> Result<Option<Value>> {
+        if intent.state == "pending" {
+            // Pending means the effect was never admitted. Do not replay a write
+            // from a prior cognition turn. That turn's operation keeps its identity.
+            self.settle(scope, intent)?;
+            return Ok(None);
+        }
+        let Some(operation) = intent.payload["operationId"].as_str() else {
+            return Ok(None);
+        };
+        for plan in supervisor.workspace_matter_plans(scope) {
+            let origin = &plan["delegationOrigin"];
+            if origin["matterId"] == intent.matter_id
+                && origin["matterDispatchOperation"] == operation
+            {
+                let summary = supervisor.summarize(&plan);
+                let run = execution::run_fact(
+                    &plan,
+                    &summary,
+                    intent.payload["executionMode"]
+                        .as_str()
+                        .ok_or_else(invalid)?,
+                    intent.payload["briefRevision"]
+                        .as_u64()
+                        .ok_or_else(invalid)?,
+                );
+                return self
+                    .finish_dispatch(
+                        scope,
+                        operation,
+                        &intent.matter_id,
+                        intent.id,
+                        &intent.activity_id,
+                        (&plan, &run),
+                    )
+                    .map(|commit| Some(commit.receipt));
+            }
+        }
+        // Older builds reserved new runs before applying the criterion limit.
+        // Keep unknown effects fenced unless the frozen brief proves this call
+        // could not have reached the supervisor and there is no matching plan.
+        if self.rejected_initial_dispatch(scope, intent)? {
+            return self.settle_rejected_dispatch(scope, operation, intent);
+        }
+        if intent.state == "dispatched" {
+            self.store.write(scope, |tx| -> Result<()> {
+                tx.set_intent_state(intent.id, "dispatched", "unknown")?;
+                Ok(())
+            })?;
+        }
+        Ok(None)
+    }
+
+    fn settle_rejected_dispatch(
+        &self,
+        scope: &str,
+        operation: &str,
+        intent: &OutboxIntent,
+    ) -> Result<Option<Value>> {
+        self.store.write(scope, |tx| {
+            let id = &intent.matter_id;
+            let mut doc = tx.get(id)?;
+            if !execution::rejected_initial_dispatch(&doc, &intent.payload)
+                || !tx.set_intent_state(intent.id, &intent.state, "settled")?
+            {
+                return Ok(None);
+            }
+            let versions = current_versions(&doc);
+            let op = Operation { scope, id: operation, actor: Actor::Host, memory_refs: &[] };
+            let activity = op.record(tx, &doc, "run_dispatched", "", json!({
+                "state":"rejected", "code":"EXECUTION_CRITERIA_LIMIT", "reservationActivityId":intent.activity_id,
+            }))?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            let mut result = receipt(&doc, &activity);
+            result["rejection"] = json!("EXECUTION_CRITERIA_LIMIT");
+            tx.replace_operation_receipt(operation, id, &result)?;
+            Ok(Some(result))
+        })
+    }
+
+    fn stop_runs(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        intent: &OutboxIntent,
+    ) -> Result<bool> {
+        let (runs, has_unresolved_dispatch) = self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            Ok((
+                read.runs(&intent.matter_id, 0, 100, true)?,
+                read.has_dispatch_intent(&intent.matter_id)?,
+            ))
+        })?;
+        if runs.is_empty() && !has_unresolved_dispatch {
+            // Clearing the stop intent releases the final cancellation fence.
+            self.settle(scope, intent)?;
+            return Ok(true);
+        }
+        let mut changed = false;
+        for run in runs {
+            let Some(session) = run["sessionId"].as_str() else {
+                continue;
+            };
+            if matches!(
+                run["state"].as_str(),
+                Some("queued" | "running" | "waiting" | "blocked")
+            ) {
+                if supervisor
+                    .control_session(scope, session, "cancel", "Matter cancelled", true)
+                    .is_err()
+                {
+                    break;
+                }
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
+        let operation = format!("cancel-settled:{id}");
+        let op = Operation {
+            scope,
+            id: &operation,
+            actor: Actor::Host,
+            memory_refs: &[],
+        };
+        self.store.write(scope, |tx| {
+            let mut doc = tx.get(id)?;
+            if doc["cancelSettling"] != true || tx.has_unsettled_execution(id)? {
+                return Ok(None);
+            }
+            let versions = current_versions(&doc);
+            finalize_cancel(&mut doc)?;
+            let activity = op.record(tx, &doc, "cancelled", "", json!({"cancelSettled":true}))?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            Ok(Some(receipt(&doc, &activity)))
+        })
+    }
+
+    pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
+        self.store.write(scope, |tx| -> Result<()> {
+            tx.set_intent_state(intent.id, &intent.state, "settled")?;
+            Ok(())
+        })
+    }
+}
+
+impl MatterService {
+    pub fn answer_user_decision(
+        &self,
+        _supervisor: &SessionSupervisor,
+        scope: &str,
+        operation: &str,
+        id: &str,
+        versions: impl Into<Option<MatterVersions>>,
+        answer: Answer,
+    ) -> Result<MatterCommit> {
+        self.answer_decision(scope, operation, id, versions, answer)
+    }
+}
+
+impl MatterService {
+    pub(super) fn verify_wake_source(&self, scope: &str, source: &WakeSource) -> Result<()> {
+        let known = match source.kind {
+            WakeKind::Timer => source
+                .r#ref
+                .parse::<i64>()
+                .is_ok_and(|at| at > crate::parse_iso_ms(&now()).unwrap_or_default()),
+            WakeKind::ObjectiveWatch | WakeKind::PrCiWatch => {
+                crate::ObjectiveStore::new(&self.home)
+                    .list(scope)
+                    .is_ok_and(|items| {
+                        items
+                            .iter()
+                            .filter(|item| {
+                                item.status == "active" && item.pending_confirmation != Some(true)
+                            })
+                            .any(|item| {
+                                item.watches.iter().any(|watch| {
+                                    watch["watchId"].as_str().is_some_and(|watch| {
+                                        format!("{}:{watch}", item.objective_id) == source.r#ref
+                                    })
+                                })
+                            })
+                    })
+            }
+            WakeKind::UserDecision => true,
+            WakeKind::HostApproval | WakeKind::WorkerCoordination | WakeKind::External => false,
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(MatterError::Rejected("WAKE_SOURCE_NOT_FOUND"))
+        }
+    }
+
+    pub(crate) fn admit_wait_signals(
+        &self,
+        scope: &str,
+        now_ms: i64,
+        events: &[Value],
+    ) -> Result<Vec<Value>> {
+        let mut changes = self.record_wait_signal(scope, "timer", &now_ms.to_string(), None)?;
+        for event in events {
+            if event["kind"] != "objective_signal" || event["workspaceId"] != scope {
+                continue;
+            }
+            let (Some(objective), Some(watch)) =
+                (event["objectiveId"].as_str(), event["watchId"].as_str())
+            else {
+                continue;
+            };
+            for kind in ["objective_watch", "pr_ci_watch"] {
+                changes.extend(self.record_wait_signal(
+                    scope,
+                    kind,
+                    &format!("{objective}:{watch}"),
+                    Some(event),
+                )?);
+            }
+        }
+        Ok(changes)
+    }
+
+    fn record_wait_signal(
+        &self,
+        scope: &str,
+        kind: &str,
+        reference: &str,
+        event: Option<&Value>,
+    ) -> Result<Vec<Value>> {
+        let docs = self.read(scope, |read| match read {
+            Some(read) => Ok(read.waiting_for(kind, reference)?),
+            None => Ok(Vec::new()),
+        })?;
+        let mut receipts = Vec::new();
+        for expected in &docs {
+            let id = matter_id(expected)?;
+            let due_source = &expected["waiting"]["source"];
+            let event_id = event
+                .and_then(|event| event["eventId"].as_str())
+                .or_else(|| due_source["ref"].as_str())
+                .ok_or_else(invalid)?;
+            let operation = format!(
+                "wake:{}",
+                crate::sha256_hex(format!("{id}:{kind}:{event_id}").as_bytes())
+            );
+            let op = Operation {
+                scope,
+                id: &operation,
+                actor: Actor::Host,
+                memory_refs: &[],
+            };
+            let change =
+                self.mutate(&op, &json!([id, due_source, event_id]), |tx| {
+                    let mut doc = tx.get(id)?;
+                    let versions = current_versions(&doc);
+                    if doc["waiting"]["source"] != *due_source || doc["cancelSettling"] == true {
+                        return Err(MatterError::Rejected("WAKE_OBSOLETE"));
+                    }
+                    set_state(&mut doc, Status::Pending, None)?;
+                    let activity = op.record(
+                        tx,
+                        &doc,
+                        "status_changed",
+                        "",
+                        json!({"wakeSource":due_source,"eventId":event_id}),
+                    )?;
+                    tx.notify_task(id, &activity.activity_id, &json!({
+                    "wakeKind":"matter_wait_source","source":due_source,"hostEventId":event_id,
+                }))?;
+                    bump(&mut doc, true);
+                    tx.replace(id, versions, &doc)?;
+                    Ok(receipt(&doc, &activity))
+                });
+            match change {
+                Ok(commit) if !commit.replay => receipts.push(commit.receipt),
+                Ok(_) | Err(MatterError::Rejected("WAKE_OBSOLETE")) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(receipts)
+    }
+}
+
+#[cfg(test)]
+mod fair_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn timeline_delivers_card_after_120_failed_memory_candidates() {
+        super::assert_delivery_fairness(120, 120);
+    }
+
+    #[test]
+    fn expired_run_lease_reclaims_zombie_without_false_settlement() {
+        check_unknown(true)
+    }
+    #[test]
+    fn unknown_worker_never_emits_a_settled_mail() {
+        check_unknown(false)
+    }
+    fn check_unknown(expire: bool) {
+        use crate::NativeProjectHost;
+        use peer_store::matter::v10 as db;
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "supersession", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
+        let parent = profile.agent_conversation_id.unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &LiveDispatch {
+                    scope: &scope,
+                    workspace: workspace.path(),
+                    conversation_id: &parent,
+                    anchors: &["input".to_owned()],
+                    holds_lease: true,
+                },
+                &json!({"operationId":"dispatch", "title":"Check the specification",
+                "goal":"Verify the assigned work", "doneMeans":"Verification complete",
+                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"}),
+            )
+            .unwrap();
+
+        let matter = opened["matterId"].as_str().unwrap();
+        let session = opened["runId"].as_str().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let lease = service
+            .store
+            .acquire_worker_run_lease(
+                &scope,
+                matter,
+                session,
+                0,
+                if expire { now - 60000 } else { now },
+            )
+            .unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let w = k.workspace_writer_state(&scope).unwrap().unwrap();
+        let fence = db::Fence {
+            workspace: &scope,
+            owner: &w.owner,
+            generation: w.generation,
+            now,
+        };
+        for _ in 0..2 {
+            let op = db::Operation {
+                fence,
+                key: "unknown-execution",
+            };
+            if expire {
+                assert_eq!(k.reclaim_expired_leases_batch(op, 32).unwrap().runs, 1);
+            } else {
+                k.retain_unknown_execution(
+                    op,
+                    db::Run {
+                        matter,
+                        run: &lease.run_id,
+                        epoch: 0,
+                        version: 2,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let conn =
+            rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        for (table, count) in [
+            ("worker_mailbox WHERE kind='settled'", 0),
+            ("matter_results", 0),
+            (
+                "timeline_outbox WHERE entity_kind='execution_unknown' AND payload_json->>'transition'='outcome_unknown'",
+                1,
+            ),
+            (
+                "matter_activities WHERE projection_kind='execution_unknown'",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                count,
+                "{table}"
+            );
+        }
+        assert!(
+            host.conversations()
+                .read_metadata(matter)
+                .unwrap()
+                .metadata
+                .is_none()
+        );
+        let detail = service.get(&scope, matter, &DetailPage::default()).unwrap();
+        let run = &detail["runs"][0];
+        assert_eq!(run["state"], "unknown");
+        assert_eq!(run["hostStatus"], "awaiting_outcome");
+        assert!(run["endedAt"].is_null());
+        assert_eq!(run["failureStage"], "outcome_unknown");
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(&scope, session)
+            .unwrap();
+        assert_eq!(plan["delegationOrigin"]["runtimeOutcome"], "unknown");
+        assert_eq!(plan["delegationOrigin"]["phase"], "awaiting_outcome");
+        let error =
+            ProjectError::from(peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged);
+        assert!(
+            !host
+                .supervisor()
+                .fail_worker_episode(&plan, &error, true)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .supervisor()
+                .fail_worker_session(&scope, session, &error, true)
+                .unwrap()
+        );
+    }
+    fn seed_historical_repair(home: &Path, plan: &Value) -> std::path::PathBuf {
+        use std::io::Write;
+        let root = home.join("goal-plans");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("{}.json", plan["planId"].as_str().unwrap()));
+        std::fs::write(&path, serde_json::to_vec(plan).unwrap()).unwrap();
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("index.jsonl"))
+            .unwrap();
+        writeln!(index,"{}",json!({"planId":plan["planId"],"status":plan["status"],"updatedAt":plan["updatedAt"],"title":plan["title"]})).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn historical_repair_never_reenters_recovery_or_active_badges() {
+        for (mode, pre_stopping) in [
+            ("recover_workspace", false),
+            ("recover_workspace", true),
+            ("pump", false),
+            ("pump", true),
+            ("promote_queued", false),
+            ("promote_queued", true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let worktree_dir = home.path().join("retained-worktree");
+            std::fs::create_dir_all(&worktree_dir).unwrap();
+            std::fs::write(worktree_dir.join("keep.txt"), "preserve worktree").unwrap();
+
+            let host = crate::NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
+            let (entry, profile) = host
+                .bind_workspace(workspace.path(), Some("ZombieHealBot"))
+                .unwrap();
+            let scope = &entry.workspace_id;
+            let main = profile.agent_conversation_id.as_deref().unwrap();
+            host.ensure_lease(scope).unwrap();
+
+            let service = MatterService::new(home.path());
+            let opened = service
+                .create_user(
+                    scope,
+                    "create-zombie-matter",
+                    Brief {
+                        title: "Delivered matter with zombie repair".into(),
+                        goal: "Heal orphaned handoffRepair safely".into(),
+                        constraints: vec![],
+                        done_means: DoneMeans::Text("Done".into()),
+                    },
+                )
+                .unwrap();
+            let matter_id = matter_id(&opened.receipt).unwrap().to_owned();
+            let session_id = "sess-zombie-11";
+            let plan_id = "plan-zombie-11";
+            let generation = "gen-zombie-11";
+            service
+                .store
+                .write(scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&matter_id)?;
+                    let versions = current_versions(&doc);
+                    doc["delivery"] = json!({"deliveredAt":now(),"summary":"Completed"});
+                    doc["status"] = json!("delivered");
+                    doc["lifecycleState"] = json!("done");
+                    bump(&mut doc, true);
+                    tx.replace(&matter_id, versions, &doc)?;
+                    Ok(())
+                })
+                .unwrap();
+            let doc_before = service
+                .store
+                .read(scope, |r| r.unwrap().get(&matter_id))
+                .unwrap();
+
+            let mut zombie_plan = json!({
+                "planId": plan_id,
+                "title": "Legacy zombie repair",
+                "status": "executing",
+                "createdAt": "2026-12-12T00:00:00Z",
+                "updatedAt": "2026-12-12T01:00:00Z",
+                "tasks": [{"taskId": "repair-1", "title": "Repair", "status": "pending"}],
+                "handoffRepair": {
+                    "requestedAt": "2026-12-12T01:00:00Z",
+                    "targetTip": "abcdef0123456789",
+                    "followUpEpoch": 1,
+                },
+                "deliveryBinding": {
+                    "executionIsolation": "worktree",
+                    "worktreePath": worktree_dir,
+                    "branch": "PeerAgent/task/zombie-11",
+                },
+                "runner": {
+                    "enabled": true,
+                    "status": "running",
+                    "phase": "orient",
+                    "intent": "execute",
+                    "turnCount": 0,
+                },
+                "delegationOrigin": {
+                    "workspaceId": scope,
+                    "sessionId": session_id,
+                    "parentConversationId": main,
+                    "matterId": matter_id,
+                    "matterBriefRevision": 1,
+                    "matterExecutionMode": "write",
+                    "phase": "queued",
+                    "followUpEpoch": 1,
+                    "initialAttemptId": "att-zombie-1",
+                    "executionGeneration": generation,
+                    "workerTurnsUsed": 0,
+                },
+            });
+            if pre_stopping {
+                zombie_plan["delegationOrigin"]["workerAdmissionClosed"] = json!(generation);
+                zombie_plan["delegationOrigin"]["cancellation"] = json!({
+                    "phase": "stopping",
+                    "requestedAt": "2026-12-12T02:00:00Z",
+                    "reason": "pre-fix failed stop",
+                });
+            }
+            let source = seed_historical_repair(home.path(), &zombie_plan);
+            let original = std::fs::read(&source).unwrap();
+            assert_eq!(
+                host.supervisor().read_plan(plan_id).unwrap_err().code,
+                "UPGRADE_REQUIRED"
+            );
+            assert!(host.supervisor().list_sessions(scope).is_empty());
+            match mode {
+                "recover_workspace" => {
+                    let count = host
+                        .supervisor()
+                        .recover_workspace(scope, &tokio_util::sync::CancellationToken::new(), true)
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 0, "{mode}/{pre_stopping}");
+                }
+                "pump" => {
+                    service.pump(host.supervisor(), scope, main).unwrap();
+                }
+                "promote_queued" => {
+                    let outcome = host.supervisor().promote_queued(scope, true).unwrap();
+                    assert!(
+                        outcome.start.is_empty(),
+                        "{mode}/{pre_stopping}: {outcome:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            let after_bots = host
+                .directory()
+                .list(&host.supervisor().list_all_bot_sessions());
+            let after_bot = after_bots
+                .iter()
+                .find(|bot| bot.workspace_id == *scope)
+                .unwrap();
+            assert_eq!(after_bot.active_session_total, 0, "{mode}/{pre_stopping}");
+
+            // Delivered Matter and worktree on disk must remain preserved.
+            assert!(worktree_dir.join("keep.txt").is_file());
+            let doc_after = service
+                .store
+                .read(scope, |r| r.unwrap().get(&matter_id))
+                .unwrap();
+            assert_eq!(doc_after, doc_before);
+
+            match mode {
+                "recover_workspace" => {
+                    let count = host
+                        .supervisor()
+                        .recover_workspace(scope, &tokio_util::sync::CancellationToken::new(), true)
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 0, "{mode}/{pre_stopping}");
+                }
+                "pump" => {
+                    service.pump(host.supervisor(), scope, main).unwrap();
+                }
+                "promote_queued" => {
+                    let _ = host.supervisor().promote_queued(scope, true).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(std::fs::read(source).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn historical_repair_does_not_replace_registered_runs_or_clear_fences() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("SafetyBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-safety-matter",
+                Brief {
+                    title: "Guard safety invariants".into(),
+                    goal: "Never heal fenced or registered repairs".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Safe".into()),
+                },
+            )
+            .unwrap();
+        let matter_id = matter_id(&opened.receipt).unwrap().to_owned();
+
+        // 1) Registered repair epoch in matter_runs -> must NOT be healed.
+        let registered_plan = json!({
+            "planId": "plan-registered",
+            "title": "Registered repair",
+            "status": "executing",
+            "updatedAt": "2026-12-12T01:00:00Z",
+            "handoffRepair": {"requestedAt": "2026-12-12T01:00:00Z", "targetTip": "aaa", "followUpEpoch": 1},
+            "runner": {"enabled": true, "status": "running", "turnCount": 0},
+            "delegationOrigin": {
+                "workspaceId": scope, "sessionId": "sess-reg", "parentConversationId": main,
+                "matterId": matter_id, "matterBriefRevision": 1, "matterExecutionMode": "write",
+                "phase": "queued", "followUpEpoch": 1, "initialAttemptId": "att-reg",
+                "executionGeneration": "gen-reg", "workerTurnsUsed": 0,
+            },
+        });
+        let registered_source = seed_historical_repair(home.path(), &registered_plan);
+
+        // 2) Unregistered repair epoch WITH an unreconciled SQLite worker fence -> must NOT be healed.
+        let fenced_plan = json!({
+            "planId": "plan-fenced",
+            "title": "Fenced repair",
+            "status": "executing",
+            "updatedAt": "2026-12-12T01:00:00Z",
+            "handoffRepair": {"requestedAt": "2026-12-12T01:00:00Z", "targetTip": "bbb", "followUpEpoch": 1},
+            "runner": {"enabled": true, "status": "running", "turnCount": 0},
+            "delegationOrigin": {
+                "workspaceId": scope, "sessionId": "sess-fenced", "parentConversationId": main,
+                "matterId": matter_id, "matterBriefRevision": 1, "matterExecutionMode": "write",
+                "phase": "queued", "followUpEpoch": 1, "initialAttemptId": "att-fenced",
+                "executionGeneration": "gen-fenced", "workerTurnsUsed": 0,
+            },
+        });
+        let fenced_source = seed_historical_repair(home.path(), &fenced_plan);
+
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.link_run(&matter_id,"sess-reg",1,&json!({"runId":"registered-epoch","sessionId":"sess-reg","followUpEpoch":1,"role":"worker","state":"queued","executionMode":"write","executionContract":{"deliveryContract":"code_patch"}}))?;
+                tx.transition_worker(
+                    &peer_store::matter::worktree_fences::WorkerKey {
+                        session_id: "sess-fenced".into(),
+                        follow_up_epoch: 1,
+                        attempt_id: "att-fenced".into(),
+                        run_id: "sess-fenced-1-att-fenced".into(),
+                        generation: "gen-fenced".into(),
+                        worktree_id: None,
+                    },
+                    1,
+                    peer_store::matter::worktree_fences::Stop::Abandon("active fence"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        service.pump(host.supervisor(), scope, main).unwrap();
+        assert_eq!(
+            std::fs::read(registered_source).unwrap(),
+            serde_json::to_vec(&registered_plan).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(fenced_source).unwrap(),
+            serde_json::to_vec(&fenced_plan).unwrap()
+        );
+        service
+            .store
+            .read(scope, |r| -> Result<()> {
+                let r = r.unwrap();
+                assert_eq!(
+                    r.run(&matter_id, "sess-reg", 1)?["runId"],
+                    "registered-epoch"
+                );
+                assert!(r.has_unreconciled_fence("sess-fenced")?);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests;
+
+#[cfg(test)]
+pub(super) fn assert_delivery_fairness(backlog: usize, card_index: usize) {
+    use crate::vnext::{actions::acquire_fence, projection::Main};
+    use peer_store::matter::v10::MatterKernelV10;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let host = crate::NativeProjectHost::new(home.path(), "fair", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Delivery"))
+        .unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    let b = profile.registration_id.as_deref().unwrap();
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k.logical_for_bot(w, b).unwrap().unwrap();
+    let service = MatterService::new(home.path());
+    let doc = service
+        .create_user(
+            w,
+            "create",
+            parse(json!({"title":"Test","goal":"Verify delivery","doneMeans":"Done"})).unwrap(),
+        )
+        .unwrap();
+    let id = doc.receipt["matterId"].as_str().unwrap();
+    let at = "2026-12-04T00:00:00Z";
+    service
+        .store
+        .write(w, |tx| -> Result<()> {
+            for n in 0..=backlog {
+                let key = format!("event-{n}");
+                tx.activity(
+                    id,
+                    &mut peer_store::matter::Activity {
+                        activity_id: key.clone(),
+                        seq: 0,
+                        kind: "comment".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: key.clone(),
+                        created_at: at.into(),
+                    },
+                )?;
+                let payload = json!({"trust":"verified","deliveredAt":at});
+                if n == card_index {
+                    tx.publish_card(id, &key, "delivery", &payload)?;
+                } else {
+                    tx.queue_memory_delivery(id, &key, &payload)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    std::fs::create_dir(home.path().join("project-runtime/memory-governance.sqlite")).unwrap();
+    for _ in 0..2 {
+        let f = acquire_fence(
+            &host,
+            &mut k,
+            Main {
+                workspace: w,
+                bot: b,
+                logical: &l,
+            },
+            None,
+        )
+        .unwrap();
+        service.reconcile_controls(host.supervisor(), w).unwrap();
+        while k.commit_next_timeline_item(f, &l).unwrap().is_some() {}
+        let page = k.read_conversation_window(w, b, &l, None, 20).unwrap();
+        assert_eq!(
+            page.messages
+                .iter()
+                .filter(|m| m["entityKind"] == "delivery"
+                    && m["entityId"] == format!("event-{card_index}"))
+                .count(),
+            1
+        );
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memory_delivery_candidates WHERE state='pending'",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            backlog
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM worker_mailbox", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

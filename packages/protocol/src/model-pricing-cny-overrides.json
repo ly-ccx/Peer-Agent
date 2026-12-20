@@ -1,0 +1,20 @@
+{
+  "sources": {
+    "deepseek": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+    "zhipuai": "https://docs.bigmodel.cn/cn/guide/start/pricing",
+    "moonshotai-cn": "https://platform.kimi.com/docs/pricing/chat",
+    "alibaba-cn": "https://help.aliyun.com/zh/model-studio/model-pricing"
+  },
+  "models": [
+    {"provider":"deepseek","id":"deepseek-flash","aliases":["deepseek-v4-flash","deepseek-v4-flash-vision-exp","deepseek-v4.1-flash-1017"],"currency":"CNY","effectiveFrom":"2026-10-17","rates":{"input":"2","output":"8","cacheRead":"0.04"}},
+    {"provider":"deepseek","id":"deepseek-v4-pro","aliases":["deepseek-v4-pro-0813"],"currency":"CNY","effectiveFrom":"2026-08-17","rates":{"input":"9","output":"27","cacheRead":"0.30"}},
+    {"provider":"zhipuai","id":"glm-5.3","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"8","output":"28","cacheRead":"2"}},
+    {"provider":"zhipuai","id":"glm-5.3-flash","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"0.8","output":"2.8","cacheRead":"0.23"}},
+    {"provider":"zhipuai","id":"glm-5.4","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"8","output":"28","cacheRead":"2"}},
+    {"provider":"moonshotai-cn","id":"kimi-k3","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"20","output":"100","cacheRead":"2","cacheWrite":"20"}},
+    {"provider":"moonshotai-cn","id":"kimi-k3.1-pro","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"13","output":"68","cacheRead":"1.30","cacheWrite":"13"}},
+    {"provider":"moonshotai-cn","id":"kimi-k3.1-pro-highspeed","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":"26","output":"136","cacheRead":"1.30","cacheWrite":"26"}},
+    {"provider":"alibaba-cn","id":"qwen3.6-plus","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":{"base":"2","tiers":[{"above":256000,"rate":"8"}]},"output":{"base":"12","tiers":[{"above":256000,"rate":"48"}]}}},
+    {"provider":"alibaba-cn","id":"qwen3.5-plus","currency":"CNY","effectiveFrom":"2026-12-05","rates":{"input":{"base":"0.8","tiers":[{"above":128000,"rate":"2"},{"above":256000,"rate":"4"}]},"output":{"base":"4.8","tiers":[{"above":128000,"rate":"12"},{"above":256000,"rate":"24"}]}}}
+  ]
+}

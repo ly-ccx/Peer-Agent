@@ -1,3 +1,4 @@
+import { handoffReason, handoffTarget, type HandoffSnapshot } from './handoff-card.ts';
 /**
  * Goal 模式协议类型 —— 见 Goal 模式设计。
  *
@@ -51,7 +52,7 @@ export type GoalExecutionIsolation = 'none' | 'worktree';
  * 有代码副作用的 Goal 才建立的交付绑定。
  * 入口/上下文仓库 ≠ 交付仓库；知识仓分支不能推断代码仓目标分支。
  */
-export interface GoalDeliveryBinding {
+export interface GoalDeliveryBinding extends HandoffSnapshot {
   readonly repoId: string;
   readonly targetWorkspacePath?: string;
   readonly targetBranch: string;
@@ -130,33 +131,36 @@ function handoffTargetLabel(handoff: GoalDeliveryHandoff): string | undefined {
   return undefined;
 }
 
-function compactBranchName(value: string | null | undefined): string | undefined {
-  const branch = typeof value === 'string' ? value.trim() : '';
-  if (!branch) return undefined;
-  return branch.replace(/^PeerAgent\//, '') || branch;
-}
-
-function compactHandoffBranch(handoff: GoalDeliveryHandoff): string | undefined {
-  return compactBranchName(handoff.targetBranch);
-}
-
-function handoffStoppedReasonLabel(
-  reason: string | undefined,
-  locale: 'zh' | 'en',
-  branch?: string,
-): string {
-  const dest = branch || (locale === 'zh' ? '源头' : 'the source line');
+function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'en', branch?: string): string {
+  const dest = branch || (locale === 'zh' ? '未确认目标分支' : 'unconfirmed target branch');
+  const label = (cn: string, en: string) => locale === 'zh' ? `${dest}：${cn}` : `${dest}: ${en}`;
+  switch (handoffReason(reason)) {
+    case 'mismatch': return label('主目录分支与任务基线不一致。可单独合回基线或推送任务分支提 PR。', 'The checkout differs from the task base. Merge into the base separately or publish the task branch for a PR.');
+    case 'occupied': return label('另一工作树上的基线分支有未提交改动。请先处理改动或推送任务分支提 PR。', 'Another checkout of the base has local changes. Resolve them or publish the task branch.');
+    case 'missing': return label('未找到可合回的基线分支，请核对基线或推送任务分支。', 'Base branch unavailable. Check the base or publish the task branch.');
+    case 'landed': return label('检测到改动已合入，可结清卡片并选择是否清理任务工作树。', 'Changes have landed. Close the card and choose whether to remove the task worktree.');
+    case 'remoteMissing': return label('未找到可用的 origin 远端，请检查远端配置。', 'Check the origin remote configuration and try again.');
+    case 'pushFailed': return label('推送失败，请检查网络、远端权限和分支状态后重试。', 'Push failed. Check connectivity, access and branch history.');
+    case 'unsaved': return label('任务工作树有未提交改动，已保留全部文件。可选择仅结清卡片。', 'Local changes were preserved. You can close the card without cleanup.');
+    case 'occupiedClean': return label('基线分支或工作树正被占用，请稍后重新检查。', 'The branch or worktree is busy. Check again later.');
+    case 'dirty': return label('目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。', 'Local changes or an unfinished Git operation prevented the merge from starting.');
+    case 'changed': return label('目标分支或提交已变化。', 'The target branch or commit changed.');
+    case 'stale': return label('任务合回状态已更新，已刷新最新操作。', 'The handoff state changed. Actions refreshed.');
+    case 'matterClosed': return label('该任务书已交付收口，请交由主 Bot 协助解冲突并合回。', 'This Matter is already delivered. Ask the lead bot to resolve conflicts and merge.');
+    case 'reconciling': return label('上一笔合回操作正在核对结果，请稍候重新检查。', 'The previous handoff is still reconciling. Recheck shortly.');
+    case 'running': return label('任务仍在收尾中，请稍候再试。', 'The task is still wrapping up. Try again shortly.');
+    case 'worktreeMismatch': return label('任务工作树或分支状态已变化，请查看任务详情核对。', 'The task worktree or branch identity changed. Check task details.');
+    case 'cleanupFailed': return label('任务工作树清理未完成，文件已保留。', 'Could not clean up the task worktree. Files were preserved.');
+    case 'leaseRequired': return label('当前窗口暂未持有该项目执行权，请刷新或接管后再试。', 'This window does not hold execution control. Refresh or take over and try again.');
+    case 'conflict': return label('存在合并冲突。', 'Merge conflicts detected.');
+    case 'worktree': return label('任务工作树有未提交改动或未完成的 Git 操作。', 'The task worktree is not clean.');
+    case 'evidence': return label('缺少候选提交的核验证据。', 'Candidate review evidence is missing.');
+    case 'securityCheck': return label('合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容。', 'Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files.');
+    case 'failed': return label('Git 合并失败。', 'Git merge failed.');
+    case 'ready': return label('待合回改动', 'Ready to merge');
+  }
   switch (reason) {
-    case 'target_branch_moved':
-      return locale === 'zh' ? `${dest} 已更新` : 'target branch moved';
-    case 'same_target_busy':
-      return locale === 'zh' ? `同一目标正在合进 ${dest}` : 'same target is merging';
-    case 'merge_conflict':
-      return locale === 'zh' ? `合并进 ${dest} 时发生冲突` : 'merge into source conflicted';
-    case 'target_checkout_dirty':
-      return locale === 'zh'
-        ? `你正在 ${dest} 上改别的东西，还没提交。没法把这条任务合进去。`
-        : `You still have uncommitted work on ${dest}, so this task cannot merge in.`;
+    case 'same_target_busy': return label('目标分支正在合并。', 'A merge is in progress.');
     case 'git_timeout':
       return locale === 'zh' ? `合并进 ${dest} 超时，可重试` : 'merge timed out; retry available';
     case 'git_lock':
@@ -174,7 +178,7 @@ function handoffStoppedReasonLabel(
         ? '找不到这条任务的隔离现场，没法合并。'
         : 'the isolated worktree is missing, so this cannot merge';
     default:
-      return locale === 'zh' ? `合不进 ${dest}` : `cannot merge into ${dest}`;
+      return label('合回已暂停。', 'Merge paused.');
   }
 }
 
@@ -202,24 +206,26 @@ export function formatGoalDeliveryHandoff(
   if (!hasDeliveryLine(input)) return undefined;
   const handoff = input.deliveryHandoff;
   if (!handoff?.status || handoff.status === 'idle') return undefined;
-  const target = handoffTargetLabel(handoff);
-  const branch = compactHandoffBranch(handoff)
-    ?? compactBranchName(input.deliveryBinding?.targetBranch);
+  const branch = handoffTarget(handoff, input.deliveryBinding);
+  const target = handoffTargetLabel({ ...handoff, targetBranch: branch });
+  if (handoff.status === 'already_landed') return locale === 'zh' ? '改动已合入，等待结清' : 'Changes landed, ready to close';
+  if (handoff.status === 'closed_external') return locale === 'zh' ? '已另行合入并结清' : 'Merged elsewhere and closed';
+  if (handoff.status === 'published_branch') return locale === 'zh' ? '已推送任务分支' : 'Task branch published';
   if (handoff.status === 'delivering') {
     return locale === 'zh'
-      ? (branch ? `正在合进 ${branch}` : '正在合进源头')
-      : (branch ? `merging into ${branch}` : 'merging into source');
+      ? (branch ? `正在合回至${branch}` : '正在合回（未确认目标分支）')
+      : (branch ? `merging into ${branch}` : 'merging (unconfirmed target branch)');
   }
   if (handoff.status === 'delivered') {
     // ADR 68：direct 交付没有「合」的动作，用词区分，避免暗示存在合并。
     if (handoff.deliveryMode === 'direct') {
       return target
         ? (locale === 'zh' ? `已随 ${target} 交付` : `delivered with ${target}`)
-        : (locale === 'zh' ? '已随源头交付' : 'delivered with source');
+        : (locale === 'zh' ? '已交付（未确认目标分支）' : 'delivered (unconfirmed target branch)');
     }
     return target
       ? (locale === 'zh' ? `已合进 ${target}` : `merged into ${target}`)
-      : (locale === 'zh' ? '已合进源头' : 'merged into source');
+      : (locale === 'zh' ? '已合回（未确认目标分支）' : 'merged (unconfirmed target branch)');
   }
   if (handoff.status === 'stopped') {
     if (
@@ -233,7 +239,7 @@ export function formatGoalDeliveryHandoff(
   return undefined;
 }
 
-/** 灯条用的短合回状态：合不进 / 还没归档 / 已归档到源头。 */
+/** 灯条用的短合回状态：合不进 / 还没归档 / 已归档到目标分支。 */
 export function formatGoalDeliveryHandoffLamp(
   input: {
     readonly deliveryHandoff?: GoalDeliveryHandoff | null;
@@ -245,9 +251,8 @@ export function formatGoalDeliveryHandoffLamp(
 ): string | undefined {
   const locale = options?.locale === 'en' ? 'en' : 'zh';
   if (!hasDeliveryLine(input)) return undefined;
-  const dest = compactBranchName(input.deliveryHandoff?.targetBranch)
-    ?? compactBranchName(input.deliveryBinding?.targetBranch)
-    ?? (locale === 'zh' ? '源头' : 'source');
+  const dest = handoffTarget(input.deliveryHandoff, input.deliveryBinding)
+    ?? (locale === 'zh' ? '未确认目标分支' : 'unconfirmed target branch');
   const handoff = input.deliveryHandoff;
   if (!handoff?.status || handoff.status === 'idle') {
     // ADR 68：非隔离计划（无交付线语义）不显示「还没进」——它的完成即交付，没有待合回的工作。
@@ -255,18 +260,21 @@ export function formatGoalDeliveryHandoffLamp(
     const directCandidate = !isolated && input.status === 'completed';
     if (directCandidate) return undefined;
     if (input.status === 'completed') {
-      return locale === 'zh' ? `还没进 ${dest}` : `not on ${dest}`;
+      return locale === 'zh' ? `尚未合回至${dest}` : `not on ${dest}`;
     }
     return undefined;
   }
+  if (handoff.status === 'already_landed') return locale === 'zh' ? '改动已合入，等待结清' : 'Changes landed, ready to close';
+  if (handoff.status === 'closed_external') return locale === 'zh' ? '已另行合入并结清' : 'Merged elsewhere and closed';
+  if (handoff.status === 'published_branch') return locale === 'zh' ? '已推送任务分支' : 'Task branch published';
   if (handoff.status === 'delivering') {
-    return locale === 'zh' ? `正在合进 ${dest}` : `merging into ${dest}`;
+    return locale === 'zh' ? `正在合回至${dest}` : `merging into ${dest}`;
   }
   if (handoff.status === 'delivered') {
     if (handoff.deliveryMode === 'direct') {
       return locale === 'zh' ? `已随 ${dest} 交付` : `delivered with ${dest}`;
     }
-    return locale === 'zh' ? `已归档到 ${dest}` : `archived to ${dest}`;
+    return locale === 'zh' ? `已归档到${dest}` : `archived to ${dest}`;
   }
   if (handoff.status === 'stopped') {
     if (
@@ -274,11 +282,11 @@ export function formatGoalDeliveryHandoffLamp(
       && !isQualityReviewBlockingMerge(input)
     ) {
       if (input.status === 'completed') {
-        return locale === 'zh' ? `还没进 ${dest}` : `not on ${dest}`;
+        return locale === 'zh' ? `尚未合回至${dest}` : `not on ${dest}`;
       }
       return undefined;
     }
-    return locale === 'zh' ? `合不进 ${dest}` : `blocked from ${dest}`;
+    return handoffStoppedReasonLabel(handoff.stoppedReason, locale, dest);
   }
   return undefined;
 }
@@ -385,7 +393,10 @@ export interface EvidenceIndexRecord {
   readonly capabilityId?: string;
   readonly toolName?: string;
   readonly createdAt: string;
+  readonly interactiveInspection?: import('./interactive-verification.ts').InteractiveInspectionReceipt;
   readonly artifactRefs?: readonly string[];
+  /** Redacted, bounded execution-time snapshot of a successful local Tool Result. */
+  readonly bodyPreview?: { readonly kind: 'file' | 'command' | 'observation'; readonly text: string; readonly truncated: boolean };
 }
 
 /** 批准事实（Evidence）。 */
@@ -561,15 +572,15 @@ export type GoalRunnerPhase =
 export type GoalQualityReviewStatus = 'reviewing' | 'passed' | 'failed';
 
 /** 把隔离改动合并进目标分支的结果；不做排队 UI。展示不要求先验收。 */
-export type GoalDeliveryHandoffStatus = 'idle' | 'delivering' | 'delivered' | 'stopped';
+export type GoalDeliveryHandoffStatus = 'already_landed' | 'published_branch' | 'closed_external' | 'idle' | 'delivering' | 'delivered' | 'stopped';
 
 /**
  * 交付模式（ADR 68）：merge=隔离任务线合回目标分支；direct=改动直接落在当前工作区。
  * 缺省视为 'merge'（存量记录无此字段，向后兼容）。
  */
-export type GoalDeliveryMode = 'merge' | 'direct';
+export type GoalDeliveryMode = 'merge' | 'direct' | 'isolated_base_worktree';
 
-export interface GoalDeliveryHandoff {
+export interface GoalDeliveryHandoff extends HandoffSnapshot {
   readonly status: GoalDeliveryHandoffStatus;
   /** 交付模式；缺省 'merge'。 */
   readonly deliveryMode?: GoalDeliveryMode;
@@ -835,15 +846,33 @@ export type GoalSuccessCriterionKind =
   | 'test'
   | 'file-contains'
   | 'file-exists'
+  | 'model_review'
   | 'manual';
 
 export interface GoalSuccessCriterion {
+  readonly requiredCapabilities?: readonly string[];
   readonly id: string;
   readonly kind: GoalSuccessCriterionKind;
   readonly description: string;
   readonly command?: string;
   readonly path?: string;
   readonly expect?: string;
+  readonly authority?: {
+    readonly source: 'model' | 'user' | 'project_policy' | 'legacy_unknown';
+    readonly sourceRef?: string;
+    readonly version: number;
+    readonly verifier: 'mechanical' | 'host_model' | 'human';
+    readonly rationale: string;
+  };
+}
+
+export interface GoalModelReview {
+  readonly criterionId: string;
+  readonly sourceRevision: string;
+  readonly verifierRunId: string;
+  readonly passed: boolean;
+  readonly evidenceRefs: readonly string[];
+  readonly checkedAt: string;
 }
 
 export interface GoalCriterionResult {
@@ -992,6 +1021,33 @@ export interface GoalExecutionCheckpoint {
 
 /** GoalPlan 内嵌的轻量 runner 状态；不代表工具执行事实，任务完成仍必须由 Evidence 回写。 */
 export interface GoalRunnerState {
+  /** Host-owned readonly review continuity. Native messages stay in registered checkpoint storage. */
+  readonly verificationContinuation?: {
+    readonly schemaVersion: 1;
+    readonly policyVersion?: 2;
+    readonly planId: string;
+    readonly continuationId: string;
+    readonly sourceRevision: string;
+    readonly modelKey: string;
+    readonly workId?: string;
+    readonly phase: 'ready' | 'requesting' | 'tools' | 'completed';
+    /** Current slice deadline; legacy review-wide deadlines are renewed only on safe admission. */
+    readonly deadlineAt: string;
+    readonly modelRequests: number;
+    readonly toolCalls: number;
+    readonly formatAttempt: number;
+    readonly previousText?: string;
+    readonly checkpointRef?: string;
+    readonly evidenceRefs: readonly string[];
+    readonly fingerprint?: string;
+    readonly repeats?: number;
+    readonly progressFacts?: readonly string[];
+    readonly startedAt?: string;
+    readonly lastProgressAt?: string;
+    readonly observationCount?: number;
+    readonly observationFacts?: readonly string[];
+    readonly formatRequests?: number;
+  };
   readonly enabled: boolean;
   readonly status: GoalRunnerStatus;
   readonly intent?: GoalRunnerIntent;
@@ -1041,6 +1097,7 @@ export interface GoalRunnerState {
    * 中断在计划状态重派生时被误判为完成。
    */
   readonly interruption?: {
+    readonly origin?: import('./agent-supervision.ts').InterruptionOrigin;
     readonly source: string;
     readonly reason: string;
     readonly interruptedAt: string;
@@ -1107,6 +1164,9 @@ export interface GoalPlan {
   readonly successCriteria: readonly GoalSuccessCriterion[];
   readonly criterionResults: readonly GoalCriterionResult[];
   readonly manualConfirmations?: readonly GoalManualConfirmation[];
+  readonly modelReviews?: readonly GoalModelReview[];
+  /** Host-derived current revision for checking semantic review freshness. */
+  readonly modelReviewSourceRevision?: string;
   readonly boundaries: GoalBoundaries;
   readonly exceptionPolicies: ExceptionPolicy[];
   /** 顶层汇总（来源于子任务） */

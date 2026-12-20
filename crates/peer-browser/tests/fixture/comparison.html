@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Warehouse receipts</title>
+<style>
+body {font: 14px sans-serif; margin: 12px} section {display: flex; gap: 12px}
+aside {width: 210px} iframe {width: 280px; height: 110px}
+#outer {height: 200px; overflow: auto} #inner {height: 165px; overflow: auto}
+table {border-collapse: collapse} td {padding: 3px} canvas {vertical-align: middle}
+</style></head><body>
+<h1>Warehouse receipts</h1><section><aside>
+<button>Review</button><button>Review</button>
+<label>Notes <input></label><label>Password <input type="password" value="fixture-password-2435"></label>
+<input type="hidden" value="fixture-hidden"><div id="open-host"></div><div id="closed-host"></div>
+</aside><div><iframe title="Shipping" src="CHILD_ORIGIN/child"></iframe>
+<canvas width="84" height="36"></canvas>
+<div id="dialogs"><button data-dialog="alert">Alert</button><button data-dialog="confirm">Confirm</button>
+<button data-dialog="prompt">Prompt</button><button data-dialog="beforeunload">Guard navigation</button></div></div>
+</section>
+<div id="outer"><div id="inner"><table><tbody></tbody></table></div><p>End of shipments</p></div>
+<script>
+for (const mode of ['open','closed']) {
+  const root = document.getElementById(mode+'-host').attachShadow({mode});
+  const button = document.createElement('button');
+  button.textContent = mode+' shadow receipt';
+  root.append(button);
+}
+const rows = document.querySelector('tbody');
+for (let i=1; i<=105; i++) {
+  const row = rows.insertRow();
+  for (const text of [i,'Shipment '+i,'Warehouse '+(i%4),12+i,'Ready']) row.insertCell().textContent=text;
+}
+const ctx=document.querySelector('canvas').getContext('2d');
+ctx.fillStyle='#187a91'; ctx.fillRect(0,0,42,36); ctx.fillStyle='#d28934'; ctx.fillRect(42,0,42,36);
+document.getElementById('dialogs').onclick = ({target}) => {
+  switch (target.dataset.dialog) {
+    case 'alert': alert('Shipment'); break;
+    case 'confirm': confirm('Release shipment?'); break;
+    case 'prompt': prompt('Reference','fixture-prompt-862'); break;
+    case 'beforeunload': window.onbeforeunload=e=>{e.preventDefault(); e.returnValue='';}; break;
+  }
+};
+</script></body></html>

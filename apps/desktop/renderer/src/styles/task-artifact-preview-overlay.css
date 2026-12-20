@@ -1,63 +1,4 @@
-/* Loaded last and kept outside @layer so body-portaled previews keep glass chrome. */
-.task-artifact-preview-portal {
-  position: fixed;
-  z-index: 2147483000;
-  box-sizing: border-box;
-  overflow: visible;
-  pointer-events: none;
-  isolation: auto;
-  filter: none;
-  border-radius: 0.75rem;
-  box-shadow: var(--glass-modal-shadow, 0 24px 64px rgb(0 0 0 / 36%));
-}
-
-.task-artifact-preview-portal--code {
-  width: 34rem;
-}
-
-.task-artifact-preview-portal--image {
-  width: 24rem;
-}
-
-.task-artifact-preview-portal::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  border-radius: inherit;
-  background: var(--glass-modal-background, color-mix(in srgb, var(--za-surface-0, #1e232c) 78%, transparent));
-  backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
-  -webkit-backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
-}
-
-.task-artifact-preview-portal .task-artifact-preview {
-  position: relative;
-  z-index: 1;
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
-  max-height: min(22rem, calc(100vh - 1.5rem));
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--glass-modal-border, color-mix(in srgb, var(--za-border) 88%, transparent));
-  border-radius: inherit;
-  background: transparent;
-  box-shadow: none;
-}
-
-.task-artifact-preview-portal .task-artifact-diff {
-  flex: 1 1 auto;
-  min-height: 0;
-  max-height: none;
-  overflow: auto;
-}
-
-.task-artifact-preview-portal .task-artifact-preview--image {
-  padding: 0.5rem;
-}
-
+/* Body-portaled diff previews keep Frost chrome. */
 .diff-file-preview-portal {
   position: fixed;
   z-index: 2147483000;
@@ -67,7 +8,7 @@
   isolation: auto;
   filter: none;
   pointer-events: auto;
-  border-radius: 0.75rem;
+  border-radius: var(--ui-radius-modal);
   box-shadow: var(--glass-modal-shadow, 0 24px 64px rgb(0 0 0 / 36%));
 }
 
@@ -95,9 +36,7 @@
   z-index: 0;
   pointer-events: none;
   border-radius: inherit;
-  background: var(--glass-modal-background, color-mix(in srgb, var(--za-surface-0, #1e232c) 78%, transparent));
-  backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
-  -webkit-backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
+  background: var(--paper-raised);
 }
 
 .diff-file-preview {
@@ -108,7 +47,7 @@
   box-sizing: border-box;
   max-height: min(22rem, calc(100vh - 1.5rem));
   overflow: hidden;
-  border: 1px solid var(--glass-modal-border, color-mix(in srgb, var(--za-border) 88%, transparent));
+  border: 1px solid var(--glass-modal-border, var(--chrome-hairline));
   border-radius: inherit;
   background: transparent;
 }
@@ -119,7 +58,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 8px 10px 6px;
-  border-bottom: 1px solid var(--za-line);
+  border-bottom: 1px solid var(--chrome-hairline);
 }
 
 .diff-file-preview-path {
@@ -129,7 +68,7 @@
   white-space: nowrap;
   font-family: var(--font-mono);
   font-size: var(--ui-font-caption);
-  color: var(--za-text);
+  color: var(--graphite-base);
 }
 
 .diff-file-preview .workbench-diff-pre {
@@ -141,8 +80,13 @@
 }
 
 .diff-file-preview-more {
+  cursor: pointer;
+  min-height: 28px;
+  background: var(--paper-sheet);
+  border: 0;
+  border-top: 1px solid var(--graphite-hairline);
   padding: 6px 10px 8px;
   font-size: var(--ui-font-caption);
-  color: var(--za-text-muted);
+  color: var(--graphite-fade);
 }
 

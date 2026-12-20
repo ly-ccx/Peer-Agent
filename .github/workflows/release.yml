@@ -10,9 +10,12 @@
 #               只产出安装包与更新清单（*-mac.yml / *.yml / *-linux.yml），不直接发布，
 #               产物经 upload-artifact 上传。
 #   build-cli → 构建 CLI 归档（peer + peer-credential-helper 同目录），
-#               当前矩阵：darwin-arm64（macos-14）+ linux-x64（ubuntu-latest）。
+#               当前矩阵：darwin-arm64（macos-15）+ linux-x64（ubuntu-latest）。
 #               关键失败阻断整个 Release。
-#   release   → 单个 job 下载 Desktop + CLI 产物，一次性创建/更新同一个 GitHub Release。
+#   build-android → 与 build 并行构建 Android APK。配置了正式 keystore secrets
+#               时 assembleRelease，否则 assembleDebug（可安装到 Android 9+）。
+#               产物 Peer-Mobile-<version>-android.apk。
+#   release   → 单个 job 下载 Desktop + CLI + Android 产物，一次性创建/更新同一个 GitHub Release。
 #
 # 为什么拆分：mac、win、linux 三个 matrix job 若各自 --publish 到同一 tag，会并发
 #   抢建 Release，导致同一 tag 出现多个 Release、产物被劈开（electron-builder
@@ -100,7 +103,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             platform: mac
             ebflags: --mac
           - os: windows-latest
@@ -125,6 +128,11 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+
+      # Both macOS outputs are arm64; fail before compiling a mismatched archive.
+      - name: Verify macOS build architecture
+        if: runner.os == 'macOS'
+        run: node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('macOS release runner must be darwin-arm64')"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -152,12 +160,15 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # Rust native binaries（host 架构）。electron-builder.yml extraResources
-      # 从 target/release/ 拷贝 peer-credential-helper。
+      # 从 target/release/ 拷贝 peer-credential-helper 与 peer-native。
       # 注意（阶段一）：Windows arm64 安装包将打包 x64 native binaries（在 win-arm64
       # 上以模拟方式运行）；arm64-native 交叉编译留待阶段二。
       # Linux Desktop 阶段一仅 x64；linux-arm64 Desktop 留待后续。
       - name: Build Rust native binaries
-        run: cargo build --locked --release --package peer-credential-helper
+        run: cargo build --locked --release --package peer-credential-helper --bin peer-credential-helper --package peer-cli --bin peer-native
+
+      - name: Build built-in marketplace catalog
+        run: pnpm marketplace:build
 
       - name: Build frontend
         run: pnpm --filter @peer-agent/desktop build
@@ -266,17 +277,140 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  # ── Android APK 一等发布。工具链与 mobile-android.yml 相同（cargo-ndk、API 28、
+  #    NDK 28.2.13676358、peer-mobile-bindgen）。正式 keystore 四个 secrets 都存在
+  #    时签 release；否则产出可直接安装的 debug APK。──
+  build-android:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Stamp version from tag
+        shell: bash
+        run: node scripts/stamp-version.mjs "${{ needs.meta.outputs.version }}"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android-api28
+          cache-on-failure: true
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Rust API 28 libraries and Kotlin bindings
+        env:
+          NDK_VERSION: '28.2.13676358'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          cargo install --locked --version 4.1.2 cargo-ndk
+          cargo build --locked -p peer-mobile-ffi --features bindgen
+          ffi=apps/mobile-android/ffi/src/main
+          mkdir -p "$ffi/kotlin" "$ffi/jniLibs"
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output-dir "$ffi/jniLibs" \
+            build --locked --release -p peer-mobile-ffi
+          target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
+            --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$ffi/kotlin"
+
+      - name: Assemble the Android APK
+        working-directory: apps/mobile-android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PEER_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./gradlew --stop >/dev/null 2>&1 || true
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            export PEER_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            export PEER_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export PEER_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export PEER_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+            variant=release
+          else
+            echo "Android release keystore secrets are unset; building the installable debug APK."
+            variant=debug
+          fi
+          ./gradlew :ffi:assembleRelease
+          mkdir -p app/libs
+          cp ffi/build/outputs/aar/ffi-release.aar app/libs/peer-mobile-ffi.aar
+          for abi in arm64-v8a x86_64; do
+            unzip -t app/libs/peer-mobile-ffi.aar "jni/$abi/libpeer_mobile_ffi.so"
+          done
+          if [[ "$variant" == release ]]; then
+            ./gradlew :app:assembleRelease
+            apk=app/build/outputs/apk/release/app-release.apk
+          else
+            ./gradlew :app:assembleDebug
+            apk=app/build/outputs/apk/debug/app-debug.apk
+          fi
+          test -s "$apk"
+          mkdir -p "$GITHUB_WORKSPACE/android-dist"
+          cp "$apk" "$GITHUB_WORKSPACE/android-dist/Peer-Mobile-${PEER_VERSION}-android.apk"
+
+      - name: Verify the Android APK
+        shell: bash
+        env:
+          PEER_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk="$GITHUB_WORKSPACE/android-dist/Peer-Mobile-${PEER_VERSION}-android.apk"
+          test -s "$apk"
+          for entry in \
+            "lib/arm64-v8a/libpeer_mobile_ffi.so" \
+            "lib/arm64-v8a/libjnidispatch.so" \
+            "lib/x86_64/libpeer_mobile_ffi.so" \
+            "lib/x86_64/libjnidispatch.so"
+          do
+            unzip -t "$apk" "$entry"
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-android
+          path: android-dist/Peer-Mobile-${{ needs.meta.outputs.version }}-android.apk
+          if-no-files-found: error
+          retention-days: 5
+
   # ── CLI 一等发布：peer + peer-credential-helper 同归档 ──
-  # 当前矩阵：macos-14 → peer-darwin-arm64.tar.gz
+  # 当前矩阵：macos-15 → peer-darwin-arm64.tar.gz
   #           ubuntu-latest → peer-linux-x64.tar.gz
   # 失败策略：needs 纳入 release，任一 CLI 目标失败阻断整个 tag 发布。
   build-cli:
-    needs: meta
+    needs: [meta, build]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
           - os: ubuntu-latest
             target: linux-x64
@@ -285,21 +419,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10.22.0
-
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: pnpm
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.17
+      - name: Verify macOS build architecture
+        if: runner.os == 'macOS'
+        run: node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('macOS CLI runner must be darwin-arm64')"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -323,43 +450,64 @@ jobs:
         shell: bash
         run: node scripts/stamp-version.mjs "${{ needs.meta.outputs.version }}"
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Workspace packages export dist/*; clean CI must build them before bun compile.
-      - name: Build workspace packages for CLI
-        run: |
-          set -euo pipefail
-          pnpm --filter @peer-agent/protocol build
-          pnpm --filter @peer-agent/runtime-core build
-          pnpm --filter @peer-agent/runtime-sdk build
-          pnpm --filter @peer-agent/runtime-node build
-          pnpm --filter @peer-agent/credential-helper build
-          pnpm --filter @peer-agent/conversation-store build
-
-      - name: Build CLI (peer + credential helper)
-        env:
-          PEER_CLI_VERSION: ${{ needs.meta.outputs.version }}
-        run: pnpm --filter @peer-agent/tui build
-
-      - name: Verify peer --version
+      - name: Build native Rust CLI (peer + credential helper)
         shell: bash
         run: |
           set -euo pipefail
-          OUT="$(./apps/tui/dist/peer --version)"
+          cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
+          mkdir -p cli-native-dist
+          cp target/release/peer-native cli-native-dist/peer
+          cp target/release/peer-credential-helper cli-native-dist/peer-credential-helper
+          chmod 755 cli-native-dist/peer cli-native-dist/peer-credential-helper
+
+      - name: Verify native peer --version (zero Node/Bun)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(PATH=/nonexistent ./cli-native-dist/peer --version)"
           echo "peer --version → $OUT"
           test "$OUT" = "peer ${{ needs.meta.outputs.version }}"
-          test -x ./apps/tui/dist/peer
-          test -x ./apps/tui/dist/peer-credential-helper
+          test -x ./cli-native-dist/peer
+          test -x ./cli-native-dist/peer-credential-helper
+
+      # Preserve the Desktop helper's Developer ID identity for shared keychain access.
+      # This is build-time assembly; the installed CLI remains self-contained.
+      - name: Download signed macOS desktop artifact
+        if: matrix.target == 'darwin-arm64'
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-mac
+          path: signed-desktop
+
+      - name: Prepare signed macOS CLI helper
+        if: matrix.target == 'darwin-arm64'
+        run: node scripts/prepare-macos-cli-helper.mjs "${{ needs.meta.outputs.version }}" signed-desktop cli-native-dist
 
       - name: Package CLI archive
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${{ needs.meta.outputs.version }}"
-          node scripts/package-cli-archive.mjs "${{ matrix.target }}"
+          node scripts/package-cli-archive.mjs --dist-dir cli-native-dist "${{ matrix.target }}"
           ls -la cli-dist
-          echo "Packaged CLI ${VERSION} → cli-dist/peer-${{ matrix.target }}.tar.gz"
+          echo "Packaged native Rust CLI ${VERSION} → cli-dist/peer-${{ matrix.target }}.tar.gz"
+
+      - name: Verify unpacked CLI archive without Node/Bun
+        shell: bash
+        run: |
+          set -euo pipefail
+          UNPACK="$(mktemp -d)"
+          tar -xzf "cli-dist/peer-${{ matrix.target }}.tar.gz" -C "$UNPACK"
+          BIN="$UNPACK/peer-${{ matrix.target }}/peer"
+          HELPER="$UNPACK/peer-${{ matrix.target }}/peer-credential-helper"
+          test -x "$BIN"
+          test -x "$HELPER"
+          VER="$(PATH=/nonexistent "$BIN" --version)"
+          test "$VER" = "peer ${{ needs.meta.outputs.version }}"
+          PATH=/nonexistent "$BIN" --help >/dev/null
+          PATH=/nonexistent "$BIN" completions zsh >/dev/null
+          PATH=/nonexistent "$BIN" update --help >/dev/null
+          rm -rf "$UNPACK"
 
       - name: Upload CLI artifacts
         uses: actions/upload-artifact@v7
@@ -371,7 +519,7 @@ jobs:
 
   # ── 单 job 集中发布：下载所有平台产物，一次性写入同一个 Release ──
   release:
-    needs: [meta, build, build-cli]
+    needs: [meta, build, build-cli, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (release notes source)
@@ -407,6 +555,11 @@ jobs:
           test "${#mac_dmgs[@]}" -ge 1
           test "${#mac_zips[@]}" -ge 1
           test -f release-assets/latest-mac.yml -o -f release-assets/beta-mac.yml
+          # Desktop Windows 一等产物：NSIS 安装包 + 更新清单
+          win_exes=(release-assets/Peer-Agent-Setup-*.exe)
+          test "${#win_exes[@]}" -ge 1
+          test -f release-assets/latest.yml -o -f release-assets/beta.yml
+          test -f "release-assets/Peer-Mobile-${{ needs.meta.outputs.version }}-android.apk"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -419,9 +572,8 @@ jobs:
           fail_on_unmatched_files: true
 
   # ── npm 发布：Open Runtime 库 + CLI 安装器 ──
-  # 1) protocol / runtime-core / runtime-sdk：开放 Runtime 产品面（随 VERSION stamp）
+  # 1) @peer-agent/protocol：开放协议包（随 VERSION stamp）
   # 2) @peer-agent/cli：CLI 薄安装器（postinstall 拉 GitHub Release 二进制）
-  # monorepo 源码 TUI 包是 @peer-agent/tui；对外安装器才是 @peer-agent/cli。
   # runtime-node 保持 private，永不 publish。
   # 无 NPM_TOKEN 时跳过 npm 发布（GitHub Release 仍会发布）。
   publish-npm:
@@ -449,10 +601,7 @@ jobs:
         run: node scripts/stamp-version.mjs ${{ needs.meta.outputs.version }}
 
       - name: Build open runtime libraries
-        run: |
-          pnpm --filter @peer-agent/protocol build
-          pnpm --filter @peer-agent/runtime-core build
-          pnpm --filter @peer-agent/runtime-sdk build
+        run: pnpm --filter @peer-agent/protocol build
 
       - name: Guard runtime package manifests
         run: node scripts/check-runtime-packages.mjs --contents
@@ -479,7 +628,7 @@ jobs:
           echo "Publishing open runtime packages @$VERSION with dist-tag $TAG"
           # Publish leaf → dependent order so dependencies resolve after publish.
           # Exact-version lookup makes release reruns idempotent: npm versions are immutable.
-          for pkg in protocol runtime-core runtime-sdk; do
+          for pkg in protocol; do
             SPEC="@peer-agent/$pkg@$VERSION"
             if npm view "$SPEC" version >/dev/null 2>&1; then
               echo "→ $SPEC already exists; skipping"

@@ -1,0 +1,52 @@
+/* Only the ghost text overlays the field. Keep the accept button in flow so it
+   cannot spill into the task strip above or the action row below the field. */
+.composer-input-field {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+.input-prediction-mirror {
+  position: absolute;
+  z-index: 1;
+  box-sizing: border-box;
+  overflow: hidden;
+  white-space: pre-wrap;
+  pointer-events: none;
+  user-select: none;
+  visibility: hidden;
+  color: var(--graphite-soft);
+}
+.input-prediction-prefix { visibility: hidden; }
+.input-prediction-accept {
+  align-self: flex-end;
+  box-sizing: border-box;
+  max-inline-size: 100%;
+  margin-block-start: var(--space-1);
+  display: inline-flex;
+  align-items: center;
+  text-align: start;
+  overflow-wrap: anywhere;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font-size: var(--ui-font-meta);
+  cursor: pointer;
+}
+.input-prediction-accept:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
+.input-prediction-accept kbd { font: inherit; }
+.input-prediction-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  user-select: none;
+}
+@media (forced-colors: active) {
+  .input-prediction-mirror { color: GrayText; }
+  .input-prediction-accept { color: ButtonText; background: ButtonFace; border-color: ButtonText; }
+}

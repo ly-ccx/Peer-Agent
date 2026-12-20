@@ -1,0 +1,404 @@
+use super::{ControlError, ControlTool, PeerControlMcpServer, tools::empty_arguments};
+use crate::gateway_bridge::loopback::{
+    HttpRequest, HttpResponse, Loopback, bearer, body, json, read_body,
+};
+use http::{Method, Response, StatusCode, header};
+use peer_protocol::{JsonLimits, decode_json_bounded};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const PROTOCOL_VERSION: &str = "2025-06-18";
+const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+/// Keep this sentence aligned with `DIRECT_LEAD_NOTE` in peer-project-agent.
+const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Use workspace_binding='in_place' for general, ops, cleanup, research, non-Git, multi-repo parent, or Global Bot tasks, and workspace_binding='git_worktree' for isolated parallel Git branch code edits. Delivery grants no write access. When dispatching via matter_dispatch, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
+
+pub struct ControlHttpMount {
+    server: Loopback,
+    control: PeerControlMcpServer,
+}
+
+impl ControlHttpMount {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.server.address
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://{}/mcp", self.local_addr())
+    }
+
+    /// Use only in the managed engine's authenticated MCP connection config.
+    pub fn bearer_token(&self) -> &str {
+        self.control.scope.bearer.expose()
+    }
+}
+
+impl Drop for ControlHttpMount {
+    fn drop(&mut self) {
+        self.control.scope.revoked.cancel();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Handshake {
+    #[default]
+    New,
+    Negotiated(&'static str),
+    Ready(&'static str),
+}
+
+impl Handshake {
+    fn version(self) -> Option<&'static str> {
+        match self {
+            Self::New => None,
+            Self::Negotiated(version) | Self::Ready(version) => Some(version),
+        }
+    }
+}
+
+fn decode_message(bytes: &[u8]) -> Option<Value> {
+    decode_json_bounded(
+        bytes,
+        JsonLimits {
+            bytes: MAX_REQUEST_BYTES,
+            depth: 24,
+            nodes: 8192,
+            string_bytes: MAX_REQUEST_BYTES,
+        },
+    )
+    .ok()
+    .map(|decoded| decoded.value)
+}
+
+fn valid_version_header(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    name: ControlTool,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default, rename = "_meta", deserialize_with = "present_meta")]
+    meta: Option<Value>,
+}
+
+fn present_meta<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+fn valid_meta(meta: &Value) -> bool {
+    meta.is_object()
+        && meta
+            .get("progressToken")
+            .is_none_or(|token| token.is_string() || token.is_i64() || token.is_u64())
+}
+
+impl PeerControlMcpServer {
+    pub async fn bind_http(&self) -> io::Result<ControlHttpMount> {
+        self.bind_http_scoped(&crate::CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn bind_http_scoped(
+        &self,
+        cancel: &crate::CancellationToken,
+    ) -> io::Result<ControlHttpMount> {
+        let session = Arc::new(Mutex::new(Handshake::New));
+        let control = self.clone();
+        let server = Loopback::bind_scoped(cancel, move |request| {
+            let (control, session) = (control.clone(), session.clone());
+            async move { control.http(request, &session).await }
+        })
+        .await?;
+        Ok(ControlHttpMount {
+            server,
+            control: self.clone(),
+        })
+    }
+
+    /// The launcher supplies a private pipe already bound to the managed
+    /// instance. This transport does not consume a token from the wire.
+    pub async fn serve_stdio<R, W>(&self, mut reader: R, mut writer: W) -> io::Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let session = Mutex::new(Handshake::New);
+        let mut message = Vec::new();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(());
+            }
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let count = newline.map_or(available.len(), |end| end + 1);
+            if count > MAX_REQUEST_BYTES - message.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overlong MCP message",
+                ));
+            }
+            message.extend_from_slice(&available[..count]);
+            reader.consume(count);
+            if newline.is_some() {
+                if let Some(response) = self.rpc(&session, decode_message(&message)).await {
+                    writer.write_all(response.to_string().as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await?;
+                }
+                message.clear();
+            }
+        }
+    }
+
+    async fn http(&self, request: HttpRequest, session: &Mutex<Handshake>) -> HttpResponse {
+        let status = |code| {
+            Response::builder()
+                .status(code)
+                .body(body(""))
+                .expect("fixed status")
+        };
+        if request.uri().path() != "/mcp" || request.uri().query().is_some() {
+            return status(StatusCode::NOT_FOUND);
+        }
+        if !bearer(request.headers()).is_some_and(|token| self.scope.bearer.matches(token)) {
+            self.audit(None, "UNAUTHORIZED");
+            return status(StatusCode::UNAUTHORIZED);
+        }
+        if request.method() != Method::POST {
+            let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            return response;
+        }
+        let (parts, incoming) = request.into_parts();
+        let bytes = match read_body(incoming, MAX_REQUEST_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(code) => return status(code),
+        };
+        let message = decode_message(&bytes);
+        let initializing = message
+            .as_ref()
+            .is_some_and(|frame| frame["jsonrpc"] == "2.0" && frame["method"] == "initialize");
+        let negotiated = session.lock().expect("MCP handshake").version();
+        if !self.scope.is_revoked()
+            && parts.headers.get(PROTOCOL_HEADER).is_some_and(|value| {
+                let version = value.to_str().ok();
+                if initializing {
+                    !version.is_some_and(valid_version_header)
+                } else {
+                    !matches!(version, Some(PROTOCOL_VERSION | COMPAT_PROTOCOL_VERSION))
+                        || negotiated.is_some_and(|agreed| version != Some(agreed))
+                }
+            })
+        {
+            return status(StatusCode::BAD_REQUEST);
+        }
+        match self.rpc(session, message).await {
+            Some(value) => json(StatusCode::OK, value),
+            None => status(StatusCode::ACCEPTED),
+        }
+    }
+
+    async fn rpc(&self, session: &Mutex<Handshake>, message: Option<Value>) -> Option<Value> {
+        let error = |id, code, message| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        let Some(message) = message else {
+            return Some(error(Value::Null, -32700, "PARSE_ERROR"));
+        };
+        let id = &message["id"];
+        let notification = message.get("id").is_none();
+        let Some(method) = message["method"].as_str().filter(|_| {
+            message["jsonrpc"] == "2.0"
+                && (notification || id.is_string() || id.is_i64() || id.is_u64())
+        }) else {
+            return Some(error(Value::Null, -32600, "INVALID_REQUEST"));
+        };
+        let fail = |kind: ControlError| error(id.clone(), -32001, kind.code());
+        if self.scope.is_revoked() {
+            self.audit(None, ControlError::ScopeRevoked.code());
+            return (!notification).then(|| fail(ControlError::ScopeRevoked));
+        }
+        if notification {
+            if method == "notifications/initialized" {
+                let mut state = session.lock().expect("MCP handshake");
+                if let Handshake::Negotiated(version) = *state {
+                    *state = Handshake::Ready(version);
+                }
+            }
+            return None;
+        }
+        let handshake = *session.lock().expect("MCP handshake");
+        let params = &message["params"];
+        let result = match method {
+            "initialize" => {
+                let protocol = match params["protocolVersion"].as_str() {
+                    Some(COMPAT_PROTOCOL_VERSION) => COMPAT_PROTOCOL_VERSION,
+                    Some(version) if !version.is_empty() => PROTOCOL_VERSION,
+                    _ => return Some(error(id.clone(), -32602, "INVALID_PARAMS")),
+                };
+                let mut state = session.lock().expect("MCP handshake");
+                *state = match *state {
+                    Handshake::Ready(_) => Handshake::Ready(protocol),
+                    _ => Handshake::Negotiated(protocol),
+                };
+                let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
+                if matches!(self.scope.spec().role, crate::harness::HarnessRole::Direct)
+                    && self.scope.spec().matter_id.is_none()
+                {
+                    result["instructions"] = json!(DIRECT_LEAD_INSTRUCTIONS);
+                }
+                result
+            }
+            "ping" => json!({}),
+            "tools/list" | "tools/call" if !matches!(handshake, Handshake::Ready(_)) => {
+                return Some(error(id.clone(), -32002, "INITIALIZATION_REQUIRED"));
+            }
+            "tools/list" => self.list(),
+            "tools/call" => {
+                let Call {
+                    name,
+                    arguments,
+                    meta,
+                } = match serde_json::from_value::<Call>(params.clone()) {
+                    Ok(call) => call,
+                    Err(_) => {
+                        self.audit(None, "INVALID_ENVELOPE");
+                        return Some(fail(ControlError::InvalidArguments));
+                    }
+                };
+                if meta.is_some_and(|value| !valid_meta(&value)) {
+                    self.audit(Some(name), "INVALID_META");
+                    return Some(fail(ControlError::InvalidArguments));
+                }
+                let arguments = match arguments {
+                    Value::Null => empty_arguments(),
+                    Value::Object(_) => arguments,
+                    _ => {
+                        self.audit(Some(name), ControlError::InvalidArguments.code());
+                        return Some(fail(ControlError::InvalidArguments));
+                    }
+                };
+                match self.execute(name, arguments).await {
+                    Ok(result) => {
+                        self.audit(Some(name), "RETURNED");
+                        result
+                    }
+                    Err(kind) => {
+                        self.audit(Some(name), kind.code());
+                        return Some(fail(kind));
+                    }
+                }
+            }
+            _ => return Some(error(id.clone(), -32601, "METHOD_NOT_FOUND")),
+        };
+        if self.scope.is_revoked() {
+            self.audit(None, ControlError::ScopeRevoked.code());
+            return Some(fail(ControlError::ScopeRevoked));
+        }
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        ControlAuditEvent, ControlCall, ControlError, ControlResult, McpScopeSpec, PeerControlHost,
+        PeerControlMcpServer,
+    };
+    use super::*;
+    use crate::manifest::ManifestCatalog;
+    use peer_protocol::runtime_manifest::RuntimePermissionLevel;
+    use std::sync::Arc;
+
+    struct SilentHost;
+
+    #[async_trait::async_trait]
+    impl PeerControlHost for SilentHost {
+        async fn dispatch(
+            &self,
+            _scope: &McpScopeSpec,
+            _call: ControlCall,
+            _cancel: &crate::CancellationToken,
+        ) -> Result<ControlResult, ControlError> {
+            Err(ControlError::ToolNotAllowed)
+        }
+
+        fn audit(&self, _event: ControlAuditEvent<'_>) {}
+    }
+
+    fn spec(
+        role: crate::harness::HarnessRole,
+        matter_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> McpScopeSpec {
+        McpScopeSpec {
+            bot_id: "bot".into(),
+            workspace_id: "workspace".into(),
+            run_id: "run".into(),
+            attempt_id: "try".into(),
+            instance_id: "engine".into(),
+            role,
+            matter_id: matter_id.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools: Default::default(),
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: None,
+        }
+    }
+
+    async fn initialize(
+        role: crate::harness::HarnessRole,
+        matter_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Value {
+        let server = PeerControlMcpServer::mount(
+            ManifestCatalog::get("codex").expect("codex manifest"),
+            spec(role, matter_id, session_id),
+            Arc::new(SilentHost),
+        )
+        .expect("control mount");
+        let session = Mutex::new(Handshake::New);
+        let bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION}
+        }))
+        .unwrap();
+        server
+            .rpc(&session, decode_message(&bytes))
+            .await
+            .expect("initialize reply")
+    }
+
+    #[tokio::test]
+    async fn lead_instructions_reach_only_an_unbound_direct_chat() {
+        use crate::harness::HarnessRole;
+        let direct = initialize(HarnessRole::Direct, None, Some("conv-1")).await;
+        assert_eq!(direct["result"]["instructions"], DIRECT_LEAD_INSTRUCTIONS);
+        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_dispatch"));
+        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_list"));
+        let worker = initialize(HarnessRole::Worker, None, Some("sess-1")).await;
+        assert!(worker["result"].get("instructions").is_none(), "{worker}");
+        let matter = initialize(HarnessRole::Direct, Some("m-1"), Some("m-1")).await;
+        assert!(matter["result"].get("instructions").is_none(), "{matter}");
+    }
+}

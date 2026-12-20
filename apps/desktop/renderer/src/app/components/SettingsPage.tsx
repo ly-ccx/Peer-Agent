@@ -1,162 +1,123 @@
+import './settings-controls.css';
+import '../../styles/settings-page.css';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
-import { useState } from 'react';
-import { AppearancePanel } from '../../appearance/AppearancePanel';
-import { ArchivedConversationsPanel } from './ArchivedConversationsPanel';
-import { GeneralPanel } from './GeneralPanel';
-import { GitPanel } from './GitPanel';
-import { LlmSettingsPanel } from './LlmSettingsPanel';
-import { SystemInstructionsPanel } from './SystemInstructionsPanel';
-import { ShortcutsPanel } from './ShortcutsPanel';
-import { UpdatesPanel } from './UpdatesPanel';
-import { RemoteAccessPanel } from './RemoteAccessPanel';
-import { UsageStatsPanel } from '../../settings/UsageStatsPanel';
+import { useRef, useState } from 'react';
+import { resolveSettingsSection, settingsNavigation, type SettingsSection } from './settings/settingsNavigation';
+export type { SettingsSection } from './settings/settingsNavigation';
+import { UnsavedChangesProvider, useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
+import { Overlay } from './Overlay';
+import { deferPanel } from './deferPanel';
+import { PeerIcon } from '../../ui/icons';
+const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
+const GeneralPanel = deferPanel(() => import('./GeneralPanel').then(module => ({ default: module.GeneralPanel })));
+const LlmSettingsPanel = deferPanel(() => import('./LlmSettingsPanel').then(module => ({ default: module.LlmSettingsPanel })));
+const SystemInstructionsPanel = deferPanel(() => import('./SystemInstructionsPanel').then(module => ({ default: module.SystemInstructionsPanel })));
+const ShortcutsPanel = deferPanel(() => import('./ShortcutsPanel').then(module => ({ default: module.ShortcutsPanel })));
+const UpdatesPanel = deferPanel(() => import('./UpdatesPanel').then(module => ({ default: module.UpdatesPanel })));
+const SecuritySettings = deferPanel(() => import('./settings/SecuritySettings').then(module => ({ default: module.SecuritySettings })));
+const MobileRemoteAccess = deferPanel(() => import('./settings/MobileRemoteAccess').then(module => ({ default: module.MobileRemoteAccess })));
+const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel').then(module => ({ default: module.UsageStatsPanel })));
+const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 
-export type SettingsSection = 'general' | 'providers' | 'model' | 'instructions' | 'git' | 'shortcuts' | 'appearance' | 'updates' | 'archived' | 'usage' | 'remote';
-// 注：model 仅为 deep-link 兼容别名，导航只展示「服务商」。
-// 注：skills/插件已提升为主侧栏一级页面，不再作为设置分区。
-type SettingsGroup = { readonly label: string; readonly items: ReadonlyArray<{ key: SettingsSection; label: string }>; readonly lowPriority?: boolean };
+const WorkspaceVault = deferPanel(() => import('../../project-agent/workspace/WorkspaceVault').then(module => ({ default: module.WorkspaceVault })));
 
-// Appshots is intentionally hidden from Settings for now (not part of public beta surface).
-const SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
-  'general',
-  'providers',
-  'model', // legacy alias → providers
-  'instructions',
-  'git',
-  'shortcuts',
-  'appearance',
-  'updates',
-  'archived',
-  'usage',
-  'remote',
-]);
+const RuntimeEngines = deferPanel(() => import('../../settings/RuntimeEngines').then(module => ({ default: module.RuntimeEngines })));
 
-function resolveSettingsSection(value: string | null | undefined): SettingsSection {
-  // Legacy deep-links like ?section=appshots fall back to general.
-  // 旧 model 分区统一映射到服务商（以服务商为聚合源头，不设独立模型页）。
-  // 旧 skills 分区已外置为一级页，deep-link 回落到 general。
-  if (value === 'model' || value === 'models') return 'providers';
-  if (value === 'skills') return 'general';
-  if (value && SETTINGS_SECTIONS.has(value as SettingsSection)) {
-    return value as SettingsSection;
-  }
-  return 'general';
-}
-
-/**
- * SettingsPage 是设置入口的单一表达层:
- *   - 左侧:设置分区列表(通用 / 服务商 / 个性化设置 / 外观)
- *   - 右侧:当前选中分区的具体配置内容
- *
- * 它本身不承载任何能力执行,只负责在已有的配置面板
- * (GeneralPanel / LlmSettingsPanel / SystemInstructionsPanel / AppearancePanel)之间
- * 做分区切换与布局。各面板的数据读写仍走各自既有的 clientApi 契约。
- *
- * 系统指令属于 System Context 输入,与模型 Provider 连接配置职责不同,
- * 因此独立成分区,不再内嵌于服务商面板。
- */
-export function SettingsPage({
+function SettingsPageContent({
   availableLocales,
   i18n,
   initialSection = 'general',
+  ruleId,
+  modelCount,
   onBack,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
   onGitBranchPrefixChanged,
-  workspacePath,
-  onArchivedConversationsChanged,
 }: {
   readonly availableLocales: readonly LocaleCode[];
   readonly i18n: I18nRuntime;
   /** 打开设置页时落到的分区；首启连接服务应传 `providers`。 */
   readonly initialSection?: SettingsSection | null;
+  readonly ruleId?: string;
+  readonly modelCount: number;
   readonly onBack: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
   readonly onSystemInstructionsChanged?: (value: string) => void;
   readonly onGitBranchPrefixChanged?: (value: string) => void;
-  readonly workspacePath: string | null;
-  readonly onArchivedConversationsChanged?: () => Promise<void> | void;
 }) {
-  const [section, setSection] = useState<SettingsSection>(() => resolveSettingsSection(initialSection));
+  const navigate = useGuardedNavigation();
+  const [section, setSection] = useState(() => resolveSettingsSection(initialSection));
+  const [locateGit, setLocateGit] = useState(initialSection === 'git');
   const [query, setQuery] = useState('');
-  const isZh = i18n.locale === 'zh-CN';
-  const groups: readonly SettingsGroup[] = [
-    {
-      label: isZh ? '个人' : 'Personal',
-      items: [
-        { key: 'general', label: i18n.t('settings.general') },
-        { key: 'appearance', label: i18n.t('appearance.title') },
-        { key: 'instructions', label: isZh ? '个性化' : 'Personalization' },
-        { key: 'shortcuts', label: isZh ? '快捷键' : 'Keyboard shortcuts' },
-      ],
-    },
-    {
-      label: 'AI',
-      items: [
-        { key: 'providers', label: isZh ? '服务商' : 'Providers' },
-        { key: 'usage', label: i18n.t('settings.usage') },
-      ],
-    },
-    { label: isZh ? '开发' : 'Development', items: [{ key: 'git', label: i18n.t('settings.git') }] },
-    {
-      label: isZh ? '连接' : 'Connectivity',
-      items: [{ key: 'remote', label: isZh ? '远程访问' : 'Remote access' }],
-    },
-    { label: isZh ? '应用' : 'Application', items: [{ key: 'updates', label: isZh ? '更新与关于' : 'Updates & about' }] },
-    {
-      label: isZh ? '归档' : 'Archived',
-      items: [{ key: 'archived', label: isZh ? '已归档会话' : 'Archived chats' }],
-      lowPriority: true,
-    },
-  ];
-  // 搜索仅过滤左侧分区导航项（按 label 子串匹配），不做跨面板深搜。
-  const normalizedQuery = query.trim().toLowerCase();
-  const visibleGroups = groups
-    .map((group) => ({ ...group, items: group.items.filter((item) => !normalizedQuery || item.label.toLowerCase().includes(normalizedQuery)) }))
-    .filter((group) => group.items.length > 0);
+  const [scrolled, setScrolled] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const visibleGroups = settingsNavigation(i18n, query);
+  const navList = useRef<HTMLElement>(null);
+
+  function selectSection(target: typeof section, moveFocus = false) {
+    if (target === section) return;
+    navigate(() => {
+      if (moveFocus) {
+        setQuery('');
+        const button = navList.current?.querySelector<HTMLButtonElement>(`[data-settings-section="${target}"]`);
+        const scrollport = navList.current?.getBoundingClientRect();
+        const bounds = button?.getBoundingClientRect();
+        const visible = bounds && scrollport && bounds.top >= scrollport.top && bounds.bottom <= scrollport.bottom;
+        (visible ? button : searchInput.current)?.focus({ preventScroll: true });
+      }
+      setLocateGit(false);
+      setSection(target);
+    });
+  }
 
   return (
     <div className="settings-page">
       <aside className="settings-nav" aria-label={i18n.t('app.settings')}>
-        <header className="settings-nav-header">
-          <button type="button" onClick={onBack} aria-label={i18n.t('app.settings')}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M19 12H5" />
-              <path d="m12 19-7-7 7-7" />
-            </svg>
-            <strong>{i18n.t('app.settings')}</strong>
-          </button>
-        </header>
-        <div className="settings-nav-search">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m21 21-4.3-4.3" />
-          </svg>
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={i18n.t('settings.search')}
-            aria-label={i18n.t('settings.search')}
-          />
+        <div className="settings-nav-safe-area" aria-hidden="true" />
+        <div className="settings-nav-fixed" data-scrolled={scrolled}>
+          <header className="settings-nav-header">
+            <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')} data-overlay-autofocus>
+              <PeerIcon name="back" size={18} />
+              <strong>{i18n.t('app.settings')}</strong>
+            </button>
+          </header>
+          <div className="settings-nav-search">
+            <PeerIcon name="search" size={15} />
+            <input
+              type="search"
+              ref={searchInput}
+              autoComplete="off"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={i18n.t('settings.search')}
+              aria-label={i18n.t('settings.search')}
+            />
+            {query && <button type="button" className="settings-nav-search-clear"
+              aria-label={i18n.t('settings.clearSearch')}
+              onClick={() => { setQuery(''); searchInput.current?.focus({ preventScroll: true }); }}>
+              <PeerIcon name="close" size={12} />
+            </button>}
+          </div>
         </div>
-        <nav className="settings-nav-list">
+        <nav ref={navList} className="settings-nav-list" aria-label={i18n.t('settings.nav')}
+          onScroll={event => setScrolled(event.currentTarget.scrollTop > 4)}>
           {visibleGroups.length === 0 ? (
             <p className="settings-nav-empty">{i18n.t('settings.searchEmpty')}</p>
           ) : (
             visibleGroups.map((group) => (
-              <section className={`settings-nav-group ${group.lowPriority ? 'settings-nav-group-low-priority' : ''}`} key={group.label} aria-label={group.label}>
+              <section className="settings-nav-group" key={group.label} aria-label={group.label}>
                 <h2>{group.label}</h2>
                 {group.items.map((item) => (
                   <button
-                    key={item.key}
+                    key={item.id}
                     type="button"
-                    className={`settings-nav-item ${section === item.key ? 'active' : ''}`}
-                    aria-current={section === item.key ? 'page' : undefined}
-                    onClick={() => setSection(item.key)}
+                    className={`settings-nav-item ${section === item.id ? 'active' : ''}`}
+                    aria-current={section === item.id ? 'page' : undefined}
+                    data-settings-section={item.id}
+                    onClick={() => selectSection(item.id)}
                   >
                     {item.label}
                   </button>
@@ -167,8 +128,7 @@ export function SettingsPage({
         </nav>
       </aside>
 
-      {/* key={section} 让每次切换分区时内容重新挂载,触发 .settings-content > *
-          的 za-content-reveal 入场动画(动效约定见 settings-page.css)。 */}
+      {/* Draft ownership is explicit; remounting a section is not a save or discard. */}
       <section className="settings-content" aria-live="polite" key={section}>
         {section === 'general' ? (
           <GeneralPanel
@@ -176,38 +136,63 @@ export function SettingsPage({
             i18n={i18n}
             onLocaleChanged={onLocaleChanged}
             onReplyLanguageChanged={onReplyLanguageChanged}
+            onGitBranchPrefixChanged={onGitBranchPrefixChanged}
+            locateGit={locateGit}
           />
-        ) : section === 'providers' || section === 'model' ? (
-          <LlmSettingsPanel i18n={i18n} />
+        ) : section === 'providers' ? (
+          <div className="settings-provider-page settings-flat-page">
+            <LlmSettingsPanel i18n={i18n} />
+          </div>
         ) : section === 'instructions' ? (
           <SystemInstructionsPanel
             i18n={i18n}
             onSystemInstructionsChanged={onSystemInstructionsChanged}
           />
-        ) : section === 'git' ? (
-          <GitPanel
-            i18n={i18n}
-            workspacePath={workspacePath}
-            onGitBranchPrefixChanged={onGitBranchPrefixChanged}
-          />
+        ) : section === 'runtimes' ? (
+          <RuntimeEngines i18n={i18n} modelCount={modelCount} onOpenProviders={() => selectSection('providers', true)} />
         ) : section === 'shortcuts' ? (
-          <ShortcutsPanel />
+          <ShortcutsPanel i18n={i18n} />
         ) : section === 'updates' ? (
           <UpdatesPanel i18n={i18n} />
-        ) : section === 'archived' ? (
-          <ArchivedConversationsPanel
-            i18n={i18n}
-            workspacePath={workspacePath}
-            onConversationsChanged={onArchivedConversationsChanged}
-          />
+        ) : section === 'routing' ? (
+          <ModelRoutingPanel i18n={i18n} />
         ) : section === 'usage' ? (
           <UsageStatsPanel i18n={i18n} />
+        ) : section === 'rules' ? (
+          <SecuritySettings i18n={i18n}>
+            <WorkspaceVault onOpenPersonalization={() => selectSection('instructions', true)} i18n={i18n} ruleId={ruleId} />
+          </SecuritySettings>
         ) : section === 'remote' ? (
-          <RemoteAccessPanel />
+          <MobileRemoteAccess i18n={i18n} />
         ) : (
           <AppearancePanel i18n={i18n} />
         )}
       </section>
     </div>
   );
+}
+
+type SettingsPageProps = Parameters<typeof SettingsPageContent>[0];
+
+function SettingsDialog(props: SettingsPageProps) {
+  const navigate = useGuardedNavigation();
+  return (
+    <Overlay
+      ariaLabel={props.i18n.t('app.settings')}
+      panelClassName="app-settings-page"
+      backdropClassName="settings-backdrop"
+      closeOnBackdrop={false}
+      onClose={props.onBack}
+      onEscape={requestClose => {
+        navigate(requestClose);
+        return true;
+      }}
+    >
+      {({ requestClose }) => <SettingsPageContent {...props} onBack={requestClose} />}
+    </Overlay>
+  );
+}
+
+export function SettingsPage(props: SettingsPageProps) {
+  return <UnsavedChangesProvider i18n={props.i18n}><SettingsDialog {...props} /></UnsavedChangesProvider>;
 }

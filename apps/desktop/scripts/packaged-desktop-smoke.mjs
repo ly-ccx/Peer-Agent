@@ -8,6 +8,7 @@
  *   PEER_AGENT_PACKAGED_BIN=/path/to/peer-agent node scripts/packaged-desktop-smoke.mjs
  */
 import { spawn } from 'node:child_process';
+import { electronTestEnvironment } from './electron-test-launch.mjs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -44,12 +45,12 @@ const child = spawn(binary, [
   '--disable-gpu',
   '--in-process-gpu',
 ], {
-  env: {
+  env: electronTestEnvironment({
     ...process.env,
     DISPLAY: process.env.DISPLAY || ':1',
     ELECTRON_DISABLE_SANDBOX: '1',
     PEER_AGENT_HOME: home,
-  },
+  }),
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 

@@ -121,7 +121,7 @@ export function createBrowserFdaDragApplicationService(options = {}) {
       ports.startDrag({ sender, filePath, dragIcon });
       return { ok: true, filePath };
     } catch (error) {
-      ports.warn('[session-import] start-app-drag failed:', errorMessage(error, 'start_drag_failed'));
+      ports.warn('[fda-drag] start-app-drag failed:', errorMessage(error, 'start_drag_failed'));
       return { ok: false, error: errorMessage(error, 'start_drag_failed') };
     }
   }

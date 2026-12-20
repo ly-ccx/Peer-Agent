@@ -202,6 +202,24 @@ export function createDesktopCompositionRoot({
 
 const boundRoots = new WeakSet();
 
+/** Keep renderer IPC alive until a normal main-window close has passed beforeunload. */
+export function closeMainWindowForQuit(window) {
+  if (!window || window.isDestroyed()) return Promise.resolve(true);
+  const contents = window.webContents;
+  return new Promise(resolve => {
+    const finish = allowed => {
+      window.removeListener('closed', closed);
+      contents.removeListener('will-prevent-unload', blocked);
+      resolve(allowed);
+    };
+    const closed = () => finish(true);
+    const blocked = () => finish(false);
+    window.once('closed', closed);
+    contents.once('will-prevent-unload', blocked);
+    window.close();
+  });
+}
+
 /**
  * Binds one composition root to one Electron app lifecycle. Async cleanup is
  * awaited by preventing the first before-quit event and reissuing app.quit()
@@ -212,6 +230,7 @@ export function bindDesktopAppLifecycle({
   root,
   platform = process.platform,
   onActivate = () => {},
+  prepareQuit = null,
   onFatalStartupError = null,
   logger = console,
 } = {}) {
@@ -224,6 +243,7 @@ export function bindDesktopAppLifecycle({
   assertFunction(root.start, 'root.start');
   assertFunction(root.dispose, 'root.dispose');
   assertFunction(onActivate, 'onActivate');
+  if (prepareQuit != null) assertFunction(prepareQuit, 'prepareQuit');
   if (onFatalStartupError != null) {
     assertFunction(onFatalStartupError, 'onFatalStartupError');
   }
@@ -233,11 +253,12 @@ export function bindDesktopAppLifecycle({
   let started = false;
   let allowQuit = false;
   let shutdownPromise = null;
+  let preparingQuit = false;
   let resumeQuit = () => app.quit();
   let unbound = false;
 
   const onAppActivate = () => {
-    if (started && !shutdownPromise) onActivate();
+    if (started && !shutdownPromise && !preparingQuit) onActivate();
   };
   const onWindowAllClosed = () => {
     if (platform !== 'darwin') app.quit();
@@ -273,7 +294,14 @@ export function bindDesktopAppLifecycle({
   function onBeforeQuit(event) {
     if (allowQuit) return;
     event?.preventDefault?.();
-    void shutdown();
+    if (shutdownPromise || preparingQuit) return;
+    if (!prepareQuit) { void shutdown(); return; }
+    preparingQuit = true;
+    void Promise.resolve().then(prepareQuit).then(allowed => {
+      if (allowed) void shutdown();
+    }).catch(error => {
+      logger?.error?.('[desktop-composition] quit checkpoint failed:', error);
+    }).finally(() => { preparingQuit = false; });
   }
 
   app.on('activate', onAppActivate);

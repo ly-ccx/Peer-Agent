@@ -35,6 +35,14 @@ fn run() -> Response {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!(concat!(
+            "peer-helper-version:",
+            env!("CARGO_PKG_VERSION"),
+            "!"
+        ));
+        return;
+    }
     let response = run();
     let ok = response.ok;
     let encoded = serde_json::to_vec(&response).unwrap_or_else(|_| {

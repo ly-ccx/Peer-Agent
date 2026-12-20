@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+app/libs/*.aar
+ffi/src/main/kotlin/
+ffi/src/main/jniLibs/

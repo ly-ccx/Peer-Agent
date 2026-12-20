@@ -1,0 +1,93 @@
+.channel-spend {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--chrome-hairline);
+}
+
+.channel-spend h4,
+.channel-spend p {
+  margin: 0;
+}
+
+.channel-spend .account-usage-section-heading {
+  margin: 0;
+}
+
+.channel-spend-amounts,
+.channel-spend-editor {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--control-composer);
+  overflow-wrap: anywhere;
+}
+
+.channel-spend-amounts strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-spend-amounts p,
+.channel-spend-editor p,
+.channel-spend-notice {
+  color: var(--graphite-soft);
+}
+
+.channel-spend-track {
+  border-radius: 0;
+}
+
+.channel-spend-amounts[data-alert="warning"] .channel-spend-track > span {
+  background: var(--state-warn);
+}
+
+.channel-spend-amounts:is([data-alert="critical"], [data-alert="exceeded"]) .channel-spend-track > span {
+  background: var(--state-danger);
+}
+
+.channel-spend-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.channel-spend-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  gap: var(--space-2);
+}
+
+.channel-spend-fields label {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.channel-spend-fields input {
+  min-width: 0;
+  width: 100%;
+}
+
+.channel-spend-notice:empty {
+  display: none;
+}
+
+.llm-group-budget {
+  align-self: flex-start;
+  padding-inline: var(--space-2);
+  border-radius: var(--ui-radius-control-compact);
+  color: var(--graphite-soft);
+  background: var(--control-fill);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+}
+
+.llm-group-budget[data-alert="warning"] {
+  color: var(--state-warn);
+}
+
+.llm-group-budget:is([data-alert="critical"], [data-alert="exceeded"]) {
+  color: var(--state-danger);
+}

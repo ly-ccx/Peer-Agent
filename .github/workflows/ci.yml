@@ -1,0 +1,354 @@
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      nightly_properties:
+        description: Run daily-seeded Rust and desktop properties on the checked-out development SHA
+        type: boolean
+        default: false
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      nightly_properties:
+        description: Run daily-seeded properties on the selected ref
+        type: boolean
+        default: false
+      mode:
+        description: Validation level
+        type: choice
+        options: [l2, l1]
+        default: l2
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
+  pull_request:
+    branches:
+      - main
+      - 'PeerAgent/dev/**'
+  push:
+    branches:
+      - PeerAgent/dev/0.1.0
+      - codex/native-rust-cli
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      l2_full: ${{ steps.paths.outputs.l2_full }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      rust: ${{ steps.paths.outputs.rust }}
+      desktop: ${{ steps.paths.outputs.desktop }}
+      ts: ${{ steps.paths.outputs.ts }}
+      sha: ${{ steps.paths.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'schedule' && 'PeerAgent/dev/0.1.0' || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 25
+          package-manager-cache: false
+      - id: paths
+        run: node scripts/ci-changes.mjs | tee -a "$GITHUB_OUTPUT"
+        shell: bash
+
+  docs-check:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 25
+          package-manager-cache: false
+      - run: pnpm check:changelog
+      - run: node scripts/ci-changes.mjs --check-docs
+      - name: Check native CI coverage and required jobs
+        run: node --test scripts/ci-native-coverage.test.mjs
+      - name: Test routing, smoke coverage, and Linux bootstrap
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+        run: node --test scripts/ci-changes.test.mjs scripts/ci-install-linux-deps.test.mjs apps/desktop/scripts/bot-shell-electron-smoke-shards.test.mjs
+
+  macos:
+    needs: [changes, docs-check]
+    if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      os: macos-15
+      sha: ${{ needs.changes.outputs.sha }}
+      ts: ${{ needs.changes.outputs.ts == 'true' || needs.changes.outputs.desktop == 'true' }}
+      rust: ${{ needs.changes.outputs.rust == 'true' }}
+      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
+      l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
+
+  ubuntu:
+    needs: [changes, docs-check]
+    if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      os: ubuntu-latest
+      nightly_properties: ${{ inputs.nightly_properties == true }}
+      sha: ${{ needs.changes.outputs.sha }}
+      ts: ${{ needs.changes.outputs.ts == 'true' || needs.changes.outputs.desktop == 'true' }}
+      rust: ${{ needs.changes.outputs.rust == 'true' }}
+      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
+      l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
+
+  ci-macos-14:
+    name: ci-macos-14
+    if: always()
+    needs: [changes, docs-check, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required macOS jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+
+  ci-ubuntu-latest:
+    name: ci-ubuntu-latest
+    if: always()
+    needs: [changes, docs-check, ubuntu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required Ubuntu jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+
+  windows-rust-tests:
+    needs: changes
+    if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 85
+    env:
+      CARGO_BUILD_JOBS: '4'
+      # Match Unix CI's debug-info settings to avoid MSVC PDB generation.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-rust-tests
+          cache-on-failure: false
+
+      - name: Check native crate boundaries
+        run: node scripts/native-cli/check-boundaries.mjs
+
+      - name: Check workspace compilation on Windows MSVC
+        id: windows-workspace
+        run: cargo check --locked --workspace
+
+      - name: Measure Windows Published memory and verify archive replacement
+        shell: pwsh
+        run: |
+          $benchmark = 'memory::eval_harness::published_500_topics_cold_rebuild_and_hot_lookup'
+          cargo test --locked -p peer-project-agent --lib $benchmark -- --exact --nocapture --test-threads=1
+          $performance = $LASTEXITCODE
+          cargo test --locked -p peer-store --lib memory_migration_io::tests -- --nocapture --test-threads=1
+          $archive = $LASTEXITCODE
+          cargo test --locked -p peer-store --lib history::browser_source_tests::verified_source_changes_and_full_read_fallback -- --exact --test-threads=1
+          $history = $LASTEXITCODE
+          cargo test --locked -p peer-project-agent --lib memory::eval_harness -- --skip $benchmark --nocapture --test-threads=1
+          if ($performance -ne 0 -or $archive -ne 0 -or $history -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Verify Windows JavaScript and Rust model lock recovery
+        shell: pwsh
+        run: |
+          cargo build --locked -p peer-store --features test-fixtures --example model-config-conformance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/native-cli/model-config-store.mjs --locks-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-store --lib lock::tests -- --nocapture
+
+      - name: Run Rust L0 properties on MSVC
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: '4'
+          PROPTEST_RNG_SEED: '5147'
+          PROPTEST_CASES: '64'
+        run: |
+          python .github/workflows/run-properties.py fixed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: msvc-proptest-regressions
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+          if-no-files-found: ignore
+
+      - name: Check native shell command contracts
+        run: cargo test --locked -p peer-cli --test completions
+
+      - name: Build credential helper test fixture for Windows unit tests
+        run: cargo build --locked -p peer-credential-helper --features test-fixtures --example vault-fixture
+
+      - name: Run Windows Rust unit tests
+        # The full evaluation harness has already run serially above. In particular,
+        # shared runner load from the other tests distorts the Published latency gate.
+        run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib -- --skip memory::eval_harness --test-threads=2
+
+      - name: Test mobile, relay, Computer Use, and sandbox crates on Windows MSVC
+        if: ${{ !cancelled() && steps.windows-workspace.conclusion == 'success' }}
+        env:
+          NO_PROXY: '*'
+        run: cargo test --locked --no-fail-fast -p peer-client-core -p peer-computer-use -p peer-mobile-ffi -p peer-relay -p peer-sandbox --all-targets
+
+      - name: Run mobile, relay, Computer Use, and sandbox doctests on Windows MSVC
+        if: ${{ !cancelled() && steps.windows-workspace.conclusion == 'success' }}
+        run: cargo test --locked --no-fail-fast -p peer-client-core -p peer-computer-use -p peer-mobile-ffi -p peer-relay -p peer-sandbox --doc
+
+      - name: Run Windows cross-platform integration tests
+        run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
+
+      - name: Run ADR 143 coordination integration on Windows MSVC
+        shell: pwsh
+        run: |
+          cargo test --locked -p peer-project-agent --test project_agent_e2e adr143_ -- --test-threads=2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-project-agent --test project_agent_e2e autonomy_worker_technical_question_wakes_parent_and_continues_same_conversation -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-core-rpc --test project_bot_live adr143_coordination_rpc_paginates_and_commits_the_user_receipt -- --exact
+
+      - name: Test Markdown memory transactions on Windows MSVC
+        shell: pwsh
+        run: |
+          $memoryQa = Join-Path $env:RUNNER_TEMP ("adr140-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $memoryQa | Out-Null
+          $env:PEER_AGENT_HOME = Join-Path $memoryQa "home"
+          cargo test --locked -p peer-store --features test-fixtures --test memory_markdown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-protocol --test memory_wire
+
+      - name: Run ADR 140 G02 policy on Windows MSVC
+        shell: pwsh
+        run: |
+          $policyQa = Join-Path $env:RUNNER_TEMP ("adr140-policy-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $policyQa | Out-Null
+          $env:PEER_AGENT_HOME = Join-Path $policyQa "home"
+          cargo test --locked -p peer-core-rpc --test adr140_policy adr140_g02
+
+  windows-release-and-g08:
+    needs: changes
+    if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-release
+          cache-on-failure: false
+
+      - name: Build Windows release binaries (peer-native + peer-credential-helper)
+        run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
+
+      - name: Run ADR 140 G08 against RC.46 on Windows MSVC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: node scripts/adr140-rc46-fixture.mjs
+
+      - name: Smoke test peer-native.exe
+        shell: pwsh
+        run: |
+          $ver = (& target\release\peer-native.exe --version).Trim()
+          Write-Host "peer-native.exe --version -> $ver"
+          if (-not $ver.StartsWith("peer ")) { throw "unexpected version output: $ver" }
+          & target\release\peer-native.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "peer-native.exe --help failed with $LASTEXITCODE" }
+          $pingJson = '{"version":1,"action":"ping"}' | & target\release\peer-credential-helper.exe
+          if ($LASTEXITCODE -ne 0) { throw "peer-credential-helper.exe ping failed with $LASTEXITCODE" }
+          Write-Host "peer-credential-helper.exe ping -> $pingJson"
+          $ping = $pingJson | ConvertFrom-Json
+          if (-not $ping.ok -or $ping.data.status -ne "ready" -or $ping.data.platform -ne "windows") { throw "unexpected credential helper ping response: $pingJson" }
+
+      - uses: ./.github/actions/ci-node
+
+      - name: Verify Desktop daemon lifecycle and upgrade on Windows
+        timeout-minutes: 5
+        env:
+          PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
+        run: |
+          pnpm --filter '@peer-agent/protocol...' build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $daemonQa = Join-Path $env:RUNNER_TEMP ("daemon-upgrade-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $daemonQa | Out-Null
+          $env:TMPDIR = $daemonQa
+          $env:TMP = $daemonQa
+          $env:TEMP = $daemonQa
+          $env:PEER_AGENT_HOME = Join-Path $daemonQa "home"
+          $env:PEER_AGENT_DATA_DIR = $env:PEER_AGENT_HOME
+          node --test --test-reporter=tap --test-name-pattern="daemon stderr|daemon upgrade|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs
+
+  windows-rust:
+    name: ci-windows-rust
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true')
+    needs: [changes, windows-rust-tests, windows-release-and-g08]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required Windows jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"

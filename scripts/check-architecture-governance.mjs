@@ -41,6 +41,18 @@ function relative(filePath) {
   return path.relative(repoRoot, filePath);
 }
 
+// ADR 161 D2.1. A cumulative budget on a JSONL table blocks unrelated sessions.
+for (const file of collectFiles('crates', ['.rs'])) {
+  const source = readFileSync(file, 'utf8').replace(/\/\/[^\n]*/g, '');
+  const names = new Set(['durable_jsonl']);
+  for (const [, name] of source.matchAll(/\bdurable_jsonl\s+as\s+(\w+)/g)) names.add(name);
+  const module = '(?:' + [...names].join('|') + ')';
+  const obsolete = new RegExp(String.raw`\b${module}\s*::\s*(?:\{[^}]*?\b)?(?:read|encode)\b`);
+  if (obsolete.test(source) || (path.basename(file) === 'durable_jsonl.rs' && /\bfn\s+(?:read|encode)\b/.test(source))) {
+    fail(`${relative(file)}: ADR 161 requires per-record JSONL validation`);
+  }
+}
+
 function assertAgentRules() {
   const agentPath = 'AGENTS.md';
   if (!existsSync(path.join(repoRoot, agentPath))) {
@@ -121,14 +133,22 @@ function assertRendererHasNoHighPrivilegeImports() {
 
 function assertConversationStreamRouterIsAppSingleton() {
   const app = readText('apps/desktop/renderer/src/App.tsx');
-  const chatSurface = readText('apps/desktop/renderer/src/chat/components/ChatSurface.tsx');
+  const readOnlyView = readText('apps/desktop/renderer/src/project-agent/drawer/ReadOnlyConversationView.tsx');
   const router = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
 
   if (!app.includes('useConversationStreamRouter(')) {
     fail('App.tsx must mount useConversationStreamRouter exactly once at the application root.');
   }
-  if (chatSurface.includes('useConversationStreamRouter(')) {
-    fail('ChatSurface.tsx must not subscribe to chatStream events; the App-level router is the only subscriber.');
+  if (readOnlyView.includes('useConversationStreamRouter(')) {
+    fail('ReadOnlyConversationView.tsx must not subscribe to chatStream events; the App-level router is the only subscriber.');
+  }
+  for (const retiredPath of [
+    'apps/desktop/renderer/src/chat/components/ChatSurface.tsx',
+    'apps/desktop/renderer/src/chat/components/GoalPlanPanel.tsx',
+  ]) {
+    if (existsSync(path.join(repoRoot, retiredPath))) {
+      fail(`Retired legacy Classic UI surface must stay deleted: ${retiredPath}`);
+    }
   }
   if (!router.includes('acquireStreamRouterLease') || !router.includes('releaseStreamRouterLease')) {
     fail('useConversationStreamRouter must keep the module-level singleton lease so a second instance cannot subscribe.');
@@ -181,447 +201,470 @@ function assertSystemContextProtocolContracts() {
 
   const main = readText('apps/desktop/electron/main/main.mjs');
   if (!main.includes('configInstructions') || !main.includes('contextExtensions')) {
-    fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into llm-chat-service.');
+    fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into classicCoreBridge.');
   }
 
-  const chatSurface = readText('apps/desktop/renderer/src/chat/components/ChatSurface.tsx');
-  if (!chatSurface.includes('buildConfigInstructionContext') || !chatSurface.includes('configInstructions')) {
-    fail('ChatSurface must lower persisted configured instructions into protocol configInstructions.');
-  }
-
-  const projectInstructionsSource = readText('packages/system-context/src/sources/project-instructions-source.mjs');
-  if (!projectInstructionsSource.includes('configInstructions')) {
-    fail('project-instructions-source.mjs must admit configured instructions through the project.instructions Context Source.');
-  }
-
-  const promptAssembler = readText('packages/system-context/src/prompt-assembler.mjs');
-  if (!promptAssembler.includes('createProviderPromptSource')) {
-    fail('Default System Context assembly must register runtime.provider for provider/model prompt selection.');
-  }
-  if (!promptAssembler.includes('createContextExtensionPromptSource')) {
-    fail('Default System Context assembly must register runtime.contextExtensions for controlled Plugin/Skill/MCP context contributions.');
-  }
-  const providerSourcePath = 'packages/system-context/src/sources/provider-source.mjs';
-  if (!existsSync(path.join(repoRoot, providerSourcePath))) {
-    fail(`Provider/model Context Source is missing: ${providerSourcePath}`);
-  } else {
-    const providerSource = readText(providerSourcePath);
-    for (const forbidden of ['fetch(', 'request body', 'messages.create', 'chat/completions']) {
-      if (providerSource.includes(forbidden)) {
-        fail(`${providerSourcePath} must not own provider wire-format encoding (${forbidden}); keep that in provider encoders/adapters.`);
-      }
+  // ADR 165 Wave 2B + Wave 3B: System Context assembly & Prompt Snapshot diagnostics live 100% in Rust.
+  // Legacy `@peer-agent/system-context` package and `apps/desktop/electron/main/prompt/` are retired.
+  for (const rustSystemContextPath of [
+    'crates/peer-runtime/src/system_context/instructions.rs',
+    'crates/peer-runtime/src/system_context/ordinary.rs',
+    'crates/peer-runtime/src/system_context/continuity.rs',
+    'crates/peer-runtime/src/system_context/explorer.rs',
+    'crates/peer-runtime/src/system_context/delegated.rs',
+    'crates/peer-core-rpc/src/diagnostics_rpc.rs',
+  ]) {
+    if (!existsSync(path.join(repoRoot, rustSystemContextPath))) {
+      fail(`Required Rust System Context module is missing: ${rustSystemContextPath}`);
     }
   }
-
-  const extensionSourcePath = 'packages/system-context/src/sources/context-extension-source.mjs';
-  if (!existsSync(path.join(repoRoot, extensionSourcePath))) {
-    fail(`Controlled context extension source is missing: ${extensionSourcePath}`);
-  } else {
-    const extensionSource = readText(extensionSourcePath);
-    for (const snippet of ['ALLOWED_EXTENSION_LAYERS', 'does not grant local execution permission', 'Tool Result or Evidence']) {
-      if (!extensionSource.includes(snippet)) {
-        fail(`${extensionSourcePath} must keep Plugin/Skill/MCP context contributions bounded (${snippet}).`);
-      }
-    }
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/prompt'))) {
+    fail('Retired Desktop prompt adapter directory must stay deleted: apps/desktop/electron/main/prompt.');
   }
 
-  const desktopPromptAdapter = readText('apps/desktop/electron/main/prompt/index.mjs');
-  if (!desktopPromptAdapter.includes("from '@peer-agent/system-context'")) {
-    fail('Desktop System Context adapter must consume @peer-agent/system-context.');
+  const host = readText('crates/peer-runtime/src/conversation_host.rs');
+  if (!host.includes('assemble_conversation_context(')) {
+    fail('The native conversation host must assemble the canonical System Context.');
   }
-
-  const tuiLanguage = readText('apps/tui/src/tui-language.ts');
-  if (!tuiLanguage.includes("from '@peer-agent/system-context'")) {
-    fail('TUI System Context adapter must consume @peer-agent/system-context.');
-  }
-  if (tuiLanguage.includes('BASE_SYSTEM_PROMPT')) {
-    fail('TUI must not maintain a parallel BASE_SYSTEM_PROMPT.');
-  }
-
-  const tuiProvider = readText('apps/tui/src/provider-chat-model.ts');
-  for (const forbidden of ['PLAN_MODE_SYSTEM_PROMPT', 'GOAL_MODE_SYSTEM_PROMPT', 'formatSystemContextBlocks']) {
-    if (tuiProvider.includes(forbidden)) {
-      fail(`TUI provider adapter must not bypass PromptAssembler with ${forbidden}.`);
+  for (const file of collectFiles('crates/peer-cli/src', ['.rs']).concat(collectFiles('crates/peer-tui/src', ['.rs']))) {
+    const source = readFileSync(file, 'utf8');
+    if (/BASE_SYSTEM_PROMPT|PLAN_MODE_SYSTEM_PROMPT|GOAL_MODE_SYSTEM_PROMPT|formatSystemContextBlocks/.test(source)) {
+      fail(`${relative(file)} must delegate prompt construction to the shared runtime.`);
     }
   }
 }
 
 function assertProviderAdaptersOwnProviderStreaming() {
-  for (const filePath of [
-    'apps/desktop/electron/main/provider-adapters/openai-chat-adapter.mjs',
-    'apps/desktop/electron/main/provider-adapters/anthropic-messages-adapter.mjs',
+  // ADR 165 Wave 1A: LLM provider streaming, config CRUD, OAuth, model catalog, and quota
+  // live 100% in Rust `peer-runtime` + `peer-core-rpc`. Legacy JS provider modules stay deleted.
+  for (const rustPath of [
+    'crates/peer-runtime/src/model.rs',
+    'crates/peer-runtime/src/model_config/crud.rs',
+    'crates/peer-runtime/src/model_config/models_catalog.rs',
+    'crates/peer-runtime/src/model_config/account_usage.rs',
+    'crates/peer-core-rpc/src/classic_llm.rs',
+    'crates/peer-core-rpc/src/llm_coordinator.rs',
+    'crates/peer-runtime/src/mcp_manage.rs',
+    'crates/peer-core-rpc/src/classic_mcp.rs',
+    'crates/peer-core-rpc/src/mcp_coordinator.rs',
   ]) {
-    if (!existsSync(path.join(repoRoot, filePath))) {
-      fail(`Provider streaming adapter is missing: ${filePath}`);
+    if (!existsSync(path.join(repoRoot, rustPath))) {
+      fail(`Rust Core LLM/MCP module is missing: ${rustPath}`);
     }
-  }
-
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'function consumeOpenAIStream',
-    'function consumeAnthropicStream',
-    'function consumeOpenAIStreamLine',
-    'function consumeAnthropicStreamLine',
-  ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own provider stream parser ${forbidden}; use provider-adapters/*.`);
-    }
-  }
-}
-
-function assertLocalFileProviderOwnsFileRuntime() {
-  const fileProviderPath = 'apps/desktop/electron/main/runtime-gateway/local-file-provider.mjs';
-  if (!existsSync(path.join(repoRoot, fileProviderPath))) {
-    fail(`Local file Capability Provider is missing: ${fileProviderPath}`);
-    return;
-  }
-  const fileProvider = readText(fileProviderPath);
-  for (const capabilityId of ['local.file.read', 'local.file.edit', 'local.file.write']) {
-    if (!fileProvider.includes(capabilityId)) {
-      fail(`${fileProviderPath} must declare ${capabilityId}.`);
-    }
-  }
-
-  const host = readText('apps/desktop/electron/main/runtime-gateway/local-tool-host.mjs');
-  if (!host.includes('createLocalFileProvider')) {
-    fail('local-tool-host.mjs must register createLocalFileProvider so file capabilities flow through Local Tool Host.');
-  }
-
-  const legacyProvider = readText('apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs');
-  for (const forbidden of [
-    "from 'node:fs'",
-    'from "node:fs"',
-    "from 'node:path'",
-    'from "node:path"',
-    'readFileSync',
-    'writeFileSync',
-    'statSync',
-    'mkdirSync',
-  ]) {
-    if (legacyProvider.includes(forbidden)) {
-      fail(`legacy-llm-local-tool-provider.mjs must not own file runtime primitive ${forbidden}; delegate to local-file-provider.`);
-    }
-  }
-  if (!legacyProvider.includes('createLocalFileProvider')) {
-    fail('legacy-llm-local-tool-provider.mjs must delegate legacy file tools to createLocalFileProvider.');
-  }
-}
-
-function assertLocalShellProviderOwnsShellRuntime() {
-  const shellProviderPath = 'apps/desktop/electron/main/runtime-gateway/local-shell-provider.mjs';
-  if (!existsSync(path.join(repoRoot, shellProviderPath))) {
-    fail(`Local shell Capability Provider is missing: ${shellProviderPath}`);
-    return;
-  }
-  const shellProvider = readText(shellProviderPath);
-  for (const capabilityId of ['local.shell.exec', 'local.shell.stop']) {
-    if (!shellProvider.includes(capabilityId)) {
-      fail(`${shellProviderPath} must declare ${capabilityId}.`);
-    }
-  }
-
-  const legacyProvider = readText('apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs');
-  for (const forbidden of [
-    "from 'node:child_process'",
-    'from "node:child_process"',
-    'execSync',
-    'spawnSync',
-  ]) {
-    if (legacyProvider.includes(forbidden)) {
-      fail(`legacy-llm-local-tool-provider.mjs must not own shell runtime primitive ${forbidden}; delegate to local-shell-provider.`);
-    }
-  }
-  if (!legacyProvider.includes('createLocalShellProvider')) {
-    fail('legacy-llm-local-tool-provider.mjs must delegate legacy bash to createLocalShellProvider.');
   }
 }
 
 function assertToolSchemasMaterializeFromRuntimeProjection() {
-  const projectionMaterializerPath = 'apps/desktop/electron/main/tools/runtime-projection-tool-materializer.mjs';
-  if (!existsSync(path.join(repoRoot, projectionMaterializerPath))) {
-    fail(`Runtime Projection tool materializer is missing: ${projectionMaterializerPath}`);
-    return;
+  // ADR 165 Wave 3B: Electron main `tools/` is permanently retired; Rust `peer-runtime`
+  // owns Capability Provider -> Manifest -> Runtime Projection -> Tool Call materialization.
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools'))) {
+    fail('Retired Desktop JS tool directory must stay deleted: apps/desktop/electron/main/tools.');
   }
-  const projectionMaterializer = readText(projectionMaterializerPath);
-  for (const snippet of [
-    'createRuntimeProjectionFromToolRegistry',
-    'buildOpenAIToolsFromRuntimeProjection',
-    'buildAnthropicToolsFromRuntimeProjection',
+  for (const rustPath of [
+    'crates/peer-runtime/src/capability.rs',
+    'crates/peer-runtime/src/providers.rs',
   ]) {
-    if (!projectionMaterializer.includes(snippet)) {
-      fail(`${projectionMaterializerPath} is missing ${snippet}.`);
+    if (!existsSync(path.join(repoRoot, rustPath))) {
+      fail(`Rust Runtime Projection module is missing: ${rustPath}`);
     }
-  }
-
-  const toolIndex = readText('apps/desktop/electron/main/tools/index.mjs');
-  if (!toolIndex.includes('createRuntimeProjectionFromToolRegistry')) {
-    fail('tools/index.mjs must create Runtime Projection before materializing provider tools.');
-  }
-  if (!toolIndex.includes('buildOpenAIToolsFromRuntimeProjection')) {
-    fail('tools/index.mjs must materialize OpenAI tools from Runtime Projection.');
-  }
-  if (!toolIndex.includes('buildAnthropicToolsFromRuntimeProjection')) {
-    fail('tools/index.mjs must materialize Anthropic tools from Runtime Projection.');
   }
 }
 
 function assertToolPromptsAreAssetBacked() {
-  for (const filePath of [
-    'apps/desktop/electron/main/tools/prompts/bash.txt',
-    'apps/desktop/electron/main/tools/prompts/read_file.txt',
-    'apps/desktop/electron/main/tools/prompts/edit_file.txt',
-    'apps/desktop/electron/main/tools/prompts/write_file.txt',
-  ]) {
-    if (!existsSync(path.join(repoRoot, filePath))) {
-      fail(`Tool prompt asset is missing: ${filePath}`);
-    }
-  }
-
-  const legacyDefinitions = readText('apps/desktop/electron/main/tools/legacy-local-tool-definitions.mjs');
-  for (const forbidden of [
-    'function bashPrompt',
-    'function readFilePrompt',
-    'function editFilePrompt',
-    'function writeFilePrompt',
-    'bulletList',
-    'joinPromptSections',
-  ]) {
-    if (legacyDefinitions.includes(forbidden)) {
-      fail(`legacy-local-tool-definitions.mjs must not inline tool prompt text or rendering helpers (${forbidden}); use tools/prompts/*.txt.`);
-    }
-  }
-  if (!legacyDefinitions.includes('readPromptAsset')) {
-    fail('legacy-local-tool-definitions.mjs must load tool descriptions from tools/prompts/*.txt.');
+  // ADR 165 Wave 3B: Legacy Desktop JS tool prompts are retired; Rust runtime owns tool definitions.
+  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools/legacy-local-tool-definitions.mjs'))) {
+    fail('Retired legacy-local-tool-definitions.mjs must stay deleted.');
   }
 }
 
-function assertChatRuntimePermissionGateIsModular() {
-  const permissionGatePath = 'apps/desktop/electron/main/chat-runtime/permission-gate.mjs';
-  if (!existsSync(path.join(repoRoot, permissionGatePath))) {
-    fail(`Chat runtime Permission Gate module is missing: ${permissionGatePath}`);
-    return;
-  }
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'pendingPermissionRequests',
-    'approvedPermissionScopes',
-    'function buildFilePermissionCall',
-    'function buildShellPermissionCall',
+function assertDesktopConvergedOnRustCore() {
+  for (const retiredPath of [
+    'apps/desktop/electron/main/chat-runtime',
+    'apps/desktop/electron/main/agent-host',
+    'apps/desktop/electron/main/llm-chat-service.mjs',
+    'apps/desktop/electron/main/goal-runner.mjs',
+    'apps/desktop/electron/main/context-compactor.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-file-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-shell-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-goal-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-search-aggregate-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs',
+    'apps/desktop/electron/main/llm-config-store.mjs',
+    'apps/desktop/electron/main/llm-oauth',
+    'apps/desktop/electron/main/provider-credential-resolver.mjs',
+    'apps/desktop/electron/main/provider-channels.mjs',
+    'apps/desktop/electron/main/provider-connectivity.mjs',
+    'apps/desktop/electron/main/account-usage.mjs',
+    'apps/desktop/electron/main/subscription-quota.mjs',
+    'apps/desktop/electron/main/provider-adapters',
+    'apps/desktop/electron/main/provider-encoders',
+    'apps/desktop/electron/main/provider-transports',
+    'apps/desktop/electron/main/provider-diagnostics',
+    'apps/desktop/electron/main/host-runtime/model-config-file.mjs',
+    'apps/desktop/electron/main/host-runtime/shared-model-config.mjs',
+    'apps/desktop/electron/main/mcp-credential-store.mjs',
+    'apps/desktop/electron/main/mcp-oauth-callback.mjs',
+    'apps/desktop/electron/main/mcp-client.mjs',
+    'apps/desktop/electron/main/mcp-application-service.mjs',
+    'apps/desktop/electron/main/password-vault-store.mjs',
+    'apps/desktop/electron/main/password-vault-fill-application-service.mjs',
+    'apps/desktop/electron/main/ipc/register-password-vault-ipc.mjs',
+    'apps/desktop/electron/main/session-import',
+    'apps/desktop/electron/main/browser-session-import-application-service.mjs',
+    'apps/desktop/electron/main/model-credential-client.mjs',
+    'apps/desktop/electron/main/signed-helper-worker.cjs',
+    'packages/credential-helper',
+    // ADR 165 Wave 2A: retired Electron main settings / workspace / routing / skills / input-prediction JS stores.
+    'apps/desktop/electron/main/settings-store.mjs',
+    'apps/desktop/electron/main/settings-application-service.mjs',
+    'apps/desktop/electron/main/session-store.mjs',
+    'apps/desktop/electron/main/capability-registry.mjs',
+    'apps/desktop/electron/main/pending-task-store.mjs',
+    'apps/desktop/electron/main/pending-task-application-service.mjs',
+    'apps/desktop/electron/main/workspace-application-service.mjs',
+    'apps/desktop/electron/main/project-index.mjs',
+    'apps/desktop/electron/main/workspace-file-search.mjs',
+    'apps/desktop/electron/main/routing-runtime-directory.mjs',
+    'apps/desktop/electron/main/skill-store.mjs',
+    'apps/desktop/electron/main/skill-install-target.mjs',
+    'apps/desktop/electron/main/skill-marketplace-service.mjs',
+    'apps/desktop/electron/main/skillhub-api-client.mjs',
+    'apps/desktop/electron/main/skillhub-marketplace-service.mjs',
+    'apps/desktop/electron/main/skillhub-verified-installer.mjs',
+    'apps/desktop/electron/main/qoder-marketplace-service.mjs',
+    'apps/desktop/electron/main/input-prediction',
+    'apps/desktop/electron/main/host-runtime/settings-migrations.mjs',
+    'apps/desktop/electron/main/host-runtime/project-registry.mjs',
+    'apps/desktop/electron/main/host-runtime/skill-store.mjs',
+    'apps/desktop/electron/main/host-runtime/input-prediction',
+    // ADR 165 Wave 2B: retired host-runtime super-barrel, conversation/automation/usage/project-agent JS fallbacks,
+    // dead JS kernel modules, and retired TS workspace packages (@peer-agent/runtime-sdk, @peer-agent/system-context).
+    'apps/desktop/electron/main/host-runtime/index.mjs',
+    'apps/desktop/electron/main/host-runtime/storage.mjs',
+    'apps/desktop/electron/main/host-runtime/models.mjs',
+    'apps/desktop/electron/main/host-runtime/providers.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent.mjs',
+    'apps/desktop/electron/main/host-runtime/automation-store.mjs',
+    'apps/desktop/electron/main/host-runtime/tool-artifact-store.mjs',
+    'apps/desktop/electron/main/host-runtime/model-router.mjs',
+    'apps/desktop/electron/main/host-runtime/model-catalog.mjs',
+    'apps/desktop/electron/main/host-runtime/model-channel-wire.mjs',
+    'apps/desktop/electron/main/host-runtime/model-provider-contracts.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/obligation-log.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/execution-scheduler.mjs',
+    'apps/desktop/electron/main/conversation-application-service.mjs',
+    'apps/desktop/electron/main/conversation-load-handle.mjs',
+    'apps/desktop/electron/main/conversation-model-binding.mjs',
+    'apps/desktop/electron/main/conversation-read-projection.mjs',
+    'apps/desktop/electron/main/conversation-store.mjs',
+    'apps/desktop/electron/main/automation-runtime-owner.mjs',
+    'apps/desktop/electron/main/automation-chat-proposal-service.mjs',
+    'apps/desktop/electron/main/automation-store.mjs',
+    'apps/desktop/electron/main/usage-stats.mjs',
+    'apps/desktop/electron/main/usage-daily.mjs',
+    'apps/desktop/electron/main/usage-day.mjs',
+    'apps/desktop/electron/main/usage-pricing.mjs',
+    'apps/desktop/electron/main/usage-request-log.mjs',
+    'apps/desktop/electron/main/cache-hit-rate.mjs',
+    'apps/desktop/electron/main/inline-canvas-file.mjs',
+    'apps/desktop/electron/main/file-revision.mjs',
+    'apps/desktop/electron/main/project-agent/attention-expiry.mjs',
+    'apps/desktop/electron/main/project-agent/model-controls.mjs',
+    'apps/desktop/electron/main/project-agent/profile-policy.mjs',
+    'apps/desktop/electron/main/project-agent/bot-access-policy-service.mjs',
+    'packages/runtime-sdk',
+    'packages/system-context',
+    // ADR 165 Wave 3A: retired Electron main FileAccess / DocumentPreview / Git / Project-Git /
+    // ResourceEdit (and project-runtime SQLite) / InteractiveResults (OpenUI) JS services & stores.
+    'apps/desktop/electron/main/file-access-application-service.mjs',
+    'apps/desktop/electron/main/bot-document-reference.mjs',
+    'apps/desktop/electron/main/bot-document-sources.mjs',
+    'apps/desktop/electron/main/document-observation.mjs',
+    'apps/desktop/electron/main/document-preview-access.mjs',
+    'apps/desktop/electron/main/document-preview-diff.mjs',
+    'apps/desktop/electron/main/document-preview-path.mjs',
+    'apps/desktop/electron/main/document-preview-sources.mjs',
+    'apps/desktop/electron/main/git-document-reader.mjs',
+    'apps/desktop/electron/main/historical-document-path.mjs',
+    'apps/desktop/electron/main/project-agent/bot-git-service.mjs',
+    'apps/desktop/electron/main/project-agent/work-panel-git-status.mjs',
+    'apps/desktop/electron/main/host-runtime/git-read.mjs',
+    'apps/desktop/electron/main/resource-edit-application-service.mjs',
+    'apps/desktop/electron/main/resource-edit-execution-journal.mjs',
+    'apps/desktop/electron/main/resource-edit-execution-record.mjs',
+    'apps/desktop/electron/main/resource-edit-permission-bridge.mjs',
+    'apps/desktop/electron/main/resource-edit-runtime.mjs',
+    'apps/desktop/electron/main/resource-edit-sources.mjs',
+    'apps/desktop/electron/main/resource-edit-submission-host.mjs',
+    'apps/desktop/electron/main/resource-edit-submission-service.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-storage.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-execution-storage.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/bot-access-policy.mjs',
+    'apps/desktop/electron/main/host-runtime/project-agent/input-queue-lock.mjs',
+    'apps/desktop/electron/main/host-runtime/sqlite',
+    'apps/desktop/electron/main/local-conditional-file-provider.mjs',
+    'apps/desktop/electron/main/resource-file-replace-projection.mjs',
+    'apps/desktop/electron/main/file-mutation-lock.mjs',
+    'apps/desktop/electron/main/versioned-file-diff.mjs',
+    'apps/desktop/electron/main/interactive-results',
+    'apps/desktop/electron/main/host-runtime/interactive-results.mjs',
+    'apps/desktop/electron/main/host-runtime/interactive-results',
+    // ADR 165 Wave 3B: final legacy TS workspace packages & Electron main Class C retirement.
+    'packages/conversation-store',
+    'packages/runtime-core',
+    'apps/desktop/electron/main/host-runtime',
+    'apps/desktop/electron/main/tools',
+    'apps/desktop/electron/main/prompt',
+    'apps/desktop/electron/main/desktop-preview-entry.mjs',
+    'apps/desktop/electron/main/data-store.mjs',
+    'apps/desktop/electron/main/task-overview-aggregator.mjs',
+    'apps/desktop/electron/main/task-overview-broadcast.mjs',
+    'apps/desktop/electron/main/task-notification-broker.mjs',
+    'apps/desktop/electron/main/task-notification-policy.mjs',
+    'apps/desktop/electron/main/task-notification-receipt-store.mjs',
+    'apps/desktop/electron/main/selection-side-chat-service.mjs',
+    'apps/desktop/electron/main/selection-background-context.mjs',
+    'apps/desktop/electron/main/compaction-registry.mjs',
+    'apps/desktop/electron/main/conversation-session-application-service.mjs',
+    'apps/desktop/electron/main/chat-start-workspace.mjs',
+    'apps/desktop/electron/main/llm-prompts.mjs',
+    'apps/desktop/electron/main/ipc/register-remote-access-ipc.mjs',
+    'apps/desktop/electron/main/ipc/register-goal-ipc.mjs',
+    'apps/desktop/electron/main/ipc/register-runtime-host-ipc.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-tool-host.mjs',
+    'apps/desktop/electron/main/runtime-gateway/remote-access-controller.mjs',
+    'apps/desktop/electron/main/project-agent/project-agent-notifier.mjs',
   ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own Permission Gate state or builders (${forbidden}); use chat-runtime/permission-gate.mjs.`);
+    if (existsSync(path.join(repoRoot, retiredPath))) {
+      fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
     }
   }
-  if (!chatService.includes('createChatPermissionGate')) {
-    fail('llm-chat-service.mjs must compose chat-runtime/permission-gate.mjs for permission request handling.');
-  }
-}
 
-function assertChatRuntimeToolOrchestratorIsModular() {
-  const toolOrchestratorPath = 'apps/desktop/electron/main/chat-runtime/tool-orchestrator.mjs';
-  if (!existsSync(path.join(repoRoot, toolOrchestratorPath))) {
-    fail(`Chat runtime Tool Orchestrator module is missing: ${toolOrchestratorPath}`);
-    return;
-  }
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'executeLegacyLlmLocalTool',
-    'createShellArtifactStore',
-    'function safeParseJson',
-    'executeModelToolCall',
+  // ADR 165 Wave 2A + 2B + 3A + 3B: required Rust RPC modules owning all local business domains.
+  for (const rustRpcModule of [
+    'crates/peer-core-rpc/src/settings_rpc.rs',
+    'crates/peer-core-rpc/src/workspace_rpc.rs',
+    'crates/peer-core-rpc/src/model_routing_rpc.rs',
+    'crates/peer-core-rpc/src/classic_skills.rs',
+    'crates/peer-core-rpc/src/input_prediction_rpc.rs',
+    'crates/peer-core-rpc/src/project_attachments_rpc.rs',
+    'crates/peer-core-rpc/src/obligation_log.rs',
+    'crates/peer-core-rpc/src/fs_rpc.rs',
+    'crates/peer-core-rpc/src/resource_edit_rpc.rs',
+    'crates/peer-core-rpc/src/interactive_rpc.rs',
+    'crates/peer-core-rpc/src/task_overview_rpc.rs',
+    'crates/peer-core-rpc/src/diagnostics_rpc.rs',
+    'crates/peer-core-rpc/src/selection_rpc.rs',
+    'crates/peer-core-rpc/src/notifications_rpc.rs',
   ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own Tool Orchestrator behavior (${forbidden}); use chat-runtime/tool-orchestrator.mjs.`);
+    if (!existsSync(path.join(repoRoot, rustRpcModule))) {
+      fail(`Required Rust Peer Core Wave 2A/3A/3B RPC module is missing: ${rustRpcModule}`);
     }
   }
-  const agentLoopFiles = [
-    'apps/desktop/electron/main/chat-runtime/openai-agent-loop.mjs',
-    'apps/desktop/electron/main/chat-runtime/anthropic-agent-loop.mjs',
+
+  // ADR 165 Wave 1B + Wave 2A + Wave 3B: Electron main production code must not use safeStorage, plaintext fallback,
+  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, any of the 5 retired TS packages,
+  // or directly read/write/watch settings.json, pending-task.json, projects/registry.json, or input-prediction.jsonl.
+  const desktopMainProdFiles = collectFiles('apps/desktop/electron/main', ['.mjs', '.cjs', '.js', '.ts'])
+    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  const retiredWorkspacePackages = [
+    '@peer-agent/conversation-store',
+    '@peer-agent/runtime-core',
+    '@peer-agent/runtime-sdk',
+    '@peer-agent/system-context',
+    '@peer-agent/credential-helper',
   ];
-  for (const filePath of agentLoopFiles) {
-    if (!existsSync(path.join(repoRoot, filePath))) continue;
-    const content = readText(filePath);
-    if (!content.includes('executeModelToolCall')) {
-      fail(`${filePath} must delegate model tool execution to chat-runtime/tool-orchestrator.mjs.`);
-    }
-  }
-}
-
-function assertProjectedToolExecutionUsesRuntimeProjection() {
-  const projectedExecutorPath = 'apps/desktop/electron/main/chat-runtime/projected-tool-executor.mjs';
-  if (!existsSync(path.join(repoRoot, projectedExecutorPath))) {
-    fail(`Projected tool executor is missing: ${projectedExecutorPath}`);
-    return;
-  }
-  const projectedExecutor = readText(projectedExecutorPath);
-  for (const snippet of [
-    'DEFAULT_RUNTIME_PROJECTION',
-    'DEFAULT_TOOL_REGISTRY',
-    'createLocalToolHost',
-    'resolveProjectedModelToolCall',
-  ]) {
-    if (!projectedExecutor.includes(snippet)) {
-      fail(`${projectedExecutorPath} must route model tools through Runtime Projection and Local Tool Host (${snippet}).`);
-    }
-  }
-
-  const toolOrchestrator = readText('apps/desktop/electron/main/chat-runtime/tool-orchestrator.mjs');
-  if (toolOrchestrator.includes('executeLegacyLlmLocalTool')) {
-    fail('tool-orchestrator.mjs must not call executeLegacyLlmLocalTool directly; use projected-tool-executor.mjs.');
-  }
-  if (toolOrchestrator.includes('export async function executeTool')) {
-    fail('tool-orchestrator.mjs must not keep the legacy executeTool compatibility API; use executeProjectedModelTool or executeModelToolCall.');
-  }
-  if (!toolOrchestrator.includes('projected-tool-executor.mjs')) {
-    fail('tool-orchestrator.mjs must delegate model-visible tool execution to projected-tool-executor.mjs.');
-  }
-  const executeModelToolCallBody = toolOrchestrator.match(/export async function executeModelToolCall[\s\S]*$/)?.[0] ?? '';
-  if (executeModelToolCallBody.includes('executeTool(')) {
-    fail('executeModelToolCall must call executeProjectedModelTool directly; executeTool has been removed.');
-  }
-  if (!executeModelToolCallBody.includes('executeProjectedModelTool')) {
-    fail('executeModelToolCall must use executeProjectedModelTool for runtime model tool execution.');
-  }
-
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  if (chatService.includes('executeTool')) {
-    fail('llm-chat-service.mjs must not re-export legacy executeTool; chat service does not own tool execution.');
-  }
-}
-
-function assertChatRuntimeCompactionCoordinatorIsModular() {
-  const compactionCoordinatorPath = 'apps/desktop/electron/main/chat-runtime/compaction-coordinator.mjs';
-  if (!existsSync(path.join(repoRoot, compactionCoordinatorPath))) {
-    fail(`Chat runtime Compaction Coordinator module is missing: ${compactionCoordinatorPath}`);
-    return;
-  }
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'compactIfNeeded',
-    'microcompactMessagesForContext',
-    'estimateTokensFromMessages',
-    'COMPACTION_CONFIG',
-    'chat:compaction',
-  ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own Compaction Coordinator behavior (${forbidden}); use chat-runtime/compaction-coordinator.mjs.`);
-    }
-  }
-  const requestCoordinatorPath = 'apps/desktop/electron/main/chat-runtime/provider-request-coordinator.mjs';
-  const requestCoordinator = readText(requestCoordinatorPath);
-  if (!requestCoordinator.includes('runCompactionCheck')) {
-    fail(`${requestCoordinatorPath} must own the shared request-preflight compaction check.`);
-  }
-  const agentLoopFiles = [
-    'apps/desktop/electron/main/chat-runtime/openai-agent-loop.mjs',
-    'apps/desktop/electron/main/chat-runtime/anthropic-agent-loop.mjs',
-    'apps/desktop/electron/main/chat-runtime/gemini-agent-loop.mjs',
-    'apps/desktop/electron/main/chat-runtime/qoder-agent-loop.mjs',
+  const forbiddenMainTokens = [
+    'safeStorage',
+    'plaintext.local',
+    'password-vault.json',
+    'mcp-credentials.json',
+    'mcp-registry.json',
+    ...retiredWorkspacePackages,
+    'chrome-keychain',
+    'settings.json',
+    'pending-task.json',
+    'projects/registry.json',
+    'input-prediction.jsonl',
   ];
-  for (const filePath of agentLoopFiles) {
-    if (!existsSync(path.join(repoRoot, filePath))) continue;
-    const content = readText(filePath);
-    if (!content.includes('executeDesktopProviderRequest')) {
-      fail(`${filePath} must delegate request-preflight compaction to provider-request-coordinator.mjs.`);
-    }
-  }
-}
-
-function assertChatRuntimeResponseGuardIsModular() {
-  const responseGuardPath = 'apps/desktop/electron/main/chat-runtime/response-guard.mjs';
-  if (!existsSync(path.join(repoRoot, responseGuardPath))) {
-    fail(`Chat runtime Response Guard module is missing: ${responseGuardPath}`);
-    return;
-  }
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'UNSUPPORTED_TOOL_CLAIM_PATTERNS',
-    'DANGLING_TOOL_INTENT_PATTERNS',
-    'function unsupportedToolResponseCorrection',
-    'function emptyModelResponseError',
-  ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own Response Guard behavior (${forbidden}); use chat-runtime/response-guard.mjs.`);
-    }
-  }
-  if (!chatService.includes('response-guard.mjs')) {
-    fail('llm-chat-service.mjs must compose chat-runtime/response-guard.mjs for model response guarding.');
-  }
-}
-
-function assertPromptBaselineIsRecorded() {
-  const snapshotStorePath = 'apps/desktop/electron/main/prompt/prompt-snapshot-store.mjs';
-  if (!existsSync(path.join(repoRoot, snapshotStorePath))) {
-    fail(`Prompt snapshot store is missing: ${snapshotStorePath}`);
-    return;
-  }
-  const snapshotStore = readText(snapshotStorePath);
-  for (const snippet of [
-    'recordBaseline',
-    'listBaselines',
-    'getLatestBaseline',
-    'listContextEpochs',
-    'getLatestContextEpoch',
-    'listContextEpochEvents',
-    'getContextEpochChain',
-    'latest-baselines.json',
-    'context-epochs.jsonl',
-    'latest-context-epochs.json',
-    'context-epoch-events.jsonl',
-    'epoch_created',
-    'epoch_replaced',
-    'snapshot_anchored',
-  ]) {
-    if (!snapshotStore.includes(snippet)) {
-      fail(`${snapshotStorePath} must maintain lightweight Context Baseline records (${snippet}).`);
-    }
-  }
-
-  const baselineRecorderPath = 'apps/desktop/electron/main/prompt/context-baseline-recorder.mjs';
-  if (!existsSync(path.join(repoRoot, baselineRecorderPath))) {
-    fail(`Context baseline recorder is missing: ${baselineRecorderPath}`);
-  } else {
-    const baselineRecorder = readText(baselineRecorderPath);
-    for (const snippet of ['recordProviderBaseline', 'recordConfiguredInstructionsBaseline', 'buildSystemContext', 'recordBaseline']) {
-      if (!baselineRecorder.includes(snippet)) {
-        fail(`${baselineRecorderPath} must record provider/instruction context changes as System Context baselines (${snippet}).`);
+  for (const filePath of desktopMainProdFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    const rel = relative(filePath);
+    for (const token of forbiddenMainTokens) {
+      if (content.includes(token)) {
+        fail(`${rel} must not contain retired ADR 165 token (${token}).`);
       }
     }
   }
 
+  const settingsIpc = readText('apps/desktop/electron/main/ipc/register-settings-ipc.mjs');
+  if (settingsIpc.includes('usage-request-log.mjs')) {
+    fail('register-settings-ipc.mjs must not directly import usage-request-log.mjs (ADR 165 Wave 2A).');
+  }
+
+  const desktopPkg = JSON.parse(readText('apps/desktop/package.json'));
+  const desktopDeps = {
+    ...(desktopPkg.dependencies || {}),
+    ...(desktopPkg.devDependencies || {}),
+    ...(desktopPkg.optionalDependencies || {}),
+  };
+  for (const retiredDep of retiredWorkspacePackages) {
+    if (retiredDep in desktopDeps) {
+      fail(`apps/desktop/package.json must not depend on retired ${retiredDep} (ADR 165 Wave 3B).`);
+    }
+  }
+
+  // ADR 165 Wave 3B: renderer must have zero imports from all 5 retired TS packages.
+  const rendererFiles = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs'])
+    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
+  const legacyRendererPkgRe = /@peer-agent\/(?:conversation-store|runtime-core|runtime-sdk|system-context|credential-helper)(?:['"/]|$)/;
+  for (const filePath of rendererFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    if (legacyRendererPkgRe.test(content)) {
+      fail(`Renderer file ${relative(filePath)} must not import retired TS packages (ADR 165 Wave 3B).`);
+    }
+  }
+
+  // ADR 165 Wave 3B Final Gate #1: literal 0 SQLite in ALL Electron main production code (allowlist removed).
+  const forbiddenSqliteRe = /\b(?:DatabaseSync|better-sqlite3)\b|node:sqlite/;
+  for (const filePath of desktopMainProdFiles) {
+    const rel = relative(filePath);
+    const content = readFileSync(filePath, 'utf8');
+    if (forbiddenSqliteRe.test(content)) {
+      fail(`${rel} must not directly open SQLite (ADR 165 Wave 3B: literal 0 SQLite in Electron main).`);
+    }
+  }
+
+  // ADR 165 Wave 3B Final Gate #2: literal 0 fs.watch / fsWatch / watch( in ALL Electron main production code.
+  const forbiddenWatchRe = /\b(?:fs\.watch|fsWatch|watch)\s*\(/;
+  for (const filePath of desktopMainProdFiles) {
+    const rel = relative(filePath);
+    const content = readFileSync(filePath, 'utf8');
+    if (forbiddenWatchRe.test(content)) {
+      fail(`${rel} must not call fs.watch/watch() (ADR 165 Wave 3B: Rust notify owns all watching).`);
+    }
+  }
+
+  // ADR 165 Wave 3B Final Gate #4: permanent ban on retired IPC channels and abolished reverse callbacks.
+  const rustProdFiles = collectFiles('crates', ['.rs'])
+    .filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
+  const ipcCatalogFiles = collectFiles('apps/desktop/electron/ipc', ['.mjs', '.cjs', '.js', '.ts']);
+  const retiredIpcPatterns = [
+    { label: 'goalPlans:', re: /\bgoalPlans:/ },
+    { label: 'remote-access: (non-daemon)', re: /(?<![a-zA-Z0-9-])remote-access:/ },
+    { label: 'client-tool:execute', re: /client-tool:execute/ },
+    { label: 'shell:permissions:', re: /shell:permissions:/ },
+    { label: 'shell:tasks:', re: /shell:tasks:/ },
+    { label: 'host.goal.', re: /host\.goal\./ },
+    { label: 'host.interactive.validate', re: /host\.interactive\.validate/ },
+  ];
+  for (const filePath of [...desktopMainProdFiles, ...ipcCatalogFiles, ...rendererFiles, ...rustProdFiles]) {
+    const content = readFileSync(filePath, 'utf8');
+    const rel = relative(filePath);
+    for (const { label, re } of retiredIpcPatterns) {
+      if (re.test(content)) {
+        fail(`${rel} must not reference retired IPC / abolished reverse callback ${label} (ADR 165 Wave 3B).`);
+      }
+    }
+  }
+
+  for (const forbiddenWave2bImport of [
+    'host-runtime/index.mjs',
+    'conversation-application-service.mjs',
+    'automation-runtime-owner.mjs',
+    'usage-stats.mjs',
+    'inline-canvas-file.mjs',
+    'obligation-log.mjs',
+  ]) {
+    for (const filePath of desktopMainProdFiles) {
+      const content = readFileSync(filePath, 'utf8');
+      if (content.includes(forbiddenWave2bImport)) {
+        fail(`${relative(filePath)} must not reference retired Wave 2B module ${forbiddenWave2bImport}.`);
+      }
+    }
+  }
+
+  // ADR 165 Wave 3B Final Gate #5: Electron main entry must remain a thin shell (< 800 LOC).
   const main = readText('apps/desktop/electron/main/main.mjs');
-  const settingsService = readText('apps/desktop/electron/main/settings-application-service.mjs');
+  const mainLineCount = main.split(/\r?\n/).length - (main.endsWith('\n') ? 1 : 0);
+  if (mainLineCount >= 800) {
+    fail(`apps/desktop/electron/main/main.mjs must stay < 800 LOC (ADR 165 Wave 3B), found ${mainLineCount} LOC.`);
+  }
+  for (const required of [
+    'createClassicCoreBridge',
+    'createPeerCoreClient',
+    'classicCoreBridge.send(',
+    'classicCoreBridge.compact(',
+  ]) {
+    if (!main.includes(required)) {
+      fail(`main.mjs must route classic execution through Rust Peer Core (${required}).`);
+    }
+  }
+  for (const forbidden of [
+    'llm-chat-service',
+    'chat-runtime/',
+    'agent-host/',
+    'tsGoalRunner',
+    'llm-config-store',
+    'llm-providers.json',
+    'withModelConfigLock',
+    'refreshExpiredOAuthProviders',
+  ]) {
+    if (main.includes(forbidden)) {
+      fail(`main.mjs must not retain retired TS engine dependency: ${forbidden}`);
+    }
+  }
+
+  const peerCoreClient = readText('apps/desktop/electron/main/peer-core-client.mjs');
+  for (const required of ['isPeerCoreDaemonEnabled', 'fallbackToStdio']) {
+    if (!peerCoreClient.includes(required)) {
+      fail(`peer-core-client.mjs must preserve daemon/stdio switch (${required}).`);
+    }
+  }
+}
+
+function assertPromptBaselineIsRecorded() {
+  // ADR 165 Wave 3B: Prompt snapshot & Context Epoch ledger lives in Rust `crates/peer-core-rpc/src/diagnostics_rpc.rs`.
+  const diagnosticsRpcPath = 'crates/peer-core-rpc/src/diagnostics_rpc.rs';
+  if (!existsSync(path.join(repoRoot, diagnosticsRpcPath))) {
+    fail(`Rust diagnostics prompt snapshot RPC module is missing: ${diagnosticsRpcPath}`);
+    return;
+  }
+  const diagnosticsRpc = readText(diagnosticsRpcPath);
+  for (const snippet of [
+    'record_prompt_snapshot',
+    'handle_snapshots_list',
+    'handle_snapshots_get',
+    'handle_context_epochs_list',
+    'handle_context_epochs_events',
+    'handle_context_epochs_chain',
+    'context-epochs.jsonl',
+    'context-epoch-events.jsonl',
+  ]) {
+    if (!diagnosticsRpc.includes(snippet)) {
+      fail(`${diagnosticsRpcPath} must maintain durable prompt snapshot / Context Epoch records (${snippet}).`);
+    }
+  }
+  const settingsRpc = readText('crates/peer-core-rpc/src/settings_rpc.rs');
+  if (!settingsRpc.includes('record_prompt_snapshot')) {
+    fail('settings_rpc.rs must record an instruction_change prompt baseline on systemInstructions updates.');
+  }
+  const classicLlm = readText('crates/peer-core-rpc/src/classic_llm.rs');
+  if (!classicLlm.includes('record_prompt_snapshot')) {
+    fail('classic_llm.rs must record a model_switch prompt baseline on default provider changes.');
+  }
+  const classicRpc = readText('crates/peer-core-rpc/src/classic.rs');
+  if (!classicRpc.includes('record_prompt_snapshot')) {
+    fail('classic.rs handle_compact must record a manual_compact prompt baseline.');
+  }
+
   const dataIpcRegistrar = readText('apps/desktop/electron/main/ipc/register-data-ipc.mjs');
-  if (!main.includes('recordBaseline')) {
-    fail('manual chat:compact must record a prompt baseline after successful compaction.');
-  }
-  if (
-    !main.includes('createContextBaselineRecorder')
-    || !baselineRecorderPath
-    || !readText(baselineRecorderPath).includes('recordProviderBaseline')
-  ) {
-    fail('LLM provider default/model changes must record a Context Baseline through context-baseline-recorder.');
-  }
-  if (
-    !settingsService.includes('recordInstructionBaseline')
-    || !readText(baselineRecorderPath).includes("'instruction_change'")
-    || !readText(baselineRecorderPath).includes('systemInstructions')
-  ) {
-    fail('Configured instruction changes must record an instruction_change Context Baseline.');
-  }
-  if (!main.includes('getActiveContextEpochId')) {
-    fail('Manual compaction prompt snapshots must be anchored to the active Context Epoch.');
-  }
   if (
     !dataIpcRegistrar.includes('prompt-context-epochs:list')
     || !dataIpcRegistrar.includes('prompt-context-epochs:events')
     || !dataIpcRegistrar.includes('prompt-context-epochs:chain')
   ) {
     fail('Durable Context Epoch ledger must be queryable through typed IPC handlers.');
-  }
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  if (!chatService.includes('getActiveContextEpochId') || !chatService.includes('contextEpochId')) {
-    fail('Chat prompt snapshots must be anchored to the active Context Epoch so retries reuse the same baseline.');
   }
 
   const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
@@ -634,23 +677,14 @@ function assertPromptBaselineIsRecorded() {
 
 function assertContextAccountingPolicyIsCentralized() {
   const protocol = readText('packages/protocol/src/context-accounting.ts');
-  const pipeline = readText('packages/runtime-core/src/context-accounting-pipeline.ts');
-  const tuiController = readText('apps/tui/src/chat-controller.ts');
+  const classicHost = readText('crates/peer-cli/src/terminal/classic.rs');
+  const nativeCognition = readText('crates/peer-runtime/src/cognition.rs');
   const rendererRouter = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
-  const composerTokenUsage = readText(
-    'apps/desktop/renderer/src/chat/components/ComposerTokenUsageDisplay.tsx',
-  );
   const desktopMain = readText('apps/desktop/electron/main/main.mjs');
-  const conversationStore = readText('packages/conversation-store/src/index.mjs');
-  const tuiPersistence = readText('apps/tui/src/conversation-persistence.ts');
-  const tuiComposerStatus = readText('apps/tui/src/composer-status.ts');
-  const contextRestore = readText('apps/desktop/renderer/src/chat/state/contextRestore.ts');
-  const tokenUsageDisplay = readText('apps/desktop/renderer/src/chat/components/thread/TokenUsageDisplay.tsx');
+  const nativeCapacity = readText('crates/peer-runtime/src/context_accounting.rs');
+  const classicView = readText('crates/peer-tui/src/classic_view.rs');
   const preload = readText('apps/desktop/electron/preload/preload.cjs');
   const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
-  const compactionCoordinator = readText(
-    'apps/desktop/electron/main/chat-runtime/compaction-coordinator.mjs',
-  );
 
   if (!protocol.includes('export interface ContextAccountingSnapshot')) {
     fail('Protocol must define ContextAccountingSnapshot as the cross-host context-capacity state.');
@@ -658,17 +692,13 @@ function assertContextAccountingPolicyIsCentralized() {
   if (!protocol.includes('export function contextAccountingModelKey')) {
     fail('Protocol must own the canonical providerId::modelId context identity.');
   }
-  for (const stage of ['buildRequest', 'countRequest', 'compact', 'send', 'getUsage']) {
-    if (!pipeline.includes(stage)) {
-      fail(`runtime-core context accounting pipeline is missing stage ${stage}.`);
-    }
-  }
   for (const legacy of ['requestProjection', 'nextRequestInputTokens', 'compactionPressureTokens']) {
-    if (tuiController.includes(legacy)) {
+    const rustName = legacy.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+    if (classicHost.includes(legacy) || classicHost.includes(rustName)) {
       fail(`TUI controller must not retain legacy context state (${legacy}).`);
     }
   }
-  if (tuiController.includes("from './context-pressure.ts'")) {
+  if (!classicHost.includes('store.read_context_snapshot(') || /fn (?:estimate_context|estimate_pressure)/.test(classicHost)) {
     fail('TUI controller must consume ContextAccountingSnapshot instead of a host-local pressure estimator.');
   }
   for (const legacyPath of [
@@ -686,25 +716,9 @@ function assertContextAccountingPolicyIsCentralized() {
     fail('Legacy chat:context:projection IPC must not return.');
   }
   for (const legacy of ['nextRequestInputTokens', 'compactionPressureTokens']) {
-    if (preloadContract.includes(legacy) || compactionCoordinator.includes(legacy)) {
+    if (preloadContract.includes(legacy)) {
       fail(`Compaction IPC must not publish a parallel context-capacity field (${legacy}).`);
     }
-  }
-  // 2026-09-14（v0.0.13）决定：Runtime 内部计量状态不向用户暴露。
-  // 旧断言要求 TokenUsageDisplay 展示「Exact count drifted from provider usage」降级说明，
-  // 该内部说明已从面板移除；这里改为反向断言，防止内部计数状态被重新加回界面。
-  if (
-    /counterStatus === 'degraded'|Exact count drifted from provider usage|已降级采用 provider usage/.test(
-      tokenUsageDisplay,
-    )
-  ) {
-    fail(
-      'Desktop context display must not re-expose Runtime-internal counter state '
-      + '(counterStatus / pendingUncountedChanges); keep user-facing context copy in contextUsagePanelModel.',
-    );
-  }
-  if (/contextPending\s*\?\s*'\+'\s*:/.test(tokenUsageDisplay)) {
-    fail('Desktop context percentage must not expose pending accounting through a custom + suffix.');
   }
   const doneHandler = rendererRouter.match(
     /const offDone = clientApi\.onChatStreamDone\(([\s\S]*?)const offUsage =/,
@@ -715,115 +729,40 @@ function assertContextAccountingPolicyIsCentralized() {
   if (!normalCompletion || /persistMessages\(/.test(normalCompletion)) {
     fail('Renderer normal done handling must not replace messages after main persists context accounting.');
   }
+  const classicConversationsRpc = readText('crates/peer-core-rpc/src/classic_conversations.rs');
   for (const required of [
-    'conversationStore.getLatestContextObservation',
-    'createRestoredObservedContextAccountingSnapshot',
+    'handle_context_restored',
+    'read_context_snapshot',
   ]) {
-    if (!desktopMain.includes(required)) {
-      fail(`Desktop observed-only restore is missing durable provider evidence: ${required}.`);
+    if (!classicConversationsRpc.includes(required)) {
+      fail(`Rust Core classic.chat.context_restored is missing durable provider evidence seam: ${required}.`);
     }
+  }
+  if (!desktopMain.includes('classicCoreBridge.chatContextRestored')) {
+    fail('Desktop main.mjs must route chat:context:restored directly through classicCoreBridge.chatContextRestored.');
   }
   for (const forbidden of [
     'latestObservedUsageFromMessages',
     'getLatestObservedUsage',
   ]) {
-    if (desktopMain.includes(forbidden) || tuiPersistence.includes(forbidden)) {
+    const rustName = forbidden.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+    if (desktopMain.includes(forbidden) || [nativeCognition, nativeCapacity, classicHost].some(source => source.includes(rustName))) {
       fail(`Context restore must never read billing/message usage: ${forbidden}.`);
     }
   }
-  if (!conversationStore.includes('getLatestContextObservation')) {
-    fail('Conversation store must expose the provider-request context observation sidecar.');
-  }
   if (
-    !conversationStore.includes("path.join(storeDir, '.context-snapshots')")
-    || !conversationStore.includes('durableContextSnapshot(meta)')
+    !nativeCognition.includes('store.read_context_snapshot(&history, &key)')
+    || !/capacity\s*\.restore\(\s*saved\.as_ref\(\)/.test(nativeCognition)
+    || !nativeCapacity.includes('let observed = &v["lastObserved"]')
+    || !nativeCapacity.includes('observed["source"] == "provider_usage"')
   ) {
-    fail('Shared context snapshots must survive legacy cross-process index rewrites via a sidecar.');
-  }
-  if (!tuiPersistence.includes('store.getLatestContextObservation')) {
     fail('TUI restore must consume the shared context observation sidecar.');
   }
-  if (
-    !conversationStore.includes('recordRuntimeTurnUsage')
-    || !tuiPersistence.includes('store.recordRuntimeTurnUsage')
-  ) {
-    fail('Desktop/TUI must share the scoped runtime-turn persistence seam.');
+  if (!readText('crates/peer-store/src/conversation_execution.rs').includes('.finish_runtime_usage(')) {
+    fail('Rust peer-store must own the scoped runtime-turn persistence seam.');
   }
-  if (!contextRestore.includes("snapshot.pressureSource === 'unknown'")) {
-    fail('Desktop must restore every unknown snapshot instead of treating restored unknown as usable.');
-  }
-  if (
-    !composerTokenUsage.includes('emptyContext={conversationId == null}')
-    || !tuiComposerStatus.includes('emptyContext && accounting == null')
-  ) {
-    fail('A brand-new empty Desktop/TUI conversation must display 0%, while restored unknown stays unknown.');
-  }
-}
-
-function assertChatRuntimeAgentLoopsAreModular() {
-  const loopPaths = [
-    'apps/desktop/electron/main/chat-runtime/openai-agent-loop.mjs',
-    'apps/desktop/electron/main/chat-runtime/anthropic-agent-loop.mjs',
-  ];
-  for (const loopPath of loopPaths) {
-    if (!existsSync(path.join(repoRoot, loopPath))) {
-      fail(`Chat runtime Agent Loop module is missing: ${loopPath}`);
-    }
-  }
-
-  const chatService = readText('apps/desktop/electron/main/llm-chat-service.mjs');
-  for (const forbidden of [
-    'async function agentLoopOpenAI',
-    'async function agentLoopAnthropic',
-    'sendOpenAIChatStream',
-    'sendAnthropicMessagesStream',
-    'runCompactionCheck',
-  ]) {
-    if (chatService.includes(forbidden)) {
-      fail(`llm-chat-service.mjs must not own provider Agent Loop behavior (${forbidden}); use chat-runtime/*-agent-loop.mjs.`);
-    }
-  }
-  if (!chatService.includes('agentLoopOpenAI') || !chatService.includes('agentLoopAnthropic')) {
-    fail('llm-chat-service.mjs must compose provider Agent Loop modules instead of owning provider loops.');
-  }
-
-  const loopKernelPath = 'apps/desktop/electron/main/chat-runtime/agent-loop-kernel.mjs';
-  const loopKernel = readText(loopKernelPath);
-  if (!loopKernel.includes('handleTerminalTextResponse')) {
-    fail(`${loopKernelPath} must own provider-neutral terminal text response transitions.`);
-  }
-
-  if (existsSync(path.join(repoRoot, loopPaths[0]))) {
-    const openaiLoop = readText(loopPaths[0]);
-    for (const snippet of ['sendOpenAIChatStream', 'executeDesktopProviderRequest', 'executeModelToolCall', 'createAgentLoopKernel', 'handleTerminalTextResponse']) {
-      if (!openaiLoop.includes(snippet)) {
-        fail(`${loopPaths[0]} is missing required provider loop dependency ${snippet}.`);
-      }
-    }
-    if (
-      openaiLoop.includes('unsupportedToolClaimRetries')
-      || openaiLoop.includes('inputTokens: 0')
-      || openaiLoop.includes('claimUnsupportedToolRetry')
-      || openaiLoop.includes('emptyModelResponseError(')
-    ) {
-      fail(`${loopPaths[0]} must use chat-runtime/agent-loop-kernel.mjs for shared loop usage/retry state.`);
-    }
-  }
-  if (existsSync(path.join(repoRoot, loopPaths[1]))) {
-    const anthropicLoop = readText(loopPaths[1]);
-    for (const snippet of ['sendAnthropicMessagesStream', 'executeDesktopProviderRequest', 'executeModelToolCall', 'createAgentLoopKernel', 'handleTerminalTextResponse']) {
-      if (!anthropicLoop.includes(snippet)) {
-        fail(`${loopPaths[1]} is missing required provider loop dependency ${snippet}.`);
-      }
-    }
-    if (
-      anthropicLoop.includes('unsupportedToolClaimRetries')
-      || anthropicLoop.includes('inputTokens: 0')
-      || anthropicLoop.includes('claimUnsupportedToolRetry')
-      || anthropicLoop.includes('emptyModelResponseError(')
-    ) {
-      fail(`${loopPaths[1]} must use chat-runtime/agent-loop-kernel.mjs for shared loop usage/retry state.`);
-    }
+  if (!/None if view\.messages\.is_empty\(\)[\s\S]{0,180}Some\(0\)[\s\S]{0,60}None => None/.test(classicView)) {
+    fail('A brand-new empty TUI conversation must display 0%, while restored unknown stays unknown.');
   }
 }
 
@@ -921,7 +860,6 @@ function assertMotionPrimitivesAreCentralized() {
     'apps/desktop/renderer/src/styles/motion.css',
     'apps/desktop/renderer/src/styles/tokens.css',
     'apps/desktop/renderer/src/styles/llm-settings.css',
-    'apps/desktop/renderer/src/styles/global-workbench.css',
     'apps/desktop/renderer/src/chat/styles/chat-surface.css',
   ]);
 
@@ -957,13 +895,11 @@ function assertDesktopMainCompositionRootIsGoverned() {
   for (const required of [
     'createDesktopCompositionRoot({',
     'bindDesktopAppLifecycle({',
-    "name: 'local-runtime'",
+    "name: 'peer-core-bridge'",
     "name: 'desktop-ipc'",
     "name: 'first-main-window'",
-    'unsubscribeRuntimeEvents',
     "nativeTheme.removeListener('updated'",
-    'quickChatWindowController.destroy()',
-    'closeMcpOAuthCallback',
+    'cancelMcpOAuth',
   ]) {
     if (!main.includes(required)) {
       fail(`${mainPath} must keep governed Desktop Composition Root ownership: ${required}`);
@@ -982,24 +918,26 @@ function assertDesktopMainCompositionRootIsGoverned() {
     fail(`${mainPath} must not restore the legacy eager Desktop IPC host.`);
   }
 
-  const localRuntimeIndex = main.indexOf("name: 'local-runtime'");
+  const peerCoreIndex = main.indexOf("name: 'peer-core-bridge'");
   const desktopIpcIndex = main.indexOf("name: 'desktop-ipc'");
   const firstWindowIndex = main.indexOf("name: 'first-main-window'");
-  if (!(localRuntimeIndex < desktopIpcIndex && desktopIpcIndex < firstWindowIndex)) {
-    fail(`${mainPath} startup order must remain local-runtime -> desktop-ipc -> first-main-window.`);
+  if (!(peerCoreIndex < desktopIpcIndex && desktopIpcIndex < firstWindowIndex)) {
+    fail(`${mainPath} startup order must remain peer-core-bridge -> desktop-ipc -> first-main-window.`);
   }
 
-  const tuiFiles = collectFiles('apps/tui/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs']);
+  const tuiFiles = [...collectFiles('crates/peer-tui/src', ['.rs']), ...collectFiles('crates/peer-cli/src', ['.rs'])];
   for (const filePath of tuiFiles) {
-    if (/\.test\.[^.]+$/.test(filePath)) continue;
     const content = readFileSync(filePath, 'utf8');
     if (/apps\/desktop|desktop\/electron\/main|@peer-agent\/desktop/.test(content)) {
       fail(`${relative(filePath)} must not import or reference Desktop production source.`);
     }
   }
 
-  const runtimeNodeFiles = collectFiles('packages/runtime-node/src', ['.ts', '.js', '.mjs']);
-  for (const filePath of runtimeNodeFiles) {
+  if (existsSync(path.join(repoRoot, 'packages/runtime-node'))) {
+    fail('packages/runtime-node is retired per ADR 133 and must not be recreated.');
+  }
+  const hostRuntimeFiles = collectFiles('apps/desktop/electron/main/host-runtime', ['.ts', '.js', '.mjs']);
+  for (const filePath of hostRuntimeFiles) {
     const content = readFileSync(filePath, 'utf8');
     if (/from\s+['"]electron['"]|require\(\s*['"]electron['"]\s*\)/.test(content)) {
       fail(`${relative(filePath)} must stay host-neutral and must not import Electron.`);
@@ -1020,17 +958,10 @@ assertNoStreamReplaceChannel();
 assertConversationStreamRouterIsAppSingleton();
 assertSystemContextProtocolContracts();
 assertProviderAdaptersOwnProviderStreaming();
-assertLocalFileProviderOwnsFileRuntime();
-assertLocalShellProviderOwnsShellRuntime();
 assertToolSchemasMaterializeFromRuntimeProjection();
 assertToolPromptsAreAssetBacked();
-assertChatRuntimePermissionGateIsModular();
-assertChatRuntimeToolOrchestratorIsModular();
-assertProjectedToolExecutionUsesRuntimeProjection();
-assertChatRuntimeCompactionCoordinatorIsModular();
-assertChatRuntimeResponseGuardIsModular();
+assertDesktopConvergedOnRustCore();
 assertPromptBaselineIsRecorded();
-assertChatRuntimeAgentLoopsAreModular();
 assertContextAccountingPolicyIsCentralized();
 } else {
   fail(`Unknown architecture governance scope: ${scope}`);

@@ -1,0 +1,72 @@
+.bot-memory-health {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 0 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+}
+
+.bot-memory-health-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bot-memory-health-summary {
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.bot-memory-health[data-has-conflicts='true'] .bot-memory-health-summary {
+  color: var(--state-danger-text);
+  font-weight: 550;
+}
+
+.bot-memory-health-warn-icon {
+  flex: none;
+  color: var(--state-danger);
+}
+
+.bot-memory-tab .bot-memory-health > .bot-memory-health-action,
+.bot-memory-health > .bot-memory-health-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ui-radius-control-compact);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.bot-memory-tab .bot-memory-section > .ui-form-feedback,
+.bot-memory-section > .ui-form-feedback {
+  font-size: 12px;
+  color: var(--graphite-soft);
+}
+
+.bot-memory-tab .bot-memory-section > .ui-form-feedback p,
+.bot-memory-section > .ui-form-feedback p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: inherit;
+}
+
+.bot-memory-tab .bot-memory-section > .ui-form-feedback[role='alert'],
+.bot-memory-section > .ui-form-feedback[role='alert'] {
+  color: var(--state-danger);
+}
+
+.bot-memory-purge-confirm p {
+  margin-block: 4px;
+}

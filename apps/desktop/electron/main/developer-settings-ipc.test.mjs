@@ -19,6 +19,7 @@ function noOpSettingsServices() {
   return {
     settings: {
       get: noop,
+      getSyncMirror: noop,
       update: noop,
       exportSettings: noop,
       importSettings: noop,
@@ -27,6 +28,9 @@ function noOpSettingsServices() {
       resetDeveloperSettings: noop,
       diagnostics: noop,
       updateLocale: noop,
+      describeModelRouting: noop,
+      updateModelRouting: noop,
+      previewModelRouting: noop,
     },
     permissions: { approve: noop, deny: noop },
   };

@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body{margin:0;background:white}canvas{display:block}</style>
+<canvas aria-hidden="true" width="240" height="120"></canvas>
+<script>
+const ctx=document.querySelector('canvas').getContext('2d');
+ctx.fillStyle='rgb(13,77,141)';
+ctx.fillRect(0,0,240,120);
+document.querySelector('canvas').addEventListener('click', e => {
+  const out = document.querySelector('output') || document.body.appendChild(document.createElement('output'));
+  out.textContent = 'Canvas receipt ' + e.clientX + ',' + e.clientY + ' count ' + (++clicks);
+});
+let clicks = 0;
+</script>

@@ -41,8 +41,17 @@ export function clampWorkbenchWidth(value: number, viewportWidth: number, minWid
 }
 
 export function resolveWorkbenchResizeStage(input: WorkbenchResizeStageInput): WorkbenchResizeStage {
+  // Transient 0-width viewports (window minimize / display sleep / detached DOM)
+  // must preserve current maximized/collapsed stages instead of resetting them to false.
+  if (!Number.isFinite(input.viewportWidth) || input.viewportWidth <= 0) {
+    return {
+      ratio: 0,
+      sidebarAutoCollapsed: input.sidebarOpen ? input.sidebarAutoCollapsed : false,
+      maximized: input.maximized,
+    };
+  }
   const ratio = workbenchWidthRatio(input.workbenchWidth, input.viewportWidth);
-  let sidebarAutoCollapsed = input.sidebarAutoCollapsed;
+  let sidebarAutoCollapsed = input.sidebarOpen ? input.sidebarAutoCollapsed : false;
   if (input.sidebarOpen) {
     if (!sidebarAutoCollapsed && ratio >= WORKBENCH_SIDEBAR_COLLAPSE_RATIO) {
       sidebarAutoCollapsed = true;

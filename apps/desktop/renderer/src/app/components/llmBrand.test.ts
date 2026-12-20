@@ -13,7 +13,6 @@ const officialAssets = [
   'anthropic.png',
   'gemini.jpg',
   'xai.png',
-  'qoder.svg',
   'deepseek.png',
   'zhipu.png',
   'kimi.png',
@@ -35,7 +34,6 @@ describe('LLM brand icon resolution', () => {
     assert.equal(resolveLlmBrand({ brand: 'Anthropic', serviceTemplateId: 'anthropic-api' }), 'anthropic');
     assert.equal(resolveLlmBrand({ brand: 'Google', channelId: 'gemini' }), 'google');
     assert.equal(resolveLlmBrand({ brand: 'xAI', serviceTemplateId: 'grok-api' }), 'xai');
-    assert.equal(resolveLlmBrand({ providerName: 'Qoder CLI' }), 'qoder');
     assert.equal(resolveLlmBrand({ brand: '智谱 GLM' }), 'zhipu');
     assert.equal(resolveLlmBrand({ channelId: 'glm-coding-plan-cn' }), 'zhipu');
     assert.equal(resolveLlmBrand({ channelId: 'glm-coding-plan-global' }), 'zhipu');
@@ -58,6 +56,7 @@ describe('LLM brand icon resolution', () => {
   it('uses model family before a generic provider brand', () => {
     assert.equal(resolveLlmBrand({ providerName: 'OpenRouter', modelId: 'anthropic/claude-sonnet-4' }), 'anthropic');
     assert.equal(resolveLlmBrand({ providerName: 'OpenAI Compatible', modelId: 'deepseek-chat' }), 'deepseek');
+    assert.equal(resolveLlmBrand({ baseUrl: 'https://api.deepseek.com/v1' }), 'deepseek');
     assert.equal(resolveLlmBrand({ providerName: 'Custom', modelId: 'glm-4.7' }), 'zhipu');
     assert.equal(resolveLlmBrand({ providerName: 'Custom', modelId: 'kimi-k2.7-code' }), 'kimi');
     assert.equal(resolveLlmBrand({ providerName: 'Custom', modelId: 'MiniMax-M3' }), 'minimax');

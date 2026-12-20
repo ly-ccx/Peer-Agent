@@ -33,35 +33,31 @@ test('main delegates Electron lifecycle ownership to the desktop composition roo
   assert.doesNotMatch(mainSource, /desktopIpcRegistrationHost/);
 });
 
-test('local runtime and desktop IPC become ready before the first renderer window', () => {
-  const localRuntime = mainSource.indexOf("{ name: 'local-runtime', start: startLocalRuntime }");
+test('Peer Core bridge and desktop IPC become ready before the first renderer window', () => {
+  const peerCore = mainSource.indexOf("{ name: 'peer-core-bridge'");
   const desktopIpc = mainSource.indexOf("{ name: 'desktop-ipc', start: () => registerDesktopIpcHost() }");
   const firstWindow = mainSource.indexOf("name: 'first-main-window'");
 
-  assert.notEqual(localRuntime, -1);
+  assert.notEqual(peerCore, -1);
   assert.notEqual(desktopIpc, -1);
   assert.notEqual(firstWindow, -1);
-  assert.ok(localRuntime < desktopIpc, 'local runtime must be ready before IPC registrars capture it');
+  assert.ok(peerCore < desktopIpc, 'Peer Core bridge must start before IPC registrars expose it');
   assert.ok(desktopIpc < firstWindow, 'desktop IPC must be registered before the first window loads');
 });
 
 test('stateful Desktop owners are admitted to deterministic cleanup', () => {
   for (const expected of [
     "name: 'native-theme-listener'",
-    "name: 'local-tool-host-events'",
+    "name: 'peer-core-bridge'",
     "name: 'desktop-ipc'",
     "name: 'desktop-affordances'",
-    "name: 'conversation-change-subscription'",
-    "name: 'goal-plan-change-subscription'",
-    "name: 'mcp-oauth-callback'",
+    "name: 'mcp-oauth-sessions'",
     "name: 'catalog-ipc-main'",
     "name: 'trusted-window-registry'",
     "name: 'full-disk-access-drag-float'",
   ]) {
     assert.ok(mainSource.includes(expected), `missing composition owner: ${expected}`);
   }
-  assert.match(mainSource, /unsubscribeRuntimeEvents/);
   assert.match(mainSource, /nativeTheme\.removeListener\(['"]updated['"]/);
-  assert.match(mainSource, /quickChatWindowController\.destroy\(\)/);
   assert.match(mainSource, /stopAutoUpdater\(\)/);
 });

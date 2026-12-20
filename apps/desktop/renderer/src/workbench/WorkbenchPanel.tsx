@@ -1,122 +1,62 @@
-import { useEffect, useRef, type ReactElement } from 'react';
-import { useWorkbench, type WorkbenchTabId } from './WorkbenchContext';
-import { BrowserView } from './views/BrowserView';
-import { FilesView } from './views/FilesView';
-import { DocumentView } from './views/DocumentView';
+import { useMotionAllowed } from '../app/hooks/useMotionAllowed';
+import { ComparisonNavigationProvider, ComparisonNavigator } from './ComparisonNavigation';
+import { useResourceNavigation } from './useResourceNavigation';
+import { PeerIcon } from '../ui/icons';
+import { usePointerResize } from '../app/hooks/usePointerResize';
+import { isImeKey } from '../chat/state/compositionGuard';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
+  useWorkbench,
   WORKBENCH_MIN_WIDTH,
-  WORKBENCH_MAX_WIDTH,
   WORKBENCH_DEFAULT_WIDTH,
 } from './WorkbenchContext';
+import { BrowserView } from './views/BrowserView';
+import { DocumentView } from './views/DocumentView';
+import { useResourceWorkspace } from './ResourceWorkspaceContext';
+import { ResourceWorkspaceHeader } from './ResourceWorkspaceHeader';
+import { ResourceLauncher } from './ResourceLauncher';
+import { ResourceConversationViews } from './ResourceConversationViews';
+import { ResourceInteractiveViews } from './interactive/ResourceInteractiveViews';
+import { ResourceLayoutNotice } from './interactive/ResourceLayoutNotice';
+import { ScopedResourceNavigator } from './ScopedResourceNavigator';
+import { useResourcePresentation } from './useResourcePresentation';
+import { resourceTabIds } from './ResourceTabStrip';
 import { mountedBrowserConversations, stabilizeMountedBrowserOrder } from './browserPanelReveal';
-import {
-  WORKBENCH_MAXIMIZE_RATIO,
-  clampWorkbenchWidth,
-  resolveWorkbenchResizeStage,
-} from './workbenchResizeStages';
+import { clampWorkbenchWidth } from './workbenchResizeStages';
 
-interface TabDef {
-  readonly id: WorkbenchTabId;
-  readonly labelZh: string;
-  readonly labelEn: string;
-  readonly icon: ReactElement;
-}
-
-const ICON_PROPS = {
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
-function MaximizeIcon() {
-  return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3H3v6M15 3h6v6M9 21H3v-6M15 21h6v-6" />
-    </svg>
-  );
-}
-
-function RestoreIcon() {
-  return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6" />
-    </svg>
-  );
-}
-
-const TABS: readonly TabDef[] = [
-  {
-    id: 'plan',
-    labelZh: '计划',
-    labelEn: 'Plan',
-    icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <circle cx="12" cy="12" r="5" />
-        <circle cx="12" cy="12" r="1.5" />
-      </svg>
-    ),
+/** Preserves mounted view DOM/state while skipping React reconciliation when hidden or closed. */
+const FreezeWhenHidden = memo(
+  function FreezeWhenHidden({ children }: { readonly active: boolean; readonly children: ReactNode }) {
+    return <>{children}</>;
   },
-  {
-    id: 'browser',
-    labelZh: '浏览器',
-    labelEn: 'Browser',
-    icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18" />
-        <path d="M12 3a14 14 0 0 1 0 18" />
-        <path d="M12 3a14 14 0 0 0 0 18" />
-      </svg>
-    ),
-  },
-  {
-    id: 'files',
-    labelZh: '文件',
-    labelEn: 'Files',
-    icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-      </svg>
-    ),
-  },
-  {
-    id: 'documents',
-    labelZh: '文档',
-    labelEn: 'Documents',
-    icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M6 3h8l4 4v14H6z" />
-        <path d="M14 3v5h5" />
-        <path d="M9 13h6M9 17h6" />
-      </svg>
-    ),
-  },
-];
+  (prev, next) => !prev.active && !next.active,
+);
 
 interface WorkbenchPanelProps {
+  readonly resourceMode?: boolean;
+  readonly resourceVisible?: boolean;
+  readonly resourceWidthLimit?: number;
+  readonly resourceExiting?: boolean;
+  readonly botWorkspaceId?: string;
   readonly isZh: boolean;
   readonly workspacePath: string | null;
 }
 
-export function WorkbenchPanel({ isZh, workspacePath }: WorkbenchPanelProps) {
+export function WorkbenchPanel({
+  isZh,
+  resourceVisible = true,
+  resourceWidthLimit,
+  resourceExiting = false,
+  botWorkspaceId,
+}: WorkbenchPanelProps) {
   const {
-    open,
+    open: requestedOpen,
     width,
     maximized,
-    activeTab,
+    activeTab: selectedTab,
     setActiveTab,
     setWidth,
     setMaximized,
-    hasGoalPlan,
-    registerGoalSlot,
-    sidebarAutoCollapsed,
-    setSidebarAutoCollapsed,
-    sidebarOpen,
     conversationId,
     browserSession,
     setBrowserSession,
@@ -124,19 +64,28 @@ export function WorkbenchPanel({ isZh, workspacePath }: WorkbenchPanelProps) {
     resolveBrowserSession,
     documentSession,
     setDocumentSession,
-    layoutHost,
     preparedBrowserConversations,
+    requestedBrowserConversations,
   } = useWorkbench();
+  const workspace = useResourceWorkspace();
+  const activeTab = workspace?.effectiveTab ?? (selectedTab === 'details' ? 'launcher' : selectedTab);
+  const auxiliaryMotion = useMotionAllowed();
+  const navigation = useResourceNavigation(botWorkspaceId, activeTab, setActiveTab);
+  const filesVisible = activeTab === 'files' || navigation.mode === 'files';
+  const showingDetails = !!workspace?.detailActive && !!workspace.detail;
+  const interactiveOpen = requestedOpen && resourceVisible;
+  const open = (requestedOpen || resourceExiting) && resourceVisible;
+  const presentation = useResourcePresentation(true, isZh, workspace);
 
-  const goalSlotRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    registerGoalSlot(goalSlotRef.current);
-    return () => registerGoalSlot(null);
-  }, [registerGoalSlot]);
+    if (activeTab === 'conversations' && !workspace?.conversations.length) setActiveTab('launcher');
+    if (activeTab === 'interactive' && !workspace?.interactiveTabs.length && workspace?.interactiveLayoutState.phase !== 'loading') setActiveTab('launcher');
+  }, [activeTab, setActiveTab, workspace?.conversations.length, workspace?.interactiveTabs.length, workspace?.interactiveLayoutState.phase]);
+
+  const panelRef = useRef<HTMLElement | null>(null);
 
   // Electron <webview> 在宿主节点被 React 重排（insertBefore）时会销毁 guest。
   // 活页集合用 LRU，渲染顺序必须「只追加 / 只删除」，切回同一会话才能复用 WebContents。
-  // 顺序只存在 ref 里：当帧就能算出稳定名单，不必 setState 再渲一次。
   const rawMountedBrowserIds = mountedBrowserConversations(
     conversationId,
     preparedBrowserConversations,
@@ -144,261 +93,236 @@ export function WorkbenchPanel({ isZh, workspacePath }: WorkbenchPanelProps) {
   const browserMountOrderRef = useRef<string[]>([]);
   const mountedBrowserIds = stabilizeMountedBrowserOrder(
     browserMountOrderRef.current,
-    rawMountedBrowserIds,
+    rawMountedBrowserIds.filter(id => browserMountOrderRef.current.includes(id)
+      || requestedBrowserConversations.includes(id)
+      || (id === conversationId && interactiveOpen && activeTab === 'browser')),
   );
   browserMountOrderRef.current = mountedBrowserIds;
 
-  // 拖拽分隔线。
-  // Electron <webview> 会在 guest 层吃掉 pointerup：分隔条停在 data-active，
-  // 跟手宽度也写不回去。拖拽会话必须 pointer capture + cancel 清理，
-  // 并关掉 width/grid 过渡、暂时禁用 webview 的 pointer-events。
-  const draggingRef = useRef(false);
-  const startXRef = useRef(0);
-  const startWidthRef = useRef(width);
+  const resize = usePointerResize();
+  const [browserWidth, setBrowserWidth] = useState(400);
+  const browserPanel = activeTab === 'browser';
+  const minWidth = browserPanel ? 340 : WORKBENCH_MIN_WIDTH;
+  const layoutLimit = resourceWidthLimit ?? minWidth;
+  const resizeLimit = browserPanel ? Math.min(560, layoutLimit) : layoutLimit;
+  const preferredWidth = browserPanel ? browserWidth : width;
+  const saveWidth = browserPanel ? setBrowserWidth : setWidth;
+  const displayedWidth = Math.min(preferredWidth, resizeLimit);
+  const tabsId = useId();
 
-  const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
-    ev.preventDefault();
-    const resizer = ev.currentTarget;
-    const pointerId = ev.pointerId;
-    resizer.dataset.active = 'true';
-    draggingRef.current = true;
-    startXRef.current = ev.clientX;
-    startWidthRef.current = maximized ? window.innerWidth : width;
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = 'col-resize';
-    if (layoutHost === 'root') {
-      document.documentElement.dataset.workbenchResizing = 'true';
-    }
-    try {
-      resizer.setPointerCapture(pointerId);
-    } catch {
-      // pointer 可能已离开；后续仍靠 window 监听与 webview pointer-events 兜底。
-    }
-
-    // 上限跟全屏比例链走：至少能拖过 WORKBENCH_MAXIMIZE_RATIO（0.8）进全屏，实际允许拖满窗口。
-    const computeUpper = () =>
-      Math.max(WORKBENCH_MIN_WIDTH, Math.floor(window.innerWidth * Math.max(1, WORKBENCH_MAXIMIZE_RATIO)));
-
-    // 拖拽期间本地跟踪渐进阶段，避免每帧 setState；仅在阈值穿越时落 React 状态。
-    let autoCollapsed = sidebarAutoCollapsed;
-    let liveMaximized = maximized;
-    let rafId = 0;
-    let pendingWidth: number | null = null;
-
-    const applyWidth = (next: number) => {
-      if (layoutHost === 'root') {
-        document.documentElement.style.setProperty('--za-workbench-width', `${next}px`);
-      }
-      // 面板宽度走 inline style（抽屉/local host 不投影到 :root CSS 变量）。
-      const panel = resizer.parentElement;
-      if (panel) panel.style.width = `${next}px`;
-
-      const stage = resolveWorkbenchResizeStage({
-        viewportWidth: window.innerWidth,
-        workbenchWidth: next,
-        sidebarOpen,
-        sidebarAutoCollapsed: autoCollapsed,
-        maximized: liveMaximized,
-      });
-      // 仅当用户未「主动收起」左栏时，右侧拖拽才有权自动收/展左栏。
-      // 阶段切换会触发 React 重绘，必须同步 width，否则 inline 跟手宽度会被旧 state 冲掉。
-      if (sidebarOpen && stage.sidebarAutoCollapsed !== autoCollapsed) {
-        autoCollapsed = stage.sidebarAutoCollapsed;
-        setWidth(next);
-        setSidebarAutoCollapsed(autoCollapsed);
-      }
-      if (stage.maximized !== liveMaximized) {
-        liveMaximized = stage.maximized;
-        setWidth(next);
-        setMaximized(liveMaximized);
-      }
-    };
-
-    const flush = () => {
-      rafId = 0;
-      if (pendingWidth == null) return;
-      const next = pendingWidth;
-      pendingWidth = null;
-      applyWidth(next);
-    };
-
-    const onMove = (e: PointerEvent) => {
-      if (!draggingRef.current) return;
-      const dx = startXRef.current - e.clientX;
-      pendingWidth = clampWorkbenchWidth(
-        startWidthRef.current + dx,
-        computeUpper(),
-        WORKBENCH_MIN_WIDTH,
-      );
-      if (!rafId) rafId = requestAnimationFrame(flush);
-    };
-
-    const onUp = () => {
-      if (!draggingRef.current) return;
-      draggingRef.current = false;
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      flush();
-      delete resizer.dataset.active;
-      document.body.style.userSelect = '';
-      document.body.style.cursor = '';
-      delete document.documentElement.dataset.workbenchResizing;
-      try {
-        if (resizer.hasPointerCapture(pointerId)) {
-          resizer.releasePointerCapture(pointerId);
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    const resizer = event.currentTarget, panel = panelRef.current;
+    const startX = event.clientX, startWidth = maximized ? window.innerWidth : displayedWidth;
+    let nextWidth = startWidth;
+    const started = resize.start(event, {
+      onMove: clientX => {
+        nextWidth = clampWorkbenchWidth(startWidth + startX - clientX, resizeLimit, minWidth);
+        if (panel) panel.style.width = `${nextWidth}px`;
+      },
+      onEnd: committed => {
+        delete resizer.dataset.active;
+        if (committed) saveWidth(nextWidth);
+        else {
+          if (panel) panel.style.width = maximized ? '100%' : `${displayedWidth}px`;
+          saveWidth(preferredWidth);
+          setMaximized(maximized);
         }
-      } catch {
-        // already released
-      }
-      const panel = resizer.parentElement;
-      const fromPanel = panel ? parseInt(panel.style.width, 10) : NaN;
-      const fromVar = parseInt(
-        document.documentElement.style.getPropertyValue('--za-workbench-width'),
-        10,
-      );
-      const finalWidth = Number.isFinite(fromPanel) ? fromPanel : fromVar;
-      if (Number.isFinite(finalWidth)) setWidth(finalWidth);
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      window.removeEventListener('blur', onUp);
-      resizer.removeEventListener('lostpointercapture', onUp);
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-    window.addEventListener('blur', onUp);
-    resizer.addEventListener('lostpointercapture', onUp);
+      },
+    });
+    if (started) resizer.dataset.active = 'true';
   };
 
   const onDoubleClick = () => {
+    resize.cancel();
     setWidth(WORKBENCH_DEFAULT_WIDTH);
+    setMaximized(false);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const STEP = 16;
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      setWidth(width + STEP);
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      setWidth(width - STEP);
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setWidth(WORKBENCH_MAX_WIDTH);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      setWidth(WORKBENCH_MIN_WIDTH);
-    }
+    if (isImeKey(e.nativeEvent)) return;
+    const STEP = 16, current = maximized ? window.innerWidth : displayedWidth;
+    const next = e.key === 'ArrowLeft' ? current + STEP : e.key === 'ArrowRight' ? current - STEP
+      : e.key === 'Home' ? minWidth : e.key === 'End' ? Math.max(minWidth, resizeLimit) : null;
+    if (next === null) return;
+    e.preventDefault();
+    resize.cancel();
+    setMaximized(false);
+    saveWidth(clampWorkbenchWidth(next, resizeLimit, minWidth));
   };
 
-  // 收起态：组件保持挂载用于 Goal portal target，整体不可见。
+  const resizer = open ? (
+    <div
+      className="workbench-resizer resource-workspace-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-valuemin={minWidth} aria-valuemax={Math.max(minWidth, resizeLimit)} aria-valuenow={maximized ? window.innerWidth : displayedWidth}
+      aria-label={isZh ? '拖拽调整工作台宽度' : 'Resize workbench'}
+      aria-hidden={!interactiveOpen}
+      inert={!interactiveOpen}
+      tabIndex={0}
+      onPointerDown={onPointerDown}
+      onDoubleClick={onDoubleClick}
+      onKeyDown={onKeyDown}
+    />
+  ) : null;
+
   return (
-    <aside
-      className={`workbench-panel${open ? ' workbench-panel--open' : ''}${maximized ? ' workbench-panel--maximized' : ''}`}
-      aria-hidden={!open}
-      style={{ width: open ? (maximized ? '100%' : `${width}px`) : 0 }}
-    >
-      {open ? (
+    <ComparisonNavigationProvider workspaceId={botWorkspaceId ?? ''}>
+      {resizer}
+      <aside
+        ref={node => { panelRef.current = node; navigation.ref.current = node; }}
+        className={`workbench-panel resource-workspace${open ? ' workbench-panel--open' : ''}${maximized ? ' workbench-panel--maximized' : ''}`}
+        aria-hidden={!interactiveOpen}
+        inert={!interactiveOpen}
+        data-resource-aux-motion={auxiliaryMotion}
+        data-resource-exiting={resourceExiting}
+        style={{ width: open ? (maximized ? '100%' : `${displayedWidth}px`) : 0 }}
+      >
+        <ResourceWorkspaceHeader isZh={isZh} presentation={presentation} idPrefix={tabsId} />
+        <ResourceLayoutNotice isZh={isZh} />
         <div
-          className="workbench-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={isZh ? '拖拽调整工作台宽度' : 'Resize workbench'}
-          tabIndex={0}
-          onPointerDown={onPointerDown}
-          onDoubleClick={onDoubleClick}
-          onKeyDown={onKeyDown}
-        />
-      ) : null}
-
-      <div className="workbench-tab-rail" role="tablist" aria-orientation="horizontal">
-        {TABS.map((tab) => {
-          const disabled = tab.id === 'plan' && !hasGoalPlan;
-          const selected = activeTab === tab.id;
-          const label = disabled
-            ? isZh ? '暂无计划' : 'No active plan'
-            : isZh ? tab.labelZh : tab.labelEn;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              className={`workbench-tab${selected ? ' workbench-tab--active' : ''}${
-                disabled ? ' workbench-tab--disabled' : ''
-              }`}
-              aria-label={label}
-              aria-selected={selected}
-              aria-disabled={disabled}
-              tabIndex={selected ? 0 : -1}
-              title={label}
-              onClick={() => {
-                if (disabled) return;
-                setActiveTab(tab.id);
-              }}
-            >
-              <span className="workbench-tab-icon" aria-hidden="true">{tab.icon}</span>
-            </button>
-          );
-        })}
-        <button
-          type="button"
-          className="workbench-maximize-button"
-          aria-label={maximized ? (isZh ? '恢复 Workbench' : 'Restore Workbench') : (isZh ? '放大 Workbench' : 'Maximize Workbench')}
-          aria-pressed={maximized}
-          title={maximized ? (isZh ? '恢复' : 'Restore') : (isZh ? '放大' : 'Maximize')}
-          onClick={() => setMaximized(!maximized)}
+          className="workbench-view-slot"
+          data-resource-auxiliary={navigation.mode ?? undefined}
+          id={`${tabsId}-content`}
+          role={!showingDetails && presentation.active ? 'tabpanel' : 'region'}
+          aria-labelledby={!showingDetails && presentation.active ? resourceTabIds(tabsId, presentation.active).tab : undefined}
         >
-          <span aria-hidden="true">{maximized ? <RestoreIcon /> : <MaximizeIcon />}</span>
-        </button>
-      </div>
-
-      <div className="workbench-view-slot">
-        <div
-          className="workbench-view workbench-view--goal"
-          data-active={activeTab === 'plan'}
-          ref={goalSlotRef}
-        />
-        {mountedBrowserIds.map((id) => (
-          <div
-            key={`mounted-browser-${id}`}
-            className={`workbench-view workbench-view--browser${id === conversationId ? '' : ' workbench-view--prepared-browser'}`}
-            data-active={id === conversationId ? activeTab === 'browser' : false}
-            aria-hidden={id === conversationId ? undefined : true}
-          >
-            <BrowserView
-              isZh={isZh}
-              conversationId={id}
-              session={id === conversationId ? browserSession : resolveBrowserSession(id)}
-              onSessionChange={id === conversationId
-                ? setBrowserSession
-                : (next) => setBrowserSessionFor(id, next)}
-              claimForeground={id === conversationId}
+          {workspace?.detail ? (
+            <div
+              ref={workspace.bindDetailTarget}
+              className="workbench-view resource-details-slot"
+              data-active={showingDetails}
+              inert={!showingDetails}
+              aria-hidden={!showingDetails}
+              role="region"
+              aria-label={workspace.detail.title}
             />
+          ) : null}
+          <FreezeWhenHidden active={interactiveOpen && activeTab === 'conversations'}>
+            <ResourceConversationViews isZh={isZh} visible={activeTab === 'conversations'} active={interactiveOpen} />
+          </FreezeWhenHidden>
+          <FreezeWhenHidden active={interactiveOpen && activeTab === 'interactive'}>
+            <ResourceInteractiveViews isZh={isZh} visible={activeTab === 'interactive'} active={interactiveOpen} />
+          </FreezeWhenHidden>
+          <div className="workbench-view" data-active={activeTab === 'launcher'} inert={activeTab !== 'launcher'} aria-hidden={activeTab !== 'launcher'}>
+            <FreezeWhenHidden active={interactiveOpen && activeTab === 'launcher'}>
+              <ResourceLauncher
+                key={botWorkspaceId}
+                isZh={isZh}
+                active={interactiveOpen && activeTab === 'launcher'}
+                recent={presentation.recent}
+                onChanges={() => setActiveTab('changes')}
+                onBrowseFiles={() => {
+                  if (botWorkspaceId && workspace) workspace.openReference({ kind: 'directory', workspaceId: botWorkspaceId, path: '.' });
+                  else navigation.toggle('files');
+                }}
+              />
+            </FreezeWhenHidden>
           </div>
-        ))}
-        <div
-          className="workbench-view workbench-view--files"
-          data-active={activeTab === 'files'}
-        >
-          <FilesView isZh={isZh} workspacePath={workspacePath} />
+          {mountedBrowserIds.map((id) => (
+            <div
+              key={`mounted-browser-${id}`}
+              className={`workbench-view workbench-view--browser${id === conversationId ? '' : ' workbench-view--prepared-browser'}`}
+              data-active={id === conversationId ? activeTab === 'browser' : false}
+              role={id === conversationId ? 'tabpanel' : undefined}
+              id={id === conversationId ? `${tabsId}-panel-browser` : undefined}
+              aria-labelledby={id === conversationId ? `${tabsId}-tab-browser` : undefined}
+              tabIndex={0}
+              inert={id !== conversationId || activeTab !== 'browser'}
+              aria-hidden={id !== conversationId || activeTab !== 'browser'}
+            >
+              <BrowserView
+                isZh={isZh}
+                conversationId={id}
+                session={id === conversationId ? browserSession : resolveBrowserSession(id)}
+                onSessionChange={id === conversationId
+                  ? setBrowserSession
+                  : (next) => setBrowserSessionFor(id, next)}
+                claimForeground={id === conversationId && interactiveOpen && activeTab === 'browser'}
+                hideTabStrip
+                lazyTabs
+                suspendBlank={activeTab !== 'browser'}
+              />
+            </div>
+          ))}
+          <div
+            className={`workbench-view workbench-view--files${navigation.mode === 'files' ? ' resource-aux-pane' : ''}`}
+            data-active={filesVisible}
+            role="region"
+            aria-label={isZh ? '文件导航' : 'File navigation'}
+            id={`${tabsId}-panel-files`}
+            tabIndex={0}
+            inert={!filesVisible}
+            aria-hidden={!filesVisible}
+          >
+            <FreezeWhenHidden active={interactiveOpen && filesVisible}>
+              {navigation.mode === 'files' ? <AuxiliaryHeading isZh={isZh} onClose={navigation.close} /> : null}
+              <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} active={interactiveOpen && filesVisible} />
+            </FreezeWhenHidden>
+          </div>
+          <div
+            className="workbench-view workbench-view--documents"
+            data-active={activeTab === 'documents'}
+            role="tabpanel"
+            id={`${tabsId}-panel-documents`}
+            aria-labelledby={`${tabsId}-tab-documents`}
+            tabIndex={0}
+            inert={activeTab !== 'documents'}
+            aria-hidden={activeTab !== 'documents'}
+          >
+            <FreezeWhenHidden active={interactiveOpen && activeTab === 'documents'}>
+              {!!botWorkspaceId && !!conversationId ? (
+                <DocumentView
+                  isZh={isZh}
+                  session={documentSession}
+                  onSessionChange={setDocumentSession}
+                  onBrowseFiles={() => {
+                    if (botWorkspaceId && workspace) workspace.openReference({ kind: 'directory', workspaceId: botWorkspaceId, path: '.' });
+                    else setActiveTab('files');
+                  }}
+                  hideTabStrip
+                  botWorkspaceId={botWorkspaceId}
+                  visible={interactiveOpen && activeTab === 'documents'}
+                />
+              ) : null}
+            </FreezeWhenHidden>
+          </div>
+          <div className="workbench-view" data-active={activeTab === 'changes'} inert={activeTab !== 'changes'} aria-hidden={activeTab !== 'changes'}>
+            <FreezeWhenHidden active={interactiveOpen && activeTab === 'changes'}>
+              <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} changes active={interactiveOpen && activeTab === 'changes'} />
+            </FreezeWhenHidden>
+          </div>
+          <div className="workbench-view" data-active={activeTab === 'directories'} inert={activeTab !== 'directories'} aria-hidden={activeTab !== 'directories'}>
+            <FreezeWhenHidden active={interactiveOpen && activeTab === 'directories'}>
+              <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} tabbed active={interactiveOpen && activeTab === 'directories'} />
+            </FreezeWhenHidden>
+          </div>
+          <aside
+            className="resource-aux-pane resource-comparison-sidebar"
+            data-active={navigation.mode === 'changes'}
+            hidden={navigation.mode !== 'changes'}
+            inert={navigation.mode !== 'changes'}
+            aria-label={isZh ? '变更导航' : 'Changes navigation'}
+          >
+            <FreezeWhenHidden active={interactiveOpen && navigation.mode === 'changes'}>
+              <AuxiliaryHeading isZh={isZh} onClose={navigation.close} />
+              <ComparisonNavigator isZh={isZh} />
+            </FreezeWhenHidden>
+          </aside>
         </div>
-        <div
-          className="workbench-view workbench-view--documents"
-          data-active={activeTab === 'documents'}
-        >
-          <DocumentView
-            isZh={isZh}
-            session={documentSession}
-            onSessionChange={setDocumentSession}
-            onBrowseFiles={() => setActiveTab('files')}
-          />
-        </div>
+      </aside>
+    </ComparisonNavigationProvider>
+  );
+}
 
-      </div>
-    </aside>
+function AuxiliaryHeading({ isZh, onClose }: { readonly isZh: boolean; readonly onClose: () => void }) {
+  return (
+    <div className="resource-aux-heading">
+      <span>{isZh ? '导航' : 'Navigation'}</span>
+      <button type="button" className="ui-button" onClick={onClose} aria-label={isZh ? '收起辅助导航' : 'Collapse auxiliary navigation'}>
+        <PeerIcon name="close" size={14} />
+      </button>
+    </div>
   );
 }

@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>Child controls</title>
+<style>*{box-sizing:border-box}body{margin:0}#scroll{height:130px;overflow:auto}#pad{height:56px}#hit{margin-left:32px;width:128px;height:40px}#hit { position:relative }
+#hit::after { content:""; position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:10px; height:10px; background:rgb(23,157,113); pointer-events:none }</style>
+<div id="scroll"><div id="pad"></div><button id="hit">Child target</button><input aria-label="Child notes"><div style="height:600px"></div></div>
+<script>
+window.events=[];window.keys=[];hit.onkeyup=e=>keys.push(e.key)
+hit.onclick=e=>{const r=hit.getBoundingClientRect();events.push([e.clientX-Math.floor(r.x+r.width/2),e.clientY-Math.floor(r.y+r.height/2)])}
+</script>

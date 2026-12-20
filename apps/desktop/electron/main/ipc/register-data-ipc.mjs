@@ -7,7 +7,38 @@ function owner(owner, register) {
   return Object.freeze({ owner, register });
 }
 
-export function createDataIpcRegistrations({ conversations, promptSnapshots, usage } = {}) {
+export function createDataIpcRegistrations({ conversations, promptSnapshots, runtime, usage, bridge } = {}) {
+  if (bridge) {
+    conversations ||= {
+      list: bridge.listConversations, search: bridge.searchConversations,
+      create: bridge.createConversation, get: bridge.getConversation,
+      updateTitle: bridge.updateConversationTitle, updateMode: bridge.updateConversationMode,
+      updateFastMode: bridge.updateConversationFastMode,
+      updatePreferredExecutionIsolation: bridge.updateConversationPreferredExecutionIsolation,
+      updateModelEffort: bridge.updateConversationModelEffort,
+      appendMessage: bridge.appendConversationMessage, updateLastMessage: bridge.updateConversationLastMessage,
+      replaceMessages: bridge.replaceConversationMessages, archive: bridge.archiveConversation,
+      restore: bridge.restoreConversation, pin: bridge.pinConversation,
+      unpin: bridge.unpinConversation, reorderPinned: bridge.reorderPinnedConversations,
+      autoArchive: (p = {}) => bridge.autoArchiveConversations({
+        before: p?.before,
+        excludeIds: [...new Set([...(Array.isArray(p?.excludeIds) ? p.excludeIds : []), ...(bridge.listActiveSync().conversationIds ?? [])])],
+      }),
+      remove: bridge.deleteConversation, addUsage: bridge.addConversationUsage,
+    };
+    promptSnapshots ||= {
+      list: bridge.promptSnapshotsList,
+      get: bridge.promptSnapshotsGet,
+      listContextEpochs: bridge.promptContextEpochsList,
+      listContextEpochEvents: bridge.promptContextEpochEvents,
+      getContextEpochChain: bridge.promptContextEpochChain,
+    };
+    runtime ||= bridge;
+    usage ||= {
+      snapshot: bridge.usageGetSnapshot, stats: bridge.getUsageStats,
+      daily: bridge.getUsageDaily, day: bridge.getUsageDay, cacheHitRate: bridge.getUsageCacheHitRate,
+    };
+  }
   const conversation = {
     list: assertFunction(conversations?.list, 'conversations.list'),
     search: assertFunction(conversations?.search, 'conversations.search'),
@@ -59,6 +90,7 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, usa
     ),
   };
   const usagePorts = {
+    snapshot: assertFunction(usage?.snapshot, 'usage.snapshot'),
     stats: assertFunction(usage?.stats, 'usage.stats'),
     daily: assertFunction(usage?.daily, 'usage.daily'),
     day: assertFunction(usage?.day, 'usage.day'),
@@ -116,7 +148,42 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, usa
           limit: params?.limit,
         }));
     }),
+    owner('computer-use-ipc', (ipc) => {
+      ipc.handle('computer-use:hotkey:status', () => runtime.computerUseHotkeyStatus());
+      ipc.handle('computer-use:policy:get', () => runtime.computerUsePolicyGet());
+      ipc.handle('computer-use:policy:update', (_event, request) => runtime.computerUsePolicyUpdate(request));
+      ipc.handle('computer-use:preflight', () => runtime.computerUsePreflight());
+      ipc.handle('computer-use:emergency-stop', () => runtime.computerUseEmergencyStop());
+      ipc.handle('computer-use:action:execute', (_event, request) => runtime.computerUseActionExecute(request));
+    }),
+    owner('sandbox-ipc', (ipc) => {
+      ipc.handle('sandbox:status', () => runtime.sandboxStatus());
+      ipc.handle('sandbox:hooks:list', () => runtime.sandboxHooksList());
+    }),
+    owner('runtime-ipc', (ipc) => {
+      ipc.handle('runtime:list', () => runtime.runtimeList());
+      ipc.handle('runtime:manifests:list', () => runtime.runtimeManifestsList());
+      ipc.handle('runtime:instances:list', () => runtime.runtimeInstancesList());
+      ipc.handle('runtime:instances:upsert', (_event, params) => runtime.runtimeInstancesUpsert(params));
+      ipc.handle('runtime:instances:delete', (_event, params) => runtime.runtimeInstancesDelete(params));
+      ipc.handle('runtime:instances:set-default', (_event, params) => runtime.runtimeInstancesSetDefault(params));
+      ipc.handle('runtime:instances:probe', (_event, params) => runtime.runtimeInstancesProbe(params));
+      ipc.handle('runtime:probe', (_event, params) => runtime.runtimeProbe(params));
+      ipc.handle('runtime:install', (_event, params) => runtime.runtimeInstall(params));
+      ipc.handle('runtime:pool:status', () => runtime.runtimePoolStatus());
+      ipc.handle('runtime:pool:release', (_event, params) => runtime.runtimePoolRelease(params));
+    }),
+
+    owner('daemon-remote-access-ipc', (ipc) => {
+      ipc.handle('daemon-remote-access:status', () => runtime.remoteAccessStatus());
+      ipc.handle('daemon-remote-access:set-config', (_event, params) => runtime.remoteAccessSetConfig(params));
+      ipc.handle('daemon-remote-access:create-pairing', () => runtime.remoteAccessCreatePairing());
+      ipc.handle('daemon-remote-access:confirm-pairing', (_event, params) => runtime.remoteAccessConfirmPairing(params));
+      ipc.handle('daemon-remote-access:list-devices', () => runtime.remoteAccessListDevices());
+      ipc.handle('daemon-remote-access:revoke-device', (_event, params) => runtime.remoteAccessRevokeDevice(params));
+    }),
     owner('usage-ipc', (ipc) => {
+      ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));
       ipc.handle('usage:stats', () => usagePorts.stats());
       ipc.handle('usage:daily', (_event, params) => usagePorts.daily({ range: params?.range }));
       ipc.handle('usage:day', (_event, params) => usagePorts.day({ date: params?.date }));

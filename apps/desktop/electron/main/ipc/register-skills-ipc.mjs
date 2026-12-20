@@ -7,12 +7,44 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createSkillsIpcRegistrations({ skills } = {}) {
+export function createSkillsIpcRegistrations({
+  skills, bridge, disableLocalSkill = false, skillSourceRoots = [], builtinMarketplaceCatalogRoot = '', getViewingBotId = () => null,
+} = {}) {
+  if (!skills && bridge) {
+    const guard = (fn, empty = null) => (...args) => {
+      if (disableLocalSkill) { if (empty !== null) return empty; throw new Error('skill_store_not_available'); }
+      return fn(...args);
+    };
+    skills = {
+      listInstallTargets: () => bridge.listSkillInstallTargets({ viewingBotId: getViewingBotId() }),
+      list: guard((wp) => bridge.listSkills(wp), []),
+      getDetail: guard((id, wp) => bridge.getSkillDetail(id, wp)),
+      refresh: guard((wp) => bridge.refreshSkills(wp), []),
+      upload: guard((zipBase64) => bridge.uploadSkillZip({ zipBase64 })),
+      saveFromPrompt: guard((req) => bridge.saveSkillFromPrompt(req)),
+      enable: guard((id, wp) => bridge.enableSkill(id, wp)),
+      disable: guard((id, wp) => bridge.disableSkill(id, wp)),
+      listAvailable: guard(() => bridge.listAvailableSkills({ sourceRoots: skillSourceRoots }), []),
+      link: guard((id) => bridge.linkSkill(id, { sourceRoots: skillSourceRoots })),
+      unlink: guard((id) => bridge.unlinkSkill(id)),
+      uninstall: guard((id, wp) => bridge.uninstallSkill(id, wp)),
+      marketplaceList: () => bridge.marketplaceList({ catalogRoot: builtinMarketplaceCatalogRoot }),
+      marketplaceGetDetail: (id) => bridge.marketplaceGetDetail(id, { catalogRoot: builtinMarketplaceCatalogRoot }),
+      marketplaceInstall: (id) => bridge.marketplaceInstall(id, { catalogRoot: builtinMarketplaceCatalogRoot }),
+      skillHubQuery: bridge.skillHubQuery, skillHubGetDetail: bridge.skillHubGetDetail,
+      skillHubGetStatus: bridge.skillHubGetStatus, skillHubSync: bridge.skillHubSync,
+      skillHubInstall: bridge.skillHubInstall, skillHubListCategories: bridge.skillHubListCategories,
+      qoderQuery: bridge.qoderQuery, qoderGetDetail: bridge.qoderGetDetail,
+      qoderInstall: bridge.qoderInstall, qoderListTaxonomies: bridge.qoderListTaxonomies,
+    };
+  }
   const ports = {
     list: assertFunction(skills?.list, 'skills.list'),
+    listInstallTargets: assertFunction(skills?.listInstallTargets, 'skills.listInstallTargets'),
     getDetail: assertFunction(skills?.getDetail, 'skills.getDetail'),
     refresh: assertFunction(skills?.refresh, 'skills.refresh'),
     upload: assertFunction(skills?.upload, 'skills.upload'),
+    saveFromPrompt: assertFunction(skills?.saveFromPrompt, 'skills.saveFromPrompt'),
     enable: assertFunction(skills?.enable, 'skills.enable'),
     disable: assertFunction(skills?.disable, 'skills.disable'),
     listAvailable: assertFunction(skills?.listAvailable, 'skills.listAvailable'),
@@ -37,9 +69,11 @@ export function createSkillsIpcRegistrations({ skills } = {}) {
   return Object.freeze([
     owner('skills-ipc', (ipc) => {
       ipc.handle('skills:list', (_event, { workspacePaths } = {}) => ports.list(workspacePaths));
+      ipc.handle('skills:list-install-targets', () => ports.listInstallTargets());
       ipc.handle('skills:get-detail', (_event, { skillId, workspacePath } = {}) => ports.getDetail(skillId, workspacePath));
       ipc.handle('skills:refresh', (_event, { workspacePaths } = {}) => ports.refresh(workspacePaths));
       ipc.handle('skills:upload', (_event, { zipBase64 }) => ports.upload(zipBase64));
+      ipc.handle('skills:save-from-prompt', (_event, request) => ports.saveFromPrompt(request));
       ipc.handle('skills:enable', (_event, { skillId, workspacePath } = {}) => ports.enable(skillId, workspacePath));
       ipc.handle('skills:disable', (_event, { skillId, workspacePath } = {}) => ports.disable(skillId, workspacePath));
       ipc.handle('skills:list-available', () => ports.listAvailable());

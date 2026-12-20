@@ -1,4 +1,7 @@
+import type { ChannelLocalBudgetSnapshot, LlmProviderConfigView, UnifiedUsageSnapshot, UsageQuotaChannel } from "@peer-agent/protocol";
 import type { LlmSubscriptionQuota, LlmSubscriptionQuotaWindow } from '@peer-agent/protocol';
+import { createI18n } from '@peer-agent/i18n';
+import { groupQuotaEntriesByChannel, presentQuotaChannel } from '../../project-agent/usage/groupQuotaEntriesByChannel.ts';
 
 const locale = (zh: boolean) => zh ? 'zh-CN' : 'en-US';
 export function usageNumber(value: number | undefined, zh: boolean, compact = false): string {
@@ -73,7 +76,7 @@ export function usageWindow(window: LlmSubscriptionQuotaWindow, zh: boolean) {
   };
 }
 
-/** Preserve old OAuth/CLI observations without duplicating the same top-level percent. */
+/** Preserve older subscription observations without duplicating the same top-level percent. */
 export function usageWindows(quota: LlmSubscriptionQuota | undefined): readonly LlmSubscriptionQuotaWindow[] {
   if (!quota) return [];
   const windows = [...(quota.windows ?? [])];
@@ -91,11 +94,46 @@ export function usageSummaryChip(quota: LlmSubscriptionQuota | undefined, zh: bo
   if (quota.localUsage) return zh ? '仅本地统计' : 'Local usage only';
   return undefined;
 }
-export function usageLegacyMetrics(quota: LlmSubscriptionQuota | undefined, zh: boolean) {
-  if (!quota) return [];
-  const metrics: { label: string; value: string }[] = [];
-  if (quota.availableCredits !== undefined) metrics.push({ label: zh ? '可用积分' : 'Available credits', value: usageNumber(quota.availableCredits, zh) });
-  if (quota.planCreditsUsed !== undefined || quota.planCreditsTotal !== undefined) metrics.push({ label: zh ? '套餐积分' : 'Plan credits', value: `${usageNumber(quota.planCreditsUsed, zh)} / ${usageNumber(quota.planCreditsTotal, zh)}` });
-  if (quota.orgPackageUsed !== undefined || quota.orgPackageCap !== undefined) metrics.push({ label: zh ? '资源包' : 'Resource package', value: `${usageNumber(quota.orgPackageUsed, zh)} / ${usageNumber(quota.orgPackageCap, zh)}` });
-  return metrics;
+
+// Keep the decimal supplied by Core. The UI only rounds the displayed percentage.
+export function budgetMoney(amount: string | null, zh: boolean): string {
+  if (amount == null) return zh ? '未知' : 'Unknown';
+  const [integer, decimals = ''] = amount.split('.');
+  return `$${integer!.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${decimals.padEnd(2, '0')}`;
+}
+
+export function budgetOrigin(snapshot: ChannelLocalBudgetSnapshot, zh: boolean): string {
+  switch (snapshot.sourceKind) {
+    case 'anchor_plus_local': return zh ? '官方校准 + 本地增量' : 'AI Studio anchor + local usage';
+    case 'manual_anchor_plus_local': return zh ? '手动校准 + 本地增量' : 'Manual anchor + local usage';
+    default: return zh ? '本地估算' : 'Local estimate';
+  }
+}
+
+export function budgetSummary(snapshot: ChannelLocalBudgetSnapshot, zh: boolean): string {
+  const amount = budgetMoney(snapshot.estimatedSpendUsd, zh);
+  const limit = snapshot.effectiveLimitUsd == null ? '' : ` / ${budgetMoney(snapshot.effectiveLimitUsd, zh)}`;
+  const percent = snapshot.percentUsed == null ? '' : ` · ${new Intl.NumberFormat(zh ? 'zh-CN' : 'en-US', {maximumFractionDigits: 1}).format(snapshot.percentUsed)}%`;
+  return `${amount}${limit}${percent}`;
+}
+
+export function budgetReset(at: string, zone: string, zh: boolean): string {
+  return new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { timeZone: zone, dateStyle: 'medium', timeStyle: 'short' }).format(new Date(at));
+}
+
+/** One provider tab reads the same quota channel card as the shortcut and the usage page. */
+export function describeQuotaChannel(channel: UsageQuotaChannel, zh: boolean, now = Date.now(), name?: string) {
+  const empty = { status: 'unavailable', freshness: 'unavailable' } as const;
+  const snapshot = {
+    schemaVersion: 1, observedAt: new Date(now).toISOString(), account: null,
+    l1: empty, l2: [], interruptions: [], l3: empty, l4: empty, quotaChannels: [channel],
+  } as UnifiedUsageSnapshot;
+  const card = groupQuotaEntriesByChannel([{
+    groupId: channel.channelId,
+    provider: { id: channel.channelId, name: name ?? channel.channelId, channelId: channel.channelId } as LlmProviderConfigView,
+    snapshot,
+  }], { now }).cards[0];
+  if (!card) return undefined;
+  const locale = zh ? 'zh-CN' : 'en';
+  return { card, view: presentQuotaChannel(card, createI18n(locale).t, locale, now, true) };
 }

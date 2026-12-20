@@ -1,0 +1,126 @@
+.settings-panel__header,
+.settings-actions,
+.settings-actions--wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.settings-panel__header h2,
+.settings-card h3 {
+  margin: 0;
+  color: var(--graphite-base);
+}
+
+.settings-panel__header p,
+.settings-card p,
+.settings-empty,
+.settings-status,
+.settings-warning {
+  color: var(--graphite-soft);
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: transparent;
+}
+
+.settings-grid--two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.settings-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--graphite-soft);
+  font-size: 0.78rem;
+}
+
+.settings-grid__wide {
+  grid-column: 1 / -1;
+}
+
+.settings-readonly-field {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.settings-readonly-field input {
+  flex: 1 1 auto;
+  color: var(--graphite-soft);
+}
+
+.settings-readonly-field button {
+  flex: 0 0 auto;
+}
+
+.settings-grid input,
+.settings-grid select {
+  min-width: 0;
+}
+
+.settings-status,
+.settings-warning {
+  margin: 0;
+}
+
+.settings-status.settings-status--error {
+  color: color-mix(in srgb, var(--state-danger) 80%, var(--graphite-base));
+}
+
+.settings-warning {
+  color: var(--state-warn);
+}
+
+.settings-actions--wrap {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.settings-actions button,
+.settings-actions--wrap button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.settings-actions button:hover:not(:disabled),
+.settings-actions--wrap button:hover:not(:disabled) {
+  background: var(--control-fill-hover);
+}
+
+.settings-actions button:disabled,
+.settings-actions--wrap button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+@media (max-width: 900px) {
+  .settings-grid--two {
+    grid-template-columns: 1fr;
+  }
+}

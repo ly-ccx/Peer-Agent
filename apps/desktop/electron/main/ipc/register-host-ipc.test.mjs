@@ -30,11 +30,19 @@ test('host registrations expose exact owners and forward results without reshapi
         return { ok: true, hostDir: payload.hostDir };
       },
     },
+    shell: {
+      openPath: (payload) => ({ ok: true, payload }),
+      listEditors: () => ({ editors: [] }),
+      setDefaultEditor: (editorId) => ({ ok: true, editorId }),
+    },
   });
   const { handlers, owners } = registerAll(registrations);
 
-  assert.deepEqual(owners, ['os-ipc', 'host-ipc']);
-  assert.deepEqual([...handlers.keys()], ['os:startup-permissions', 'host:restart']);
+  assert.deepEqual(owners, ['os-ipc', 'host-ipc', 'shell-ipc']);
+  assert.deepEqual([...handlers.keys()], [
+    'os:startup-permissions', 'host:restart',
+    'shell:open-path', 'shell:editors:list', 'shell:editors:set-default',
+  ]);
   assert.equal(await handlers.get('os:startup-permissions')(), startupPermissions);
   assert.deepEqual(await handlers.get('host:restart')({}, { hostDir: '/host' }), {
     ok: true,
@@ -52,6 +60,11 @@ test('host restart defaults a missing payload to an empty object', () => {
         seen.push(payload);
         return payload;
       },
+    },
+    shell: {
+      openPath: () => ({ ok: true }),
+      listEditors: () => ({ editors: [] }),
+      setDefaultEditor: () => ({ ok: true }),
     },
   }));
 

@@ -9,8 +9,9 @@ test('available updates use a styled icon instead of exposing an i18n key', () =
   assert.match(componentSource, /className="sidebar-version-update-icon"/);
   assert.match(
     componentSource,
-    /className="sidebar-version-update-icon"[\s\S]*?<svg[\s\S]*?aria-hidden="true"/,
+    /className="sidebar-version-update-icon"[\s\S]*?<PeerIcon name="download"/,
   );
+  assert.match(readFileSync(new URL('../../ui/icons/PeerIcon.tsx', import.meta.url), 'utf8'), /aria-hidden="true"/);
   assert.doesNotMatch(componentSource, /updater\.badge\.newTag/);
   assert.doesNotMatch(componentSource, /sidebar-version-new-tag/);
   assert.match(updaterStyles, /\.sidebar-version-update-icon\s*\{/);

@@ -45,3 +45,12 @@ test('formats valid json and keeps invalid json unavailable', () => {
   assert.equal(formatJsonForPreview('{"b":1,"a":[2]}'), '{\n  "b": 1,\n  "a": [\n    2\n  ]\n}');
   assert.equal(formatJsonForPreview('{broken'), null);
 });
+
+
+test('SVG is inert source and JSON formatting has depth and expansion budgets', () => {
+  assert.equal(detectFileKind('/tmp/diagram.SVG'), 'code');
+  assert.equal(formatJsonForPreview('['.repeat(65) + '0' + ']'.repeat(65)), null);
+  assert.equal(formatJsonForPreview(JSON.stringify('a'.repeat(100_000))), null);
+  assert.equal(formatJsonForPreview(JSON.stringify('['.repeat(70))), JSON.stringify('['.repeat(70)));
+  assert.equal(formatJsonForPreview('["a",]'), null);
+});

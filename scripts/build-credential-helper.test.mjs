@@ -29,7 +29,7 @@ test('uses platform-specific helper filenames and Cargo profile layouts', () => 
 
 test('builds the helper with a locked Cargo dependency graph and copies it for consumers', () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-helper-build-'));
-  const destination = path.join(root, 'apps', 'tui', 'dist');
+  const destination = path.join(root, 'cli-native-dist');
   const source = credentialHelperArtifactPath({
     repositoryRoot: root,
     profile: 'release',

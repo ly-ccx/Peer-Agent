@@ -1,13 +1,82 @@
-export type { SelectionRange, SelectionReference, SelectionDraft, SelectionOrigin, SelectionChildSession, SelectionChildSummary, SelectionChildrenPage, SelectionChildRead } from './selection-reference.ts';
+export type * from './daemon-remote-access.ts';
+export type * from './bot-bus.ts';
+export type * from './computer-use.ts';
+
+export type * from './group-chat.ts';
+export type * from './routine.ts';
+export type * from './persistent-workspace.ts';
+export { isGlobalBotProfile, resolveRuntimeImageInputSupport } from './project.ts';
+export { BOT_CONTEXT_BOUNDARY_KIND } from './project.ts';
+export type { NewBotConversationResult, EnsureGlobalBotResult, GlobalBotErrorCode, GlobalBotPreferences, GlobalBotPreferencesResult, GlobalBotPreferencesUpdate, GlobalBotRpc, GlobalBotRpcFailure, GlobalBotRpcNotifications } from './project.ts';
+export type { BotTeam, BotTeams, BotTeamsResult, UpdateBotTeams, BotTeamsRpc, BotTeamsNotifications } from './workspace.ts';
+export type { BotDirectAction, BotDirectStep } from './bot-direct-step.ts';
+export { WORK_HOOK_SEMANTIC_FLOOR, nativeWorkHasHookFacts } from './work-hook.ts';
+export type { AttentionCard, BotDecisionSnapshot, BotAttentionItem, BotAttentionRequest, BotAttentionResult } from './attention.ts';
+export type {
+  ProjectWorkBudgetLimits,
+  NativeEpisodeRecorder,
+  ProjectWorkBudgetBoundary,
+  ProjectReplyRecoveryAction,
+  ProjectWorkReceipt,
+  ProjectWorkRecovery,
+  ProjectWorkState,
+  ProjectTurnEnd,
+  ProjectReplyFailureStatus,
+  ProjectAgentSilentWait,
+} from './work-coordination.ts';
+export type {
+  CoordinationAction,
+  CoordinationLifecycle,
+  CoordinationMandate,
+  CoordinationDecision,
+  TaskTransitionPhase,
+  TaskTransition,
+  CoordinationExecutionBinding,
+  CoordinationSessionFacts,
+} from './delegation-coordination.ts';
+export { deriveSessionFacts, type SessionFactSnapshot } from './session-facts.ts';
+export { runtimeSessionFacts, runtimeSessionOwnership, hasPendingRuntimeSessions } from './runtime-session-facts.ts';
+export type { RuntimeHandling, RuntimeSessionFacts, RuntimeSessionOwnership, ResourceWaitScope, ResourceWaitReference,
+  ResourceWaitFact, ResourceWaitInspection, ResourceWaitPort } from './runtime-session-facts.ts';
+export { readAcpDenialDiagnostic, type AcpDenialDiagnostic, projectAgentFailureKind, classifyProjectAgentFailure, type ProjectRecoveryFailureKind, type ProjectAgentFailureFacts, type ProviderRequestRecovery, type ProjectAgentTurnRecovery, type ReplyAnchorCandidate } from './project-agent-failure.ts';
+export type { EvidenceSourceDescription, EvidenceDeliveryBinding, EvidenceDelivery, ProjectAgentEvidenceReadRequest, ProjectAgentEvidenceReadResult } from './evidence-inspection.ts';
+export { toolActivityPreview, toolActivitySummary } from './tool-activity-preview.ts';
+export { KNOWN_MODEL_REASONING_EFFORTS, isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, sortReasoningEfforts, type KnownModelReasoningEffort, type ModelReasoningEffort } from './model-reasoning.ts';
+export type {
+  SelectionRange,
+  SelectionReference,
+  SelectionDraft,
+  SelectionOrigin,
+  SelectionChildSession,
+  SelectionChildSummary,
+  SelectionChildrenPage,
+  SelectionChildRead,
+} from './selection-reference.ts';
 
 export { buildModelMenuGroups, modelMenuChannelName, type ModelMenuRow } from './model-menu.ts';
 export { evaluateUiDelivery } from './ui-delivery-verification.ts';
 export { DESKTOP_PREVIEW_PROTOCOL, DESKTOP_PREVIEW_CAPABILITY, DESKTOP_PREVIEW_TOOL } from './desktop-preview.ts';
 export type { DesktopPreviewRequest, DesktopPreviewReply } from './desktop-preview.ts';
-export type { UiDeliveryIdentity, UiDeliveryRequirement, UiDeliveryObservation, UiDeliveryJudgment, UiDeliveryGap } from './ui-delivery-verification.ts';
+export type {
+  UiDeliveryIdentity,
+  UiDeliveryRequirement,
+  UiDeliveryObservation,
+  UiDeliveryJudgment,
+  UiDeliveryGap,
+} from './ui-delivery-verification.ts';
 
 export { REMOTE_PROTOCOL_VERSION, parseRemoteReadRequest, admitRemoteRead } from './remote-access.ts';
 export type { RemoteReadRequest, RemoteReadContext, RemoteReadRejection, RemoteReadAdmission } from './remote-access.ts';
+export { REMOTE_PROJECT_LIMITS, parseRemoteProjectRequest, admitRemoteProject, parseRemoteDelegationProjection } from './remote-access.ts';
+export type {
+  RemoteProjectGrant,
+  RemoteProjectRequest,
+  RemoteProjectInteractiveResult,
+  RemoteProjectContext,
+  RemoteProjectRejection,
+  RemoteProjectAdmission,
+  RemoteDelegationProjection,
+} from './remote-access.ts';
 
 export type LocalAccessLevel =
   | 'ask_before_local'
@@ -15,10 +84,33 @@ export type LocalAccessLevel =
   | 'restricted_local'
   | 'full_local';
 
+export type { BotAccessPolicy, BotAccessPolicyReadRequest, BotAccessPolicyUpdateRequest, BotAccessPolicyResult } from './bot-access-policy.ts';
+
 export type {
   ConversationLifetimeUsage,
   ProviderRequestUsage,
   RuntimeTurnUsage,
+  NativeRuntimeUsageSnapshot,
+  NativeUsageRecoveryProgress,
+  UnifiedUsageQuery,
+  UnifiedUsageSnapshot,
+  UsageQuotaChannel,
+  UsageQuotaCredits,
+  UsageQuotaKind,
+  UsageQuotaWindow,
+  UsageObservationPage,
+  UsageDailyBucket,
+  UsageActivity,
+  UsageActivityMetrics,
+  UsageActivityRow,
+  UsageActivityBucket,
+  UsageCostBasis,
+  UsagePricingSource,
+  CanonicalModelKey,
+  UsageObservationRow,
+  UsageCostTotals,
+  UsageCurrencyTotals,
+  UsageDailySourceBucket,
   UsageAmounts,
   UsageScope,
 } from './usage-accounting.ts';
@@ -188,7 +280,7 @@ export interface McpCredentialMetadataView {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly lastFour?: string;
-  readonly storage?: 'safeStorage' | 'file-fallback';
+  readonly storage?: 'safeStorage' | 'file-fallback' | 'vault';
 }
 
 export interface McpCredentialPutRequest {
@@ -267,6 +359,12 @@ export interface LocalMcpServerView {
   readonly resources: readonly McpResourceSummary[];
   readonly prompts: readonly McpPromptSummary[];
   readonly health: McpHealthView;
+  readonly policy?: {
+    readonly trusted?: boolean;
+    readonly requirePermission?: boolean;
+    readonly visibleByDefault?: boolean;
+    readonly maxRiskLevel?: string;
+  };
   readonly manifestUpdatedAt?: string | null;
   readonly lastError?: string | null;
   readonly createdAt?: string;
@@ -371,7 +469,7 @@ export interface WorkspaceProject {
 }
 
 export type LlmProviderType = 'openai' | 'anthropic';
-export type LlmWireProtocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini' | 'qoder-private';
+export type LlmWireProtocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages' | 'gemini';
 export type LlmChannelId = string;
 export type LlmReasoningParamStyle =
   | 'openai-effort'
@@ -433,11 +531,15 @@ export type LlmDiagnosticErrorCategory =
   | 'credential_invalid'
   | 'auth_expired'
   | 'endpoint_unreachable'
+  | 'gemini_rate_limited'
+  | 'gemini_spend_or_quota_exhausted'
+  | 'gemini_usage_limit_unknown'
   | 'rate_limited'
   | 'quota_exhausted'
   | 'permission_denied'
   | 'model_not_found'
   | 'protocol_mismatch'
+  | 'request_incompatible'
   | 'capability_mismatch'
   | 'local_runtime_stopped'
   | 'timeout'
@@ -522,12 +624,8 @@ export interface LlmChannelDescriptor {
 // - api_key: 用户手填 API Key,经 safeStorage 加密存储。
 // - oauth_chatgpt: ChatGPT 订阅账号 OAuth 登录,access/refresh token 存 main 进程,
 //   订阅模型走 OpenAI Responses 传输。
-// - oauth_google: Google OAuth 登录,access/refresh token 存 main 进程,
-//   Gemini 模型走 Google Generative Language API 传输。
 // - oauth_grok: Grok Build 订阅账号设备码登录,token 存 main 进程。
-// - qoder_local_auth: 复用本机 Qoder 登录态/token,不在 Peer Agent 内保存远端密钥。
-// - local_cli: 旧配置兼容值,读取时迁移到 qoder_local_auth。
-export type LlmAuthMethod = 'api_key' | 'oauth_chatgpt' | 'oauth_google' | 'oauth_grok' | 'qoder_local_auth' | 'local_cli';
+export type LlmAuthMethod = 'api_key' | 'oauth_chatgpt' | 'oauth_grok';
 
 // 订阅(OAuth)登录态投影。token 永不回传 renderer,仅以状态 + 账号标识表达。
 export type LlmOAuthConnectionStatus = 'connected' | 'expired' | 'disconnected';
@@ -538,12 +636,22 @@ export interface LlmOAuthStatus {
   readonly expiresAt?: string;
 }
 
-export type { AccountUsageSource, AccountUsageScope, AccountUsageBalance, AccountUsageSpend, AccountUsageUnavailable, AccountUsageLocal } from './account-usage.js';
+export type {
+  AccountUsageSource,
+  AccountUsageScope,
+  AccountUsageBalance,
+  AccountUsageSpend,
+  AccountUsageUnavailable,
+  AccountUsageLocal,
+} from './account-usage.js';
 
 /** 订阅额度窗口（session / weekly / model 等）。 */
 export interface LlmSubscriptionQuotaWindow {
   readonly id: string;
+  readonly kind?: 'rolling_5h' | 'daily' | 'weekly' | 'monthly' | 'session' | 'model_pool' | 'mcp' | 'key_limit' | 'balance';
   readonly label?: string;
+  readonly available?: boolean;
+  readonly channelId?: string;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;
@@ -556,10 +664,14 @@ export interface LlmSubscriptionQuotaWindow {
 }
 
 /**
- * GPT / Gemini / Grok / Qoder 订阅额度快照。
  * success=false 时用 status/error 表达未登录、过期或拉取失败，UI 应降级展示。
  */
+export * from "./spend-budget.js";
+export { bundledModelPricingCatalog } from "./model-pricing-catalog.js";
+export { default as geminiStandardPricing } from "./gemini-standard-pricing.json" with { type: "json" };
+
 export interface LlmSubscriptionQuota {
+  readonly localBudget?: import("./spend-budget.js").ChannelLocalBudgetSnapshot;
   readonly accountUsageRevision?: string;
   /** Remote query outcome; localUsage can remain available on failure. */
   readonly success: boolean;
@@ -573,23 +685,17 @@ export interface LlmSubscriptionQuota {
   readonly status?: string;
   readonly providerId?: string;
   readonly authMethod?: LlmAuthMethod;
-  readonly provider?: 'chatgpt' | 'gemini' | 'grok' | 'qoder' | string;
+  readonly provider?: 'chatgpt' | 'grok';
   readonly planLabel?: string;
+  readonly credits?: import('./usage-accounting.ts').UsageQuotaCredits;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;
   readonly windows?: readonly LlmSubscriptionQuotaWindow[];
   readonly accountId?: string;
-  readonly projectId?: string;
   readonly fetchedAt?: string;
   readonly cached?: boolean;
   readonly error?: string;
-  // Qoder 信用点数 / 资源包绝对值（可选；百分比字段仍保留供通用 UI）。
-  readonly availableCredits?: number;
-  readonly planCreditsUsed?: number;
-  readonly planCreditsTotal?: number;
-  readonly orgPackageUsed?: number;
-  readonly orgPackageCap?: number;
 }
 
 export interface LlmProviderConfig {
@@ -610,7 +716,8 @@ export interface LlmProviderConfig {
   // 模型元数据来源：渠道目录、models.dev 补全、本机/内置目录，或用户手动维护。
   readonly metadataSource?: 'remote' | 'models.dev' | 'builtin' | 'local' | 'manual';
   // models.dev-reference 表示参考模型价格，不代表代理渠道的实际结算价格。
-  readonly pricingSource?: 'provider' | 'models.dev-reference';
+  readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
+  readonly currency?: 'USD' | 'CNY';
   readonly metadataSyncedAt?: string;
   readonly enabled: boolean;
   readonly isDefault: boolean;
@@ -637,7 +744,6 @@ export interface LlmProviderConfig {
   readonly reasoningEffortLevels?: readonly string[];
   /** 渠道默认思考强度（如 Grok 为 high）。UI 切模型时用于落到正确默认档。 */
   readonly reasoningDefaultEffort?: string;
-  readonly oauthProjectId?: string;
   readonly customHeaders?: Readonly<Record<string, string>>;
   readonly customHeadersInvalid?: boolean;
   /**
@@ -656,6 +762,7 @@ export interface LlmProviderConfig {
 }
 
 export interface LlmProviderConfigView extends LlmProviderConfig {
+  readonly spendBudget?: import("./spend-budget.js").ChannelSpendBudgetConfig;
   /** Ephemeral main-owned identity for account observations; contains no credential material. */
   readonly accountUsageRevision?: string;
   readonly apiKeyMasked: string;
@@ -670,13 +777,16 @@ export interface LlmProviderConfigView extends LlmProviderConfig {
 }
 
 // ── Provider 多模型（父子）模型 ─────────────────────────────────────────────
-// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth），
-// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理/自定义 Header）。
+// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth / customHeaders），
+// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理）。
+// customHeaders 是连接级配置：按渠道单份保存、组内模型共享，打平后的每条记录读到的是同一份；
+// 它只在连接表单编辑，不属于模型级参数。
 // 存储层以此父子结构落盘，但 listProviders() 仍向下游打平成 provider×model 组合
 // （复合 id = groupId::modelId），以最小化聊天路由 / 凭证解析 / 聊天区的改动面。
 
 // 模型子项：仅承载模型级参数，不含任何鉴权字段。
 export interface LlmModelConfig {
+  readonly currency?: 'USD' | 'CNY';
   // 模型子项在其 provider 组内的唯一标识（组内稳定，不含 provider 前缀）。
   readonly id: string;
   readonly model: string;
@@ -710,6 +820,7 @@ export interface LlmModelConfig {
 
 // provider 组（父）：共享鉴权与接入信息，其下挂 models[]。
 export interface LlmProviderGroupConfig {
+  readonly spendBudget?: import("./spend-budget.js").ChannelSpendBudgetConfig;
   readonly id: string;
   readonly provider: LlmProviderType;
   readonly channelId?: LlmChannelId;
@@ -717,7 +828,6 @@ export interface LlmProviderGroupConfig {
   readonly name: string;
   readonly baseUrl: string;
   readonly createdAt: string;
-  readonly oauthProjectId?: string;
   readonly models: readonly LlmModelConfig[];
 }
 
@@ -778,6 +888,8 @@ export function resolveLlmModelOptionChoice(
 
 // ADR 28: 订阅(OAuth)登录后从远程拉取的可用模型项。
 export interface LlmModelInfo {
+  readonly reasoningDefaultEffort?: string;
+  readonly maxContextWindow?: number;
   readonly id: string;
   readonly label: string;
   // 模型创建时间戳(秒),用于"最新"排序;远程未提供时缺省。
@@ -794,7 +906,8 @@ export interface LlmModelInfo {
   // 元数据可由渠道直返或 models.dev 精确模型 ID 补全；渠道字段始终优先。
   readonly metadataSource?: 'provider' | 'models.dev';
   // models.dev 价格是模型参考价，不代表当前代理渠道的实际结算价格。
-  readonly pricingSource?: 'provider' | 'models.dev-reference';
+  readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
+  readonly currency?: 'USD' | 'CNY';
   // USD per 1M tokens unless otherwise noted by the provider.
   readonly inputPrice?: number;
   readonly outputPrice?: number;
@@ -804,20 +917,19 @@ export interface LlmModelInfo {
   readonly longContextInputPrice?: number;
   readonly longContextCacheReadPrice?: number;
   readonly longContextOutputPrice?: number;
-  // Qoder CLI 积分倍率：当前结算倍率 / 原价倍率（如 0.25x ← 0.50x 表示折扣中）。
-  readonly priceFactor?: number;
-  readonly originalPriceFactor?: number;
 }
 
 // 列模型结果。source 标明数据来源:
-// - 'builtin' : 订阅(codex 平面)内置权威目录,平面无列模型接口,内置即真值。
+// - 'builtin' : 离线保底。cache 只复用同账号的目录快照。
 // - 'remote'  : 通过 provider 的公开远程接口或官方 SDK 动态拉取。
 // - 'fallback': 远程失败后的兜底(保留以兼容历史诊断语义)。
 // - 'local'   : 从本机 provider 登录态/cache 派生的目录。
 export interface LlmModelListResult {
   readonly success: boolean;
   readonly models: readonly LlmModelInfo[];
-  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local';
+  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local' | 'cache';
+  readonly fetchedAt?: number;
+  readonly stale?: boolean;
   readonly error?: string;
 }
 
@@ -827,7 +939,6 @@ export interface LlmModelListResult {
 export interface LlmModelFetchRequest {
   readonly channelId?: string;
   readonly wireOverride?: string;
-  /** Qoder 私有接口等本机鉴权渠道需要显式传入，避免 fetch 路径被默认当成 api_key。 */
   readonly authMethod?: LlmAuthMethod;
   readonly baseUrl?: string;
   readonly apiKey?: string;
@@ -880,6 +991,8 @@ export interface RuntimeToolCall {
   readonly [key: string]: unknown;
 }
 
+export type { UserAnchorResolution, UserAnchorCandidate, UserAnchorDiagnostic } from './user-anchor.ts';
+
 export interface RuntimeToolResult {
   readonly toolCallId?: string;
   readonly status?: string;
@@ -911,6 +1024,19 @@ export interface ClientToolCall extends RuntimeToolCall {
   readonly requestedAt: string;
 }
 
+/** Host permission wait events. Requests are presentation, never permission truth. */
+export interface ChatPermissionRequest {
+  readonly streamId: string;
+  readonly call: ClientToolCall;
+  readonly deadlineAt?: string;
+}
+export interface ChatPermissionSettled {
+  readonly streamId: string;
+  readonly toolCallIds: readonly string[];
+  readonly granted?: boolean;
+  readonly reason?: string;
+}
+
 export interface ClientToolCallPollRequest {
   readonly sessionId: string;
   readonly projectionId?: string;
@@ -928,12 +1054,21 @@ export interface ClientToolCallPollResult {
 
 export type PermissionDuration = 'once' | 'task' | 'session' | 'scope' | 'persistent' | 'denied';
 
+export interface LocalWritePermissionScope {
+  readonly kind: 'local_write';
+  readonly executionRoot: string;
+  readonly temporaryRoot: string;
+  readonly enforcement: 'provider_path_checks' | 'approval_required_no_os_sandbox';
+}
+
 export interface PermissionGrant {
+  /** Host-issued policy version; audit provenance, never a client authority token. */
+  readonly policyRevision?: string;
   readonly grantId: string;
   readonly toolCallId: string;
   readonly granted: boolean;
   readonly duration: PermissionDuration;
-  readonly scope?: string;
+  readonly scope?: string | import('./local-image.ts').LocalImagePermissionScope | import('./local-read.ts').LocalReadPermissionScope | LocalWritePermissionScope;
   readonly decidedAt: string;
 }
 
@@ -1025,6 +1160,24 @@ export interface Evidence {
   readonly dataLevel: DataLevel;
   readonly redactions: readonly string[];
   readonly artifactRefs: readonly string[];
+  /** Host/Provider observation before tools/call; never read from server output. */
+  readonly dispatchOutcome?: 'not_dispatched';
+  /** Durable native recovery proof for an unstarted dispatch of a logical call. */
+  readonly retiredDispatchId?: string;
+}
+
+/** Native MCP attempt metadata, including denials and failed initialization. */
+export interface NativeMcpToolEvidenceMetadata {
+  readonly evidenceKind: 'local_mcp_tool_call';
+  readonly serverId: string;
+  readonly providerId: string;
+  readonly transport: 'stdio' | 'streamable_http' | 'sse';
+  readonly toolName: string;
+  readonly projectionId: string;
+  readonly permissionGrantId: string;
+  readonly status: 'success' | 'denied' | 'failed' | 'cancelled';
+  readonly startedAt: string;
+  readonly endedAt: string;
 }
 
 export interface ClientToolResult {
@@ -1060,11 +1213,14 @@ export interface AuditEvent {
 }
 
 export * from './execution.ts';
+export * from './runtime-events.ts';
+export * from './host-config-instructions.ts';
 export * from './chat.ts';
 export * from './compaction.ts';
 export * from './context-accounting.ts';
 export * from './memory.ts';
 export * from './system-context.ts';
+export * from './handoff-card.ts';
 export * from './goal.ts';
 export * from './acceptance-close-gate.ts';
 export * from './acceptance-basis.ts';
@@ -1073,3 +1229,58 @@ export * from './appshot.ts';
 export * from './automation.ts';
 export * from './task-overview.ts';
 export * from './skill-marketplace.ts';
+export * from './prompt-skill.ts';
+export * from './delegation.ts';
+export * from './bot-git.ts';
+export * from './model-routing.ts';
+export * from './document-reference.ts';
+export * from './project.ts';
+export * from './objectives.ts';
+export * from './remote-access-settings.ts';
+
+export * from './local-image.ts';
+export * from './local-read.ts';
+export * from './native-process.ts';
+export * from './bot-conversation-read.ts';
+export * from './project-recovery.ts';
+export * from './local-git.ts';
+export * from './agent-supervision.ts';
+export type { CapabilityBlocker, DelegationCapabilityAdmission } from './capability-admission.ts';
+export * from './project-input-recovery.ts';
+
+export { botResourceReferences } from './resource-reference-hints.ts';
+
+export type { ResourceWindowCheckpointRequest, ResourceWindowCheckpointAck, ResourceWindowCloseBlocked, ResourceWindowReturnRequest, ResourceWindowReturnAck, ResourceWindowHistoryEntry, ResourceWindowHistoryResult, ResourceWindowReadRequest, ResourceWindowReadResult, ResourceWindowResource, ResourceWindowNavigation, ResourceWindowOpenRequest, ResourceWindowOwner, ResourceWindowIdentity, ResourceWindowContext, ResourceWindowStatus, ResourceWindowResult } from './resource-window.ts';
+export { normalizeResourceWindowRequest, normalizeResourceWindowOwner, normalizeResourceWindowNavigation, resourceWindowWorkspaceId, resourceWindowTask, normalizeResourceLayout, normalizeResourceLayoutSnapshot, normalizeResourceInteractiveSession, normalizeResourceRecentReference, interactiveReferenceKey } from './resource-window.ts';
+export type { ResourceLayoutSnapshot, ResourcePresentationApi, ResourceInteractiveTab, ResourceInteractiveSession, ResourceRecentReference } from './resource-window.ts';
+export * from './browser-window.js';
+export * from './resource-feedback.js';
+export * from './resource-feedback-transport.js';
+
+export * from './resource-edit.ts';
+export * from './resource-file-replace.ts';
+export * from './resource-edit-execution.ts';
+
+export { decideFollowUp, type FollowUpOwner, type FollowUpReason, type FollowUpProjection } from './task-overview.ts';
+
+export type { SessionExecutionIdentity, StopBarrierReceipt, SessionControlOperation, ExecutionResourceBlocker, ExecutionClaimClosure, ExecutionResourceClaim, ExecutionResourceScope, UnknownOutcomePolicy, UnknownOutcomePolicyTier, UnknownOutcomeResolution, UnknownOutcomeResolutionTier, ReconciliationEvidence, ReconciliationProbe, ReconciliationProbeKind, ReconciliationVerdict } from './session-control.ts';
+export { controlPhasesForOrigin, normalizeSessionExecutionIdentity, normalizeExecutionResourceScope } from './session-control.ts';
+export * from './input-prediction.ts';
+export * from './interactive-result.ts';
+export * from './interactive-verification.ts';
+
+export { normalizeConversationExecution, conversationExecutionPermitsNewRun, validConversationSpend } from './conversation-execution.ts';
+export type { ConversationExecutionIdentity, ConversationExecution } from './conversation-execution.ts';
+
+export * from './quiet-reply.js';
+
+export type { WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from './working-plan.ts';
+
+export * from "./parent-coordination.js";
+
+export * from "./project-matter.ts";
+export * from "./decision-gate.ts";
+export * from "./event-wait.ts";
+export * from './runtime-manifest.ts';
+export * from './quiet-feed.js';
+export * from './projection.ts';

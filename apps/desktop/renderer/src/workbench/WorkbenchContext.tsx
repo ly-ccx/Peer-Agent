@@ -1,3 +1,5 @@
+import { useDesktopShortcutHandler } from '../app/state/desktopShortcuts';
+import { useBrowserWindowReturn } from './useBrowserWindowReturn';
 import {
   createContext,
   useCallback,
@@ -9,6 +11,17 @@ import {
   type ReactNode,
 } from 'react';
 import { clientApi } from '../clientApi';
+import { normalizeDirectorySession, normalizeDirectorySessionMap, EMPTY_DIRECTORY_SESSION, type DirectorySession, type DirectorySessionMap } from './directorySessionState';
+import {
+  createDirectoryTabId,
+  createDirectoryTabState,
+  normalizeDirectoryTabSessionMap,
+  normalizeDirectoryTabState,
+  openDirectoryTabState,
+  type DirectoryTabSession,
+  type DirectoryTabSessionMap,
+  type DirectoryTabState,
+} from './directoryTabSessionState';
 import {
   createBrowserSessionState,
   isBlankBrowserSession,
@@ -27,6 +40,7 @@ import {
   openDocumentTab,
   type DocumentSessionMap,
   type DocumentSessionState,
+  type DocumentTabSession,
   type WorkbenchFileMode,
 } from './documentSessionState';
 import { defaultModeForKind, detectFileKind } from './file-preview/fileTypes';
@@ -93,6 +107,8 @@ interface WorkbenchSettingsShape {
   activeTab?: Record<string, WorkbenchTabId>;
   browserSessions?: BrowserSessionMap;
   documentSessions?: DocumentSessionMap;
+  directorySessions?: DirectorySessionMap;
+  directoryTabSessions?: DirectoryTabSessionMap;
   sidebarOpen?: boolean;
   sidebarWidth?: number;
 }
@@ -115,10 +131,14 @@ interface WorkbenchState {
   filesTarget: WorkbenchFilesTarget | null;
   browserSession: BrowserSessionState;
   documentSession: DocumentSessionState;
+  directorySessions: DirectorySessionMap;
+  /** ADR 125：资源窗口目录标签会话（引用元数据持久化，运行时状态走 DirectorySession.readings）。 */
+  directoryTabs: DirectoryTabState;
   /** 根工作台才承担全局 Browser 调度；会话抽屉只表达当前会话。 */
   layoutHost: 'root' | 'local';
   /** 后台 Task 已拉起、需要继续挂着 WebContents 的会话（不含当前前台会话）。 */
   preparedBrowserConversations: readonly string[];
+  requestedBrowserConversations: readonly string[];
 }
 
 type BrowserSessionUpdater =
@@ -130,6 +150,7 @@ type DocumentSessionUpdater =
   | ((current: DocumentSessionState) => DocumentSessionState);
 
 interface WorkbenchActions {
+  openDocumentReference: (reference: import('@peer-agent/protocol').BotDocumentReference, line?: number) => DocumentTabSession;
   setOpen: (open: boolean) => void;
   toggleOpen: () => void;
   setActiveTab: (tab: WorkbenchTabId) => void;
@@ -147,8 +168,8 @@ interface WorkbenchActions {
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
-    options?: { readonly preferredMode?: WorkbenchFileMode },
-  ) => void;
+    options?: { readonly preferredMode?: WorkbenchFileMode; readonly reference?: import('@peer-agent/protocol').BotDocumentReference; readonly line?: number; readonly comparison?: import('./documentSessionState').DocumentComparison; readonly delivery?: import('@peer-agent/protocol').EvidenceDeliveryBinding },
+  ) => DocumentTabSession;
   openDiff: (absPath: string, workspaceRoot?: string, relPath?: string) => void;
   revealInFiles: (absPath: string, workspaceRoot?: string, relPath?: string) => void;
 
@@ -156,6 +177,10 @@ interface WorkbenchActions {
   setBrowserSessionFor: (targetConversationId: string, next: BrowserSessionUpdater) => void;
   resolveBrowserSession: (targetConversationId: string | null) => BrowserSessionState;
   setDocumentSession: (next: DocumentSessionUpdater) => void;
+  setDirectorySession: (workspaceId: string, update: (current: DirectorySession) => DirectorySession) => void;
+  setDirectoryTabSession: (next: ((current: DirectoryTabState) => DirectoryTabState)) => void;
+  /** 打开（或激活既有）目录标签并切到 directories 视图；引用去重见 directoryTabKey。 */
+  openDirectoryTab: (reference: import('./directoryTabSessionState').BotDirectoryReference) => DirectoryTabSession;
 }
 
 type WorkbenchContextValue = WorkbenchState & WorkbenchActions & { conversationId: string | null };
@@ -179,6 +204,7 @@ function readWorkbenchSettings(raw: unknown): WorkbenchSettingsShape {
 }
 
 interface WorkbenchProviderProps {
+  readonly resourceMode?: boolean;
   readonly conversationId: string | null;
   readonly isPageActive: boolean;
   /**
@@ -193,6 +219,7 @@ export function WorkbenchProvider({
   conversationId,
   isPageActive,
   layoutHost = 'root',
+  resourceMode = false,
   children,
 }: WorkbenchProviderProps) {
   const initial = readWorkbenchSettings(clientApi.initialSettings);
@@ -205,6 +232,8 @@ export function WorkbenchProvider({
   const [activeTabMap, setActiveTabMap] = useState<Record<string, WorkbenchTabId>>(
     normalizeWorkbenchTabMap(initial.activeTab),
   );
+  // Result references live in the protected domain; this runtime selection never enters Settings.
+  const [interactiveTabOwner, setInteractiveTabOwner] = useState<string | null>(null);
   const [browserSessionMap, setBrowserSessionMap] = useState<BrowserSessionMap>(
     normalizeBrowserSessionMap(initial.browserSessions),
   );
@@ -212,6 +241,9 @@ export function WorkbenchProvider({
   const [documentSessionMap, setDocumentSessionMap] = useState<DocumentSessionMap>(
     normalizeDocumentSessionMap(initial.documentSessions),
   );
+  const [directorySessions, setDirectorySessions] = useState(() => normalizeDirectorySessionMap(initial.directorySessions));
+  const [directoryTabSessions, setDirectoryTabSessions] = useState(() => normalizeDirectoryTabSessionMap(initial.directoryTabSessions));
+  const defaultDirectoryTabSessionsRef = useRef<DirectoryTabSessionMap>({});
   const defaultDocumentSessionsRef = useRef<DocumentSessionMap>({});
   const [goalSlot, setGoalSlotState] = useState<HTMLElement | null>(null);
   const [hasGoalPlan, setHasGoalPlanState] = useState<boolean>(false);
@@ -225,6 +257,7 @@ export function WorkbenchProvider({
   const [filesTarget, setFilesTarget] = useState<WorkbenchFilesTarget | null>(null);
   const filesNonceRef = useRef(0);
   const [preparedBrowserConversations, setPreparedBrowserConversations] = useState<string[]>([]);
+  const [requestedBrowserConversations, setRequestedBrowserConversations] = useState<string[]>([]);
   // 用 state 而不是 ref 记上一帧会话：Strict Mode 会双调用 render，
   // 若在第一次调用里改 ref，第二次会以为「已经切过」而丢掉即将离场的活页，
   // 第一帧卸掉 webview，随后 setState 再挂上 → guest 整页重载。
@@ -256,20 +289,26 @@ export function WorkbenchProvider({
 
   const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestRef = useRef({
+    interactiveTabOwner,
     openByConversation,
     width,
     activeTabMap,
     browserSessionMap,
     documentSessionMap,
+    directorySessions,
+    directoryTabSessions,
     sidebarOpen,
     sidebarWidth,
   });
   latestRef.current = {
+    interactiveTabOwner,
     openByConversation,
     width,
     activeTabMap,
     browserSessionMap,
     documentSessionMap,
+    directorySessions,
+    directoryTabSessions,
     sidebarOpen,
     sidebarWidth,
   };
@@ -283,6 +322,7 @@ export function WorkbenchProvider({
         activeTabMap: m,
         browserSessionMap: b,
         documentSessionMap: d,
+        directorySessions: directories,
         sidebarOpen: so,
         sidebarWidth: sw,
       } = latestRef.current;
@@ -294,9 +334,11 @@ export function WorkbenchProvider({
             openByConversation: o,
             width: w,
             activeTab: m,
-            browserSessions: b,
-            documentSessions: d,
-            sidebarOpen: so,
+        browserSessions: b,
+        documentSessions: d,
+        directorySessions: directories,
+        directoryTabSessions: latestRef.current.directoryTabSessions,
+        sidebarOpen: so,
             sidebarWidth: sw,
           },
         })
@@ -333,12 +375,14 @@ export function WorkbenchProvider({
 
   const setActiveTab = useCallback((tab: WorkbenchTabId) => {
     const key = workbenchSessionKey(conversationId);
+    if (tab === 'interactive') { if (resourceMode) setInteractiveTabOwner(key); return; }
+    setInteractiveTabOwner(null);
     setActiveTabMap((prev) => {
       if (prev[key] === tab) return prev;
       return { ...prev, [key]: tab };
     });
     schedulePersist();
-  }, [conversationId, schedulePersist]);
+  }, [conversationId, schedulePersist, resourceMode]);
 
   const resolveBrowserSession = useCallback((targetConversationId: string | null) => {
     const key = workbenchSessionKey(targetConversationId);
@@ -376,6 +420,7 @@ export function WorkbenchProvider({
 
   useEffect(() => clientApi.onBrowserPanelRevealRequest((request) => {
     const requestId = typeof request.conversationId === 'string' ? request.conversationId.trim() : '';
+    if (request.requireVisible && (conversationId !== requestId || !isPageActive)) return;
     const requestKey = workbenchSessionKey(requestId || null);
     const existing = latestRef.current.browserSessionMap[requestKey]
       ?? defaultBrowserSessionsRef.current[requestKey]
@@ -386,10 +431,19 @@ export function WorkbenchProvider({
       layoutHost,
       focus: request.focus,
       hostOpen: openRef.current,
-      hostBrowserActive: latestRef.current.activeTabMap[currentSessionKey] === 'browser',
+      hostBrowserActive: latestRef.current.interactiveTabOwner !== currentSessionKey && latestRef.current.activeTabMap[currentSessionKey] === 'browser',
       requestSessionExists: existing != null,
+      preserveAttention: resourceMode && (!isPageActive || (openRef.current
+        && (latestRef.current.interactiveTabOwner === currentSessionKey || ['documents', 'directories', 'files', 'changes', 'details', 'conversations'].includes(latestRef.current.activeTabMap[currentSessionKey] ?? '')))),
     });
-    if (!decision.accept) return;
+    if (!decision.accept) {
+      if (decision.error === 'attention_preserved') void clientApi.acknowledgeBrowserPanelReveal({
+        requestId: request.requestId, conversationId: requestId, ok: false,
+        error: 'attention_preserved: The user is reading another resource. Open the browser explicitly before continuing visible browser work.',
+      });
+      return;
+    }
+    setRequestedBrowserConversations(current => rememberPreparedBrowser(current, requestId));
     if (decision.prepareSession && !existing) {
       setBrowserSessionFor(requestId, createBrowserSessionState());
     }
@@ -408,7 +462,7 @@ export function WorkbenchProvider({
       sessionId: requestKey,
       focused: decision.stealUi,
     });
-  }), [conversationId, currentSessionKey, layoutHost, setActiveTab, setBrowserSessionFor, setOpen]);
+  }), [conversationId, currentSessionKey, layoutHost, isPageActive, resourceMode, setActiveTab, setBrowserSessionFor, setOpen]);
 
   const setDocumentSession = useCallback((next: DocumentSessionUpdater) => {
     const key = workbenchSessionKey(conversationId);
@@ -425,37 +479,86 @@ export function WorkbenchProvider({
     schedulePersist();
   }, [conversationId, schedulePersist]);
 
+  const setDirectorySession = useCallback((workspaceId: string, update: (current: DirectorySession) => DirectorySession) => {
+    if (!workspaceId || ['__proto__', 'constructor', 'prototype'].includes(workspaceId)) return;
+    setDirectorySessions(previous => {
+      const current = previous[workspaceId] ?? EMPTY_DIRECTORY_SESSION;
+      const next = normalizeDirectorySession(update(current));
+      return JSON.stringify(current) === JSON.stringify(next) ? previous : { ...previous, [workspaceId]: next };
+    });
+    schedulePersist();
+  }, [schedulePersist]);
+
+  const setDirectoryTabSession = useCallback((next: (current: DirectoryTabState) => DirectoryTabState) => {
+    const key = workbenchSessionKey(conversationId);
+    setDirectoryTabSessions((prev) => {
+      const current = prev[key]
+        ?? defaultDirectoryTabSessionsRef.current[key]
+        ?? createDirectoryTabState();
+      defaultDirectoryTabSessionsRef.current[key] = current;
+      const resolved = normalizeDirectoryTabState(next(current));
+      if (resolved === current) return prev;
+      return { ...prev, [key]: resolved };
+    });
+    schedulePersist();
+  }, [conversationId, schedulePersist]);
+
+  const openDirectoryTab = useCallback((reference: import('./directoryTabSessionState').BotDirectoryReference) => {
+    const tab: DirectoryTabSession = { id: createDirectoryTabId(), reference };
+    setDirectoryTabSession((current) => openDirectoryTabState(current, tab));
+    const key = workbenchSessionKey(conversationId);
+    setInteractiveTabOwner(null);
+    setActiveTabMap((prev) => (
+      prev[key] === 'directories' ? prev : { ...prev, [key]: 'directories' }
+    ));
+    setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, true));
+    schedulePersist();
+    return tab;
+  }, [conversationId, schedulePersist, setDirectoryTabSession]);
+
   const openFile = useCallback((
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
-    options?: { readonly preferredMode?: WorkbenchFileMode },
+    options?: { readonly preferredMode?: WorkbenchFileMode; readonly reference?: import('@peer-agent/protocol').BotDocumentReference; readonly line?: number; readonly comparison?: import('./documentSessionState').DocumentComparison; readonly delivery?: import('@peer-agent/protocol').EvidenceDeliveryBinding },
   ) => {
     const preferredMode = options?.preferredMode;
     const tab = createDocumentTabSession(absPath, {
       workspaceRoot,
       relPath,
       mode: preferredMode ?? defaultModeForKind(detectFileKind(absPath)),
+      ...(options?.reference ? { reference: options.reference } : {}),
+      ...(options?.delivery ? { delivery: options.delivery } : {}),
+      ...(options?.line ? { line: options.line } : {}),
+      ...(options?.comparison ? { comparison: options.comparison } : {}),
     });
     setDocumentSession((current) => openDocumentTab(current, tab, {
       replaceMode: preferredMode != null,
     }));
     const key = workbenchSessionKey(conversationId);
+    setInteractiveTabOwner(null);
     setActiveTabMap((prev) => (
       prev[key] === 'documents' ? prev : { ...prev, [key]: 'documents' }
     ));
     setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, true));
     schedulePersist();
+    return tab;
   }, [conversationId, schedulePersist, setDocumentSession]);
 
   const openDiff = useCallback((absPath: string, workspaceRoot?: string, relPath?: string) => {
     openFile(absPath, workspaceRoot, relPath, { preferredMode: 'diff' });
   }, [openFile]);
 
+  const openDocumentReference = useCallback((reference: import('@peer-agent/protocol').BotDocumentReference, line?: number) => {
+    const sourceLine = detectFileKind(reference.path) === 'image' ? undefined : line;
+    return openFile(reference.path, undefined, undefined, { reference, ...(sourceLine ? { line: sourceLine, preferredMode: 'source' as const } : {}) });
+  }, [openFile]);
+
   const revealInFiles = useCallback((absPath: string, workspaceRoot?: string, relPath?: string) => {
     filesNonceRef.current += 1;
     setFilesTarget({ absPath, workspaceRoot, relPath, nonce: filesNonceRef.current });
     const key = workbenchSessionKey(conversationId);
+    setInteractiveTabOwner(null);
     setActiveTabMap((prev) => (prev[key] === 'files' ? prev : { ...prev, [key]: 'files' }));
     setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, true));
     schedulePersist();
@@ -509,34 +612,13 @@ export function WorkbenchProvider({
   // 经 onGoalPlanCreated 回调到 ChatSurface 再调用 setOpen/setActiveTab。
   // hasGoalPlan 状态本身保留，仍供其它判断使用。
 
-  // ⌘\ 全局快捷键（右侧 workbench）
-  useEffect(() => {
-    if (!isPageActive) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
-        e.preventDefault();
-        setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, !openRef.current));
-        schedulePersist();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [conversationId, isPageActive, schedulePersist]);
-
-  // ⌘B 全局快捷键（左侧 sidebar）。视为用户主动操作，清除自动收起标记。
-  useEffect(() => {
-    if (!isPageActive) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'b' || e.key === 'B')) {
-        e.preventDefault();
-        setSidebarOpenState(collapsedRef.current);
-        setSidebarAutoCollapsedState(false);
-        schedulePersist();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isPageActive, schedulePersist]);
+  useDesktopShortcutHandler(action => {
+    if (action !== 'toggleSidebar') return;
+    setSidebarOpenState(collapsedRef.current);
+    setSidebarAutoCollapsedState(false);
+    schedulePersist();
+    return true;
+  }, isPageActive && !resourceMode);
 
   // 左栏最终收起态 = 用户主动收起 或 右侧挤压自动收起。
   const sidebarCollapsed = !sidebarOpen || sidebarAutoCollapsed;
@@ -544,30 +626,31 @@ export function WorkbenchProvider({
 
   // 同步 CSS 变量：右栏宽度
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-workbench-width', `${width}px`);
-  }, [width, layoutHost]);
+  }, [width, layoutHost, resourceMode]);
 
   // 同步 CSS 变量：左栏当前宽度（拖拽态由 Resizer 直接覆盖此变量，松手后回落到 state）
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-sidebar-current-width', `${sidebarWidth}px`);
-  }, [sidebarWidth, layoutHost]);
+  }, [sidebarWidth, layoutHost, resourceMode]);
 
   // 根布局只投影当前可见的 Workbench；离开 Chat 时保留 open 状态但释放第三列。
+  // resourceMode 下布局全部由 BotResourceLayout 局部属性驱动，不污染 <html> 根节点避免整页样式重算。
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     const visible = workbenchIsLayoutVisible(open, isPageActive);
     document.documentElement.dataset.workbenchOpen = visible ? 'true' : 'false';
     document.documentElement.dataset.workbenchMaximized = visible && maximized ? 'true' : 'false';
     return () => {
       delete document.documentElement.dataset.workbenchMaximized;
     };
-  }, [open, maximized, isPageActive, layoutHost]);
+  }, [open, maximized, isPageActive, layoutHost, resourceMode]);
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.dataset.sidebarCollapsed = sidebarCollapsed ? 'true' : 'false';
-  }, [sidebarCollapsed, layoutHost]);
+  }, [sidebarCollapsed, layoutHost, resourceMode]);
 
   // 窗口缩放时重新夹紧
   useEffect(() => {
@@ -578,17 +661,34 @@ export function WorkbenchProvider({
 
   const activeTab: WorkbenchTabId = useMemo(() => {
     const key = workbenchSessionKey(conversationId);
+    if (resourceMode && interactiveTabOwner === key) return 'interactive';
     const stored = normalizeWorkbenchTab(activeTabMap[key]);
     if (stored === 'browser') {
       const session = browserSessionMap[key] ?? defaultBrowserSessionsRef.current[key];
       // 仅空白 about:blank 时不要在冷启动恢复 browser tab（避免一打开就露出空浏览器）。
-      if (!session || isBlankBrowserSession(session)) return 'plan';
+      if (!session || isBlankBrowserSession(session)) return resourceMode ? 'browser' : 'plan';
       return 'browser';
+    }
+    // 目录标签全部关闭后不恢复 directories 视图，避免空占位。
+    if (stored === 'directories') {
+      const session = directoryTabSessions[key] ?? defaultDirectoryTabSessionsRef.current[key];
+      if (!session || session.tabs.length === 0) return resourceMode ? 'launcher' : 'plan';
+      return 'directories';
     }
     if (stored) return stored;
     // 兜底默认 Plan：从未手动切过 tab 的会话停在 Plan 视图。
-    return 'plan';
-  }, [conversationId, activeTabMap, browserSessionMap]);
+    return resourceMode ? 'launcher' : 'plan';
+  }, [conversationId, activeTabMap, browserSessionMap, directoryTabSessions, resourceMode, interactiveTabOwner]);
+
+  const directoryTabs = useMemo(() => {
+    const stored = directoryTabSessions[currentSessionKey];
+    if (stored) return stored;
+    const existing = defaultDirectoryTabSessionsRef.current[currentSessionKey];
+    if (existing) return existing;
+    const created = createDirectoryTabState();
+    defaultDirectoryTabSessionsRef.current[currentSessionKey] = created;
+    return created;
+  }, [directoryTabSessions, currentSessionKey]);
 
   const browserSession = useMemo(() => {
     const stored = browserSessionMap[currentSessionKey];
@@ -610,7 +710,18 @@ export function WorkbenchProvider({
     return created;
   }, [documentSessionMap, currentSessionKey]);
 
+  useBrowserWindowReturn({ conversationId, active: isPageActive, open, activeTab, session: browserSession,
+    setSession: setBrowserSession, setOpen, setActiveTab, setMaximized });
+
+  const fileActions = useMemo(() => ({ openDiff, revealInFiles }), [openDiff, revealInFiles]);
+  const liveRef = useRef({ open, activeTab });
+  liveRef.current = { open, activeTab };
+  const hostActions = useMemo<WorkbenchHostActions>(() => ({
+    setOpen, setActiveTab, setHasGoalPlan, read: () => liveRef.current,
+  }), [setOpen, setActiveTab, setHasGoalPlan]);
+
   const value = useMemo<WorkbenchContextValue>(() => ({
+    openDocumentReference,
     open,
     width,
     maximized,
@@ -624,8 +735,14 @@ export function WorkbenchProvider({
     filesTarget,
     browserSession,
     documentSession,
+    directorySessions,
+    directoryTabs,
+    setDirectorySession,
+    setDirectoryTabSession,
+    openDirectoryTab,
     layoutHost,
     preparedBrowserConversations: livePreparedBrowserConversations,
+    requestedBrowserConversations,
     conversationId,
     setOpen,
     toggleOpen,
@@ -647,13 +764,14 @@ export function WorkbenchProvider({
     setDocumentSession,
   }), [
     open, width, maximized, activeTab, goalSlot, hasGoalPlan, sidebarAutoCollapsed, sidebarOpen, sidebarWidth, sidebarCollapsed,
-    filesTarget, browserSession, documentSession, layoutHost, livePreparedBrowserConversations, conversationId,
+    filesTarget, browserSession, documentSession, directorySessions, directoryTabs, setDirectorySession, setDirectoryTabSession, openDirectoryTab,
+    layoutHost, livePreparedBrowserConversations, requestedBrowserConversations, conversationId,
     setOpen, toggleOpen, setActiveTab, setWidth, setMaximized, registerGoalSlot, setHasGoalPlan, setSidebarAutoCollapsed,
-    setSidebarOpen, toggleSidebar, setSidebarWidth, openFile, openDiff, revealInFiles,
+    setSidebarOpen, toggleSidebar, setSidebarWidth, openFile, openDiff, openDocumentReference, revealInFiles,
     setBrowserSession, setBrowserSessionFor, resolveBrowserSession, setDocumentSession,
   ]);
 
-  return <WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider>;
+  return <WorkbenchHostContext.Provider value={hostActions}><WorkbenchFileActionsContext.Provider value={fileActions}><WorkbenchGoalSlotContext.Provider value={goalSlot}><WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider></WorkbenchGoalSlotContext.Provider></WorkbenchFileActionsContext.Provider></WorkbenchHostContext.Provider>;
 }
 
 export function useWorkbench(): WorkbenchContextValue {
@@ -666,6 +784,32 @@ export function useWorkbench(): WorkbenchContextValue {
  * 可选版：在没有 WorkbenchProvider 时返回 null，而不是抛错。
  * 供可能渲染在 Workbench 之外的组件（如聊天消息内的文件路径）安全消费。
  */
+export interface WorkbenchFileActions {
+  readonly openDiff: WorkbenchContextValue['openDiff'];
+  readonly revealInFiles: WorkbenchContextValue['revealInFiles'];
+}
+export interface WorkbenchHostActions {
+  readonly setOpen: (next: boolean) => void;
+  readonly setActiveTab: (tab: WorkbenchTabId) => void;
+  readonly setHasGoalPlan: (has: boolean) => void;
+  readonly read: () => { readonly open: boolean; readonly activeTab: WorkbenchTabId };
+}
+const WorkbenchFileActionsContext = createContext<WorkbenchFileActions | null>(null);
+const WorkbenchHostContext = createContext<WorkbenchHostActions | null>(null);
+const WorkbenchGoalSlotContext = createContext<HTMLElement | null>(null);
+
+/** File open actions for chat paths. Identity stays put when the pane opens. */
+export function useWorkbenchFileActions(): WorkbenchFileActions | null {
+  return useContext(WorkbenchFileActionsContext);
+}
+/** Stable host commands. `read()` sees the latest open state without rerendering the chat. */
+export function useWorkbenchHost(): WorkbenchHostActions | null {
+  return useContext(WorkbenchHostContext);
+}
+export function useWorkbenchGoalSlot(): HTMLElement | null {
+  return useContext(WorkbenchGoalSlotContext);
+}
+
 export function useWorkbenchOptional(): WorkbenchContextValue | null {
   return useContext(WorkbenchContext);
 }

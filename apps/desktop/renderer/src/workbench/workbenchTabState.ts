@@ -1,11 +1,12 @@
-export type WorkbenchTabId = 'plan' | 'browser' | 'files' | 'documents';
+export type WorkbenchTabId = 'plan' | 'browser' | 'files' | 'documents' | 'directories' | 'launcher' | 'changes' | 'details' | 'conversations' | 'interactive';
 
 function isWorkbenchTab(value: unknown): value is WorkbenchTabId {
   return (
-    value === 'plan' ||
+    value === 'plan' || value === 'launcher' || value === 'changes' || value === 'details' || value === 'conversations' ||
     value === 'browser' ||
     value === 'files' ||
-    value === 'documents'
+    value === 'documents' ||
+    value === 'directories'
   );
 }
 
@@ -25,7 +26,7 @@ export function normalizeWorkbenchTabMap(raw: unknown): Record<string, Workbench
   const out: Record<string, WorkbenchTabId> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     const tab = normalizeWorkbenchTab(value);
-    if (tab) out[key] = tab;
+    if (tab) out[key] = tab === 'details' || tab === 'conversations' ? 'launcher' : tab;
   }
   return out;
 }

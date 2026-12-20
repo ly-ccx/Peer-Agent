@@ -3,12 +3,11 @@
  *
  * 通道：
  * - taskOverview:list（invoke）：返回聚合投影 TaskOverviewItem[]。
- * - taskOverview:changed（event，main → renderer）：由 goal-plan-change-bridge /
- *   automations:changed fan-out 触发，renderer 收到后重拉 list。
+ * - taskOverview:changed（event，main → renderer）：由 Rust peer-core-rpc
+ *   `task_overview.changed` 通知扇出触发，renderer 收到后重拉 list。
  *
  * 治理红线：renderer 只消费 taskOverview:list 的投影产物，不自行推断行动权。
- * 聚合逻辑见 task-overview-aggregator.mjs，状态映射见 @peer-agent/protocol
- * task-overview.ts（§11 契约）。
+ * 聚合与持久化已读游标均位于 Rust `crates/peer-core-rpc/src/task_overview_rpc.rs`。
  */
 
 function assertFunction(value, label) {
@@ -22,15 +21,22 @@ function owner(ownerName, register) {
 
 /**
  * @param {object} deps
- * @param {{ listTaskOverview: (query?: object) => Array<import('@peer-agent/protocol').TaskOverviewItem> }} deps.taskOverview
+ * @param {{
+ *   listTaskOverview: (query?: object) => Array<import('@peer-agent/protocol').TaskOverviewItem>,
+ *   listTaskOverviewAsync?: (query?: object) => Promise<Array<import('@peer-agent/protocol').TaskOverviewItem>>,
+ * }} deps.taskOverview
  */
-export function createTaskOverviewIpcRegistrations({ taskOverview } = {}) {
+export function createTaskOverviewIpcRegistrations({ taskOverview, bridge } = {}) {
+  const src = taskOverview || (bridge ? {
+    listTaskOverviewAsync: bridge.taskOverviewList,
+    markTasksRead: bridge.taskOverviewMarkRead,
+  } : null);
   const listTaskOverview = assertFunction(
-    taskOverview?.listTaskOverview,
+    src?.listTaskOverviewAsync ?? src?.listTaskOverview,
     'taskOverview.listTaskOverview',
   );
   const markTasksRead = assertFunction(
-    taskOverview?.markTasksRead,
+    src?.markTasksRead,
     'taskOverview.markTasksRead',
   );
 

@@ -1,0 +1,344 @@
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
+import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
+import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
+import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
+import { createProjectObjectivesService } from './project-objectives-service.mjs';
+import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-memory-ipc.mjs';
+import { createProjectMemoryService } from './project-memory-service.mjs';
+import { createDiagnosticsExport } from './diagnostics-export.mjs';
+
+/**
+ * Desktop Project Bot host (ADR 133 & ADR 165 Wave 3B: 100% Rust Peer Core authoritative).
+ */
+export function registerDesktopProjectAgent({
+  validateDesignFeedback,
+  enabled,
+  dataHome,
+  workspace,
+  broadcast,
+  holdsLease,
+  getSettings,
+  dialog,
+  BrowserWindow,
+  shell,
+  onReady = null,
+  onAppendedMessage = null,
+  onViewing = null,
+  classicCoreBridge = null,
+} = {}) {
+  // Passive read-only views backed exclusively by Rust Core RPC snapshots & notifications.
+  let cachedBotItems = [];
+  let botListRefreshInFlight = null;
+  const cachedAccessPolicyRevisions = new Map();
+
+  const workspaceEntries = () => {
+    const items = classicCoreBridge?.getCachedWorkspaces?.() ?? getSettings?.()?.workspaces ?? [];
+    return (Array.isArray(items) ? items : [])
+      .filter((w) => w && typeof w.id === 'string' && typeof w.path === 'string')
+      .map((w) => ({ workspaceId: w.id, path: w.path, realPath: w.path }));
+  };
+
+  function updateCachedBotItems(items) {
+    if (Array.isArray(items)) {
+      cachedBotItems = items;
+    }
+    return cachedBotItems;
+  }
+
+  function refreshBotCache() {
+    if (!classicCoreBridge?.isAvailable?.()) return Promise.resolve(cachedBotItems);
+    return botListRefreshInFlight ??= classicCoreBridge.projectBotList({})
+      .then((res) => (res?.ok && Array.isArray(res.items) ? updateCachedBotItems(res.items) : cachedBotItems))
+      .catch(() => cachedBotItems)
+      .finally(() => { botListRefreshInFlight = null; });
+  }
+
+  const findBotItem = (workspaceId) => (
+    typeof workspaceId === 'string' && workspaceId
+      ? cachedBotItems.find((item) => item?.workspaceId === workspaceId) ?? null
+      : null
+  );
+  const getBotProfile = (workspaceId) => findBotItem(workspaceId)?.profile ?? null;
+  const resolveConversationId = (workspaceId) => {
+    const profile = getBotProfile(workspaceId);
+    return profile?.status === 'active' ? profile.agentConversationId : undefined;
+  };
+  const workspaceIdForConversation = (conversationId) => {
+    if (!conversationId) return '';
+    const match = cachedBotItems.find((item) => (
+      item?.profile?.status === 'active'
+      && (item.profile.agentConversationId === conversationId || item.logicalConversationId === conversationId)
+    ));
+    return match?.workspaceId ?? '';
+  };
+
+  // Only project-agent-relevant settings keys should trigger renderer-wide reloads.
+  const readRelevantSettingsFingerprint = () => {
+    try {
+      const s = getSettings?.();
+      if (!s || typeof s !== 'object') return null;
+      return JSON.stringify({
+        memory: s.memory ?? null,
+        modelRouting: s.modelRouting ?? null,
+        projectAgent: s.projectAgent ?? null,
+        workspaces: s.workspaces ?? null,
+        activeWorkspace: s.activeWorkspace ?? null,
+        llm: s.llm ?? null,
+        providers: s.providers ?? null,
+        runtimes: s.runtimes ?? null,
+        globalBot: s.globalBot ?? null,
+        botTeams: s.botTeams ?? null,
+      });
+    } catch {
+      return null;
+    }
+  };
+  let observedSettingsFingerprint = readRelevantSettingsFingerprint();
+
+  function notifyModelChange() {
+    void refreshBotCache();
+    const workspaceIds = workspaceEntries().map((row) => row.workspaceId);
+    if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+  }
+
+  function notifySettingsChanged() {
+    const nextFingerprint = readRelevantSettingsFingerprint();
+    if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
+      return;
+    }
+    observedSettingsFingerprint = nextFingerprint;
+    void refreshBotCache();
+    void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+    void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
+    const workspaceIds = workspaceEntries().map((row) => row.workspaceId);
+    if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+  }
+
+  const memoryChanged = (workspaceId) => {
+    if (typeof broadcast === 'function') broadcast('project-agent:changed', { workspaceIds: [workspaceId] });
+  };
+
+  const objectives = createProjectObjectivesService({
+    classicCoreBridge,
+    enabled,
+    holdsLease: (workspaceId) => classicCoreBridge?.isProjectBotHostActive?.() === true || holdsLease?.(workspaceId) === true,
+    onAppendedMessage,
+    onChanged: (workspaceId) => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }),
+  });
+
+  const diagnosticsExport = createDiagnosticsExport({
+    readReport: async () => {
+      const result = await classicCoreBridge.projectBotDiagnostics();
+      if (!result?.ok || !result.report) throw new Error('DIAGNOSTICS_UNAVAILABLE');
+      return result.report;
+    },
+    chooseTarget: async (sender) => {
+      if (typeof dialog?.showSaveDialog !== 'function') return { canceled: true };
+      const owner = (sender && BrowserWindow?.fromWebContents?.(sender)) ?? BrowserWindow?.getFocusedWindow?.();
+      const options = { defaultPath: 'peer-agent-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] };
+      return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options);
+    },
+  });
+
+  const pickFile = async (sender, options) => {
+    if (!dialog || typeof dialog.showOpenDialog !== 'function') return null;
+    const owner = (sender && typeof BrowserWindow?.fromWebContents === 'function' ? BrowserWindow.fromWebContents(sender) : null)
+      ?? (typeof BrowserWindow?.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() : null)
+      ?? undefined;
+    const res = await dialog.showOpenDialog(owner, options);
+    return res?.canceled || !res?.filePaths?.length ? null : res.filePaths[0];
+  };
+
+  const projectAgent = createProjectAgentApplicationService({
+    validateDesignFeedback,
+    validateInteractiveFeedback: () => true,
+    resolveConversationId,
+    getBotProfile,
+    enabled,
+    bindWorkspace: (sender) => workspace?.selectWorkspace?.(sender),
+    chooseFolder: (sender, defaultPath) => pickFile(sender, {
+      properties: ['openDirectory'],
+      ...(defaultPath && existsSync(defaultPath) ? { defaultPath } : {}),
+    }),
+    chooseUploadFile: (sender) => pickFile(sender, { properties: ['openFile'] }),
+    chooseAvatar: (sender) => pickFile(sender, {
+      properties: ['openFile'],
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    }),
+    defaultChromeEndpoint,
+    syncReboundWorkspace: workspace?.syncReboundWorkspace,
+    rememberWorkspace: workspace?.rememberWorkspace,
+    readManagedRoot: () => path.join(dataHome, 'projects', 'managed'),
+    moveToTrash: async (folder) => {
+      if (!shell?.trashItem) return { ok: false, code: 'TRASH_UNAVAILABLE' };
+      await shell.trashItem(folder);
+      return { ok: true };
+    },
+    removeWorkspace: workspace?.removeWorkspace,
+    onViewing,
+    onAccessPolicyUpdated: (policy) => {
+      if (policy?.workspaceId) {
+        cachedAccessPolicyRevisions.set(
+          policy.workspaceId,
+          `${policy.conversationId}:${policy.revision}:${policy.accessLevel}`,
+        );
+      }
+    },
+    broadcast: (channel, payload) => {
+      if (channel === 'project-agent:changed') void refreshBotCache();
+      broadcast?.(channel, payload);
+    },
+    readAgentStatus: (workspaceId) => classicCoreBridge?.readProjectBotAgentStatus?.(workspaceId),
+    readActivity: (workspaceId) => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
+    readRecovery: (workspaceId) => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
+    diagnostics: diagnosticsExport.execute,
+    classicCoreBridge,
+  });
+
+  const botGit = Object.freeze({
+    readGitStatus: (payload = {}) => classicCoreBridge.projectGitStatus(payload),
+    overview: (payload = {}) => classicCoreBridge.projectGitOverview(payload),
+    branches: (payload = {}) => classicCoreBridge.projectGitBranches(payload),
+    switchBranch: (payload = {}) => classicCoreBridge.projectGitSwitchBranch(payload),
+    createBranch: (payload = {}) => classicCoreBridge.projectGitCreateBranch(payload),
+    setDefaultBase: (payload = {}) => classicCoreBridge.projectGitSetDefaultBase(payload),
+    invalidateWorkspace: () => {},
+  });
+
+  if (typeof onReady === 'function') {
+    let needsYouRead = null;
+    function listNeedsYouBots() {
+      return needsYouRead ??= (async () => {
+        if (!classicCoreBridge?.isAvailable?.()) return [];
+        const result = await classicCoreBridge.projectBotList({ needsYouOnly: true });
+        if (!result?.ok || !Array.isArray(result.items)) throw new Error(result?.code || 'bot_attention_unavailable');
+        return result.items;
+      })().finally(() => { needsYouRead = null; });
+    }
+    const remoteDirectory = {
+      get: (ws) => {
+        const item = findBotItem(ws);
+        if (!item) return { ok: false, code: 'NOT_FOUND' };
+        const entry = workspaceEntries().find((row) => row.workspaceId === ws);
+        return { ok: true, item, path: entry?.realPath ?? '', profile: item.profile };
+      },
+      readIdentity: (ws) => {
+        const profile = getBotProfile(ws);
+        return profile ? { workspaceId: ws, displayName: profile.displayName, conversationId: profile.agentConversationId } : null;
+      },
+      getAsync: (ws) => classicCoreBridge?.isAvailable?.()
+        ? classicCoreBridge.projectBotGet({ workspaceId: ws })
+        : remoteDirectory.get(ws),
+      workspaceIds: () => cachedBotItems.map((item) => item.workspaceId).filter(Boolean),
+      workspacePaths: () => workspaceEntries().map((row) => row.realPath).filter(Boolean),
+      conversationId: (ws) => resolveConversationId(ws),
+      list: async () => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const res = await classicCoreBridge.projectBotList({});
+          if (res?.ok && Array.isArray(res.items)) return updateCachedBotItems(res.items);
+        }
+        return cachedBotItems;
+      },
+      readConversation: async (ws, opts = {}) => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const res = await classicCoreBridge.projectBotReadConversation({ workspaceId: ws, ...opts });
+          if (res && typeof res === 'object' && 'ok' in res) return res;
+        }
+        return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
+      },
+      listSessions: async (ws) => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const res = await classicCoreBridge.projectBotListSessions({ workspaceId: ws });
+          if (res?.ok && Array.isArray(res.sessions)) return res.sessions;
+        }
+        return [];
+      },
+      listApprovals: async (ws) => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const res = await classicCoreBridge.projectBotListApprovals({ workspaceId: ws });
+          if (res?.ok && Array.isArray(res.approvals)) return res.approvals;
+        }
+        return [];
+      },
+    };
+    const remoteInputQueue = {
+      submitInput: async (input) => {
+        if (!classicCoreBridge?.isProjectBotHostActive?.()) {
+          const err = new Error('RUNTIME_UNAVAILABLE');
+          err.code = 'RUNTIME_UNAVAILABLE';
+          throw err;
+        }
+        const res = await classicCoreBridge.projectBotSubmitInput({
+          workspaceId: input.workspaceId,
+          inputId: input.inputId,
+          surface: input.surface || 'remote',
+          text: typeof input.text === 'string' ? input.text.trim() : '',
+        });
+        if (res?.ok && res.input) return res.input;
+        const err = new Error(res?.code || 'INPUT_SUBMIT_FAILED');
+        err.code = res?.code;
+        throw err;
+      },
+    };
+    onReady({
+      projectAccess: {
+        directory: remoteDirectory,
+        inputQueue: remoteInputQueue,
+        readAccessPolicy: projectAgent.readAccessPolicy,
+        readEvidence: projectAgent.readEvidence,
+        getSession: () => null,
+        getSessionAsync: async (sessionId) => {
+          if (classicCoreBridge?.isAvailable?.()) {
+            const res = await classicCoreBridge.projectBotGetSession({ sessionId, detail: 'report' });
+            if (res?.ok && res.session) return res.session;
+          }
+          return null;
+        },
+        wake: (workspaceId) => {
+          if (classicCoreBridge?.isProjectBotHostActive?.()) {
+            void classicCoreBridge.projectBotWake(workspaceId).catch(() => {});
+          }
+        },
+      },
+      listItems: () => cachedBotItems,
+      refreshBotCache,
+      listNeedsYouBots,
+      listTrayBots: () => remoteDirectory.list(),
+      readNeedsYouCount: async () => (await listNeedsYouBots()).reduce((count, bot) => count + (Number(bot.state?.needsYou) || 0), 0),
+      submitInput: (input) => projectAgent.submitInput(input),
+      botName: (workspaceId) => {
+        const profile = getBotProfile(workspaceId);
+        return profile && profile.status !== 'archived' ? profile.displayName : '';
+      },
+      workspaceIdForConversation,
+      readInputDraft: projectAgent.readInputDraft,
+      notifyModelsChanged: () => notifyModelChange(),
+      notifySettingsChanged: () => notifySettingsChanged(),
+      dispose: () => {
+        projectAgent.dispose();
+      },
+    });
+  }
+
+  const memory = createProjectMemoryService({
+    classicCoreBridge,
+    onChanged: memoryChanged,
+    showSaveDialog: async (options) => {
+      if (!dialog || typeof dialog.showSaveDialog !== 'function') return { canceled: true };
+      const parent = typeof BrowserWindow?.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() ?? undefined : undefined;
+      return dialog.showSaveDialog(parent, options);
+    },
+  });
+
+  return [
+    ...createProjectAgentIpcRegistrations({
+      projectAgent,
+      readGitStatus: botGit.readGitStatus,
+      botGit,
+    }),
+    ...createProjectMemoryIpcRegistrations({ memory }),
+    ...createProjectObjectivesIpcRegistrations({ objectives }),
+  ];
+}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -38,6 +38,20 @@ test('open path rejects invalid, relative, missing, and out-of-workspace paths',
       ok: false,
       reason: 'out_of_workspace',
     });
+  });
+});
+
+test('scoped shell actions recheck the physical path and accept filenames beginning with two dots', async () => {
+  await withWorkspace(async ({ file, directory }) => {
+    const calls = [];
+    const service = createOpenPathApplicationService({ openPath: async target => { calls.push(target); return ''; }, showItemInFolder: () => {} });
+    const named = path.join(directory, '..notes.md');
+    writeFileSync(named, 'inside');
+    assert.equal((await service.open({ absPath: named, workspaceRoot: directory })).ok, true);
+    const link = path.join(directory, 'moved.md');
+    symlinkSync(file, link, 'file');
+    assert.deepEqual(await service.open({ absPath: link, workspaceRoot: directory }), { ok: false, reason: 'out_of_workspace' });
+    assert.deepEqual(calls, [named]);
   });
 });
 

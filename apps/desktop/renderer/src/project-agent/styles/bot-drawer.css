@@ -1,0 +1,1127 @@
+.bot-drawer-dock,
+.bot-drawer-panel {
+  --pa-drawer-width: 414px;
+}
+
+/* 拖拽条与其 dock 的公共外层：只为 resizer 提供不被裁切的定位基准。
+ * dock 必须 overflow:hidden（宽度过渡要裁掉 414px 宽的 body），
+ * 所以 resizer 不能放在 dock 里——负偏移会被整条裁掉，表现为看不见也拖不到。
+ * 收起态（dock 宽 0）整块外层也归零，避免毛玻璃下 dock 的 margin-left
+ * 在收起后仍留一条 10px 空白。 */
+.bot-drawer-dock-frame {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
+  padding-inline-start: 0;
+}
+
+.bot-drawer-dock {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  width: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid transparent;
+  background: var(--paper-sheet);
+  opacity: 0;
+  /* Snap layout width in one frame so opening the profile drawer never reflows chat 20 times. */
+  transition:
+    opacity var(--za-motion-fast) var(--za-ease-out),
+    border-color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+/* 拖拽进行中：关掉 width 过渡，否则每帧都在 ease，面板跟不上指针。 */
+.bot-drawer-dock[data-resizing='true'] {
+  transition: none;
+}
+
+.bot-drawer-dock.is-open {
+  width: var(--pa-drawer-width);
+  border-left-color: var(--chrome-hairline);
+  opacity: 1;
+}
+
+/* Keyboard adjustments and reset keep the same width transition after opening.
+ * Only a live pointer drag disables it, via data-resizing above. */
+
+/* ── 抽屉拖拽条（两块面板之间的缝里，镜像 .bot-column-resizer）──
+ * 拖拽条属于「缝」，不属于任何一块面板；它渲染在 dock 之外、与 dock 同级，
+ * 定位基准是 .bot-drawer-dock-frame（不经 dock 的 overflow:hidden 裁切）。
+ * 常态不可见，鼠标移上去或拖拽中才浮现一条 2px 强调色指示条。 */
+.bot-drawer-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 3;
+  width: 6px;
+  cursor: col-resize;
+  background: transparent;
+  touch-action: none;
+  /* 常态不显示：分界线由 dock 自身边框表达，避免缝里多一条固定细线。 */
+  opacity: 0;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-drawer-resizer:hover,
+.bot-drawer-resizer:focus-visible,
+.bot-drawer-resizer[data-active='true'] {
+  opacity: 1;
+}
+
+.bot-drawer-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  pointer-events: none;
+  background: transparent;
+  transition: background var(--za-motion-fast) var(--za-ease-standard);
+}
+
+/* 毛玻璃：dock 有 margin-left = --bot-float-gap，这条缝落在 frame 内部的开头
+ * [0, gap)。命中区要居中于缝，故 left = (gap - 6px)/2；gap=10px 时为 2px。 */
+html[data-vibrancy='true'] .bot-drawer-resizer {
+  left: 2px;
+}
+
+/* 非毛玻璃：没有缝，dock 紧贴 frame 左缘。命中区骑在交界线上，左右各分 3px。 */
+html:not([data-vibrancy='true']) .bot-drawer-resizer {
+  left: -3px;
+}
+
+.bot-drawer-resizer:hover::after,
+.bot-drawer-resizer[data-active='true']::after {
+  background: color-mix(in srgb, var(--graphite-base) 30%, transparent);
+}
+.bot-drawer-resizer:focus-visible::after {
+  width: var(--ui-focus-width);
+  background: var(--ui-focus-color);
+}
+
+.bot-drawer-dock .bot-drawer-body {
+  min-width: var(--pa-drawer-width);
+}
+
+.bot-drawer-dock-frame[data-drawer-cover='true'] > .bot-drawer-dock.is-open {
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-sheet);
+  box-shadow: var(--glass-edge-highlight), var(--shadow-popover);
+}
+
+/* Leave the conversation and its controls legible behind the modal scrim.
+   The whole viewport remains a dismiss target, including the composer. */
+.pa-overlay-backdrop--drawer:has(> .bot-drawer-panel) {
+  --glass-modal-filter: none;
+  background: color-mix(in srgb, var(--chrome-canvas) 16%, transparent);
+  padding: 10px 10px min(156px, 22vh);
+}
+
+.pa-overlay-backdrop--drawer > .bot-drawer-panel {
+  border-radius: var(--ui-radius-sheet);
+}
+
+.bot-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  width: var(--pa-drawer-width);
+  max-width: 92vw;
+  height: 100%;
+  background: var(--paper-sheet);
+}
+
+.bot-drawer-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.bot-drawer-head,
+.bot-drawer-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bot-drawer-chrome {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  gap: 8px;
+  margin: 0;
+  padding: 0 12px 0 16px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
+  background: var(--paper-sheet);
+}
+.bot-drawer-chrome[hidden] {
+  display: none;
+}
+
+.bot-drawer-chrome.bot-drawer-chrome--bar {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--chrome-hairline);
+}
+
+.bot-drawer-chrome > :is(.bot-drawer-head, .bot-drawer-bar) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bot-drawer-body > .bot-detail-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  scrollbar-gutter: stable;
+}
+
+/* Reply details sit on the paper canvas so the first card starts 12px under the 48px bar. */
+.bot-detail-content:has(.bot-reply-details) {
+  padding: 12px 12px 18px;
+  background: var(--paper-base);
+}
+
+.bot-drawer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bot-drawer-bar > .bot-drawer-segments {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bot-drawer-head p {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-drawer-chrome .bot-drawer-close {
+  -webkit-app-region: no-drag;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--space-8, 32px);
+  min-width: var(--space-8, 32px);
+  min-inline-size: var(--space-8, 32px);
+  height: var(--space-8, 32px);
+  min-height: var(--space-8, 32px);
+  min-block-size: var(--space-8, 32px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    color var(--za-motion-fast) var(--za-ease-standard),
+    background var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-drawer-chrome .bot-drawer-close:hover:not(:disabled) {
+  color: var(--graphite-base);
+  background: var(--chrome-hover);
+}
+
+.bot-drawer-head p,
+.bot-drawer-tab h2,
+.bot-drawer-detail h2 {
+  margin: 0;
+  color: var(--graphite-base);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.bot-drawer-tabs {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  padding: 3px;
+  background: var(--chrome-canvas);
+  border-radius: var(--ui-radius-panel);
+}
+
+.bot-drawer-tabs button {
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--graphite-soft);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 10px;
+  cursor: pointer;
+  transition:
+    color var(--za-motion-fast) var(--za-ease-standard),
+    background var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-drawer-tabs button[aria-selected='true'] {
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
+}
+
+.bot-drawer-tab button,
+.bot-drawer-detail button {
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  cursor: pointer;
+  transition:
+    background var(--za-motion-fast) var(--za-ease-standard),
+    border-color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-drawer-tab button:hover,
+.bot-drawer-detail button:hover {
+  background: var(--control-fill-hover);
+}
+
+.bot-drawer-tab button:disabled,
+.bot-drawer-detail button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.bot-drawer-tab button:focus-visible,
+.bot-drawer-tab input:focus-visible {
+  outline: var(--ui-focus-width) solid var(--graphite-soft);
+  outline-offset: 2px;
+}
+
+.bot-drawer-tab button.is-selected {
+  border-color: transparent;
+  background: var(--control-fill-active);
+}
+
+.bot-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--graphite-base);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bot-settings-name-row {
+  display: flex;
+  gap: 8px;
+}
+
+.bot-settings-name-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.bot-settings-name-row button {
+  flex: none;
+}
+
+.bot-settings-proactivity,
+.bot-settings-proactivity .pa-dropdown-trigger {
+  width: 100%;
+}
+
+.bot-settings-proactivity .pa-dropdown-trigger {
+  min-height: 40px;
+  background: var(--chrome-canvas);
+  text-align: left;
+}
+
+.bot-drawer-tab,
+.bot-drawer-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bot-drawer-tab section,
+.bot-drawer-detail dl {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+
+.bot-drawer-tab p,
+.bot-drawer-detail dd,
+.bot-drawer-note,
+.bot-drawer-tab li p {
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.bot-drawer-tab ul,
+.bot-drawer-detail dl {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+
+
+.bot-drawer-tab li button span:last-child {
+  flex: none;
+  color: var(--graphite-fade);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bot-drawer-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.bot-drawer-pane:focus,
+.bot-drawer-pane:focus-visible,
+.bot-memory-tab:focus,
+.bot-memory-tab:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.bot-overview-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: var(--paper-sunken);
+}
+
+.bot-overview-folder-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.bot-overview-folder-icon {
+  display: grid;
+  flex: 0 0 38px;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sheet);
+  color: var(--graphite-soft);
+}
+
+.bot-overview-folder-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.bot-overview-folder-copy {
+  min-width: 0;
+}
+
+.bot-overview-folder-copy strong {
+  display: block;
+  overflow: hidden;
+  color: var(--graphite-base);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-overview-folder-copy p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-settings-tab .bot-overview-folder button {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-color: transparent;
+  font-size: 12px;
+}
+
+.bot-overview-folder[data-missing='true'] {
+  border-color: color-mix(in srgb, var(--state-warn) 45%, var(--chrome-hairline));
+}
+
+.bot-overview-folder-missing {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--state-warn);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bot-overview-folder-missing svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.bot-overview-folder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bot-settings-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary {
+  border-color: var(--chrome-keycap-border);
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+}
+
+.bot-settings-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.bot-overview-folder-feedback {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bot-overview-folder-feedback.is-error {
+  color: var(--state-danger);
+}
+
+.bot-overview-folder-feedback.is-success {
+  color: var(--state-success);
+}
+
+.bot-objectives-tab {
+  gap: 24px;
+  padding-top: 6px;
+}
+
+.bot-objectives-tab .bot-tasks-section {
+  gap: 10px;
+  min-width: 0;
+}
+
+.bot-tasks-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bot-tasks-heading h2 {
+  font-size: 13px;
+}
+
+.bot-tasks-heading > span {
+  color: var(--graphite-fade);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+
+
+.bot-objectives-intro {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: var(--paper-sunken);
+}
+
+.bot-objectives-icon {
+  display: grid;
+  flex: 0 0 38px;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sheet);
+}
+
+.bot-objectives-icon svg {
+  width: 23px;
+  height: 23px;
+}
+
+.bot-objectives-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bot-objectives-copy h2 {
+  font-size: 13px;
+}
+
+.bot-objectives-intro p {
+  color: var(--graphite-soft);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.bot-drawer-detail dt {
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-memory-tab {
+  gap: 22px;
+}
+
+.bot-memory-tab .bot-memory-section {
+  gap: 12px;
+}
+
+.bot-memory-settings-card {
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: transparent;
+}
+
+.bot-memory-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  border-radius: var(--ui-radius-row);
+}
+.bot-memory-setting-row:hover { background: var(--control-fill); }
+.bot-memory-setting-row + .bot-memory-setting-row { border-top: 0; }
+
+.bot-memory-setting-row > div { min-width: 0; }
+.bot-memory-setting-row .bot-drawer-note { margin: 0; font-size: var(--ui-font-meta); }
+.bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; }
+.bot-drawer-body .bot-memory-policy .bot-memory-setting-row .peer-switch { min-height: 24px; }
+@media (forced-colors: active) {
+  .bot-drawer-body .bot-memory-setting-row .peer-switch[data-state] .peer-switch-thumb {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+}
+
+.bot-memory-policy-status { color: var(--graphite-soft); font-size: var(--ui-font-meta); }
+.bot-memory-policy-status p { margin: var(--space-2) 0; }
+
+.bot-memory-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 22px 18px;
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: var(--control-fill);
+}
+
+.bot-memory-empty svg {
+  width: 32px;
+  height: 32px;
+  margin-bottom: 2px;
+  fill: none;
+  stroke: var(--graphite-fade);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.bot-memory-empty strong {
+  color: var(--graphite-base);
+  font-size: 14px;
+}
+
+.bot-memory-filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bot-memory-filter {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-memory-filter:first-child {
+  grid-column: 1 / -1;
+}
+
+.bot-memory-filters .bot-memory-filter-dropdown,
+.bot-memory-filters .bot-memory-filter-dropdown .pa-dropdown-trigger {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
+.bot-memory-filter-dropdown .pa-dropdown-trigger {
+  min-height: 38px;
+  background: var(--chrome-canvas);
+}
+
+.bot-memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bot-memory-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  background: var(--paper-sunken);
+}
+
+.bot-memory-list li > p {
+  color: var(--graphite-base);
+}
+
+.bot-memory-item-meta,
+.bot-memory-item-actions,
+.bot-memory-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.bot-memory-item-meta span {
+  padding: 3px 7px;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--chrome-hover);
+  color: var(--graphite-soft);
+  font-size: 11px;
+}
+
+.bot-drawer-tab .bot-memory-item-actions button {
+  width: auto;
+  flex: 0 0 auto;
+  border-radius: var(--ui-radius-control);
+  text-align: center;
+}
+
+.bot-memory-export-actions {
+  margin-top: 12px;
+}
+
+.bot-drawer-tab input {
+  width: 100%;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: inherit;
+  font: inherit;
+  padding: 6px 8px;
+}
+
+.bot-inspect,
+.bot-process {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bot-inspect h3,
+.bot-process h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bot-inspect pre,
+.bot-process pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.bot-process { gap: 16px; }
+.bot-inline-evidence { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.bot-inline-evidence > section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.bot-inline-evidence > section > .ui-button { align-self: flex-start; }
+.bot-evidence-view { gap: 12px; min-width: 0; }
+.bot-evidence-heading { display: flex; align-items: center; gap: 9px; }
+.bot-evidence-heading svg { color: var(--graphite-soft); flex-shrink: 0; }
+.bot-evidence-time { margin-top: -7px; font-size: 11px; color: var(--graphite-soft); }
+.bot-evidence-help { margin: 0 0 6px; font-size: 11px; line-height: 1.65; color: var(--graphite-soft); }
+.bot-evidence-content { padding: 14px; border: 0; border-radius: var(--ui-radius-control); background: var(--control-fill); color: var(--graphite-base); font-size: 13px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-evidence-empty { display: flex; align-items: flex-start; gap: 10px; padding: 16px 14px; border-radius: var(--ui-radius-control); background: var(--control-fill); }
+.bot-evidence-empty > svg { flex-shrink: 0; margin-top: 2px; color: var(--graphite-soft); }
+.bot-evidence-empty h4 { margin: 0; color: var(--graphite-base); font-size: 13px; font-weight: 500; line-height: 1.6; }
+.bot-evidence-empty p { margin: 7px 0 0; color: var(--graphite-soft); font-size: 11px; line-height: 1.75; }
+.bot-evidence-view .bot-inspect-technical { margin-top: 6px; font-size: 11px; color: var(--graphite-soft); overflow-wrap: anywhere; }
+.bot-evidence-view .bot-inspect-technical code { display: block; margin-top: 8px; font-size: 11px; }
+.bot-process-entry { min-width: 0; padding: 12px 10px; margin-inline: -10px; border: 0; border-radius: var(--ui-radius-row); }
+.bot-process-entry:hover { background: var(--control-fill); }
+.bot-process-heading { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--graphite-base); }
+.bot-process-status { margin-inline-start: auto; color: var(--graphite-soft); font-size: 11px; white-space: nowrap; }
+.bot-process-summary, .bot-process-empty { margin: 6px 0 0; font-size: 12px; color: var(--graphite-soft); line-height: 1.6; overflow-wrap: anywhere; }
+.bot-process-technical { margin-top: 8px; font-size: 11px; color: var(--graphite-soft); }
+.bot-process-technical > summary { display: flex; align-items: center; gap: 5px; width: fit-content; cursor: pointer; list-style: none; padding: 3px 0; }
+.bot-process-technical > summary::-webkit-details-marker { display: none; }
+.bot-process-technical[open] > summary svg { transform: rotate(90deg); }
+.bot-process-technical > summary:focus-visible, .bot-process-technical pre:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
+.bot-process-technical pre { max-height: 220px; overflow: auto; padding: 8px; background: var(--paper-sunken); border-radius: var(--ui-radius-control-compact); font-family: var(--font-mono); font-size: 11px; margin-top: 4px; }
+.bot-process-technical > p { margin: 8px 0; font-family: var(--font-mono); }
+.bot-process-technical > span { display: block; margin-top: 8px; }
+
+.bot-drawer-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.bot-settings-tab { gap: 20px; min-width: 0; }
+.bot-settings-tab .bot-settings-section {
+  gap: 0;
+  padding: 0;
+}
+.bot-settings-tab h2 { margin: 0; font-size: 13px; }
+.bot-settings-tab .bot-settings-field { font-weight: 400; }
+.bot-settings-name-row input { padding: 8px 10px; font-size: 13px; }
+.bot-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  color: var(--graphite-base);
+  font-size: 12px;
+  font-weight: 400;
+}
+.bot-settings-row > span,
+.bot-settings-row > label { min-width: 0; line-height: 1.5; }
+.bot-settings-row .pa-dropdown { width: 100%; min-width: 0; }
+.bot-settings-tab .pa-dropdown-trigger {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 0;
+  font-size: 12px;
+  font-weight: 400;
+  text-align: left;
+  background: var(--control-fill);
+}
+.bot-settings-tab .bot-settings-toggle-row { grid-template-columns: minmax(0, 1fr) auto; }
+.bot-settings-disclosure { min-width: 0; }
+.bot-settings-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.bot-settings-disclosure > summary::-webkit-details-marker { display: none; }
+.bot-settings-disclosure > summary:hover { color: var(--graphite-base); }
+.bot-settings-disclosure > summary:focus-visible { outline: var(--ui-focus-width) solid var(--graphite-soft); outline-offset: 2px; border-radius: var(--ui-radius-chip); }
+.bot-settings-disclosure[open] > summary .peer-icon { transform: rotate(180deg); }
+.bot-settings-disclosure-body { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; }
+.bot-runtime-settings { padding-bottom: 20px; border: 0; }
+.bot-settings-global { display: flex; flex-direction: column; gap: 8px; margin-top: 24px; padding-top: 0; border: 0; }
+.bot-settings-scope { align-self: flex-start; padding: 3px 7px; border: 0; border-radius: var(--ui-radius-control-compact); background: var(--control-fill); color: var(--graphite-soft); font-size: 11px; }
+.bot-host-control { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+.bot-host-control > span { font-weight: 500; }
+.bot-drawer-tab .bot-host-action,
+.bot-host-action { display: inline-flex; align-self: flex-start; align-items: center; justify-content: center; gap: 6px; padding: 7px 10px; font-size: 12px; }
+.bot-host-action svg { flex: none; }
+.bot-settings-danger { display: flex; justify-content: flex-start; }
+.bot-settings-tab .bot-settings-danger button { border-color: transparent; color: var(--state-danger); font-size: 12px; }
+.bot-policy-models { display: flex; flex-wrap: wrap; gap: 6px; }
+.bot-policy-models button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-policy-models button[aria-pressed='true'] {
+  border: 0;
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
+}
+
+.bot-objective { border: 0; padding: 16px 10px; margin-inline: -10px; border-radius: var(--ui-radius-row); scroll-margin-top: 12px; }
+.bot-objective:hover { background: var(--control-fill); }
+.bot-objective.is-selected { background: var(--control-fill); }
+.bot-objective header { display: flex; align-items: baseline; gap: 12px; justify-content: space-between; }
+.bot-objective h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.bot-objective-status { flex-shrink: 0; font-size: 11px; color: var(--graphite-soft); }
+.bot-objective-outcome, .bot-objective-observation { margin: 8px 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.bot-objective-facts { margin: 12px 0; font-size: 11px; color: var(--graphite-soft); }
+.bot-objective-facts > div { display: flex; justify-content: space-between; gap: 12px; margin: 4px 0; }
+.bot-objective-facts dd { margin: 0; text-align: right; }
+.bot-objective-controls { display: grid; gap: 8px; margin: 12px 0; }
+.bot-objective-controls label { display: grid; grid-template-columns: 1fr minmax(100px, 48%); align-items: center; gap: 8px; font-size: 12px; }
+.bot-objective-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.bot-objective-actions button, .bot-objective-task-links button { background: var(--control-fill); border: 0; border-radius: var(--ui-radius-control); padding: 5px 8px; font-size: 11px; color: inherit; cursor: pointer; }
+.bot-objective-actions button:hover, .bot-objective-task-links button:hover { background: var(--control-fill-hover); }
+.bot-objective-actions button:disabled { opacity: .45; cursor: default; }
+.bot-objective-task-links { display: grid; gap: 6px; font-size: 11px; }
+.bot-objective-task-links > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bot-objective-task-links button { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow-wrap: anywhere; }
+.bot-objective-task-links small { color: var(--graphite-soft); }
+.bot-objective-edit { display: grid; gap: 8px; margin: 10px 0; }
+.bot-objective-edit label { display: grid; gap: 4px; font-size: 12px; }
+.bot-objective-edit input, .bot-objective-edit textarea { box-sizing: border-box; width: 100%; border: 0; background: var(--control-fill); color: inherit; border-radius: var(--ui-radius-control); padding: 8px; font: inherit; }
+.bot-objective-edit input:focus-visible, .bot-objective-edit textarea:focus-visible { box-shadow: inset 0 0 0 1.5px var(--ui-focus-color); }
+.bot-objective-edit textarea { resize: vertical; min-height: 70px; }
+.bot-objective-error { font-size: 12px; color: var(--state-danger); }
+
+.bot-memory-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-memory-pages button {
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  padding: 6px 10px;
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font: inherit;
+  cursor: pointer;
+}
+
+.bot-memory-pages button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Sliding segmented selection: all four choices share the available width. */
+.bot-drawer-tabs.bot-drawer-segments {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: repeat(var(--segment-count, 1), minmax(0, 1fr));
+  gap: 0;
+  padding: 3px;
+  border-radius: var(--ui-radius-control);
+  background: var(--chrome-sunken);
+  touch-action: pan-y;
+  user-select: none;
+  min-width: 0;
+}
+.bot-segment-thumb {
+  position: absolute;
+  z-index: -1;
+  inset: 3px auto 3px 3px;
+  width: calc((100% - 6px) / var(--segment-count, 1));
+  background: var(--segment-active-bg);
+  border: none;
+  box-shadow: var(--segment-active-shadow);
+  border-radius: calc(var(--ui-radius-control) - 3px);
+  transform: translateX(calc(var(--segment-index, 0) * 100%));
+  transition: transform var(--za-motion-fast) var(--za-ease-standard);
+  pointer-events: none;
+}
+.bot-drawer-segments button {
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 2px;
+  font-size: var(--ui-font-meta);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bot-drawer-segments button[aria-selected='true'] { background: transparent; }
+.bot-drawer-segments button:focus-visible { outline: 2px solid var(--graphite-soft); outline-offset: -2px; }
+.bot-drawer-segments.is-sliding .bot-segment-thumb { transition: none; }
+@media (prefers-reduced-motion: reduce) { .bot-segment-thumb { transition: none; } }
+
+/* The drawer uses the same paper groups at a compact density. */
+.bot-drawer-body .frost-settings-group { gap: 0; }
+.bot-drawer-body .frost-settings-group > .frost-group-heading { padding: 15px; }
+.bot-drawer-body .frost-settings-group > .frost-group-heading h2 { font-size: .8125rem; font-weight: 400; }
+.bot-drawer-body .frost-settings-group > .frost-group-heading p { font-size: .75rem; line-height: 1.7; }
+.bot-drawer-body .frost-group-content > .bot-settings-row { padding: 10px; min-height: 64px; border: 0; border-radius: var(--ui-radius-row); }
+.bot-drawer-body .frost-group-content > .bot-settings-row:hover { background: var(--control-fill); }
+.bot-drawer-body .frost-group-content > .bot-settings-row + .bot-settings-row { border-top: 0; }
+.bot-drawer-body .bot-runtime-binding-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
+}
+.bot-runtime-binding-row > strong { font-weight: 580; }
+.bot-runtime-binding-row > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.bot-drawer-body .bot-model-settings-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.bot-drawer-body .bot-model-settings-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.bot-drawer-body .bot-model-settings-head > span:first-child {
+  min-width: 0;
+  padding: 0;
+  color: var(--graphite-base);
+  font-size: .75rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.bot-drawer-body .bot-model-settings-head > .bot-model-source {
+  flex: none;
+  margin: 0;
+  color: var(--graphite-fade);
+  font-size: .6875rem;
+  font-weight: 450;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.bot-drawer-body .bot-settings-row { font-size: .75rem; }
+.bot-drawer-body .frost-settings-group .pa-dropdown-trigger { height: auto; min-height: 34px; padding: 6px 12px; border-radius: var(--ui-radius-control); font-size: .75rem; }
+.bot-drawer-body .bot-settings-identity .frost-group-content { display: flex; flex-direction: column; gap: 18px; padding: 15px; }
+.bot-drawer-body .bot-settings-name-row input { min-height: 34px; padding: 6px 12px; border-radius: var(--ui-radius-control); border: 0; background: var(--control-fill); font-size: .75rem; }
+.bot-drawer-body .bot-settings-name-row button { font-size: .75rem; }
+.bot-drawer-body .bot-settings-workflow .frost-group-content > .bot-drawer-note { padding: 0 15px 15px; font-size: .6875rem; }
+.bot-drawer-body .bot-model-advanced > summary { padding: 12px 0; border: 0; font-size: .6875rem; }
+.bot-drawer-body .bot-model-advanced .bot-settings-disclosure-body { padding: 0 15px 15px; gap: 15px; }
+.bot-drawer-body .bot-model-advanced .bot-model-settings-row { padding-block: 10px; }
+.bot-drawer-body .bot-settings-section .peer-switch { width: 40px; height: 23px; min-height: 23px; padding: 3px; border-radius: var(--ui-radius-pill); background: var(--paper-sunken); }
+.bot-drawer-body .bot-settings-section .peer-switch[data-state='checked'] { background: var(--graphite-base); border-color: var(--graphite-base); }
+.bot-drawer-head p { font-size: .9375rem; }
+
+.bot-drawer-body .bot-drawer-tab .bot-settings-name-row button { min-height: 34px; padding: 6px 12px; border-color: transparent; border-radius: var(--ui-radius-control); background: var(--control-fill); box-shadow: none; }
+.bot-drawer-body .bot-drawer-tab .bot-settings-name-row button:hover:not(:disabled) { background: var(--control-fill-hover); }
+@supports (corner-shape: superellipse(1.4)) {
+  :is(.bot-drawer-segments, .bot-segment-thumb, .bot-settings-name-row input, .bot-settings-name-row button) { corner-shape: var(--control-corner); }
+}
+
+.bot-detail-content > .bot-inspect-back { align-self: flex-start; border: 0; background: transparent; font-size: 12px; color: var(--graphite-soft); padding: 4px 0; cursor: pointer; }
+.bot-inspect-back:focus-visible, .bot-memory-controls > summary:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
+.bot-memory-controls { border: 0; margin-top: 24px; padding-top: 0; }
+.bot-memory-controls > summary, .bot-memory-provenance > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--graphite-soft); font-size: 12px; padding: 4px 0; }
+.bot-memory-controls > summary::-webkit-details-marker, .bot-memory-provenance > summary::-webkit-details-marker { display: none; }
+.bot-memory-controls > summary::marker, .bot-memory-provenance > summary::marker { content: ''; }
+.bot-memory-controls > summary > svg, .bot-memory-provenance > summary > svg { flex-shrink: 0; transition: transform 160ms ease; }
+.bot-memory-controls[open] > summary > svg, .bot-memory-provenance[open] > summary > svg { transform: rotate(90deg); }
+.bot-memory-controls > summary { min-height: 32px; font-size: var(--ui-font-control); }
+.bot-memory-controls .bot-memory-settings-card { margin-top: var(--space-2); }
+.bot-memory-provenance { color: var(--graphite-soft); font-size: 11px; }
+.bot-memory-provenance > summary { font-size: 11px; }
+.bot-memory-provenance p { margin: 6px 0; overflow-wrap: anywhere; }
+.bot-memory-provenance code { font-size: 10px; }
+
+.bot-inspect-technical > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
+.bot-inspect-technical > summary::-webkit-details-marker { display: none; }
+.bot-inspect-technical > summary > svg { transition: transform 160ms ease; }
+.bot-inspect-technical[open] > summary > svg { transform: rotate(90deg); }
+
+/* ── macOS 毛玻璃壳层：抽屉也是一块悬浮黑牌 ──
+ * 与 .bot-main 同款纸面/描边/阴影（token 在 bot-list.css 的 vibrancy 段定义）。
+ * 关闭态保持透明边框，宽度过渡期间不露实色描边。 */
+/* 玻璃缝改由外层 frame 的 padding-left 表达，而不是 dock 的 margin-left：
+ * margin 不参与 dock 的 width 过渡，收起后会残留一条 10px 空白。 */
+html[data-vibrancy='true'] .bot-drawer-dock-frame.is-open {
+  padding-inline-start: var(--bot-float-gap);
+}
+
+/* Collapsed rail uses the same 38px top and 8px card inset as .bot-main.
+ * The closed frame stays at zero padding so a retained dock leaves no gap. */
+.bot-shell.is-sidebar-collapsed > .bot-drawer-dock-frame.is-open {
+  padding-block: 38px 8px;
+  padding-inline: 0 8px;
+}
+.bot-shell.is-sidebar-collapsed > .bot-drawer-dock-frame.is-open > .bot-drawer-resizer {
+  top: 38px;
+  bottom: 8px;
+  left: -7px;
+}
+
+html[data-vibrancy='true'] .bot-drawer-dock {
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-panel);
+}
+
+html[data-vibrancy='true'] .bot-drawer-dock.is-open {
+  border-color: var(--chrome-hairline);
+  box-shadow: var(--glass-edge-highlight), var(--shadow-card);
+}
+
+/* A zero CSS width still reserves the border box's minimum width. Fully
+ * collapse the retained dock so resources share the normal panel gap. */
+.bot-drawer-dock-frame > .bot-drawer-dock:not(.is-open) {
+  border-inline-width: 0;
+}
+
+.bot-drawer-body .global-bot-preferences .bot-settings-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 38px;
+  gap: 12px;
+  padding: 4px 15px;
+}
+
+.bot-drawer-body .global-bot-preferences .bot-settings-row + .bot-settings-row { border-top: 0; }
+.bot-drawer-body .global-bot-preferences .bot-settings-row:hover { background: var(--control-fill); }
+
+.bot-settings-preference-copy {
+  min-width: 0;
+}

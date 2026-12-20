@@ -1,3 +1,4 @@
+import { setupElectronFixtureWindows } from '../electron/main/electron-test-window.cjs';
 /**
  * Electron <webview> guest keep-alive probe.
  *
@@ -63,6 +64,7 @@ async function waitFor(predicate, { timeoutMs = 8_000, intervalMs = 50 } = {}) {
   throw new Error('timed out waiting for webview guest');
 }
 
+const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
 app.commandLine.appendSwitch('disable-gpu');
 app.commandLine.appendSwitch('no-sandbox');
 
@@ -74,7 +76,7 @@ const ready = app.whenReady().then(async () => {
   writeFileSync(hostPath, HOST_HTML);
   const guestUrl = pathToFileURL(guestPath).toString();
 
-  const win = new BrowserWindow({
+  const win = createWindow({
     show: false,
     width: 800,
     height: 600,

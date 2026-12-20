@@ -1,6 +1,7 @@
+import { PeerIcon } from '../../../ui/icons';
 import { memo, useContext, useEffect, useMemo, useState } from 'react';
 import { ThinkingOrb } from 'thinking-orbs';
-import { prefersReducedMotion } from '../../../app/hooks/useMotionPresence';
+import { useMotionAllowed } from '../../../app/hooks/useMotionAllowed';
 import {
   useConversationCompactionState,
   useConversationToolProgress,
@@ -89,7 +90,7 @@ function LiveToolProgress({
   if (progress) return <ToolProgressInline progress={progress} isZh={isZh} />;
   // 压缩进行中由顶部压缩进度条表达「正在工作」，消息内的 ▍ 会误导为仍在输出正文。
   if (shouldHideStreamingCursorDuringCompaction(compactionState)) return null;
-  return showCursor ? <span className="streaming-cursor">▍</span> : null;
+  return showCursor ? <svg className="streaming-cursor" width="6" height="16" viewBox="0 0 6 16" aria-hidden="true" focusable="false"><rect x="1" y="1" width="4" height="14" fill="currentColor" /></svg> : null;
 }
 
 function useAutoCollapsingExpanded(isActive: boolean) {
@@ -164,7 +165,7 @@ function AssistantContentImpl({
     return null;
   }
 
-  const processingSummary = buildProcessingSummary(groups, durationMs, isStreaming, isZh);
+  const processingSummary = buildProcessingSummary(groups, durationMs, processingIsActive, isZh);
   // 过程进行中：按「思考段(可折叠) ↔ 工具卡(外露) ↔ 正文(外露)」交错渲染，
   // 保持思考→工具→正文→思考的原始顺序；只有末尾思考段是 live 状态栏，
   // 之前的思考段收起为「已思考」摘要；工具卡片始终可见，不被折进思考块。
@@ -198,7 +199,11 @@ function AssistantContentImpl({
           if (run.kind === 'text') {
             return (
               <div key={`stream-text-${idx}`} className="segment-text-after-tools">
-                <MarkdownMessage content={run.group.content} selectionSource={selectionSources.get(run.group) ?? null} />
+                <MarkdownMessage
+                  content={run.group.content}
+                  openSlot={isStreaming ? run.group.openSlot : undefined}
+                  selectionSource={selectionSources.get(run.group) ?? null}
+                />
               </div>
             );
           }
@@ -275,7 +280,11 @@ function AssistantContentImpl({
       {finalTextGroups.length > 0 ? (
         finalTextGroups.map((textGroup, idx) => (
           <div key={`final-text-${idx}`} className="segment-text-after-tools">
-            <MarkdownMessage content={textGroup.content} selectionSource={selectionSources.get(textGroup) ?? null} />
+            <MarkdownMessage
+              content={textGroup.content}
+              openSlot={isStreaming ? textGroup.openSlot : undefined}
+              selectionSource={selectionSources.get(textGroup) ?? null}
+            />
           </div>
         ))
       ) : !groups.some(isProcessingGroup) ? (
@@ -305,6 +314,7 @@ function ProcessingDetailsSection({ groups, isActive, label: completedLabel, isZ
   readonly label: string;
   readonly isZh: boolean;
 }) {
+  const motionEnabled = useMotionAllowed();
   const { expanded, toggleExpanded } = useAutoCollapsingExpanded(isActive);
   const [showAll, setShowAll] = useState(false);
   const processingWindow = useMemo(() => windowProcessingGroups(groups), [groups]);
@@ -326,13 +336,11 @@ function ProcessingDetailsSection({ groups, isActive, label: completedLabel, isZ
             state="weaving"
             size={20}
             aria-label={isZh ? '正在思考' : 'Thinking'}
-            paused={prefersReducedMotion()}
+            paused={!motionEnabled}
           />
         ) : null}
         <span className="thinking-label">{label}</span>
-        <svg className="thinking-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={14} className="thinking-chevron" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </button>
       {expanded ? (
         <div className="thinking-body">
@@ -491,10 +499,20 @@ function ToolCallCard({ tc, isZh }: { readonly tc: ToolCallLegacy; readonly isZh
         ? fallbackToolCallLabel(tc, toolArgString(tc.args, 'path') ? `edit ${toolArgString(tc.args, 'path')}` : '')
         : tc.tool === 'write_file'
           ? fallbackToolCallLabel(tc, toolArgString(tc.args, 'path') ? `write ${toolArgString(tc.args, 'path')}` : '')
-          // displayName 是后端 Runtime Projection 注入的展示文案（MCP 工具为
-          // 「服务名: 工具名」）。其它工具优先用它做标题，缺省时才回退到裸 capability 名，
-          // 避免出现 mcp__server__tool 这类裸名（即「标题不见了」的现象）。
-          : fallbackToolCallLabel(tc, tc.displayName ?? tc.tool ?? '');
+          : tc.tool === 'web_search'
+            ? fallbackToolCallLabel(tc, toolArgString(tc.args, 'query') ? `web_search · ${toolArgString(tc.args, 'query')}` : '')
+            : tc.tool === 'web_fetch'
+              ? fallbackToolCallLabel(tc, toolArgString(tc.args, 'url') ? `web_fetch · ${toolArgString(tc.args, 'url')}` : '')
+              : tc.tool === 'list_files'
+                ? fallbackToolCallLabel(tc, toolArgString(tc.args, 'path') ? `list ${toolArgString(tc.args, 'path')}` : '')
+                : tc.tool === 'search_files'
+                  ? fallbackToolCallLabel(tc, (toolArgString(tc.args, 'pattern') ?? toolArgString(tc.args, 'query')) ? `search ${toolArgString(tc.args, 'pattern') ?? toolArgString(tc.args, 'query')}` : '')
+                  : tc.tool === 'git_query'
+                    ? fallbackToolCallLabel(tc, (toolArgString(tc.args, 'action') ?? toolArgString(tc.args, 'path')) ? `git ${toolArgString(tc.args, 'action') ?? toolArgString(tc.args, 'path')}` : '')
+                    // displayName 是后端 Runtime Projection 注入的展示文案（MCP 工具为
+                    // 「服务名: 工具名」）。其它工具优先用它做标题，缺省时才回退到裸 capability 名，
+                    // 避免出现 mcp__server__tool 这类裸名（即「标题不见了」的现象）。
+                    : fallbackToolCallLabel(tc, tc.displayName ?? tc.tool ?? '');
   const isSynthetic = tc.synthetic === true;
   const isDone = tc.result !== undefined && !isSynthetic;
   const labelPreview = previewInlineText(label).content;
@@ -504,33 +522,26 @@ function ToolCallCard({ tc, isZh }: { readonly tc: ToolCallLegacy; readonly isZh
       <div className="tool-call-header">
         <span className="tool-call-icon" aria-hidden="true">
           {isSynthetic ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="12" y1="8" x2="12" y2="13" />
-              <circle cx="12" cy="16.6" r="0.9" fill="currentColor" stroke="none" />
-            </svg>
+            <PeerIcon name="warning" size={14} />
           ) : isDone ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m5 12.5 4.5 4.5L19 7" />
-            </svg>
+            <PeerIcon name="check" size={14} />
           ) : (
-            <svg className="tool-call-spinner-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-              <path d="M12 3a9 9 0 1 0 9 9" />
-            </svg>
+            <PeerIcon name="loader" size={14} className="tool-call-spinner-svg" />
           )}
         </span>
         <span className="tool-call-label">{labelPreview}</span>
         {isDone && typeof tc.durationMs === 'number' && Number.isFinite(tc.durationMs) ? (
           <span className="tool-call-duration">{formatDuration(tc.durationMs)}</span>
         ) : null}
-        <svg className="tool-call-expand" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={12} className="tool-call-expand" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </div>
       {isSynthetic && expanded ? (
         <pre className="tool-call-output">这不是一次真实工具调用记录，而是历史 assistant 文本中出现的伪 Tool Call 标记；没有收到对应的工具结果。</pre>
       ) : null}
-      {expanded && tc.result ? (
-        <pre className="tool-call-output">{tc.result}</pre>
+      {expanded && tc.result !== undefined && tc.result !== null ? (
+        <pre className="tool-call-output">
+          {typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result, null, 2)}
+        </pre>
       ) : null}
     </div>
   );
@@ -589,9 +600,7 @@ export function CompactionSummaryCard({ compaction, isZh }: { readonly compactio
           {countLabel} · {methodLabel}
           {fallbackReasonLabel ? ` · ${fallbackReasonLabel}` : ''}
         </span>
-        <svg className="tool-call-expand" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={12} className="tool-call-expand" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </button>
       {fallbackDropWarning ? (
         <div className="compaction-summary-body" role="alert">{fallbackDropWarning}</div>

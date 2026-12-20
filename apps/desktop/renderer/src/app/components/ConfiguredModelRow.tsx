@@ -1,8 +1,12 @@
+import { PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LlmProviderConfigView, LlmProviderTestResult } from '@peer-agent/protocol';
-import { LlmBrandIcon } from './LlmBrandIcon';
+import { useConfirm } from './ConfirmProvider';
+import { OverflowMenu } from './OverflowMenu';
 import { modelConnectionBadge } from './llmConnectionStatus';
-import { modelMetadataCompletion, selectedModelContextWindow } from './llmModelConfiguration';
+import { selectedModelContextWindow } from './llmModelConfiguration';
+import { isOAuthMethod } from './llmSubscriptionQuota';
+import { ModelConnectionFeedback, modelConnectionState } from './ModelConnectionFeedback';
 
 function compactTokens(value: number | undefined): string | null {
   if (!value) return null;
@@ -11,136 +15,92 @@ function compactTokens(value: number | undefined): string | null {
   return String(value);
 }
 
-
 export function ConfiguredModelRow({
-  i18n,
-  model,
-  result,
-  testing,
-  duplicating = false,
-  onSetDefault,
-  onTest,
-  onDuplicate,
-  onEdit,
-  onDelete,
+  i18n, model, result, testing, testDisabled, duplicating = false,
+  onSetDefault, onTest, onRepair, onDuplicate, onEdit, onDelete,
 }: {
   readonly i18n: I18nRuntime;
   readonly model: LlmProviderConfigView;
   readonly result?: LlmProviderTestResult;
   readonly testing: boolean;
+  readonly testDisabled: boolean;
   readonly duplicating?: boolean;
   readonly onSetDefault: () => void;
   readonly onTest: () => void;
+  readonly onRepair: () => void;
   readonly onDuplicate: () => void;
   readonly onEdit: () => void;
   readonly onDelete: () => void;
 }) {
   const zh = i18n.locale === 'zh-CN';
-  const completion = modelMetadataCompletion(model);
-  const connectionBadge = modelConnectionBadge(model.connectionState, zh);
+  const confirm = useConfirm();
+  const label = model.modelLabel || model.model;
+  const handleDelete = async () => {
+    const ok = await confirm({
+      title: zh ? '删除模型' : 'Delete model',
+      message: zh
+        ? `确认删除模型「${label}」的配置？此操作不可撤销。`
+        : `Delete the configuration for model “${label}”? This cannot be undone.`,
+      confirmText: zh ? '删除模型' : 'Delete model',
+      cancelText: zh ? '取消' : 'Cancel',
+      tone: 'danger',
+    });
+    if (ok) onDelete();
+  };
+  const state = testing ? 'checking' : modelConnectionState(model, result);
+  const issue = state === 'unavailable' || state === 'needs_attention';
+  const badge = state === 'available' && result?.latencyMs == null ? null : modelConnectionBadge(state, zh);
   const context = compactTokens(selectedModelContextWindow(model));
   const output = compactTokens(model.maxOutputTokens);
+  const currency = model.currency === 'CNY' ? '¥' : '$';
+  const inputPrice = model.inputPrice != null ? `${currency}${model.inputPrice}` : undefined;
+  const outputPrice = model.outputPrice != null ? `${currency}${model.outputPrice}` : undefined;
+  const price = inputPrice && outputPrice ? `${inputPrice}/${outputPrice}`
+    : inputPrice ? `${zh ? '输入' : 'Input'} ${inputPrice}`
+      : outputPrice ? `${zh ? '输出' : 'Output'} ${outputPrice}` : undefined;
   const summary = [
-    context ? `${context} ctx` : null,
-    output ? `${output} out` : null,
-    model.inputPrice != null && model.outputPrice != null ? `$${model.inputPrice}/${model.outputPrice}` : null,
-  ].filter(Boolean).join(' · ');
-  const oauthNotConnected = model.authMethod.startsWith('oauth_') && model.oauthStatus?.status !== 'connected';
-
-  const metadataSource = (() => {
-    switch (model.metadataSource) {
-      case 'remote': return zh ? '远程目录' : 'Remote catalog';
-      case 'models.dev': return 'models.dev';
-      case 'builtin': return zh ? '内置目录' : 'Built-in catalog';
-      case 'local': return zh ? '本地目录' : 'Local catalog';
-      case 'manual': return zh ? '手动配置' : 'Manual';
-      default: return zh ? '未知来源' : 'Unknown source';
-    }
-  })();
-  const capabilities = [
-    { key: 'vision', label: zh ? '视觉' : 'Vision', value: model.supportsVision },
-    { key: 'reasoning', label: zh ? '推理' : 'Reasoning', value: model.supportsReasoning },
-    { key: 'prompt-cache', label: zh ? '提示缓存' : 'Prompt cache', value: model.supportsPromptCaching !== false },
-  ];
+    context && `${context} ${zh ? '上下文' : 'context'}`,
+    output && `${output} ${zh ? '输出' : 'output'}`,
+    price,
+    model.supportsVision && (zh ? '视觉' : 'Vision'),
+    model.supportsReasoning && (zh ? '推理' : 'Reasoning'),
+    model.supportsPromptCaching && (zh ? '缓存' : 'Cache'),
+  ].filter(Boolean);
+  const oauthNotConnected = isOAuthMethod(model.authMethod) && model.oauthStatus?.status !== 'connected';
+  const defaultLabel = zh ? '设为默认' : 'Set default';
 
   return (
-    <details className={`llm-configured-model-row ${model.isDefault ? 'is-default' : ''}`}>
-      <summary className="llm-configured-model-summary">
-        <LlmBrandIcon
-          className="llm-brand-icon-model"
-          channelId={model.channelId}
-          providerName={model.name}
-          serviceTemplateId={model.serviceTemplateId}
-          modelId={model.model}
-        />
-        <div className="llm-configured-model-main">
-          <div className="llm-configured-model-title">
-            <strong>{model.modelLabel || model.model}</strong>
-            {model.isDefault ? <span className="llm-badge-default">{zh ? '默认' : 'Default'}</span> : null}
+    <article className="llm-configured-model-row provider-model-row" data-connection-issue={issue || undefined}>
+      <div className="provider-model-top">
+        <div className="provider-model-info">
+          <div className="provider-model-name">
+            <strong>{label}</strong>
+            {model.isDefault && <span className="provider-default-label">{zh ? '默认' : 'Default'}</span>}
+            {badge && <span className="provider-status" data-tone={badge.tone}>
+              <PeerIcon name="statusDot" size={9} />
+              {badge.text}{state === 'available' ? ` · ${result?.latencyMs} ms` : ''}
+            </span>}
           </div>
-          <code title={model.model}>{model.model}</code>
-        </div>
-        <div className="llm-configured-model-status">
-          {connectionBadge ? (
-            <span className={`llm-model-connection-badge tone-${connectionBadge.tone}`}>
-              {connectionBadge.text}
-            </span>
-          ) : null}
-          <span className={`llm-metadata-state is-${completion}`}>
-            {completion === 'complete' ? (zh ? '已完善' : 'Complete') : completion === 'partial' ? (zh ? '部分待完善' : 'Partial') : (zh ? '元数据待完善' : 'Needs metadata')}
-          </span>
-          <svg className="llm-configured-model-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-            <path d="m9 6 6 6-6 6" />
-          </svg>
-        </div>
-      </summary>
-      <div className="llm-configured-model-details">
-        <div className="llm-configured-model-metadata">
-          <small>{summary || (zh ? '上下文、最大输出和价格尚未配置' : 'Context, output limit and pricing are not configured')}</small>
-          <div className="llm-configured-model-capabilities">
-            {capabilities.map((capability) => {
-              const state = capability.value === true ? 'yes' : capability.value === false ? 'no' : 'unknown';
-              const value = capability.value === true
-                ? (zh ? '支持' : 'Supported')
-                : capability.value === false
-                  ? (zh ? '不支持' : 'Unsupported')
-                  : (zh ? '未知' : 'Unknown');
-              return <span key={capability.key} className={`llm-capability-state is-${state}`}>{capability.label}: {value}</span>;
-            })}
+          <div className="provider-model-specs">
+            <code title={model.model}>{model.model}</code>
+            {summary.map(spec => <span key={String(spec)}>{' · '}{spec}</span>)}
           </div>
-          <small>{zh ? '元数据来源' : 'Metadata source'}: {metadataSource}{model.metadataSyncedAt ? ` · ${model.metadataSyncedAt}` : ''}</small>
-          {result ? (
-            <div className={`llm-test-result ${result.success ? 'success' : 'fail'}`}>
-              <small>
-                {result.success
-                  ? `✓ ${result.model || model.model}${result.latencyMs != null ? ` (${result.latencyMs}ms)` : ''}`
-                  : `✗ ${result.connectionStateReason || result.error || 'connection_failed'}`}
-              </small>
-              {result.stages && result.stages.length > 0 ? (
-                <ul className="llm-test-stages">
-                  {result.stages.map((stage) => (
-                    <li key={stage.id} className={`stage-${stage.status}`}>
-                      {stage.status === 'passed' ? '✓' : stage.status === 'failed' ? '×' : '–'} {stage.title}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-              {result.errorCategory ? (
-                <small className="llm-test-error-category">{result.errorCategory}</small>
-              ) : null}
-            </div>
-          ) : null}
         </div>
-        
-
-        <div className="llm-configured-model-actions">
-          {!model.isDefault ? <button type="button" onClick={onSetDefault} disabled={oauthNotConnected}>{zh ? '设为默认' : 'Set default'}</button> : null}
-          <button type="button" onClick={onTest} disabled={testing || duplicating}>{testing ? '…' : (zh ? '测试' : 'Test')}</button>
-          <button type="button" onClick={onDuplicate} disabled={testing || duplicating}>{duplicating ? '…' : (zh ? '复制' : 'Duplicate')}</button>
-          <button type="button" onClick={onEdit} disabled={duplicating}>{zh ? '设置' : 'Settings'}</button>
-          <button type="button" className="danger" onClick={onDelete} disabled={duplicating}>{zh ? '删除' : 'Delete'}</button>
+        <div className="provider-model-actions">
+          {!model.isDefault && <button className="provider-quiet-button" type="button" onClick={onSetDefault} disabled={oauthNotConnected}>{defaultLabel}</button>}
+          <button className="provider-quiet-button provider-icon-button" type="button" onClick={onEdit} disabled={duplicating}
+            aria-label={zh ? '编辑模型参数' : 'Edit model settings'} title={zh ? '编辑模型参数' : 'Edit model settings'}>
+            <PeerIcon name="settings" size={16} />
+          </button>
+          <OverflowMenu zh={zh} label={zh ? `${label} 的更多操作` : `More actions for ${label}`} items={[
+            { key: 'test', label: zh ? '测试连通性' : 'Test connectivity', disabled: testDisabled, onSelect: onTest },
+            ...(!model.isDefault ? [{ key: 'default', label: defaultLabel, disabled: oauthNotConnected, onSelect: onSetDefault }] : []),
+            { key: 'duplicate', label: duplicating ? (zh ? '复制中…' : 'Duplicating…') : (zh ? '复制' : 'Duplicate'), disabled: testing || duplicating, onSelect: onDuplicate },
+            { key: 'delete', separatorBefore: true, label: zh ? '删除' : 'Delete', danger: true, disabled: testing || duplicating, onSelect: () => void handleDelete() },
+          ]} />
         </div>
       </div>
-    </details>
+      <ModelConnectionFeedback model={model} result={result} testing={testing} testDisabled={testDisabled} zh={zh} onTest={onTest} onRepair={onRepair} />
+    </article>
   );
 }
