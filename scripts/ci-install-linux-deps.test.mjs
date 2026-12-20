@@ -77,7 +77,9 @@ test('healthy source succeeds once, with bounded commands and unchanged dependen
   }
   assert.ok(r.apt[0].args.includes('--error-on=any'), 'partial index failures must fail the attempt');
   assert.deepEqual(r.apt[1].args.slice(r.apt[1].args.indexOf('install')), [
-    'install', '-y', 'libdbus-1-dev', 'pkg-config', 'xvfb', 'libnss3', 'libatk-bridge2.0-0', 'libgtk-3-0', 'libgbm1', 'libasound2t64',
+    'install', '-y',
+    'libgtk-4-dev', 'libpango1.0-dev', 'libwebkitgtk-6.0-dev', 'libdbus-1-dev', 'pkg-config',
+    'xvfb', 'xauth', 'x11-utils', 'dbus-x11', 'openbox', 'weston', 'fonts-noto-cjk',
   ]);
 });
 
@@ -132,7 +134,7 @@ test('workflow runs bootstrap tests before dependency acquisition and bounds the
     assert.ok(entry.includes(`${job}:\n    needs: [changes, docs-check]`), `${job} must wait for bootstrap tests`);
   }
   const boundedBootstrap = /Install Linux build dependencies\n\s+if: runner.os == 'Linux'\n\s+timeout-minutes: 12\n\s+run: bash scripts\/ci-install-linux-deps\.sh/;
-  for (const job of ['desktop-prep', 'native-contracts-and-pty', 'native-rust-tests']) {
+  for (const job of ['workspace-prep', 'nsh-desktop', 'native-contracts-and-pty', 'native-rust-tests']) {
     const body = platform.match(new RegExp(`^  ${job}:\\n(?:^    [^\\n]*\\n|^\\n)*`, 'm'))?.[0];
     assert.match(body ?? '', boundedBootstrap, `${job} must bound its own Linux dependency installation`);
   }

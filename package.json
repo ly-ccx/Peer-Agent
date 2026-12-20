@@ -1,16 +1,14 @@
 {
   "name": "peer-agent",
-  "version": "0.1.0-rc.55",
+  "version": "0.2.0-rc.1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.22.0",
   "scripts": {
-    "dev": "pnpm --filter @peer-agent/desktop dev",
+    "dev": "cargo run --manifest-path apps/desktop-nsh/Cargo.toml --locked --bin peer-desktop-nsh",
     "build": "pnpm -r --workspace-concurrency=1 build",
-    "i18n:check": "node apps/desktop/scripts/check-project-agent-i18n.mjs && node --test apps/desktop/scripts/check-project-agent-i18n.test.mjs",
-    "ipc:check": "pnpm --filter @peer-agent/desktop ipc:check",
-    "ui:check": "node scripts/check-ui-conventions.mjs && node --test scripts/check-ui-conventions.test.mjs apps/desktop/renderer/src/styles/frostTokenContract.test.ts apps/desktop/renderer/src/styles/segmentMenuContract.test.ts apps/desktop/renderer/src/styles/css-variables.test.ts apps/desktop/renderer/src/styles/visual-contract.test.ts apps/desktop/renderer/src/automations/automationI18n.test.ts apps/desktop/renderer/src/project-agent/shellHeaderAlignment.test.ts",
-    "ui:test": "node --test scripts/check-ui-conventions.test.mjs apps/desktop/scripts/shared-ui-convention-checks.test.mjs",
+    "ui:check": "python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py",
+    "ui:test": "python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py && node --test scripts/package-desktop-nsh.test.mjs scripts/generate-nsh-update-manifests.test.mjs",
     "test": "pnpm ui:test && pnpm -r --if-present test && pnpm marketplace:test && pnpm changelog:test && pnpm upgrade:test",
     "test:live-golden-path": "node scripts/live-golden-path-gate.mjs",
     "upgrade:test": "node --test scripts/rc-upgrade-matrix.test.mjs",
@@ -18,7 +16,6 @@
     "typecheck": "pnpm -r typecheck",
     "context:parity-check": "node scripts/check-architecture-governance.mjs",
     "architecture:check": "node scripts/check-architecture-governance.mjs && pnpm ui:check",
-    "check:packaged-main": "node scripts/check-packaged-main-imports.mjs && node apps/desktop/scripts/check-browser-runtime.cjs",
     "marketplace:build": "node marketplace/build-catalog.mjs",
     "marketplace:test": "node --test marketplace/*.test.mjs",
     "changelog:test": "node --test scripts/build-changelog.test.mjs scripts/check-release-readiness.test.mjs scripts/package-cli-archive.test.mjs scripts/check-desktop-release-matrix.test.mjs scripts/check-android-release.test.mjs docs/site/mobile-download.test.mjs",
@@ -34,37 +31,21 @@
     "runtime:pack-smoke": "node scripts/check-runtime-packages.mjs --smoke",
     "build:core": "cargo build --workspace",
     "build:core:release": "cargo build --workspace --release",
-    "pack": "pnpm build && pnpm --filter @peer-agent/desktop run pack",
-    "dist": "pnpm build && pnpm --filter @peer-agent/desktop dist",
-    "dist:mac": "pnpm build && pnpm --filter @peer-agent/desktop dist:mac",
-    "dist:win": "pnpm build && pnpm --filter @peer-agent/desktop dist:win",
-    "pack:linux": "pnpm build && pnpm --filter @peer-agent/desktop pack:linux",
-    "dist:linux": "pnpm build && pnpm --filter @peer-agent/desktop dist:linux",
-    "check": "pnpm architecture:check && pnpm typecheck && pnpm build:core",
-    "dev:lab": "pnpm --filter @peer-agent/desktop run dev:lab",
-    "release:precheck:realworld": "node scripts/release/pre-release-realworld-gate.mjs",
-    "qa:release:realworld": "node scripts/release/pre-release-realworld-gate.mjs",
-    "qa:product:capture": "node scripts/product-regression.mjs --capture",
-    "qa:product:verify": "node scripts/product-regression.mjs --verify",
-    "qa:product:test": "node --test scripts/product-regression.test.mjs scripts/rc-stream-command.test.mjs"
+    "dist:mac": "node scripts/package-desktop-nsh.mjs --target macos --arch arm64 --out-dir dist-desktop",
+    "dist:win": "node scripts/package-desktop-nsh.mjs --target windows --arch x64 --out-dir dist-desktop",
+    "dist:linux": "node scripts/package-desktop-nsh.mjs --target linux --arch x64 --out-dir dist-desktop",
+    "check": "pnpm architecture:check && pnpm typecheck && pnpm build:core"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "typescript": "^5.9.3"
   },
   "pnpm": {
-    "onlyBuiltDependencies": [
-      "electron",
-      "esbuild"
-    ],
     "ignoredBuiltDependencies": [
-      "electron-winstaller",
       "@openuidev/lang-core"
     ],
     "overrides": {
-      "@openuidev/lang-core": "1.0.0",
-      "@openuidev/devtools": "0.3.0",
-      "@openuidev/observability": "0.0.4"
+      "@openuidev/lang-core": "1.0.0"
     }
   },
   "dependencies": {

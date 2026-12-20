@@ -49,9 +49,13 @@ test('entitlements gate passes pure-Rust NSH plist and fails closed on any JIT/m
     );
   }
 
-  // Legacy Electron entitlements must also be rejected fail-closed.
-  const electronPlist = readFileSync(path.join(REPOSITORY_ROOT, 'apps/desktop/build/entitlements.mac.plist'), 'utf8');
-  assert.throws(() => validateEntitlementsPlist(electronPlist), /allow-jit/);
+  // Synthetic legacy JIT plist must also be rejected fail-closed.
+  const legacyJitPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+</dict></plist>`;
+  assert.throws(() => validateEntitlementsPlist(legacyJitPlist), /allow-jit/);
 });
 
 test('signing identity resolution never silently downgrades to ad-hoc when Developer ID is missing', () => {
@@ -232,11 +236,19 @@ test('SHA256SUMS.txt generation is deterministic and tamper-evident', () => {
   }
 });
 
-test('NSH self-contained desktop icons in apps/desktop-nsh/build match apps/desktop/build byte-for-byte', () => {
-  for (const name of ['icon.icns', 'icon.ico', 'icon.png']) {
-    const a = computeFileSha256(path.join(REPOSITORY_ROOT, 'apps/desktop/build', name));
-    const b = computeFileSha256(path.join(REPOSITORY_ROOT, 'apps/desktop-nsh/build', name));
-    assert.equal(b, a, `${name} SHA-256 must match apps/desktop/build/${name}`);
+test('NSH self-contained desktop icons in apps/desktop-nsh/build are present with valid binary headers', () => {
+  const expectedHeaders = [
+    ['icon.icns', Buffer.from('icns')],
+    ['icon.ico', Buffer.from([0x00, 0x00, 0x01, 0x00])],
+    ['icon.png', Buffer.from([0x89, 0x50, 0x4e, 0x47])],
+  ];
+  for (const [name, magic] of expectedHeaders) {
+    const filePath = path.join(REPOSITORY_ROOT, 'apps/desktop-nsh/build', name);
+    assert.equal(existsSync(filePath), true, `${name} must exist in apps/desktop-nsh/build`);
+    const bytes = readFileSync(filePath);
+    assert.ok(bytes.length > 1024, `${name} must be non-trivial`);
+    assert.deepEqual(bytes.subarray(0, magic.length), magic, `${name} magic bytes mismatch`);
+    assert.match(computeFileSha256(filePath), /^[0-9a-f]{64}$/);
   }
 });
 

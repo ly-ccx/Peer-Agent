@@ -1,6 +1,6 @@
 {
   "name": "@peer-agent/runtime-manifest",
-  "version": "0.1.0-rc.55",
+  "version": "0.2.0-rc.1",
   "private": true,
   "type": "module",
   "exports": {

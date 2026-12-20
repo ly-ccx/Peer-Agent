@@ -58,7 +58,9 @@ for attempt in 1 2 3; do
   if sudo -n timeout --signal=TERM --kill-after=5s 90s env DEBIAN_FRONTEND=noninteractive \
     apt-get "${apt_options[@]}" update --error-on=any; then
     if sudo -n timeout --signal=TERM --kill-after=5s 120s env DEBIAN_FRONTEND=noninteractive \
-      apt-get "${apt_options[@]}" install -y libdbus-1-dev pkg-config xvfb libnss3 libatk-bridge2.0-0 libgtk-3-0 libgbm1 libasound2t64; then
+      apt-get "${apt_options[@]}" install -y \
+      libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev libdbus-1-dev pkg-config \
+      xvfb xauth x11-utils dbus-x11 openbox weston fonts-noto-cjk; then
       exit 0
     else
       status=$?

@@ -89,9 +89,7 @@ function verifyContracts() {
     '--example', 'durable-conformance',
   ]);
   run('node', ['scripts/native-cli/model-config-store.mjs']);
-  run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-llm.test.mjs']);
   buildVaultFixture();
-  run('node', ['--test', 'apps/desktop/electron/main/classic-core-bridge-mcp.test.mjs']);
   run('bun', ['scripts/native-cli/native-process-contracts.ts']);
   run('bun', ['scripts/native-cli/work-hook-contracts.ts']);
   run('bun', ['scripts/native-cli/conversation-execution-contracts.ts']);

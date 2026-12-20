@@ -2,14 +2,14 @@
 
 <h1 align="center">Peer Agent</h1>
 
-<p align="center"><strong>每个项目都有自己的 AI 同事。</strong></p>
+<p align="center"><strong>纯 Rust 原生自治智能体操作系统——由自研 Peer Core 引擎驱动，与 Claude Code、Codex、ACP 全引擎平权；Bot 以极致原生速度自主规划、调度并交付。</strong></p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://ly-ccx.github.io/Peer-Agent/?lang=zh">官网</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh">用户指南</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">下载</a></p>
 
 连接模型后，即可与默认置顶的全局 Bot **Peer** 对话。请它汇总各项目的进展，或在逐次批准后绑定目录、创建托管项目 Bot。你可以给 Peer 改名、换头像，或调整显隐和置顶。切换话题时可以新开对话，先前的对话仍可查阅。
 
 给代码仓库或工作目录绑定自己的 **项目 Bot**，让它延续项目规则、关键决定和历史。Bot 可按当前授权使用文件、命令、网页以及已连接的 Skill 和 MCP 工具，直接处理或委派给后台执行者。
 
-> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.55`**。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
+> 当前正式版：**`0.1.0`**（npm `latest`）· 纯 Rust 原生桌面尝鲜版见 beta 通道 **`0.2.0-rc.1`**（npm `@rc`）。各平台安装包、原生 CLI 压缩包与完整更新说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) 与 [更新日志](https://ly-ccx.github.io/Peer-Agent/changelog.html)。
 
 <a id="-任务流流转继承追问"></a>
 
@@ -17,9 +17,9 @@
 
 单个项目可交给项目 Bot，跨项目协作可邀请两至六个 Bot 参加**群聊**。在群聊顶栏查看成员、辨认发言者并管理成员。
 
-同一台机器上的 Bot 可通过异步邮箱提问、交接、回复和汇报状态，按主题向符合条件的 Bot 广播，或排队获取重型构建等独占资源的租约。在桌面端和原生 TUI 可查看协作记录和租约，也可静音。[Bot 协作指南](docs/docs.html#bot-coordination)
+同一台机器上的 Bot 可通过异步邮箱提问、交接、回复和汇报状态，按主题向符合条件的 Bot 广播，或排队获取重型构建等独占资源的租约。在桌面端和原生 TUI 可查看协作记录和租约，也可静音。[Bot 协作指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#bot-coordination)
 
-在桌面对话旁打开**工作现场**，跟进带编号的任务书。活跃任务书、产出和历史都在这里。收起且仍有活跃任务书时，顶栏按钮显示中性数字。这里也提供产出、文档和自动化的入口。Pages 汇集任务手册、Markdown 文档和沙箱 HTML 画布。本机后台服务调度例行任务，并展示只读守望。可让 Bot 创建、查看、修改或触发一次性或周期任务。长期审批规则可在「设置 → 授权与权限」或机器人设置里管理。
+在桌面对话旁打开**工作现场**，跟进带编号的任务书。活跃任务书、产出和历史都在这里。收起且仍有活跃任务书时，顶栏按钮显示中性数字。这里也提供产出、文档、一次性事件等待（Wait）与定时自动化的入口。Pages 汇集任务手册、Markdown 文档和沙箱 HTML 画布。本机后台服务调度例行任务，并追踪只读守望。可让 Bot 创建、查看、修改或触发一次性或周期任务。长期审批规则可在「设置 → 授权与权限」或机器人设置里管理。
 
 ### 从立单到有据交付
 
@@ -58,7 +58,7 @@ peer browser revoke <selection-id> --json
 
 打开机器人档案里的**记忆**，可管理全局和单机器人记忆、自动整理与偏好学习。直接说「记住」可以提出长期记忆，也可以在这里处理待审阅建议。保存后的设置会在下一次模型请求前生效，委派任务也受其约束。
 
-数据目录经过离线迁移后，项目导引 `MEMORY.md` 和主题笔记 `topics/*.md` 位于 `~/.peer-agent/projects/<workspaceId>/memory/`。可以用文本编辑器读写，也可以按正文、标题或路径查找主题。预览版启动时继续使用已有的存储格式。[记忆指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#memory)
+数据目录经过离线迁移后，项目导引 `MEMORY.md` 和主题笔记 `topics/*.md` 位于 `~/.peer-agent/projects/<workspaceId>/memory/`。可以用文本编辑器读写，也可以按正文、标题或路径查找主题。已有数据目录启动时会沿用当前配置的存储格式。[记忆指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#memory)
 
 <a id="-快速开始"></a>
 
@@ -73,19 +73,21 @@ peer browser revoke <selection-id> --json
 
 桌面端用 `⌘N` 新开对话，`⌘⇧N` 新建 Bot，`⌘K` 搜索，`⌘⇧P` 切换右侧工作现场。Windows 和 Linux 使用 Ctrl 作为主修饰键。在「设置 → 快捷键」可修改六项窗口快捷键和发送键。
 
-桌面端提供 macOS、Windows 和 Linux x64 安装包。Linux 可选 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。AppImage 预览版通过 `beta-linux.yml` 检查更新，提供 Linux 更新的稳定版使用 `latest-linux.yml`。
+纯 Rust 原生桌面端提供 **macOS 14.0+（Apple 芯片）**、**Windows 10/11（x64）** 与 **Linux x64（GTK 4.14+）** 安装包。Linux 可选 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。原生版本在正式通道校验签名 `latest.json`（尝鲜通道使用 `beta.json`），同时保留 `latest-linux.yml` / `beta-linux.yml` 保障 `0.1.0` 老用户无缝升级。
 
 在「设置 → 通用」切换主题。机器人设置里的小猫工坊支持搭配毛色、头饰和颈饰，也可随机搭配。主题色会同步到头像背景和聊天气泡。对话旁可打开 Markdown、带行号的源码或 Diff。符合条件的工作区外文件需确认后才能单次只读预览。回复里已经写完的 HTML 和 SVG，以及 `::peer-canvas` 文件引用，会就地打开离线预览，也可以切回源码或在工作现场全宽打开。公式和已闭合的图表在本机渲染。还没写完的内容，以及超过 512 KB 的内容，只显示源码。
 
 ### 原生终端与 CLI
 
-在 Apple 芯片 Mac 或 Linux x64 上安装预览版 CLI：
+在 Apple 芯片 Mac 或 Linux x64 上安装原生 CLI：
 
 ```sh
-npm install -g @peer-agent/cli@rc
+npm install -g @peer-agent/cli
 peer --version
 peer
 ```
+
+也可无需全局安装，直接通过 `npx @peer-agent/cli` 启动。
 
 运行 `peer` 可打开当前目录绑定的 Bot。从未绑定的目录运行时，会进入全局 Peer。如果已隐藏全局 Bot，则打开 Bot 列表。从任意目录运行 `peer --global` 可直接打开 Peer。按 `F3` 连接模型。原生终端与桌面端共享本机项目状态。
 
@@ -124,20 +126,20 @@ peer skills save-from-prompt --help
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-连接模型即可使用 Peer Core。在 **设置 → AI → 执行引擎** 管理独立的 Codex CLI、Claude Code 和 OpenCode 等 ACP 实例。项目 Bot 的新对话首次发送时锁定所选引擎。切换时可审阅最多 8 KB 的上下文并交接到新对话，也可开空白对话。全局 Peer 使用 Peer Core。[执行引擎指南](docs/docs.html#execution-engines)
+连接模型服务商即可开箱使用 **Peer Core**，零外部 CLI 依赖。在 **设置 → AI → 执行引擎** 可统一管理 Codex CLI、Claude Code、OpenCode、Gemini CLI 及社区 ACP 代理，各引擎享有同等一等公民体验。全局 **Peer** 与项目 Bot 均支持在同一对话内通过三合一选择器原地无缝切换引擎、模型与思考力度，后台静默续接上下文，无需拆分新线程。[执行引擎指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#execution-engines)
 
-项目 Bot 可将工作委派给使用其他引擎的子 Worker。**工作现场**在任务书中汇集阻塞、外部链接、执行接棒和结案决定。托管工作区执行安全检查。电脑操控默认关闭，待执行助手完成实机验收。[工作现场指南](docs/docs.html#working) · [桌面安全指南](docs/docs.html#desktop-security)
+项目 Bot 可将工作委派给使用其他引擎的异构子 Worker。**工作现场**在任务书中汇集阻塞、外部链接、执行接棒和结案决定。托管工作区执行 OS 级沙箱与确定性生命周期检查。电脑操控默认关闭，待执行助手完成实机验收。[工作现场指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#working) · [桌面安全指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#desktop-security)
 
-原生 **iOS 和 Android Beta** 通过桌面端的 **远程访问** 连接宿主。在桌面开启接入后用手机扫码，再核对两端安全码。真机硬件与正式推送仍待验收或交付。[远程访问指南](docs/docs.html#remote-access)
+原生 **iOS 与 Android** 手机端通过桌面端的 **远程访问** 连接宿主，支持局域网端到端加密直连与可选零明文加密中继（`peer-relay`）。在桌面开启接入后用手机扫码，再核对两端六位安全码即可完成绑定。Android 随版本提供直装 APK；iOS TestFlight 筹备中，当前支持本机 Xcode 编译。真机硬件与正式推送仍待验收或交付。[远程访问指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#remote-access)
 
-点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」。每个渠道一张卡，综合可用度按最紧的窗口计算，同一套卡也出现在「设置 → 使用统计」。这里还可查看配额窗口、重置时间、每日活动与渠道预算。在「设置 → 使用统计」可进一步查看趋势、热力图和归因明细。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](docs/docs.html#usage-quotas)
+点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」。每个渠道一张卡，综合可用度按最紧的窗口计算，同一套卡也出现在「设置 → 使用统计」。这里还可查看配额窗口、重置时间、每日活动与渠道预算。在「设置 → 使用统计」可进一步查看趋势、热力图和归因明细。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#usage-quotas)
 
 ## 开发与扩展
 
-使用 Node.js 25、pnpm 10.22.0 和 Rust 1.88 或更高版本。Linux 构建需要 `libdbus-1-dev` 和 `pkg-config`。
+使用 Rust 1.97 或更高版本（CI 锁定 Rust 1.100.1）、Node.js 22+ 与 pnpm 10.22.0。Linux 原生桌面构建需要 `libgtk-4-dev`、`libpango1.0-dev`、`libwebkitgtk-6.0-dev`、`libdbus-1-dev` 和 `pkg-config`。
 
 ```sh
-git clone --branch PeerAgent/dev/0.1.0 https://github.com/ly-ccx/Peer-Agent.git
+git clone https://github.com/ly-ccx/Peer-Agent.git
 cd Peer-Agent
 pnpm install --frozen-lockfile
 pnpm dev
@@ -145,7 +147,7 @@ pnpm dev
 
 运行 `cargo build --locked -p peer-cli -p peer-credential-helper` 构建原生 CLI 与凭据助手。macOS 和 Linux 的源码构建产物为 `target/debug/peer-native`，发布压缩包安装为 `peer`。[npm 安装器指南](packages/npm-cli/README.md)
 
-在 Linux x64 上，用 `pnpm pack:linux` 构建解包形式的桌面应用，或用 `pnpm dist:linux` 构建 AppImage 和 `.deb`。打包需要 `fakeroot` 和 `dpkg`。
+使用 `pnpm dist:mac`（macOS arm64 `.app` / `.dmg` / `.zip`）、`pnpm dist:win`（Windows x64 `.exe` / `.zip`）或 `pnpm dist:linux`（Linux x64 `.AppImage` / `.deb` / `.tar.gz`，需要 `fakeroot`、`dpkg` 与 `appimagetool`）构建纯 Rust 原生桌面安装包。
 
 阅读 [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#mcp)、[Skills](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#skill) 与 [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#plugin) 指南。
 

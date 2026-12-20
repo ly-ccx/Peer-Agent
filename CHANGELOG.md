@@ -2,6 +2,42 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.2.0-rc.1 - 2026-12-20
+
+### 全新纯 Rust 原生桌面预览（`beta` 尝鲜通道）
+
+- **彻底告别 Electron 与 Chromium**：桌面端以纯 Rust 原生重写并同步发布 macOS（Apple 芯片，macOS 14.0+）、Windows（x64，Windows 10/11）与 Linux（x64，GTK 4.14+）三端安装包，彻底移除 Electron、Playwright 与旧版前端外壳。
+- **体积、启动、内存与空转能效跃升**：macOS 生产签名包体积大幅收窄，冷启动进入百毫秒级，静置内存与空转处理器占用大幅降低，且 macOS Hardened Runtime 保持零 JIT 与零未签名可执行内存豁免。
+- **全引擎平权与自主调度**：由自研 **Peer Core** 引擎驱动，与 Claude Code、Codex、OpenCode、Gemini CLI 及社区 ACP 执行器全引擎平权；全局 Peer、项目 Bot（含小猫头像工坊与三态原生托盘）、多 Bot 群聊、工作现场、托管 Git Worktree、离线画布预览、事件等待与定时自动化全面原生化。
+- **三端跨代无缝升级与强验签更新**：内置 Ed25519 强验签增量更新引擎与旧版过渡清单桥接，支持 `v0.1.0-rc.55` 与 `v0.1.0` 老用户三端原地升级并完整保留 `~/.peer-agent` 历史数据与系统钥匙串凭据；同步合入 Windows NTFS SQLite WAL 重试修复。
+
+### Highlights (English)
+
+- **All-New Pure-Rust Native Desktop**: Permanently retires Electron, Chromium, and Playwright, shipping pure-Rust native desktop builds simultaneously for macOS (Apple silicon, macOS 14.0+), Windows (x64, Windows 10/11), and Linux (x64, GTK 4.14+).
+- **Footprint, Speed, Memory & Zero-JIT Hardening**: Dramatically smaller signed bundles, faster cold start, much lower idle memory and near-zero idle CPU, and macOS Hardened Runtime with zero JIT or unsigned-executable-memory exemptions.
+- **Equal Multi-Engine Autonomy at Native Speed**: Powered by **Peer Core** with Claude Code, Codex, OpenCode, Gemini CLI, and ACP agents as equals—bringing global Peer, Project Bots (with cat avatar workshop and three-state native tray), group chats, Work Panel, managed Git worktrees, offline canvas previews, Waits, and Automations to native speed.
+- **Seamless Cross-Version Upgrades & Signed Updates**: Adds Ed25519-verified native delta updates alongside transition manifests so `v0.1.0-rc.55` and `v0.1.0` installs upgrade in place while keeping all `~/.peer-agent` history and OS keychain credentials, plus Windows NTFS SQLite WAL retry hardening.
+
+## 0.1.0 - 2026-12-20
+
+### 首个正式版概览（基于 `v0.1.0-rc.55` 基线定稿）
+
+- **全仓文案与站点定稿**：基于经全平台验真的 `v0.1.0-rc.55` 基线，完成双语 README、官网与在线文档站（`docs/`）、npm 包说明、桌面端文案、原生 CLI/TUI 及移动端文案的系统清理，统一 **Peer Core** 命名，清除历史预发布占位、已退役功能说明与内部代号。
+- **持久化 AI 同事工作台**：内置全局 **Peer**、按项目绑定的专属**项目 Bot**（支持小猫头像工坊）、2–6 位 Bot 群聊，以及本机异步邮箱、主题广播与独占资源租约协作。
+- **全平权多执行引擎**：**Peer Core**（零外部 CLI 依赖）与 Codex CLI、Claude Code、OpenCode、Gemini CLI 及社区 ACP 执行器享有同等体验；支持同一对话中原地无缝切换引擎、模型与思考力度并静默续接上下文，支持异构子执行者派发。
+- **任务书与工作现场**：单一连续主聊时间轴搭配右侧「工作现场」，支持编号任务书、托管 Git Worktree 自动隔离与逐行 Diff 审阅、结构化「需要你拍板」决策卡、一次性事件等待、本机定时自动化，以及隔离离线 HTML/SVG 画布实时预览。
+- **统一 Rust 原生内核与多端一核**：桌面端（macOS / Windows / Linux x64）、原生终端 TUI 与可脚本化 `peer` CLI 共享同一纯 Rust 原生内核，配套 OS 级沙箱、五阶段生命周期检查、原生浏览器操控、统一渠道额度与用量卡，以及原生 iOS / Android 端到端加密远程访问。
+- **升级与发布就绪修复**：自动更新通道上的 `v0.1.0-rc.55` 桌面端可直接毕业升级至 `v0.1.0`；同步修复升级矩阵对正式版 `0.1.0` 的校验逻辑、官网移动端下载直链优先指向正式版 tag，以及 CLI 未知命令提示文案。
+
+### Highlights (English)
+
+- **GA release on the verified `v0.1.0-rc.55` baseline**: Completed a repository-wide copy sweep across bilingual READMEs, website and user guide (`docs/`), npm package docs, Desktop UI, native CLI/TUI, and mobile clients—standardizing **Peer Core** naming and removing legacy preview wording, retired feature copy, and internal codenames.
+- **Persistent AI Colleagues Workspace**: Pinned global **Peer**, folder-bound **Project Bots** with avatar workshop customization, 2–6 Bot group chats, and local async inter-Bot mail, topic broadcasts, and resource leases.
+- **First-Class Multi-Engine Runtime**: **Peer Core** (zero external CLI dependencies) alongside Codex CLI, Claude Code, OpenCode, Gemini CLI, and community ACP agents, with in-place engine/model/effort switching in the same conversation and heterogeneous worker delegation.
+- **Matters & Work Panel**: Continuous main conversation timeline paired with the right-hand Work Panel for numbered Matters, managed Git worktree isolation and line-by-line diffs, structured Needs You decision cards, one-shot event Waits, scheduled Automations, and isolated offline HTML/SVG canvas previews.
+- **Unified Rust Core Across Surfaces**: Shared pure-Rust core powering Desktop (macOS, Windows, Linux x64), native TUI, and scriptable `peer` CLI, with OS-level execution sandboxing, five-stage lifecycle checks, built-in browser and Chrome 144+ tab attach, unified Usage & Quotas channel cards, and end-to-end encrypted native iOS/Android remote access.
+- **GA Readiness & Upgrade Fixes**: Desktop builds on `v0.1.0-rc.55` using automatic updates graduate directly to `v0.1.0`; fixed upgrade matrix handling for stable `0.1.0`, updated website mobile download resolution to prefer `v0.1.0+` stable tags, and cleaned the CLI unknown-command message.
+
 ## 0.1.0-rc.55 - 2026-12-07
 
 ### 新增、改进与修复

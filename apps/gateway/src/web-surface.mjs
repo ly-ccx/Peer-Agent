@@ -36,7 +36,7 @@ const page = `<!doctype html>
  *
  * Served as its own asset so the page needs no inline style: the CSP stays
  * `default-src 'none'` and only gains `style-src 'self'`. Values mirror the
- * Desktop design tokens (apps/desktop/renderer/src/styles/tokens.css) so this
+ * Desktop design tokens (apps/desktop-nsh/src/ui/theme.rs) so this
  * reads as the same product, but they are inlined because this file is served
  * standalone by the gateway and cannot import the renderer's stylesheet.
  *

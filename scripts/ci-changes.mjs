@@ -5,8 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 const isDocs = file => file.endsWith('.md') || /^(skills|release-notes|docs)\//.test(file);
 const isCi = file => /^\.github\/(workflows|actions)\//.test(file)
-  || /^scripts\/(ci-|native-cli\/verify\.mjs$|adr140-rc46-fixture\.mjs$)/.test(file)
-  || /^apps\/desktop\/scripts\/(bot-|quick-chat-|fallback-vision-|startup-surface-|long-history-render-|shared-ui-convention-|seed-bot-shell-|lab-(?:main-thread|process-identity|workspace-isolate)|work-budget-fixture|perf-project-agent)/.test(file);
+  || /^scripts\/(ci-|native-cli\/verify\.mjs$|adr140-rc46-fixture\.mjs$|package-desktop-nsh|generate-nsh-update-manifests)/.test(file);
 
 export function classifyChanges({ event, ref, headRef, mode, files }) {
   const l2 = files === null || event === 'schedule'
@@ -24,12 +23,12 @@ export function classifyChanges({ event, ref, headRef, mode, files }) {
     docs_only: docsOnly,
     rust: affected(/^(crates\/|Cargo\.(toml|lock)$|\.cargo\/|scripts\/native-cli\/|packages\/(?:protocol|npm-cli)\/|scripts\/(?:package-cli-archive|prepare-macos-cli-helper)(?:\.test)?\.mjs$)/),
     desktop: affected(
-      /^(apps\/desktop\/|packages\/|crates\/peer-(core-rpc|project-agent|protocol|runtime|store|credential-helper)\/|capabilities\/|Cargo\.(toml|lock)$|\.cargo\/)/,
+      /^(apps\/desktop-nsh\/|packages\/|crates\/peer-(core-rpc|project-agent|protocol|runtime|store|credential-helper)\/|capabilities\/|Cargo\.(toml|lock)$|\.cargo\/|scripts\/(?:package-desktop-nsh|generate-nsh-update-manifests|check-nsh-ui-conventions))/,
       // Desktop launches this binary with "core --stdio". Its argument
       // dispatch, startup, shutdown and crate manifest are shared with CLI.
       /^crates\/peer-cli\/(?:Cargo\.toml|src\/(?:main|lib|core_rpc|cancellation|text)\.rs)$/,
     ),
-    ts: affected(/^(apps\/|packages\/|scripts\/|marketplace\/|capabilities\/|package\.json$|pnpm-(lock\.yaml|workspace\.yaml)$|tsconfig.*\.json$|\.npmrc$)/),
+    ts: affected(/^(apps\/gateway\/|packages\/|scripts\/|marketplace\/|capabilities\/|package\.json$|pnpm-(lock\.yaml|workspace\.yaml)$|tsconfig.*\.json$|\.npmrc$)/),
   };
 }
 

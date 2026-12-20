@@ -108,7 +108,7 @@ extension RuntimeKind {
 
     var mobileLabel: String {
         switch self {
-        case .peer: "Peer 内置引擎"
+        case .peer: "Peer Core"
         case .codex: "Codex CLI"
         case .claudeCode: "Claude Code"
         case .acp: "ACP 引擎"

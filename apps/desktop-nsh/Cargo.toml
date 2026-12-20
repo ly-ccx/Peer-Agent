@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "peer-desktop-nsh"
-version = "0.1.0-rc.55"
+version = "0.2.0-rc.1"
 edition = "2024"
 rust-version = "1.97"
 publish = false

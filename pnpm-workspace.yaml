@@ -2,6 +2,3 @@ packages:
   - apps/*
   - packages/*
   - packages/runtime-manifest
-onlyBuiltDependencies:
-  - electron
-  - esbuild

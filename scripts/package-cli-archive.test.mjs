@@ -129,7 +129,7 @@ describe('macOS CLI signed helper assembly', () => {
   it('release downloads the same-run signed mac artifact before helper assembly and archive creation', () => {
     const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
     const cli = workflow.split('  build-cli:')[1].split('\n  release:')[0];
-    assert.match(cli, /needs: \[meta, build\]/);
+    assert.match(cli, /needs: \[meta, build-desktop\]/);
     const download = cli.indexOf('name: Download signed macOS desktop artifact');
     const prepare = cli.indexOf('name: Prepare signed macOS CLI helper');
     const archive = cli.indexOf('name: Package CLI archive');

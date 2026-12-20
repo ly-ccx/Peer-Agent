@@ -134,24 +134,6 @@ test('dual manifest generator produces beta-*.yml (legacy electron-updater) AND 
       assert.equal(parsed.files[0].url, path.basename(artifactPath));
       assert.equal(parsed.files[0].sha512, hashFileSha512Base64(artifactPath));
       assert.equal(parsed.files[0].size, readFileSync(artifactPath).length);
-
-      // If electron-updater is installed in apps/desktop/node_modules, verify with real SDK parseUpdateInfo!
-      const desktopPkgUrl = new URL('../apps/desktop/package.json', import.meta.url);
-      let parseUpdateInfo = null;
-      try {
-        const desktopReq = createRequire(desktopPkgUrl);
-        ({ parseUpdateInfo } = desktopReq('electron-updater/out/providers/Provider.js'));
-      } catch {
-        // Zero-node_modules CI runner (e.g. nsh-desktop-ci.yml) — structural check above still runs.
-      }
-      if (parseUpdateInfo) {
-        const sdkInfo = parseUpdateInfo(rawYml, manifestName, `https://example.invalid/${manifestName}`);
-        assert.equal(sdkInfo.version, version);
-        assert.equal(sdkInfo.path, path.basename(artifactPath));
-        assert.equal(sdkInfo.sha512, hashFileSha512Base64(artifactPath));
-        assert.equal(sdkInfo.files[0].url, path.basename(artifactPath));
-        assert.equal(sdkInfo.files[0].size, readFileSync(artifactPath).length);
-      }
     }
 
     // 2. Native nsh-updater JSON manifest + detached Ed25519 signature

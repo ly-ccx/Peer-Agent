@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       nightly_properties:
-        description: Run daily-seeded Rust and desktop properties on the checked-out development SHA
+        description: Run daily-seeded Rust properties on the checked-out development SHA
         type: boolean
         default: false
       enforce_catalog_performance:
@@ -84,9 +84,9 @@ jobs:
       - run: node scripts/ci-changes.mjs --check-docs
       - name: Check native CI coverage and required jobs
         run: node --test scripts/ci-native-coverage.test.mjs
-      - name: Test routing, smoke coverage, and Linux bootstrap
+      - name: Test routing and Linux bootstrap
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
-        run: node --test scripts/ci-changes.test.mjs scripts/ci-install-linux-deps.test.mjs apps/desktop/scripts/bot-shell-electron-smoke-shards.test.mjs
+        run: node --test scripts/ci-changes.test.mjs scripts/ci-install-linux-deps.test.mjs
 
   macos:
     needs: [changes, docs-check]
@@ -323,28 +323,79 @@ jobs:
           $ping = $pingJson | ConvertFrom-Json
           if (-not $ping.ok -or $ping.data.status -ne "ready" -or $ping.data.platform -ne "windows") { throw "unexpected credential helper ping response: $pingJson" }
 
-      - uses: ./.github/actions/ci-node
-
-      - name: Verify Desktop daemon lifecycle and upgrade on Windows
-        timeout-minutes: 5
+      - name: Verify pure-Rust LocalCoreClient E2E on Windows MSVC
         env:
           PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
+        run: cargo test --locked -p peer-core-rpc --test local_core_client_e2e
+
+  windows-nsh-desktop:
+    needs: changes
+    if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop-nsh -> apps/desktop-nsh/target
+          shared-key: ci-nsh-desktop-windows-latest
+          cache-on-failure: false
+      - name: Verify zero QuickJS / Electron dependencies & Rust UI conventions
+        shell: bash
         run: |
-          pnpm --filter '@peer-agent/protocol...' build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $daemonQa = Join-Path $env:RUNNER_TEMP ("daemon-upgrade-" + [guid]::NewGuid())
-          New-Item -ItemType Directory -Path $daemonQa | Out-Null
-          $env:TMPDIR = $daemonQa
-          $env:TMP = $daemonQa
-          $env:TEMP = $daemonQa
-          $env:PEER_AGENT_HOME = Join-Path $daemonQa "home"
-          $env:PEER_AGENT_DATA_DIR = $env:PEER_AGENT_HOME
-          node --test --test-reporter=tap --test-name-pattern="daemon stderr|daemon upgrade|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs
+          set -euo pipefail
+          test ! -e apps/desktop
+          if grep -iE 'quickjs|rquickjs|nsh-js' apps/desktop-nsh/Cargo.lock; then
+            echo "ERROR: Forbidden QuickJS dependency detected in apps/desktop-nsh/Cargo.lock"
+            exit 1
+          fi
+          python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py
+          python3 apps/desktop-nsh/lab/sbom_audit.py --out apps/desktop-nsh/artifacts/sbom
+          node --test scripts/package-desktop-nsh.test.mjs scripts/generate-nsh-update-manifests.test.mjs
+      - name: Format, Clippy, unit tests, and silent Windows NSH smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path apps/desktop-nsh/Cargo.toml --all -- --check
+          cargo clippy --manifest-path apps/desktop-nsh/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/desktop-nsh/Cargo.toml --locked
+          cargo build --locked -p peer-cli --bin peer-native
+          cargo build --manifest-path apps/desktop-nsh/Cargo.toml --locked --bin peer-desktop-nsh
+          mkdir -p apps/desktop-nsh/artifacts
+          BIN="apps/desktop-nsh/target/debug/peer-desktop-nsh.exe"
+          CORE_BIN="$(cygpath -w "$PWD/target/debug/peer-native.exe")"
+          ISO_HOME_POSIX="$(mktemp -d)"
+          ISO_HOME_WIN="$(cygpath -w "$ISO_HOME_POSIX")"
+          trap 'rm -rf "$ISO_HOME_POSIX"' EXIT
+          PEER_AGENT_HOME="$ISO_HOME_WIN" \
+            PEER_CORE_BINARY_PATH="$CORE_BIN" \
+            "$BIN" --smoke | tee apps/desktop-nsh/artifacts/windows-smoke.log
+          grep -F '"connected":true' apps/desktop-nsh/artifacts/windows-smoke.log
 
   windows-rust:
     name: ci-windows-rust
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true')
-    needs: [changes, windows-rust-tests, windows-release-and-g08]
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop == 'true')
+    needs: [changes, windows-rust-tests, windows-release-and-g08, windows-nsh-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
