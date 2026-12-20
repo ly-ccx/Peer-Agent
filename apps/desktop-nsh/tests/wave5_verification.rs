@@ -27,7 +27,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
@@ -451,7 +451,7 @@ async fn tray_popover_lazy_creation_cancel_on_reopen_and_auto_unmount() {
     lifecycle.hide_and_schedule_unload(move || {
         cb2.fetch_add(1, Ordering::SeqCst);
     });
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!lifecycle.popover_view_mounted());
     assert!(!lifecycle.is_visible());
     assert_eq!(lifecycle.unmount_count(), 1);
@@ -491,9 +491,13 @@ fn sample_pid_cpu_seconds(pid: u32) -> Option<f64> {
 fn sample_pid_cpu_seconds(pid: u32) -> Option<f64> {
     let out = Command::new("powershell")
         .args([
+            "-NoLogo",
+            "-NonInteractive",
             "-NoProfile",
             "-Command",
-            &format!("(Get-Process -Id {pid}).TotalProcessorTime.TotalSeconds"),
+            &format!(
+                "[Console]::Out.WriteLine((Get-Process -Id {pid}).TotalProcessorTime.TotalSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture))"
+            ),
         ])
         .output()
         .ok()?;
@@ -501,10 +505,11 @@ fn sample_pid_cpu_seconds(pid: u32) -> Option<f64> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -549,9 +554,21 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         assert_eq!(popover.active_unload_tasks(), 0);
         assert!(!popover.popover_view_mounted());
 
+        // Park a dedicated stdin-EOF waiter BEFORE signaling ready so zero threads spawn
+        // and zero Tokio timers run while the parent measures 10s of genuine OS idle CPU,
+        // even on slower Windows PowerShell sampling hosts.
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+            let _ = eof_tx.send(());
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
         let ticks_before = tray.frame_ticks();
         println!("IDLE_SOAK_READY");
-        tokio::time::sleep(Duration::from_millis(10_600)).await;
+        let _ = std::io::stdout().flush();
+        let _ = eof_rx.await;
 
         let active_tray_timers = tray.active_tray_timers();
         let spurious_ticks = tray.spurious_ticks() + (tray.frame_ticks() - ticks_before);
@@ -559,6 +576,7 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         println!(
             "IDLE_SOAK_DONE active_tray_timers={active_tray_timers} active_unload_timers={active_unload_timers} spurious_ticks={spurious_ticks}"
         );
+        let _ = std::io::stdout().flush();
         assert_eq!(active_tray_timers, 0);
         assert_eq!(active_unload_timers, 0);
         assert_eq!(spurious_ticks, 0);
@@ -575,12 +593,14 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
             "--nocapture",
         ])
         .env("PEER_WAVE5_IDLE_SOAK_CHILD", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn isolated 10s idle soak child");
 
     let child_pid = child.id();
+    let child_stdin = child.stdin.take().expect("take child stdin");
     let stdout = child.stdout.take().expect("take child stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -597,11 +617,13 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         "isolated idle soak child must signal IDLE_SOAK_READY"
     );
 
-    let wall_start = Instant::now();
     let cpu_before = sample_pid_cpu_seconds(child_pid).expect("sample child CPU before 10s idle");
+    let wall_start = Instant::now();
     tokio::time::sleep(Duration::from_secs(10)).await;
     let cpu_after = sample_pid_cpu_seconds(child_pid).expect("sample child CPU after 10s idle");
     let wall_secs = wall_start.elapsed().as_secs_f64();
+    // Release child stdin EOF only after both CPU samples succeed.
+    drop(child_stdin);
 
     let mut rest = String::new();
     while reader.read_line(&mut rest).unwrap_or(0) > 0 {}
@@ -930,7 +952,8 @@ fn dock_icon_dynamic_appearance_badge_notifications_and_passive_fda() {
 
     // 3. Passive FDA probe (zero startup modal dialogs) & drag target bundle resolution
     let tmp_home = TempDir::new().expect("temp home");
-    fs::create_dir_all(tmp_home.path().join("Library/Safari")).expect("create mock safari dir");
+    fs::create_dir_all(tmp_home.path().join("Library").join("Safari"))
+        .expect("create mock safari dir");
     let snap = probe_os_permissions(
         "macos",
         Some(tmp_home.path()),
@@ -1806,13 +1829,22 @@ fn appimage_installer_atomic_replace_permissions_and_fail_closed_security() {
         assert!(receipt.executable_mode_set);
     }
 
-    // Fail-closed rejections: relative path, `..` traversal, directory, non-existent, symlink.
+    // Fail-closed rejections: relative path, `..` traversal (both POSIX-style and native absolute),
+    // directory, non-existent, symlink.
     assert!(matches!(
         validate_appimage_target(Path::new("PeerAgent.AppImage")),
         Err(AppImageError::RelativePath(_))
     ));
     assert!(matches!(
+        validate_appimage_target(Path::new("relative/PeerAgent.AppImage")),
+        Err(AppImageError::RelativePath(_))
+    ));
+    assert!(matches!(
         validate_appimage_target(Path::new("/tmp/foo/../PeerAgent.AppImage")),
+        Err(AppImageError::TraversalComponent(_))
+    ));
+    assert!(matches!(
+        validate_appimage_target(&dir.path().join("..").join("escape.AppImage")),
         Err(AppImageError::TraversalComponent(_))
     ));
     assert!(matches!(

@@ -68,22 +68,24 @@ pub struct AppImageInstallResult {
 }
 
 /// Validates an AppImage target path fail-closed before any write or rename:
-/// 1. Non-empty absolute path;
-/// 2. Zero `..` traversal components or NUL bytes;
-/// 3. Exists on disk and `symlink_metadata` confirms a non-symlink regular file;
-/// 4. Parent directory exists and accepts atomic temp-file creation.
+/// 1. Non-empty path with zero NUL bytes;
+/// 2. Zero `..` traversal components (checked before `is_absolute()` so traversal
+///    paths fail deterministically as `TraversalComponent` across macOS, Linux, and Windows);
+/// 3. Absolute path;
+/// 4. Exists on disk and `symlink_metadata` confirms a non-symlink regular file;
+/// 5. Parent directory exists and accepts atomic temp-file creation.
 pub fn validate_appimage_target(target: &Path) -> Result<PathBuf, AppImageError> {
     let display = target.to_string_lossy().into_owned();
     if display.trim().is_empty() || display.contains('\0') {
-        return Err(AppImageError::RelativePath(display));
-    }
-    if !target.is_absolute() {
         return Err(AppImageError::RelativePath(display));
     }
     for comp in target.components() {
         if matches!(comp, Component::ParentDir) {
             return Err(AppImageError::TraversalComponent(display));
         }
+    }
+    if !target.is_absolute() {
+        return Err(AppImageError::RelativePath(display));
     }
 
     let meta = fs::symlink_metadata(target).map_err(|err| {
@@ -302,6 +304,10 @@ mod tests {
 
     #[test]
     fn appimage_installer_rejects_relative_traversal_directory_and_symlink() {
+        let dir = env::temp_dir().join(format!("peer-appimage-neg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
         assert!(matches!(
             validate_appimage_target(Path::new("relative/Peer.AppImage")),
             Err(AppImageError::RelativePath(_))
@@ -310,10 +316,10 @@ mod tests {
             validate_appimage_target(Path::new("/tmp/../etc/passwd")),
             Err(AppImageError::TraversalComponent(_))
         ));
-
-        let dir = env::temp_dir().join(format!("peer-appimage-neg-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        assert!(matches!(
+            validate_appimage_target(&dir.join("..").join("escape.AppImage")),
+            Err(AppImageError::TraversalComponent(_))
+        ));
         assert!(matches!(
             validate_appimage_target(&dir),
             Err(AppImageError::NotRegularFile(_))
