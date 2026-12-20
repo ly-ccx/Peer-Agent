@@ -838,6 +838,12 @@ pub fn peer_shell(props: ShellProps) -> View {
         },
     };
 
+    let glass_opacity = signal(snapshot.with_untracked(|s| s.settings_state.glass_opacity));
+    effect(move || {
+        if view_mode.get() != ShellViewMode::SettingsCenter {
+            glass_opacity.set(snapshot.with(|s| s.settings_state.glass_opacity));
+        }
+    });
     let center_bridge = bridge.clone();
     let right_bridge = bridge.clone();
 
@@ -863,7 +869,7 @@ pub fn peer_shell(props: ShellProps) -> View {
     view()
         .flex_1()
         .flex_col()
-        .bg(move || crate::ui::surface_effects::shell_color(theme.get()))
+        .bg(move || crate::ui::surface_effects::shell_color(theme.get(), glass_opacity.get()))
         .label("Peer Agent")
         .on_key_down(move |ev: &KeyEvent| {
             // Suspend shell shortcut interception while recording custom shortcuts.
@@ -908,6 +914,7 @@ pub fn peer_shell(props: ShellProps) -> View {
                 );
                 return settings_center_view(
                     theme,
+                    glass_opacity,
                     snapshot,
                     settings_section,
                     settings_locate_git,

@@ -190,8 +190,28 @@ impl PeerRpcClient {
         &self,
         mode: SettingsAppearanceMode,
     ) -> Result<SettingsSnapshot, LocalCoreError> {
-        self.call_typed("settings.update", json!({ "appearance": { "mode": mode } }))
+        let appearance = self.appearance_patch(mode, None).await?;
+        self.call_typed("settings.update", json!({ "appearance": appearance }))
             .await
+    }
+
+    // Core merges only top-level keys. Preserve other clients' appearance preferences.
+    pub(crate) async fn appearance_patch(
+        &self,
+        mode: SettingsAppearanceMode,
+        opacity: Option<u8>,
+    ) -> Result<Value, LocalCoreError> {
+        let raw = self.get_settings_raw().await?;
+        let mut appearance = raw
+            .get("appearance")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        appearance.insert("mode".into(), json!(mode));
+        if let Some(opacity) = opacity {
+            appearance.insert("glassOpacity".into(), json!(opacity.clamp(40, 100)));
+        }
+        Ok(Value::Object(appearance))
     }
 
     /// Lists all configured Project Agent Bots (`project.bot.list`).

@@ -138,8 +138,8 @@ pub fn general_settings_view(
                     if zh { "保存设置" } else { "Save changes" },
                     Some(PeerIconName::Check),
                     move || {
-                        dirty.set(false);
                         save_cb(draft.get_untracked());
+                        dirty.set(false);
                     },
                 )),
         )
@@ -327,6 +327,7 @@ pub fn general_settings_view(
 #[allow(clippy::too_many_arguments)]
 pub fn appearance_settings_view(
     theme: Signal<FrostTheme>,
+    glass_opacity: Signal<u8>,
     zh: bool,
     draft: Signal<FullSettingsState>,
     dirty: Signal<bool>,
@@ -341,7 +342,7 @@ pub fn appearance_settings_view(
         SettingsAppearanceMode::Dark => 1usize,
         SettingsAppearanceMode::System => 2usize,
     });
-    let glass_sig = signal(cur.glass_opacity);
+    let glass_sig = signal(i32::from(cur.glass_opacity));
     let body_sig = signal(cur.body_font_size);
     let code_sig = signal(cur.code_font_size);
     let diff_sig = signal(match cur.diff_style {
@@ -387,8 +388,8 @@ pub fn appearance_settings_view(
                     if zh { "保存外观" } else { "Save appearance" },
                     Some(PeerIconName::Check),
                     move || {
-                        dirty.set(false);
                         save_cb(draft.get_untracked());
+                        dirty.set(false);
                     },
                 )),
         )
@@ -464,9 +465,22 @@ pub fn appearance_settings_view(
                 5,
                 "%",
                 Rc::new(move |val| {
-                    draft.update(|d| d.glass_opacity = val);
                     dirty.set(true);
+                    let val = val.clamp(40, 100) as u8;
+                    glass_opacity.set(val);
+                    draft.update(|d| d.glass_opacity = val);
                 }),
+            ))
+            .child(secondary_button(
+                theme,
+                if zh { "重置通透度" } else { "Reset translucency" },
+                None,
+                move || {
+                    dirty.set(true);
+                    glass_sig.set(72);
+                    glass_opacity.set(72);
+                    draft.update(|d| d.glass_opacity = 72);
+                },
             ))
             .child(frost_slider(
                 theme,
@@ -591,8 +605,8 @@ pub fn instructions_settings_view(
                             d.memory_auto_organize = auto_org_sig.get_untracked();
                             d.memory_preference_learning = pref_learn_sig.get_untracked();
                         });
-                        dirty.set(false);
                         save_cb(draft.get_untracked());
+                        dirty.set(false);
                     },
                 )),
         )

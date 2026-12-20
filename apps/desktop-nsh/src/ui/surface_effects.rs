@@ -90,12 +90,13 @@ pub fn backdrop(popup: bool) -> Backdrop {
     let _ = window_state();
     SurfaceEffectPolicy::current(FrostTheme::Paper).backdrop(popup)
 }
-pub fn shell_color(theme: FrostTheme) -> Hsla {
+pub fn shell_color(theme: FrostTheme, glass_opacity: u8) -> Hsla {
+    let policy = SurfaceEffectPolicy {
+        glass_opacity,
+        ..SurfaceEffectPolicy::current(theme)
+    };
     let _ = window_state();
-    theme
-        .palette()
-        .chrome_canvas
-        .opacity(SurfaceEffectPolicy::current(theme).alpha())
+    theme.palette().chrome_canvas.opacity(policy.alpha())
 }
 
 pub fn sidebar(theme: FrostTheme) -> FrostPalette {
@@ -116,6 +117,16 @@ pub enum Panel {
     Tray,
     Peek,
     Search,
+    Composer,
+}
+
+impl Panel {
+    fn material(self) -> MacOsBackdropMaterial {
+        match self {
+            Self::Search => MacOsBackdropMaterial::HudWindow,
+            Self::Composer | Self::Peek | Self::Tray => MacOsBackdropMaterial::Popover,
+        }
+    }
 }
 
 pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
@@ -144,11 +155,7 @@ pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
             .glass_tint_color(Some(p.chrome_canvas.opacity(0.24).into()))
     } else {
         let mut b = MacOsBackdrop::default();
-        b.material = if panel == Panel::Search {
-            MacOsBackdropMaterial::HudWindow
-        } else {
-            MacOsBackdropMaterial::Popover
-        };
+        b.material = panel.material();
         b.blending = MacOsBackdropBlending::WithinWindow;
         b.state = MacOsBackdropState::Active;
         card.macos_backdrop(Some(b))
@@ -177,6 +184,21 @@ mod tests {
             reduce_transparency: false,
             deterministic_capture: false,
         }
+    }
+    #[test]
+    fn composer_material_and_live_translucency() {
+        assert!(matches!(
+            Panel::Composer.material(),
+            MacOsBackdropMaterial::Popover
+        ));
+        let mut p = policy(Platform::Mac((15, 0)));
+        let normal = p.alpha();
+        p.glass_opacity = 100;
+        assert!(p.alpha() < normal);
+        p.glass_opacity = 40;
+        assert!(p.alpha() > normal);
+        p.reduce_transparency = true;
+        assert_eq!(p.alpha(), 1.);
     }
     #[test]
     fn platform_matrix_and_accessibility_override() {

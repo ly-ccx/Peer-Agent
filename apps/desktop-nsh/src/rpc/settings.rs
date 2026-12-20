@@ -244,7 +244,7 @@ pub struct FullSettingsState {
     pub locale: String,
     pub reply_language: String,
     pub appearance_mode: SettingsAppearanceMode,
-    pub glass_opacity: i32,
+    pub glass_opacity: u8,
     pub body_font_size: i32,
     pub code_font_size: i32,
     pub diff_style: AppearanceDiffStyle,
@@ -1175,7 +1175,7 @@ pub fn apply_settings_json(
                 };
             }
             if let Some(op) = app.get("glassOpacity").and_then(Value::as_i64) {
-                target.glass_opacity = (op as i32).clamp(30, 100);
+                target.glass_opacity = op.clamp(40, 100) as u8;
             }
             if let Some(fs) = app.get("bodyFontSize").and_then(Value::as_i64) {
                 target.body_font_size = (fs as i32).clamp(12, 20);
