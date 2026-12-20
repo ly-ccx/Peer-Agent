@@ -120,22 +120,53 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+/// Strips Windows verbatim (`\\?\` / `\\?\UNC\`) prefixes before passing paths to
+/// `git` CLI arguments or environment variables (`--git-dir`, `--work-tree`,
+/// `GIT_COMMON_DIR`, `current_dir`). Git for Windows' `has_dos_drive_prefix()`
+/// checks `isalpha(path[0]) && path[1] == ':'`, which fails on `\\?\C:\...`
+/// verbatim paths produced by `std::fs::canonicalize`.
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+pub(crate) fn git_cli_path(path: &Path) -> String {
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
+}
+
+pub(crate) fn git_cwd_path(path: &Path) -> PathBuf {
+    let stripped = git_cli_path(path);
+    // Keep verbatim prefix only if the normalized Windows path approaches MAX_PATH.
+    if cfg!(windows) && stripped.len() >= 248 {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
 struct GitRunOutput {
     code: i32,
     stdout: String,
     stderr: String,
 }
 
-fn run_project_git(
+fn build_project_git_command(
     cwd: &Path,
     args: &[String],
     git_dir: Option<&Path>,
     common_dir: Option<&Path>,
     writing: bool,
-    stdin_bytes: Option<&[u8]>,
-) -> Result<GitRunOutput, String> {
+) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(cwd);
+    cmd.current_dir(git_cwd_path(cwd));
     for (k, _) in std::env::vars() {
         if k.to_ascii_uppercase().starts_with("GIT_") {
             cmd.env_remove(&k);
@@ -149,7 +180,7 @@ fn run_project_git(
         .env("LC_ALL", "C")
         .env("LANG", "C");
     if let Some(cd) = common_dir {
-        cmd.env("GIT_COMMON_DIR", cd);
+        cmd.env("GIT_COMMON_DIR", git_cli_path(cd));
     }
 
     cmd.args([
@@ -169,10 +200,22 @@ fn run_project_git(
         cmd.arg("--no-optional-locks");
     }
     if let Some(gd) = git_dir {
-        cmd.arg(format!("--git-dir={}", gd.to_string_lossy()));
-        cmd.arg(format!("--work-tree={}", cwd.to_string_lossy()));
+        cmd.arg(format!("--git-dir={}", git_cli_path(gd)));
+        cmd.arg(format!("--work-tree={}", git_cli_path(cwd)));
     }
     cmd.args(args);
+    cmd
+}
+
+fn run_project_git(
+    cwd: &Path,
+    args: &[String],
+    git_dir: Option<&Path>,
+    common_dir: Option<&Path>,
+    writing: bool,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<GitRunOutput, String> {
+    let mut cmd = build_project_git_command(cwd, args, git_dir, common_dir, writing);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
@@ -208,45 +251,8 @@ fn run_project_git_raw_stdout(
     common_dir: Option<&Path>,
     writing: bool,
 ) -> Result<(i32, Vec<u8>, String), String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd);
-    for (k, _) in std::env::vars() {
-        if k.to_ascii_uppercase().starts_with("GIT_") {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .env("LANG", "C");
-    if let Some(cd) = common_dir {
-        cmd.env("GIT_COMMON_DIR", cd);
-    }
-    cmd.args([
-        "--no-pager",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        &format!("core.hooksPath={}", null_device()),
-        "-c",
-        "gc.auto=0",
-        "-c",
-        "maintenance.auto=false",
-        "-c",
-        "submodule.recurse=false",
-    ]);
-    if !writing {
-        cmd.arg("--no-optional-locks");
-    }
-    if let Some(gd) = git_dir {
-        cmd.arg(format!("--git-dir={}", gd.to_string_lossy()));
-        cmd.arg(format!("--work-tree={}", cwd.to_string_lossy()));
-    }
-    cmd.args(args)
-        .stdin(Stdio::null())
+    let mut cmd = build_project_git_command(cwd, args, git_dir, common_dir, writing);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let output = cmd.output().map_err(|_| "git_unavailable".to_owned())?;
@@ -2317,5 +2323,89 @@ pub(crate) fn handle_project_git_set_default_base(ctx: &ServerContext, params: &
     match write_default_base(&ctx.config.data_home, ws_id, repo_key, &hit.name) {
         Ok(()) => json!({ "ok": true, "baseRef": hit.name }),
         Err(code) => json!({ "ok": false, "code": code }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_volume_and_posix_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(
+                r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmp1\g6-repo\.git"
+            ),
+            r"C:\Users\runneradmin\AppData\Local\Temp\.tmp1\g6-repo\.git"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\d:\work\repo"),
+            r"d:\work\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\repo\.git"),
+            r"\\fileserver\share\repo\.git"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Volume{1234-5678}\repo"),
+            r"\\?\Volume{1234-5678}\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/dev/repo/.git"),
+            "/Users/dev/repo/.git"
+        );
+    }
+
+    #[test]
+    fn build_project_git_command_strips_windows_verbatim_from_git_dir_work_tree_and_common_dir() {
+        let cwd = Path::new(r"\\?\C:\Users\runneradmin\Temp\g6-repo");
+        let git_dir = Path::new(r"\\?\C:\Users\runneradmin\Temp\g6-repo\.git");
+        let common_dir = Path::new(r"\\?\UNC\host\share\g6-repo\.git");
+        let cmd = build_project_git_command(
+            cwd,
+            &["status".to_owned(), "--porcelain=v2".to_owned()],
+            Some(git_dir),
+            Some(common_dir),
+            false,
+        );
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&r"--git-dir=C:\Users\runneradmin\Temp\g6-repo\.git".to_owned()),
+            "missing stripped --git-dir in {args:?}"
+        );
+        assert!(
+            args.contains(&r"--work-tree=C:\Users\runneradmin\Temp\g6-repo".to_owned()),
+            "missing stripped --work-tree in {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains(r"\\?\")),
+            "verbatim prefix leaked into git args: {args:?}"
+        );
+
+        let common_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("GIT_COMMON_DIR"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(
+            common_env.as_deref(),
+            Some(r"\\host\share\g6-repo\.git"),
+            "GIT_COMMON_DIR must strip verbatim UNC prefix"
+        );
+
+        assert_eq!(
+            cmd.get_current_dir()
+                .map(|p| p.to_string_lossy().into_owned()),
+            Some(r"C:\Users\runneradmin\Temp\g6-repo".to_owned())
+        );
     }
 }

@@ -9,7 +9,9 @@ use tokio::{
 };
 
 const BYTE_BUDGET: usize = 16 * 1024 * 1024;
+const PRIORITY_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 const WRITER_CHANNEL_CAPACITY: usize = 512;
+const PRIORITY_WRITER_CHANNEL_CAPACITY: usize = 128;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct BoundedLineReader<R> {
@@ -83,10 +85,20 @@ enum WriterMsg {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WritePriority {
+    Normal,
+    Control,
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameWriter {
     budget: std::sync::Arc<tokio::sync::Semaphore>,
+    budget_cap: usize,
+    priority_budget: std::sync::Arc<tokio::sync::Semaphore>,
+    priority_budget_cap: usize,
     tx: mpsc::Sender<WriterMsg>,
+    priority_tx: mpsc::Sender<WriterMsg>,
 }
 
 pub(crate) struct FrameWriterHandle {
@@ -103,10 +115,79 @@ impl Drop for FrameWriterHandle {
 }
 
 impl FrameWriterHandle {
-    pub(crate) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> Self {
-        let (tx, mut rx) = mpsc::channel::<WriterMsg>(WRITER_CHANNEL_CAPACITY);
+    pub(crate) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(writer: W) -> Self {
+        Self::spawn_with_limits(
+            writer,
+            WRITER_CHANNEL_CAPACITY,
+            PRIORITY_WRITER_CHANNEL_CAPACITY,
+            BYTE_BUDGET,
+            PRIORITY_BYTE_BUDGET,
+        )
+    }
+
+    pub(crate) fn spawn_with_limits<W: AsyncWrite + Unpin + Send + 'static>(
+        mut writer: W,
+        normal_capacity: usize,
+        priority_capacity: usize,
+        normal_byte_budget: usize,
+        priority_byte_budget: usize,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<WriterMsg>(normal_capacity.max(1));
+        let (priority_tx, mut priority_rx) = mpsc::channel::<WriterMsg>(priority_capacity.max(1));
         let task = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
+            let mut priority_open = true;
+            let mut normal_open = true;
+            while priority_open || normal_open {
+                let next_msg = if priority_open {
+                    match priority_rx.try_recv() {
+                        Ok(msg) => Some(msg),
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            if normal_open {
+                                tokio::select! {
+                                    biased;
+                                    p = priority_rx.recv() => {
+                                        if p.is_none() {
+                                            priority_open = false;
+                                            continue;
+                                        }
+                                        p
+                                    }
+                                    n = rx.recv() => {
+                                        if n.is_none() {
+                                            normal_open = false;
+                                            continue;
+                                        }
+                                        n
+                                    }
+                                }
+                            } else {
+                                match priority_rx.recv().await {
+                                    Some(msg) => Some(msg),
+                                    None => {
+                                        priority_open = false;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            priority_open = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    match rx.recv().await {
+                        Some(msg) => Some(msg),
+                        None => {
+                            normal_open = false;
+                            continue;
+                        }
+                    }
+                };
+
+                let Some(msg) = next_msg else {
+                    break;
+                };
                 match msg {
                     WriterMsg::Frame(frame, _permit) => {
                         let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
@@ -126,10 +207,16 @@ impl FrameWriterHandle {
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "flush timeout")))
         });
+        let normal_cap = normal_byte_budget.max(1);
+        let priority_cap = priority_byte_budget.max(1);
         Self {
             writer: FrameWriter {
                 tx,
-                budget: std::sync::Arc::new(tokio::sync::Semaphore::new(BYTE_BUDGET)),
+                priority_tx,
+                budget: std::sync::Arc::new(tokio::sync::Semaphore::new(normal_cap)),
+                budget_cap: normal_cap,
+                priority_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(priority_cap)),
+                priority_budget_cap: priority_cap,
             },
             task,
         }
@@ -172,25 +259,70 @@ impl FrameWriter {
     }
 
     pub(crate) async fn send_preencoded(&self, bytes: std::sync::Arc<Vec<u8>>) -> io::Result<()> {
+        self.send_preencoded_with_priority(bytes, WritePriority::Normal, None)
+            .await
+    }
+
+    pub(crate) async fn send_preencoded_with_priority(
+        &self,
+        bytes: std::sync::Arc<Vec<u8>>,
+        priority: WritePriority,
+        enqueue_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         if bytes.len() > MAX_FRAME_BYTES + 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        // A legal oversized frame owns the entire connection until flush completes.
-        let permit = tokio::select! {
-            _ = self.closed() => return Err(io::ErrorKind::BrokenPipe.into()),
-            result = self.budget.clone().acquire_many_owned(bytes.len().min(BYTE_BUDGET) as u32) => {
-                result.map_err(|_|io::ErrorKind::BrokenPipe)?
-            }
+        let (tx, budget, budget_cap, lane_label) = match priority {
+            WritePriority::Normal => (&self.tx, &self.budget, self.budget_cap, "normal"),
+            WritePriority::Control => (
+                &self.priority_tx,
+                &self.priority_budget,
+                self.priority_budget_cap,
+                "control",
+            ),
         };
-        self.tx
-            .send(WriterMsg::Frame(bytes, permit))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "JSON-RPC output closed"))
+        let requested = bytes.len().min(budget_cap) as u32;
+        let enqueue = async {
+            let permit = tokio::select! {
+                _ = self.closed() => return Err(io::ErrorKind::BrokenPipe.into()),
+                result = budget.clone().acquire_many_owned(requested) => {
+                    result.map_err(|_| io::ErrorKind::BrokenPipe)?
+                }
+            };
+            tx.send(WriterMsg::Frame(bytes, permit))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "JSON-RPC output closed"))
+        };
+        match enqueue_timeout {
+            Some(limit) => tokio::time::timeout(limit, enqueue)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "outbound {lane_label} write queue full (backpressure after {}ms)",
+                            limit.as_millis()
+                        ),
+                    ))
+                }),
+            None => enqueue.await,
+        }
     }
 
     pub(crate) async fn send_value(&self, message: &Value) -> io::Result<()> {
         let bytes = encode_frame(message)?;
         self.send_preencoded(bytes.into()).await
+    }
+
+    pub(crate) async fn send_value_with_priority(
+        &self,
+        message: &Value,
+        priority: WritePriority,
+        enqueue_timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        let bytes = encode_frame(message)?;
+        self.send_preencoded_with_priority(bytes.into(), priority, enqueue_timeout)
+            .await
     }
 }
 

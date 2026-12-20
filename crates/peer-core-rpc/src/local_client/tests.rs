@@ -992,3 +992,819 @@ fn host_handler_parsers_and_unconfigured_open_external_return_structured_error()
     assert_eq!(parsed.user_code.as_deref(), Some("ABCD-1234"));
     assert_eq!(parsed.authorization_url, "https://accounts.example/device");
 }
+
+struct GatedWriter<W> {
+    inner: W,
+    gate: Arc<tokio::sync::Notify>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    pause_after_first_write: bool,
+    wrote_once: bool,
+}
+
+impl<W> GatedWriter<W> {
+    fn new(
+        inner: W,
+        paused: Arc<std::sync::atomic::AtomicBool>,
+        gate: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            gate,
+            paused,
+            pause_after_first_write: false,
+            wrote_once: false,
+        }
+    }
+
+    fn pause_after_handshake(mut self) -> Self {
+        self.pause_after_first_write = true;
+        self
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for GatedWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+            let fut = self.gate.notified();
+            tokio::pin!(fut);
+            let _ = std::future::Future::poll(fut, cx);
+            if self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                return std::task::Poll::Pending;
+            }
+        }
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0)
+            && self.pause_after_first_write
+            && !self.wrote_once
+        {
+            self.wrote_once = true;
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+            let fut = self.gate.notified();
+            tokio::pin!(fut);
+            let _ = std::future::Future::poll(fut, cx);
+            if self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                return std::task::Poll::Pending;
+            }
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn w0_priority_control_lane_preempts_normal_queue_and_applies_bounded_backpressure() {
+    assert!(is_priority_control_method("project.bot.stopResponse"));
+    assert!(is_priority_control_method("project.bot.cancelSession"));
+    assert!(is_priority_control_method("$/cancelRequest"));
+    assert!(is_priority_control_method("core.ping"));
+    assert!(is_priority_control_method("core.shutdown"));
+    assert!(!is_priority_control_method("file.read"));
+    assert!(!is_priority_control_method("project.bot.list"));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_stream);
+    let (server_read, mut server_write) = tokio::io::split(server_stream);
+
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gated_write = GatedWriter::new(client_write, Arc::clone(&paused), Arc::clone(&gate))
+        .pause_after_handshake();
+
+    let (observed_tx, observed_rx) = oneshot::channel::<Vec<String>>();
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("init");
+        let init_req: Value = serde_json::from_str(&line).expect("parse init");
+        write_json_line(
+            &mut server_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": serde_json::to_value(mock_init_result("0.1.0-rc.55", 16, false)).unwrap(),
+            }),
+        )
+        .await;
+
+        let mut methods = Vec::new();
+        while methods.len() < 4 {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read msg");
+            if n == 0 {
+                break;
+            }
+            let msg: Value = serde_json::from_str(&line).expect("parse msg");
+            if let Some(m) = msg.get("method").and_then(Value::as_str) {
+                methods.push(m.to_owned());
+            }
+            if let Some(id) = msg.get("id") {
+                write_json_line(
+                    &mut server_write,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } }),
+                )
+                .await;
+            }
+        }
+        let _ = observed_tx.send(methods);
+    });
+
+    let cfg = LocalCoreClientConfig::new(tmp.path())
+        .with_transport(TransportMode::Stdio)
+        .with_heartbeat_interval(None)
+        .with_write_enqueue_timeout(Duration::from_millis(40));
+    let client = LocalCoreClient::connect_io_with_writer_limits(
+        client_read,
+        gated_write,
+        cfg,
+        1,
+        4,
+        1024 * 1024,
+        1024 * 1024,
+    )
+    .await
+    .expect("connect_io_with_writer_limits");
+
+    // Pause the underlying writer so queued frames accumulate deterministically.
+    paused.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // 1st normal frame is dequeued by the writer task and blocks on the paused sink.
+    client
+        .notify("work.bulk.1", json!({ "idx": 1 }))
+        .await
+        .expect("bulk 1 enters in-flight write");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 2nd normal frame fills the capacity=1 normal channel.
+    client
+        .notify("work.bulk.2", json!({ "idx": 2 }))
+        .await
+        .expect("bulk 2 fills bounded normal queue");
+
+    // 3rd normal frame MUST hit explicit bounded backpressure instead of hanging/OOMing.
+    let bp = client
+        .notify("work.bulk.3", json!({ "idx": 3 }))
+        .await
+        .expect_err("expected Backpressure when bounded normal queue is full");
+    assert!(
+        matches!(bp, LocalCoreError::Backpressure { ref method, .. } if method == "work.bulk.3"),
+        "expected Backpressure for work.bulk.3, got {bp:?}"
+    );
+
+    // High-priority control frames MUST enqueue even while normal queue is full
+    // AND preempt work.bulk.2 once the writer resumes!
+    client
+        .notify("project.bot.stopResponse", json!({ "workspaceId": "ws-1" }))
+        .await
+        .expect("stopResponse must use dedicated priority lane");
+    client
+        .notify("$/cancelRequest", json!({ "id": 99 }))
+        .await
+        .expect("$/cancelRequest must use dedicated priority lane");
+
+    paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    gate.notify_waiters();
+
+    let order = tokio::time::timeout(Duration::from_secs(2), observed_rx)
+        .await
+        .expect("observed order timeout")
+        .expect("observed order");
+    assert_eq!(order[0], "work.bulk.1", "in-flight frame completes first");
+    assert_eq!(
+        order[1], "project.bot.stopResponse",
+        "priority stopResponse must preempt queued work.bulk.2: {order:?}"
+    );
+    assert_eq!(
+        order[2], "$/cancelRequest",
+        "priority $/cancelRequest must preempt queued work.bulk.2: {order:?}"
+    );
+    assert_eq!(order[3], "work.bulk.2");
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn w0_background_idle_heartbeat_and_probe_now_liveness_and_teardown() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_stream);
+    let (server_read, mut server_write) = tokio::io::split(server_stream);
+
+    let (ping_count_tx, mut ping_count_rx) = mpsc::unbounded_channel::<u32>();
+    let hang_pings = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hang_clone = Arc::clone(&hang_pings);
+
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("init");
+        let init_req: Value = serde_json::from_str(&line).expect("parse init");
+        write_json_line(
+            &mut server_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": serde_json::to_value(mock_init_result("0.1.0-rc.55", 16, false)).unwrap(),
+            }),
+        )
+        .await;
+
+        let mut pings = 0u32;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                && msg.get("method").and_then(Value::as_str) == Some("core.ping")
+            {
+                pings += 1;
+                let _ = ping_count_tx.send(pings);
+                if !hang_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                    write_json_line(
+                        &mut server_write,
+                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "ok": true } }),
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    let mut cfg = LocalCoreClientConfig::new(tmp.path())
+        .with_transport(TransportMode::Daemon)
+        .with_heartbeat_interval(Some(Duration::from_millis(45)))
+        .with_max_reconnect_attempts(0);
+    cfg.health_probe_timeout = Duration::from_millis(70);
+
+    let client = LocalCoreClient::connect_io(client_read, client_write, cfg)
+        .await
+        .expect("connect_io");
+    let mut events = client.subscribe_events();
+
+    // Wait for automatic idle heartbeat core.ping.
+    let first_ping = tokio::time::timeout(Duration::from_secs(2), ping_count_rx.recv())
+        .await
+        .expect("idle heartbeat timeout")
+        .expect("idle heartbeat count");
+    assert_eq!(first_ping, 1);
+
+    // Explicit OS-wake probe_now() succeeds when connection is healthy.
+    client
+        .probe_now()
+        .await
+        .expect("probe_now succeeds on healthy connection");
+
+    // Simulate dead socket after OS sleep: server ignores pings -> probe_now fails & tears down.
+    hang_pings.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = client
+        .probe_now()
+        .await
+        .expect_err("probe_now must fail on dead connection");
+    assert!(matches!(err, LocalCoreError::Timeout { .. }), "{err:?}");
+
+    let saw_disconnected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(LocalCoreEvent::StateChanged(ConnectionState::Disconnected { .. })) =
+                events.recv().await
+            {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("expected Disconnected after failed probe_now");
+    assert!(saw_disconnected);
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn w0_filtered_receiver_emits_resync_required_on_lag_and_connected_exposes_generation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_stream);
+    let (server_read, mut server_write) = tokio::io::split(server_stream);
+
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("init");
+        let init_req: Value = serde_json::from_str(&line).expect("parse init");
+        write_json_line(
+            &mut server_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": serde_json::to_value(mock_init_result("0.1.0-rc.55", 16, false)).unwrap(),
+            }),
+        )
+        .await;
+
+        line.clear();
+        reader.read_line(&mut line).await.expect("burst req");
+        let req: Value = serde_json::from_str(&line).expect("parse burst");
+        for seq in 0..24u32 {
+            write_json_line(
+                &mut server_write,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "project.bot.delta",
+                    "params": { "seq": seq },
+                }),
+            )
+            .await;
+        }
+        write_json_line(
+            &mut server_write,
+            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "ok": true } }),
+        )
+        .await;
+    });
+
+    let cfg = LocalCoreClientConfig::new(tmp.path())
+        .with_transport(TransportMode::Stdio)
+        .with_heartbeat_interval(None)
+        .with_event_channel_capacity(4);
+    let client = LocalCoreClient::connect_io(client_read, client_write, cfg)
+        .await
+        .expect("connect_io");
+
+    // Verify initial Connected generation == 1.
+    assert!(
+        matches!(
+            client.state(),
+            ConnectionState::Connected { generation: 1, .. }
+        ),
+        "expected generation 1, got {:?}",
+        client.state()
+    );
+
+    let mut events_async = client.subscribe_events().with_state_changes(false);
+    let mut events_sync = client
+        .subscribe_prefixes(vec!["project.bot.".to_owned()])
+        .with_state_changes(false);
+
+    client
+        .request("burst.fire", json!({}))
+        .await
+        .expect("burst request");
+
+    // Both recv() and try_recv() MUST surface LocalCoreEvent::ResyncRequired { lagged }.
+    let ev_async = tokio::time::timeout(Duration::from_secs(2), events_async.recv())
+        .await
+        .expect("resync timeout")
+        .expect("resync event");
+    assert!(
+        matches!(ev_async, LocalCoreEvent::ResyncRequired { lagged } if lagged > 0),
+        "expected ResyncRequired from recv(), got {ev_async:?}"
+    );
+
+    let ev_sync = events_sync.try_recv().expect("try_recv resync");
+    assert!(
+        matches!(ev_sync, LocalCoreEvent::ResyncRequired { lagged } if lagged > 0),
+        "expected ResyncRequired from try_recv(), got {ev_sync:?}"
+    );
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn w0_macos_bundle_fingerprint_fast_path_relocation_rebind_and_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = fs::canonicalize(tmp.path()).expect("canonicalize");
+    let app_a = root.join("Peer Agent.app");
+    let exe_a = app_a.join("Contents/MacOS/Peer Agent");
+    let res_a = app_a.join("Contents/Resources");
+    let bin_a = res_a.join("bin");
+    fs::create_dir_all(exe_a.parent().expect("macos")).expect("mkdir macos");
+    fs::create_dir_all(&bin_a).expect("mkdir bin");
+    for f in [
+        &exe_a,
+        &bin_a.join(p01_bundle::NATIVE_BINARY_IDENTIFIER),
+        &bin_a.join(p01_bundle::HELPER_BINARY_IDENTIFIER),
+    ] {
+        fs::write(f, b"#!/bin/sh\n").expect("write bin");
+        fs::set_permissions(f, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    }
+
+    let valid_cdhash = "0123456789abcdef0123456789abcdef01234567";
+    let host_cdhash = "1111111111111111111111111111111111111111";
+    let helper_cdhash = "2222222222222222222222222222222222222222";
+    let identity_a = BundleIdentity {
+        executable: exe_a.clone(),
+        resources: res_a.clone(),
+        native_cdhash: valid_cdhash.to_owned(),
+    };
+    let fp_a = compute_bundle_fingerprint(&identity_a).expect("fp_a");
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_stream);
+    let (server_read, mut server_write) = tokio::io::split(server_stream);
+
+    let rebind_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rebind_calls_srv = Arc::clone(&rebind_calls);
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("init");
+        let init_req: Value = serde_json::from_str(&line).expect("parse init");
+        write_json_line(
+            &mut server_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": serde_json::to_value(mock_init_result("0.1.0-rc.55", 16, false)).unwrap(),
+            }),
+        )
+        .await;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                && msg.get("method").and_then(Value::as_str) == Some("core.rebindBundle")
+            {
+                rebind_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                write_json_line(
+                    &mut server_write,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "boundCdhash": msg["params"]["nativeCdhash"] },
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+
+    let cfg = LocalCoreClientConfig::new(tmp.path())
+        .with_transport(TransportMode::Stdio)
+        .with_heartbeat_interval(None);
+    let client = LocalCoreClient::connect_io(client_read, client_write, cfg)
+        .await
+        .expect("connect_io");
+
+    client.seed_verified_bundle(VerifiedBundleRecord {
+        identity: identity_a.clone(),
+        host_cdhash: Some(host_cdhash.to_owned()),
+        helper_cdhash: Some(helper_cdhash.to_owned()),
+        fingerprint: fp_a,
+    });
+
+    // 1. Unchanged bundle hits O(1) stat fast path without calling resolver or RPC.
+    let unchanged = client
+        .verify_or_rebind_bundle_with(|| {
+            Err(LocalCoreError::BundleBindingInvalid {
+                message: "resolver must not run on O(1) fingerprint hit".to_owned(),
+            })
+        })
+        .await
+        .expect("unchanged fast path");
+    assert_eq!(
+        unchanged,
+        BundleRebindOutcome::Unchanged {
+            executable: exe_a.clone()
+        }
+    );
+    assert_eq!(rebind_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Relocate/rename .app on disk -> fingerprint misses -> re-verify & core.rebindBundle.
+    let app_b = root.join("Peer Agent Moved.app");
+    fs::rename(&app_a, &app_b).expect("rename app");
+    let exe_b = app_b.join("Contents/MacOS/Peer Agent");
+    let res_b = app_b.join("Contents/Resources");
+    let identity_b = BundleIdentity {
+        executable: exe_b.clone(),
+        resources: res_b.clone(),
+        native_cdhash: valid_cdhash.to_owned(),
+    };
+    let fp_b = compute_bundle_fingerprint(&identity_b).expect("fp_b");
+
+    let record_b = VerifiedBundleRecord {
+        identity: identity_b.clone(),
+        host_cdhash: Some(host_cdhash.to_owned()),
+        helper_cdhash: Some(helper_cdhash.to_owned()),
+        fingerprint: fp_b,
+    };
+    let rebound = client
+        .verify_or_rebind_bundle_with(move || Ok(Some(record_b)))
+        .await
+        .expect("relocated bundle must rebind");
+    assert_eq!(
+        rebound,
+        BundleRebindOutcome::Rebound {
+            previous_executable: exe_a,
+            identity: identity_b.clone(),
+        }
+    );
+    assert_eq!(rebind_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Subsequent call at new path hits O(1) fast path again.
+    let unchanged_b = client
+        .verify_or_rebind_bundle_with(|| Ok(None))
+        .await
+        .expect("new path fast path");
+    assert_eq!(
+        unchanged_b,
+        BundleRebindOutcome::Unchanged {
+            executable: exe_b.clone()
+        }
+    );
+
+    // 3. Move again and fail closed on tampered CDHash (0 extra RPCs sent).
+    let app_c = root.join("Peer Agent Tampered.app");
+    fs::rename(&app_b, &app_c).expect("rename app c");
+    let tampered_identity = BundleIdentity {
+        executable: app_c.join("Contents/MacOS/Peer Agent"),
+        resources: app_c.join("Contents/Resources"),
+        native_cdhash: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+    };
+    let fp_c = compute_bundle_fingerprint(&tampered_identity).expect("fp_c");
+    let tampered_err = client
+        .verify_or_rebind_bundle_with(move || {
+            Ok(Some(VerifiedBundleRecord {
+                identity: tampered_identity,
+                host_cdhash: Some(host_cdhash.to_owned()),
+                helper_cdhash: Some(helper_cdhash.to_owned()),
+                fingerprint: fp_c,
+            }))
+        })
+        .await
+        .expect_err("tampered CDHash must fail closed");
+    assert!(matches!(
+        tampered_err,
+        LocalCoreError::BundleBindingInvalid { .. }
+    ));
+    assert_eq!(rebind_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 4. Resolver failure or missing bundle also fails closed.
+    let missing_err = client
+        .verify_or_rebind_bundle_with(|| Ok(None))
+        .await
+        .expect_err("disappeared bundle must fail closed");
+    assert!(matches!(
+        missing_err,
+        LocalCoreError::BundleBindingInvalid { .. }
+    ));
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[test]
+fn w0_three_platform_packaged_binary_path_resolution() {
+    // macOS .app layout preserves Contents/Resources/bin/peer-native first, then same dir,
+    // then resources/bin and bin.
+    let mac_candidates = lifecycle::candidate_binary_paths_for_exe(
+        Path::new("/Applications/Peer Agent.app/Contents/MacOS/Peer Agent"),
+        "",
+    );
+    assert_eq!(
+        mac_candidates[0],
+        PathBuf::from("/Applications/Peer Agent.app/Contents/Resources/bin/peer-native")
+    );
+    assert_eq!(
+        mac_candidates[1],
+        PathBuf::from("/Applications/Peer Agent.app/Contents/MacOS/peer-native")
+    );
+    assert_eq!(
+        mac_candidates[2],
+        PathBuf::from("/Applications/Peer Agent.app/Contents/MacOS/resources/bin/peer-native")
+    );
+    assert_eq!(
+        mac_candidates[3],
+        PathBuf::from("/Applications/Peer Agent.app/Contents/MacOS/bin/peer-native")
+    );
+
+    // Windows packaged layout checks same-dir, <exe_dir>/resources/bin, <exe_dir>/bin.
+    let win_candidates = lifecycle::candidate_binary_paths_for_exe(
+        Path::new("C:/Program Files/Peer Agent/Peer Agent.exe"),
+        ".exe",
+    );
+    assert_eq!(
+        win_candidates[0],
+        PathBuf::from("C:/Program Files/Peer Agent/peer-native.exe")
+    );
+    assert_eq!(
+        win_candidates[1],
+        PathBuf::from("C:/Program Files/Peer Agent/resources/bin/peer-native.exe")
+    );
+    assert_eq!(
+        win_candidates[2],
+        PathBuf::from("C:/Program Files/Peer Agent/bin/peer-native.exe")
+    );
+
+    // Linux packaged layout checks same-dir, <exe_dir>/resources/bin, <exe_dir>/bin.
+    let linux_candidates =
+        lifecycle::candidate_binary_paths_for_exe(Path::new("/opt/peer-agent/peer-nsh"), "");
+    assert_eq!(
+        linux_candidates[0],
+        PathBuf::from("/opt/peer-agent/peer-native")
+    );
+    assert_eq!(
+        linux_candidates[1],
+        PathBuf::from("/opt/peer-agent/resources/bin/peer-native")
+    );
+    assert_eq!(
+        linux_candidates[2],
+        PathBuf::from("/opt/peer-agent/bin/peer-native")
+    );
+}
+
+#[tokio::test]
+async fn w0_all_six_reverse_host_categories_and_external_capabilities_builder() {
+    // 1. DesktopExternalCapabilities starts empty and rejects duplicates/invalid entries.
+    let mut caps = DesktopExternalCapabilities::new();
+    assert!(caps.is_empty());
+    let cap_manifest = ExternalCapabilityManifest {
+        alias: "canvas_snapshot".to_owned(),
+        capability_id: "local.nsh.canvas.snapshot".to_owned(),
+        manifest: json!({ "name": "canvas_snapshot", "parameters": { "type": "object" } }),
+    };
+    caps.register(cap_manifest.clone())
+        .expect("register valid capability");
+    assert_eq!(caps.len(), 1);
+    assert!(
+        caps.register(cap_manifest.clone()).is_err(),
+        "duplicate alias must be rejected"
+    );
+
+    // 2. Unregistered handler advertises ZERO external capabilities (honest subtraction).
+    let minimal = DefaultReverseHostHandler::new();
+    assert!(minimal.external_capabilities().is_empty());
+    assert_eq!(minimal.registered_host_methods(), vec!["host.ping"]);
+    assert_eq!(
+        minimal
+            .handle("host.lease", json!({}))
+            .await
+            .expect_err("unregistered host.lease")
+            .code,
+        crate::protocol::CODE_METHOD_NOT_FOUND
+    );
+
+    // 3. Register all 6 reverse host.* categories and verify dispatch + honest capability declaration.
+    let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notified_clone = Arc::clone(&notified);
+    let handler = DefaultReverseHostHandler::new()
+        .with_surface("nsh-desktop-v020")
+        .with_open_external(|_url| async { Ok(()) })
+        .with_notification_show(move |ev| {
+            let store = Arc::clone(&notified_clone);
+            async move {
+                store.lock().expect("lock").push(ev.id);
+                Ok(())
+            }
+        })
+        .with_browser_method("status", |_params| async {
+            Ok(json!({ "attached": false }))
+        })
+        .expect("browser status")
+        .with_browser_handler(|action, params| async move {
+            Ok(json!({ "action": action, "echo": params }))
+        })
+        .with_capability(cap_manifest.clone(), |req| async move {
+            Ok(HostCapabilityExecuteResult::success(json!({
+                "toolCallId": req.tool_call_id,
+                "alias": req.alias,
+            })))
+        })
+        .expect("register capability")
+        .with_lease_handler(|params| async move {
+            Ok(json!({ "leased": true, "workspaceId": params["workspaceId"] }))
+        })
+        .with_yield_handler(|params| async move {
+            Ok(json!({ "yielded": true, "workspaceId": params["workspaceId"] }))
+        });
+
+    assert_eq!(handler.external_capabilities(), vec![cap_manifest]);
+    let registered = handler.registered_host_methods();
+    for expected in [
+        "host.ping",
+        "host.openExternal",
+        "host.notification.show",
+        "host.browser.*",
+        "host.browser.status",
+        "host.capability.execute",
+        "host.lease",
+        "host.yield",
+    ] {
+        assert!(
+            registered.iter().any(|m| m == expected),
+            "missing registered method '{expected}' in {registered:?}"
+        );
+    }
+
+    // Exercise all 6 categories.
+    assert_eq!(
+        handler.handle("host.ping", json!({})).await.expect("ping")["surface"],
+        "nsh-desktop-v020"
+    );
+    assert_eq!(
+        handler
+            .handle(
+                "host.openExternal",
+                json!({ "url": "https://peer.example" })
+            )
+            .await
+            .expect("openExternal")["ok"],
+        true
+    );
+    assert_eq!(
+        handler
+            .handle(
+                "host.notification.show",
+                json!({ "id": "n-1", "title": "Ready", "body": "Done" })
+            )
+            .await
+            .expect("notification")["ok"],
+        true
+    );
+    assert_eq!(notified.lock().expect("lock").as_slice(), ["n-1"]);
+    assert_eq!(
+        handler
+            .handle("host.browser.status", json!({}))
+            .await
+            .expect("browser.status")["attached"],
+        false
+    );
+    assert_eq!(
+        handler
+            .handle("host.browser.navigate", json!({ "url": "about:blank" }))
+            .await
+            .expect("browser.navigate")["action"],
+        "navigate"
+    );
+    let cap_out = handler
+        .handle(
+            "host.capability.execute",
+            json!({
+                "toolCallId": "tc-1",
+                "capabilityId": "local.nsh.canvas.snapshot",
+                "alias": "canvas_snapshot",
+                "arguments": {}
+            }),
+        )
+        .await
+        .expect("capability.execute");
+    assert_eq!(cap_out["status"], "success");
+    assert_eq!(cap_out["output"]["toolCallId"], "tc-1");
+    assert_eq!(
+        handler
+            .handle("host.lease", json!({ "workspaceId": "ws-1" }))
+            .await
+            .expect("lease")["leased"],
+        true
+    );
+    assert_eq!(
+        handler
+            .handle("host.yield", json!({ "workspaceId": "ws-1" }))
+            .await
+            .expect("yield")["yielded"],
+        true
+    );
+
+    // HostLeaseEvent parser check.
+    let lease_ev = LocalCoreEvent::Notification {
+        method: "lease.changed".to_owned(),
+        params: json!({ "kind": "host.lease.released", "bot": "ws-42" }),
+    };
+    let parsed_lease = lease_ev.as_host_lease().expect("HostLeaseEvent");
+    assert_eq!(parsed_lease.kind, "host.lease.released");
+    assert_eq!(parsed_lease.workspace_id.as_deref(), Some("ws-42"));
+
+    // Verify with_reverse_host aligns LocalCoreClientConfig.external_capabilities automatically.
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = LocalCoreClientConfig::new(tmp.path()).with_reverse_host(handler);
+    assert_eq!(cfg.external_capabilities.len(), 1);
+    assert_eq!(cfg.external_capabilities[0].alias, "canvas_snapshot");
+}

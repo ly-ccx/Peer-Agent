@@ -29,7 +29,39 @@ pub(crate) fn report_memory_guard(data_home: &Path) {
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_CORE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Runs a Peer Core server entrypoint with an 8 MiB stack on Windows (matching
+/// macOS/Linux default main-thread stack size so deep agent turns never hit
+/// Windows' 1 MiB default main-thread stack limit in debug builds).
+fn run_on_core_stack<T, F>(f: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        let handle = std::thread::Builder::new()
+            .name("peer-core-main".to_owned())
+            .stack_size(WINDOWS_CORE_STACK_BYTES)
+            .spawn(f)
+            .map_err(|err| io::Error::other(format!("failed spawning Peer Core thread: {err}")))?;
+        handle
+            .join()
+            .map_err(|_| io::Error::other("Peer Core main thread panicked"))?
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}
+
 pub fn run() -> io::Result<CliExit> {
+    run_on_core_stack(run_stdio_inner)
+}
+
+fn run_stdio_inner() -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
     report_memory_guard(&data_home);
@@ -47,6 +79,10 @@ pub fn run() -> io::Result<CliExit> {
 }
 
 pub fn run_daemon(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<CliExit> {
+    run_on_core_stack(move || run_daemon_inner(socket_override, quiet))
+}
+
+fn run_daemon_inner(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
     report_memory_guard(&data_home);

@@ -143,7 +143,7 @@ pub(crate) fn image_mime_from_path(path: &Path) -> Option<&'static str> {
 
 pub(crate) fn clean_git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(cwd);
+    cmd.current_dir(git::git_cwd_path(cwd));
     for (k, _) in std::env::vars() {
         if k.to_ascii_uppercase().starts_with("GIT_") {
             cmd.env_remove(&k);

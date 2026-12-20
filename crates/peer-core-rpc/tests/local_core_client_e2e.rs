@@ -753,19 +753,21 @@ async fn t4_retire_daemon_version_handoff_and_unexpected_disconnect_auto_reconne
         .expect("external shutdownDaemon");
     assert_eq!(stop_reply["daemonShutdown"], true);
 
-    // Observe Reconnecting -> Connected with a brand-new daemon PID.
+    // Observe Reconnecting -> Connected with a brand-new daemon PID and incremented generation.
     let mut saw_reconnecting = false;
-    let reconnected_pid = tokio::time::timeout(Duration::from_secs(12), async {
+    let (reconnected_pid, reconnected_gen) = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             match state_rx.recv().await {
                 Ok(LocalCoreEvent::StateChanged(ConnectionState::Reconnecting { attempt })) => {
                     assert!(attempt >= 1);
                     saw_reconnecting = true;
                 }
-                Ok(LocalCoreEvent::StateChanged(ConnectionState::Connected { pid, .. }))
-                    if saw_reconnecting =>
-                {
-                    return pid;
+                Ok(LocalCoreEvent::StateChanged(ConnectionState::Connected {
+                    generation,
+                    pid,
+                    ..
+                })) if saw_reconnecting => {
+                    return (pid, generation);
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
@@ -778,6 +780,10 @@ async fn t4_retire_daemon_version_handoff_and_unexpected_disconnect_auto_reconne
     .expect("timed out waiting for Reconnecting -> Connected");
 
     assert!(saw_reconnecting, "must observe StateChanged(Reconnecting)");
+    assert!(
+        reconnected_gen >= 2,
+        "reconnected generation must increment, got {reconnected_gen}"
+    );
     assert_ne!(
         reconnected_pid, first_pid,
         "reconnected daemon must be a newly spawned process"
