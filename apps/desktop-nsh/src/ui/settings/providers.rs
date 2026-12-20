@@ -180,7 +180,7 @@ pub fn providers_settings_view(
         signal(usize::from(providers.first().is_some_and(|pr| {
             pr.budget_currency.eq_ignore_ascii_case("CNY")
         })));
-    let oauth_code_input = signal(String::new());
+
     let calibration_consent = signal(false);
 
     let embedded_capture = RuntimeBridge::global().is_embedded_capture();
@@ -951,7 +951,7 @@ pub fn providers_settings_view(
         // Conditional OAuth subscription panel — ONLY mounted when `prov.supports_oauth == true`!
         let oauth_section = if prov.supports_oauth {
             let start_oauth_cb = Rc::clone(&detail_cbs.on_start_oauth);
-            let submit_oauth_cb = Rc::clone(&detail_cbs.on_submit_oauth_code);
+
             let cancel_oauth_cb = Rc::clone(&detail_cbs.on_cancel_oauth);
             let oauth_pid = prov.id.clone();
             let oauth_flow = prov
@@ -984,7 +984,7 @@ pub fn providers_settings_view(
             });
 
             if let Some(sess) = matching_session {
-                let sid_submit = sess.session_id.clone();
+                let authorization_url=sess.authorization_url.clone();
                 let sid_cancel = sess.session_id.clone();
                 let sess_flow_human = oauth_flow_display_label(&sess.flow, zh);
                 let phase_badge = match sess.status {
@@ -1061,27 +1061,13 @@ pub fn providers_settings_view(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(view().flex_1().child(recessed_input(
-                                theme,
-                                move || oauth_code_input.get(),
-                                if zh {
-                                    "粘贴授权验证码或回调链接…"
-                                } else {
-                                    "Paste authorization code or callback URL…"
-                                },
-                                "oauth-code-input",
-                                move |v| oauth_code_input.set(v.to_owned()),
-                            )))
                             .child(primary_button(
-                                theme,
-                                if zh { "提交授权码" } else { "Submit code" },
-                                Some(PeerIconName::Check),
-                                move || {
-                                    submit_oauth_cb(
-                                        sid_submit.clone(),
-                                        oauth_code_input.get_untracked(),
-                                    );
-                                },
+                              theme, if zh{"在浏览器中登录"}else{"Continue in browser"},Some(PeerIconName::ExternalLink),
+                              move ||{
+                                if reqwest::Url::parse(&authorization_url).is_ok_and(|url|url.scheme()=="https" && url.host_str().is_some()){
+                                  std::mem::drop(nsh_core::element::open_url(authorization_url.clone()));
+                                }
+                              }
                             ))
                             .child(secondary_button(
                                 theme,

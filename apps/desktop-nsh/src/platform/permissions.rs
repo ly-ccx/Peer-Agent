@@ -270,8 +270,14 @@ pub fn probe_os_permissions(
         (PermissionState::Unknown, None, detail)
     };
 
-    // Screen Recording is intentionally reported passively (`Unknown` until Computer Use
-    // explicitly opts in) so startup NEVER calls `CGRequestScreenCaptureAccess()`.
+    // Public preflight only. Never request access during a status refresh.
+    #[cfg(target_os = "macos")]
+    let screen_recording_state = if objc2_core_graphics::CGPreflightScreenCaptureAccess() {
+        PermissionState::Granted
+    } else {
+        PermissionState::Blocked
+    };
+    #[cfg(not(target_os = "macos"))]
     let screen_recording_state = PermissionState::Unknown;
 
     let items = vec![

@@ -98,6 +98,7 @@ pub struct SettingsCenterCallbacks {
     pub on_create_pairing: Rc<dyn Fn()>,
     pub on_revoke_remote_device: Rc<dyn Fn(String)>,
     pub on_set_update_channel: Rc<dyn Fn(UpdateChannelPreference)>,
+    pub on_auto_check: Rc<dyn Fn(bool)>,
     pub on_check_updates: Rc<dyn Fn()>,
     pub on_download_update: Rc<dyn Fn(bool)>,
     pub on_install_and_restart: Rc<dyn Fn()>,
@@ -313,6 +314,11 @@ pub fn settings_center_view(
                     .px(px(SETTINGS_CONTENT_PAD_X))
                     .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
                     .child(dynamic(move || {
+                        view().when_some(snapshot.with(|s| s.command_error.clone()), |v, msg| {
+                            v.child(text(msg).text_color(theme.get().palette().graphite_base))
+                        })
+                    }))
+                    .child(dynamic(move || {
                         let sec = active_section.get();
                         let snap = snapshot.get();
                         let locale = Locale::from_code(&snap.locale);
@@ -465,6 +471,7 @@ pub fn settings_center_view(
                                 snap.server_version,
                                 UpdatesCallbacks {
                                     on_set_channel: Rc::clone(&cbs_content.on_set_update_channel),
+                                    on_auto_check: Rc::clone(&cbs_content.on_auto_check),
                                     on_check_updates: Rc::clone(&cbs_content.on_check_updates),
                                     on_download_update: Rc::clone(&cbs_content.on_download_update),
                                     on_install_and_restart: Rc::clone(

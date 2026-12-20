@@ -221,6 +221,13 @@ impl EmergencyStopHotkeyController {
         Ok(true)
     }
 
+    pub(crate) fn confirm_registration(&self, accelerator: String) {
+        self.active.store(true, Ordering::SeqCst);
+        if let Ok(mut s) = self.state.lock() {
+            s.registered_keystroke = Some(accelerator);
+            s.registration_count += 1;
+        }
+    }
     /// Unregisters the currently active global hotkey (safe to call repeatedly).
     pub fn unregister(&self, use_nsh_runtime: bool) {
         let prev = self

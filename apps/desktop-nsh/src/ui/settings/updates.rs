@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 use nsh_core::{
     element::View,
-    file_dialog::SaveDialog,
     geometry::{px, relative},
     prelude::*,
 };
@@ -38,6 +37,7 @@ use crate::{
 #[derive(Clone)]
 pub struct UpdatesCallbacks {
     pub on_set_channel: Rc<dyn Fn(UpdateChannelPreference)>,
+    pub on_auto_check: Rc<dyn Fn(bool)>,
     pub on_check_updates: Rc<dyn Fn()>,
     pub on_download_update: Rc<dyn Fn(bool)>,
     pub on_install_and_restart: Rc<dyn Fn()>,
@@ -87,7 +87,7 @@ pub fn updates_settings_view(
     let fda_cb = Rc::clone(&callbacks.on_fda_action);
     let export_cb = Rc::clone(&callbacks.on_export_diagnostics);
     let exported_preview = updates.last_exported_diagnostics.clone();
-    let exported_for_save = updates.last_exported_diagnostics.clone();
+    let export_path = updates.export_path;
 
     let phase_tone = updater_phase_tone(updater.phase);
     let stage_text = updater.stage_label(zh);
@@ -168,6 +168,18 @@ pub fn updates_settings_view(
 
     // Primary updater action button reflecting authoritative UpdaterPhase
     let mut updater_actions = view().flex_row().items_center().flex_wrap().gap(px(8.0));
+    let auto = updater.auto_check_enabled;
+    updater_actions = updater_actions.child(secondary_button(
+        theme,
+        match (auto, zh) {
+            (true, true) => "关闭自动检查",
+            (false, true) => "开启自动检查",
+            (true, false) => "Disable automatic checks",
+            (false, false) => "Enable automatic checks",
+        },
+        None,
+        move || (callbacks.on_auto_check)(!auto),
+    ));
     match updater.phase {
         UpdaterPhase::ReadyToRestart => {
             updater_actions = updater_actions.child(primary_button(
@@ -520,24 +532,7 @@ pub fn updates_settings_view(
                             export_cb();
                         },
                     ))
-                    .when_some(exported_for_save, |row, json_text| {
-                        row.child(secondary_button(
-                            theme,
-                            if zh { "另存为 JSON 文件" } else { "Save JSON file" },
-                            Some(PeerIconName::FileText),
-                            move || {
-                                let payload = json_text.clone();
-                                let _task = spawn(async move {
-                                    let dialog = SaveDialog::new().file_name(
-                                        "peer-agent-diagnostics-redacted.json",
-                                    );
-                                    if let Ok(Some(path)) = pick_save_path(dialog).await {
-                                        let _ = std::fs::write(path, payload);
-                                    }
-                                });
-                            },
-                        ))
-                    }),
+                    .when_some(export_path,|row,path|row.child(text(path).text_size(px(FONT_SIZE_MICRO)).text_color(p.graphite_base))),
             ))
             .when_some(exported_preview, |card, json_str| {
                 card.child(

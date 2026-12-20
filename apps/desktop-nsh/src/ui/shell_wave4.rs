@@ -15,10 +15,7 @@ use crate::{
         FullSettingsState, LlmProviderRecord, McpServerRecord, RuntimeBinding, SettingsSection,
         UpdateChannelPreference, WorkspaceAccessLevel,
     },
-    state::{
-        AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot, ShellViewMode,
-        apply_local_wave4_mutation,
-    },
+    state::{AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot, ShellViewMode},
     ui::{
         airspace::OverlayAirspaceCoordinator,
         automations::{AutomationCallbacks, automation_center_overlay},
@@ -36,8 +33,11 @@ use crate::{
     },
 };
 
-fn dispatch_wave4(snapshot: Signal<RuntimeSnapshot>, bridge: &Arc<RuntimeBridge>, cmd: AppCommand) {
-    snapshot.update(|s| apply_local_wave4_mutation(s, &cmd));
+fn dispatch_wave4(
+    _snapshot: Signal<RuntimeSnapshot>,
+    bridge: &Arc<RuntimeBridge>,
+    cmd: AppCommand,
+) {
     bridge.send_worker_command(cmd);
 }
 
@@ -78,6 +78,7 @@ pub fn build_settings_center_callbacks(
     let b_pair = bridge.clone();
     let b_revoke_dev = bridge.clone();
     let b_upd_ch = bridge.clone();
+    let auto = bridge.clone();
     let b_upd_chk = bridge.clone();
     let b_upd_dl = bridge.clone();
     let b_upd_inst = bridge.clone();
@@ -278,6 +279,9 @@ pub fn build_settings_center_callbacks(
         on_set_update_channel: Rc::new(move |channel: UpdateChannelPreference| {
             dispatch_wave4(snapshot, &b_upd_ch, AppCommand::SetUpdateChannel(channel));
         }),
+        on_auto_check: Rc::new(move |enabled| {
+            auto.send_worker_command(AppCommand::SetUpdateAutoCheck(enabled))
+        }),
         on_check_updates: Rc::new(move || {
             dispatch_wave4(snapshot, &b_upd_chk, AppCommand::CheckForUpdates);
         }),
@@ -303,7 +307,7 @@ pub fn build_settings_center_callbacks(
                 }
             }
             FdaGuideAction::RecheckPermissions => {
-                dispatch_wave4(snapshot, &b_fda, AppCommand::RefreshOsPermissions);
+                super::refresh_permissions(b_fda.clone());
             }
             FdaGuideAction::TogglePopup => {
                 b_fda.send_ui_command(AppCommand::SetFdaGuideOpen(true));

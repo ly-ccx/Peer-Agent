@@ -583,6 +583,7 @@ pub struct SecurityCenterState {
     pub computer_use_enabled: bool,
     pub computer_use_revision: u64,
     pub computer_use_policy_raw: Option<Value>,
+    pub active_hotkey: Option<String>,
     pub emergency_stop_hotkey: String,
     pub emergency_stop_triggered: bool,
     pub sandbox_platform: String,
@@ -619,6 +620,7 @@ impl Default for SecurityCenterState {
             computer_use_enabled: false,
             computer_use_revision: 0,
             computer_use_policy_raw: None,
+            active_hotkey: None,
             emergency_stop_hotkey: "CmdOrCtrl+Shift+.".to_owned(),
             emergency_stop_triggered: false,
             sandbox_platform: platform,
@@ -676,6 +678,7 @@ pub struct UpdateCenterState {
     pub latest_version: Option<String>,
     pub release_notes: String,
     pub last_checked_label: Option<String>,
+    pub export_path: Option<String>,
     pub last_exported_diagnostics: Option<String>,
 }
 
@@ -684,11 +687,11 @@ impl Default for UpdateCenterState {
         Self {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
             channel: UpdateChannelPreference::Auto,
-            phase: "up_to_date".to_owned(),
+            phase: "idle".to_owned(),
             latest_version: None,
             release_notes: "v0.2.0-rc.1 纯 Rust 原生桌面预览：11 分区全幅设置中心、实时猫猫工坊、四层统一用量与零信任移动端配对。".to_owned(),
             last_checked_label: None,
-            last_exported_diagnostics: None,
+            export_path:None,last_exported_diagnostics: None,
         }
     }
 }

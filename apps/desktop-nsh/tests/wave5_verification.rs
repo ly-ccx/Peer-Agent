@@ -1775,6 +1775,11 @@ async fn real_peer_native_graceful_shutdown_before_install_and_control_estop() {
         .install_and_restart(
             || async move {
                 shutdown_peer_daemon_gracefully(&client, Duration::from_secs(10)).await?;
+                assert!(
+                    peer_core_rpc::daemon::read_daemon_descriptor(isolated.path())
+                        .unwrap()
+                        .is_none()
+                );
                 flag.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
@@ -2008,5 +2013,94 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
                 "Updates & FDA UI MUST NOT expose internal term {forbidden:?} on {os:?}"
             );
         }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn updater_bridge_beta_signed_download_and_tamper() {
+    use peer_desktop_nsh::state::{AppCommand, RuntimeBridge};
+    let tmp = TempDir::new().unwrap();
+    let source = build_synthetic_app_dir(tmp.path(), "installed", b"PEER_BRIDGE", b"0.3.0-beta.2");
+    let mut tar = vec![];
+    let digest = nsh_updater::delta::tree(&source, &mut tar).unwrap();
+    let (manifest, sig) = signed_manifest_routes(
+        "beta",
+        "0.3.0-beta.2",
+        &nsh_updater::platform(),
+        "/asset.tar",
+        &digest,
+        tar.len() as u64,
+        None,
+        TEST_ED25519_SECRET_B64,
+    );
+    let mut routes = HashMap::new();
+    routes.insert("/asset.tar".into(), RouteBody::Bytes(tar.clone()));
+    for prefix in ["ok", "bad"] {
+        let mut signed = sig.clone();
+        if prefix == "bad" {
+            signed[0] ^= 1;
+        }
+        routes.insert(
+            format!("/{prefix}/beta.json"),
+            RouteBody::Bytes(manifest.clone()),
+        );
+        routes.insert(format!("/{prefix}/beta.json.sig"), RouteBody::Bytes(signed));
+    }
+    let server = LoopbackServer::start(routes).await;
+    for prefix in ["bad", "ok"] {
+        let mut cfg = UpdaterConfig::new("0.2.0-rc.1", TEST_ED25519_PUBLIC_B64);
+        cfg.channel_preference = peer_desktop_nsh::updater::UpdateChannelPreference::Beta;
+        cfg.auto_check_enabled = false;
+        cfg.beta_manifest_url = format!("{}/{prefix}/beta.json", server.base_url);
+        cfg.download_dir = tmp.path().join(prefix);
+        let bridge = RuntimeBridge::updater_test_bridge(cfg);
+        bridge.send_worker_command(AppCommand::CheckForUpdates);
+        let wait = |phase| {
+            let b = bridge.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    loop {
+                        let s = b.snapshot();
+                        if s.updater_state.phase == phase
+                            || s.updater_state.phase == UpdaterPhase::Error
+                        {
+                            return s;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let snap = wait(UpdaterPhase::Available).await;
+        assert_eq!(server.hit_count("/asset.tar"), 0);
+        assert_eq!(server.hit_count(&format!("/{prefix}/beta.json.sig")), 1);
+        if prefix == "bad" {
+            assert_eq!(snap.updater_state.phase, UpdaterPhase::Error);
+            assert!(!snap.updater_state.signature_verified);
+            continue;
+        }
+        assert!(
+            snap.updater_state.signature_verified,
+            "{:?}",
+            snap.updater_state
+        );
+        bridge.send_worker_command(AppCommand::StartUpdateDownload { force_full: false });
+        let final_state = wait(UpdaterPhase::ReadyToRestart).await;
+        assert_eq!(
+            final_state.updater_state.phase,
+            UpdaterPhase::ReadyToRestart
+        );
+        assert_eq!(
+            final_state.update_center.phase,
+            UpdaterPhase::ReadyToRestart.as_str()
+        );
+        assert_eq!(final_state.updater_state.downloaded_bytes, tar.len() as u64);
+        assert_eq!(
+            fs::read(final_state.updater_state.staged_archive_path.unwrap()).unwrap(),
+            tar
+        );
     }
 }
