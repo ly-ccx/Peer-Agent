@@ -1521,10 +1521,10 @@ impl PeerRpcClient {
         self.inner.request("computerUse.policy.update", patch).await
     }
 
-    /// Triggers Computer Use immediate emergency stop (`computerUse.emergencyStop`).
+    /// Triggers Computer Use immediate emergency stop (`computerUse.emergencyStop`)
+    /// over the high-priority control lane so it is never queued behind active turns.
     pub async fn computer_use_emergency_stop(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("computerUse.emergencyStop", json!({ "version": 1 }))
+        self.call_control("computerUse.emergencyStop", json!({ "version": 1 }))
             .await
     }
 

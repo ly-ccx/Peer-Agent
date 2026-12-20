@@ -24,6 +24,7 @@ use crate::{
         automations::{AutomationCallbacks, automation_center_overlay},
         bot_settings::{BotDrawerCallbacks, BotDrawerTab, bot_settings_drawer_overlay},
         capabilities::{CapabilityCallbacks, capability_workbench_overlay},
+        fda_guide::FdaGuideAction,
         i18n::Locale,
         modals::{
             OnboardingCallbacks, SearchJumpAction, UsageModalCallbacks,
@@ -74,6 +75,9 @@ pub fn build_settings_center_callbacks(
     let b_revoke_dev = bridge.clone();
     let b_upd_ch = bridge.clone();
     let b_upd_chk = bridge.clone();
+    let b_upd_dl = bridge.clone();
+    let b_upd_inst = bridge.clone();
+    let b_fda = bridge.clone();
     let b_diag = bridge.clone();
     let b_theme = bridge;
 
@@ -229,6 +233,37 @@ pub fn build_settings_center_callbacks(
         }),
         on_check_updates: Rc::new(move || {
             dispatch_wave4(snapshot, &b_upd_chk, AppCommand::CheckForUpdates);
+        }),
+        on_download_update: Rc::new(move |force_full: bool| {
+            dispatch_wave4(
+                snapshot,
+                &b_upd_dl,
+                AppCommand::StartUpdateDownload { force_full },
+            );
+        }),
+        on_install_and_restart: Rc::new(move || {
+            b_upd_inst.send_worker_command(AppCommand::InstallUpdateAndRestart);
+        }),
+        on_fda_action: Rc::new(move |action: FdaGuideAction| match action {
+            FdaGuideAction::OpenSystemSettings => {
+                let _ = crate::platform::permissions::open_fda_system_settings();
+            }
+            FdaGuideAction::RevealAppInFinder => {
+                let path =
+                    snapshot.with_untracked(|s| s.os_permissions.drag_target.app_path.clone());
+                if !path.trim().is_empty() {
+                    let _ = crate::platform::editors::reveal_in_file_manager(&path);
+                }
+            }
+            FdaGuideAction::RecheckPermissions => {
+                dispatch_wave4(snapshot, &b_fda, AppCommand::RefreshOsPermissions);
+            }
+            FdaGuideAction::TogglePopup => {
+                b_fda.send_ui_command(AppCommand::SetFdaGuideOpen(true));
+            }
+            FdaGuideAction::Dismiss => {
+                b_fda.send_ui_command(AppCommand::SetFdaGuideOpen(false));
+            }
         }),
         on_export_diagnostics: Rc::new(move || {
             dispatch_wave4(snapshot, &b_diag, AppCommand::ExportRedactedDiagnostics);

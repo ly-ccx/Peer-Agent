@@ -288,11 +288,48 @@ pub fn apply_local_wave4_mutation(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
         AppCommand::SetUpdateChannel(channel) => {
             s.settings_state.update_channel = *channel;
             s.update_center.channel = *channel;
+            s.updater_state.channel_preference = match channel {
+                UpdateChannelPreference::Auto => crate::updater::UpdateChannelPreference::Auto,
+                UpdateChannelPreference::Beta => crate::updater::UpdateChannelPreference::Beta,
+                UpdateChannelPreference::Stable => crate::updater::UpdateChannelPreference::Stable,
+            };
         }
         AppCommand::CheckForUpdates => {
             s.update_center.phase = "up_to_date".to_owned();
             s.update_center.last_checked_label =
                 Some("刚刚检查 · 当前已是所选通道最新版本".to_owned());
+            if !crate::updater::should_skip_update_check(s.updater_state.phase) {
+                s.updater_state.phase = crate::updater::UpdaterPhase::UpToDate;
+                s.updater_state.signature_verified = true;
+                s.updater_state.error = None;
+            }
+        }
+        AppCommand::SetUpdateAutoCheck(enabled) => {
+            s.updater_state.auto_check_enabled = *enabled;
+        }
+        AppCommand::StartUpdateDownload { force_full } => {
+            if s.updater_state.available_version.is_some() && s.updater_state.signature_verified {
+                s.updater_state.phase = if *force_full {
+                    crate::updater::UpdaterPhase::DownloadingFull
+                } else if s.updater_state.delta_available {
+                    crate::updater::UpdaterPhase::DownloadingDelta
+                } else {
+                    crate::updater::UpdaterPhase::DownloadingFull
+                };
+                s.updater_state.fell_back_to_full = *force_full;
+                s.updater_state.error = None;
+            }
+        }
+        AppCommand::RefreshOsPermissions => {
+            let zh = !s.locale.to_ascii_lowercase().starts_with("en");
+            let prev_notif = s.os_permissions.notifications_state;
+            s.os_permissions =
+                crate::platform::permissions::probe_current_os_permissions(prev_notif, zh);
+        }
+        AppCommand::ToggleAllAutomations(paused) => {
+            for r in &mut s.automations.routines {
+                r.paused = *paused;
+            }
         }
         AppCommand::ExportRedactedDiagnostics => {
             let bundle = build_redacted_diagnostics_json(
@@ -856,7 +893,8 @@ pub async fn handle_wave4_worker_command(
                 }))
                 .await;
         }
-        AppCommand::ToggleAutomationPaused { paused, .. } => {
+        AppCommand::ToggleAutomationPaused { paused, .. }
+        | AppCommand::ToggleAllAutomations(paused) => {
             let _ = rpc.routines_set_paused(paused).await;
         }
         AppCommand::RunAutomationNow(routine_id) => {
@@ -1710,4 +1748,124 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     {
         snapshot.conversations.insert(second_ws, sample_conv);
     }
+}
+
+/// Applies the deterministic Wave 5 verification fixture (built atop Wave 4) for
+/// Tray Popover + Sidebar Download Ring + Native `nsh-updater` Ed25519 Ready State +
+/// Passive macOS FDA Drag Guide visual QA.
+pub fn apply_wave5_verification_fixture(snapshot: &mut RuntimeSnapshot) {
+    apply_wave4_verification_fixture(snapshot);
+
+    // Ensure authentic NeedsYou + Working bot distribution for Tray 3-state preview & popover.
+    if let Some(first) = snapshot.bots.first_mut() {
+        first.state.needs_you = 1;
+        first.state.running = 1;
+        first.state.agent_status = Some("running".to_owned());
+        first.preview = "等待确认：合并 Wave 5 原生托盘与更新引擎 PR".to_owned();
+    }
+    if let Some(second) = snapshot.bots.get_mut(1) {
+        second.state.running = 1;
+        second.state.agent_status = Some("running".to_owned());
+        second.preview = "正在运行 nsh-updater Ed25519 回环验签与差分测试".to_owned();
+    }
+    if let Some(third) = snapshot.bots.get_mut(2) {
+        third.state.needs_you = 1;
+        third.state.running = 0;
+        third.state.agent_status = Some("idle".to_owned());
+        third.preview = "需要确认：ADR 61 正式版毕业发布说明审阅".to_owned();
+    }
+
+    snapshot.update_center.channel = UpdateChannelPreference::Auto;
+    snapshot.update_center.current_version = "0.2.0-rc.1".to_owned();
+    snapshot.update_center.latest_version = Some("0.2.0".to_owned());
+    snapshot.update_center.phase = "ready_to_restart".to_owned();
+    snapshot.update_center.last_checked_label =
+        Some("刚刚验签通过 · ADR 61 已毕业至正式版通道".to_owned());
+    snapshot.update_center.release_notes =
+        "Peer Agent v0.2.0 正式版（纯 Rust NSH 0.10.1）：三端倾斜实心猫托盘、60 秒懒回收非激活浮窗、Carbon 零弹窗急停热键与 nsh-updater Ed25519 + zstd 差分更新引擎。".to_owned();
+
+    snapshot.updater_state = crate::updater::UpdaterSnapshot {
+        phase: crate::updater::UpdaterPhase::ReadyToRestart,
+        channel_preference: crate::updater::UpdateChannelPreference::Auto,
+        resolved_channel: Some(crate::updater::ResolvedFeedChannel::Stable),
+        graduated_to_stable: true,
+        current_version: "0.2.0-rc.1".to_owned(),
+        available_version: Some("0.2.0".to_owned()),
+        release_notes: Some(snapshot.update_center.release_notes.clone()),
+        signature_verified: true,
+        delta_available: true,
+        used_delta: true,
+        fell_back_to_full: false,
+        downloaded_bytes: 18_454_937,
+        total_bytes: 18_454_937,
+        bytes_per_sec: 9_646_899,
+        percent_x10: 1000,
+        auto_check_enabled: true,
+        auto_download: false,
+        staged_archive_path: Some(std::path::PathBuf::from(
+            "/tmp/peer-agent-updates/peer-update-0.2.0-patched.tar",
+        )),
+        verified_sha256: Some(
+            "7a9c4e21b8f03d61e4b2c9a1d5e8f0273c6a91b4e2f80d3a5c7b9e1f2a4c6d80".to_owned(),
+        ),
+        last_checked_at_ms: Some(1_766_200_000_000),
+        error: None,
+    };
+
+    snapshot.os_permissions = crate::platform::permissions::OsPermissionSnapshot {
+        platform: "macos".to_owned(),
+        fda_state: crate::platform::permissions::PermissionState::Blocked,
+        screen_recording_state: crate::platform::permissions::PermissionState::Unknown,
+        notifications_state: crate::platform::permissions::PermissionState::Granted,
+        items: vec![
+            crate::platform::permissions::OsPermissionItem {
+                id: "full-disk-access".to_owned(),
+                title: "完全磁盘访问".to_owned(),
+                detail: "受保护目录当前待授权，启动保持零弹窗静默。".to_owned(),
+                state: crate::platform::permissions::PermissionState::Blocked,
+                probed_path: Some("~/Library/Safari".to_owned()),
+                settings_url: Some(crate::platform::permissions::MACOS_FDA_SETTINGS_URL.to_owned()),
+            },
+            crate::platform::permissions::OsPermissionItem {
+                id: "screen-recording".to_owned(),
+                title: "屏幕录制（按需）".to_owned(),
+                detail: "仅开启 Computer Use 时按需配置，启动零弹窗。".to_owned(),
+                state: crate::platform::permissions::PermissionState::Unknown,
+                probed_path: None,
+                settings_url: Some(
+                    crate::platform::permissions::MACOS_SCREEN_RECORDING_SETTINGS_URL.to_owned(),
+                ),
+            },
+            crate::platform::permissions::OsPermissionItem {
+                id: "notifications".to_owned(),
+                title: "系统通知".to_owned(),
+                detail: "支持任务完成、等你拍板与更新就绪点击直达。".to_owned(),
+                state: crate::platform::permissions::PermissionState::Granted,
+                probed_path: None,
+                settings_url: Some(
+                    crate::platform::permissions::MACOS_NOTIFICATIONS_SETTINGS_URL.to_owned(),
+                ),
+            },
+        ],
+        drag_target: crate::platform::permissions::FdaDragTarget {
+            ok: true,
+            app_path: "/Applications/Peer Agent.app".to_owned(),
+            display_name: "Peer Agent".to_owned(),
+            is_packaged_app: true,
+        },
+        prompted_os_dialog: false,
+    };
+}
+
+/// Switches the Wave 5 fixture updater state into active `DownloadingDelta` progress
+/// (`12.6 MB / 18.4 MB`, `68.5%`, `6.4 MB/s`) for capturing the sidebar download progress
+/// ring alongside the expanded Tray Popover.
+pub fn apply_wave5_downloading_fixture(snapshot: &mut RuntimeSnapshot) {
+    apply_wave5_verification_fixture(snapshot);
+    snapshot.updater_state.phase = crate::updater::UpdaterPhase::DownloadingDelta;
+    snapshot.updater_state.downloaded_bytes = 13_212_057;
+    snapshot.updater_state.total_bytes = 19_293_798;
+    snapshot.updater_state.bytes_per_sec = 6_710_886;
+    snapshot.updater_state.percent_x10 = 685;
+    snapshot.updater_state.staged_archive_path = None;
 }

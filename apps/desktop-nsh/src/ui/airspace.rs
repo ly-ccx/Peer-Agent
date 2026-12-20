@@ -36,6 +36,9 @@ pub const OVERLAY_AUTOMATIONS_CENTER: &str = "automations_center";
 pub const OVERLAY_CAPABILITIES_WORKBENCH: &str = "capabilities_workbench";
 pub const OVERLAY_BILLING_CALIBRATION: &str = "billing_calibration";
 pub const OVERLAY_OVERFLOW_MENU: &str = "overflow_menu";
+// Wave 5 OS tray popover & FDA drag guide overlays
+pub const OVERLAY_TRAY_POPOVER: &str = "tray_popover";
+pub const OVERLAY_FDA_GUIDE: &str = "fda_guide";
 
 /// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
 #[derive(Clone, Copy)]

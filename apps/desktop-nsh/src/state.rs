@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    platform::permissions::OsPermissionSnapshot,
     rpc::{
         AnswerDecisionRequest, ApprovalDecisionState, ArchiveGroupChatRequest, AttachmentKind,
         AutomationCenterState, AutomationRoutineItem, BootstrapSnapshot, BotActivityNotification,
@@ -45,10 +46,12 @@ use crate::{
             read_file_with_external_gate,
         },
     },
+    updater::UpdaterSnapshot,
 };
 
 pub use crate::state_wave4::{
-    apply_local_wave4_mutation, apply_wave4_verification_fixture, derive_pairing_fingerprint,
+    apply_local_wave4_mutation, apply_wave4_verification_fixture, apply_wave5_downloading_fixture,
+    apply_wave5_verification_fixture, derive_pairing_fingerprint,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use peer_core_rpc::{ConnectionState, LocalCoreEvent};
@@ -92,13 +95,15 @@ pub enum RightPanelRoute {
     Workbench(WorkbenchTabId),
 }
 
-/// Deterministic popover mode used by Wave 2 visual QA capture.
+/// Deterministic popover mode used by visual QA capture suites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CapturePopoverMode {
     #[default]
     None,
     MentionPicker,
     RuntimeCapsule,
+    TrayPopover,
+    FdaGuide,
 }
 
 /// Complete client-side conversation state for one Bot workspace.
@@ -169,6 +174,9 @@ pub struct RuntimeSnapshot {
     pub security_state: SecurityCenterState,
     pub remote_access: RemoteAccessState,
     pub update_center: UpdateCenterState,
+    // ── Wave 5 native updater & OS integration states ──
+    pub updater_state: UpdaterSnapshot,
+    pub os_permissions: OsPermissionSnapshot,
     pub bot_memories: HashMap<String, BotMemoryState>,
     pub automations: AutomationCenterState,
     pub capabilities: CapabilityWorkbenchState,
@@ -214,6 +222,8 @@ impl Default for RuntimeSnapshot {
             security_state: SecurityCenterState::default(),
             remote_access: RemoteAccessState::default(),
             update_center: UpdateCenterState::default(),
+            updater_state: UpdaterSnapshot::default(),
+            os_permissions: OsPermissionSnapshot::default(),
             bot_memories: HashMap::new(),
             automations: AutomationCenterState::default(),
             capabilities: CapabilityWorkbenchState::default(),
@@ -545,6 +555,19 @@ pub enum AppCommand {
     },
     RefreshMcpServer(String),
     RegisterMcpServer(McpServerRecord),
+    // ── Wave 5: Tray, OS Integration, Deep Links, Notifications & Native Updater ──
+    SetUpdateAutoCheck(bool),
+    StartUpdateDownload {
+        force_full: bool,
+    },
+    InstallUpdateAndRestart,
+    RefreshOsPermissions,
+    SetFdaGuideOpen(bool),
+    SetTrayPopoverOpen(bool),
+    HandleDeepLink(String),
+    HandleNotificationClick(String),
+    ToggleAllAutomations(bool),
+    QuitApplication,
     Shutdown {
         shutdown_if_last: bool,
     },

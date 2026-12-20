@@ -28,7 +28,10 @@ use nsh_core::{
 };
 
 use crate::{
-    platform::editors::{launch_in_editor, reveal_in_file_manager},
+    platform::{
+        deeplink::{DeepLinkRoute, parse_peer_deep_link},
+        editors::{launch_in_editor, reveal_in_file_manager},
+    },
     rpc::{
         BotListItem, CapabilityWorkbenchTab, ComposerAttachmentPayload, ExpandedCanvasArtifact,
         GroupChatView, GroupMentionSpan, InputPredictionRequest, ProjectionSnapshot,
@@ -42,9 +45,10 @@ use crate::{
     ui::{
         airspace::{
             OVERLAY_AUTOMATIONS_CENTER, OVERLAY_BOT_DRAWER, OVERLAY_CAPABILITIES_WORKBENCH,
-            OVERLAY_CONTEXT_MENU, OVERLAY_GROUP_EDITOR, OVERLAY_ONBOARDING_MODAL,
-            OVERLAY_ROSTER_PEEK, OVERLAY_RUNTIME_CAPSULE, OVERLAY_SEARCH_MODAL,
-            OVERLAY_SETTINGS_CENTER, OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
+            OVERLAY_CONTEXT_MENU, OVERLAY_FDA_GUIDE, OVERLAY_GROUP_EDITOR,
+            OVERLAY_ONBOARDING_MODAL, OVERLAY_ROSTER_PEEK, OVERLAY_RUNTIME_CAPSULE,
+            OVERLAY_SEARCH_MODAL, OVERLAY_SETTINGS_CENTER, OVERLAY_TRAY_POPOVER,
+            OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
         },
         bot_settings::BotDrawerTab,
         canvas,
@@ -85,6 +89,7 @@ use crate::{
             CARD_HEADER_HEIGHT, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme,
             RADIUS_CHIP, RADIUS_ROW, SHELL_GAP, SHELL_PADDING, StatusTone, WORK_PANEL_WIDTH,
         },
+        tray::{TrayAction, project_tray_snapshot, resolve_tray_icon_mode, tray_popover_card},
         work_panel::work_panel_card,
         workbench::{
             ActiveSelectionDraft, DiffDisplayMode, DocumentViewMode, OpenTargetSelection,
@@ -105,6 +110,7 @@ fn next_op_id(prefix: &str) -> String {
 pub struct ShellProps {
     pub initial_theme: FrostTheme,
     pub shared_theme: Option<Signal<FrostTheme>>,
+    pub shared_recording_shortcut: Option<Signal<bool>>,
     pub initial_snapshot: Option<RuntimeSnapshot>,
     pub initial_view_mode: ShellViewMode,
     pub initial_work_panel_open: bool,
@@ -117,6 +123,7 @@ pub struct ShellProps {
     pub initial_onboarding_open: bool,
     pub initial_automations_open: bool,
     pub initial_capabilities_open: bool,
+    pub initial_fda_guide_open: bool,
     pub webview_available_override: Option<bool>,
     pub subscribe_bridge: bool,
 }
@@ -126,6 +133,7 @@ impl Default for ShellProps {
         Self {
             initial_theme: FrostTheme::Paper,
             shared_theme: None,
+            shared_recording_shortcut: None,
             initial_snapshot: None,
             initial_view_mode: ShellViewMode::Main,
             initial_work_panel_open: true,
@@ -138,6 +146,7 @@ impl Default for ShellProps {
             initial_onboarding_open: false,
             initial_automations_open: false,
             initial_capabilities_open: false,
+            initial_fda_guide_open: false,
             webview_available_override: None,
             subscribe_bridge: true,
         }
@@ -217,7 +226,10 @@ pub fn peer_shell(props: ShellProps) -> View {
     let search_open = signal(props.initial_search_modal_open);
     let settings_section = signal(props.initial_settings_section);
     let settings_locate_git = signal(false);
-    let recording_shortcut = signal(false);
+    let recording_shortcut = props
+        .shared_recording_shortcut
+        .unwrap_or_else(|| signal(false));
+    let fda_guide_open = signal(props.initial_fda_guide_open);
     let bot_drawer_open = signal(props.initial_bot_drawer_open);
     let bot_drawer_tab = signal(BotDrawerTab::Overview);
     let usage_modal_open = signal(props.initial_usage_modal_open);
@@ -291,6 +303,15 @@ pub fn peer_shell(props: ShellProps) -> View {
     });
     effect(move || {
         airspace.set_open(OVERLAY_CAPABILITIES_WORKBENCH, capabilities_open.get());
+    });
+    effect(move || {
+        airspace.set_open(
+            OVERLAY_TRAY_POPOVER,
+            capture_popover_mode.get() == CapturePopoverMode::TrayPopover,
+        );
+    });
+    effect(move || {
+        airspace.set_open(OVERLAY_FDA_GUIDE, fda_guide_open.get());
     });
 
     // Trigger immediate LocalCoreClient wake probe when the OS wakes from sleep.
@@ -431,6 +452,85 @@ pub fn peer_shell(props: ShellProps) -> View {
                         }
                         AppCommand::SetCapabilitiesOpen(open) => {
                             let _ = capabilities_open.try_set(open);
+                        }
+                        AppCommand::SetFdaGuideOpen(open) => {
+                            let _ = fda_guide_open.try_set(open);
+                        }
+                        AppCommand::HandleDeepLink(raw_uri) => {
+                            if let Ok(route) = parse_peer_deep_link(&raw_uri) {
+                                match route {
+                                    DeepLinkRoute::Bot { workspace_id } => {
+                                        let _ = view_mode.try_set(ShellViewMode::Main);
+                                        let _ = selection.try_set(Some(RosterSelection::Bot(
+                                            workspace_id.clone(),
+                                        )));
+                                        sub_bridge.send_worker_command(
+                                            AppCommand::RequestProjection(workspace_id.clone()),
+                                        );
+                                        sub_bridge.send_worker_command(
+                                            AppCommand::RequestConversation {
+                                                workspace_id,
+                                                before: None,
+                                            },
+                                        );
+                                    }
+                                    DeepLinkRoute::Group { group_id } => {
+                                        let _ = view_mode.try_set(ShellViewMode::Main);
+                                        let _ = selection.try_set(Some(RosterSelection::Group(
+                                            group_id.clone(),
+                                        )));
+                                        sub_bridge.send_worker_command(
+                                            AppCommand::RequestGroupWindow {
+                                                group_chat_id: group_id,
+                                                before_cursor: None,
+                                            },
+                                        );
+                                    }
+                                    DeepLinkRoute::Matter {
+                                        matter_id,
+                                        workspace_id,
+                                    } => {
+                                        let _ = view_mode.try_set(ShellViewMode::Main);
+                                        if let Some(ws) = workspace_id {
+                                            let _ =
+                                                selection.try_set(Some(RosterSelection::Bot(ws)));
+                                        }
+                                        let _ = right_route
+                                            .try_set(RightPanelRoute::MatterDetail(matter_id));
+                                        let _ = work_panel_open.try_set(true);
+                                    }
+                                    DeepLinkRoute::Settings {
+                                        section,
+                                        locate_git,
+                                    } => {
+                                        let _ = settings_locate_git.try_set(locate_git);
+                                        let _ = settings_section.try_set(section);
+                                        let _ = view_mode.try_set(ShellViewMode::SettingsCenter);
+                                    }
+                                    DeepLinkRoute::OAuthCallback {
+                                        code,
+                                        state,
+                                        session_id,
+                                    } => {
+                                        let resolved_session = session_id
+                                            .or_else(|| {
+                                                snapshot.with_untracked(|s| {
+                                                    s.oauth_session
+                                                        .as_ref()
+                                                        .map(|o| o.session_id.clone())
+                                                })
+                                            })
+                                            .or(state)
+                                            .unwrap_or_else(|| "oauth-callback".to_owned());
+                                        sub_bridge.send_worker_command(
+                                            AppCommand::SubmitOAuthCode {
+                                                session_id: resolved_session,
+                                                code,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -587,6 +687,16 @@ pub fn peer_shell(props: ShellProps) -> View {
                 peek_state.update(RosterPeekState::clear_peek);
                 context_menu.set(None);
                 settings_section.set(SettingsSection::Remote);
+                view_mode.set(ShellViewMode::SettingsCenter);
+                b.send_worker_command(AppCommand::HydrateWave4Domains);
+            })
+        },
+        on_open_updates: {
+            let b = bridge.clone();
+            Rc::new(move || {
+                peek_state.update(RosterPeekState::clear_peek);
+                context_menu.set(None);
+                settings_section.set(SettingsSection::Updates);
                 view_mode.set(ShellViewMode::SettingsCenter);
                 b.send_worker_command(AppCommand::HydrateWave4Domains);
             })
@@ -1197,6 +1307,83 @@ pub fn peer_shell(props: ShellProps) -> View {
                 },
             );
 
+            // Deterministic Wave 5 TrayPopover visual QA overlay (anchored top-right
+            // over the live main shell with the sidebar footer download ring visible).
+            let tray_bridge = overlays_bridge.clone();
+            let tray_popover_overlay = when(
+                move || capture_popover_mode.get() == CapturePopoverMode::TrayPopover,
+                move || {
+                    let snap_cur = snapshot.get();
+                    let tray_snap = project_tray_snapshot(&snap_cur);
+                    let tray_mode = resolve_tray_icon_mode(
+                        tray_snap.needs_you_count,
+                        tray_snap.working_count,
+                        false,
+                        false,
+                    );
+                    let b_act = tray_bridge.clone();
+                    overlay()
+                        .w_full()
+                        .h_full()
+                        .child(view().absolute().top(px(54.0)).right(px(16.0)).child(
+                            tray_popover_card(
+                                theme,
+                                &tray_snap,
+                                tray_mode,
+                                Rc::new(move |act: TrayAction| match act {
+                                    TrayAction::OpenBot {
+                                        workspace_id,
+                                        matter_id,
+                                    } => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        selection.set(Some(RosterSelection::Bot(workspace_id)));
+                                        if let Some(mid) = matter_id {
+                                            right_route.set(RightPanelRoute::MatterDetail(mid));
+                                            work_panel_open.set(true);
+                                        }
+                                    }
+                                    TrayAction::OpenSettings => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        view_mode.set(ShellViewMode::SettingsCenter);
+                                    }
+                                    TrayAction::OpenUpdates => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        settings_section.set(SettingsSection::Updates);
+                                        view_mode.set(ShellViewMode::SettingsCenter);
+                                    }
+                                    TrayAction::CheckUpdates => {
+                                        b_act.send_worker_command(AppCommand::CheckForUpdates);
+                                    }
+                                    TrayAction::OpenUsage => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        usage_modal_open.set(true);
+                                    }
+                                    TrayAction::OpenAutomations => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        automations_open.set(true);
+                                    }
+                                    TrayAction::ToggleAutomations(paused) => {
+                                        b_act.send_worker_command(
+                                            AppCommand::ToggleAllAutomations(paused),
+                                        );
+                                    }
+                                    TrayAction::NewConversation => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                        onboarding_open.set(true);
+                                    }
+                                    TrayAction::OpenMain | TrayAction::Dismiss => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                    }
+                                    TrayAction::Quit => {
+                                        capture_popover_mode.set(CapturePopoverMode::None);
+                                    }
+                                }),
+                            ),
+                        ))
+                        .into_element()
+                },
+            );
+
             view()
                 .flex_1()
                 .flex_col()
@@ -1204,6 +1391,7 @@ pub fn peer_shell(props: ShellProps) -> View {
                 .child(peek_overlay)
                 .child(menu_overlay)
                 .child(group_editor_overlay)
+                .child(tray_popover_overlay)
                 .child(wave4_overlays_layer(
                     theme,
                     snapshot,
