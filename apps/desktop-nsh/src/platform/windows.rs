@@ -23,7 +23,11 @@ pub fn run() -> ExitCode {
             snap.ready
         );
         bridge.shutdown_blocking(true, Duration::from_secs(5));
-        return ExitCode::SUCCESS;
+        return if snap.connected && snap.ready {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let options = platform::AppOptions {

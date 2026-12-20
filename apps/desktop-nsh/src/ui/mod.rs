@@ -149,11 +149,15 @@ pub fn peer_shell(props: ShellProps) -> View {
         let wake_cleanup = Arc::clone(&wake);
         cleanup(move || {
             alive_cleanup.store(false, Ordering::SeqCst);
-            wake_cleanup.notify_one();
+            wake_cleanup.notify_waiters();
         });
         let _task = spawn(async move {
             loop {
+                // Register into `Notify`'s waiter queue BEFORE draining commands or reading
+                // `snapshot()` so concurrent `notify_waiters()` calls can never be lost.
                 let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if !alive.load(Ordering::SeqCst) {
                     return;
                 }

@@ -30,7 +30,7 @@ required-features = ["test-fixtures"]
 
 [dependencies]
 fs2 = "0.4.3"
-image = { version = "=0.25.8", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25.8", default-features = false, features = ["png", "webp"] }
 url = "2.5"
 hmac = "=0.12.1"
 regex = "1"

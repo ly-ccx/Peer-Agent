@@ -309,7 +309,7 @@ def audit_workspace(manifest: Path, out_dir: Path) -> dict:
                 "--filter-platform",
                 triple,
             ],
-            text=True,
+            encoding="utf-8",
         )
         meta = json.loads(raw_meta)
         pkgs = {p["id"]: p for p in meta["packages"]}
@@ -416,6 +416,10 @@ def audit_workspace(manifest: Path, out_dir: Path) -> dict:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="SBOM & SPDX license audit for apps/desktop-nsh")
     parser.add_argument(
         "positional_out",

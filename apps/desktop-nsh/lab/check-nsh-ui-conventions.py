@@ -133,12 +133,16 @@ def check_directory(src_dir: Path) -> list:
         return [f"Source directory not found: {src_dir}"]
     errors = []
     for path in sorted(src_dir.rglob("*.rs")):
-        rel = str(path.relative_to(src_dir.parent.parent.parent))
+        rel = path.relative_to(src_dir.parent.parent.parent).as_posix()
         errors.extend(check_rust_source(rel, path.read_text(encoding="utf-8")))
     return errors
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="Check Rust Frost v2 UI conventions")
     parser.add_argument(
         "src_dir",

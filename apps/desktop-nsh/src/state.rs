@@ -84,19 +84,21 @@ static BRIDGE: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
 
 impl RuntimeBridge {
     pub fn global() -> Arc<Self> {
-        Arc::clone(BRIDGE.get_or_init(|| {
-            let (ui_tx, ui_rx) = unbounded();
-            Arc::new(Self {
-                snapshot: Mutex::new(RuntimeSnapshot::default()),
-                ui_tx,
-                ui_rx,
-                ui_wake: Arc::new(tokio::sync::Notify::new()),
-                worker_tx: Mutex::new(None),
-                started: AtomicBool::new(false),
-                shutdown_done: AtomicBool::new(false),
-                embedded_capture: AtomicBool::new(false),
-            })
-        }))
+        Arc::clone(BRIDGE.get_or_init(Self::new_isolated))
+    }
+
+    fn new_isolated() -> Arc<Self> {
+        let (ui_tx, ui_rx) = unbounded();
+        Arc::new(Self {
+            snapshot: Mutex::new(RuntimeSnapshot::default()),
+            ui_tx,
+            ui_rx,
+            ui_wake: Arc::new(tokio::sync::Notify::new()),
+            worker_tx: Mutex::new(None),
+            started: AtomicBool::new(false),
+            shutdown_done: AtomicBool::new(false),
+            embedded_capture: AtomicBool::new(false),
+        })
     }
 
     /// Returns the event-driven wakeup notifier fired whenever a snapshot or UI command arrives
@@ -386,4 +388,84 @@ pub fn resolve_data_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|home| PathBuf::from(home).join(".peer-agent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ui_wake_enable_before_drain_prevents_lost_notify_waiters() {
+        let bridge = RuntimeBridge::new_isolated();
+        let wake = bridge.ui_wake();
+
+        // Simulate the exact race window: register waiter via `enable()`, drain empty state,
+        // and receive concurrent `update_snapshot()` + `send_ui_command()` BEFORE `notified.await`.
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        assert!(bridge.drain_ui_commands().is_empty());
+        assert_eq!(bridge.snapshot().generation, 0);
+
+        bridge.update_snapshot(|s| {
+            s.connected = true;
+            s.generation = 7;
+            s.ready = true;
+        });
+        bridge.send_ui_command(AppCommand::SetTheme(FrostTheme::Obsidian));
+
+        tokio::time::timeout(Duration::from_millis(500), notified)
+            .await
+            .expect("enabled waiter must wake immediately without losing notify_waiters()");
+
+        assert_eq!(bridge.snapshot().generation, 7);
+        assert_eq!(
+            bridge.drain_ui_commands(),
+            vec![AppCommand::SetTheme(FrostTheme::Obsidian)]
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_wake_enable_loop_delivers_all_concurrent_updates_from_worker_thread() {
+        const TOTAL_UPDATES: u64 = 200;
+        let bridge = RuntimeBridge::new_isolated();
+        let wake = bridge.ui_wake();
+
+        let producer_bridge = Arc::clone(&bridge);
+        let producer = std::thread::spawn(move || {
+            for seq in 1..=TOTAL_UPDATES {
+                producer_bridge.update_snapshot(|s| {
+                    s.generation = seq;
+                    s.connected = true;
+                    s.ready = true;
+                });
+                producer_bridge.send_ui_command(AppCommand::SelectBot(seq as usize));
+                if seq % 7 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        let received_commands = tokio::time::timeout(Duration::from_secs(3), async move {
+            let mut count = 0usize;
+            loop {
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                count += bridge.drain_ui_commands().len();
+                let snap = bridge.snapshot();
+                if snap.generation == TOTAL_UPDATES && count == TOTAL_UPDATES as usize {
+                    return count;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("consumer loop must observe final update without stalling on lost wakeup");
+
+        producer.join().expect("producer thread must exit cleanly");
+        assert_eq!(received_commands, TOTAL_UPDATES as usize);
+    }
 }

@@ -32,7 +32,11 @@ def audit_binary(binary: Path) -> dict:
         raise FileNotFoundError(f"Binary not found: {binary}")
 
     raw = binary.read_bytes()
-    layout = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+    layout = subprocess.check_output(
+        ["otool", "-l", str(binary)],
+        encoding="utf-8",
+        errors="replace",
+    )
 
     sections = {}
     literals = set()
@@ -104,6 +108,10 @@ def audit_binary(binary: Path) -> dict:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="Audit macOS binary for private Apple APIs")
     parser.add_argument(
         "binary",
