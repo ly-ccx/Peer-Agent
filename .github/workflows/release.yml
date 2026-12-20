@@ -506,7 +506,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            cargo rustc --locked --release -p peer-cli --bin peer-native -- -C link-arg=-Wl,-exported_symbol,_main
+            cargo rustc --locked --release -p peer-credential-helper --bin peer-credential-helper -- -C link-arg=-Wl,-exported_symbol,_main
+          else
+            cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
+          fi
           mkdir -p cli-native-dist
           cp target/release/peer-native cli-native-dist/peer
           cp target/release/peer-credential-helper cli-native-dist/peer-credential-helper

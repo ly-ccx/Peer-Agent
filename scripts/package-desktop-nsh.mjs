@@ -455,22 +455,18 @@ export function copyMarketplaceResources(repoRoot, destDir, { marketplaceDir, ru
   }
 }
 
-function buildReleaseBinaries(repoRoot, runner = defaultRun) {
-  runner(
-    'cargo',
-    ['build', '--manifest-path', 'apps/desktop-nsh/Cargo.toml', '--locked', '--release', '--bin', 'peer-desktop-nsh'],
-    { cwd: repoRoot, stdio: 'inherit' },
-  );
-  runner(
-    'cargo',
-    ['build', '--locked', '--release', '-p', 'peer-cli', '--bin', 'peer-native'],
-    { cwd: repoRoot, stdio: 'inherit' },
-  );
-  runner(
-    'cargo',
-    ['build', '--locked', '--release', '-p', 'peer-credential-helper', '--bin', 'peer-credential-helper'],
-    { cwd: repoRoot, stdio: 'inherit' },
-  );
+function buildReleaseBinaries(repoRoot, runner, target) {
+  // cargo rustc passes these arguments only to the selected final executable.
+  const macos = target === 'macos';
+  const linkArgs = macos ? ['--', '-C', 'link-arg=-Wl,-exported_symbol,_main'] : [];
+  for (const selection of [
+    ['--manifest-path', 'apps/desktop-nsh/Cargo.toml', '--bin', 'peer-desktop-nsh'],
+    ['-p', 'peer-cli', '--bin', 'peer-native'],
+    ['-p', 'peer-credential-helper', '--bin', 'peer-credential-helper'],
+  ]) {
+    runner('cargo', [macos ? 'rustc' : 'build', '--locked', '--release', ...selection, ...linkArgs],
+      { cwd: repoRoot, stdio: 'inherit' });
+  }
 }
 
 function defaultBinaryPaths(repoRoot, target) {
@@ -596,7 +592,7 @@ export function packageMacos({
     throw new Error('macOS packaging requires a darwin host');
   }
   if (!skipBuild) {
-    buildReleaseBinaries(repoRoot, runner);
+    buildReleaseBinaries(repoRoot, runner, 'macos');
   }
   const defaults = defaultBinaryPaths(repoRoot, 'macos');
   const resolvedNsh = nshBin || defaults.nshBin;
@@ -622,10 +618,8 @@ export function packageMacos({
   const macosDir = path.join(contentsDir, 'MacOS');
   const resourcesDir = path.join(contentsDir, 'Resources');
   const binDir = path.join(resourcesDir, 'bin');
-  const dockDir = path.join(resourcesDir, 'app-icons');
   mkdirSync(macosDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  mkdirSync(dockDir, { recursive: true });
 
   // Populate Peer Agent.app
   const hostDest = path.join(macosDir, PRODUCT_NAME);
@@ -640,14 +634,6 @@ export function packageMacos({
 
   writeFileSync(path.join(contentsDir, 'Info.plist'), renderMacInfoPlist({ version: cleanVersion }), 'utf8');
   copyFileSync(path.join(buildDir, 'icon.icns'), path.join(resourcesDir, 'icon.icns'));
-
-  const dockSrcDir = path.join(repoRoot, 'apps/desktop-nsh/assets/dock');
-  for (const dockIcon of ['icon-macos-dock.png', 'icon-macos-dock-dark.png']) {
-    const src = path.join(dockSrcDir, dockIcon);
-    if (existsSync(src)) {
-      copyFileSync(src, path.join(dockDir, dockIcon));
-    }
-  }
 
   copyCapabilitiesResources(repoRoot, path.join(resourcesDir, 'capabilities'));
   copyMarketplaceResources(repoRoot, path.join(resourcesDir, 'marketplace'), { marketplaceDir, runner });
@@ -829,7 +815,7 @@ export function packageWindows({
 }) {
   const cleanVersion = assertValidVersion(version);
   if (!skipBuild) {
-    buildReleaseBinaries(repoRoot, runner);
+    buildReleaseBinaries(repoRoot, runner, 'windows');
   }
   const defaults = defaultBinaryPaths(repoRoot, 'windows');
   const resolvedNsh = nshBin || defaults.nshBin;
@@ -915,7 +901,7 @@ export function packageLinux({
 }) {
   const cleanVersion = assertValidVersion(version);
   if (!skipBuild) {
-    buildReleaseBinaries(repoRoot, runner);
+    buildReleaseBinaries(repoRoot, runner, 'linux');
   }
   const defaults = defaultBinaryPaths(repoRoot, 'linux');
   const resolvedNsh = nshBin || defaults.nshBin;
