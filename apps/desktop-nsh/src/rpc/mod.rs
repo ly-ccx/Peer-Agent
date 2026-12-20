@@ -1,12 +1,17 @@
 //! Strongly typed Wave 0–1 domain RPC facade directly over
 //! [`peer_core_rpc::LocalCoreClient`] (zero hand-written JSON-RPC transport).
 
+#![forbid(unsafe_code)]
+
 pub mod types;
 
 pub use types::{
-    BootstrapSnapshot, BotListItem, BotListResponse, BotProfileSummary, BotStateSummary,
-    CorePingResult, HostProbeResult, ProjectionSnapshot, ReadProjectionRequest, SettingsAppearance,
-    SettingsAppearanceMode, SettingsSnapshot, WorkspaceSummary,
+    BootstrapSnapshot, BotAvatarModel, BotKind, BotListItem, BotListResponse, BotListSession,
+    BotMutationResponse, BotProfileSummary, BotStateSummary, CorePingResult, GlobalBotPreferences,
+    GroupChatListResponse, GroupChatMeta, GroupChatView, HostProbeResult, LocalizedText,
+    MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1, MatterProjectionItem,
+    ProjectionSnapshot, ReadAvatarResponse, ReadProjectionRequest, RuntimeBinding,
+    SettingsAppearance, SettingsAppearanceMode, SettingsSnapshot, WorkspaceSummary,
 };
 
 use peer_core_rpc::{
@@ -16,7 +21,7 @@ use peer_core_rpc::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Reverse host surface identifier declared by the pure-Rust NSH desktop shell.
@@ -106,6 +111,73 @@ impl PeerRpcClient {
         self.call_typed("project.bot.list", json!({})).await
     }
 
+    /// Ensures the global `Peer` Bot exists (`project.bot.ensureGlobal`).
+    pub async fn ensure_global_bot(&self) -> Result<BotMutationResponse, LocalCoreError> {
+        self.call_typed("project.bot.ensureGlobal", json!({})).await
+    }
+
+    /// Creates a managed Bot (`project.bot.create`).
+    pub async fn create_managed_bot(
+        &self,
+        display_name: &str,
+    ) -> Result<BotMutationResponse, LocalCoreError> {
+        self.call_typed(
+            "project.bot.create",
+            json!({ "kind": "managed", "displayName": display_name }),
+        )
+        .await
+    }
+
+    /// Deletes a non-global Bot (`project.bot.delete`).
+    pub async fn delete_bot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<BotMutationResponse, LocalCoreError> {
+        self.call_typed("project.bot.delete", json!({ "workspaceId": workspace_id }))
+            .await
+    }
+
+    /// Reads Global Bot visibility / pin preferences (`project.bot.globalPreferences.get`).
+    pub async fn get_global_preferences(&self) -> Result<GlobalBotPreferences, LocalCoreError> {
+        self.call_typed("project.bot.globalPreferences.get", json!({}))
+            .await
+    }
+
+    /// Updates Global Bot visibility / pin preferences (`project.bot.globalPreferences.update`).
+    pub async fn update_global_preferences(
+        &self,
+        visible: Option<bool>,
+        pinned: Option<bool>,
+    ) -> Result<GlobalBotPreferences, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = visible {
+            map.insert("visible".to_owned(), Value::Bool(v));
+        }
+        if let Some(p) = pinned {
+            map.insert("pinned".to_owned(), Value::Bool(p));
+        }
+        self.call_typed("project.bot.globalPreferences.update", Value::Object(map))
+            .await
+    }
+
+    /// Lists multi-Bot group chats (`group.chat.list`), gracefully returning an
+    /// empty list if the domain is empty or unavailable.
+    pub async fn list_groups(&self) -> Result<GroupChatListResponse, LocalCoreError> {
+        self.call_typed("group.chat.list", json!({})).await
+    }
+
+    /// Reads an uploaded custom Bot photo avatar (`project.profile.readAvatar`).
+    pub async fn read_avatar(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ReadAvatarResponse, LocalCoreError> {
+        self.call_typed(
+            "project.profile.readAvatar",
+            json!({ "workspaceId": workspace_id }),
+        )
+        .await
+    }
+
     /// Reads the canonical v10 Bot projection (`project.bot.readProjectionV1`).
     pub async fn read_projection_v1(
         &self,
@@ -166,15 +238,32 @@ impl PeerRpcClient {
             }
         };
 
-        let (settings_res, bots_res, workspaces_res) = tokio::join!(
+        let (settings_res, bots_res, groups_res, prefs_res, workspaces_res) = tokio::join!(
             self.get_settings(),
             self.list_bots(),
+            self.list_groups(),
+            self.get_global_preferences(),
             self.list_workspaces(),
         );
 
         let settings = settings_res?;
-        let bots = bots_res?.items;
         let workspaces = workspaces_res.unwrap_or_default();
+        let ws_paths: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.id.as_str(), w.path.as_str()))
+            .collect();
+
+        let mut bots = bots_res?.items;
+        for bot in &mut bots {
+            if bot.path.trim().is_empty()
+                && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
+            {
+                bot.path = (*path).to_owned();
+            }
+        }
+
+        let groups = groups_res.map(|r| r.items).unwrap_or_default();
+        let global_preferences = prefs_res.unwrap_or_default();
 
         Ok(BootstrapSnapshot {
             server_version,
@@ -182,6 +271,8 @@ impl PeerRpcClient {
             connection_generation,
             settings,
             bots,
+            groups,
+            global_preferences,
             workspaces,
         })
     }
@@ -277,7 +368,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_rpc_facade_hydrates_bootstrap_projection_and_stop_response() {
+    async fn typed_rpc_facade_hydrates_bootstrap_projection_groups_and_avatar() {
         let tmp = TempDir::new().expect("tempdir");
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -329,14 +420,58 @@ mod tests {
                         "ok": true,
                         "items": [
                             {
+                                "workspaceId": "__global__",
+                                "botId": "__global__",
+                                "logicalConversationId": "bot:__global__",
+                                "profile": {
+                                    "kind": "global",
+                                    "displayName": "Peer",
+                                    "avatar": {
+                                        "kind": "generated",
+                                        "shape": "star",
+                                        "color": "#6474e5",
+                                        "variant": 0,
+                                        "head": "none",
+                                        "neck": "moon"
+                                    }
+                                },
+                                "state": { "needsYou": 0, "unread": 0, "running": 1 },
+                                "preview": "全局统筹已就绪"
+                            },
+                            {
                                 "workspaceId": "ws-alpha",
                                 "botId": "bot-alpha",
                                 "logicalConversationId": "conv-alpha",
                                 "path": "/tmp/ws-alpha",
-                                "profile": { "name": "Alpha Cat", "engine": "peer" },
+                                "profile": { "name": "Alpha Cat", "engine": "codex" },
                                 "state": { "phase": "idle", "needsYou": false }
                             }
                         ]
+                    }),
+                    "group.chat.list" => json!({
+                        "ok": true,
+                        "items": [
+                            {
+                                "meta": {
+                                    "id": "grp-release",
+                                    "title": "发布联调群",
+                                    "memberBotIds": ["__global__", "ws-alpha"],
+                                    "archived": false,
+                                    "revision": 3
+                                },
+                                "latestSeq": 12
+                            }
+                        ]
+                    }),
+                    "project.bot.globalPreferences.get" => json!({
+                        "ok": true,
+                        "visible": true,
+                        "pinned": true,
+                        "revision": 1
+                    }),
+                    "project.profile.readAvatar" => json!({
+                        "ok": true,
+                        "dataUrl": "data:image/png;base64,AAAA"
                     }),
                     "workspace.list" => json!([
                         { "id": "ws-alpha", "path": "/tmp/ws-alpha", "name": "Alpha" }
@@ -344,7 +479,20 @@ mod tests {
                     "project.bot.readProjectionV1" => json!({
                         "schemaVersion": 1,
                         "logicalConversationId": "conv-alpha",
-                        "items": [{ "matterId": "m-1" }]
+                        "archivedTotal": 2,
+                        "items": [
+                            {
+                                "matterId": "m-1",
+                                "number": 1,
+                                "display": { "zh": "校验 Frost v2 主题对比度", "en": "Verify Frost v2 contrast" },
+                                "presentation": {
+                                    "phase": "running",
+                                    "tone": "active",
+                                    "badgeLabel": { "zh": "执行中", "en": "Running" },
+                                    "durationMs": 42000
+                                }
+                            }
+                        ]
                     }),
                     "project.bot.stopResponse" => json!({ "ok": true, "stopped": true }),
                     "core.shutdown" => {
@@ -392,9 +540,21 @@ mod tests {
         assert_eq!(snap.connection_generation, 1);
         assert_eq!(snap.settings.appearance.mode, SettingsAppearanceMode::Dark);
         assert_eq!(snap.settings.effective_locale(), "zh-CN");
-        assert_eq!(snap.bots.len(), 1);
-        assert_eq!(snap.bots[0].display_name(), "Alpha Cat");
+        assert_eq!(snap.bots.len(), 2);
+        assert!(snap.bots[0].is_global());
+        assert_eq!(snap.bots[0].display_name(), "Peer");
+        assert_eq!(snap.bots[1].display_name(), "Alpha Cat");
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].display_title(), "发布联调群");
+        assert!(snap.global_preferences.pinned);
         assert_eq!(snap.workspaces.len(), 1);
+
+        let avatar = rpc.read_avatar("ws-alpha").await.expect("read_avatar");
+        assert!(avatar.ok);
+        assert_eq!(
+            avatar.data_url.as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
 
         let proj = rpc
             .read_projection_v1(&ReadProjectionRequest {
@@ -408,6 +568,11 @@ mod tests {
             .expect("projection");
         assert_eq!(proj.schema_version, 1);
         assert_eq!(proj.items.len(), 1);
+        assert_eq!(
+            proj.items[0].authoritative_badge(crate::ui::i18n::Locale::ZhCn),
+            "执行中"
+        );
+        assert_eq!(proj.archived_count(), 2);
 
         let stop = rpc.stop_response("ws-alpha").await.expect("stop");
         assert_eq!(stop["stopped"], true);

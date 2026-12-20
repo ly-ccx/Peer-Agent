@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Frost v2 WCAG AA contrast & Obsidian matte neutrality image auditor.
+
+Pure Python 3.9+ stdlib only (no Pillow or third-party packages, explicit UTF-8
+safe for macOS, Windows, and Linux CI runners).
+
+Audits real rendered 2x Retina PNG captures (`2560x1720`):
+1. Verifies exact lossless 2x dimensions (`2560x1720`).
+2. Samples dominant Paper (`#EFEFF1`/`#FAFAFB`) and Obsidian (`#151518`/`#19191C`/`#212125`)
+   surface fills across left sidebar, center paper card, and right work panel.
+3. Enforces Frost v2 Obsidian matte neutrality: RGB channel spread
+   `max(R, G, B) - min(R, G, B) <= 7` (zero blue/violet dark-mode cast).
+4. Enforces WCAG 2.1 AA contrast (`>= 4.5:1`) for real rendered primary & secondary
+   text glyph pixels against actual sampled surfaces.
+5. Emits a machine-readable JSON audit report (`contrast-report.json`).
+"""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+
+def rgb_spread(rgb: tuple) -> int:
+    return max(rgb) - min(rgb)
+
+
+def relative_luminance(rgb: tuple) -> float:
+    def linear(channel: int) -> float:
+        v = channel / 255.0
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    r, g, b = rgb
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+
+def contrast_ratio(fg: tuple, bg: tuple) -> float:
+    l1 = relative_luminance(fg)
+    l2 = relative_luminance(bg)
+    hi = max(l1, l2)
+    lo = min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def hex_to_rgb(hex6: str) -> tuple:
+    h = hex6.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def rgb_to_hex(rgb: tuple) -> str:
+    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_rgb(path: Path) -> tuple:
+    """Decodes an 8-bit non-interlaced RGB or RGBA PNG into (width, height, rgb_bytes)."""
+    raw = path.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path}: invalid PNG signature")
+
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts = []
+
+    while pos + 8 <= len(raw):
+        length, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        data_start = pos + 8
+        data_end = data_start + length
+        chunk_data = raw[data_start:data_end]
+        pos = data_end + 4  # skip CRC32
+
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif ctype == b"IEND":
+            break
+
+    if bit_depth != 8 or interlace != 0 or color_type not in (2, 6):
+        raise ValueError(
+            f"{path}: unsupported PNG format (bit_depth={bit_depth}, color_type={color_type}, interlace={interlace})"
+        )
+
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    decompressed = zlib.decompress(b"".join(idat_parts))
+    expected_len = height * (stride + 1)
+    if len(decompressed) != expected_len:
+        raise ValueError(
+            f"{path}: unexpected decompressed PNG size {len(decompressed)} != {expected_len}"
+        )
+
+    mv = memoryview(decompressed)
+    prev = bytearray(stride)
+    out = bytearray(width * height * 3)
+    out_offset = 0
+    src_offset = 0
+
+    for _y in range(height):
+        flt = mv[src_offset]
+        src_offset += 1
+        row_slice = mv[src_offset : src_offset + stride]
+        src_offset += stride
+
+        if flt == 0:
+            cur = bytearray(row_slice)
+        elif flt == 1:  # Sub
+            cur = bytearray(row_slice)
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif flt == 2:  # Up
+            cur = bytearray((row_slice[i] + prev[i]) & 0xFF for i in range(stride))
+        elif flt == 3:  # Average
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (row_slice[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:  # Paeth
+            cur = bytearray(stride)
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (row_slice[i] + _paeth(a, b, c)) & 0xFF
+        else:
+            raise ValueError(f"{path}: unknown PNG filter type {flt}")
+
+        if bpp == 3:
+            out[out_offset : out_offset + stride] = cur
+            out_offset += stride
+        else:
+            # Drop alpha channel into packed RGB via fast slice stride assignment.
+            row_rgb = width * 3
+            out[out_offset : out_offset + row_rgb : 3] = cur[0::4]
+            out[out_offset + 1 : out_offset + row_rgb : 3] = cur[1::4]
+            out[out_offset + 2 : out_offset + row_rgb : 3] = cur[2::4]
+            out_offset += row_rgb
+        prev = cur
+
+    return width, height, bytes(out)
+
+
+def region_histogram(
+    rgb_bytes: bytes, width: int, height: int, box: tuple, step: int = 2
+) -> Counter:
+    """Counts RGB tuples in `(x0, y0, x1, y1)` using `step` pixel stride (no resampling)."""
+    x0, y0, x1, y1 = box
+    x0 = max(0, min(width, x0))
+    x1 = max(x0, min(width, x1))
+    y0 = max(0, min(height, y0))
+    y1 = max(y0, min(height, y1))
+
+    counts: Counter = Counter()
+    row_stride = width * 3
+    byte_step = step * 3
+    for y in range(y0, y1, step):
+        row_start = y * row_stride
+        s0 = row_start + x0 * 3
+        s1 = row_start + x1 * 3
+        rs = rgb_bytes[s0:s1:byte_step]
+        gs = rgb_bytes[s0 + 1 : s1 : byte_step]
+        bs = rgb_bytes[s0 + 2 : s1 : byte_step]
+        counts.update(zip(rs, gs, bs))
+    return counts
+
+
+def match_target(
+    hist: Counter, target_hex: str, min_pixels: int, tolerance: int
+) -> tuple:
+    tr, tg, tb = hex_to_rgb(target_hex)
+    hits = [
+        (count, col)
+        for col, count in hist.items()
+        if abs(col[0] - tr) <= tolerance
+        and abs(col[1] - tg) <= tolerance
+        and abs(col[2] - tb) <= tolerance
+    ]
+    total = sum(c for c, _ in hits)
+    if total < min_pixels:
+        top5 = [(rgb_to_hex(c), n) for c, n in hist.most_common(5)]
+        raise AssertionError(
+            f"target {target_hex} matched only {total} sampled pixels (< {min_pixels}, tol={tolerance}); top5={top5}"
+        )
+    return hits, total
+
+
+def audit_surface(
+    hist: Counter, target_hex: str, min_pixels: int, tolerance: int, max_spread: int = 255
+) -> dict:
+    hits, total = match_target(hist, target_hex, min_pixels, tolerance)
+    peak_count, peak_rgb = max(hits, key=lambda item: item[0])
+    spread = rgb_spread(peak_rgb)
+    if spread > max_spread:
+        raise AssertionError(
+            f"surface {rgb_to_hex(peak_rgb)} (target {target_hex}) RGB spread {spread} > {max_spread}"
+        )
+    return {
+        "target": target_hex,
+        "sampled": rgb_to_hex(peak_rgb),
+        "peakPixels": peak_count,
+        "matchedPixels": total,
+        "rgbSpread": spread,
+    }
+
+
+def audit_ink_contrast(
+    hist: Counter,
+    target_hex: str,
+    backgrounds: list,
+    min_pixels: int,
+    tolerance: int,
+    min_ratio: float = 4.5,
+) -> dict:
+    hits, total = match_target(hist, target_hex, min_pixels, tolerance)
+    # Audit the worst-case (lowest contrast) matched pixel against every background,
+    # never relying solely on the theoretical token color.
+    worst_rgb = None
+    worst_ratios = None
+    worst_min = 999.0
+    for _count, col in hits:
+        ratios = [contrast_ratio(col, bg) for bg in backgrounds]
+        m = min(ratios)
+        if m < worst_min:
+            worst_min = m
+            worst_rgb = col
+            worst_ratios = ratios
+
+    if worst_min < min_ratio:
+        raise AssertionError(
+            f"ink {target_hex} worst matched pixel {rgb_to_hex(worst_rgb)} contrast {worst_min:.2f} < {min_ratio}"
+        )
+    return {
+        "target": target_hex,
+        "worstMatched": rgb_to_hex(worst_rgb),
+        "matchedPixels": total,
+        "minContrastRatio": round(worst_min, 3),
+        "ratios": [round(r, 3) for r in worst_ratios],
+    }
+
+
+def audit_shot(path: Path, kind: str, theme: str) -> dict:
+    width, height, rgb = decode_png_rgb(path)
+    if (width, height) != (2560, 1720):
+        raise AssertionError(f"{path.name}: expected 2560x1720, got {width}x{height}")
+
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    is_dark = theme == "obsidian"
+    max_spread = 7 if is_dark else 16
+
+    if kind == "shell":
+        sidebar_hist = region_histogram(rgb, width, height, (24, 120, 504, 1620), step=2)
+        center_hist = region_histogram(rgb, width, height, (560, 130, 1780, 1650), step=2)
+        work_hist = region_histogram(rgb, width, height, (1840, 130, 2510, 1650), step=2)
+        text_hist = region_histogram(rgb, width, height, (560, 130, 2510, 1650), step=1)
+
+        if not is_dark:
+            sidebar_surf = audit_surface(sidebar_hist, "#EFEFF1", 5000, tolerance=12)
+            center_surf = audit_surface(center_hist, "#FAFAFB", 15000, tolerance=10)
+            work_surf = audit_surface(work_hist, "#FAFAFB", 5000, tolerance=12)
+            bgs = [hex_to_rgb(center_surf["sampled"]), hex_to_rgb(work_surf["sampled"])]
+            primary_ink = audit_ink_contrast(text_hist, "#1A1B1E", bgs, min_pixels=40, tolerance=18)
+            secondary_ink = audit_ink_contrast(text_hist, "#585B64", bgs, min_pixels=30, tolerance=14)
+        else:
+            sidebar_surf = audit_surface(
+                sidebar_hist, "#151518", 5000, tolerance=12, max_spread=max_spread
+            )
+            center_surf = audit_surface(
+                center_hist, "#19191C", 15000, tolerance=12, max_spread=max_spread
+            )
+            work_surf = audit_surface(
+                work_hist, "#19191C", 5000, tolerance=14, max_spread=max_spread
+            )
+            bgs = [hex_to_rgb(center_surf["sampled"]), hex_to_rgb(work_surf["sampled"])]
+            primary_ink = audit_ink_contrast(text_hist, "#F2F3F5", bgs, min_pixels=40, tolerance=20)
+            secondary_ink = audit_ink_contrast(text_hist, "#A1A5AE", bgs, min_pixels=30, tolerance=16)
+
+        return {
+            "file": path.name,
+            "width": width,
+            "height": height,
+            "sha256": sha256,
+            "theme": theme,
+            "kind": kind,
+            "surfaces": {
+                "sidebar": sidebar_surf,
+                "centerPaper": center_surf,
+                "workPanel": work_surf,
+            },
+            "contrast": {
+                "primaryText": primary_ink,
+                "secondaryText": secondary_ink,
+            },
+            "passed": True,
+        }
+
+    # Showcase specimen page
+    full_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=2)
+    fine_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=1)
+    if not is_dark:
+        paper_surf = audit_surface(full_hist, "#FAFAFB", 20000, tolerance=10)
+        bgs = [hex_to_rgb(paper_surf["sampled"])]
+        primary_ink = audit_ink_contrast(fine_hist, "#1A1B1E", bgs, min_pixels=60, tolerance=18)
+        secondary_ink = audit_ink_contrast(fine_hist, "#585B64", bgs, min_pixels=40, tolerance=14)
+    else:
+        paper_surf = audit_surface(
+            full_hist, "#19191C", 20000, tolerance=12, max_spread=max_spread
+        )
+        bgs = [hex_to_rgb(paper_surf["sampled"])]
+        primary_ink = audit_ink_contrast(fine_hist, "#F2F3F5", bgs, min_pixels=60, tolerance=20)
+        secondary_ink = audit_ink_contrast(fine_hist, "#A1A5AE", bgs, min_pixels=40, tolerance=16)
+
+    # Verify original cat outline ink `#241F1E` actually rendered in Band 1
+    # (tolerance=6 stays strictly distinct from Obsidian card surface `#19191C`).
+    cat_band = region_histogram(rgb, width, height, (40, 40, 2520, 560), step=1)
+    _cat_hits, cat_ink_pixels = match_target(cat_band, "#241F1E", min_pixels=200, tolerance=6)
+
+    return {
+        "file": path.name,
+        "width": width,
+        "height": height,
+        "sha256": sha256,
+        "theme": theme,
+        "kind": kind,
+        "surfaces": {
+            "cardPaper": paper_surf,
+        },
+        "contrast": {
+            "primaryText": primary_ink,
+            "secondaryText": secondary_ink,
+        },
+        "catInkPixels": cat_ink_pixels,
+        "passed": True,
+    }
+
+
+def _encode_tiny_rgb_png(width: int, height: int, pixels: bytes) -> bytes:
+    def chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw_rows.append(0)
+        raw_rows.extend(pixels[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def run_self_tests() -> None:
+    assert contrast_ratio((0x1A, 0x1B, 0x1E), (0xFA, 0xFA, 0xFB)) > 16.0
+    assert contrast_ratio((0x58, 0x5B, 0x64), (0xFA, 0xFA, 0xFB)) > 6.0
+    assert contrast_ratio((0xF2, 0xF3, 0xF5), (0x19, 0x19, 0x1C)) > 15.0
+    assert contrast_ratio((0xA1, 0xA5, 0xAE), (0x19, 0x19, 0x1C)) > 6.5
+    assert rgb_spread((0x15, 0x15, 0x18)) == 3
+    assert rgb_spread((0x19, 0x19, 0x1C)) == 3
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "tiny.png"
+        pix = bytes([0x19, 0x19, 0x1C, 0xF2, 0xF3, 0xF5, 0x24, 0x1F, 0x1E, 0xFA, 0xFA, 0xFB])
+        p.write_bytes(_encode_tiny_rgb_png(2, 2, pix))
+        w, h, out = decode_png_rgb(p)
+        assert (w, h) == (2, 2)
+        assert out == pix
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+    parser = argparse.ArgumentParser(
+        description="Audit Frost v2 2x Retina captures for WCAG AA contrast and Obsidian neutrality"
+    )
+    parser.add_argument(
+        "shots_dir",
+        nargs="?",
+        default=None,
+        help="Directory containing wave1-*.png captures",
+    )
+    parser.add_argument(
+        "--report",
+        default=None,
+        help="Optional output path for contrast-report.json (defaults to <shots_dir>/contrast-report.json)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in decoder and WCAG math self-tests only",
+    )
+    args = parser.parse_args()
+
+    run_self_tests()
+    if args.self_test:
+        print("contrast.py self-tests passed.")
+        return 0
+
+    if not args.shots_dir:
+        parser.error("shots_dir is required unless --self-test is passed")
+
+    shots_dir = Path(args.shots_dir)
+    expected = [
+        ("wave1-shell-paper-2x.png", "shell", "paper"),
+        ("wave1-shell-obsidian-2x.png", "shell", "obsidian"),
+        ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
+        ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
+    ]
+
+    results = {}
+    failures = []
+    for filename, kind, theme in expected:
+        shot_path = shots_dir / filename
+        if not shot_path.is_file():
+            failures.append(f"missing required capture: {shot_path}")
+            continue
+        try:
+            results[filename] = audit_shot(shot_path, kind, theme)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{filename}: {exc}")
+
+    report = {
+        "schemaVersion": 1,
+        "wcagMinimumRatio": 4.5,
+        "obsidianMaxRgbSpread": 7,
+        "allPassed": len(failures) == 0 and len(results) == len(expected),
+        "shots": results,
+        "failures": failures,
+    }
+
+    report_path = Path(args.report) if args.report else shots_dir / "contrast-report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    if failures:
+        print("Frost v2 contrast & neutrality audit FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Frost v2 contrast & neutrality audit PASSED ({len(results)}/4 2x Retina captures verified)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

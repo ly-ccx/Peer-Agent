@@ -114,7 +114,7 @@ jobs:
           cargo test --locked -p peer-core-rpc --test local_core_client_e2e
           cargo build --manifest-path apps/desktop-nsh/Cargo.toml --locked --bin peer-desktop-nsh
 
-      - name: macOS silent offscreen 2x Retina capture & private API audit
+      - name: macOS silent offscreen 2x Retina capture, contrast & private API audit
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -132,15 +132,18 @@ jobs:
             "$BIN"
           python3 -c '
           import json, pathlib
-          r = json.loads(pathlib.Path("apps/desktop-nsh/artifacts/shots/capture-report.json").read_text())
+          r = json.loads(pathlib.Path("apps/desktop-nsh/artifacts/shots/capture-report.json").read_text(encoding="utf-8"))
           assert r["windowVisible"] is False, r
           assert r["windowFocused"] is False, r
           assert r["appActive"] is False, r
           assert r["connected"] is True, r
-          assert pathlib.Path(r["shots"]["paper"]["path"]).is_file(), r
-          assert pathlib.Path(r["shots"]["obsidian"]["path"]).is_file(), r
-          print("macOS silent capture verified:", r)
+          for key in ("shellPaper", "shellObsidian", "catsIconsPaper", "catsIconsObsidian"):
+              shot = r["shots"][key]
+              assert pathlib.Path(shot["path"]).is_file(), shot
+              assert (shot["width"], shot["height"]) == (2560, 1720), shot
+          print("macOS silent 4-shot capture verified:", r)
           '
+          python3 apps/desktop-nsh/lab/contrast.py "$SHOT_DIR" --report "$SHOT_DIR/contrast-report.json"
 
       - name: Windows silent smoke against isolated peer-native
         if: runner.os == 'Windows'
@@ -194,7 +197,7 @@ jobs:
             dbus-run-session -- "$BIN" --smoke | tee apps/desktop-nsh/artifacts/linux-wayland-smoke.log
           grep -F '"connected":true' apps/desktop-nsh/artifacts/linux-wayland-smoke.log
 
-      - name: Upload NSH Wave 0 artifacts
+      - name: Upload NSH desktop artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:

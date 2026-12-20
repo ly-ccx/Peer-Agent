@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Rust Frost v2 static UI conventions gate for apps/desktop-nsh/src/.
 
-Enforces three ADR 166 / Frost v2 invariants:
+Enforces five ADR 166 / Frost v2 invariants:
 1. Zero Emoji / Unicode symbol glyphs in UI source strings (use SVG icons instead).
 2. Zero blue focus rings (focus rings must stay neutral graphite / warm white).
 3. Zero forbidden hardcoded borders on segmented controls, menu items, chips, or badges.
+4. Zero bare hex color literals (`0xRRGGBB` / `#RRGGBB`) outside the three authorized
+   single-source-of-truth palette/art files (`src/ui/theme.rs`, `src/ui/cat_avatar.rs`,
+   `src/ui/icons.rs`).
+5. Zero blue / Azure backgrounds on CTA / active keycap / active row fills
+   (`keycap_bg`, `primary_button`, `row_active_bg`).
 
 Python 3.9+ stdlib only.
 """
@@ -23,17 +28,32 @@ FORBIDDEN_GLYPHS_RE = re.compile(
     r"\U0001F300-\U0001FAFF\U00002600-\U000027BF]"
 )
 
-HEX_LITERAL_RE = re.compile(r"0x([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?\b|#([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?\b")
+HEX_LITERAL_RE = re.compile(
+    r"0x([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?\b|#([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?\b"
+)
 BLUE_NAME_RE = re.compile(
     r"\b(?:blue|sky|cyan|indigo|azure|dodgerblue|royalblue|deepskyblue|steelblue)\b",
     re.I,
 )
-FOCUS_LINE_RE = re.compile(r"\bfocus(?:_ring|_color|_border|_outline)?\b|\boutline_color\b", re.I)
+FOCUS_LINE_RE = re.compile(
+    r"\bfocus(?:_ring|_color|_border|_outline)?\b|\boutline_color\b", re.I
+)
+CTA_OR_ACTIVE_LINE_RE = re.compile(
+    r"\b(?:keycap_bg|row_active_bg|chrome_glass_row_active|segment_active_bg)\b", re.I
+)
+PRIMARY_BTN_FN_RE = re.compile(r"\bfn\s+\w*primary_button\w*\b", re.I)
 SEGMENT_OR_BADGE_FN_RE = re.compile(
-    r"\bfn\s+\w*(?:segment|badge|pill|chip|menu_item)\w*\b", re.I
+    r"\bfn\s+\w*(?:segment|badge|pill|chip|menu_item|roster_context_menu)\w*\b", re.I
 )
 BORDER_CALL_RE = re.compile(r"\.border(?:_[0-9]+|_color|_width)?\s*\(")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+# Only these three single-source palette / artwork files may define raw hex color literals.
+HEX_ALLOWLIST_SUFFIXES = (
+    "src/ui/theme.rs",
+    "src/ui/cat_avatar.rs",
+    "src/ui/icons.rs",
+)
 
 
 def is_blue_rgb(hex6: str) -> bool:
@@ -58,14 +78,24 @@ def strip_cfg_test_tail(source: str) -> str:
     return source[: marker.start()] if marker else source
 
 
+def is_hex_allowed_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return any(norm.endswith(suffix) for suffix in HEX_ALLOWLIST_SUFFIXES)
+
+
 def check_rust_source(rel_path: str, source: str) -> list:
     errors = []
     prod = strip_cfg_test_tail(source)
     lines = prod.splitlines()
+    allow_hex = is_hex_allowed_path(rel_path)
 
     in_borderless_fn = False
-    seen_open_brace = False
-    brace_depth = 0
+    seen_borderless_open = False
+    borderless_depth = 0
+
+    in_primary_btn_fn = False
+    seen_primary_open = False
+    primary_depth = 0
 
     for lineno, raw_line in enumerate(lines, start=1):
         code_part = raw_line.split("//", 1)[0]
@@ -97,35 +127,92 @@ def check_rust_source(rel_path: str, source: str) -> list:
         # 3. Zero hardcoded borders inside segmented controls / badges / pills / menu items.
         if not in_borderless_fn and SEGMENT_OR_BADGE_FN_RE.search(code_part):
             in_borderless_fn = True
-            seen_open_brace = False
-            brace_depth = 0
+            seen_borderless_open = False
+            borderless_depth = 0
         if in_borderless_fn:
             if BORDER_CALL_RE.search(code_part):
                 errors.append(
-                    f"{rel_path}:{lineno}: forbidden border stroke inside segmented control / badge / chip surface"
+                    f"{rel_path}:{lineno}: forbidden border stroke inside segmented control / badge / chip / menu surface"
                 )
             opens = code_part.count("{")
             closes = code_part.count("}")
             if opens > 0:
-                seen_open_brace = True
-            brace_depth += opens - closes
-            if seen_open_brace and brace_depth <= 0:
+                seen_borderless_open = True
+            borderless_depth += opens - closes
+            if seen_borderless_open and borderless_depth <= 0:
                 in_borderless_fn = False
-                seen_open_brace = False
+                seen_borderless_open = False
+
+        # 4. Zero bare hex color literals outside theme.rs / cat_avatar.rs / icons.rs.
+        if not allow_hex:
+            for hm in HEX_LITERAL_RE.finditer(code_part):
+                hex6 = hm.group(1) or hm.group(2)
+                if hex6:
+                    errors.append(
+                        f"{rel_path}:{lineno}: bare hex color literal #{hex6.upper()} forbidden outside theme.rs/cat_avatar.rs/icons.rs; use FrostPalette token"
+                    )
+
+        # 5. Zero blue / Azure on CTA / keycap / active row fills.
+        if CTA_OR_ACTIVE_LINE_RE.search(code_part):
+            if BLUE_NAME_RE.search(code_part):
+                errors.append(
+                    f"{rel_path}:{lineno}: Azure/blue CTA or active-row token name forbidden; use neutral Frost v2 keycap/row fill"
+                )
+            for hm in HEX_LITERAL_RE.finditer(code_part):
+                hex6 = hm.group(1) or hm.group(2)
+                if hex6 and is_blue_rgb(hex6):
+                    errors.append(
+                        f"{rel_path}:{lineno}: Azure/blue CTA or active-row literal #{hex6.upper()} forbidden"
+                    )
+
+        if not in_primary_btn_fn and PRIMARY_BTN_FN_RE.search(code_part):
+            in_primary_btn_fn = True
+            seen_primary_open = False
+            primary_depth = 0
+        if in_primary_btn_fn:
+            if BLUE_NAME_RE.search(code_part) or "state_info" in code_part:
+                errors.append(
+                    f"{rel_path}:{lineno}: Azure/blue color forbidden inside primary_button; use keycap_bg/keycap_fg"
+                )
+            for hm in HEX_LITERAL_RE.finditer(code_part):
+                hex6 = hm.group(1) or hm.group(2)
+                if hex6 and is_blue_rgb(hex6):
+                    errors.append(
+                        f"{rel_path}:{lineno}: Azure/blue literal #{hex6.upper()} forbidden inside primary_button"
+                    )
+            opens = code_part.count("{")
+            closes = code_part.count("}")
+            if opens > 0:
+                seen_primary_open = True
+            primary_depth += opens - closes
+            if seen_primary_open and primary_depth <= 0:
+                in_primary_btn_fn = False
+                seen_primary_open = False
 
     return errors
 
 
 def run_self_tests() -> None:
-    assert check_rust_source("ok.rs", 'let x = text("Peer Agent");') == []
-    assert len(check_rust_source("emoji.rs", 'let x = text("Cat \U0001F431");')) == 1
-    assert len(check_rust_source("arrow.rs", 'let x = text("Next \u2192");')) == 1
-    assert len(check_rust_source("blue_focus.rs", "let focus_ring = rgb(0x2563EB);")) == 1
-    assert check_rust_source("neutral_focus.rs", "let focus_ring = rgba(0x1A1B1E8F);") == []
+    assert check_rust_source("src/ui/shell.rs", 'let x = text("Peer Agent");') == []
+    assert len(check_rust_source("src/ui/shell.rs", 'let x = text("Cat \U0001F431");')) == 1
+    assert len(check_rust_source("src/ui/shell.rs", 'let x = text("Next \u2192");')) == 1
+    assert len(check_rust_source("src/ui/theme.rs", "let focus_ring = rgb(0x2563EB);")) == 1
+    assert check_rust_source("src/ui/theme.rs", "let focus_ring = rgba(0x1A1B1E8F);") == []
     seg_bad = "fn theme_segmented_control() -> View {\n    view().border_1()\n}\n"
-    assert len(check_rust_source("seg.rs", seg_bad)) == 1
+    assert len(check_rust_source("src/ui/controls.rs", seg_bad)) == 1
     seg_ok = "fn theme_segmented_control() -> View {\n    view().bg(fill)\n}\n"
-    assert check_rust_source("seg_ok.rs", seg_ok) == []
+    assert check_rust_source("src/ui/controls.rs", seg_ok) == []
+    # Rule 4: bare hex forbidden outside allowlisted files.
+    assert len(check_rust_source("src/ui/roster.rs", "let bad = rgb(0x1A1B1E);")) == 1
+    assert check_rust_source("src/ui/theme.rs", "let ok = rgb(0x1A1B1E);") == []
+    assert check_rust_source("src/ui/cat_avatar.rs", 'const INK: &str = "#241F1E";') == []
+    assert check_rust_source("src/ui/icons.rs", "let hex = 0x18191B;") == []
+    # Rule 5: Azure/blue forbidden on keycap_bg / row_active_bg / primary_button.
+    assert len(check_rust_source("src/ui/theme.rs", "keycap_bg: c(0x2563EB),")) == 1
+    assert len(check_rust_source("src/ui/theme.rs", "row_active_bg: c(0x1D4ED8),")) == 1
+    cta_bad = "fn primary_button() -> View {\n    view().bg(p.state_info)\n}\n"
+    assert len(check_rust_source("src/ui/controls.rs", cta_bad)) == 1
+    assert check_rust_source("src/ui/theme.rs", "keycap_bg: c(0x1A1B1E),") == []
 
 
 def check_directory(src_dir: Path) -> list:
