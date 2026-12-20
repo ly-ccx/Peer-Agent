@@ -33,3 +33,10 @@ nsh-platform-linux = { version = "=0.10.1", default-features = false, features =
 nsh-engine = { version = "=0.10.1", default-features = false }
 nsh-testing = { version = "=0.10.1", default-features = false }
 tempfile = "3.23.0"
+
+# Match workspace release optimization for compact pure-Rust desktop binary size
+# while preserving parallel thin-LTO build speed (ADR 166 §8.3).
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

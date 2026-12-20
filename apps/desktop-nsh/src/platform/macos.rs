@@ -277,7 +277,7 @@ fn run_silent_perf_probe() -> ExitCode {
         if bridge.snapshot().ready {
             break;
         }
-        pump_run_loop(&app, Duration::from_millis(5));
+        wait_run_loop_once(&app, Duration::from_millis(2));
     }
     let core_ready_ms = process_start.elapsed().as_secs_f64() * 1000.0;
 

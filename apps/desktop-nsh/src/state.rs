@@ -720,7 +720,14 @@ impl RuntimeBridge {
                     let _ = rpc.ensure_global_bot().await;
 
                     if let Ok(snap) = rpc.bootstrap().await {
-                        hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                        let locale = snap.settings.effective_locale().to_owned();
+                        let bots_snapshot = snap.bots.clone();
+                        apply_bootstrap(&bridge, snap);
+                        let rpc_bg = rpc.clone();
+                        let bridge_bg = Arc::clone(&bridge);
+                        tokio::spawn(async move {
+                            hydrate_sidecars(&rpc_bg, &bridge_bg, locale, bots_snapshot).await;
+                        });
                     } else {
                         bridge.update_snapshot(|s| {
                             s.connected = true;
@@ -1623,7 +1630,15 @@ async fn hydrate_bootstrap_and_sidecars(
     let locale = snap.settings.effective_locale().to_owned();
     let bots_snapshot = snap.bots.clone();
     apply_bootstrap(bridge, snap);
+    hydrate_sidecars(rpc, bridge, locale, bots_snapshot).await;
+}
 
+async fn hydrate_sidecars(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    locale: String,
+    bots_snapshot: Vec<BotListItem>,
+) {
     // Hydrate dynamic runtime/model/effort catalog from Peer Core (zero hardcoded models).
     if let Ok(catalog) = rpc.load_runtime_catalog().await {
         bridge.update_snapshot(|s| {
@@ -1682,9 +1697,6 @@ async fn hydrate_bootstrap_and_sidecars(
             });
         }
     }
-    bridge.update_snapshot(|s| {
-        s.ready = true;
-    });
 }
 
 async fn hydrate_conversation_window(
@@ -1991,6 +2003,7 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         s.workspaces = snap.workspaces;
         s.global_pinned = snap.global_preferences.pinned;
         s.last_error = None;
+        s.ready = true;
     });
     if let Some(theme) = default_theme
         && !bridge.is_embedded_capture()
