@@ -5,4 +5,5 @@
 pub mod platform;
 pub mod rpc;
 pub mod state;
+pub mod state_wave4;
 pub mod ui;

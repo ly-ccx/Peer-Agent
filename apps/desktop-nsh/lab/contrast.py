@@ -310,6 +310,93 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
             "passed": True,
         }
 
+    if kind == "settings":
+        # Full-width Settings Center: 224pt (448px @2x) left nav + 100% full-width right paper card
+        # extending all the way to the right margin (~2520px) with ZERO centered black gutters.
+        nav_hist = region_histogram(rgb, width, height, (24, 120, 424, 1620), step=2)
+        paper_hist = region_histogram(rgb, width, height, (480, 120, 2500, 1650), step=2)
+        right_edge_hist = region_histogram(rgb, width, height, (2180, 140, 2516, 1640), step=2)
+        text_hist = region_histogram(rgb, width, height, (480, 120, 2510, 1650), step=1)
+
+        if not is_dark:
+            nav_surf = audit_surface(nav_hist, "#EFEFF1", 4000, tolerance=12)
+            paper_surf = audit_surface(paper_hist, "#FAFAFB", 15000, tolerance=10)
+            right_edge_surf = audit_surface(right_edge_hist, "#FAFAFB", 3000, tolerance=12)
+            bgs = [hex_to_rgb(paper_surf["sampled"])]
+            primary_ink = audit_ink_contrast(text_hist, "#1A1B1E", bgs, min_pixels=40, tolerance=18)
+            secondary_ink = audit_ink_contrast(text_hist, "#585B64", bgs, min_pixels=30, tolerance=14)
+        else:
+            nav_surf = audit_surface(
+                nav_hist, "#151518", 4000, tolerance=12, max_spread=max_spread
+            )
+            paper_surf = audit_surface(
+                paper_hist, "#19191C", 15000, tolerance=12, max_spread=max_spread
+            )
+            right_edge_surf = audit_surface(
+                right_edge_hist, "#19191C", 3000, tolerance=14, max_spread=max_spread
+            )
+            bgs = [hex_to_rgb(paper_surf["sampled"])]
+            primary_ink = audit_ink_contrast(text_hist, "#F2F3F5", bgs, min_pixels=40, tolerance=20)
+            secondary_ink = audit_ink_contrast(text_hist, "#A1A5AE", bgs, min_pixels=30, tolerance=16)
+
+        return {
+            "file": path.name,
+            "width": width,
+            "height": height,
+            "sha256": sha256,
+            "theme": theme,
+            "kind": kind,
+            "surfaces": {
+                "settingsNav": nav_surf,
+                "settingsPaper": paper_surf,
+                "rightFullWidthEdge": right_edge_surf,
+            },
+            "contrast": {
+                "primaryText": primary_ink,
+                "secondaryText": secondary_ink,
+            },
+            "passed": True,
+        }
+
+    if kind == "cat_drawer":
+        # BotSettingsTab slide-over drawer with live CatAvatarWorkshop on the right side (460pt = 920px @2x).
+        drawer_hist = region_histogram(rgb, width, height, (1640, 80, 2536, 1680), step=2)
+        drawer_text_hist = region_histogram(rgb, width, height, (1640, 80, 2536, 1680), step=1)
+        cat_region = region_histogram(rgb, width, height, (1640, 180, 2536, 1080), step=1)
+
+        if not is_dark:
+            drawer_surf = audit_surface(drawer_hist, "#FAFAFB", 10000, tolerance=12)
+            bgs = [hex_to_rgb(drawer_surf["sampled"])]
+            primary_ink = audit_ink_contrast(drawer_text_hist, "#1A1B1E", bgs, min_pixels=40, tolerance=18)
+            secondary_ink = audit_ink_contrast(drawer_text_hist, "#585B64", bgs, min_pixels=30, tolerance=14)
+        else:
+            drawer_surf = audit_surface(
+                drawer_hist, "#19191C", 10000, tolerance=12, max_spread=max_spread
+            )
+            bgs = [hex_to_rgb(drawer_surf["sampled"])]
+            primary_ink = audit_ink_contrast(drawer_text_hist, "#F2F3F5", bgs, min_pixels=40, tolerance=20)
+            secondary_ink = audit_ink_contrast(drawer_text_hist, "#A1A5AE", bgs, min_pixels=30, tolerance=16)
+
+        _cat_hits, cat_ink_pixels = match_target(cat_region, "#241F1E", min_pixels=120, tolerance=6)
+
+        return {
+            "file": path.name,
+            "width": width,
+            "height": height,
+            "sha256": sha256,
+            "theme": theme,
+            "kind": kind,
+            "surfaces": {
+                "drawerPaper": drawer_surf,
+            },
+            "contrast": {
+                "primaryText": primary_ink,
+                "secondaryText": secondary_ink,
+            },
+            "catInkPixels": cat_ink_pixels,
+            "passed": True,
+        }
+
     if kind == "workbench":
         # Standalone NativeResourceWindow / Workbench DiffView audit
         chrome_hist = region_histogram(rgb, width, height, (20, 8, 2540, 92), step=2)
@@ -484,6 +571,12 @@ def main() -> int:
         parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
+    wave4_expected = [
+        ("wave4-settings-engines-paper-2x.png", "settings", "paper"),
+        ("wave4-settings-engines-obsidian-2x.png", "settings", "obsidian"),
+        ("wave4-cat-workshop-usage-paper-2x.png", "cat_drawer", "paper"),
+        ("wave4-cat-workshop-usage-obsidian-2x.png", "cat_drawer", "obsidian"),
+    ]
     wave3_expected = [
         ("wave3-matter-detail-paper-2x.png", "shell", "paper"),
         ("wave3-matter-detail-obsidian-2x.png", "shell", "obsidian"),
@@ -502,10 +595,13 @@ def main() -> int:
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_wave4 = any((shots_dir / name).is_file() for name, _, _ in wave4_expected)
     has_wave3 = any((shots_dir / name).is_file() for name, _, _ in wave3_expected)
     has_wave2 = any((shots_dir / name).is_file() for name, _, _ in wave2_expected)
     has_wave1 = any((shots_dir / name).is_file() for name, _, _ in wave1_expected)
-    if has_wave3 and not has_wave1:
+    if has_wave4 and not has_wave1:
+        expected = wave4_expected
+    elif has_wave3 and not has_wave1:
         expected = wave3_expected
     elif has_wave2 and not has_wave1:
         expected = wave2_expected

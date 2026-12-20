@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod airspace;
+pub mod automations;
+pub mod bot_settings;
 pub mod canvas;
+pub mod capabilities;
 pub mod cat_avatar;
 pub mod composer;
 pub mod controls;
@@ -13,11 +16,15 @@ pub mod i18n;
 pub mod icons;
 pub mod matter;
 pub mod mermaid;
+pub mod modals;
+pub mod qr;
 pub mod resource_window;
 pub mod roster;
 pub mod roster_menu;
 pub mod roster_peek;
+pub mod settings;
 pub mod shell;
+pub mod shell_wave4;
 pub mod showcase;
 pub mod sidebar_tools;
 pub mod theme;

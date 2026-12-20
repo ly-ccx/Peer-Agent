@@ -19,7 +19,7 @@ use std::{
 };
 
 use nsh_core::{
-    color::Hsla,
+    color::{Hsla, rgb},
     element::{ImageSrc, View, image, svg},
     geometry::px,
     prelude::*,
@@ -340,6 +340,41 @@ impl CatBgTheme {
         }
     }
 
+    pub fn swatch_hsla(self) -> Hsla {
+        let hex: u32 = match self {
+            Self::Indigo => 0x5B7CFA,
+            Self::Coral => 0xF06A5C,
+            Self::Amber => 0xF2A93B,
+            Self::Mint => 0x5AB885,
+            Self::Lavender => 0xA47CF0,
+            Self::Rose => 0xEA72A5,
+            Self::Aqua => 0x55BAC7,
+            Self::Stone => 0x9E9B93,
+        };
+        rgb(hex).into()
+    }
+
+    pub const fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Indigo, true) => "晴空蓝",
+            (Self::Indigo, false) => "Indigo",
+            (Self::Coral, true) => "珊瑚红",
+            (Self::Coral, false) => "Coral",
+            (Self::Amber, true) => "暖琥珀",
+            (Self::Amber, false) => "Amber",
+            (Self::Mint, true) => "薄荷青",
+            (Self::Mint, false) => "Mint",
+            (Self::Lavender, true) => "薰衣草",
+            (Self::Lavender, false) => "Lavender",
+            (Self::Rose, true) => "蔷薇粉",
+            (Self::Rose, false) => "Rose",
+            (Self::Aqua, true) => "海盐蓝",
+            (Self::Aqua, false) => "Aqua",
+            (Self::Stone, true) => "暖石炭",
+            (Self::Stone, false) => "Stone",
+        }
+    }
+
     /// Resolves modern and legacy hex keys (`botCatParts.ts#resolveCatTheme`).
     pub fn from_color(raw: &str) -> Self {
         let lower = raw.trim().to_ascii_lowercase();
@@ -475,6 +510,27 @@ impl CatHeadAccessory {
         }
     }
 
+    pub const fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::None, true) => "无头饰",
+            (Self::None, false) => "None",
+            (Self::Beret, true) => "贝雷帽",
+            (Self::Beret, false) => "Beret",
+            (Self::Glasses, true) => "圆框眼镜",
+            (Self::Glasses, false) => "Glasses",
+            (Self::Beanie, true) => "毛线帽",
+            (Self::Beanie, false) => "Beanie",
+            (Self::Vermeer, true) => "珍珠耳环",
+            (Self::Vermeer, false) => "Pearl",
+            (Self::Straw, true) => "草帽",
+            (Self::Straw, false) => "Straw",
+            (Self::Headphones, true) => "头戴耳机",
+            (Self::Headphones, false) => "Headphones",
+            (Self::Crown, true) => "小皇冠",
+            (Self::Crown, false) => "Crown",
+        }
+    }
+
     pub fn from_id(raw: Option<&str>) -> Self {
         match raw.unwrap_or("none").trim().to_ascii_lowercase().as_str() {
             "beret" => Self::Beret,
@@ -525,6 +581,25 @@ impl CatNeckAccessory {
         }
     }
 
+    pub const fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::None, true) => "无颈饰",
+            (Self::None, false) => "None",
+            (Self::Bowtie, true) => "领结",
+            (Self::Bowtie, false) => "Bowtie",
+            (Self::Scarf, true) => "围巾",
+            (Self::Scarf, false) => "Scarf",
+            (Self::Sweater, true) => "毛衣",
+            (Self::Sweater, false) => "Sweater",
+            (Self::Moon, true) => "弯月项圈",
+            (Self::Moon, false) => "Moon",
+            (Self::Sailor, true) => "水手领",
+            (Self::Sailor, false) => "Sailor",
+            (Self::Cape, true) => "披风",
+            (Self::Cape, false) => "Cape",
+        }
+    }
+
     pub fn from_id(raw: Option<&str>) -> Self {
         match raw.unwrap_or("none").trim().to_ascii_lowercase().as_str() {
             "bowtie" => Self::Bowtie,
@@ -572,6 +647,26 @@ impl BotAvatarSpec {
         }
     }
 
+    /// Generates a fresh shuffled cat look distinct from `self` for `CatAvatarWorkshop`.
+    pub fn shuffled(self, step: usize) -> Self {
+        let coat_idx = CatCoat::ALL
+            .iter()
+            .position(|&c| c == self.coat)
+            .unwrap_or(0);
+        let theme_idx = CatBgTheme::ALL
+            .iter()
+            .position(|&t| t == self.theme)
+            .unwrap_or(0);
+        let head_idx = (step * 3 + 1) % CatHeadAccessory::ALL.len();
+        let neck_idx = (step * 5 + 2) % CatNeckAccessory::ALL.len();
+        Self {
+            coat: CatCoat::ALL[(coat_idx + 1 + (step % 7)) % CatCoat::ALL.len()],
+            theme: CatBgTheme::ALL[(theme_idx + 1 + ((step * 2) % 7)) % CatBgTheme::ALL.len()],
+            head: CatHeadAccessory::ALL[head_idx],
+            neck: CatNeckAccessory::ALL[neck_idx],
+        }
+    }
+
     /// Resolves a Core protocol generated avatar record with legacy variant rotation compatibility.
     pub fn from_generated_fields(
         shape: &str,
@@ -597,6 +692,18 @@ impl BotAvatarSpec {
             theme: CatBgTheme::from_color(color),
             head: CatHeadAccessory::from_id(head),
             neck: CatNeckAccessory::from_id(neck),
+        }
+    }
+
+    /// Converts this resolved spec back into the protocol [`crate::rpc::BotAvatarModel`].
+    pub fn to_model(self) -> crate::rpc::BotAvatarModel {
+        crate::rpc::BotAvatarModel::Generated {
+            shape: self.coat.shape_key().to_owned(),
+            color: self.theme.color_key().to_owned(),
+            variant: Some(0),
+            head: Some(self.head.id().to_owned()),
+            neck: Some(self.neck.id().to_owned()),
+            backdrop: Some(true),
         }
     }
 }

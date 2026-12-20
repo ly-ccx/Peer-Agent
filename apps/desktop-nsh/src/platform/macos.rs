@@ -10,10 +10,11 @@
 //!   4. `wave1-cats-icons-obsidian-2x.png`
 
 use crate::{
+    rpc::SettingsSection,
     state::{
         AppCommand, CapturePopoverMode, RightPanelRoute, RuntimeBridge, ShellViewMode,
         apply_wave1_verification_fixture, apply_wave2_verification_fixture,
-        apply_wave3_verification_fixture,
+        apply_wave3_verification_fixture, apply_wave4_verification_fixture,
     },
     ui::{self, theme::FrostTheme},
 };
@@ -150,6 +151,8 @@ struct ShotSpec {
     select_bot_idx: Option<usize>,
     popover: CapturePopoverMode,
     right_route: Option<RightPanelRoute>,
+    settings_section: Option<SettingsSection>,
+    bot_drawer_open: bool,
 }
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
@@ -237,9 +240,14 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let capture_suite = env::var("PEER_NSH_CAPTURE_SUITE").unwrap_or_default();
     let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
     let is_wave3 = capture_suite.eq_ignore_ascii_case("wave3");
+    let is_wave4 = capture_suite.eq_ignore_ascii_case("wave4");
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
-    if is_wave3 {
+    if is_wave4 {
+        bridge.update_snapshot(apply_wave4_verification_fixture);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(320));
+    } else if is_wave3 {
         bridge.update_snapshot(apply_wave3_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
@@ -253,7 +261,58 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs: Vec<ShotSpec> = if is_wave3 {
+    let specs: Vec<ShotSpec> = if is_wave4 {
+        vec![
+            ShotSpec {
+                key: "settingsEnginesPaper",
+                file: "wave4-settings-engines-paper-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Runtimes),
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "settingsEnginesObsidian",
+                file: "wave4-settings-engines-obsidian-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Runtimes),
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "catWorkshopUsagePaper",
+                file: "wave4-cat-workshop-usage-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(1),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: true,
+            },
+            ShotSpec {
+                key: "catWorkshopUsageObsidian",
+                file: "wave4-cat-workshop-usage-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(1),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: true,
+            },
+        ]
+    } else if is_wave3 {
         vec![
             ShotSpec {
                 key: "matterDetailPaper",
@@ -264,6 +323,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
                 right_route: Some(RightPanelRoute::MatterDetail("matter-w3-593".to_owned())),
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "matterDetailObsidian",
@@ -274,6 +335,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
                 right_route: Some(RightPanelRoute::MatterDetail("matter-w3-593".to_owned())),
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "workbenchDiffPaper",
@@ -284,6 +347,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "workbenchDiffObsidian",
@@ -294,6 +359,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
         ]
     } else if is_wave2 {
@@ -307,6 +374,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "conversationObsidian",
@@ -317,6 +386,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: Some(0),
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "groupComposerPaper",
@@ -327,6 +398,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::MentionPicker,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "groupComposerObsidian",
@@ -337,6 +410,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::MentionPicker,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
         ]
     } else {
@@ -350,6 +425,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "shellObsidian",
@@ -360,6 +437,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "catsIconsPaper",
@@ -370,6 +449,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
             ShotSpec {
                 key: "catsIconsObsidian",
@@ -380,6 +461,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 select_bot_idx: None,
                 popover: CapturePopoverMode::None,
                 right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
             },
         ]
     };
@@ -390,11 +473,16 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let mut shots_json = serde_json::Map::new();
 
     for spec in &specs {
-        bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
-        if let Some(gid) = spec.select_group {
-            bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
-        } else if let Some(idx) = spec.select_bot_idx {
-            bridge.send_ui_command(AppCommand::SelectBot(idx));
+        if let Some(sec) = spec.settings_section {
+            bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
+        } else {
+            bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
+            if let Some(gid) = spec.select_group {
+                bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
+            } else if let Some(idx) = spec.select_bot_idx {
+                bridge.send_ui_command(AppCommand::SelectBot(idx));
+            }
+            bridge.send_ui_command(AppCommand::SetBotDrawerOpen(spec.bot_drawer_open));
         }
         bridge.send_ui_command(AppCommand::SetCapturePopover(spec.popover));
         if let Some(ref route) = spec.right_route {

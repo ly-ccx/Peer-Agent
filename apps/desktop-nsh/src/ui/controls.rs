@@ -8,7 +8,14 @@
 
 #![forbid(unsafe_code)]
 
-use nsh_core::{color::Hsla, element::View, geometry::px, prelude::*};
+use std::rc::Rc;
+
+use nsh_core::{
+    color::Hsla,
+    element::{View, input},
+    geometry::{px, relative},
+    prelude::*,
+};
 
 use crate::ui::{
     icons::{PeerIconName, peer_icon},
@@ -242,6 +249,18 @@ pub fn segmented_control<T: Copy + Eq + 'static>(
     selected: Signal<T>,
     options: Vec<(T, String)>,
 ) -> View {
+    segmented_control_on_change(theme, selected, options, Rc::new(|_| {}))
+}
+
+/// Frost v2 borderless segmented control with an explicit synchronous `on_change` callback
+/// fired whenever the user selects an option (avoids outer `.on_press` wrappers that get
+/// consumed by inner buttons).
+pub fn segmented_control_on_change<T: Copy + Eq + 'static>(
+    theme: Signal<FrostTheme>,
+    selected: Signal<T>,
+    options: Vec<(T, String)>,
+    on_change: Rc<dyn Fn(T)>,
+) -> View {
     let mut track = view()
         .p(px(3.0))
         .rounded(px(RADIUS_CONTROL))
@@ -251,6 +270,7 @@ pub fn segmented_control<T: Copy + Eq + 'static>(
         .gap(px(2.0));
 
     for (value, label_text) in options {
+        let cb = Rc::clone(&on_change);
         let chip = view()
             .px(px(10.0))
             .py(px(4.0))
@@ -271,7 +291,10 @@ pub fn segmented_control<T: Copy + Eq + 'static>(
                     s
                 }
             })
-            .on_press(move || selected.set(value))
+            .on_press(move || {
+                selected.set(value);
+                cb(value);
+            })
             .label(label_text.clone())
             .child(
                 text(label_text)
@@ -299,8 +322,19 @@ pub fn choice_strip<T: Copy + Eq + 'static>(
     selected: Signal<T>,
     options: Vec<(T, String)>,
 ) -> View {
+    choice_strip_on_change(theme, selected, options, Rc::new(|_| {}))
+}
+
+/// Frost v2 borderless choice strip with synchronous `on_change` callback.
+pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
+    theme: Signal<FrostTheme>,
+    selected: Signal<T>,
+    options: Vec<(T, String)>,
+    on_change: Rc<dyn Fn(T)>,
+) -> View {
     let mut row = view().flex_row().items_center().gap(px(6.0));
     for (value, label_text) in options {
+        let cb = Rc::clone(&on_change);
         let item = view()
             .px(px(12.0))
             .py(px(5.0))
@@ -314,7 +348,10 @@ pub fn choice_strip<T: Copy + Eq + 'static>(
                     p.control_fill
                 }
             })
-            .on_press(move || selected.set(value))
+            .on_press(move || {
+                selected.set(value);
+                cb(value);
+            })
             .label(label_text.clone())
             .child(
                 text(label_text)
@@ -341,6 +378,16 @@ pub fn frost_switch(
     checked: Signal<bool>,
     label_text: impl Into<String>,
 ) -> View {
+    frost_switch_on_change(theme, checked, label_text, Rc::new(|_| {}))
+}
+
+/// Frost v2 boolean switch with synchronous `on_change(next_checked)` callback.
+pub fn frost_switch_on_change(
+    theme: Signal<FrostTheme>,
+    checked: Signal<bool>,
+    label_text: impl Into<String>,
+    on_change: Rc<dyn Fn(bool)>,
+) -> View {
     let title = label_text.into();
     let ring = move || theme.get().palette().focus_ring;
 
@@ -349,7 +396,11 @@ pub fn frost_switch(
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
-        .on_press(move || checked.update(|v| *v = !*v))
+        .on_press(move || {
+            let next = !checked.get_untracked();
+            checked.set(next);
+            on_change(next);
+        })
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
@@ -534,5 +585,406 @@ pub fn empty_state(
             text(body)
                 .text_size(px(FONT_SIZE_BODY))
                 .text_color(move || theme.get().palette().graphite_soft),
+        )
+}
+
+/// Soft concave borderless Frost v2 text input (`control_fill`, `32pt` height,
+/// zero hard stroke, neutral graphite focus ring).
+pub fn recessed_input(
+    theme: Signal<FrostTheme>,
+    value: impl Fn() -> String + Copy + 'static,
+    placeholder_text: impl Into<String>,
+    aria_label: impl Into<String>,
+    on_change: impl Fn(&str) + 'static,
+) -> View {
+    let ph = placeholder_text.into();
+    let lbl = aria_label.into();
+    let ring = move || theme.get().palette().focus_ring;
+    view().w_full().child(
+        input()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(move || theme.get().palette().control_fill)
+            .text_size(px(FONT_SIZE_BODY))
+            .text_color(move || theme.get().palette().graphite_base)
+            .placeholder(ph)
+            .placeholder_color(move || theme.get().palette().graphite_mute)
+            .caret_color(move || theme.get().palette().graphite_base)
+            .focus_visible(move |s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(1.0))
+                    .outline_color(ring())
+            })
+            .value(value)
+            .on_change(on_change)
+            .label(lbl),
+    )
+}
+
+/// Strictly neutral Frost v2 slider (zero blue fill/thumb!): uses neutral graphite /
+/// warm-white track fill and solid circular thumb, with `-` / `+` accessible step controls.
+#[allow(clippy::too_many_arguments)]
+pub fn frost_slider(
+    theme: Signal<FrostTheme>,
+    label_text: impl Into<String>,
+    value: Signal<i32>,
+    min_val: i32,
+    max_val: i32,
+    step: i32,
+    unit_suffix: &'static str,
+    on_change: Rc<dyn Fn(i32)>,
+) -> View {
+    let title = label_text.into();
+    let span = (max_val - min_val).max(1);
+    let dec_cb = Rc::clone(&on_change);
+    let inc_cb = Rc::clone(&on_change);
+    let bar_cb = Rc::clone(&on_change);
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            text(title.clone())
+                .text_size(px(FONT_SIZE_BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme.get().palette().graphite_base),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_button(
+                    theme,
+                    PeerIconName::Minus,
+                    12.0,
+                    24.0,
+                    format!("{title} -"),
+                    || false,
+                    move || {
+                        let next = (value.get_untracked() - step).clamp(min_val, max_val);
+                        value.set(next);
+                        dec_cb(next);
+                    },
+                ))
+                .child(dynamic(move || {
+                    let p = theme.get().palette();
+                    let cur = value.get().clamp(min_val, max_val);
+                    let pct = ((cur - min_val) as f32 / span as f32).clamp(0.0, 1.0);
+                    let track_w = 148.0_f32;
+                    let fill_w = (track_w * pct).clamp(12.0, track_w);
+                    let next_step_cb = Rc::clone(&bar_cb);
+                    let step_targets: [i32; 5] = [
+                        min_val,
+                        min_val + span / 4,
+                        min_val + span / 2,
+                        min_val + (span * 3) / 4,
+                        max_val,
+                    ];
+
+                    let mut stops = view()
+                        .absolute()
+                        .inset_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_between();
+                    for target in step_targets {
+                        let cb = Rc::clone(&next_step_cb);
+                        stops = stops.child(view().flex_1().h(px(20.0)).cursor_pointer().on_press(
+                            move || {
+                                value.set(target);
+                                cb(target);
+                            },
+                        ));
+                    }
+
+                    view()
+                        .w(px(track_w))
+                        .h(px(20.0))
+                        .relative()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            view()
+                                .w(px(track_w))
+                                .h(px(4.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.slider_track)
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .w(px(fill_w))
+                                        .h(px(4.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(p.slider_fill),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .left(px((fill_w - 7.0).clamp(0.0, track_w - 14.0)))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.slider_thumb),
+                        )
+                        .child(stops)
+                }))
+                .child(icon_button(
+                    theme,
+                    PeerIconName::Plus,
+                    12.0,
+                    24.0,
+                    format!("{title} +"),
+                    || false,
+                    move || {
+                        let next = (value.get_untracked() + step).clamp(min_val, max_val);
+                        value.set(next);
+                        inc_cb(next);
+                    },
+                ))
+                .child(dynamic(move || {
+                    let cur = value.get();
+                    text(format!("{cur}{unit_suffix}"))
+                        .w(px(44.0))
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.get().palette().graphite_soft)
+                })),
+        )
+}
+
+/// Entry inside a strictly borderless Frost v2 overflow (`···`) popover menu.
+#[derive(Clone)]
+pub struct OverflowMenuAction {
+    pub key: String,
+    pub label: String,
+    pub icon: Option<PeerIconName>,
+    pub danger: bool,
+    pub on_select: Rc<dyn Fn()>,
+}
+
+/// Frost v2 restrained header `···` borderless overflow menu (zero borders on menu rows,
+/// hover `menu_item_hover` only).
+pub fn overflow_ellipsis_menu(
+    theme: Signal<FrostTheme>,
+    open: Signal<bool>,
+    aria_label: impl Into<String>,
+    items: Vec<OverflowMenuAction>,
+    on_toggle_open: Rc<dyn Fn(bool)>,
+) -> View {
+    let trigger_label = aria_label.into();
+    let toggle_cb = Rc::clone(&on_toggle_open);
+    let close_cb = Rc::clone(&on_toggle_open);
+
+    view()
+        .relative()
+        .flex_shrink_0()
+        .child(icon_button(
+            theme,
+            PeerIconName::Ellipsis,
+            15.0,
+            32.0,
+            trigger_label,
+            move || open.get(),
+            move || {
+                let next = !open.get_untracked();
+                open.set(next);
+                toggle_cb(next);
+            },
+        ))
+        .child(when(
+            move || open.get(),
+            move || {
+                let p = theme.get().palette();
+                let mut list = popover_card(theme)
+                    .w(px(196.0))
+                    .p(px(5.0))
+                    .flex_col()
+                    .gap(px(2.0));
+                for act in &items {
+                    let hover_bg = p.menu_item_hover;
+                    let cb = Rc::clone(&act.on_select);
+                    let close_inner = Rc::clone(&close_cb);
+                    let fg = if act.danger {
+                        p.state_danger
+                    } else {
+                        p.graphite_base
+                    };
+                    let mut row = view()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(RADIUS_CHIP))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_press(move || {
+                            open.set(false);
+                            close_inner(false);
+                            cb();
+                        })
+                        .label(act.label.clone());
+                    if let Some(ic) = act.icon {
+                        row = row.child(peer_icon(ic, 13.5, fg));
+                    }
+                    row = row.child(
+                        text(act.label.clone())
+                            .text_size(px(FONT_SIZE_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .text_color(fg),
+                    );
+                    list = list.child(row);
+                }
+
+                view()
+                    .absolute()
+                    .top(px(36.0))
+                    .right(px(0.0))
+                    .z_index(40)
+                    .child(list)
+                    .into_element()
+            },
+        ))
+}
+
+/// Frost v2 paper-card section container for Settings Center & Bot Drawer
+/// (`raised_section_card`, generous breathing padding, zero horizontal divider rules).
+pub fn settings_section_card(
+    theme: Signal<FrostTheme>,
+    title: impl Into<String>,
+    description: Option<String>,
+) -> View {
+    let heading = title.into();
+    let p = theme.get().palette();
+    let mut header = view().w_full().flex_col().gap(px(3.0)).child(
+        text(heading)
+            .text_size(px(FONT_SIZE_TITLE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.graphite_base),
+    );
+    if let Some(desc) = description
+        && !desc.trim().is_empty()
+    {
+        header = header.child(
+            text(desc)
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_soft),
+        );
+    }
+
+    raised_section_card(theme)
+        .w_full()
+        .p(px(18.0))
+        .flex_col()
+        .gap(px(14.0))
+        .child(header)
+}
+
+/// Single aligned row inside a Settings or Bot Drawer card (zero horizontal border lines,
+/// uniform vertical alignment between copy and control).
+pub fn settings_row(
+    theme: Signal<FrostTheme>,
+    label_text: impl Into<String>,
+    subtitle: Option<String>,
+    control: View,
+) -> View {
+    let p = theme.get().palette();
+    let mut copy = view().flex_1().min_w_0().flex_col().gap(px(2.0)).child(
+        text(label_text.into())
+            .text_size(px(FONT_SIZE_BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.graphite_base),
+    );
+    if let Some(sub) = subtitle
+        && !sub.trim().is_empty()
+    {
+        copy = copy.child(
+            text(sub)
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_soft),
+        );
+    }
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(copy)
+        .child(view().flex_shrink_0().child(control))
+}
+
+/// Single equal-width cell inside a 3-column full-width Settings summary grid.
+pub fn stat_summary_cell(
+    theme: Signal<FrostTheme>,
+    key_label: impl Into<String>,
+    value_label: impl Into<String>,
+    sub_label: Option<String>,
+) -> View {
+    let p = theme.get().palette();
+    let mut cell = raised_section_card(theme)
+        .flex_1()
+        .min_w_0()
+        .p(px(14.0))
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            text(key_label.into())
+                .text_size(px(FONT_SIZE_MICRO))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.graphite_soft),
+        )
+        .child(
+            text(value_label.into())
+                .text_size(px(FONT_SIZE_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .text_color(p.graphite_base),
+        );
+    if let Some(sub) = sub_label
+        && !sub.trim().is_empty()
+    {
+        cell = cell.child(
+            text(sub)
+                .text_size(px(FONT_SIZE_MICRO))
+                .truncate()
+                .text_color(p.graphite_fade),
+        );
+    }
+    cell
+}
+
+/// Borderless progress bar used by Usage Quota windows and budget meters.
+pub fn quota_meter_bar(theme: Signal<FrostTheme>, percent: f32, tone: StatusTone) -> View {
+    let p = theme.get().palette();
+    let clamped = percent.clamp(0.0, 100.0);
+    let fill_color = match tone {
+        StatusTone::Danger => p.state_danger,
+        StatusTone::Warn => p.state_warn,
+        StatusTone::Good => p.state_success,
+        StatusTone::Active => p.keycap_bg,
+        StatusTone::Neutral => p.graphite_soft,
+    };
+    view()
+        .w_full()
+        .h(px(5.0))
+        .rounded(px(RADIUS_PILL))
+        .bg(p.slider_track)
+        .overflow_hidden()
+        .child(
+            view()
+                .w(relative(clamped / 100.0))
+                .h(px(5.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(fill_color),
         )
 }

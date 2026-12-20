@@ -3,12 +3,40 @@
 
 #![forbid(unsafe_code)]
 
+pub mod automations;
+pub mod capabilities;
 pub mod conversation;
 pub mod group;
 pub mod matter;
 pub mod runtime;
+pub mod settings;
 pub mod types;
+pub mod usage;
 pub mod workbench;
+
+pub use automations::{
+    AutomationCenterState, AutomationProposalItem, AutomationRoutineItem, AutomationRunRecord,
+    decode_routines_list,
+};
+pub use capabilities::{
+    CapabilityWorkbenchState, CapabilityWorkbenchTab, InstalledSkillItem, MarketplaceSkillItem,
+    McpProjectedTool, McpServerRecord, decode_installed_skills, decode_mcp_servers,
+};
+pub use settings::{
+    AppearanceDiffStyle, BotMemoryCandidate, BotMemoryEntry, BotMemoryState, FullSettingsState,
+    GlobalSearchCategory, GlobalSearchHit, LlmProviderRecord, ModelRoutingRoleEntry,
+    ModelRoutingState, OAuthSessionPhase, OAuthSessionState, RemoteAccessState, RemotePairedDevice,
+    RemotePairingSession, RuntimeDirectoryEntry, RuntimeDirectoryState, SecurityCenterState,
+    SettingsSection, ShortcutBinding, UpdateCenterState, UpdateChannelPreference,
+    VaultApprovalRuleItem, VaultTemplateRecord, build_redacted_diagnostics_json,
+    decode_providers_list, decode_remote_access_state, decode_sandbox_status,
+    default_shortcut_bindings, resolve_settings_section,
+};
+pub use usage::{
+    CurrencyRateCatalog, DailyActivityPoint, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
+    UnifiedUsageState, UsageAttributionRow, UsageHeatmapCell, format_compact_tokens,
+    merge_usage_snapshot, sort_quota_channels,
+};
 
 pub use conversation::{
     AnswerDecisionRequest, ApprovalDecisionState, AttachmentKind, BotActivityNotification,
@@ -1258,6 +1286,547 @@ impl PeerRpcClient {
             .await
     }
 
+    // ── Wave 4: Settings, Runtimes, Providers, OAuth, Routing, Usage, Security, Remote, Bot Profile, Automations, Skills/MCP, Search ──
+
+    /// Updates arbitrary settings fields (`settings.update`).
+    pub async fn update_settings_patch(&self, patch: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("settings.update", patch).await
+    }
+
+    /// Sets UI display locale (`locale.set`).
+    pub async fn set_locale(&self, locale: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("locale.set", json!({ "locale": locale }))
+            .await
+    }
+
+    /// Reads redacted developer diagnostics (`developer_settings.diagnostics`).
+    pub async fn developer_diagnostics(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("developer_settings.diagnostics", json!({}))
+            .await
+    }
+
+    /// Lists runtime manifests (`runtime.manifests.list`).
+    pub async fn runtime_manifests_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.manifests.list", json!({}))
+            .await
+    }
+
+    /// Lists runtime instances (`runtime.instances.list`).
+    pub async fn runtime_instances_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.instances.list", json!({}))
+            .await
+    }
+
+    /// Sets default runtime instance (`runtime.instances.setDefault`).
+    pub async fn runtime_set_default(&self, instance_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "runtime.instances.setDefault",
+                json!({ "instanceId": instance_id }),
+            )
+            .await
+    }
+
+    /// Probes a runtime kind (`runtime.probe`).
+    pub async fn runtime_probe(&self, kind: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.probe", json!({ "kind": kind }))
+            .await
+    }
+
+    /// Installs a managed runtime (`runtime.install`).
+    pub async fn runtime_install(&self, manifest_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.install", json!({ "manifestId": manifest_id }))
+            .await
+    }
+
+    /// Releases idle runtime pool processes (`runtime.pool.release`).
+    pub async fn runtime_pool_release_all(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.pool.release", json!({ "all": true }))
+            .await
+    }
+
+    /// Lists configured LLM providers (`classic.llm.providers.list`).
+    pub async fn llm_providers_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.list", json!({}))
+            .await
+    }
+
+    /// Adds an LLM provider (`classic.llm.providers.add`).
+    pub async fn llm_provider_add(&self, payload: Value) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.add", payload)
+            .await
+    }
+
+    /// Updates an LLM provider (`classic.llm.providers.update`).
+    pub async fn llm_provider_update(&self, payload: Value) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.update", payload)
+            .await
+    }
+
+    /// Removes an LLM provider (`classic.llm.providers.remove`).
+    pub async fn llm_provider_remove(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.remove", json!({ "id": provider_id }))
+            .await
+    }
+
+    /// Tests LLM provider connectivity (`classic.llm.providers.test`).
+    pub async fn llm_provider_test(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.test", json!({ "id": provider_id }))
+            .await
+    }
+
+    /// Starts an LLM OAuth session (`classic.llm.oauth.start`).
+    pub async fn llm_oauth_start(&self, payload: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("classic.llm.oauth.start", payload).await
+    }
+
+    /// Cancels a pending LLM OAuth session (`classic.llm.oauth.cancel`).
+    pub async fn llm_oauth_cancel(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let params = match session_id {
+            Some(id) => json!({ "sessionId": id }),
+            None => json!({}),
+        };
+        self.inner.request("classic.llm.oauth.cancel", params).await
+    }
+
+    /// Reads pending LLM OAuth state (`classic.llm.oauth.pending`).
+    pub async fn llm_oauth_pending(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.oauth.pending", json!({}))
+            .await
+    }
+
+    /// Reads model routing config (`model_routing.get`).
+    pub async fn model_routing_get(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("model_routing.get", json!({})).await
+    }
+
+    /// Updates model routing config (`model_routing.update`).
+    pub async fn model_routing_update(&self, patch: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("model_routing.update", patch).await
+    }
+
+    /// Reads four-layer unified usage snapshot (`usage.snapshot`).
+    pub async fn usage_snapshot(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("usage.snapshot", json!({})).await
+    }
+
+    /// Reads classic usage summary stats (`classic.usage.stats`).
+    pub async fn usage_stats(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("classic.usage.stats", json!({})).await
+    }
+
+    /// Reads daily usage activity series (`classic.usage.daily`).
+    pub async fn usage_daily(&self, range: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.usage.daily", json!({ "range": range }))
+            .await
+    }
+
+    /// Reads ADR 142 channel budget (`classic.usage.channelBudget`).
+    pub async fn usage_channel_budget(&self, group_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.usage.channelBudget",
+                json!({ "groupId": group_id }),
+            )
+            .await
+    }
+
+    /// Saves ADR 142 channel budget & billing calibration (`classic.usage.saveChannelBudget`).
+    pub async fn usage_save_channel_budget(
+        &self,
+        group_id: &str,
+        revision: &str,
+        config: Value,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.usage.saveChannelBudget",
+                json!({
+                    "groupId": group_id,
+                    "revision": revision,
+                    "config": config,
+                }),
+            )
+            .await
+    }
+
+    /// Reads Vault summary (`vault.summary`).
+    pub async fn vault_summary(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("vault.summary", json!({})).await
+    }
+
+    /// Reads global rules (`vault.global_rules.get`).
+    pub async fn vault_global_rules_get(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("vault.global_rules.get", json!({}))
+            .await
+    }
+
+    /// Saves global rules (`vault.global_rules.set`).
+    pub async fn vault_global_rules_set(
+        &self,
+        content: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        map.insert("content".to_owned(), json!(content));
+        if let Some(rev) = expected_revision
+            && !rev.is_empty()
+        {
+            map.insert("expectedRevision".to_owned(), json!(rev));
+        }
+        self.inner
+            .request("vault.global_rules.set", Value::Object(map))
+            .await
+    }
+
+    /// Revokes a standing approval rule (`vault.rules.revoke`).
+    pub async fn vault_rule_revoke(&self, rule_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("vault.rules.revoke", json!({ "ruleId": rule_id }))
+            .await
+    }
+
+    /// Reads OS execution sandbox baseline status (`sandbox.status`).
+    pub async fn sandbox_status(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("sandbox.status", json!({})).await
+    }
+
+    /// Reads Computer Use policy (`computerUse.policy.get`).
+    pub async fn computer_use_policy_get(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("computerUse.policy.get", json!({ "version": 1 }))
+            .await
+    }
+
+    /// Updates Computer Use policy (`computerUse.policy.update`).
+    pub async fn computer_use_policy_update(&self, patch: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("computerUse.policy.update", patch).await
+    }
+
+    /// Triggers Computer Use immediate emergency stop (`computerUse.emergencyStop`).
+    pub async fn computer_use_emergency_stop(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("computerUse.emergencyStop", json!({ "version": 1 }))
+            .await
+    }
+
+    /// Reads ADR 155 mobile remote access status (`remoteAccess.status`).
+    pub async fn remote_access_status(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("remoteAccess.status", json!({})).await
+    }
+
+    /// Lists ADR 155 paired mobile devices (`remoteAccess.listDevices`).
+    pub async fn remote_access_list_devices(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("remoteAccess.listDevices", json!({}))
+            .await
+    }
+
+    /// Updates ADR 155 remote access configuration (`remoteAccess.setConfig`).
+    pub async fn remote_access_set_config(&self, patch: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("remoteAccess.setConfig", patch).await
+    }
+
+    /// Creates a new ADR 155 mobile pairing QR session (`remoteAccess.createPairing`).
+    pub async fn remote_access_create_pairing(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("remoteAccess.createPairing", json!({}))
+            .await
+    }
+
+    /// Revokes a paired ADR 155 mobile device (`remoteAccess.revokeDevice`).
+    pub async fn remote_access_revoke_device(
+        &self,
+        device_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "remoteAccess.revokeDevice",
+                json!({ "deviceId": device_id }),
+            )
+            .await
+    }
+
+    /// Updates a Bot profile (display name, description, avatar parts, runtime) (`project.profile.update`).
+    pub async fn update_bot_profile(&self, patch: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("project.profile.update", patch).await
+    }
+
+    /// Creates a folder-bound project Bot (`project.bot.create` with `kind: "folder"`).
+    pub async fn create_folder_bot(
+        &self,
+        display_name: &str,
+        folder_path: &str,
+    ) -> Result<BotMutationResponse, LocalCoreError> {
+        self.call_typed(
+            "project.bot.create",
+            json!({
+                "kind": "folder",
+                "displayName": display_name,
+                "folderPath": folder_path,
+            }),
+        )
+        .await
+    }
+
+    /// Lists Bot memories (`project.memory.list`).
+    pub async fn project_memory_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.memory.list",
+                json!({ "workspaceId": workspace_id }),
+            )
+            .await
+    }
+
+    /// Updates Bot global/project memory switches (`project.memory.setSwitches`).
+    pub async fn project_memory_set_switches(
+        &self,
+        workspace_id: &str,
+        global_enabled: bool,
+        project_enabled: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.memory.setSwitches",
+                json!({
+                    "workspaceId": workspace_id,
+                    "globalEnabled": global_enabled,
+                    "projectEnabled": project_enabled,
+                }),
+            )
+            .await
+    }
+
+    /// Resolves a pending memory candidate suggestion (`memory.candidates.resolve`).
+    pub async fn memory_candidate_resolve(
+        &self,
+        workspace_id: &str,
+        candidate_id: &str,
+        action: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "memory.candidates.resolve",
+                json!({
+                    "workspaceId": workspace_id,
+                    "candidateId": candidate_id,
+                    "action": action,
+                }),
+            )
+            .await
+    }
+
+    /// Cross-corpus Bot/Matter/Message/Memory search (`project.bot.search`).
+    pub async fn project_bot_search(
+        &self,
+        workspace_id: &str,
+        query: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.search",
+                json!({ "workspaceId": workspace_id, "query": query }),
+            )
+            .await
+    }
+
+    /// Lists routines & read-only watches (`routine.list`).
+    pub async fn routines_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("routine.list", json!({})).await
+    }
+
+    /// Reads routine scheduler runtime state (`routine.runtime_state`).
+    pub async fn routines_runtime_state(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("routine.runtime_state", json!({})).await
+    }
+
+    /// Creates a routine (`routine.create`).
+    pub async fn routine_create(&self, payload: Value) -> Result<Value, LocalCoreError> {
+        self.inner.request("routine.create", payload).await
+    }
+
+    /// Deletes a routine (`routine.delete`).
+    pub async fn routine_delete(&self, routine_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("routine.delete", json!({ "routineId": routine_id }))
+            .await
+    }
+
+    /// Triggers an immediate routine run (`routine.run_now`).
+    pub async fn routine_run_now(&self, routine_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("routine.run_now", json!({ "routineId": routine_id }))
+            .await
+    }
+
+    /// Pauses or resumes the routine scheduler (`routine.set_runtime_paused`).
+    pub async fn routines_set_paused(&self, paused: bool) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("routine.set_runtime_paused", json!({ "paused": paused }))
+            .await
+    }
+
+    /// Lists installed Skills (`classic.skills.list`).
+    pub async fn skills_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("classic.skills.list", json!({})).await
+    }
+
+    /// Enables or disables an installed Skill (`classic.skills.enable` / `disable`).
+    pub async fn skill_set_enabled(
+        &self,
+        skill_id: &str,
+        enabled: bool,
+    ) -> Result<Value, LocalCoreError> {
+        let method = if enabled {
+            "classic.skills.enable"
+        } else {
+            "classic.skills.disable"
+        };
+        self.inner
+            .request(method, json!({ "skillId": skill_id }))
+            .await
+    }
+
+    /// Queries SkillHub market (`classic.skills.skillhub_query`).
+    pub async fn skills_skillhub_query(
+        &self,
+        query: &str,
+        page: u32,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.skills.skillhub_query",
+                json!({ "query": query, "page": page }),
+            )
+            .await
+    }
+
+    /// Queries ADR 136 preserved Qoder Skill Market (`classic.skills.qoder_query`).
+    pub async fn skills_qoder_query(
+        &self,
+        query: &str,
+        page: u32,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.skills.qoder_query",
+                json!({ "query": query, "page": page }),
+            )
+            .await
+    }
+
+    /// Installs a Skill from SkillHub (`classic.skills.skillhub_install`).
+    pub async fn skills_skillhub_install(
+        &self,
+        slug: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        map.insert("slug".to_owned(), json!(slug));
+        if let Some(ws) = workspace_id
+            && !ws.is_empty()
+        {
+            map.insert("workspaceId".to_owned(), json!(ws));
+        }
+        self.inner
+            .request("classic.skills.skillhub_install", Value::Object(map))
+            .await
+    }
+
+    /// Installs a Skill from ADR 136 Qoder Market (`classic.skills.qoder_install`).
+    pub async fn skills_qoder_install(
+        &self,
+        slug: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        map.insert("slug".to_owned(), json!(slug));
+        if let Some(ws) = workspace_id
+            && !ws.is_empty()
+        {
+            map.insert("workspaceId".to_owned(), json!(ws));
+        }
+        self.inner
+            .request("classic.skills.qoder_install", Value::Object(map))
+            .await
+    }
+
+    /// Lists installed MCP servers (`classic.mcp.listInstalled`).
+    pub async fn mcp_list_installed(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.mcp.listInstalled", json!({}))
+            .await
+    }
+
+    /// Lists projected MCP tool manifests (`classic.mcp.listCapabilities`).
+    pub async fn mcp_list_capabilities(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.mcp.listCapabilities", json!({}))
+            .await
+    }
+
+    /// Enables or disables an MCP server (`classic.mcp.setEnabled`).
+    pub async fn mcp_set_enabled(
+        &self,
+        server_id: &str,
+        enabled: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.mcp.setEnabled",
+                json!({ "serverId": server_id, "enabled": enabled }),
+            )
+            .await
+    }
+
+    /// Refreshes an MCP server manifest (`classic.mcp.refreshManifest`).
+    pub async fn mcp_refresh_manifest(&self, server_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.mcp.refreshManifest",
+                json!({ "serverId": server_id }),
+            )
+            .await
+    }
+
+    /// Starts OAuth authorization for an MCP server (`classic.mcp.oauthStart`).
+    pub async fn mcp_oauth_start(&self, server_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.mcp.oauthStart", json!({ "serverId": server_id }))
+            .await
+    }
+
+    /// Cancels an in-flight MCP OAuth session (`classic.mcp.oauthCancel`).
+    pub async fn mcp_oauth_cancel(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        let params = match session_id {
+            Some(id) => json!({ "sessionId": id }),
+            None => json!({}),
+        };
+        self.inner.request("classic.mcp.oauthCancel", params).await
+    }
+
     /// Gracefully shuts down the client (and isolated daemon if `shutdown_if_last`).
     pub async fn shutdown(&self, shutdown_if_last: bool) -> Result<(), LocalCoreError> {
         self.inner.shutdown(shutdown_if_last).await
@@ -1321,7 +1890,10 @@ pub fn build_client_config(
 
     let mut cfg = LocalCoreClientConfig::new(data_home)
         .with_transport(transport)
-        .with_client_info(NSH_HOST_SURFACE, env!("CARGO_PKG_VERSION"))
+        // Canonical desktop client identity recognized by `peer-core-rpc` for local-host
+        // desktop capabilities (`computerUse.*`, `remoteAccess.*`), while the reverse host
+        // surface continues identifying itself as `NSH_HOST_SURFACE` ("peer-desktop-nsh").
+        .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
         .with_reverse_host(host_handler);
 
     if let Ok(bin) = std::env::var("PEER_CORE_BINARY_PATH") {
