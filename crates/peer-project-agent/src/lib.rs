@@ -407,6 +407,84 @@ pub(crate) fn fnv1a_utf16(text: &str) -> u32 {
     hash
 }
 
+const WINDOWS_FS_CONFLICT_RETRIES: usize = 25;
+const WINDOWS_FS_CONFLICT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn is_transient_windows_fs_conflict(error: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+    // ERROR_LOCK_VIOLATION (33), ERROR_DELETE_PENDING (303).
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303))
+}
+
+fn retry_transient_io_with<T, Op, IsTransient>(
+    mut op: Op,
+    is_transient: IsTransient,
+    max_retries: usize,
+    backoff: std::time::Duration,
+) -> std::io::Result<T>
+where
+    Op: FnMut() -> std::io::Result<T>,
+    IsTransient: Fn(&std::io::Error) -> bool,
+{
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < max_retries && is_transient(&error) => {
+                attempt += 1;
+                std::thread::sleep(backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn retry_transient_windows_io<T>(
+    op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    retry_transient_io_with(
+        op,
+        is_transient_windows_fs_conflict,
+        WINDOWS_FS_CONFLICT_RETRIES,
+        WINDOWS_FS_CONFLICT_BACKOFF,
+    )
+}
+
+fn persist_guarded_with_retry<T, E, Guard, Persist, IsTransient>(
+    mut temp: T,
+    path: &Path,
+    mut before_publish: Guard,
+    mut persist: Persist,
+    is_transient: IsTransient,
+    max_retries: usize,
+    backoff: std::time::Duration,
+) -> Result<(), ProjectError>
+where
+    Guard: FnMut() -> Result<(), ProjectError>,
+    Persist: FnMut(T, &Path) -> Result<(), (T, E)>,
+    IsTransient: Fn(&E) -> bool,
+    E: fmt::Display,
+{
+    let mut attempt = 0;
+    loop {
+        before_publish()?;
+        match persist(temp, path) {
+            Ok(()) => return Ok(()),
+            Err((returned, error)) if attempt < max_retries && is_transient(&error) => {
+                temp = returned;
+                attempt += 1;
+                std::thread::sleep(backoff);
+            }
+            Err((_, error)) => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!("rename {}: {error}", path.display()),
+                ));
+            }
+        }
+    }
+}
+
 /// Atomic file write in target directory with fsync before rename.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
     atomic_write_guarded(path, bytes, || Ok(()))
@@ -415,7 +493,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError
 pub(crate) fn atomic_write_guarded(
     path: &Path,
     bytes: &[u8],
-    before_publish: impl FnOnce() -> Result<(), ProjectError>,
+    before_publish: impl FnMut() -> Result<(), ProjectError>,
 ) -> Result<(), ProjectError> {
     let dir = path
         .parent()
@@ -429,9 +507,19 @@ pub(crate) fn atomic_write_guarded(
     temp.as_file()
         .sync_all()
         .map_err(|e| ProjectError::new("IO_ERROR", format!("sync {}: {e}", path.display())))?;
-    before_publish()?;
-    temp.persist(path)
-        .map_err(|e| ProjectError::new("IO_ERROR", format!("rename {}: {e}", path.display())))?;
+    persist_guarded_with_retry(
+        temp,
+        path,
+        before_publish,
+        |file, target| {
+            file.persist(target)
+                .map(|_| ())
+                .map_err(|err| (err.file, err.error))
+        },
+        is_transient_windows_fs_conflict,
+        WINDOWS_FS_CONFLICT_RETRIES,
+        WINDOWS_FS_CONFLICT_BACKOFF,
+    )?;
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
@@ -582,3 +670,149 @@ pub mod quiet_feed;
 #[path = "../tests/support/project_agent_model.rs"]
 mod test_model;
 pub mod vnext;
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+    use std::io;
+    use std::time::Duration;
+
+    #[test]
+    fn persist_guarded_retries_transient_conflicts_and_rechecks_guard() {
+        let target = Path::new("profile.json");
+        let mut guards = 0usize;
+        let mut attempts = 0usize;
+        let result = persist_guarded_with_retry(
+            "temp",
+            target,
+            || {
+                guards += 1;
+                Ok(())
+            },
+            |temp, _| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err((
+                        temp,
+                        io::Error::new(io::ErrorKind::PermissionDenied, "busy"),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            5,
+            Duration::ZERO,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts, 3);
+        assert_eq!(guards, 3);
+
+        // Guard failure aborts immediately without another persist attempt.
+        let mut guard_calls = 0usize;
+        let mut persist_calls = 0usize;
+        let guard_failed = persist_guarded_with_retry(
+            "temp",
+            target,
+            || {
+                guard_calls += 1;
+                if guard_calls == 2 {
+                    Err(ProjectError::code("LOCK_OWNERSHIP_CHANGED"))
+                } else {
+                    Ok(())
+                }
+            },
+            |temp, _| {
+                persist_calls += 1;
+                Err((
+                    temp,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "busy"),
+                ))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(guard_failed.unwrap_err().code, "LOCK_OWNERSHIP_CHANGED");
+        assert_eq!(guard_calls, 2);
+        assert_eq!(persist_calls, 1);
+
+        // Persistent transient errors fail closed once retries are exhausted.
+        let mut exhausted_calls = 0usize;
+        let exhausted = persist_guarded_with_retry(
+            "temp",
+            target,
+            || Ok(()),
+            |temp, _| {
+                exhausted_calls += 1;
+                Err((
+                    temp,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "busy"),
+                ))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            2,
+            Duration::ZERO,
+        );
+        assert_eq!(exhausted.unwrap_err().code, "IO_ERROR");
+        assert_eq!(exhausted_calls, 3);
+    }
+
+    #[test]
+    fn retry_transient_io_retries_transient_and_fails_closed() {
+        let mut calls = 0usize;
+        let ok = retry_transient_io_with(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            4,
+            Duration::ZERO,
+        );
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls, 3);
+
+        let mut non_transient_calls = 0usize;
+        let not_found = retry_transient_io_with(
+            || {
+                non_transient_calls += 1;
+                Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+            4,
+            Duration::ZERO,
+        );
+        assert_eq!(not_found.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(non_transient_calls, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_guarded_retries_windows_reader_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("profile.json");
+        fs::write(&target, b"old").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&target)
+            .unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                wait.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                drop(reader);
+            });
+            started.send(()).unwrap();
+            atomic_write_guarded(&target, b"new", || Ok(())).unwrap();
+        });
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+}

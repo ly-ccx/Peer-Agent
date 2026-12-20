@@ -359,9 +359,12 @@ impl BotProfileStore {
         self.projects_dir.join(workspace_id)
     }
 
-    fn remove_avatar_files(&self, workspace_id: &str) {
+    fn remove_other_avatar_files(&self, workspace_id: &str, keep_ext: Option<&str>) {
         let dir = self.project_dir(workspace_id);
         for ext in ["png", "jpg", "webp"] {
+            if keep_ext == Some(ext) {
+                continue;
+            }
             let file = dir.join(format!("avatar.{ext}"));
             if file.exists() {
                 let _ = fs::remove_file(file);
@@ -399,7 +402,7 @@ impl BotProfileStore {
         }
         let target = self.profile_file(workspace_id);
         let corrupt = || ProjectError::code("CORRUPT_PROFILE");
-        let meta = match fs::symlink_metadata(&target) {
+        let meta = match crate::retry_transient_windows_io(|| fs::symlink_metadata(&target)) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(corrupt()),
@@ -407,7 +410,7 @@ impl BotProfileStore {
         if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
             return Err(corrupt());
         }
-        let raw = fs::read(&target).map_err(|_| corrupt())?;
+        let raw = crate::retry_transient_windows_io(|| fs::read(&target)).map_err(|_| corrupt())?;
         let document: Value = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
         if let Some(value) = document.get("runtimeBinding") {
             let binding: peer_protocol::runtime_harness::RuntimeBinding =
@@ -518,7 +521,7 @@ impl BotProfileStore {
                 .remove("kind");
         }
         // Ordinary profile mutations must not roll back a newer policy update.
-        match fs::read(path) {
+        match crate::retry_transient_windows_io(|| fs::read(path)) {
             Ok(bytes) => {
                 let stored: Map<String, Value> = serde_json::from_slice(&bytes)
                     .map_err(|_| ProjectError::code("invalid_memory_profile"))?;
@@ -1059,11 +1062,13 @@ impl BotProfileStore {
         let mut current = self
             .read(workspace_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let meta = fs::metadata(source_path).map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
+        let meta = crate::retry_transient_windows_io(|| fs::metadata(source_path))
+            .map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > AVATAR_BYTES {
             return Err(ProjectError::code("INVALID_IMAGE"));
         }
-        let bytes = fs::read(source_path).map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
+        let bytes = crate::retry_transient_windows_io(|| fs::read(source_path))
+            .map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
         if bytes.is_empty() || bytes.len() as u64 > AVATAR_BYTES {
             return Err(ProjectError::code("INVALID_IMAGE"));
         }
@@ -1071,9 +1076,9 @@ impl BotProfileStore {
             image_extension_bytes(&bytes).ok_or_else(|| ProjectError::code("INVALID_IMAGE"))?;
         let dir = self.project_dir(workspace_id);
         fs::create_dir_all(&dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-        self.remove_avatar_files(workspace_id);
         let file_name = format!("avatar.{ext}");
         atomic_write(&dir.join(&file_name), &bytes)?;
+        self.remove_other_avatar_files(workspace_id, Some(ext));
         current.avatar = BotAvatar::Image {
             image_ref: file_name,
         };
@@ -1095,12 +1100,13 @@ impl BotProfileStore {
             _ => return Err(ProjectError::code("INVALID_IMAGE")),
         };
         let target = self.project_dir(workspace_id).join(image_ref);
-        let meta =
-            fs::symlink_metadata(&target).map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
+        let meta = crate::retry_transient_windows_io(|| fs::symlink_metadata(&target))
+            .map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > AVATAR_BYTES {
             return Err(ProjectError::code("INVALID_IMAGE"));
         }
-        let bytes = fs::read(&target).map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
+        let bytes = crate::retry_transient_windows_io(|| fs::read(&target))
+            .map_err(|_| ProjectError::code("INVALID_IMAGE"))?;
         if image_extension_bytes(&bytes) != Some(expected_ext) {
             return Err(ProjectError::code("INVALID_IMAGE"));
         }
@@ -1566,6 +1572,20 @@ mod tests {
         let (mime, read_bytes) = store.read_avatar("ws-av").unwrap();
         assert_eq!(mime, "image/png");
         assert_eq!(read_bytes, png_bytes);
+
+        // Replacing same extension overwrites atomically without delete-pending gap.
+        let png_bytes_v2 = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7];
+        fs::write(&png_src, &png_bytes_v2).unwrap();
+        let installed_v2 = store.install_avatar("ws-av", &png_src).unwrap();
+        assert_eq!(
+            installed_v2.avatar,
+            BotAvatar::Image {
+                image_ref: "avatar.png".to_owned()
+            }
+        );
+        let (mime_v2, read_bytes_v2) = store.read_avatar("ws-av").unwrap();
+        assert_eq!(mime_v2, "image/png");
+        assert_eq!(read_bytes_v2, png_bytes_v2);
 
         // Replacing with WebP removes previous avatar.png.
         let webp_src = src_dir.path().join("icon.webp");

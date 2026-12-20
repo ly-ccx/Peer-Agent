@@ -344,9 +344,15 @@ pub(super) fn require_live_header(path: &Path) -> Result<()> {
                         | rusqlite::ErrorCode::DatabaseLocked
                         | rusqlite::ErrorCode::CannotOpen
                         | rusqlite::ErrorCode::ReadOnly
+                        | rusqlite::ErrorCode::FileLockingProtocolFailed
                 ) || matches!(
                     inner.extended_code,
-                    rusqlite::ffi::SQLITE_IOERR_ACCESS
+                    rusqlite::ffi::SQLITE_IOERR_READ
+                        | rusqlite::ffi::SQLITE_IOERR_SHORT_READ
+                        | rusqlite::ffi::SQLITE_IOERR_FSTAT
+                        | rusqlite::ffi::SQLITE_IOERR_UNLOCK
+                        | rusqlite::ffi::SQLITE_IOERR_RDLOCK
+                        | rusqlite::ffi::SQLITE_IOERR_ACCESS
                         | rusqlite::ffi::SQLITE_IOERR_LOCK
                         | rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK
                         | rusqlite::ffi::SQLITE_IOERR_SHMOPEN

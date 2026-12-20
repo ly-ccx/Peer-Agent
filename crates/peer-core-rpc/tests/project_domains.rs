@@ -1002,9 +1002,13 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
         )
         .await["result"]
         .clone();
-    assert_eq!(with_img["ok"], true);
-    assert_eq!(with_img["profile"]["avatar"]["kind"], "image");
-    assert_eq!(with_img["profile"]["modelPolicy"], Value::Null);
+    assert_eq!(with_img["ok"], true, "{with_img}");
+    assert_eq!(with_img["profile"]["avatar"]["kind"], "image", "{with_img}");
+    assert_eq!(
+        with_img["profile"]["modelPolicy"],
+        Value::Null,
+        "{with_img}"
+    );
 
     let bad_cap = client
         .call(
@@ -1063,7 +1067,7 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
         )
         .await["result"]
         .clone();
-    assert_eq!(avatar_res["ok"], true);
+    assert_eq!(avatar_res["ok"], true, "{avatar_res}");
     assert!(
         avatar_res["dataUrl"]
             .as_str()
@@ -2899,6 +2903,8 @@ async fn global_bot_rpc_bootstrap_prefs_and_lifecycle() {
         report_paths[0].to_string_lossy()
     );
     assert!(report_paths[0].is_dir());
+    let shutdown = client.call("core.shutdown", json!({})).await;
+    assert_eq!(shutdown["result"]["ok"], true, "{shutdown}");
     drop(client);
     server.await.unwrap().unwrap();
 }
@@ -3289,6 +3295,8 @@ async fn browser_capsules_recheck_identity_hashes_and_grants_on_single_and_batch
         .await;
     assert_eq!(one["result"]["code"], "SCOPE_DENIED");
     assert_eq!(batch["result"]["items"][0]["code"], "SCOPE_DENIED");
+    let shutdown = client.call("core.shutdown", json!({})).await;
+    assert_eq!(shutdown["result"]["ok"], true, "{shutdown}");
     drop(client);
     process.await.unwrap().unwrap();
 }
