@@ -56,7 +56,7 @@ pub const FONT_SIZE_HEADING: f32 = 15.0;
 pub const FONT_SIZE_DISPLAY: f32 = 20.0;
 
 /// Semantic Frost v2 color mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FrostTheme {
     #[default]
     Paper,
@@ -192,6 +192,44 @@ impl FrostPalette {
             StatusTone::Good => self.state_success_soft,
             StatusTone::Warn => self.state_warn_soft,
             StatusTone::Danger => self.state_danger_soft,
+        }
+    }
+}
+
+/// Single-source-of-truth Frost v2 SVG color strings for offline Mermaid diagram rendering
+/// (keeps `mermaid.rs` free of bare hex literals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MermaidSvgPalette {
+    pub background: &'static str,
+    pub node_fill: &'static str,
+    pub node_stroke: &'static str,
+    pub accent_fill: &'static str,
+    pub text: &'static str,
+    pub muted_text: &'static str,
+    pub edge: &'static str,
+}
+
+impl FrostTheme {
+    pub const fn mermaid_svg_palette(self) -> MermaidSvgPalette {
+        match self {
+            Self::Paper => MermaidSvgPalette {
+                background: "#FAFAFB",
+                node_fill: "#FFFFFF",
+                node_stroke: "#D4D6DC",
+                accent_fill: "#EFEFF2",
+                text: "#1A1B1E",
+                muted_text: "#585B64",
+                edge: "#585B64",
+            },
+            Self::Obsidian => MermaidSvgPalette {
+                background: "#19191C",
+                node_fill: "#212125",
+                node_stroke: "#3A3A41",
+                accent_fill: "#28282D",
+                text: "#F2F3F5",
+                muted_text: "#A1A5AE",
+                edge: "#A1A5AE",
+            },
         }
     }
 }

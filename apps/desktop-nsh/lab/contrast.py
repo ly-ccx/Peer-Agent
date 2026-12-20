@@ -423,12 +423,21 @@ def main() -> int:
         parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
-    expected = [
+    wave2_expected = [
+        ("wave2-conversation-paper-2x.png", "shell", "paper"),
+        ("wave2-conversation-obsidian-2x.png", "shell", "obsidian"),
+        ("wave2-group-composer-paper-2x.png", "shell", "paper"),
+        ("wave2-group-composer-obsidian-2x.png", "shell", "obsidian"),
+    ]
+    wave1_expected = [
         ("wave1-shell-paper-2x.png", "shell", "paper"),
         ("wave1-shell-obsidian-2x.png", "shell", "obsidian"),
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_wave2 = any((shots_dir / name).is_file() for name, _, _ in wave2_expected)
+    has_wave1 = any((shots_dir / name).is_file() for name, _, _ in wave1_expected)
+    expected = wave2_expected if (has_wave2 and not has_wave1) else wave1_expected
 
     results = {}
     failures = []

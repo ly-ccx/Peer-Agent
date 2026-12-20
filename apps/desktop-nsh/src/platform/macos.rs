@@ -10,7 +10,10 @@
 //!   4. `wave1-cats-icons-obsidian-2x.png`
 
 use crate::{
-    state::{AppCommand, RuntimeBridge, ShellViewMode, apply_wave1_verification_fixture},
+    state::{
+        AppCommand, CapturePopoverMode, RuntimeBridge, ShellViewMode,
+        apply_wave1_verification_fixture, apply_wave2_verification_fixture,
+    },
     ui::{self, theme::FrostTheme},
 };
 use nsh_platform_macos::{
@@ -142,6 +145,9 @@ struct ShotSpec {
     file: &'static str,
     mode: ShellViewMode,
     theme: FrostTheme,
+    select_group: Option<&'static str>,
+    select_bot_idx: Option<usize>,
+    popover: CapturePopoverMode,
 }
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
@@ -226,40 +232,99 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
     }
 
-    // Hydrate rich multi-Bot + active Matters + Group Chats scene if isolated Core home
-    // has fewer than 2 Bots (preserving live Core connection/generation/PID metadata).
-    if bridge.snapshot().bots.len() < 2 {
+    let capture_suite = env::var("PEER_NSH_CAPTURE_SUITE").unwrap_or_default();
+    let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
+
+    // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
+    if is_wave2 {
+        bridge.update_snapshot(apply_wave2_verification_fixture);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(300));
+    } else if bridge.snapshot().bots.len() < 2 {
         bridge.update_snapshot(apply_wave1_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs = [
-        ShotSpec {
-            key: "shellPaper",
-            file: "wave1-shell-paper-2x.png",
-            mode: ShellViewMode::Main,
-            theme: FrostTheme::Paper,
-        },
-        ShotSpec {
-            key: "shellObsidian",
-            file: "wave1-shell-obsidian-2x.png",
-            mode: ShellViewMode::Main,
-            theme: FrostTheme::Obsidian,
-        },
-        ShotSpec {
-            key: "catsIconsPaper",
-            file: "wave1-cats-icons-paper-2x.png",
-            mode: ShellViewMode::Showcase,
-            theme: FrostTheme::Paper,
-        },
-        ShotSpec {
-            key: "catsIconsObsidian",
-            file: "wave1-cats-icons-obsidian-2x.png",
-            mode: ShellViewMode::Showcase,
-            theme: FrostTheme::Obsidian,
-        },
-    ];
+    let specs: Vec<ShotSpec> = if is_wave2 {
+        vec![
+            ShotSpec {
+                key: "conversationPaper",
+                file: "wave2-conversation-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+            },
+            ShotSpec {
+                key: "conversationObsidian",
+                file: "wave2-conversation-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+            },
+            ShotSpec {
+                key: "groupComposerPaper",
+                file: "wave2-group-composer-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: Some("grp-v020-train"),
+                select_bot_idx: None,
+                popover: CapturePopoverMode::MentionPicker,
+            },
+            ShotSpec {
+                key: "groupComposerObsidian",
+                file: "wave2-group-composer-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: Some("grp-v020-train"),
+                select_bot_idx: None,
+                popover: CapturePopoverMode::MentionPicker,
+            },
+        ]
+    } else {
+        vec![
+            ShotSpec {
+                key: "shellPaper",
+                file: "wave1-shell-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+            },
+            ShotSpec {
+                key: "shellObsidian",
+                file: "wave1-shell-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+            },
+            ShotSpec {
+                key: "catsIconsPaper",
+                file: "wave1-cats-icons-paper-2x.png",
+                mode: ShellViewMode::Showcase,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+            },
+            ShotSpec {
+                key: "catsIconsObsidian",
+                file: "wave1-cats-icons-obsidian-2x.png",
+                mode: ShellViewMode::Showcase,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: None,
+                popover: CapturePopoverMode::None,
+            },
+        ]
+    };
 
     let mut any_visible = false;
     let mut any_focused = false;
@@ -268,13 +333,19 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
 
     for spec in &specs {
         bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
+        if let Some(gid) = spec.select_group {
+            bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
+        } else if let Some(idx) = spec.select_bot_idx {
+            bridge.send_ui_command(AppCommand::SelectBot(idx));
+        }
+        bridge.send_ui_command(AppCommand::SetCapturePopover(spec.popover));
         bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
         surface.set_appearance(if spec.theme.is_dark() {
             platform::Appearance::Dark
         } else {
             platform::Appearance::Light
         });
-        pump_run_loop(&app, Duration::from_millis(500));
+        pump_run_loop(&app, Duration::from_millis(550));
 
         let visible = window.isVisible();
         let focused = window.isKeyWindow();

@@ -1,10 +1,35 @@
-//! Strongly typed Wave 0–1 domain RPC facade directly over
+//! Strongly typed Wave 0–2 domain RPC facade directly over
 //! [`peer_core_rpc::LocalCoreClient`] (zero hand-written JSON-RPC transport).
 
 #![forbid(unsafe_code)]
 
+pub mod conversation;
+pub mod group;
+pub mod runtime;
 pub mod types;
 
+pub use conversation::{
+    AnswerDecisionRequest, ApprovalDecisionState, AttachmentKind, BotActivityNotification,
+    ComposerAttachmentPayload, ConversationCard, ConversationMessage, ConversationRole,
+    DecideApprovalRequest, DecideObligationRequest, DecisionGateCardModel, DecisionGateOption,
+    DecisionGateStatus, DeliveryReceiptState, FailureCardModel, HandoffCardModel,
+    LiveTurnStreamState, MatterAnchorModel, NeedsYouBanner, QuietStepItem, QuietStepStatus,
+    QuoteReference, ReadConversationRequest, ReadConversationResponse, ReadInlineCanvasRequest,
+    ReadInlineCanvasResponse, SubmitInputRequest, SubmitInputResponse, ToolApprovalCardModel,
+    decode_read_conversation, prune_dangling_reply_refs,
+};
+pub use group::{
+    ArchiveGroupChatRequest, CancelGroupTurnRequest, CreateGroupChatRequest, GROUP_MAX_MEMBERS,
+    GROUP_MIN_MEMBERS, GroupChatEventItem, GroupChatPatch, GroupEventAuthorKind, GroupEventKind,
+    GroupMentionSpan, GroupMutationResponse, GroupWindowResponse, SendGroupChatRequest,
+    UpdateGroupChatRequest, decode_group_window, validate_group_editor_input,
+};
+pub use runtime::{
+    GitOverviewState, GitRepoSummary, InputPredictionCandidate, InputPredictionRequest,
+    ManagedWorktreeItem, RuntimeCatalogState, RuntimeEngineOption, RuntimeModelOption,
+    SetConversationRuntimeRequest, WorkspaceAccessLevel, decode_git_overview,
+    decode_input_prediction, decode_runtime_catalog, short_branch_name,
+};
 pub use types::{
     BootstrapSnapshot, BotAvatarModel, BotKind, BotListItem, BotListResponse, BotListSession,
     BotMutationResponse, BotProfileSummary, BotStateSummary, CorePingResult, GlobalBotPreferences,
@@ -17,11 +42,11 @@ pub use types::{
 use peer_core_rpc::{
     BundleRebindOutcome, ConnectionState, DefaultReverseHostHandler, FilteredEventReceiver,
     HostNotificationEvent, LocalCoreClient, LocalCoreClientConfig, LocalCoreError, RpcError,
-    TransportMode,
+    TransportMode, is_priority_control_method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Reverse host surface identifier declared by the pure-Rust NSH desktop shell.
@@ -207,14 +232,448 @@ impl PeerRpcClient {
         })
     }
 
+    /// Sends a high-priority control-plane request (preempting queued normal bulk frames via
+    /// `LocalCoreClient`'s priority control lane with a tight 5-second bound).
+    pub async fn call_control(&self, method: &str, params: Value) -> Result<Value, LocalCoreError> {
+        // `LocalCoreClient::request_with_timeout` routes `is_priority_control_method`
+        // (`project.bot.stopResponse`, `project.bot.cancelSession`, `$/cancelRequest`,
+        // `core.ping`, `core.shutdown`) onto `WritePriority::Control`.
+        let _is_control_lane = is_priority_control_method(method);
+        self.inner
+            .request_with_timeout(method, params, Duration::from_secs(5))
+            .await
+    }
+
     /// Cancels an active Bot generation on the high-priority control write lane.
     pub async fn stop_response(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.call_control(
+            "project.bot.stopResponse",
+            json!({ "workspaceId": workspace_id }),
+        )
+        .await
+    }
+
+    /// Cancels a specific active Bot turn on the high-priority control write lane.
+    pub async fn stop_turn(
+        &self,
+        workspace_id: &str,
+        turn_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.call_control(
+            "project.bot.stopResponse",
+            json!({ "workspaceId": workspace_id, "turnId": turn_id }),
+        )
+        .await
+    }
+
+    /// Cancels a delegated work session on the high-priority control write lane.
+    pub async fn cancel_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.call_control(
+            "project.bot.cancelSession",
+            json!({ "workspaceId": workspace_id, "sessionId": session_id, "reason": "user_cancel" }),
+        )
+        .await
+    }
+
+    /// Reads paginated conversation messages & quiet orchestration feed (`project.bot.readConversation`).
+    pub async fn read_conversation(
+        &self,
+        req: &ReadConversationRequest,
+    ) -> Result<ReadConversationResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing ReadConversationRequest: {err}"),
+        })?;
+        let raw = self
+            .inner
+            .request("project.bot.readConversation", params)
+            .await?;
+        Ok(decode_read_conversation(&raw))
+    }
+
+    /// Submits a human message with optional quote, attachments, or runtime override (`project.bot.submitInput`).
+    pub async fn submit_input(
+        &self,
+        req: &SubmitInputRequest,
+    ) -> Result<SubmitInputResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing SubmitInputRequest: {err}"),
+        })?;
+        self.call_typed("project.bot.submitInput", params).await
+    }
+
+    /// Retries a failed turn in place (`project.bot.retry`).
+    pub async fn retry_turn(
+        &self,
+        workspace_id: &str,
+        turn_id: &str,
+    ) -> Result<Value, LocalCoreError> {
         self.inner
             .request(
-                "project.bot.stopResponse",
+                "project.bot.retry",
+                json!({ "workspaceId": workspace_id, "turnId": turn_id }),
+            )
+            .await
+    }
+
+    /// Starts a new logical conversation boundary for a Bot (`project.bot.newConversation`).
+    pub async fn new_conversation(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.newConversation",
                 json!({ "workspaceId": workspace_id }),
             )
             .await
+    }
+
+    /// Marks a Bot conversation as read (`project.bot.markRead`).
+    pub async fn mark_read(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.markRead",
+                json!({ "workspaceId": workspace_id }),
+            )
+            .await
+    }
+
+    /// Submits an answer (selected option or free text) for a 「需要你拍板」 decision gate.
+    pub async fn answer_decision_gate(
+        &self,
+        req: &AnswerDecisionRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let mut answer = serde_json::Map::new();
+        answer.insert("questionId".to_owned(), json!(req.question_id));
+        if let Some(ref opt) = req.option_id {
+            answer.insert("optionId".to_owned(), json!(opt));
+        }
+        if let Some(ref txt) = req.text {
+            answer.insert("text".to_owned(), json!(txt));
+        }
+        self.inner
+            .request(
+                "project.matter.answer_decision",
+                json!({
+                    "workspaceId": req.workspace_id,
+                    "matterId": req.matter_id,
+                    "gateId": req.gate_id,
+                    "answers": [Value::Object(answer)],
+                }),
+            )
+            .await
+    }
+
+    /// Approves or denies a direct tool authorization card (`project.bot.decideApproval`).
+    pub async fn decide_approval(
+        &self,
+        req: &DecideApprovalRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing DecideApprovalRequest: {err}"),
+        })?;
+        self.inner
+            .request("project.bot.decideApproval", params)
+            .await
+    }
+
+    /// Confirms or revokes an obligation grant card (`project.bot.decideObligation`).
+    pub async fn decide_obligation(
+        &self,
+        req: &DecideObligationRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing DecideObligationRequest: {err}"),
+        })?;
+        self.inner
+            .request("project.bot.decideObligation", params)
+            .await
+    }
+
+    /// Executes a handoff card action (`project.bot.actHandoffCard`).
+    pub async fn act_handoff_card(
+        &self,
+        workspace_id: &str,
+        handoff_id: &str,
+        action: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.actHandoffCard",
+                json!({
+                    "workspaceId": workspace_id,
+                    "handoffId": handoff_id,
+                    "action": action,
+                }),
+            )
+            .await
+    }
+
+    /// Reads an offline inline canvas document referenced by `::peer-canvas{file="..."}`.
+    pub async fn read_inline_canvas(
+        &self,
+        req: &ReadInlineCanvasRequest,
+    ) -> Result<ReadInlineCanvasResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing ReadInlineCanvasRequest: {err}"),
+        })?;
+        self.call_typed("project.inline_canvas.read", params).await
+    }
+
+    /// Reads the dynamic runtime engine, model, and reasoning-effort catalog from Peer Core
+    /// (`runtime.list` + `runtime.instances.list` + `runtime.probe`). Zero models hardcoded.
+    pub async fn load_runtime_catalog(&self) -> Result<RuntimeCatalogState, LocalCoreError> {
+        let (list_res, instances_res, peer_probe, codex_probe, claude_probe) = tokio::join!(
+            self.inner.request("runtime.list", json!({})),
+            self.inner.request("runtime.instances.list", json!({})),
+            self.inner
+                .request("runtime.probe", json!({ "kind": "peer" })),
+            self.inner
+                .request("runtime.probe", json!({ "kind": "codex" })),
+            self.inner
+                .request("runtime.probe", json!({ "kind": "claude_code" })),
+        );
+        let mut probes = Vec::new();
+        for v in [peer_probe, codex_probe, claude_probe]
+            .into_iter()
+            .flatten()
+        {
+            probes.push(v);
+        }
+        Ok(decode_runtime_catalog(
+            list_res.ok().as_ref(),
+            instances_res.ok().as_ref(),
+            &probes,
+        ))
+    }
+
+    /// Switches engine/model/reasoning-effort seamlessly in place without locking or splitting
+    /// the conversation (`project.conversation.setRuntime`).
+    pub async fn set_conversation_runtime(
+        &self,
+        req: &SetConversationRuntimeRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing SetConversationRuntimeRequest: {err}"),
+        })?;
+        self.inner
+            .request("project.conversation.setRuntime", params)
+            .await
+    }
+
+    /// Reads workspace execution permission access policy (`project.access.read`).
+    pub async fn read_access_policy(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceAccessLevel, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.access.read",
+                json!({ "workspaceId": workspace_id }),
+            )
+            .await?;
+        let level_str = raw
+            .get("accessLevel")
+            .or_else(|| raw.get("policy").and_then(|p| p.get("accessLevel")))
+            .or_else(|| raw.get("level"))
+            .and_then(Value::as_str)
+            .unwrap_or("session_only");
+        Ok(WorkspaceAccessLevel::from_api_str(level_str))
+    }
+
+    /// Updates workspace execution permission access level (`project.access.update`).
+    pub async fn update_access_policy(
+        &self,
+        workspace_id: &str,
+        level: WorkspaceAccessLevel,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.access.update",
+                json!({
+                    "workspaceId": workspace_id,
+                    "accessLevel": level.as_api_str(),
+                }),
+            )
+            .await
+    }
+
+    /// Queries Git worktrees and default baseline branches (`project.git.overview`).
+    pub async fn git_overview(
+        &self,
+        workspace_id: &str,
+    ) -> Result<GitOverviewState, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.git.overview",
+                json!({ "workspaceId": workspace_id }),
+            )
+            .await?;
+        Ok(decode_git_overview(&raw))
+    }
+
+    /// Lists candidate baseline branches for a repo (`project.git.branches`).
+    pub async fn git_branches(
+        &self,
+        workspace_id: &str,
+        repo_key: &str,
+    ) -> Result<Vec<String>, LocalCoreError> {
+        let raw = self
+            .inner
+            .request(
+                "project.git.branches",
+                json!({ "workspaceId": workspace_id, "repoKey": repo_key }),
+            )
+            .await?;
+        let mut branches = Vec::new();
+        for key in ["branches", "baselines", "candidates", "items"] {
+            if let Some(arr) = raw.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(name) = item
+                        .as_str()
+                        .or_else(|| item.get("name").and_then(Value::as_str))
+                        .or_else(|| item.get("ref").and_then(Value::as_str))
+                    {
+                        branches.push(short_branch_name(name));
+                    }
+                }
+            }
+        }
+        Ok(branches)
+    }
+
+    /// Records the default baseline branch for future worktrees without mutating the main
+    /// repository checkout (`project.git.set_default_base`).
+    pub async fn git_set_default_base(
+        &self,
+        workspace_id: &str,
+        repo_key: &str,
+        base_ref: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.git.set_default_base",
+                json!({
+                    "workspaceId": workspace_id,
+                    "repoKey": repo_key,
+                    "baseRef": base_ref,
+                }),
+            )
+            .await
+    }
+
+    /// Requests an ADR 115 ghost input prediction (`input_prediction.request`).
+    pub async fn request_input_prediction(
+        &self,
+        req: &InputPredictionRequest,
+    ) -> Result<Option<InputPredictionCandidate>, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing InputPredictionRequest: {err}"),
+        })?;
+        let raw = self
+            .inner
+            .request("input_prediction.request", params)
+            .await?;
+        Ok(decode_input_prediction(
+            &req.request_id,
+            req.draft_version,
+            &raw,
+        ))
+    }
+
+    /// Cancels an in-flight input prediction (`input_prediction.cancel`).
+    pub async fn cancel_input_prediction(
+        &self,
+        composer_instance_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "input_prediction.cancel",
+                json!({ "composerInstanceId": composer_instance_id }),
+            )
+            .await
+    }
+
+    /// Reads paginated multi-Bot group chat events (`group.chat.window`).
+    pub async fn read_group_window(
+        &self,
+        group_chat_id: &str,
+        before_cursor: Option<&str>,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<GroupWindowResponse, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        map.insert("groupChatId".to_owned(), json!(group_chat_id));
+        map.insert("limit".to_owned(), json!(limit));
+        if let Some(cursor) = before_cursor {
+            map.insert("beforeCursor".to_owned(), json!(cursor));
+        }
+        if let Some(seq) = after_seq {
+            map.insert("afterSeq".to_owned(), json!(seq));
+        }
+        let raw = self
+            .inner
+            .request("group.chat.window", Value::Object(map))
+            .await?;
+        Ok(decode_group_window(&raw))
+    }
+
+    /// Creates a new 2–6 member multi-Bot group chat (`group.chat.create`).
+    pub async fn create_group_chat(
+        &self,
+        req: &CreateGroupChatRequest,
+    ) -> Result<GroupMutationResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing CreateGroupChatRequest: {err}"),
+        })?;
+        self.call_typed("group.chat.create", params).await
+    }
+
+    /// Updates a multi-Bot group chat's title, description, or members (`group.chat.update`).
+    pub async fn update_group_chat(
+        &self,
+        req: &UpdateGroupChatRequest,
+    ) -> Result<GroupMutationResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing UpdateGroupChatRequest: {err}"),
+        })?;
+        self.call_typed("group.chat.update", params).await
+    }
+
+    /// Archives/deletes a multi-Bot group chat (`group.chat.archive`).
+    pub async fn archive_group_chat(
+        &self,
+        req: &ArchiveGroupChatRequest,
+    ) -> Result<GroupMutationResponse, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing ArchiveGroupChatRequest: {err}"),
+        })?;
+        self.call_typed("group.chat.archive", params).await
+    }
+
+    /// Sends a message with structured `@mention` targets into a group chat (`group.chat.send`).
+    pub async fn send_group_message(
+        &self,
+        req: &SendGroupChatRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing SendGroupChatRequest: {err}"),
+        })?;
+        self.inner.request("group.chat.send", params).await
+    }
+
+    /// High-priority cancel for an active multi-Bot group turn (`group.chat.cancel`).
+    pub async fn cancel_group_turn(
+        &self,
+        req: &CancelGroupTurnRequest,
+    ) -> Result<Value, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed serializing CancelGroupTurnRequest: {err}"),
+        })?;
+        self.call_control("group.chat.cancel", params).await
     }
 
     /// Hydrates a complete idempotent bootstrap snapshot (used on initial connect,

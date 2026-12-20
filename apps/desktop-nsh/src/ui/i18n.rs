@@ -128,6 +128,97 @@ pub struct UiStrings {
     pub core_reconnecting: &'static str,
     pub core_disconnected: &'static str,
     pub retry_connect: &'static str,
+
+    // ── Wave 2: Conversation, Quiet Rail, Cards & Decision Gates ──
+    pub load_older_messages: &'static str,
+    pub back_to_bottom: &'static str,
+    pub receipt_replied: &'static str,
+    pub receipt_sending: &'static str,
+    pub receipt_queued: &'static str,
+    pub receipt_needs_recovery: &'static str,
+    pub action_copy: &'static str,
+    pub action_copied: &'static str,
+    pub action_quote: &'static str,
+    pub action_details: &'static str,
+    pub action_retry: &'static str,
+    pub view_process_trace: &'static str,
+    pub hide_process_trace: &'static str,
+    pub decision_needs_you: &'static str,
+    pub decision_answered: &'static str,
+    pub view_matter_link: &'static str,
+    pub recommended_badge: &'static str,
+    pub free_text_placeholder: &'static str,
+    pub submit_decision: &'static str,
+    pub approval_heading: &'static str,
+    pub obligation_heading: &'static str,
+    pub approve_once: &'static str,
+    pub approve_session: &'static str,
+    pub confirm_obligation: &'static str,
+    pub deny_action: &'static str,
+    pub approved_label: &'static str,
+    pub denied_label: &'static str,
+    pub handoff_heading: &'static str,
+    pub handoff_accept: &'static str,
+    pub failure_view_reason: &'static str,
+    pub failure_hide_reason: &'static str,
+    pub failure_stage_label: &'static str,
+    pub failure_cause_label: &'static str,
+    pub failure_diag_label: &'static str,
+    pub needs_you_bar_prefix: &'static str,
+    pub needs_you_bar_open: &'static str,
+    pub you_sender: &'static str,
+
+    // ── Wave 2: Offline Canvas & Mermaid Sandbox ──
+    pub canvas_preview_tab: &'static str,
+    pub canvas_source_tab: &'static str,
+    pub canvas_expand_in_panel: &'static str,
+    pub canvas_streaming_notice: &'static str,
+    pub canvas_oversize_notice: &'static str,
+    pub canvas_airspace_paused: &'static str,
+    pub mermaid_diagram_title: &'static str,
+    pub mermaid_syntax_fallback: &'static str,
+    pub code_copy_label: &'static str,
+
+    // ── Wave 2: Full-Featured Composer, Runtime Capsule & Worktree Baseline ──
+    pub composer_placeholder_suffix: &'static str,
+    pub composer_add_attachment: &'static str,
+    pub composer_send: &'static str,
+    pub composer_stop: &'static str,
+    pub composer_prediction_hint: &'static str,
+    pub composer_remove_quote: &'static str,
+    pub composer_attachment_too_large: &'static str,
+    pub access_full: &'static str,
+    pub access_session: &'static str,
+    pub access_readonly: &'static str,
+    pub access_title: &'static str,
+    pub worktree_baseline_title: &'static str,
+    pub worktree_baseline_note: &'static str,
+    pub worktree_managed_heading: &'static str,
+    pub worktree_choose_base: &'static str,
+    pub runtime_engines_heading: &'static str,
+    pub runtime_models_heading: &'static str,
+    pub runtime_effort_heading: &'static str,
+    pub runtime_no_models: &'static str,
+    pub runtime_default_model: &'static str,
+
+    // ── Wave 2: Multi-Bot Group Chat & Editor ──
+    pub group_composer_placeholder: &'static str,
+    pub group_mention_heading: &'static str,
+    pub group_coordinator_badge: &'static str,
+    pub group_member_badge: &'static str,
+    pub group_editor_create_title: &'static str,
+    pub group_editor_edit_title: &'static str,
+    pub group_editor_name_label: &'static str,
+    pub group_editor_name_placeholder: &'static str,
+    pub group_editor_desc_label: &'static str,
+    pub group_editor_desc_placeholder: &'static str,
+    pub group_editor_members_hint: &'static str,
+    pub group_editor_set_coordinator: &'static str,
+    pub group_editor_save: &'static str,
+    pub group_editor_cancel: &'static str,
+    pub group_editor_delete: &'static str,
+    pub group_editor_confirm_delete: &'static str,
+    pub group_streaming_indicator: &'static str,
 }
 
 impl UiStrings {
@@ -217,6 +308,93 @@ impl UiStrings {
                 core_reconnecting: "正在重新连接本地 Peer Core 服务…",
                 core_disconnected: "本地 Peer Core 服务暂不可用",
                 retry_connect: "重新连接",
+
+                load_older_messages: "加载更早消息",
+                back_to_bottom: "回到底部",
+                receipt_replied: "已回复",
+                receipt_sending: "发送中",
+                receipt_queued: "排队中",
+                receipt_needs_recovery: "待恢复",
+                action_copy: "复制",
+                action_copied: "已复制",
+                action_quote: "引用回复",
+                action_details: "详情",
+                action_retry: "重试",
+                view_process_trace: "查看过程记录",
+                hide_process_trace: "收起过程记录",
+                decision_needs_you: "需要你拍板",
+                decision_answered: "已拍板",
+                view_matter_link: "查看任务书",
+                recommended_badge: "推荐",
+                free_text_placeholder: "自由输入回复…",
+                submit_decision: "提交决定",
+                approval_heading: "工具授权请求",
+                obligation_heading: "义务确认授权",
+                approve_once: "允许一次",
+                approve_session: "本次会话允许",
+                confirm_obligation: "确认授权",
+                deny_action: "拒绝",
+                approved_label: "已批准",
+                denied_label: "已拒绝",
+                handoff_heading: "任务交接",
+                handoff_accept: "确认接手",
+                failure_view_reason: "查看原因",
+                failure_hide_reason: "收起原因",
+                failure_stage_label: "阶段",
+                failure_cause_label: "原因码",
+                failure_diag_label: "诊断编号",
+                needs_you_bar_prefix: "需要你",
+                needs_you_bar_open: "打开",
+                you_sender: "你",
+
+                canvas_preview_tab: "预览",
+                canvas_source_tab: "源码",
+                canvas_expand_in_panel: "在工作现场展开",
+                canvas_streaming_notice: "正在生成中 · 围栏闭合后自动提供预览",
+                canvas_oversize_notice: "文档超过 512 KB 隔离预算，已安全回退为源码视图",
+                canvas_airspace_paused: "浮层展开中 · 隔离预览已临时挂起",
+                mermaid_diagram_title: "流程图",
+                mermaid_syntax_fallback: "图表语法暂未识别，已安全展示原始源码",
+                code_copy_label: "复制代码",
+
+                composer_placeholder_suffix: "发消息，Enter 发送，Shift+Enter 换行…",
+                composer_add_attachment: "添加文件或图片",
+                composer_send: "发送消息",
+                composer_stop: "停止生成",
+                composer_prediction_hint: "Tab 采纳 · Esc 清除",
+                composer_remove_quote: "移除引用",
+                composer_attachment_too_large: "单个图片或附件不能超过 48 MB",
+                access_full: "完全访问",
+                access_session: "仅当前会话",
+                access_readonly: "只读",
+                access_title: "本地权限范围",
+                worktree_baseline_title: "工作树与基线",
+                worktree_baseline_note: "仅记录新任务起点，不改动主目录当前分支",
+                worktree_managed_heading: "托管工作树",
+                worktree_choose_base: "选择起点基线",
+                runtime_engines_heading: "执行引擎",
+                runtime_models_heading: "可用模型",
+                runtime_effort_heading: "思考力度",
+                runtime_no_models: "等待核心探测可用模型",
+                runtime_default_model: "默认模型",
+
+                group_composer_placeholder: "输入 @ 提及群内机器人，Enter 发送，Shift+Enter 换行…",
+                group_mention_heading: "提及群内机器人",
+                group_coordinator_badge: "协调者",
+                group_member_badge: "成员",
+                group_editor_create_title: "新建多 Bot 群聊",
+                group_editor_edit_title: "编辑群聊",
+                group_editor_name_label: "群聊名称",
+                group_editor_name_placeholder: "输入群聊名称…",
+                group_editor_desc_label: "协作主题",
+                group_editor_desc_placeholder: "简述群聊分工与目标（选填）…",
+                group_editor_members_hint: "请选择 2–6 位机器人成员",
+                group_editor_set_coordinator: "设为协调者",
+                group_editor_save: "保存群聊",
+                group_editor_cancel: "取消",
+                group_editor_delete: "删除群聊",
+                group_editor_confirm_delete: "确认删除",
+                group_streaming_indicator: "正在协作回复中…",
             },
             Locale::En => Self {
                 locale,
@@ -302,6 +480,93 @@ impl UiStrings {
                 core_reconnecting: "Reconnecting to local Peer Core…",
                 core_disconnected: "Local Peer Core is currently unavailable",
                 retry_connect: "Reconnect",
+
+                load_older_messages: "Load earlier messages",
+                back_to_bottom: "Back to bottom",
+                receipt_replied: "Replied",
+                receipt_sending: "Sending",
+                receipt_queued: "Queued",
+                receipt_needs_recovery: "Needs recovery",
+                action_copy: "Copy",
+                action_copied: "Copied",
+                action_quote: "Quote reply",
+                action_details: "Details",
+                action_retry: "Retry",
+                view_process_trace: "View trace",
+                hide_process_trace: "Hide trace",
+                decision_needs_you: "Needs your decision",
+                decision_answered: "Decided",
+                view_matter_link: "View matter",
+                recommended_badge: "Recommended",
+                free_text_placeholder: "Write a custom reply…",
+                submit_decision: "Submit decision",
+                approval_heading: "Tool authorization",
+                obligation_heading: "Obligation confirmation",
+                approve_once: "Allow once",
+                approve_session: "Allow for session",
+                confirm_obligation: "Confirm grant",
+                deny_action: "Deny",
+                approved_label: "Approved",
+                denied_label: "Denied",
+                handoff_heading: "Task handoff",
+                handoff_accept: "Accept handoff",
+                failure_view_reason: "View reason",
+                failure_hide_reason: "Hide reason",
+                failure_stage_label: "Stage",
+                failure_cause_label: "Cause code",
+                failure_diag_label: "Diagnostic ID",
+                needs_you_bar_prefix: "Needs you",
+                needs_you_bar_open: "Open",
+                you_sender: "You",
+
+                canvas_preview_tab: "Preview",
+                canvas_source_tab: "Source",
+                canvas_expand_in_panel: "Expand in work panel",
+                canvas_streaming_notice: "Generating · preview activates when fence closes",
+                canvas_oversize_notice: "Document exceeds 512 KB sandbox budget; showing safe source",
+                canvas_airspace_paused: "Popover open · isolated preview paused",
+                mermaid_diagram_title: "Diagram",
+                mermaid_syntax_fallback: "Diagram syntax unrecognized; showing safe source",
+                code_copy_label: "Copy code",
+
+                composer_placeholder_suffix: "Message, Enter to send, Shift+Enter for newline…",
+                composer_add_attachment: "Attach files or images",
+                composer_send: "Send message",
+                composer_stop: "Stop generation",
+                composer_prediction_hint: "Tab accept · Esc clear",
+                composer_remove_quote: "Remove quote",
+                composer_attachment_too_large: "Attachments must be 48 MB or smaller",
+                access_full: "Full access",
+                access_session: "Session only",
+                access_readonly: "Read only",
+                access_title: "Local access scope",
+                worktree_baseline_title: "Worktrees & baseline",
+                worktree_baseline_note: "Records base ref for new tasks without changing main checkout",
+                worktree_managed_heading: "Managed worktrees",
+                worktree_choose_base: "Choose starting baseline",
+                runtime_engines_heading: "Execution engine",
+                runtime_models_heading: "Available models",
+                runtime_effort_heading: "Reasoning effort",
+                runtime_no_models: "Waiting for Core model discovery",
+                runtime_default_model: "Default model",
+
+                group_composer_placeholder: "Type @ to mention a bot, Enter to send, Shift+Enter for newline…",
+                group_mention_heading: "Mention a group bot",
+                group_coordinator_badge: "Coordinator",
+                group_member_badge: "Member",
+                group_editor_create_title: "New multi-bot group",
+                group_editor_edit_title: "Edit group",
+                group_editor_name_label: "Group name",
+                group_editor_name_placeholder: "Enter group name…",
+                group_editor_desc_label: "Topic",
+                group_editor_desc_placeholder: "Describe shared goal or roles (optional)…",
+                group_editor_members_hint: "Select 2–6 bot members",
+                group_editor_set_coordinator: "Set coordinator",
+                group_editor_save: "Save group",
+                group_editor_cancel: "Cancel",
+                group_editor_delete: "Delete group",
+                group_editor_confirm_delete: "Confirm delete",
+                group_streaming_indicator: "Responding collaboratively…",
             },
         }
     }
@@ -345,6 +610,82 @@ impl UiStrings {
             format!("{count} 项等你确认")
         } else {
             format!("{count} awaiting you")
+        }
+    }
+
+    pub fn quiet_steps_summary(&self, total: usize, anomalies: usize) -> String {
+        if self.locale.is_zh() {
+            if anomalies > 0 {
+                format!("{total} 步 · {anomalies} 处异常")
+            } else {
+                format!("{total} 步")
+            }
+        } else if anomalies > 0 {
+            format!("{total} steps · {anomalies} issues")
+        } else if total == 1 {
+            "1 step".to_owned()
+        } else {
+            format!("{total} steps")
+        }
+    }
+
+    pub fn received_chars_placeholder(&self, chars: usize) -> String {
+        if self.locale.is_zh() {
+            format!("已接收 {chars} 字")
+        } else {
+            format!("Received {chars} chars")
+        }
+    }
+
+    pub fn worktree_chip_label(&self, worktree_count: usize, base_branch: &str) -> String {
+        let base = if base_branch.trim().is_empty() {
+            "main"
+        } else {
+            base_branch.trim()
+        };
+        if self.locale.is_zh() {
+            if worktree_count > 0 {
+                format!("{worktree_count} 工作树 · {base}")
+            } else {
+                format!("基线 {base}")
+            }
+        } else if worktree_count > 0 {
+            format!("{worktree_count} worktrees · {base}")
+        } else {
+            format!("Base {base}")
+        }
+    }
+
+    pub fn effort_display_label(&self, raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        if self.locale.is_zh() {
+            match lower.as_str() {
+                "auto" | "default" | "" => "自动".to_owned(),
+                "off" | "none" | "minimal" => "关闭".to_owned(),
+                "low" => "低".to_owned(),
+                "medium" | "med" => "中".to_owned(),
+                "high" => "高".to_owned(),
+                "xhigh" | "max" | "extra_high" => "极高".to_owned(),
+                _ => raw.to_owned(),
+            }
+        } else {
+            match lower.as_str() {
+                "auto" | "default" | "" => "Auto".to_owned(),
+                "off" | "none" | "minimal" => "Off".to_owned(),
+                "low" => "Low".to_owned(),
+                "medium" | "med" => "Medium".to_owned(),
+                "high" => "High".to_owned(),
+                "xhigh" | "max" | "extra_high" => "Max".to_owned(),
+                _ => raw.to_owned(),
+            }
+        }
+    }
+
+    pub fn selected_members_count(&self, count: usize) -> String {
+        if self.locale.is_zh() {
+            format!("选择 2–6 位成员 · 已选 {count} 位")
+        } else {
+            format!("Choose 2–6 members · {count} selected")
         }
     }
 }

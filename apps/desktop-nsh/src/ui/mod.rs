@@ -2,11 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod airspace;
 pub mod canvas;
 pub mod cat_avatar;
+pub mod composer;
 pub mod controls;
+pub mod conversation;
+pub mod group;
 pub mod i18n;
 pub mod icons;
+pub mod mermaid;
 pub mod roster;
 pub mod roster_menu;
 pub mod roster_peek;
@@ -136,6 +141,7 @@ mod tests {
                 initial_view_mode: ShellViewMode::Main,
                 initial_work_panel_open: true,
                 subscribe_bridge: false,
+                ..ShellProps::default()
             })
         }
 
@@ -203,6 +209,7 @@ mod tests {
                 initial_view_mode: ShellViewMode::Showcase,
                 initial_work_panel_open: false,
                 subscribe_bridge: false,
+                ..ShellProps::default()
             })
         }
 
