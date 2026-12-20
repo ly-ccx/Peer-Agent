@@ -149,10 +149,11 @@ jobs:
           set -euo pipefail
           mkdir -p apps/desktop-nsh/artifacts
           BIN="apps/desktop-nsh/target/debug/peer-desktop-nsh.exe"
-          CORE_BIN="$PWD/target/debug/peer-native.exe"
-          ISO_HOME="$(mktemp -d)"
-          trap 'rm -rf "$ISO_HOME"' EXIT
-          PEER_AGENT_HOME="$ISO_HOME" \
+          CORE_BIN="$(cygpath -w "$PWD/target/debug/peer-native.exe")"
+          ISO_HOME_POSIX="$(mktemp -d)"
+          ISO_HOME_WIN="$(cygpath -w "$ISO_HOME_POSIX")"
+          trap 'rm -rf "$ISO_HOME_POSIX"' EXIT
+          PEER_AGENT_HOME="$ISO_HOME_WIN" \
             PEER_CORE_BINARY_PATH="$CORE_BIN" \
             "$BIN" --smoke | tee apps/desktop-nsh/artifacts/windows-smoke.log
           grep -F '"connected":true' apps/desktop-nsh/artifacts/windows-smoke.log
