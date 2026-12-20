@@ -219,7 +219,6 @@ pub fn workspace_roster(
         .w(px(SIDEBAR_WIDTH))
         .flex_shrink_0()
         .flex_col()
-        .bg(move || theme.get().palette().chrome_canvas)
         .child(dynamic(move || {
             let snap = snapshot.get();
             let strings = UiStrings::for_locale(crate::ui::i18n::Locale::from_code(&snap.locale));
@@ -249,7 +248,7 @@ pub fn workspace_roster(
                     .gap(px(8.0))
                     .child(dynamic(move || {
                         let snap = snapshot.get();
-                        let p = theme.get().palette();
+                        let p = crate::ui::surface_effects::sidebar(theme.get());
                         let dark = theme.get().is_dark();
                         let strings =
                             UiStrings::for_locale(crate::ui::i18n::Locale::from_code(&snap.locale));

@@ -14,7 +14,7 @@ use std::{
 };
 
 use nsh_core::{
-    desktop::{Backdrop, WindowAttributes, WindowKind, WindowPosition, Workspaces},
+    desktop::{WindowAttributes, WindowKind, WindowPosition, Workspaces},
     element::{ImageSrc, View, desktop::window, scroll, svg},
     geometry::{Bounds, Point, Points, Size, point, px, size},
     prelude::*,
@@ -22,7 +22,7 @@ use nsh_core::{
 
 use crate::ui::{
     cat_avatar::{AvatarCornerMarker, BotAvatarSpec, CatMood, bot_avatar_view},
-    controls::{neutral_badge, popover_card, primary_button, secondary_button, status_dot},
+    controls::{neutral_badge, primary_button, secondary_button, status_dot},
     icons::{PeerIconName, peer_icon},
     theme::{
         FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_CHIP,
@@ -298,7 +298,7 @@ pub fn tray_popover_window_attributes() -> WindowAttributes {
     attrs.close_on_blur = Some(true);
     attrs.taskbar = Some(false);
     attrs.workspaces = Some(Workspaces::All);
-    attrs.backdrop = Some(Backdrop::Popover);
+    attrs.backdrop = Some(crate::ui::surface_effects::backdrop(true));
     attrs.resizable = Some(false);
     attrs
 }
@@ -335,7 +335,7 @@ pub fn tray_popover_window(
                 .title("Peer Agent")
                 .default_size(Size::new(px(TRAY_POPOVER_WIDTH), px(384.0)))
                 .default_position(pos)
-                .attributes(tray_popover_window_attributes())
+                .attributes(tray_popover_window_attributes)
                 .open(move || visible.get())
                 .on_open_change(move |ev| {
                     if !ev.open {
@@ -683,7 +683,7 @@ pub fn tray_popover_card(
             }),
     );
 
-    popover_card(theme)
+    crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Tray)
         .w(px(TRAY_POPOVER_WIDTH))
         .p(px(14.0))
         .flex_col()

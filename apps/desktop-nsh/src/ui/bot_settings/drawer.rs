@@ -91,6 +91,7 @@ pub struct BotDrawerCallbacks {
 /// Renders the Frost v2 paper-card Bot Settings Drawer overlay with Guarded Navigation.
 #[allow(clippy::too_many_arguments)]
 pub fn bot_settings_drawer_overlay(
+    presence: crate::ui::surface_motion::Presence,
     theme: Signal<FrostTheme>,
     locale: Locale,
     bot: BotListItem,
@@ -170,7 +171,7 @@ pub fn bot_settings_drawer_overlay(
     let drawer_card = popover_card(theme)
         .w(px(BOT_DRAWER_WIDTH))
         .h_full()
-        .rounded(px(RADIUS_PANEL))
+        .rounded(px(RADIUS_PANEL)).border_curve(crate::ui::theme::CURVE)
         .p(px(18.0))
         .flex_col()
         .gap(px(14.0))
@@ -723,6 +724,9 @@ pub fn bot_settings_drawer_overlay(
     );
 
     overlay()
+        .bind_motion(&presence.animation)
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
         .w_full()
         .h_full()
         .child(

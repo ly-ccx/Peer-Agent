@@ -45,10 +45,9 @@ use crate::{
     ui::{
         airspace::{
             OVERLAY_AUTOMATIONS_CENTER, OVERLAY_BOT_DRAWER, OVERLAY_CAPABILITIES_WORKBENCH,
-            OVERLAY_CONTEXT_MENU, OVERLAY_FDA_GUIDE, OVERLAY_GROUP_EDITOR,
-            OVERLAY_ONBOARDING_MODAL, OVERLAY_ROSTER_PEEK, OVERLAY_RUNTIME_CAPSULE,
-            OVERLAY_SEARCH_MODAL, OVERLAY_SETTINGS_CENTER, OVERLAY_TRAY_POPOVER,
-            OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
+            OVERLAY_FDA_GUIDE, OVERLAY_GROUP_EDITOR, OVERLAY_ONBOARDING_MODAL, OVERLAY_ROSTER_PEEK,
+            OVERLAY_RUNTIME_CAPSULE, OVERLAY_SEARCH_MODAL, OVERLAY_SETTINGS_CENTER,
+            OVERLAY_TRAY_POPOVER, OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
         },
         bot_settings::BotDrawerTab,
         canvas,
@@ -74,13 +73,9 @@ use crate::{
             native_resource_window_surface,
         },
         roster::{
-            ContextMenuRequest, RosterCallbacks, RosterSelection, move_pin, visible_pins,
-            workspace_roster,
+            ContextMenuRequest, RosterCallbacks, RosterSelection, move_pin, workspace_roster,
         },
-        roster_menu::{
-            RosterDirectoryPlatform, RosterEntryKind, RosterMenuActionId, RosterMenuModelInput,
-            build_roster_menu, roster_context_menu,
-        },
+        roster_menu::{RosterEntryKind, RosterMenuActionId, RosterTarget},
         roster_peek::{PEEK_OPEN_DELAY_MS, RosterPeekState, roster_peek_card},
         settings::settings_center_view,
         shell_wave4::{Wave4OverlaySignals, build_settings_center_callbacks, wave4_overlays_layer},
@@ -244,6 +239,26 @@ pub fn peer_shell(props: ShellProps) -> View {
     let highlighted_matter_id = signal(Option::<String>::None);
     let peek_state = signal(RosterPeekState::new());
     let context_menu = signal(Option::<ContextMenuRequest>::None);
+    let drawer_motion =
+        super::surface_motion::Presence::new(move || bot_drawer_open.get(), true, 14.);
+    let search_motion = super::surface_motion::Presence::new(move || search_open.get(), false, -8.);
+    let sidebar_motion =
+        super::surface_motion::Presence::new(move || sidebar_open.get(), true, -12.);
+    let peek_key = signal(None::<String>);
+    let peek_motion = super::surface_motion::Presence::new(
+        move || {
+            if context_menu.get().is_none()
+                && let Some(key) = peek_state.get().active_key()
+            {
+                peek_key.set(Some(key.to_owned()));
+                true
+            } else {
+                false
+            }
+        },
+        false,
+        5.,
+    );
     let group_editor_mode = signal(Option::<GroupEditorMode>::None);
     let runtime_popover_open = signal(matches!(
         props.initial_capture_popover,
@@ -266,13 +281,7 @@ pub fn peer_shell(props: ShellProps) -> View {
 
     // Keep Airspace occlusion coordinator in lockstep with shell-level overlays.
     effect(move || {
-        airspace.set_open(OVERLAY_CONTEXT_MENU, context_menu.get().is_some());
-    });
-    effect(move || {
-        airspace.set_open(
-            OVERLAY_ROSTER_PEEK,
-            context_menu.get().is_none() && peek_state.get().active_key().is_some(),
-        );
+        airspace.set_open(OVERLAY_ROSTER_PEEK, peek_motion.mounted.get());
     });
     effect(move || {
         airspace.set_open(OVERLAY_GROUP_EDITOR, group_editor_mode.get().is_some());
@@ -287,13 +296,13 @@ pub fn peer_shell(props: ShellProps) -> View {
         );
     });
     effect(move || {
-        airspace.set_open(OVERLAY_BOT_DRAWER, bot_drawer_open.get());
+        airspace.set_open(OVERLAY_BOT_DRAWER, drawer_motion.mounted.get());
     });
     effect(move || {
         airspace.set_open(OVERLAY_USAGE_MODAL, usage_modal_open.get());
     });
     effect(move || {
-        airspace.set_open(OVERLAY_SEARCH_MODAL, search_open.get());
+        airspace.set_open(OVERLAY_SEARCH_MODAL, search_motion.mounted.get());
     });
     effect(move || {
         airspace.set_open(OVERLAY_ONBOARDING_MODAL, onboarding_open.get());
@@ -550,6 +559,7 @@ pub fn peer_shell(props: ShellProps) -> View {
     let select_bot_bridge = bridge.clone();
     let select_group_bridge = bridge.clone();
     let subtask_bridge = bridge.clone();
+    let menu_bridge = bridge.clone();
     let roster_callbacks = RosterCallbacks {
         on_select_bot: Rc::new(move |ws_id: String| {
             peek_state.update(RosterPeekState::on_row_click);
@@ -616,8 +626,133 @@ pub fn peer_shell(props: ShellProps) -> View {
             peek_state.update(|st| st.on_hover_leave(now_epoch_ms()));
         }),
         on_open_context_menu: Rc::new(move |req: ContextMenuRequest| {
-            peek_state.update(RosterPeekState::on_menu_open);
-            context_menu.set(Some(req));
+            use super::native_menu::{self, Anchor};
+            let Some(model) = snapshot.with_untracked(|s| {
+                pin_order.with_untracked(|order| RosterTarget::resolve(&req, s, order))
+            }) else {
+                return;
+            };
+            let target = req.roster_key.clone();
+            let position = req.position;
+            let request = req.clone();
+            let bridge_act = menu_bridge.clone();
+            let initial = model.clone();
+            let items = model.items(Rc::new(move |act| {
+                if context_menu.get_untracked().as_ref() != Some(&req) {
+                    return;
+                }
+                let Some(current) = snapshot.with_untracked(|s| {
+                    pin_order.with_untracked(|order| RosterTarget::resolve(&req, s, order))
+                }) else {
+                    return;
+                };
+                if current != initial {
+                    return;
+                }
+                let is_global = current.input.global;
+                let pin_index_opt = current.input.pinned.then_some(current.input.pin_index);
+                let visible_clone = current.pins;
+                let req_id = &req.id;
+                let req_key = &req.roster_key;
+                match act {
+                    RosterMenuActionId::NewChat => {
+                        if req.kind == RosterEntryKind::Bot {
+                            bridge_act.send_worker_command(AppCommand::NewBotConversation(
+                                req_id.clone(),
+                            ));
+                        }
+                    }
+                    RosterMenuActionId::TogglePin => {
+                        if is_global {
+                            bridge_act.send_worker_command(AppCommand::TogglePin(req_key.clone()));
+                        } else {
+                            pin_order.update(|pins| {
+                                if let Some(pos) = pins.iter().position(|k| k == req_key) {
+                                    pins.remove(pos);
+                                } else {
+                                    pins.push(req_key.clone());
+                                }
+                            });
+                        }
+                    }
+                    RosterMenuActionId::MoveEarlier => {
+                        if let Some(idx) = pin_index_opt
+                            && idx > 0
+                        {
+                            let before = visible_clone.get(idx - 1).map(String::as_str);
+                            pin_order.set(move_pin(&visible_clone, req_key, before));
+                        }
+                    }
+                    RosterMenuActionId::MoveLater => {
+                        if let Some(idx) = pin_index_opt
+                            && idx + 1 < visible_clone.len()
+                        {
+                            let before = visible_clone.get(idx + 2).map(String::as_str);
+                            pin_order.set(move_pin(&visible_clone, req_key, before));
+                        }
+                    }
+                    RosterMenuActionId::EditGroup => {
+                        if let Some(g) = snapshot.with_untracked(|s| {
+                            s.groups.iter().find(|g| g.meta.id == *req_id).cloned()
+                        }) {
+                            group_editor_mode.set(Some(GroupEditorMode::Edit(g)));
+                        }
+                    }
+                    RosterMenuActionId::Archive => {
+                        if let Some(g) = snapshot.with_untracked(|s| {
+                            s.groups.iter().find(|g| g.meta.id == *req_id).cloned()
+                        }) {
+                            bridge_act.send_worker_command(AppCommand::ArchiveGroupChat {
+                                group_chat_id: g.meta.id.clone(),
+                                operation_id: next_op_id("grp-arc"),
+                                expected_revision: g.meta.revision,
+                            });
+                        }
+                    }
+                    RosterMenuActionId::Settings => {
+                        if req.kind == RosterEntryKind::Bot {
+                            selection.set(Some(RosterSelection::Bot(req_id.clone())));
+                            bot_drawer_tab.set(BotDrawerTab::Overview);
+                            bot_drawer_open.set(true);
+                        }
+                    }
+                    RosterMenuActionId::Brain => {
+                        if req.kind == RosterEntryKind::Bot {
+                            selection.set(Some(RosterSelection::Bot(req_id.clone())));
+                            bot_drawer_tab.set(BotDrawerTab::Brain);
+                            bot_drawer_open.set(true);
+                        }
+                    }
+                    RosterMenuActionId::OpenFolder => {
+                        if let Some(bot) = snapshot.with_untracked(|s| {
+                            s.bots.iter().find(|b| b.workspace_id == *req_id).cloned()
+                        }) && !bot.path.trim().is_empty()
+                        {
+                            let _ = reveal_in_file_manager(&bot.path);
+                        }
+                    }
+                    RosterMenuActionId::Delete if !is_global => {
+                        bridge_act.send_worker_command(AppCommand::DeleteBot(req_id.clone()));
+                    }
+                    _ => {}
+                }
+            }));
+            if native_menu::show(
+                airspace,
+                target,
+                Anchor::Point(position),
+                items,
+                move || {
+                    context_menu.try_set(None);
+                    if let Some(mut state) = peek_state.try_get() {
+                        state.on_menu_close();
+                        peek_state.try_set(state);
+                    }
+                },
+            ) {
+                peek_state.update(RosterPeekState::on_menu_open);
+                context_menu.set(Some(request));
+            }
         }),
         on_toggle_sidebar: Rc::new(move || {
             peek_state.update(RosterPeekState::on_window_resize_or_blur);
@@ -705,11 +840,13 @@ pub fn peer_shell(props: ShellProps) -> View {
 
     let center_bridge = bridge.clone();
     let right_bridge = bridge.clone();
-    let menu_bridge = bridge.clone();
+
     let editor_bridge = bridge.clone();
     let settings_bridge = bridge.clone();
     let overlays_bridge = bridge.clone();
     let wave4_signals = Wave4OverlaySignals {
+        drawer_motion,
+        search_motion,
         view_mode,
         settings_section,
         settings_locate_git,
@@ -726,7 +863,7 @@ pub fn peer_shell(props: ShellProps) -> View {
     view()
         .flex_1()
         .flex_col()
-        .bg(move || theme.get().palette().chrome_canvas)
+        .bg(move || crate::ui::surface_effects::shell_color(theme.get()))
         .label("Peer Agent")
         .on_key_down(move |ev: &KeyEvent| {
             // Suspend shell shortcut interception while recording custom shortcuts.
@@ -912,7 +1049,7 @@ pub fn peer_shell(props: ShellProps) -> View {
                 );
             }
 
-            let left_open = sidebar_open.get();
+            let left_open = sidebar_motion.mounted.get();
             let right_open = work_panel_open.get();
             let sel = selection.get();
             let active_ws_id = active_bot(&snap, &sel)
@@ -997,7 +1134,7 @@ pub fn peer_shell(props: ShellProps) -> View {
 
             let mut root_row = view().flex_1().flex_row().min_h_0();
             if left_open {
-                root_row = root_row.child(workspace_roster(
+                root_row = root_row.child(sidebar_motion.bind(workspace_roster(
                     theme,
                     snapshot,
                     selection,
@@ -1006,17 +1143,17 @@ pub fn peer_shell(props: ShellProps) -> View {
                     groups_expanded,
                     search_open,
                     roster_callbacks.clone(),
-                ));
+                )));
             }
             root_row = root_row.child(stage);
 
             // Floating `RosterPeekCard` overlay (only mounted when state machine permits & menu closed).
             let peek_overlay = when(
-                move || context_menu.get().is_none() && peek_state.get().active_key().is_some(),
+                move || peek_motion.mounted.get(),
                 move || {
-                    let st = peek_state.get();
+                    let st = peek_key.get();
                     let snap_cur = snapshot.get();
-                    let Some(key) = st.active_key() else {
+                    let Some(key) = st.as_deref() else {
                         return view().into_element();
                     };
                     let Some(bot) = snap_cur.bots.iter().find(|b| b.roster_key() == key) else {
@@ -1028,7 +1165,7 @@ pub fn peer_shell(props: ShellProps) -> View {
                         .h_full()
                         .child(
                             view().absolute().top(px(76.0)).left(px(272.0)).child(
-                                roster_peek_card(
+                                peek_motion.bind(roster_peek_card(
                                     theme,
                                     strings,
                                     bot,
@@ -1038,215 +1175,8 @@ pub fn peer_shell(props: ShellProps) -> View {
                                         .map(String::as_str),
                                     move || peek_state.update(RosterPeekState::on_card_enter),
                                     move || peek_state.update(|s| s.on_card_leave(now_epoch_ms())),
-                                ),
+                                )),
                             ),
-                        )
-                        .into_element()
-                },
-            );
-
-            // Floating `RosterContextMenu` overlay.
-            let menu_bridge_inner = menu_bridge.clone();
-            let menu_overlay = when(
-                move || context_menu.get().is_some(),
-                move || {
-                    let Some(req) = context_menu.get() else {
-                        return view().into_element();
-                    };
-                    let snap_cur = snapshot.get();
-                    let locale_cur = Locale::from_code(&snap_cur.locale);
-                    let mut avail: HashSet<String> =
-                        snap_cur.bots.iter().map(BotListItem::roster_key).collect();
-                    for g in &snap_cur.groups {
-                        avail.insert(g.roster_key());
-                    }
-                    let global_key = snap_cur
-                        .bots
-                        .iter()
-                        .find(|b| b.is_global())
-                        .map(BotListItem::roster_key);
-                    let cur_pins = {
-                        let local_pins = pin_order.get();
-                        if local_pins.is_empty() {
-                            snap_cur.pin_order.clone()
-                        } else {
-                            local_pins
-                        }
-                    };
-                    let visible = visible_pins(
-                        &cur_pins,
-                        &avail,
-                        global_key.as_deref(),
-                        snap_cur.global_pinned,
-                    );
-                    let pin_index_opt = visible.iter().position(|k| k == &req.roster_key);
-                    let (is_global, unread, has_path) = match req.kind {
-                        RosterEntryKind::Bot => snap_cur
-                            .bots
-                            .iter()
-                            .find(|b| b.workspace_id == req.id)
-                            .map(|b| (b.is_global(), b.state.unread, !b.path.trim().is_empty()))
-                            .unwrap_or((false, 0, false)),
-                        RosterEntryKind::Group => (false, 0, false),
-                    };
-
-                    let entries = build_roster_menu(&RosterMenuModelInput {
-                        kind: req.kind,
-                        global: is_global,
-                        pinned: pin_index_opt.is_some(),
-                        pin_index: pin_index_opt.unwrap_or(0),
-                        pin_count: visible.len(),
-                        unread,
-                        has_path,
-                        platform: RosterDirectoryPlatform::current(),
-                        locale: locale_cur,
-                    });
-
-                    let req_key = req.roster_key.clone();
-                    let req_id = req.id.clone();
-                    let visible_clone = visible.clone();
-                    let bridge_act = menu_bridge_inner.clone();
-                    let groups_clone = snap_cur.groups.clone();
-
-                    overlay()
-                        .w_full()
-                        .h_full()
-                        .child(
-                            view()
-                                .absolute()
-                                .inset_0()
-                                .on_press(move || {
-                                    context_menu.set(None);
-                                    peek_state.update(RosterPeekState::on_menu_close);
-                                })
-                                .child(
-                                    view()
-                                        .absolute()
-                                        .left(req.position.x)
-                                        .top(req.position.y)
-                                        .child(roster_context_menu(theme, &entries, move |act| {
-                                            match act {
-                                                RosterMenuActionId::NewChat => {
-                                                    if req.kind == RosterEntryKind::Bot {
-                                                        bridge_act.send_worker_command(
-                                                            AppCommand::NewBotConversation(
-                                                                req_id.clone(),
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                RosterMenuActionId::TogglePin => {
-                                                    if is_global {
-                                                        bridge_act.send_worker_command(
-                                                            AppCommand::TogglePin(req_key.clone()),
-                                                        );
-                                                    } else {
-                                                        pin_order.update(|pins| {
-                                                            if let Some(pos) = pins
-                                                                .iter()
-                                                                .position(|k| k == &req_key)
-                                                            {
-                                                                pins.remove(pos);
-                                                            } else {
-                                                                pins.push(req_key.clone());
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                                RosterMenuActionId::MoveEarlier => {
-                                                    if let Some(idx) = pin_index_opt
-                                                        && idx > 0
-                                                    {
-                                                        let before = visible_clone
-                                                            .get(idx - 1)
-                                                            .map(String::as_str);
-                                                        pin_order.set(move_pin(
-                                                            &visible_clone,
-                                                            &req_key,
-                                                            before,
-                                                        ));
-                                                    }
-                                                }
-                                                RosterMenuActionId::MoveLater => {
-                                                    if let Some(idx) = pin_index_opt
-                                                        && idx + 1 < visible_clone.len()
-                                                    {
-                                                        let before = visible_clone
-                                                            .get(idx + 2)
-                                                            .map(String::as_str);
-                                                        pin_order.set(move_pin(
-                                                            &visible_clone,
-                                                            &req_key,
-                                                            before,
-                                                        ));
-                                                    }
-                                                }
-                                                RosterMenuActionId::EditGroup => {
-                                                    if let Some(g) = groups_clone
-                                                        .iter()
-                                                        .find(|g| g.meta.id == req_id)
-                                                        .cloned()
-                                                    {
-                                                        group_editor_mode
-                                                            .set(Some(GroupEditorMode::Edit(g)));
-                                                    }
-                                                }
-                                                RosterMenuActionId::Archive => {
-                                                    if let Some(g) = groups_clone
-                                                        .iter()
-                                                        .find(|g| g.meta.id == req_id)
-                                                    {
-                                                        bridge_act.send_worker_command(
-                                                            AppCommand::ArchiveGroupChat {
-                                                                group_chat_id: g.meta.id.clone(),
-                                                                operation_id: next_op_id("grp-arc"),
-                                                                expected_revision: g.meta.revision,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                                RosterMenuActionId::Settings => {
-                                                    if req.kind == RosterEntryKind::Bot {
-                                                        selection.set(Some(RosterSelection::Bot(
-                                                            req_id.clone(),
-                                                        )));
-                                                        bot_drawer_tab.set(BotDrawerTab::Overview);
-                                                        bot_drawer_open.set(true);
-                                                    }
-                                                }
-                                                RosterMenuActionId::Brain => {
-                                                    if req.kind == RosterEntryKind::Bot {
-                                                        selection.set(Some(RosterSelection::Bot(
-                                                            req_id.clone(),
-                                                        )));
-                                                        bot_drawer_tab.set(BotDrawerTab::Brain);
-                                                        bot_drawer_open.set(true);
-                                                    }
-                                                }
-                                                RosterMenuActionId::OpenFolder => {
-                                                    if let Some(bot) =
-                                                        snapshot.with_untracked(|s| {
-                                                            s.bots
-                                                                .iter()
-                                                                .find(|b| b.workspace_id == req_id)
-                                                                .cloned()
-                                                        })
-                                                        && !bot.path.trim().is_empty()
-                                                    {
-                                                        let _ = reveal_in_file_manager(&bot.path);
-                                                    }
-                                                }
-                                                RosterMenuActionId::Delete if !is_global => {
-                                                    bridge_act.send_worker_command(
-                                                        AppCommand::DeleteBot(req_id.clone()),
-                                                    );
-                                                }
-                                                _ => {}
-                                            }
-                                            context_menu.set(None);
-                                            peek_state.update(RosterPeekState::on_menu_close);
-                                        })),
-                                ),
                         )
                         .into_element()
                 },
@@ -1389,7 +1319,6 @@ pub fn peer_shell(props: ShellProps) -> View {
                 .flex_col()
                 .child(root_row)
                 .child(peek_overlay)
-                .child(menu_overlay)
                 .child(group_editor_overlay)
                 .child(tray_popover_overlay)
                 .child(wave4_overlays_layer(

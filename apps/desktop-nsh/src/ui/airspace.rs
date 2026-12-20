@@ -43,12 +43,14 @@ pub const OVERLAY_FDA_GUIDE: &str = "fda_guide";
 /// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
 #[derive(Clone, Copy)]
 pub struct OverlayAirspaceCoordinator {
+    pub(super) native: Signal<super::native_menu::Session>,
     active_slots: Signal<BTreeSet<&'static str>>,
 }
 
 impl OverlayAirspaceCoordinator {
     pub fn new() -> Self {
         Self {
+            native: signal(Default::default()),
             active_slots: signal(BTreeSet::new()),
         }
     }

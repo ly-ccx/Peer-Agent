@@ -18,6 +18,7 @@ pub mod icons;
 pub mod matter;
 pub mod mermaid;
 pub mod modals;
+pub mod native_menu;
 pub mod qr;
 pub mod resource_window;
 pub mod roster;
@@ -28,6 +29,8 @@ pub mod shell;
 pub mod shell_wave4;
 pub mod showcase;
 pub mod sidebar_tools;
+pub mod surface_effects;
+pub mod surface_motion;
 pub mod theme;
 pub mod tray;
 pub mod work_panel;
@@ -77,8 +80,8 @@ use crate::{
 };
 use nsh_core::{
     desktop::{
-        Backdrop, QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
-        WindowKind, set_quit_mode,
+        QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind,
+        set_quit_mode,
     },
     element::{
         Root, Spawned,
@@ -107,7 +110,7 @@ pub fn main_window_title_bar() -> TitleBarOptions {
 pub fn main_window_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(main_window_title_bar());
-    attrs.backdrop = Some(Backdrop::Sidebar);
+    attrs.backdrop = Some(crate::ui::surface_effects::backdrop(false));
     attrs.min_size = Some(Some(size(px(960.0), px(640.0))));
     attrs
 }
@@ -565,7 +568,6 @@ pub fn multi_window_app_view(
 
     let default_size: Size<Points> = size(px(1280.0), px(860.0));
     let resource_default_size: Size<Points> = size(px(1120.0), px(760.0));
-    let attrs = main_window_attributes();
 
     let main_initial_snapshot = if subscribe_bridge {
         None
@@ -577,7 +579,7 @@ pub fn multi_window_app_view(
         .kind(WindowKind::Normal)
         .title("Peer Agent")
         .default_size(default_size)
-        .attributes(attrs)
+        .attributes(main_window_attributes)
         .open(main_open)
         .on_open_change(move |ev| {
             main_open.set(ev.open);
@@ -622,7 +624,7 @@ pub fn multi_window_app_view(
                     .kind(WindowKind::Normal)
                     .title(win_title)
                     .default_size(resource_default_size)
-                    .attributes(resource_window_attributes())
+                    .attributes(resource_window_attributes)
                     .open(true)
                     .on_open_change(move |ev| {
                         if !ev.open {
@@ -904,6 +906,32 @@ mod tests {
                 "Wave 0 debug label '{forbidden}' leaked into Wave 1 production UI"
             );
         }
+
+        for (row, action) in [
+            ("Peer Core 架构师", "机器人设置…"),
+            ("视觉走查小组", "编辑群聊与成员…"),
+        ] {
+            app.right_click(row).expect("secondary click");
+            for _ in 0..100 {
+                if app.menu().is_some() {
+                    break;
+                }
+                app.wait(std::time::Duration::from_millis(16)).unwrap();
+            }
+            let entries = app.menu().expect("system roster menu");
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.label == action && !entry.disabled)
+            );
+            app.close_menu().expect("dismiss");
+            app.settle();
+        }
+        app.press("收起侧边栏").expect("collapse");
+        app.wait_for_gone("收起侧边栏", std::time::Duration::from_secs(3))
+            .expect("exit completes");
+        app.press("展开侧边栏").expect("expand");
+        app.wait_for("收起侧边栏").expect("sidebar restored");
 
         // Click another Bot row in WorkspaceRoster -> updates active Matter projection.
         app.press("Peer Core 架构师").expect("select codex bot");

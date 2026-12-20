@@ -11,7 +11,7 @@ use crate::{
     rpc::BotListItem,
     ui::{
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
-        controls::{popover_card, status_dot},
+        controls::status_dot,
         i18n::UiStrings,
         icons::runtime_brand_label,
         roster::strip_preview_markdown,
@@ -232,7 +232,7 @@ pub fn roster_peek_card(
         None
     };
 
-    popover_card(theme)
+    crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Peek)
         .w(px(272.0))
         .p(px(14.0))
         .flex_col()

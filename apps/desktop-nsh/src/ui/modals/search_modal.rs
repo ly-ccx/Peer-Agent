@@ -19,7 +19,7 @@ use crate::{
     rpc::{GlobalSearchCategory, GlobalSearchHit, SettingsSection, resolve_settings_section},
     state::RuntimeSnapshot,
     ui::{
-        controls::{icon_button, neutral_badge, popover_card},
+        controls::{icon_button, neutral_badge},
         i18n::Locale,
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -304,6 +304,7 @@ fn category_icon(cat: GlobalSearchCategory) -> PeerIconName {
 
 /// Renders the borderless Frost v2 `Cmd+K` Global Search Command Palette overlay.
 pub fn global_search_modal_overlay(
+    presence: crate::ui::surface_motion::Presence,
     theme: Signal<FrostTheme>,
     snapshot: Signal<RuntimeSnapshot>,
     on_jump: Rc<dyn Fn(SearchJumpAction)>,
@@ -321,7 +322,8 @@ pub fn global_search_modal_overlay(
     let jump_click = Rc::clone(&on_jump);
     let close_click = Rc::clone(&on_close);
 
-    let palette_card = popover_card(theme)
+    use crate::ui::surface_effects::{Panel, popover};
+    let palette_card = popover(theme, Panel::Search)
         .w(px(580.0))
         .max_h(px(520.0))
         .rounded(px(RADIUS_PANEL))
@@ -329,6 +331,9 @@ pub fn global_search_modal_overlay(
         .flex_col()
         .gap(px(10.0))
         .on_key_down(move |ev: &KeyEvent| {
+            if !presence.interactive.get_untracked() {
+                return;
+            }
             let snap = snapshot.get_untracked();
             let loc = Locale::from_code(&snap.locale);
             let hits = build_global_search_hits(&snap, &query_sig.get_untracked(), loc);
@@ -525,6 +530,9 @@ pub fn global_search_modal_overlay(
         );
 
     overlay()
+        .bind_motion(&presence.animation)
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
         .w_full()
         .h_full()
         .child(

@@ -1,23 +1,18 @@
-//! `RosterContextMenu` model & Frost v2 borderless popup menu view,
-//! ported 1:1 from `apps/desktop/renderer/src/project-agent/workspace/rosterMenuModel.ts`
-//! and `RosterContextMenu.tsx`.
-//!
-//! Frost v2 invariants:
-//! - Every popup menu row is strictly borderless (`border: none`), plain text +
-//!   crisp SVG icon, hover soft fill only (`menu_item_hover`).
-//! - Global `Peer` Bot strictly omits `Delete`, `OpenFolder`, and `CopyPath`.
+//! Shared roster command model. Resolve again before dispatch so removal,
+//! changed capabilities and pin reordering cannot redirect an open menu.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-
-use nsh_core::{element::View, geometry::px, prelude::*};
+use super::{
+    native_menu::Item,
+    roster::{ContextMenuRequest, visible_pins},
+};
+use crate::{rpc::BotListItem, state::RuntimeSnapshot};
+use std::{collections::HashSet, rc::Rc};
 
 use crate::ui::{
-    controls::popover_card,
     i18n::{Locale, UiStrings},
-    icons::{PeerIconName, peer_icon},
-    theme::{FONT_SIZE_META, FrostTheme, RADIUS_CHIP},
+    icons::PeerIconName,
 };
 
 /// Host OS directory reveal wording (`rosterMenuModel.ts#RosterDirectoryPlatform`).
@@ -92,6 +87,86 @@ pub struct RosterMenuAction {
 pub enum RosterMenuEntry {
     Action(RosterMenuAction),
     Separator,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RosterTarget {
+    pub pins: Vec<String>,
+    pub input: RosterMenuModelInput,
+}
+
+impl RosterTarget {
+    pub fn resolve(
+        req: &ContextMenuRequest,
+        snap: &RuntimeSnapshot,
+        order: &[String],
+    ) -> Option<Self> {
+        let (global, unread, has_path) = match req.kind {
+            RosterEntryKind::Bot => {
+                let b = snap
+                    .bots
+                    .iter()
+                    .find(|b| b.workspace_id == req.id && b.roster_key() == req.roster_key)?;
+                (b.is_global(), b.state.unread, !b.path.trim().is_empty())
+            }
+            RosterEntryKind::Group => {
+                snap.groups
+                    .iter()
+                    .find(|g| g.meta.id == req.id && g.roster_key() == req.roster_key)?;
+                (false, 0, false)
+            }
+        };
+        let available = snap
+            .bots
+            .iter()
+            .map(BotListItem::roster_key)
+            .chain(snap.groups.iter().map(|g| g.roster_key()))
+            .collect();
+        let global_key = snap
+            .bots
+            .iter()
+            .find(|b| b.is_global())
+            .map(BotListItem::roster_key);
+        let pins = visible_pins(
+            if order.is_empty() {
+                &snap.pin_order
+            } else {
+                order
+            },
+            &available,
+            global_key.as_deref(),
+            snap.global_pinned,
+        );
+        let index = pins.iter().position(|k| k == &req.roster_key);
+        let input = RosterMenuModelInput {
+            kind: req.kind,
+            global,
+            pinned: index.is_some(),
+            pin_index: index.unwrap_or(0),
+            pin_count: pins.len(),
+            unread,
+            has_path,
+            platform: RosterDirectoryPlatform::current(),
+            locale: Locale::from_code(&snap.locale),
+        };
+        Some(Self { pins, input })
+    }
+    pub fn items(&self, invoke: Rc<dyn Fn(RosterMenuActionId)>) -> Vec<Option<Item>> {
+        build_roster_menu(&self.input)
+            .into_iter()
+            .map(|entry| match entry {
+                RosterMenuEntry::Separator => None,
+                RosterMenuEntry::Action(a) => {
+                    let invoke = invoke.clone();
+                    Some(Item {
+                        label: a.label.to_owned(),
+                        disabled: a.disabled,
+                        action: Rc::new(move || invoke(a.id)),
+                    })
+                }
+            })
+            .collect()
+    }
 }
 
 pub fn directory_open_label(platform: RosterDirectoryPlatform, strings: UiStrings) -> &'static str {
@@ -281,71 +356,6 @@ pub fn available_roster_menu(
         })
         .collect();
     compact_entries(filtered)
-}
-
-/// Renders the Frost v2 borderless context menu popover (`--shadow-popover`,
-/// every menu row `border: none`, hover `menu_item_hover` only).
-pub fn roster_context_menu(
-    theme: Signal<FrostTheme>,
-    entries: &[RosterMenuEntry],
-    on_select: impl Fn(RosterMenuActionId) + Clone + 'static,
-) -> View {
-    let p = theme.get().palette();
-    let mut panel = popover_card(theme)
-        .w(px(216.0))
-        .p(px(6.0))
-        .flex_col()
-        .gap(px(2.0));
-
-    for entry in entries {
-        match entry {
-            RosterMenuEntry::Separator => {
-                panel = panel.child(view().h(px(6.0)));
-            }
-            RosterMenuEntry::Action(act) => {
-                let id = act.id;
-                let disabled = act.disabled;
-                let cb = on_select.clone();
-                let fg = if act.disabled {
-                    p.graphite_mute
-                } else if act.danger {
-                    p.state_danger
-                } else {
-                    p.graphite_base
-                };
-                let icon_color = if act.disabled {
-                    p.graphite_mute
-                } else if act.danger {
-                    p.state_danger
-                } else {
-                    p.graphite_soft
-                };
-                let hover_bg = p.menu_item_hover;
-
-                let mut row = view()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(RADIUS_CHIP))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .label(act.label)
-                    .child(peer_icon(act.icon, 14.0, icon_color))
-                    .child(text(act.label).text_size(px(FONT_SIZE_META)).text_color(fg));
-
-                if !disabled {
-                    row = row
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_press(move || cb(id));
-                }
-
-                panel = panel.child(row);
-            }
-        }
-    }
-
-    panel
 }
 
 #[cfg(test)]
