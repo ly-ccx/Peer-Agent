@@ -98,7 +98,11 @@ const releaseBase = candidateVersion.split('-')[0];
 const publishedRcVersions = execFileSync('git', ['tag', '--list', `v${releaseBase}-rc.*`], { cwd: repository, encoding: 'utf8' })
   .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref))
   .sort((a, b) => Number(a.split('-rc.')[1]) - Number(b.split('-rc.')[1])).map(ref => ref.slice(1));
-const updaterVersions = [...new Set([...betas.map(ref => ref.slice(1)), ...publishedRcVersions, candidateVersion])];
+const updaterVersions = [...new Set([
+  ...betas.map(ref => ref.slice(1)),
+  ...publishedRcVersions,
+  ...(candidateVersion.includes('-') ? [candidateVersion] : []),
+])];
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function tree(root) {
   const result = {};
@@ -243,6 +247,13 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       assert.equal((await updater('0.1.0-beta.5', 'beta')).status.channel, 'beta');
       const fallback = await updater('0.1.0-beta.5', 'auto', '0.0.18'); assert.equal(fallback.status.channel, 'beta');
       assert.deepEqual(fallback.calls, ['latest','beta']); assert.equal(fallback.autoDownload, false);
+      if (!candidateVersion.includes('-')) {
+        const stable = await updater(candidateVersion, 'auto', candidateVersion);
+        assert.equal(stable.status.channel, 'stable');
+        assert.notEqual(stable.status.phase, 'available');
+        assert.deepEqual(stable.calls, ['latest']);
+        assert.equal(stable.autoDownload, false);
+      }
     });
   } catch (error) { report.setupError = String(error.message).split(root).join('<fixture>'); }
   finally {

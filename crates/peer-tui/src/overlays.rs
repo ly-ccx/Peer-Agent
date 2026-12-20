@@ -896,15 +896,7 @@ pub fn render_classic_overlay(
         }
         ClassicOverlay::Theme { selected } => {
             fill_canvas(frame, area, palette.background);
-            let mut lines = dock_header(
-                w,
-                if zh {
-                    "主题 · Peer Frost"
-                } else {
-                    "Theme · Peer Frost"
-                },
-                palette,
-            );
+            let mut lines = dock_header(w, if zh { "主题" } else { "Theme" }, palette);
             if area.height >= 8 {
                 lines.push(blank_dock_line(palette));
             }

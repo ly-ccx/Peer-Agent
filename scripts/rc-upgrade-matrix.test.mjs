@@ -11,7 +11,11 @@ test('all real tagged upgrade, downgrade, recovery and updater matrix rows pass'
   const published = execFileSync('git', ['tag', '--list', `v${candidate.split('-')[0]}-rc.*`], { encoding: 'utf8' })
     .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref)).map(ref => ref.slice(1));
   const updaterRows = report.checks.filter(row => row.name.endsWith('auto -> GA stable updater graduation'));
-  const expectedVersions = new Set([...Array.from({ length: 5 }, (_, i) => `0.1.0-beta.${i + 1}`), ...published, candidate]);
+  const expectedVersions = new Set([
+    ...Array.from({ length: 5 }, (_, i) => `0.1.0-beta.${i + 1}`),
+    ...published,
+    ...(candidate.includes('-') ? [candidate] : []),
+  ]);
   assert.equal(report.checks.length, 13 + expectedVersions.size);
   assert.equal(report.tags.length, 6);
   assert.deepEqual(new Set(updaterRows.map(row => row.name.split(' ')[0])), expectedVersions);

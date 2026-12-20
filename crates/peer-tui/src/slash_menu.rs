@@ -293,7 +293,7 @@ pub static CLASSIC_SLASH_ITEMS: &[SlashItem] = &[
     },
     SlashItem {
         command: "/theme",
-        desc_zh: "切换 Peer Frost 深浅主题",
+        desc_zh: "切换深浅主题",
         desc_en: "Switch light / dark / system theme",
         keywords: "appearance light dark system frost 主题 白 黑 浅色 深色",
         shortcut: "",

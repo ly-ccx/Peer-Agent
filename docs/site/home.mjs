@@ -246,7 +246,7 @@ async function applyMobileDownloads() {
     if (android instanceof HTMLAnchorElement) android.href = androidApkUrl(manifest);
     if (ios instanceof HTMLAnchorElement) ios.href = iosSourceUrl(manifest);
   } catch {
-    // The anchors already point at the releases index and the development branch.
+    // The anchors already point at the releases index and the main branch.
   }
 }
 

@@ -1,6 +1,6 @@
 # Mobile client core
 
-This crate implements ADR 155's pairing, authenticated transport, offline projection and remote-request contracts. The daemon remains the authority for execution, approval CAS, accounting and synchronization events. The mobile mirror owns a read projection and an outbox.
+This crate implements Peer's mobile pairing, authenticated transport, offline projection and remote-request contracts. The daemon remains the authority for execution, approval CAS, accounting and synchronization events. The mobile mirror owns a read projection and an outbox.
 
 ## Pairing and routes
 

@@ -122,7 +122,7 @@ linux:
   icon: build/icon.png
   category: Development
   executableName: peer-agent
-  synopsis: Local-first Task Flow Agent
+  synopsis: Persistent AI colleagues for every project
   # Linux ${arch} 默认是 x86_64 / amd64；阶段一只出 x64，文件名与 mac/win 的 x64 约定对齐。
   syncDesktopName: true
   desktop:
