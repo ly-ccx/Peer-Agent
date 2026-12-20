@@ -11,7 +11,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
-import { seedNativeLlmProviders } from '../../apps/desktop/scripts/seed-native-llm-provider.mjs';
+import { seedNativeLlmProviders } from './seed-native-llm-provider.mjs';
 
 const [, , executable = 'target/debug/peer-native', helper = 'target/debug/examples/vault-fixture'] = process.argv;
 const measuredTool = 'read_file';

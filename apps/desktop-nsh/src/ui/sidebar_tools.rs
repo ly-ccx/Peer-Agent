@@ -1,0 +1,259 @@
+//! Sidebar chrome utility bar (top) and `BotSidebarTools` footer (bottom),
+//! aligned 1:1 with `BotSidebarTools.tsx`, `botSidebarToolbarAlignment.test.ts`,
+//! `botVersionPlacement.test.ts`, and ADR 39 / ADR 166 sidebar update download ring.
+
+#![forbid(unsafe_code)]
+
+use nsh_core::{
+    element::{ImageSrc, View, svg},
+    geometry::px,
+    prelude::*,
+};
+
+use crate::{
+    ui::{
+        controls::chrome_icon_button,
+        i18n::UiStrings,
+        icons::{PeerIconName, peer_icon},
+        theme::{
+            FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL, SIDEBAR_GUTTER,
+            StatusTone, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_CLEARANCE,
+        },
+    },
+    updater::{UpdaterPhase, UpdaterSnapshot},
+};
+
+/// Callbacks for the top sidebar utility strip.
+pub struct SidebarTopActions {
+    pub on_toggle_sidebar: Box<dyn Fn() + 'static>,
+    pub on_toggle_search: Box<dyn Fn() + 'static>,
+    pub on_nav_back: Box<dyn Fn() + 'static>,
+    pub on_nav_forward: Box<dyn Fn() + 'static>,
+    pub on_new_bot: Box<dyn Fn() + 'static>,
+}
+
+/// Top sidebar utility bar (`48pt` height, `84pt` left traffic-light clearance,
+/// window-draggable, 5 uniform `28×28pt` SVG buttons with `2pt` gap).
+pub fn sidebar_top_utilbar(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    search_open: Signal<bool>,
+    actions: SidebarTopActions,
+) -> View {
+    let on_toggle_sidebar = actions.on_toggle_sidebar;
+    let on_toggle_search = actions.on_toggle_search;
+    let on_nav_back = actions.on_nav_back;
+    let on_nav_forward = actions.on_nav_forward;
+    let on_new_bot = actions.on_new_bot;
+
+    view()
+        .h(px(TITLE_BAR_HEIGHT))
+        .pl(px(TRAFFIC_LIGHTS_CLEARANCE))
+        .pr(px(SIDEBAR_GUTTER))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .window_drag(true)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(chrome_icon_button(
+                    theme,
+                    PeerIconName::PanelLeft,
+                    strings.collapse_sidebar,
+                    || false,
+                    on_toggle_sidebar,
+                ))
+                .child(chrome_icon_button(
+                    theme,
+                    PeerIconName::Search,
+                    strings.search_bots,
+                    move || search_open.get(),
+                    on_toggle_search,
+                ))
+                .child(chrome_icon_button(
+                    theme,
+                    PeerIconName::ChevronLeft,
+                    strings.nav_back,
+                    || false,
+                    on_nav_back,
+                ))
+                .child(chrome_icon_button(
+                    theme,
+                    PeerIconName::ChevronRight,
+                    strings.nav_forward,
+                    || false,
+                    on_nav_forward,
+                )),
+        )
+        .child(chrome_icon_button(
+            theme,
+            PeerIconName::Plus,
+            strings.new_bot,
+            || false,
+            on_new_bot,
+        ))
+}
+
+/// Builds a crisp Frost v2 vector SVG circular progress ring (zero timers, zero bare hex).
+pub fn updater_progress_ring_svg(percent: f32, theme: FrostTheme, phase: UpdaterPhase) -> String {
+    let tone = match phase {
+        UpdaterPhase::ReadyToRestart => StatusTone::Good,
+        UpdaterPhase::Stalled => StatusTone::Warn,
+        UpdaterPhase::Error => StatusTone::Danger,
+        _ => StatusTone::Neutral,
+    };
+    let (track, stroke) = theme.updater_ring_svg_colors(tone);
+    let clamped = percent.clamp(0.0, 100.0);
+    // Circle r=7 => circumference = 2 * pi * 7 = 43.982
+    let circumference = 43.982_f32;
+    let filled = (circumference * (clamped / 100.0)).max(if clamped > 0.0 { 2.5 } else { 0.0 });
+    let gap = (circumference - filled).max(0.0);
+
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="7" stroke="{track}" stroke-width="2"/><circle cx="9" cy="9" r="7" stroke="{stroke}" stroke-width="2" stroke-linecap="round" stroke-dasharray="{filled:.2} {gap:.2}" transform="rotate(-90 9 9)"/></svg>"#
+    )
+}
+
+/// Callbacks for the bottom `BotSidebarTools` footer row.
+pub struct SidebarFooterActions {
+    pub on_settings: Box<dyn Fn() + 'static>,
+    pub on_usage: Box<dyn Fn() + 'static>,
+    pub on_remote: Box<dyn Fn() + 'static>,
+    pub on_open_updates: Box<dyn Fn() + 'static>,
+}
+
+/// Bottom sidebar footer (`BotSidebarTools.tsx` 1:1):
+/// `设置` (icon + label), `用量` (trend icon), `远程` (phone icon), spacer,
+/// and either the active Frost v2 update download progress ring (shown ONLY while
+/// downloading/verifying/stalled/ready, displaying MB transferred + detailed hover tooltip)
+/// or the quiet single-line version `v0.1.0-rc.55` when idle (zero visual noise, zero timers).
+pub fn sidebar_footer_tools(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    updater: &UpdaterSnapshot,
+    zh: bool,
+    actions: SidebarFooterActions,
+) -> View {
+    let on_settings = actions.on_settings;
+    let on_usage = actions.on_usage;
+    let on_remote = actions.on_remote;
+    let on_open_updates = actions.on_open_updates;
+    let version_text = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let hover_bg = move || theme.get().palette().chrome_hover;
+    let ring = move || theme.get().palette().focus_ring;
+
+    let show_ring = updater.ring_visible();
+    let ring_percent = updater.percent();
+    let ring_phase = updater.phase;
+    let ring_label = updater.ring_compact_label(zh);
+    let ring_tooltip = updater.progress_tooltip(zh);
+
+    let trailing = if show_ring {
+        let label_for_a11y = ring_tooltip.clone();
+        view()
+            .h(px(26.0))
+            .px(px(7.0))
+            .rounded(px(RADIUS_PILL))
+            .bg(move || theme.get().palette().badge_neutral_bg)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg()))
+            .focus_visible(move |s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(1.0))
+                    .outline_color(ring())
+            })
+            .tooltip(
+                view()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS_CHIP))
+                    .bg(move || theme.get().palette().paper_raised)
+                    .child(
+                        text(ring_tooltip)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .text_color(move || theme.get().palette().graphite_base),
+                    ),
+            )
+            .label(label_for_a11y)
+            .on_press(on_open_updates)
+            .child(dynamic(move || {
+                let markup = updater_progress_ring_svg(ring_percent, theme.get(), ring_phase);
+                svg(ImageSrc::svg_markup(&markup)).w(px(15.0)).h(px(15.0))
+            }))
+            .child(
+                text(ring_label)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .text_color(move || theme.get().palette().graphite_base),
+            )
+    } else {
+        view().child(
+            text(version_text)
+                .text_size(px(FONT_SIZE_MICRO))
+                .whitespace_nowrap()
+                .text_color(move || theme.get().palette().graphite_mute),
+        )
+    };
+
+    view()
+        .h(px(44.0))
+        .px(px(SIDEBAR_GUTTER))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .child(
+            view()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(RADIUS_CHIP))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg()))
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring())
+                })
+                .on_press(on_settings)
+                .label(strings.settings)
+                .child(dynamic(move || {
+                    peer_icon(
+                        PeerIconName::Settings,
+                        14.0,
+                        theme.get().palette().graphite_soft,
+                    )
+                }))
+                .child(
+                    text(strings.settings)
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme.get().palette().graphite_soft),
+                ),
+        )
+        .child(chrome_icon_button(
+            theme,
+            PeerIconName::UsageChart,
+            strings.usage,
+            || false,
+            on_usage,
+        ))
+        .child(chrome_icon_button(
+            theme,
+            PeerIconName::Smartphone,
+            strings.remote,
+            || false,
+            on_remote,
+        ))
+        .child(view().flex_1())
+        .child(trailing)
+}

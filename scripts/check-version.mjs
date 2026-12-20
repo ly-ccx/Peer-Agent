@@ -9,7 +9,6 @@ const expected = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 
 const packageJsonFiles = [
   'package.json',
-  'apps/desktop/package.json',
   'apps/gateway/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
@@ -17,10 +16,9 @@ const packageJsonFiles = [
   'packages/protocol/package.json',
   'packages/runtime-manifest/package.json',
   'packages/interactive-content/package.json',
-  'packages/ui/package.json',
 ];
 
-const cargoPackages = [
+const workspaceCargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
   ['peer-browser', 'crates/peer-browser/Cargo.toml'],
   ['peer-computer-use', 'crates/peer-computer-use/Cargo.toml'],
@@ -35,6 +33,10 @@ const cargoPackages = [
   ['peer-mobile-ffi', 'crates/peer-mobile-ffi/Cargo.toml'],
   ['peer-relay', 'crates/peer-relay/Cargo.toml'],
   ['peer-cli', 'crates/peer-cli/Cargo.toml'],
+];
+
+const nshCargoPackages = [
+  ['peer-desktop-nsh', 'apps/desktop-nsh/Cargo.toml'],
 ];
 
 const errors = [];
@@ -75,13 +77,32 @@ for (const file of packageJsonFiles) {
 }
 
 const cargoLock = readFileSync(join(root, 'Cargo.lock'), 'utf8');
-for (const [packageName, manifestPath] of cargoPackages) {
+for (const [packageName, manifestPath] of workspaceCargoPackages) {
   const cargoToml = readFileSync(join(root, manifestPath), 'utf8');
   if (!new RegExp(`^version = "${expected}"$`, 'm').test(cargoToml)) {
     errors.push(`${manifestPath}: expected version = "${expected}"`);
   }
   if (!new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(cargoLock)) {
     errors.push(`Cargo.lock: expected ${packageName} ${expected}`);
+  }
+}
+
+const nshCargoLock = readFileSync(join(root, 'apps/desktop-nsh/Cargo.lock'), 'utf8');
+for (const [packageName, manifestPath] of nshCargoPackages) {
+  const cargoToml = readFileSync(join(root, manifestPath), 'utf8');
+  if (!new RegExp(`^version = "${expected}"$`, 'm').test(cargoToml)) {
+    errors.push(`${manifestPath}: expected version = "${expected}"`);
+  }
+  if (!new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(nshCargoLock)) {
+    errors.push(`apps/desktop-nsh/Cargo.lock: expected ${packageName} ${expected}`);
+  }
+}
+for (const [packageName] of workspaceCargoPackages) {
+  if (
+    new RegExp(`name = "${packageName}"\\nversion = "`, 'm').test(nshCargoLock)
+    && !new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(nshCargoLock)
+  ) {
+    errors.push(`apps/desktop-nsh/Cargo.lock: expected ${packageName} ${expected}`);
   }
 }
 

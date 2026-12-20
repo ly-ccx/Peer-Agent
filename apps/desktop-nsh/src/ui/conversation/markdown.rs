@@ -1,0 +1,453 @@
+//! Streaming incremental Markdown, native KaTeX/RaTeX math, Frost-themed syntax
+//! highlighting, and rich-media fence extraction (`html`, `svg`, `mermaid`,
+//! `::peer-canvas{...}`).
+//!
+//! Streaming safety invariant:
+//! Unclosed fenced blocks (` ```html `, ` ```svg `, ` ```mermaid `) and unclosed
+//! display math blocks (`$$...`) remain in safe monospace source while streaming
+//! and upgrade immediately to rendered form once closed.
+
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
+use nsh_base::text_view::{
+    MarkdownOptions, TextViewCodeAction, TextViewLinkPressEvent, TextViewPart, TextViewParts,
+    text_view,
+};
+use nsh_core::{element::View, geometry::px, prelude::*};
+
+use crate::ui::{
+    airspace::OverlayAirspaceCoordinator,
+    canvas::{PeerCanvasDirective, inline_canvas_card_rc, parse_peer_canvas_directive},
+    i18n::UiStrings,
+    mermaid::inline_mermaid_card,
+    theme::{
+        FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_ROW,
+    },
+};
+
+/// Single parsed segment of an assistant message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageSegment {
+    Markdown(String),
+    UnclosedMathSource(String),
+    CanvasBlock {
+        title: String,
+        content: String,
+        is_svg: bool,
+        closed: bool,
+    },
+    CanvasFileDirective(PeerCanvasDirective),
+    MermaidBlock {
+        source: String,
+        closed: bool,
+    },
+}
+
+/// Sanitizes internal protocol tokens and untranslated English status enums out of
+/// user-visible prose so zero raw enums (`WAITING_FOR_USER`, `AWAITING_OWNER`,
+/// `Peer 内置引擎`) ever leak into rendered surfaces.
+pub fn sanitize_visible_prose(raw: &str) -> String {
+    raw.replace("WAITING_FOR_USER", "等待你确认")
+        .replace("AWAITING_OWNER", "等你确认")
+        .replace("NEEDS_USER", "等你确认")
+        .replace("Peer 内置引擎", "Peer Core")
+}
+
+/// Returns `true` when `content` contains block-level wide elements (fences,
+/// tables, headings, display math, or canvas directives) that should expand up
+/// to 100% bubble width rather than hugging compact short text.
+pub fn contains_wide_markdown_blocks(content: &str) -> bool {
+    content.contains("```")
+        || content.contains("$$")
+        || content.contains("::peer-canvas{")
+        || content.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with('#') || t.starts_with('|')
+        })
+}
+
+fn promotes_html_or_svg_to_canvas(lang: &str, info_rest: &str, content: &str) -> bool {
+    if info_rest.split_whitespace().any(|tok| tok == "canvas") {
+        return true;
+    }
+    let trimmed = content.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lang == "svg" {
+        return lower.starts_with("<svg");
+    }
+    lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.starts_with("<svg")
+}
+
+/// Splits raw Markdown text into incremental renderable segments:
+/// - Closed ` ```mermaid ` -> `MermaidBlock { closed: true }`
+/// - Closed ` ```html ` / ` ```svg ` (canvas-eligible) -> `CanvasBlock { closed: true }`
+/// - Unclosed streaming `html`/`svg`/`mermaid` fences -> `{ closed: false }` (stays safe source!)
+/// - `::peer-canvas{...}` lines -> `CanvasFileDirective`
+/// - Unclosed trailing `$$...` display math while streaming -> `UnclosedMathSource`
+/// - All remaining Markdown (headings, lists, tables, inline/closed display KaTeX,
+///   and highlighted code blocks) -> `Markdown`.
+pub fn split_markdown_segments(raw: &str, streaming: bool) -> Vec<MessageSegment> {
+    let cleaned = sanitize_visible_prose(raw);
+    let mut segments: Vec<MessageSegment> = Vec::new();
+    let mut md_buf = String::new();
+
+    let mut lines = cleaned.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+
+        // Check `::peer-canvas{...}` standalone directive.
+        if let Some(directive) = parse_peer_canvas_directive(trimmed) {
+            flush_markdown_with_math_guard(&mut md_buf, streaming, &mut segments);
+            segments.push(MessageSegment::CanvasFileDirective(directive));
+            continue;
+        }
+
+        // Check fenced code blocks (` ```lang ...`).
+        if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            let mut info_parts = after_ticks.split_whitespace();
+            let lang = info_parts.next().unwrap_or("").to_ascii_lowercase();
+            let info_rest = after_ticks
+                .strip_prefix(&lang)
+                .unwrap_or(after_ticks)
+                .trim();
+
+            if matches!(lang.as_str(), "mermaid" | "html" | "svg") {
+                let mut body = String::new();
+                let mut closed = false;
+                for inner in lines.by_ref() {
+                    if inner.trim() == "```" {
+                        closed = true;
+                        break;
+                    }
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(inner);
+                }
+
+                if lang == "mermaid" {
+                    flush_markdown_with_math_guard(&mut md_buf, streaming, &mut segments);
+                    segments.push(MessageSegment::MermaidBlock {
+                        source: body,
+                        closed,
+                    });
+                    continue;
+                }
+
+                if !closed && streaming {
+                    flush_markdown_with_math_guard(&mut md_buf, streaming, &mut segments);
+                    segments.push(MessageSegment::CanvasBlock {
+                        title: if lang == "svg" {
+                            "SVG".to_owned()
+                        } else {
+                            "HTML".to_owned()
+                        },
+                        content: body,
+                        is_svg: lang == "svg",
+                        closed: false,
+                    });
+                    continue;
+                }
+
+                if closed && promotes_html_or_svg_to_canvas(&lang, info_rest, &body) {
+                    flush_markdown_with_math_guard(&mut md_buf, streaming, &mut segments);
+                    segments.push(MessageSegment::CanvasBlock {
+                        title: if lang == "svg" {
+                            "SVG".to_owned()
+                        } else {
+                            "HTML".to_owned()
+                        },
+                        content: body,
+                        is_svg: lang == "svg",
+                        closed: true,
+                    });
+                    continue;
+                }
+
+                // Non-canvas HTML snippet falls back cleanly as syntax-highlighted code block.
+                if !md_buf.is_empty() {
+                    md_buf.push('\n');
+                }
+                md_buf.push_str(line);
+                if !body.is_empty() {
+                    md_buf.push('\n');
+                    md_buf.push_str(&body);
+                }
+                if closed {
+                    md_buf.push_str("\n```");
+                }
+                continue;
+            }
+        }
+
+        if !md_buf.is_empty() {
+            md_buf.push('\n');
+        }
+        md_buf.push_str(line);
+    }
+
+    flush_markdown_with_math_guard(&mut md_buf, streaming, &mut segments);
+    segments
+}
+
+fn flush_markdown_with_math_guard(
+    buf: &mut String,
+    streaming: bool,
+    out: &mut Vec<MessageSegment>,
+) {
+    if buf.trim().is_empty() {
+        buf.clear();
+        return;
+    }
+    let text = std::mem::take(buf);
+
+    if streaming {
+        // Count display math `$$` occurrences outside code fences; if odd, keep the
+        // unclosed tail as monospace source until the closing `$$` arrives.
+        let mut fence_open = false;
+        let mut math_positions: Vec<usize> = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"```") {
+                fence_open = !fence_open;
+                i += 3;
+                continue;
+            }
+            if !fence_open && bytes[i..].starts_with(b"$$") {
+                math_positions.push(i);
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        if math_positions.len() % 2 == 1
+            && let Some(&last_open) = math_positions.last()
+        {
+            let head = text[..last_open].trim_end();
+            let tail = text[last_open..].trim();
+            if !head.is_empty() {
+                out.push(MessageSegment::Markdown(head.to_owned()));
+            }
+            if !tail.is_empty() {
+                out.push(MessageSegment::UnclosedMathSource(tail.to_owned()));
+            }
+            return;
+        }
+    }
+
+    out.push(MessageSegment::Markdown(text));
+}
+
+/// Provides Frost v2 `TextViewParts` styling context so every `nsh_base::TextView`
+/// inherits exact Paper/Obsidian typography, code-block backgrounds, inline code
+/// chips, table borders, and neutral links.
+pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
+    provide_context(
+        TextViewParts::new()
+            .part(TextViewPart::Root, move |s| {
+                let p = theme.get().palette();
+                s.text_size(px(FONT_SIZE_BODY)).text_color(p.graphite_base)
+            })
+            .part(TextViewPart::Paragraph, move |s| {
+                let p = theme.get().palette();
+                s.text_size(px(FONT_SIZE_BODY)).text_color(p.graphite_base)
+            })
+            .part(TextViewPart::Heading, move |s| {
+                let p = theme.get().palette();
+                s.font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base)
+            })
+            .part(TextViewPart::Code, move |s| {
+                let p = theme.get().palette();
+                s.font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_META))
+                    .bg(p.paper_sunken)
+                    .text_color(p.graphite_base)
+                    .rounded(px(4.0))
+            })
+            .part(TextViewPart::CodeBlock, move |s| {
+                let p = theme.get().palette();
+                s.bg(p.paper_sunken)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .rounded(px(RADIUS_ROW))
+            })
+            .part(TextViewPart::CodeBlockCode, move |s| {
+                let p = theme.get().palette();
+                s.font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_base)
+            })
+            .part(TextViewPart::Blockquote, move |s| {
+                let p = theme.get().palette();
+                s.text_color(p.graphite_soft)
+            })
+            .part(TextViewPart::Link, move |s| {
+                let p = theme.get().palette();
+                s.text_color(p.graphite_base)
+            }),
+    );
+}
+
+/// Renders an incremental Markdown + KaTeX + syntax-highlighted + offline Canvas/Mermaid
+/// assistant reply body.
+#[allow(clippy::too_many_arguments)]
+pub fn rich_markdown_view(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    content: &str,
+    streaming: bool,
+    airspace: OverlayAirspaceCoordinator,
+    on_open_link: Rc<dyn Fn(String)>,
+    on_expand_canvas: Rc<dyn Fn()>,
+) -> View {
+    let segments = split_markdown_segments(content, streaming);
+    let p = theme.get().palette();
+
+    let mut col = view().flex_col().gap(px(8.0)).min_w_0();
+
+    for seg in segments {
+        match seg {
+            MessageSegment::Markdown(md) => {
+                let link_cb = Rc::clone(&on_open_link);
+                let opts = MarkdownOptions {
+                    math: true,
+                    html: false,
+                    alerts: true,
+                    links: true,
+                    images: true,
+                    streaming,
+                    preserve_line_breaks: true,
+                    ..MarkdownOptions::default()
+                };
+                col = col.child(
+                    text_view()
+                        .markdown(md)
+                        .options(opts)
+                        .selectable(true)
+                        .code_block_language_label(true)
+                        .code_block_actions(vec![
+                            TextViewCodeAction::new("copy").with_label(strings.code_copy_label),
+                        ])
+                        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+                            link_cb(ev.url.to_string());
+                        }),
+                );
+            }
+            MessageSegment::UnclosedMathSource(raw_tex) => {
+                col = col.child(
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(p.paper_sunken)
+                        .child(
+                            text(raw_tex)
+                                .font_family(FONT_STACK_MONO)
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .text_color(p.graphite_soft),
+                        ),
+                );
+            }
+            MessageSegment::CanvasBlock {
+                title,
+                content: html_body,
+                is_svg,
+                closed,
+            } => {
+                col = col.child(inline_canvas_card_rc(
+                    theme,
+                    strings,
+                    title,
+                    None,
+                    html_body,
+                    is_svg,
+                    closed,
+                    airspace,
+                    Rc::clone(&on_expand_canvas),
+                ));
+            }
+            MessageSegment::CanvasFileDirective(directive) => {
+                let title = directive
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Canvas".to_owned());
+                let file_note = format!(
+                    "<div style='font-size:13px'>{}</div>",
+                    directive.file.replace('<', "&lt;")
+                );
+                col = col.child(inline_canvas_card_rc(
+                    theme,
+                    strings,
+                    title,
+                    Some(directive.file),
+                    file_note,
+                    false,
+                    true,
+                    airspace,
+                    Rc::clone(&on_expand_canvas),
+                ));
+            }
+            MessageSegment::MermaidBlock { source, closed } => {
+                col = col.child(inline_mermaid_card(
+                    theme, strings, source, closed, airspace,
+                ));
+            }
+        }
+    }
+
+    col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_unclosed_math_and_mermaid_stay_source_and_upgrade_once_closed() {
+        let streaming_input = "先看公式：\n\n$$\\sum_{i=1}^n x_i";
+        let segs_open = split_markdown_segments(streaming_input, true);
+        assert!(
+            segs_open
+                .iter()
+                .any(|s| matches!(s, MessageSegment::UnclosedMathSource(_))),
+            "unclosed streaming math must stay source"
+        );
+
+        let closed_input = "先看公式：\n\n$$\\sum_{i=1}^n x_i$$";
+        let segs_closed = split_markdown_segments(closed_input, false);
+        assert!(
+            segs_closed
+                .iter()
+                .all(|s| !matches!(s, MessageSegment::UnclosedMathSource(_))),
+            "closed math must upgrade to native KaTeX Markdown segment"
+        );
+
+        let streaming_mermaid = "图表：\n```mermaid\nflowchart LR\nA-->B";
+        let m_open = split_markdown_segments(streaming_mermaid, true);
+        assert!(matches!(
+            m_open.last(),
+            Some(MessageSegment::MermaidBlock { closed: false, .. })
+        ));
+
+        let closed_mermaid = "图表：\n```mermaid\nflowchart LR\nA-->B\n```";
+        let m_closed = split_markdown_segments(closed_mermaid, false);
+        assert!(matches!(
+            m_closed.last(),
+            Some(MessageSegment::MermaidBlock { closed: true, .. })
+        ));
+    }
+
+    #[test]
+    fn sanitize_visible_prose_removes_raw_english_enums_and_legacy_engine_name() {
+        let out = sanitize_visible_prose("状态 WAITING_FOR_USER / AWAITING_OWNER · Peer 内置引擎");
+        assert!(!out.contains("WAITING_FOR_USER"));
+        assert!(!out.contains("AWAITING_OWNER"));
+        assert!(!out.contains("Peer 内置引擎"));
+        assert!(out.contains("Peer Core"));
+    }
+}

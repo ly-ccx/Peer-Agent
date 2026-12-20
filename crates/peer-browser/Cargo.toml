@@ -1,6 +1,6 @@
 [package]
 name = "peer-browser"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -11,7 +11,7 @@ uuid = "=1.18.1"
 same-file = "1"
 fs2 = "0.4.3"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
-image = { version = "=0.25.8", default-features = false, features = ["png","webp"] }
+image = { version = "0.25.8", default-features = false, features = ["png","webp"] }
 peer-store = { path = "../peer-store" }
 base64 = "=0.22.1"
 bytes = "=1.12.1"

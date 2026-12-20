@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "peer-desktop-nsh"
+version = "0.2.0-rc.1"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+crossbeam-channel = "0.5"
+getrandom = "0.3"
+nsh-base = { version = "=0.10.1", default-features = false, features = ["editor", "highlight", "math", "term"] }
+nsh-core = { version = "=0.10.1", default-features = false, features = ["svg", "updater"] }
+nsh-updater = "=0.10.1"
+peer-core-rpc = { path = "../../crates/peer-core-rpc" }
+reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "=1.48.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater", "webview"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater", "webview"] }
+
+[dev-dependencies]
+nsh-engine = { version = "=0.10.1", default-features = false }
+nsh-testing = { version = "=0.10.1", default-features = false }
+tempfile = "3.23.0"
+
+# Match workspace release optimization for compact pure-Rust desktop binary size
+# while preserving parallel thin-LTO build speed (ADR 166 §8.3).
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

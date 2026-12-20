@@ -13,31 +13,34 @@ pub mod p01_bundle;
 mod tests;
 
 pub use host_handler::{
-    CustomHostMethodCallback, DefaultReverseHostHandler, HostNotificationEvent, OAuthPromptEvent,
-    OpenExternalCallback, ReverseHostFuture, ReverseHostHandler,
+    BrowserHostCallback, CapabilityExecuteCallback, CustomHostMethodCallback,
+    DefaultReverseHostHandler, DesktopExternalCapabilities, HostCapabilityExecuteRequest,
+    HostCapabilityExecuteResult, HostLeaseEvent, HostNotificationEvent, NotificationShowCallback,
+    OAuthPromptEvent, OpenExternalCallback, ReverseHostFuture, ReverseHostHandler,
 };
 pub use p01_bundle::{
-    BundleIdentity, DEFAULT_MACOS_TEAM_OU, collect_bundle_identity_for_executable,
-    collect_current_bundle_identity,
+    BundleFingerprint, BundleIdentity, BundleRebindOutcome, DEFAULT_MACOS_TEAM_OU, FileFingerprint,
+    VerifiedBundleRecord, collect_bundle_identity_for_executable, collect_current_bundle_identity,
+    collect_current_bundle_verified, compute_bundle_fingerprint, compute_file_fingerprint,
 };
 
 use crate::{
     daemon::DaemonDescriptor,
     protocol::{ExternalCapabilityManifest, InitializeResult, MAX_FRAME_BYTES, RpcError},
-    transport::{BoundedLineReader, FrameWriter, FrameWriterHandle},
+    transport::{BoundedLineReader, FrameWriter, FrameWriterHandle, WritePriority},
 };
 use peer_project_agent::memory::migration::MEMORY_WRITER_FLOOR;
 use peer_runtime::CancellationToken;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, io,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -46,6 +49,8 @@ use tokio::{
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_WRITE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -54,6 +59,27 @@ const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RECONNECT_ATTEMPTS: u32 = 3;
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Returns `true` when `method` belongs to the high-priority control plane write lane
+/// so stop/cancel/ping/shutdown frames preempt queued bulk data frames.
+pub fn is_priority_control_method(method: &str) -> bool {
+    matches!(
+        method,
+        "project.bot.stopResponse"
+            | "project.bot.cancelSession"
+            | "$/cancelRequest"
+            | "core.ping"
+            | "core.shutdown"
+    )
+}
+
+fn write_priority_for_method(method: &str) -> WritePriority {
+    if is_priority_control_method(method) {
+        WritePriority::Control
+    } else {
+        WritePriority::Normal
+    }
+}
 
 /// Local transport mode between the native shell and `peer-native`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +96,7 @@ pub enum TransportMode {
 pub enum ConnectionState {
     Connecting,
     Connected {
+        generation: u64,
         pid: u32,
         server_version: String,
         transport: TransportMode,
@@ -91,6 +118,9 @@ pub enum LocalCoreEvent {
     Notification { method: String, params: Value },
     /// Connection lifecycle state transition.
     StateChanged(ConnectionState),
+    /// Event subscriber lagged behind by `lagged` broadcast messages and must
+    /// perform an idempotent snapshot resync.
+    ResyncRequired { lagged: u64 },
 }
 
 impl LocalCoreEvent {
@@ -101,7 +131,7 @@ impl LocalCoreEvent {
             Self::Notification { method, params } => {
                 OAuthPromptEvent::from_notification(method, params)
             }
-            Self::StateChanged(_) => None,
+            Self::StateChanged(_) | Self::ResyncRequired { .. } => None,
         }
     }
 
@@ -111,7 +141,18 @@ impl LocalCoreEvent {
             Self::Notification { method, params } => {
                 HostNotificationEvent::from_notification(method, params)
             }
-            Self::StateChanged(_) => None,
+            Self::StateChanged(_) | Self::ResyncRequired { .. } => None,
+        }
+    }
+
+    /// Attempts to decode a workspace lease/yield notification (`lease.changed`,
+    /// `host.lease`, `host.yield`).
+    pub fn as_host_lease(&self) -> Option<HostLeaseEvent> {
+        match self {
+            Self::Notification { method, params } => {
+                HostLeaseEvent::from_notification(method, params)
+            }
+            Self::StateChanged(_) | Self::ResyncRequired { .. } => None,
         }
     }
 }
@@ -123,6 +164,8 @@ pub enum LocalCoreError {
     Rpc(RpcError),
     /// Business RPC or startup readiness timed out.
     Timeout { method: String, timeout: Duration },
+    /// Outbound bounded write queue reached capacity and applied explicit backpressure.
+    Backpressure { method: String, reason: String },
     /// Caller cancelled the request via its [`CancellationToken`].
     Cancelled,
     /// Connection closed or unavailable before the request completed.
@@ -159,6 +202,9 @@ impl fmt::Display for LocalCoreError {
                     "Peer Core RPC '{method}' timed out after {}ms",
                     timeout.as_millis()
                 )
+            }
+            Self::Backpressure { method, reason } => {
+                write!(f, "Peer Core RPC '{method}' backpressure: {reason}")
             }
             Self::Cancelled => write!(f, "Peer Core RPC request cancelled"),
             Self::Disconnected { reason } => write!(f, "Peer Core disconnected: {reason}"),
@@ -211,6 +257,8 @@ pub struct LocalCoreClientConfig {
     pub min_memory_writer_floor: u32,
     pub request_timeout: Duration,
     pub health_probe_timeout: Duration,
+    pub heartbeat_interval: Option<Duration>,
+    pub write_enqueue_timeout: Duration,
     pub daemon_ready_timeout: Duration,
     pub handoff_timeout: Duration,
     pub shutdown_timeout: Duration,
@@ -236,6 +284,8 @@ impl fmt::Debug for LocalCoreClientConfig {
             .field("allow_version_handoff", &self.allow_version_handoff)
             .field("min_memory_writer_floor", &self.min_memory_writer_floor)
             .field("request_timeout", &self.request_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("write_enqueue_timeout", &self.write_enqueue_timeout)
             .field("max_reconnect_attempts", &self.max_reconnect_attempts)
             .field("event_channel_capacity", &self.event_channel_capacity)
             .field("has_host_handler", &self.host_handler.is_some())
@@ -258,6 +308,8 @@ impl LocalCoreClientConfig {
             min_memory_writer_floor: MEMORY_WRITER_FLOOR,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             health_probe_timeout: DEFAULT_HEALTH_PROBE_TIMEOUT,
+            heartbeat_interval: Some(DEFAULT_HEARTBEAT_INTERVAL),
+            write_enqueue_timeout: DEFAULT_WRITE_ENQUEUE_TIMEOUT,
             daemon_ready_timeout: DEFAULT_DAEMON_READY_TIMEOUT,
             handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -303,8 +355,38 @@ impl LocalCoreClientConfig {
         self
     }
 
+    /// Sets the `externalCapabilities` list declared during `core.initialize`.
+    pub fn with_external_capabilities(
+        mut self,
+        capabilities: Vec<ExternalCapabilityManifest>,
+    ) -> Self {
+        self.external_capabilities = capabilities;
+        self
+    }
+
+    /// Installs a [`DefaultReverseHostHandler`] and automatically aligns
+    /// `external_capabilities` with the exact capabilities registered on it.
+    pub fn with_reverse_host(mut self, handler: DefaultReverseHostHandler) -> Self {
+        self.external_capabilities = handler.external_capabilities();
+        self.host_handler = Some(Arc::new(handler));
+        self
+    }
+
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Configures the background idle `core.ping` heartbeat interval (`None` disables it).
+    pub fn with_heartbeat_interval(mut self, interval: Option<Duration>) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Configures the bounded outbound write enqueue timeout before returning
+    /// [`LocalCoreError::Backpressure`].
+    pub fn with_write_enqueue_timeout(mut self, timeout: Duration) -> Self {
+        self.write_enqueue_timeout = timeout;
         self
     }
 
@@ -319,7 +401,9 @@ impl LocalCoreClientConfig {
     }
 }
 
-/// Prefix-filtered wrapper around `broadcast::Receiver<LocalCoreEvent>`.
+/// Prefix-filtered wrapper around `broadcast::Receiver<LocalCoreEvent>` that translates
+/// `RecvError::Lagged(n)` into [`LocalCoreEvent::ResyncRequired`] instead of silently
+/// dropping events.
 pub struct FilteredEventReceiver {
     rx: broadcast::Receiver<LocalCoreEvent>,
     prefixes: Vec<String>,
@@ -336,6 +420,7 @@ impl FilteredEventReceiver {
 
     fn matches(&self, event: &LocalCoreEvent) -> bool {
         match event {
+            LocalCoreEvent::ResyncRequired { .. } => true,
             LocalCoreEvent::StateChanged(_) => self.include_state_changes,
             LocalCoreEvent::Notification { method, .. } => {
                 self.prefixes.is_empty()
@@ -348,21 +433,44 @@ impl FilteredEventReceiver {
     }
 
     /// Awaits the next event matching the configured method prefixes.
+    /// Converts `broadcast::error::RecvError::Lagged(lagged)` into
+    /// `Ok(LocalCoreEvent::ResyncRequired { lagged })`.
     pub async fn recv(&mut self) -> Result<LocalCoreEvent, broadcast::error::RecvError> {
         loop {
-            let event = self.rx.recv().await?;
-            if self.matches(&event) {
-                return Ok(event);
+            match self.rx.recv().await {
+                Ok(event) => {
+                    if self.matches(&event) {
+                        return Ok(event);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                    return Ok(LocalCoreEvent::ResyncRequired { lagged });
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(broadcast::error::RecvError::Closed);
+                }
             }
         }
     }
 
     /// Non-blocking poll for the next matching event.
+    /// Converts `broadcast::error::TryRecvError::Lagged(lagged)` into
+    /// `Ok(LocalCoreEvent::ResyncRequired { lagged })`.
     pub fn try_recv(&mut self) -> Result<LocalCoreEvent, broadcast::error::TryRecvError> {
         loop {
-            let event = self.rx.try_recv()?;
-            if self.matches(&event) {
-                return Ok(event);
+            match self.rx.try_recv() {
+                Ok(event) => {
+                    if self.matches(&event) {
+                        return Ok(event);
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(lagged)) => {
+                    return Ok(LocalCoreEvent::ResyncRequired { lagged });
+                }
+                Err(
+                    err @ (broadcast::error::TryRecvError::Empty
+                    | broadcast::error::TryRecvError::Closed),
+                ) => return Err(err),
             }
         }
     }
@@ -388,6 +496,7 @@ struct SessionState {
     daemon_descriptor: Option<DaemonDescriptor>,
     stdio_child: Option<Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>>,
     allow_auto_reconnect: bool,
+    verified_bundle: Option<VerifiedBundleRecord>,
 }
 
 struct ClientInner {
@@ -395,11 +504,50 @@ struct ClientInner {
     host_handler: Arc<dyn ReverseHostHandler>,
     events_tx: broadcast::Sender<LocalCoreEvent>,
     next_req_id: AtomicU64,
+    started_at: Instant,
+    last_activity_ms: AtomicU64,
     lifecycle_cancel: CancellationToken,
     shutting_down: AtomicBool,
     health_probe_in_flight: AtomicBool,
     session: Mutex<SessionState>,
     reconnect_lock: tokio::sync::Mutex<()>,
+}
+
+struct ProbeInFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for ProbeInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn elapsed_ms_since_start(inner: &ClientInner) -> u64 {
+    u64::try_from(inner.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn record_activity(inner: &ClientInner) {
+    inner
+        .last_activity_ms
+        .store(elapsed_ms_since_start(inner), Ordering::Relaxed);
+}
+
+fn idle_duration(inner: &ClientInner) -> Duration {
+    let now_ms = elapsed_ms_since_start(inner);
+    let last_ms = inner.last_activity_ms.load(Ordering::Relaxed);
+    Duration::from_millis(now_ms.saturating_sub(last_ms))
+}
+
+fn map_write_error(method: &str, err: io::Error) -> LocalCoreError {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        LocalCoreError::Backpressure {
+            method: method.to_owned(),
+            reason: err.to_string(),
+        }
+    } else {
+        LocalCoreError::Disconnected {
+            reason: format!("failed writing RPC '{method}': {err}"),
+        }
+    }
 }
 
 /// Drops only when the final clone of [`LocalCoreClient`] is dropped, cancelling
@@ -465,7 +613,7 @@ impl LocalCoreClient {
     /// - In [`TransportMode::Stdio`], spawns `peer-native core --stdio` and completes
     ///   `core.initialize`.
     pub async fn connect(config: LocalCoreClientConfig) -> Result<Self, LocalCoreError> {
-        let bundle = resolve_effective_bundle(&config)?;
+        let (bundle, verified_bundle) = resolve_effective_bundle_record(&config)?;
         let established = match config.transport {
             TransportMode::Daemon => {
                 lifecycle::connect_or_spawn_daemon(&config, bundle.as_ref()).await?
@@ -476,7 +624,12 @@ impl LocalCoreClient {
         };
         let allow_reconnect =
             config.transport == TransportMode::Daemon && config.max_reconnect_attempts > 0;
-        Ok(Self::from_established(config, established, allow_reconnect))
+        Ok(Self::from_established(
+            config,
+            established,
+            allow_reconnect,
+            verified_bundle,
+        ))
     }
 
     /// Connects over an arbitrary bidirectional byte stream (`AsyncRead + AsyncWrite`),
@@ -490,8 +643,53 @@ impl LocalCoreClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let bundle = config.explicit_bundle.clone();
         let writer_handle = FrameWriterHandle::spawn(writer);
+        Self::connect_io_with_writer_handle(reader, writer_handle, config).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connect_io_with_writer_limits<R, W>(
+        reader: R,
+        writer: W,
+        config: LocalCoreClientConfig,
+        normal_capacity: usize,
+        priority_capacity: usize,
+        normal_byte_budget: usize,
+        priority_byte_budget: usize,
+    ) -> Result<Self, LocalCoreError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let writer_handle = FrameWriterHandle::spawn_with_limits(
+            writer,
+            normal_capacity,
+            priority_capacity,
+            normal_byte_budget,
+            priority_byte_budget,
+        );
+        Self::connect_io_with_writer_handle(reader, writer_handle, config).await
+    }
+
+    async fn connect_io_with_writer_handle<R>(
+        reader: R,
+        writer_handle: FrameWriterHandle,
+        config: LocalCoreClientConfig,
+    ) -> Result<Self, LocalCoreError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let bundle = config.explicit_bundle.clone();
+        let verified_bundle = bundle.as_ref().and_then(|identity| {
+            compute_bundle_fingerprint(identity)
+                .ok()
+                .map(|fingerprint| VerifiedBundleRecord {
+                    identity: identity.clone(),
+                    host_cdhash: None,
+                    helper_cdhash: None,
+                    fingerprint,
+                })
+        });
         let handshake = lifecycle::handshake_initialize(
             Box::pin(reader),
             writer_handle,
@@ -509,13 +707,19 @@ impl LocalCoreClient {
             stdio_child: None,
             buffered_frames: handshake.buffered_frames,
         };
-        Ok(Self::from_established(config, established, false))
+        Ok(Self::from_established(
+            config,
+            established,
+            false,
+            verified_bundle,
+        ))
     }
 
     fn from_established(
         config: LocalCoreClientConfig,
         established: lifecycle::EstablishedTransport,
         allow_auto_reconnect: bool,
+        verified_bundle: Option<VerifiedBundleRecord>,
     ) -> Self {
         let capacity = config.event_channel_capacity.max(1);
         let (events_tx, _) = broadcast::channel(capacity);
@@ -530,6 +734,8 @@ impl LocalCoreClient {
             host_handler,
             events_tx,
             next_req_id: AtomicU64::new(1),
+            started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             lifecycle_cancel: lifecycle_cancel.clone(),
             shutting_down: AtomicBool::new(false),
             health_probe_in_flight: AtomicBool::new(false),
@@ -541,6 +747,7 @@ impl LocalCoreClient {
                 daemon_descriptor: None,
                 stdio_child: None,
                 allow_auto_reconnect,
+                verified_bundle,
             }),
             reconnect_lock: tokio::sync::Mutex::new(()),
         });
@@ -627,12 +834,90 @@ impl LocalCoreClient {
             "method": method,
             "params": params,
         });
+        let priority = write_priority_for_method(method);
         conn.writer
-            .send_value(&payload)
+            .send_value_with_priority(
+                &payload,
+                priority,
+                Some(self.inner.config.write_enqueue_timeout),
+            )
             .await
-            .map_err(|err| LocalCoreError::Disconnected {
-                reason: format!("failed to send notification '{method}': {err}"),
-            })
+            .map_err(|err| map_write_error(method, err))?;
+        record_activity(&self.inner);
+        Ok(())
+    }
+
+    /// Immediately probes connection health via high-priority `core.ping` (for example on OS
+    /// sleep/wake notification). If the active connection is dead or unresponsive, cancels it
+    /// so background auto-reconnect (when enabled) starts immediately.
+    pub async fn probe_now(&self) -> Result<(), LocalCoreError> {
+        if self.inner.shutting_down.load(Ordering::SeqCst)
+            || self.inner.lifecycle_cancel.is_cancelled()
+        {
+            return Err(LocalCoreError::Shutdown);
+        }
+        let conn = match active_connection(&self.inner) {
+            Ok(conn) => conn,
+            Err(err) => {
+                let should_reconnect = self
+                    .inner
+                    .session
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| s.allow_auto_reconnect && s.active.is_none());
+                if should_reconnect {
+                    tokio::spawn(run_reconnect_loop(
+                        Arc::clone(&self.inner),
+                        "wake health probe found disconnected session".to_owned(),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+
+        let _in_flight = if self
+            .inner
+            .health_probe_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(ProbeInFlightGuard(&self.inner.health_probe_in_flight))
+        } else {
+            None
+        };
+
+        let probe_res = send_request_on_connection(
+            &self.inner,
+            &conn,
+            "core.ping",
+            json!({ "probeHost": false }),
+            self.inner.config.health_probe_timeout,
+            conn.conn_cancel.clone(),
+            false,
+        )
+        .await;
+
+        match probe_res {
+            Ok(_) => {
+                record_activity(&self.inner);
+                Ok(())
+            }
+            Err(err) => {
+                if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                    let still_current = self
+                        .inner
+                        .session
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.active.as_ref().map(|a| a.generation == conn.generation))
+                        .unwrap_or(false);
+                    if still_current {
+                        conn.conn_cancel.cancel();
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Calls `core.rebindBundle` with a verified macOS P01 [`BundleIdentity`]
@@ -662,13 +947,125 @@ impl LocalCoreClient {
         Ok(reply)
     }
 
+    /// Verifies the cached macOS `.app` bundle `(dev, ino, ctime_ns)` fingerprint in O(1) `lstat`.
+    /// If runtime relocation or rename is detected, re-verifies bundle signatures & CDHashes
+    /// and invokes `core.rebindBundle`, failing closed on any verification or CDHash mismatch.
+    pub async fn verify_or_rebind_bundle(&self) -> Result<BundleRebindOutcome, LocalCoreError> {
+        let team_ou = self.inner.config.macos_team_ou.clone();
+        let expected_version = self.inner.config.expected_version.clone();
+        self.verify_or_rebind_bundle_with(move || {
+            collect_current_bundle_verified(&team_ou, expected_version.as_deref())
+        })
+        .await
+    }
+
+    /// Runtime bundle relocation check with an injectable verification closure (used by
+    /// [`Self::verify_or_rebind_bundle`] and deterministic unit tests).
+    pub async fn verify_or_rebind_bundle_with<F>(
+        &self,
+        resolver: F,
+    ) -> Result<BundleRebindOutcome, LocalCoreError>
+    where
+        F: FnOnce() -> Result<Option<VerifiedBundleRecord>, LocalCoreError> + Send + 'static,
+    {
+        let cached = self
+            .inner
+            .session
+            .lock()
+            .map_err(|_| LocalCoreError::Protocol {
+                message: "session state lock poisoned".to_owned(),
+            })?
+            .verified_bundle
+            .clone();
+
+        if let Some(ref record) = cached
+            && let Ok(live_fp) = compute_bundle_fingerprint(&record.identity)
+            && live_fp == record.fingerprint
+        {
+            return Ok(BundleRebindOutcome::Unchanged {
+                executable: record.identity.executable.clone(),
+            });
+        }
+
+        if cached.is_none()
+            && !self.inner.config.auto_collect_macos_bundle
+            && self.inner.config.explicit_bundle.is_none()
+        {
+            return Ok(BundleRebindOutcome::NotBundled);
+        }
+
+        let resolved = tokio::task::spawn_blocking(resolver)
+            .await
+            .map_err(|err| LocalCoreError::BundleBindingInvalid {
+                message: format!("bundle verification worker failed: {err}"),
+            })??;
+
+        let Some(next) = resolved else {
+            return if cached.is_some() {
+                Err(LocalCoreError::BundleBindingInvalid {
+                    message: "previously verified macOS bundle is no longer resolvable".to_owned(),
+                })
+            } else {
+                Ok(BundleRebindOutcome::NotBundled)
+            };
+        };
+
+        if let Some(ref prev) = cached {
+            if prev.identity.native_cdhash != next.identity.native_cdhash {
+                return Err(LocalCoreError::BundleBindingInvalid {
+                    message: "peer-native CDHash changed after bundle relocation".to_owned(),
+                });
+            }
+            if prev.host_cdhash.is_some() && prev.host_cdhash != next.host_cdhash {
+                return Err(LocalCoreError::BundleBindingInvalid {
+                    message: "host executable CDHash changed after bundle relocation".to_owned(),
+                });
+            }
+            if prev.helper_cdhash.is_some() && prev.helper_cdhash != next.helper_cdhash {
+                return Err(LocalCoreError::BundleBindingInvalid {
+                    message: "peer-credential-helper CDHash changed after bundle relocation"
+                        .to_owned(),
+                });
+            }
+        }
+
+        let previous_executable = cached
+            .as_ref()
+            .map(|prev| prev.identity.executable.clone())
+            .unwrap_or_else(|| next.identity.executable.clone());
+
+        self.rebind_bundle(next.identity.clone()).await?;
+
+        if let Ok(mut session) = self.inner.session.lock() {
+            session.verified_bundle = Some(next.clone());
+        }
+
+        Ok(BundleRebindOutcome::Rebound {
+            previous_executable,
+            identity: next.identity,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_verified_bundle(&self, record: VerifiedBundleRecord) {
+        if let Ok(mut session) = self.inner.session.lock() {
+            session.verified_bundle = Some(record);
+        }
+    }
+
     /// Subscribes to the broadcast channel of real-time notifications and connection state changes.
     pub fn subscribe(&self) -> broadcast::Receiver<LocalCoreEvent> {
         self.inner.events_tx.subscribe()
     }
 
+    /// Subscribes to all notifications, connection state changes, and explicit
+    /// [`LocalCoreEvent::ResyncRequired`] signals on broadcast lag.
+    pub fn subscribe_events(&self) -> FilteredEventReceiver {
+        self.subscribe_prefixes(Vec::new())
+    }
+
     /// Subscribes to notifications whose method starts with any prefix in `prefixes`
-    /// (plus state changes by default).
+    /// (plus state changes and [`LocalCoreEvent::ResyncRequired`] lag signals).
     pub fn subscribe_prefixes(&self, prefixes: Vec<String>) -> FilteredEventReceiver {
         FilteredEventReceiver {
             rx: self.inner.events_tx.subscribe(),
@@ -807,19 +1204,29 @@ impl LocalCoreClient {
     }
 }
 
-fn resolve_effective_bundle(
+fn resolve_effective_bundle_record(
     config: &LocalCoreClientConfig,
-) -> Result<Option<BundleIdentity>, LocalCoreError> {
+) -> Result<(Option<BundleIdentity>, Option<VerifiedBundleRecord>), LocalCoreError> {
     if let Some(explicit) = &config.explicit_bundle {
-        return Ok(Some(explicit.clone()));
+        let verified = compute_bundle_fingerprint(explicit)
+            .ok()
+            .map(|fingerprint| VerifiedBundleRecord {
+                identity: explicit.clone(),
+                host_cdhash: None,
+                helper_cdhash: None,
+                fingerprint,
+            });
+        return Ok((Some(explicit.clone()), verified));
     }
     if config.auto_collect_macos_bundle {
-        return collect_current_bundle_identity(
+        let verified = collect_current_bundle_verified(
             &config.macos_team_ou,
             config.expected_version.as_deref(),
-        );
+        )?;
+        let identity = verified.as_ref().map(|r| r.identity.clone());
+        return Ok((identity, verified));
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 fn active_connection(inner: &ClientInner) -> Result<ActiveConnection, LocalCoreError> {
@@ -867,19 +1274,19 @@ fn install_established_connection(
     let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
     let reverse_cancels: Arc<Mutex<ReverseCancelMap>> = Arc::new(Mutex::new(HashMap::new()));
 
-    let connected_state = ConnectionState::Connected {
-        pid: initialize_result.pid,
-        server_version: initialize_result.server.version.clone(),
-        transport: inner.config.transport,
-        endpoint: descriptor.as_ref().map(|d| d.endpoint.clone()),
-    };
-
-    let generation = {
+    let (generation, connected_state) = {
         let Ok(mut session) = inner.session.lock() else {
             return;
         };
         session.generation = session.generation.saturating_add(1);
         let gen_id = session.generation;
+        let connected_state = ConnectionState::Connected {
+            generation: gen_id,
+            pid: initialize_result.pid,
+            server_version: initialize_result.server.version.clone(),
+            transport: inner.config.transport,
+            endpoint: descriptor.as_ref().map(|d| d.endpoint.clone()),
+        };
         if let Some(old) = session.active.take() {
             old.conn_cancel.cancel();
             fail_all_pending(
@@ -902,8 +1309,10 @@ fn install_established_connection(
         session.stdio_child =
             stdio_child.map(|child| Arc::new(tokio::sync::Mutex::new(Some(child))));
         session.state = connected_state.clone();
-        gen_id
+        (gen_id, connected_state)
     };
+
+    record_activity(inner);
 
     let _ = inner
         .events_tx
@@ -917,6 +1326,17 @@ fn install_established_connection(
         pending,
         reverse_cancels,
     };
+
+    if let Some(interval) = inner.config.heartbeat_interval
+        && !interval.is_zero()
+    {
+        tokio::spawn(run_heartbeat_loop(
+            Arc::clone(inner),
+            active_conn.clone(),
+            interval,
+        ));
+    }
+
     tokio::spawn(run_reader_loop(
         reader_inner,
         active_conn,
@@ -924,6 +1344,27 @@ fn install_established_connection(
         writer_handle,
         buffered_frames,
     ));
+}
+
+async fn run_heartbeat_loop(inner: Arc<ClientInner>, conn: ActiveConnection, interval: Duration) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = conn.conn_cancel.cancelled() => return,
+            _ = inner.lifecycle_cancel.cancelled() => return,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if inner.shutting_down.load(Ordering::SeqCst)
+            || conn.conn_cancel.is_cancelled()
+            || inner.lifecycle_cancel.is_cancelled()
+        {
+            return;
+        }
+        if idle_duration(&inner) < interval {
+            continue;
+        }
+        trigger_background_health_probe(Arc::clone(&inner), conn.clone());
+    }
 }
 
 async fn send_request_on_connection(
@@ -956,11 +1397,15 @@ async fn send_request_on_connection(
         "method": method,
         "params": params,
     });
-    if let Err(err) = conn.writer.send_value(&payload).await {
-        return Err(LocalCoreError::Disconnected {
-            reason: format!("failed writing RPC '{method}': {err}"),
-        });
+    let priority = write_priority_for_method(method);
+    if let Err(err) = conn
+        .writer
+        .send_value_with_priority(&payload, priority, Some(inner.config.write_enqueue_timeout))
+        .await
+    {
+        return Err(map_write_error(method, err));
     }
+    record_activity(inner);
 
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
@@ -979,7 +1424,11 @@ async fn send_request_on_connection(
             });
             let _ = tokio::time::timeout(
                 CANCEL_NOTIFY_TIMEOUT,
-                conn.writer.send_value(&cancel_notice),
+                conn.writer.send_value_with_priority(
+                    &cancel_notice,
+                    WritePriority::Control,
+                    Some(CANCEL_NOTIFY_TIMEOUT),
+                ),
             )
             .await;
             Err(LocalCoreError::Cancelled)
@@ -1018,6 +1467,7 @@ fn trigger_background_health_probe(inner: Arc<ClientInner>, conn: ActiveConnecti
         return;
     }
     tokio::spawn(async move {
+        let _guard = ProbeInFlightGuard(&inner.health_probe_in_flight);
         let probe_res = send_request_on_connection(
             &inner,
             &conn,
@@ -1028,7 +1478,6 @@ fn trigger_background_health_probe(inner: Arc<ClientInner>, conn: ActiveConnecti
             false,
         )
         .await;
-        inner.health_probe_in_flight.store(false, Ordering::SeqCst);
 
         if probe_res.is_err() && !inner.shutting_down.load(Ordering::SeqCst) {
             let still_current = inner
@@ -1071,6 +1520,7 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
     if frame.len() > MAX_FRAME_BYTES || frame.iter().all(u8::is_ascii_whitespace) {
         return;
     }
+    record_activity(inner);
     let Ok(msg) = serde_json::from_slice::<Value>(frame) else {
         return;
     };
@@ -1319,8 +1769,8 @@ async fn run_reconnect_loop(inner: Arc<ClientInner>, initial_reason: String) {
             return;
         }
 
-        let bundle = match resolve_effective_bundle(&inner.config) {
-            Ok(b) => b,
+        let (bundle, verified_bundle) = match resolve_effective_bundle_record(&inner.config) {
+            Ok(pair) => pair,
             Err(err) => {
                 last_reason = err.to_string();
                 break;
@@ -1333,6 +1783,11 @@ async fn run_reconnect_loop(inner: Arc<ClientInner>, initial_reason: String) {
                     || inner.lifecycle_cancel.is_cancelled()
                 {
                     return;
+                }
+                if let Some(verified) = verified_bundle
+                    && let Ok(mut session) = inner.session.lock()
+                {
+                    session.verified_bundle = Some(verified);
                 }
                 install_established_connection(&inner, established);
                 return;

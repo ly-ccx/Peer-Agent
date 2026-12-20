@@ -1,14 +1,31 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { prepareCodexHome } from '../release/pre-release-realworld-live.mjs';
 import { registerRuntime } from './core.mjs';
 import { binding } from './fixtures.mjs';
 import { localCli } from './isolation.mjs';
 import { peerBinding, startAgyProvider } from './provider.mjs';
 import { seedLiveReport } from './scenarios-matters.mjs';
 import { assertRouting, exactReply, liveCanary, png, routing, transcript, turnIdentity } from './turns.mjs';
+
+async function prepareCodexHome(directory, destination) {
+  const source = join(directory ?? join(homedir(), '.codex'), 'auth.json');
+  try { await access(source); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw Error('The requested Codex login state is unreadable');
+  }
+  await mkdir(destination, { mode: 0o700 });
+  try {
+    const auth = join(destination, 'auth.json');
+    await copyFile(source, auth);
+    await chmod(auth, 0o600);
+  } catch {
+    throw Error('Could not prepare the isolated Codex login state');
+  }
+  return destination;
+}
 
 const engines = [
   { cli: 'codex', manifestId: 'codex', kind: 'codex' },

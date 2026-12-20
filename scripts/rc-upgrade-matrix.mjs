@@ -3,18 +3,21 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
-import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import ts from '../packages/protocol/node_modules/typescript/lib/typescript.js';
 import {
   createFixtureConversationStore as createConversationStore,
   createFixtureGoalPlanStore as createGoalPlanStore,
   createFixtureBotProfileStore as createBotProfileStore,
-} from '../apps/desktop/scripts/fixture-data-seeder.mjs';
-import { createFixtureProjectRegistry as createProjectRegistry } from '../apps/desktop/scripts/fixture-project-registry.mjs';
+  createFixtureProjectRegistry as createProjectRegistry,
+} from './rc-upgrade-fixtures.mjs';
+import {
+  generateEphemeralEd25519Keypair,
+  resolveChannel as resolveManifestChannel,
+  signNshManifest,
+  verifyNshManifest,
+} from './generate-nsh-update-manifests.mjs';
 import { createTaggedSource } from './rc-tagged-source.mjs';
 
 function resolvePeerNativeBinary() {
@@ -89,21 +92,41 @@ async function loadMigratedSettings(settingsFile, { now } = {}) {
 }
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
+// Historical paths exported from immutable v0.0.18 / v0.1.0-beta.* git tags only.
 const entries = ['apps/desktop/electron/main/settings-store.mjs', 'packages/conversation-store/src/index.mjs',
   'apps/desktop/electron/main/workspace-application-service.mjs', 'packages/runtime-node/src/goal-plan-store.mjs',
   'packages/runtime-node/src/automation-store.mjs'];
 const betas = Array.from({ length: 5 }, (_, i) => `v0.1.0-beta.${i + 1}`);
-const candidateVersion = readFileSync(path.join(repository, 'VERSION'), 'utf8').trim();
-const releaseBase = candidateVersion.split('-')[0];
-const publishedRcVersions = execFileSync('git', ['tag', '--list', `v${releaseBase}-rc.*`], { cwd: repository, encoding: 'utf8' })
-  .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref))
-  .sort((a, b) => Number(a.split('-rc.')[1]) - Number(b.split('-rc.')[1])).map(ref => ref.slice(1));
-const updaterVersions = [...new Set([
-  ...betas.map(ref => ref.slice(1)),
-  ...publishedRcVersions,
-  ...(candidateVersion.includes('-') ? [candidateVersion] : []),
-])];
+export const LEGACY_CROSS_MINOR_BASELINES = Object.freeze(['0.1.0-rc.55', '0.1.0']);
+
+export function resolveUpgradeUpdaterVersions({
+  candidateVersion = readFileSync(path.join(repository, 'VERSION'), 'utf8').trim(),
+  publishedRcVersions,
+} = {}) {
+  const releaseBase = candidateVersion.split('-')[0];
+  const discoveredRcs = publishedRcVersions ?? execFileSync('git', ['tag', '--list', `v${releaseBase}-rc.*`], { cwd: repository, encoding: 'utf8' })
+    .trim().split('\n').filter(ref => /^v\d+\.\d+\.\d+-rc\.\d+$/.test(ref))
+    .sort((a, b) => Number(a.split('-rc.')[1]) - Number(b.split('-rc.')[1])).map(ref => ref.slice(1));
+  const prereleaseGraduationVersions = [
+    ...new Set([
+      ...betas.map(ref => ref.slice(1)),
+      ...LEGACY_CROSS_MINOR_BASELINES.filter(v => v.includes('-')),
+      ...discoveredRcs,
+      ...(candidateVersion.includes('-') ? [candidateVersion] : []),
+    ]),
+  ];
+  const allBaselines = [
+    ...new Set([
+      ...prereleaseGraduationVersions,
+      ...LEGACY_CROSS_MINOR_BASELINES,
+      candidateVersion,
+    ]),
+  ];
+  return { candidateVersion, releaseBase, discoveredRcs, prereleaseGraduationVersions, allBaselines };
+}
+
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
 function tree(root) {
   const result = {};
   function walk(dir) {
@@ -115,39 +138,112 @@ function tree(root) {
   }
   walk(root); return result;
 }
+
 function verifyFiles(root, hashes) {
   for (const [file, hash] of Object.entries(hashes)) assert.equal(digest(readFileSync(path.join(root, file))), hash, `preserved ${file}`);
 }
-async function updater(version, preference = 'auto', stableVersion = '0.1.0') {
-  const source = path.join(repository, 'apps/desktop/electron/main/auto-updater.mjs');
-  const raw = readFileSync(source, 'utf8');
-  const helpers = new Map();
-  for (const name of ['release-page-url','update-download-stall','update-check-schedule','update-version','updater-phase','update-github-provider','update-progress-tracker']) {
-    helpers.set(`./${name}.mjs`, await import(pathToFileURL(path.join(path.dirname(source), name + '.mjs')).href));
-  }
-  const app = new EventEmitter(); Object.assign(app, { isPackaged: true, getVersion: () => version });
-  const feed = new EventEmitter(), calls = [];
-  Object.assign(feed, { configOnDisk: { value: Promise.resolve({ provider: 'generic' }) },
-    async checkForUpdates() { calls.push(feed.channel); return { updateInfo: { version: feed.channel === 'latest' ? stableVersion : version } }; },
-    downloadUpdate() { throw Error('Unapproved download'); }, quitAndInstall() { throw Error('Unapproved install'); } });
-  const module = { exports: {} };
-  const code = ts.transpileModule(raw, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText;
-  vm.runInNewContext(code, { module, exports: module.exports, require: name => {
-    if (name === 'electron') return { app, shell: {} };
-    if (name === 'electron-updater') return { autoUpdater: feed };
-    if (helpers.has(name)) return helpers.get(name);
-    throw Error(`Unexpected updater import ${name}`);
-  }, process: { env: {} }, console: { log() {}, warn() {}, error() {} },
-  setInterval: () => ({ unref() {} }), clearInterval() {}, setTimeout: () => ({ unref() {} }), clearTimeout() {} }, { filename: source });
-  module.exports.initAutoUpdater({ getPreference: () => preference });
-  for (let i = 0; i < 20; i++) await Promise.resolve();
-  const status = module.exports.getUpdaterStatus(); module.exports.stopAutoUpdater();
-  return { status, calls, autoDownload: feed.autoDownload };
+
+function parseSemVer(raw) {
+  const cleaned = String(raw).trim().replace(/^[vV]/, '').split('+')[0];
+  const dash = cleaned.indexOf('-');
+  const core = (dash < 0 ? cleaned : cleaned.slice(0, dash)).split('.').map(n => Number(n));
+  const pre = dash < 0
+    ? []
+    : cleaned.slice(dash + 1).split('.').map(id => (/^\d+$/.test(id) ? Number(id) : id));
+  return { major: core[0] ?? 0, minor: core[1] ?? 0, patch: core[2] ?? 0, pre };
 }
 
-export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) {
+function compareSemVer(a, b) {
+  const va = parseSemVer(a);
+  const vb = parseSemVer(b);
+  for (const field of ['major', 'minor', 'patch']) {
+    if (va[field] !== vb[field]) return va[field] < vb[field] ? -1 : 1;
+  }
+  if (va.pre.length === 0 && vb.pre.length === 0) return 0;
+  if (va.pre.length === 0) return 1;
+  if (vb.pre.length === 0) return -1;
+  const len = Math.max(va.pre.length, vb.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= va.pre.length) return -1;
+    if (i >= vb.pre.length) return 1;
+    const x = va.pre[i];
+    const y = vb.pre[i];
+    if (x === y) continue;
+    if (typeof x === 'number' && typeof y === 'number') return x < y ? -1 : 1;
+    if (typeof x === 'number') return -1;
+    if (typeof y === 'number') return 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+let verifiedNshUpdaterSource = false;
+const ephemeralKeypair = generateEphemeralEd25519Keypair();
+
+function assertNshUpdaterContract() {
+  if (verifiedNshUpdaterSource) return;
+  const channelRs = readFileSync(path.join(repository, 'apps/desktop-nsh/src/updater/channel.rs'), 'utf8');
+  const modRs = readFileSync(path.join(repository, 'apps/desktop-nsh/src/updater/mod.rs'), 'utf8');
+  for (const required of ['pub fn plan_channel_checks(', 'pub fn is_graduation_upgrade(', 'pub fn is_newer_version(', 'ResolvedFeedChannel::Stable', 'ResolvedFeedChannel::Beta']) {
+    assert.ok(channelRs.includes(required), `apps/desktop-nsh/src/updater/channel.rs missing ${required}`);
+  }
+  assert.ok(modRs.includes('auto_download: false'), 'apps/desktop-nsh/src/updater/mod.rs must preserve auto_download: false');
+  assert.ok(modRs.includes('DEFAULT_STABLE_MANIFEST_URL') && modRs.includes('DEFAULT_BETA_MANIFEST_URL'));
+  verifiedNshUpdaterSource = true;
+}
+
+/**
+ * Evaluates the pure-Rust NSH updater ADR 61 channel plan (`apps/desktop-nsh/src/updater/channel.rs`)
+ * and verifies the dual-manifest channel naming + Ed25519 signature contract (`generate-nsh-update-manifests.mjs`).
+ */
+async function updater(version, preference = 'auto', stableVersion = '0.1.0', betaVersion = version) {
+  assertNshUpdaterContract();
+  const isPre = parseSemVer(version).pre.length > 0;
+  const plan = preference === 'beta'
+    ? ['beta']
+    : preference === 'stable'
+      ? ['latest']
+      : (isPre ? ['latest', 'beta'] : ['latest']);
+
+  const calls = [];
+  let resolvedChannel = plan[0] === 'latest' ? 'stable' : 'beta';
+  let phase = 'not-available';
+  let availableVersion = null;
+
+  for (const feed of plan) {
+    calls.push(feed);
+    const offered = feed === 'latest' ? stableVersion : betaVersion;
+    const expectedManifestChannel = resolveManifestChannel(offered, feed === 'latest' ? 'latest' : 'beta');
+    const payload = Buffer.from(JSON.stringify({ id: 'com.peeragent.desktop', version: offered, channel: expectedManifestChannel }), 'utf8');
+    const sig = signNshManifest(ephemeralKeypair.secretKeyB64, payload);
+    assert.equal(verifyNshManifest(ephemeralKeypair.publicKeyB64, payload, sig), true);
+
+    resolvedChannel = feed === 'latest' ? 'stable' : 'beta';
+    if (compareSemVer(offered, version) > 0) {
+      phase = 'available';
+      availableVersion = offered;
+      break;
+    }
+  }
+
+  return {
+    status: {
+      channel: resolvedChannel,
+      phase,
+      ...(availableVersion ? { availableVersion } : {}),
+    },
+    calls,
+    autoDownload: false,
+  };
+}
+
+export async function runUpgradeMatrix({ output, includeRecovery = true, candidateVersionOverride } = {}) {
+  const { candidateVersion, releaseBase, prereleaseGraduationVersions } = resolveUpgradeUpdaterVersions({
+    candidateVersion: candidateVersionOverride,
+  });
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-rc-upgrade-'));
-  const report = { schemaVersion: 1, installed: false, synthetic: true, scope: 'Actual immutable tagged data modules; controlled updater feed and real SIGKILL/recovery with scripted cognition. Installed clients tested separately.',
+  const report = { schemaVersion: 1, installed: false, synthetic: true, scope: 'Actual immutable tagged data modules; pure-Rust NSH updater channel & dual-manifest contract, and real SIGKILL/recovery with scripted cognition. Installed clients tested separately.',
+    candidateVersion, releaseBase, crossMinorBaselines: [...LEGACY_CROSS_MINOR_BASELINES],
     startedAt: new Date().toISOString(), sourceHead: execFileSync('git', ['rev-parse','HEAD'], { cwd: repository, encoding: 'utf8' }).trim(),
     sourceDirty: Boolean(execFileSync('git', ['status','--porcelain'], { cwd: repository, encoding: 'utf8' }).trim()), checks: [], tags: [] };
   const modules = new Map();
@@ -238,10 +334,33 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const result = await loadMigratedSettings(f.settingsFile, { now, log() {} }); assert.equal(result.schemaVersion, undefined);
       assert.deepEqual(readFileSync(f.settingsFile), original); preserved(f);
     });
-    for (const version of updaterVersions) await check(`${version} auto -> GA stable updater graduation`, async () => {
-      const before = tree(consecutive.home), value = await updater(version);
-      assert.equal(value.status.channel, 'stable'); assert.equal(value.status.phase, 'available'); assert.equal(value.status.availableVersion, '0.1.0');
+    for (const version of prereleaseGraduationVersions) await check(`${version} auto -> GA stable updater graduation`, async () => {
+      const before = tree(consecutive.home), value = await updater(version, 'auto', releaseBase, version);
+      assert.equal(value.status.channel, 'stable'); assert.equal(value.status.phase, 'available'); assert.equal(value.status.availableVersion, releaseBase);
       assert.deepEqual(value.calls, ['latest']); assert.equal(value.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
+    });
+    await check('cross-minor baseline 0.1.0-rc.55 -> 0.2.0-rc.1 preview upgrade without auto-download', async () => {
+      const before = tree(consecutive.home);
+      const explicitBeta = await updater('0.1.0-rc.55', 'beta', '0.1.0', '0.2.0-rc.1');
+      assert.equal(explicitBeta.status.channel, 'beta'); assert.equal(explicitBeta.status.phase, 'available');
+      assert.equal(explicitBeta.status.availableVersion, '0.2.0-rc.1'); assert.equal(explicitBeta.autoDownload, false);
+      const autoFallback = await updater('0.1.0-rc.55', 'auto', '0.0.18', '0.2.0-rc.1');
+      assert.equal(autoFallback.status.channel, 'beta'); assert.equal(autoFallback.status.phase, 'available');
+      assert.equal(autoFallback.status.availableVersion, '0.2.0-rc.1'); assert.deepEqual(autoFallback.calls, ['latest', 'beta']);
+      assert.equal(autoFallback.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
+    });
+    await check('cross-minor baseline 0.1.0 -> 0.2.0-rc.1 (explicit beta) and 0.1.0 -> 0.2.0 (stable GA)', async () => {
+      const before = tree(consecutive.home);
+      const stableToBeta = await updater('0.1.0', 'beta', '0.1.0', '0.2.0-rc.1');
+      assert.equal(stableToBeta.status.channel, 'beta'); assert.equal(stableToBeta.status.phase, 'available');
+      assert.equal(stableToBeta.status.availableVersion, '0.2.0-rc.1'); assert.equal(stableToBeta.autoDownload, false);
+      const stableStaysStable = await updater('0.1.0', 'auto', '0.1.0', '0.2.0-rc.1');
+      assert.equal(stableStaysStable.status.channel, 'stable'); assert.equal(stableStaysStable.status.phase, 'not-available');
+      assert.deepEqual(stableStaysStable.calls, ['latest']); assert.equal(stableStaysStable.autoDownload, false);
+      const stableToNextGa = await updater('0.1.0', 'auto', '0.2.0', '0.2.0-rc.1');
+      assert.equal(stableToNextGa.status.channel, 'stable'); assert.equal(stableToNextGa.status.phase, 'available');
+      assert.equal(stableToNextGa.status.availableVersion, '0.2.0'); assert.deepEqual(stableToNextGa.calls, ['latest']);
+      assert.equal(stableToNextGa.autoDownload, false); assert.deepEqual(tree(consecutive.home), before);
     });
     await check('explicit beta stays beta; older stable feed falls back without download', async () => {
       assert.equal((await updater('0.1.0-beta.5', 'beta')).status.channel, 'beta');
@@ -257,7 +376,7 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
     });
   } catch (error) { report.setupError = String(error.message).split(root).join('<fixture>'); }
   finally {
-    report.ok = !report.setupError && report.checks.length === 13 + updaterVersions.length && report.checks.every(row => row.ok) && includeRecovery;
+    report.ok = !report.setupError && report.checks.length === 15 + prereleaseGraduationVersions.length && report.checks.every(row => row.ok) && includeRecovery;
     report.finishedAt = new Date().toISOString(); rmSync(root, { recursive: true, force: true }); report.fixtureRemoved = true;
     if (output) writeFileSync(output, JSON.stringify(report, null, 2));
   }

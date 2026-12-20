@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "peer-browser"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "peer-cli"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "peer-client-core"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "peer-computer-use"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "getrandom 0.2.17",
  "png",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "peer-core-rpc"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "peer-credential-helper"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "peer-mobile-ffi"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "peer-client-core",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "peer-project-agent"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "peer-protocol"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "rust_decimal",
  "ryu-js",
@@ -3224,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "peer-relay"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "bytes",
  "fastwebsockets",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "peer-runtime"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "peer-sandbox"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "peer-store"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3351,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "peer-tui"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "crossterm",
  "peer-protocol",

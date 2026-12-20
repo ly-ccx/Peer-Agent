@@ -290,6 +290,35 @@ pub fn matches_recorded_start(ps_start: &str, recorded_started_at: &str) -> bool
     (-1_000..30_000).contains(&diff_ms)
 }
 
+/// Builds ordered candidate `peer-native` paths relative to a host executable path,
+/// covering macOS `.app/Contents/MacOS/`, Windows (`<exe_dir>\resources\bin`,
+/// `<exe_dir>\bin`), Linux (`<exe_dir>/resources/bin`, `<exe_dir>/bin`), and
+/// Cargo target sibling layouts.
+pub fn candidate_binary_paths_for_exe(current_exe: &Path, exe_suffix: &str) -> Vec<PathBuf> {
+    let bin_name = format!("peer-native{exe_suffix}");
+    let mut candidates = Vec::new();
+    let Some(parent) = current_exe.parent() else {
+        return candidates;
+    };
+
+    if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents) = parent.parent()
+        && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+    {
+        candidates.push(contents.join("Resources").join("bin").join(&bin_name));
+    }
+
+    candidates.push(parent.join(&bin_name));
+    candidates.push(parent.join("resources").join("bin").join(&bin_name));
+    candidates.push(parent.join("bin").join(&bin_name));
+
+    if let Some(grandparent) = parent.parent() {
+        candidates.push(grandparent.join(&bin_name));
+    }
+
+    candidates
+}
+
 /// Resolves the `peer-native` executable path from config, environment, bundle layout,
 /// sibling binary directory, or `PATH`.
 pub fn resolve_binary_path(config: &LocalCoreClientConfig) -> Result<PathBuf, LocalCoreError> {
@@ -315,29 +344,12 @@ pub fn resolve_binary_path(config: &LocalCoreClientConfig) -> Result<PathBuf, Lo
         }
     }
 
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(parent) = current_exe.parent()
-    {
-        if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS")
-            && let Some(contents) = parent.parent()
-            && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+    if let Ok(current_exe) = std::env::current_exe() {
+        for candidate in candidate_binary_paths_for_exe(&current_exe, std::env::consts::EXE_SUFFIX)
         {
-            let bundled = contents.join("Resources").join("bin").join(&bin_name);
-            searched.push(bundled.clone());
-            if bundled.is_file() {
-                return Ok(bundled);
-            }
-        }
-        let sibling = parent.join(&bin_name);
-        searched.push(sibling.clone());
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-        if let Some(grandparent) = parent.parent() {
-            let target_sibling = grandparent.join(&bin_name);
-            searched.push(target_sibling.clone());
-            if target_sibling.is_file() {
-                return Ok(target_sibling);
+            searched.push(candidate.clone());
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }

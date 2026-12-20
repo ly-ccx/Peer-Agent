@@ -88,7 +88,7 @@ def run_rust(tier, repeat, env):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("tier", choices=("fixed", "logic", "storage", "desktop"))
+    parser.add_argument("tier", choices=("fixed", "logic", "storage"))
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -109,10 +109,6 @@ def main():
         cases = "1024" if args.tier == "storage" else "4096"
         print(f"Daily seed input {material}", flush=True)
     print(f"{args.tier} SHA={sha} seed={seed} cases={cases}", flush=True)
-    if args.tier == "desktop":
-        env.update(FC_SEED=seed, FC_RUNS=cases)
-        subprocess.run(["pnpm", "--filter", "@peer-agent/desktop", "test:property"], env=env, check=True)
-        return
     env.update(CARGO_BUILD_JOBS="4", PROPTEST_RNG_SEED=seed, PROPTEST_CASES=cases)
     with tempfile.TemporaryDirectory(prefix="peer-properties-") as home:
         env["PEER_AGENT_HOME"] = home

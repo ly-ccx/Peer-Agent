@@ -24,7 +24,8 @@ function collectFiles(rootRelativePath, extensions) {
     const current = stack.pop();
     const stats = statSync(current);
     if (stats.isDirectory()) {
-      if (path.basename(current) === 'node_modules') continue;
+      const base = path.basename(current);
+      if (base === 'node_modules' || base === 'target') continue;
       for (const entry of readdirSync(current)) {
         stack.push(path.join(current, entry));
       }
@@ -103,64 +104,108 @@ function assertArchitectureDocsStayLocal() {
   }
 }
 
-function assertRendererHasNoHighPrivilegeImports() {
-  const files = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx'])
-    .filter((filePath) => !/\.(?:test|spec)\.[jt]sx?$/.test(filePath));
-  const forbiddenPatterns = [
-    {
-      label: 'fs import',
-      pattern: /(?:from\s+['"](?:node:)?fs(?:\/promises)?['"]|require\(['"](?:node:)?fs(?:\/promises)?['"]\))/,
-    },
-    {
-      label: 'child_process import',
-      pattern: /(?:from\s+['"](?:node:)?child_process['"]|require\(['"](?:node:)?child_process['"]\))/,
-    },
-    {
-      label: 'direct ipcRenderer usage',
-      pattern: /\bipcRenderer\b/,
-    },
-  ];
+/**
+ * ADR 166 Wave 7 permanent anti-backflow architecture gates:
+ * 1. `apps/desktop/` must never return;
+ * 2. Root `package.json` and `pnpm-lock.yaml` must never reintroduce Electron / Playwright;
+ * 3. `apps/desktop-nsh/Cargo.lock` must never reintroduce QuickJS / `nsh-js`;
+ * 4. `apps/desktop-nsh/build/entitlements.mac.plist` must never reintroduce JIT / unsigned-memory / DYLD exemptions.
+ */
+function assertElectronPermanentlyRetiredAndNshHardened() {
+  // Gate 1: Retired Electron desktop directory and React UI package must stay deleted.
+  if (existsSync(path.join(repoRoot, 'apps/desktop'))) {
+    fail('Retired Electron shell directory must stay permanently deleted: apps/desktop');
+  }
+  if (existsSync(path.join(repoRoot, 'packages/ui'))) {
+    fail('Retired React UI package must stay permanently deleted: packages/ui');
+  }
 
-  for (const filePath of files) {
-    const content = readFileSync(filePath, 'utf8');
-    for (const { label, pattern } of forbiddenPatterns) {
-      if (pattern.test(content)) {
-        fail(`Renderer file ${relative(filePath)} contains forbidden ${label}. Use preload typed APIs instead.`);
+  // Gate 2: Root package.json and pnpm-lock.yaml must never reintroduce Electron or Playwright.
+  const forbiddenNpmPackages = ['electron', 'electron-builder', 'electron-updater', 'playwright-core'];
+  const rootPkgText = readText('package.json');
+  const rootPkg = JSON.parse(rootPkgText);
+  const rootDepSections = [
+    rootPkg.dependencies ?? {},
+    rootPkg.devDependencies ?? {},
+    rootPkg.optionalDependencies ?? {},
+    rootPkg.peerDependencies ?? {},
+    rootPkg.pnpm?.overrides ?? {},
+  ];
+  for (const pkgName of forbiddenNpmPackages) {
+    if (rootDepSections.some((section) => Object.prototype.hasOwnProperty.call(section, pkgName))) {
+      fail(`package.json must not reintroduce retired dependency: ${pkgName}`);
+    }
+    const builtLists = [
+      ...(rootPkg.pnpm?.onlyBuiltDependencies ?? []),
+      ...(rootPkg.pnpm?.ignoredBuiltDependencies ?? []),
+    ];
+    if (builtLists.includes(pkgName) || builtLists.includes('electron-winstaller')) {
+      fail(`package.json pnpm build dependency lists must not reference retired Electron packages (${pkgName}).`);
+    }
+  }
+
+  const lockfilePath = 'pnpm-lock.yaml';
+  if (!existsSync(path.join(repoRoot, lockfilePath))) {
+    fail('pnpm-lock.yaml is missing.');
+  } else {
+    const lockfile = readText(lockfilePath);
+    for (const pkgName of forbiddenNpmPackages) {
+      const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:^|[\\s'"/])${escaped}(?:@|:|\\s|$)`, 'm');
+      if (re.test(lockfile)) {
+        fail(`pnpm-lock.yaml must not contain retired package: ${pkgName}`);
       }
     }
   }
-}
 
-function assertConversationStreamRouterIsAppSingleton() {
-  const app = readText('apps/desktop/renderer/src/App.tsx');
-  const readOnlyView = readText('apps/desktop/renderer/src/project-agent/drawer/ReadOnlyConversationView.tsx');
-  const router = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
-
-  if (!app.includes('useConversationStreamRouter(')) {
-    fail('App.tsx must mount useConversationStreamRouter exactly once at the application root.');
-  }
-  if (readOnlyView.includes('useConversationStreamRouter(')) {
-    fail('ReadOnlyConversationView.tsx must not subscribe to chatStream events; the App-level router is the only subscriber.');
-  }
-  for (const retiredPath of [
-    'apps/desktop/renderer/src/chat/components/ChatSurface.tsx',
-    'apps/desktop/renderer/src/chat/components/GoalPlanPanel.tsx',
-  ]) {
-    if (existsSync(path.join(repoRoot, retiredPath))) {
-      fail(`Retired legacy Classic UI surface must stay deleted: ${retiredPath}`);
+  // Gate 3: apps/desktop-nsh/Cargo.lock must stay 100% pure Rust (zero QuickJS / nsh-js).
+  const nshLockPath = 'apps/desktop-nsh/Cargo.lock';
+  if (!existsSync(path.join(repoRoot, nshLockPath))) {
+    fail(`Pure-Rust NSH lockfile is missing: ${nshLockPath}`);
+  } else {
+    const nshLock = readText(nshLockPath);
+    for (const forbiddenCrate of ['quickjs', 'rquickjs', 'nsh-js']) {
+      if (new RegExp(`\\b${forbiddenCrate}\\b`, 'i').test(nshLock)) {
+        fail(`${nshLockPath} must not contain forbidden JS runtime crate: ${forbiddenCrate}`);
+      }
     }
   }
-  if (!router.includes('acquireStreamRouterLease') || !router.includes('releaseStreamRouterLease')) {
-    fail('useConversationStreamRouter must keep the module-level singleton lease so a second instance cannot subscribe.');
+
+  // Gate 4: macOS Hardened Runtime entitlements must keep zero JIT / unsigned-memory / DYLD exemptions.
+  const entitlementsPath = 'apps/desktop-nsh/build/entitlements.mac.plist';
+  if (!existsSync(path.join(repoRoot, entitlementsPath))) {
+    fail(`macOS NSH entitlements plist is missing: ${entitlementsPath}`);
+  } else {
+    const plist = readText(entitlementsPath);
+    for (const forbiddenKey of [
+      'allow-jit',
+      'allow-unsigned-executable-memory',
+      'allow-dyld-environment-variables',
+    ]) {
+      if (plist.includes(forbiddenKey)) {
+        fail(`${entitlementsPath} must not contain forbidden macOS entitlement: ${forbiddenKey}`);
+      }
+    }
+  }
+
+  // Pure-Rust NSH desktop entry & CLI/TUI isolation.
+  if (!existsSync(path.join(repoRoot, 'apps/desktop-nsh/Cargo.toml'))) {
+    fail('Pure-Rust desktop manifest is missing: apps/desktop-nsh/Cargo.toml');
+  }
+  const tuiFiles = [...collectFiles('crates/peer-tui/src', ['.rs']), ...collectFiles('crates/peer-cli/src', ['.rs'])];
+  for (const filePath of tuiFiles) {
+    const content = readFileSync(filePath, 'utf8');
+    if (/apps\/desktop(?:\/|$)|desktop\/electron\/main|@peer-agent\/desktop/.test(content)) {
+      fail(`${relative(filePath)} must not import or reference retired Electron Desktop production source.`);
+    }
   }
 }
 
 function assertNoStreamReplaceChannel() {
   const forbiddenChannel = ['chat', 'stream', 'replace'].join(':');
   const files = [
-    ...collectFiles('apps/desktop/electron', ['.mjs', '.cjs', '.js']),
-    ...collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx']),
     ...collectFiles('packages', ['.ts', '.tsx', '.js', '.jsx', '.mjs']),
+    ...collectFiles('apps/desktop-nsh/src', ['.rs']),
   ];
 
   for (const filePath of files) {
@@ -194,18 +239,6 @@ function assertSystemContextProtocolContracts() {
     }
   }
 
-  const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
-  if (!preloadContract.includes('ChatSendRequest')) {
-    fail('BootstrapPreloadApi.chatSend must use protocol ChatSendRequest, not an ad hoc inline payload.');
-  }
-
-  const main = readText('apps/desktop/electron/main/main.mjs');
-  if (!main.includes('configInstructions') || !main.includes('contextExtensions')) {
-    fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into classicCoreBridge.');
-  }
-
-  // ADR 165 Wave 2B + Wave 3B: System Context assembly & Prompt Snapshot diagnostics live 100% in Rust.
-  // Legacy `@peer-agent/system-context` package and `apps/desktop/electron/main/prompt/` are retired.
   for (const rustSystemContextPath of [
     'crates/peer-runtime/src/system_context/instructions.rs',
     'crates/peer-runtime/src/system_context/ordinary.rs',
@@ -217,9 +250,6 @@ function assertSystemContextProtocolContracts() {
     if (!existsSync(path.join(repoRoot, rustSystemContextPath))) {
       fail(`Required Rust System Context module is missing: ${rustSystemContextPath}`);
     }
-  }
-  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/prompt'))) {
-    fail('Retired Desktop prompt adapter directory must stay deleted: apps/desktop/electron/main/prompt.');
   }
 
   const host = readText('crates/peer-runtime/src/conversation_host.rs');
@@ -235,8 +265,6 @@ function assertSystemContextProtocolContracts() {
 }
 
 function assertProviderAdaptersOwnProviderStreaming() {
-  // ADR 165 Wave 1A: LLM provider streaming, config CRUD, OAuth, model catalog, and quota
-  // live 100% in Rust `peer-runtime` + `peer-core-rpc`. Legacy JS provider modules stay deleted.
   for (const rustPath of [
     'crates/peer-runtime/src/model.rs',
     'crates/peer-runtime/src/model_config/crud.rs',
@@ -255,11 +283,6 @@ function assertProviderAdaptersOwnProviderStreaming() {
 }
 
 function assertToolSchemasMaterializeFromRuntimeProjection() {
-  // ADR 165 Wave 3B: Electron main `tools/` is permanently retired; Rust `peer-runtime`
-  // owns Capability Provider -> Manifest -> Runtime Projection -> Tool Call materialization.
-  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools'))) {
-    fail('Retired Desktop JS tool directory must stay deleted: apps/desktop/electron/main/tools.');
-  }
   for (const rustPath of [
     'crates/peer-runtime/src/capability.rs',
     'crates/peer-runtime/src/providers.rs',
@@ -270,177 +293,22 @@ function assertToolSchemasMaterializeFromRuntimeProjection() {
   }
 }
 
-function assertToolPromptsAreAssetBacked() {
-  // ADR 165 Wave 3B: Legacy Desktop JS tool prompts are retired; Rust runtime owns tool definitions.
-  if (existsSync(path.join(repoRoot, 'apps/desktop/electron/main/tools/legacy-local-tool-definitions.mjs'))) {
-    fail('Retired legacy-local-tool-definitions.mjs must stay deleted.');
-  }
-}
-
 function assertDesktopConvergedOnRustCore() {
   for (const retiredPath of [
-    'apps/desktop/electron/main/chat-runtime',
-    'apps/desktop/electron/main/agent-host',
-    'apps/desktop/electron/main/llm-chat-service.mjs',
-    'apps/desktop/electron/main/goal-runner.mjs',
-    'apps/desktop/electron/main/context-compactor.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-file-provider.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-shell-provider.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-goal-provider.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-search-aggregate-provider.mjs',
-    'apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs',
-    'apps/desktop/electron/main/llm-config-store.mjs',
-    'apps/desktop/electron/main/llm-oauth',
-    'apps/desktop/electron/main/provider-credential-resolver.mjs',
-    'apps/desktop/electron/main/provider-channels.mjs',
-    'apps/desktop/electron/main/provider-connectivity.mjs',
-    'apps/desktop/electron/main/account-usage.mjs',
-    'apps/desktop/electron/main/subscription-quota.mjs',
-    'apps/desktop/electron/main/provider-adapters',
-    'apps/desktop/electron/main/provider-encoders',
-    'apps/desktop/electron/main/provider-transports',
-    'apps/desktop/electron/main/provider-diagnostics',
-    'apps/desktop/electron/main/host-runtime/model-config-file.mjs',
-    'apps/desktop/electron/main/host-runtime/shared-model-config.mjs',
-    'apps/desktop/electron/main/mcp-credential-store.mjs',
-    'apps/desktop/electron/main/mcp-oauth-callback.mjs',
-    'apps/desktop/electron/main/mcp-client.mjs',
-    'apps/desktop/electron/main/mcp-application-service.mjs',
-    'apps/desktop/electron/main/password-vault-store.mjs',
-    'apps/desktop/electron/main/password-vault-fill-application-service.mjs',
-    'apps/desktop/electron/main/ipc/register-password-vault-ipc.mjs',
-    'apps/desktop/electron/main/session-import',
-    'apps/desktop/electron/main/browser-session-import-application-service.mjs',
-    'apps/desktop/electron/main/model-credential-client.mjs',
-    'apps/desktop/electron/main/signed-helper-worker.cjs',
     'packages/credential-helper',
-    // ADR 165 Wave 2A: retired Electron main settings / workspace / routing / skills / input-prediction JS stores.
-    'apps/desktop/electron/main/settings-store.mjs',
-    'apps/desktop/electron/main/settings-application-service.mjs',
-    'apps/desktop/electron/main/session-store.mjs',
-    'apps/desktop/electron/main/capability-registry.mjs',
-    'apps/desktop/electron/main/pending-task-store.mjs',
-    'apps/desktop/electron/main/pending-task-application-service.mjs',
-    'apps/desktop/electron/main/workspace-application-service.mjs',
-    'apps/desktop/electron/main/project-index.mjs',
-    'apps/desktop/electron/main/workspace-file-search.mjs',
-    'apps/desktop/electron/main/routing-runtime-directory.mjs',
-    'apps/desktop/electron/main/skill-store.mjs',
-    'apps/desktop/electron/main/skill-install-target.mjs',
-    'apps/desktop/electron/main/skill-marketplace-service.mjs',
-    'apps/desktop/electron/main/skillhub-api-client.mjs',
-    'apps/desktop/electron/main/skillhub-marketplace-service.mjs',
-    'apps/desktop/electron/main/skillhub-verified-installer.mjs',
-    'apps/desktop/electron/main/qoder-marketplace-service.mjs',
-    'apps/desktop/electron/main/input-prediction',
-    'apps/desktop/electron/main/host-runtime/settings-migrations.mjs',
-    'apps/desktop/electron/main/host-runtime/project-registry.mjs',
-    'apps/desktop/electron/main/host-runtime/skill-store.mjs',
-    'apps/desktop/electron/main/host-runtime/input-prediction',
-    // ADR 165 Wave 2B: retired host-runtime super-barrel, conversation/automation/usage/project-agent JS fallbacks,
-    // dead JS kernel modules, and retired TS workspace packages (@peer-agent/runtime-sdk, @peer-agent/system-context).
-    'apps/desktop/electron/main/host-runtime/index.mjs',
-    'apps/desktop/electron/main/host-runtime/storage.mjs',
-    'apps/desktop/electron/main/host-runtime/models.mjs',
-    'apps/desktop/electron/main/host-runtime/providers.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent.mjs',
-    'apps/desktop/electron/main/host-runtime/automation-store.mjs',
-    'apps/desktop/electron/main/host-runtime/tool-artifact-store.mjs',
-    'apps/desktop/electron/main/host-runtime/model-router.mjs',
-    'apps/desktop/electron/main/host-runtime/model-catalog.mjs',
-    'apps/desktop/electron/main/host-runtime/model-channel-wire.mjs',
-    'apps/desktop/electron/main/host-runtime/model-provider-contracts.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/obligation-log.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/execution-scheduler.mjs',
-    'apps/desktop/electron/main/conversation-application-service.mjs',
-    'apps/desktop/electron/main/conversation-load-handle.mjs',
-    'apps/desktop/electron/main/conversation-model-binding.mjs',
-    'apps/desktop/electron/main/conversation-read-projection.mjs',
-    'apps/desktop/electron/main/conversation-store.mjs',
-    'apps/desktop/electron/main/automation-runtime-owner.mjs',
-    'apps/desktop/electron/main/automation-chat-proposal-service.mjs',
-    'apps/desktop/electron/main/automation-store.mjs',
-    'apps/desktop/electron/main/usage-stats.mjs',
-    'apps/desktop/electron/main/usage-daily.mjs',
-    'apps/desktop/electron/main/usage-day.mjs',
-    'apps/desktop/electron/main/usage-pricing.mjs',
-    'apps/desktop/electron/main/usage-request-log.mjs',
-    'apps/desktop/electron/main/cache-hit-rate.mjs',
-    'apps/desktop/electron/main/inline-canvas-file.mjs',
-    'apps/desktop/electron/main/file-revision.mjs',
-    'apps/desktop/electron/main/project-agent/attention-expiry.mjs',
-    'apps/desktop/electron/main/project-agent/model-controls.mjs',
-    'apps/desktop/electron/main/project-agent/profile-policy.mjs',
-    'apps/desktop/electron/main/project-agent/bot-access-policy-service.mjs',
     'packages/runtime-sdk',
     'packages/system-context',
-    // ADR 165 Wave 3A: retired Electron main FileAccess / DocumentPreview / Git / Project-Git /
-    // ResourceEdit (and project-runtime SQLite) / InteractiveResults (OpenUI) JS services & stores.
-    'apps/desktop/electron/main/file-access-application-service.mjs',
-    'apps/desktop/electron/main/bot-document-reference.mjs',
-    'apps/desktop/electron/main/bot-document-sources.mjs',
-    'apps/desktop/electron/main/document-observation.mjs',
-    'apps/desktop/electron/main/document-preview-access.mjs',
-    'apps/desktop/electron/main/document-preview-diff.mjs',
-    'apps/desktop/electron/main/document-preview-path.mjs',
-    'apps/desktop/electron/main/document-preview-sources.mjs',
-    'apps/desktop/electron/main/git-document-reader.mjs',
-    'apps/desktop/electron/main/historical-document-path.mjs',
-    'apps/desktop/electron/main/project-agent/bot-git-service.mjs',
-    'apps/desktop/electron/main/project-agent/work-panel-git-status.mjs',
-    'apps/desktop/electron/main/host-runtime/git-read.mjs',
-    'apps/desktop/electron/main/resource-edit-application-service.mjs',
-    'apps/desktop/electron/main/resource-edit-execution-journal.mjs',
-    'apps/desktop/electron/main/resource-edit-execution-record.mjs',
-    'apps/desktop/electron/main/resource-edit-permission-bridge.mjs',
-    'apps/desktop/electron/main/resource-edit-runtime.mjs',
-    'apps/desktop/electron/main/resource-edit-sources.mjs',
-    'apps/desktop/electron/main/resource-edit-submission-host.mjs',
-    'apps/desktop/electron/main/resource-edit-submission-service.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-storage.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/resource-edit-execution-storage.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/bot-access-policy.mjs',
-    'apps/desktop/electron/main/host-runtime/project-agent/input-queue-lock.mjs',
-    'apps/desktop/electron/main/host-runtime/sqlite',
-    'apps/desktop/electron/main/local-conditional-file-provider.mjs',
-    'apps/desktop/electron/main/resource-file-replace-projection.mjs',
-    'apps/desktop/electron/main/file-mutation-lock.mjs',
-    'apps/desktop/electron/main/versioned-file-diff.mjs',
-    'apps/desktop/electron/main/interactive-results',
-    'apps/desktop/electron/main/host-runtime/interactive-results.mjs',
-    'apps/desktop/electron/main/host-runtime/interactive-results',
-    // ADR 165 Wave 3B: final legacy TS workspace packages & Electron main Class C retirement.
     'packages/conversation-store',
     'packages/runtime-core',
-    'apps/desktop/electron/main/host-runtime',
-    'apps/desktop/electron/main/tools',
-    'apps/desktop/electron/main/prompt',
-    'apps/desktop/electron/main/desktop-preview-entry.mjs',
-    'apps/desktop/electron/main/data-store.mjs',
-    'apps/desktop/electron/main/task-overview-aggregator.mjs',
-    'apps/desktop/electron/main/task-overview-broadcast.mjs',
-    'apps/desktop/electron/main/task-notification-broker.mjs',
-    'apps/desktop/electron/main/task-notification-policy.mjs',
-    'apps/desktop/electron/main/task-notification-receipt-store.mjs',
-    'apps/desktop/electron/main/selection-side-chat-service.mjs',
-    'apps/desktop/electron/main/selection-background-context.mjs',
-    'apps/desktop/electron/main/compaction-registry.mjs',
-    'apps/desktop/electron/main/conversation-session-application-service.mjs',
-    'apps/desktop/electron/main/chat-start-workspace.mjs',
-    'apps/desktop/electron/main/llm-prompts.mjs',
-    'apps/desktop/electron/main/ipc/register-remote-access-ipc.mjs',
-    'apps/desktop/electron/main/ipc/register-goal-ipc.mjs',
-    'apps/desktop/electron/main/ipc/register-runtime-host-ipc.mjs',
-    'apps/desktop/electron/main/runtime-gateway/local-tool-host.mjs',
-    'apps/desktop/electron/main/runtime-gateway/remote-access-controller.mjs',
-    'apps/desktop/electron/main/project-agent/project-agent-notifier.mjs',
+    'packages/runtime-node',
+    'packages/ui',
+    'apps/desktop',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
-      fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
+      fail(`Retired legacy package/shell must stay deleted: ${retiredPath}`);
     }
   }
 
-  // ADR 165 Wave 2A + 2B + 3A + 3B: required Rust RPC modules owning all local business domains.
   for (const rustRpcModule of [
     'crates/peer-core-rpc/src/settings_rpc.rs',
     'crates/peer-core-rpc/src/workspace_rpc.rs',
@@ -456,99 +324,17 @@ function assertDesktopConvergedOnRustCore() {
     'crates/peer-core-rpc/src/diagnostics_rpc.rs',
     'crates/peer-core-rpc/src/selection_rpc.rs',
     'crates/peer-core-rpc/src/notifications_rpc.rs',
+    'crates/peer-core-rpc/src/local_client/mod.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustRpcModule))) {
-      fail(`Required Rust Peer Core Wave 2A/3A/3B RPC module is missing: ${rustRpcModule}`);
+      fail(`Required Rust Peer Core RPC module is missing: ${rustRpcModule}`);
     }
   }
 
-  // ADR 165 Wave 1B + Wave 2A + Wave 3B: Electron main production code must not use safeStorage, plaintext fallback,
-  // legacy password-vault / Chrome Cookie session-import, JS MCP stores, any of the 5 retired TS packages,
-  // or directly read/write/watch settings.json, pending-task.json, projects/registry.json, or input-prediction.jsonl.
-  const desktopMainProdFiles = collectFiles('apps/desktop/electron/main', ['.mjs', '.cjs', '.js', '.ts'])
-    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
-  const retiredWorkspacePackages = [
-    '@peer-agent/conversation-store',
-    '@peer-agent/runtime-core',
-    '@peer-agent/runtime-sdk',
-    '@peer-agent/system-context',
-    '@peer-agent/credential-helper',
-  ];
-  const forbiddenMainTokens = [
-    'safeStorage',
-    'plaintext.local',
-    'password-vault.json',
-    'mcp-credentials.json',
-    'mcp-registry.json',
-    ...retiredWorkspacePackages,
-    'chrome-keychain',
-    'settings.json',
-    'pending-task.json',
-    'projects/registry.json',
-    'input-prediction.jsonl',
-  ];
-  for (const filePath of desktopMainProdFiles) {
-    const content = readFileSync(filePath, 'utf8');
-    const rel = relative(filePath);
-    for (const token of forbiddenMainTokens) {
-      if (content.includes(token)) {
-        fail(`${rel} must not contain retired ADR 165 token (${token}).`);
-      }
-    }
-  }
-
-  const settingsIpc = readText('apps/desktop/electron/main/ipc/register-settings-ipc.mjs');
-  if (settingsIpc.includes('usage-request-log.mjs')) {
-    fail('register-settings-ipc.mjs must not directly import usage-request-log.mjs (ADR 165 Wave 2A).');
-  }
-
-  const desktopPkg = JSON.parse(readText('apps/desktop/package.json'));
-  const desktopDeps = {
-    ...(desktopPkg.dependencies || {}),
-    ...(desktopPkg.devDependencies || {}),
-    ...(desktopPkg.optionalDependencies || {}),
-  };
-  for (const retiredDep of retiredWorkspacePackages) {
-    if (retiredDep in desktopDeps) {
-      fail(`apps/desktop/package.json must not depend on retired ${retiredDep} (ADR 165 Wave 3B).`);
-    }
-  }
-
-  // ADR 165 Wave 3B: renderer must have zero imports from all 5 retired TS packages.
-  const rendererFiles = collectFiles('apps/desktop/renderer/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs'])
-    .filter((filePath) => !/\.test\.[^/]+$/.test(filePath));
-  const legacyRendererPkgRe = /@peer-agent\/(?:conversation-store|runtime-core|runtime-sdk|system-context|credential-helper)(?:['"/]|$)/;
-  for (const filePath of rendererFiles) {
-    const content = readFileSync(filePath, 'utf8');
-    if (legacyRendererPkgRe.test(content)) {
-      fail(`Renderer file ${relative(filePath)} must not import retired TS packages (ADR 165 Wave 3B).`);
-    }
-  }
-
-  // ADR 165 Wave 3B Final Gate #1: literal 0 SQLite in ALL Electron main production code (allowlist removed).
-  const forbiddenSqliteRe = /\b(?:DatabaseSync|better-sqlite3)\b|node:sqlite/;
-  for (const filePath of desktopMainProdFiles) {
-    const rel = relative(filePath);
-    const content = readFileSync(filePath, 'utf8');
-    if (forbiddenSqliteRe.test(content)) {
-      fail(`${rel} must not directly open SQLite (ADR 165 Wave 3B: literal 0 SQLite in Electron main).`);
-    }
-  }
-
-  // ADR 165 Wave 3B Final Gate #2: literal 0 fs.watch / fsWatch / watch( in ALL Electron main production code.
-  const forbiddenWatchRe = /\b(?:fs\.watch|fsWatch|watch)\s*\(/;
-  for (const filePath of desktopMainProdFiles) {
-    const rel = relative(filePath);
-    const content = readFileSync(filePath, 'utf8');
-    if (forbiddenWatchRe.test(content)) {
-      fail(`${rel} must not call fs.watch/watch() (ADR 165 Wave 3B: Rust notify owns all watching).`);
-    }
-  }
-
-  // ADR 165 Wave 3B Final Gate #4: permanent ban on retired IPC channels and abolished reverse callbacks.
-  const rustProdFiles = collectFiles('crates', ['.rs'])
-    .filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
-  const ipcCatalogFiles = collectFiles('apps/desktop/electron/ipc', ['.mjs', '.cjs', '.js', '.ts']);
+  const rustProdFiles = [
+    ...collectFiles('crates', ['.rs']),
+    ...collectFiles('apps/desktop-nsh/src', ['.rs']),
+  ].filter((filePath) => !/\/tests\//.test(filePath) && !/\.test\./.test(filePath));
   const retiredIpcPatterns = [
     { label: 'goalPlans:', re: /\bgoalPlans:/ },
     { label: 'remote-access: (non-daemon)', re: /(?<![a-zA-Z0-9-])remote-access:/ },
@@ -558,73 +344,18 @@ function assertDesktopConvergedOnRustCore() {
     { label: 'host.goal.', re: /host\.goal\./ },
     { label: 'host.interactive.validate', re: /host\.interactive\.validate/ },
   ];
-  for (const filePath of [...desktopMainProdFiles, ...ipcCatalogFiles, ...rendererFiles, ...rustProdFiles]) {
+  for (const filePath of rustProdFiles) {
     const content = readFileSync(filePath, 'utf8');
     const rel = relative(filePath);
     for (const { label, re } of retiredIpcPatterns) {
       if (re.test(content)) {
-        fail(`${rel} must not reference retired IPC / abolished reverse callback ${label} (ADR 165 Wave 3B).`);
+        fail(`${rel} must not reference retired IPC / abolished reverse callback ${label}.`);
       }
-    }
-  }
-
-  for (const forbiddenWave2bImport of [
-    'host-runtime/index.mjs',
-    'conversation-application-service.mjs',
-    'automation-runtime-owner.mjs',
-    'usage-stats.mjs',
-    'inline-canvas-file.mjs',
-    'obligation-log.mjs',
-  ]) {
-    for (const filePath of desktopMainProdFiles) {
-      const content = readFileSync(filePath, 'utf8');
-      if (content.includes(forbiddenWave2bImport)) {
-        fail(`${relative(filePath)} must not reference retired Wave 2B module ${forbiddenWave2bImport}.`);
-      }
-    }
-  }
-
-  // ADR 165 Wave 3B Final Gate #5: Electron main entry must remain a thin shell (< 800 LOC).
-  const main = readText('apps/desktop/electron/main/main.mjs');
-  const mainLineCount = main.split(/\r?\n/).length - (main.endsWith('\n') ? 1 : 0);
-  if (mainLineCount >= 800) {
-    fail(`apps/desktop/electron/main/main.mjs must stay < 800 LOC (ADR 165 Wave 3B), found ${mainLineCount} LOC.`);
-  }
-  for (const required of [
-    'createClassicCoreBridge',
-    'createPeerCoreClient',
-    'classicCoreBridge.send(',
-    'classicCoreBridge.compact(',
-  ]) {
-    if (!main.includes(required)) {
-      fail(`main.mjs must route classic execution through Rust Peer Core (${required}).`);
-    }
-  }
-  for (const forbidden of [
-    'llm-chat-service',
-    'chat-runtime/',
-    'agent-host/',
-    'tsGoalRunner',
-    'llm-config-store',
-    'llm-providers.json',
-    'withModelConfigLock',
-    'refreshExpiredOAuthProviders',
-  ]) {
-    if (main.includes(forbidden)) {
-      fail(`main.mjs must not retain retired TS engine dependency: ${forbidden}`);
-    }
-  }
-
-  const peerCoreClient = readText('apps/desktop/electron/main/peer-core-client.mjs');
-  for (const required of ['isPeerCoreDaemonEnabled', 'fallbackToStdio']) {
-    if (!peerCoreClient.includes(required)) {
-      fail(`peer-core-client.mjs must preserve daemon/stdio switch (${required}).`);
     }
   }
 }
 
 function assertPromptBaselineIsRecorded() {
-  // ADR 165 Wave 3B: Prompt snapshot & Context Epoch ledger lives in Rust `crates/peer-core-rpc/src/diagnostics_rpc.rs`.
   const diagnosticsRpcPath = 'crates/peer-core-rpc/src/diagnostics_rpc.rs';
   if (!existsSync(path.join(repoRoot, diagnosticsRpcPath))) {
     fail(`Rust diagnostics prompt snapshot RPC module is missing: ${diagnosticsRpcPath}`);
@@ -657,34 +388,14 @@ function assertPromptBaselineIsRecorded() {
   if (!classicRpc.includes('record_prompt_snapshot')) {
     fail('classic.rs handle_compact must record a manual_compact prompt baseline.');
   }
-
-  const dataIpcRegistrar = readText('apps/desktop/electron/main/ipc/register-data-ipc.mjs');
-  if (
-    !dataIpcRegistrar.includes('prompt-context-epochs:list')
-    || !dataIpcRegistrar.includes('prompt-context-epochs:events')
-    || !dataIpcRegistrar.includes('prompt-context-epochs:chain')
-  ) {
-    fail('Durable Context Epoch ledger must be queryable through typed IPC handlers.');
-  }
-
-  const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
-  for (const snippet of ['PromptContextEpochEventRecord', 'promptContextEpochEvents', 'promptContextEpochChain']) {
-    if (!preloadContract.includes(snippet)) {
-      fail(`Renderer preload contract must expose Context Epoch ledger query API (${snippet}).`);
-    }
-  }
 }
 
 function assertContextAccountingPolicyIsCentralized() {
   const protocol = readText('packages/protocol/src/context-accounting.ts');
   const classicHost = readText('crates/peer-cli/src/terminal/classic.rs');
   const nativeCognition = readText('crates/peer-runtime/src/cognition.rs');
-  const rendererRouter = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
-  const desktopMain = readText('apps/desktop/electron/main/main.mjs');
   const nativeCapacity = readText('crates/peer-runtime/src/context_accounting.rs');
   const classicView = readText('crates/peer-tui/src/classic_view.rs');
-  const preload = readText('apps/desktop/electron/preload/preload.cjs');
-  const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
 
   if (!protocol.includes('export interface ContextAccountingSnapshot')) {
     fail('Protocol must define ContextAccountingSnapshot as the cross-host context-capacity state.');
@@ -693,41 +404,13 @@ function assertContextAccountingPolicyIsCentralized() {
     fail('Protocol must own the canonical providerId::modelId context identity.');
   }
   for (const legacy of ['requestProjection', 'nextRequestInputTokens', 'compactionPressureTokens']) {
-    const rustName = legacy.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+    const rustName = legacy.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase());
     if (classicHost.includes(legacy) || classicHost.includes(rustName)) {
       fail(`TUI controller must not retain legacy context state (${legacy}).`);
     }
   }
   if (!classicHost.includes('store.read_context_snapshot(') || /fn (?:estimate_context|estimate_pressure)/.test(classicHost)) {
     fail('TUI controller must consume ContextAccountingSnapshot instead of a host-local pressure estimator.');
-  }
-  for (const legacyPath of [
-    'apps/desktop/renderer/src/chat/state/contextOccupancy.ts',
-    'apps/desktop/renderer/src/chat/state/tokenEstimate.ts',
-  ]) {
-    if (existsSync(path.join(repoRoot, legacyPath))) {
-      fail(`Renderer-local context estimator must remain deleted: ${legacyPath}.`);
-    }
-  }
-  if (!rendererRouter.includes("event.type === 'context.accounting'")) {
-    fail('Renderer stream router must consume Runtime context.accounting events.');
-  }
-  if (/chat:context:projection|onChatContextProjection/.test(preload)) {
-    fail('Legacy chat:context:projection IPC must not return.');
-  }
-  for (const legacy of ['nextRequestInputTokens', 'compactionPressureTokens']) {
-    if (preloadContract.includes(legacy)) {
-      fail(`Compaction IPC must not publish a parallel context-capacity field (${legacy}).`);
-    }
-  }
-  const doneHandler = rendererRouter.match(
-    /const offDone = clientApi\.onChatStreamDone\(([\s\S]*?)const offUsage =/,
-  )?.[1] ?? '';
-  const normalCompletion = doneHandler.slice(
-    doneHandler.indexOf("if (last?.role === 'assistant')"),
-  );
-  if (!normalCompletion || /persistMessages\(/.test(normalCompletion)) {
-    fail('Renderer normal done handling must not replace messages after main persists context accounting.');
   }
   const classicConversationsRpc = readText('crates/peer-core-rpc/src/classic_conversations.rs');
   for (const required of [
@@ -738,15 +421,12 @@ function assertContextAccountingPolicyIsCentralized() {
       fail(`Rust Core classic.chat.context_restored is missing durable provider evidence seam: ${required}.`);
     }
   }
-  if (!desktopMain.includes('classicCoreBridge.chatContextRestored')) {
-    fail('Desktop main.mjs must route chat:context:restored directly through classicCoreBridge.chatContextRestored.');
-  }
   for (const forbidden of [
     'latestObservedUsageFromMessages',
     'getLatestObservedUsage',
   ]) {
-    const rustName = forbidden.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
-    if (desktopMain.includes(forbidden) || [nativeCognition, nativeCapacity, classicHost].some(source => source.includes(rustName))) {
+    const rustName = forbidden.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase());
+    if ([nativeCognition, nativeCapacity, classicHost].some((source) => source.includes(rustName))) {
       fail(`Context restore must never read billing/message usage: ${forbidden}.`);
     }
   }
@@ -766,203 +446,19 @@ function assertContextAccountingPolicyIsCentralized() {
   }
 }
 
-function assertOverlayMotionAdmission() {
-  // 设计语言：14-product-design-language.md §11.3「弹出层动效准入」。
-  // 所有模态浮层必须经由统一基座 Overlay 挂载，从而默认获得 backdrop 淡入 +
-  // 面板入场动效，避免每处手写 backdrop 而漏掉过渡（治理 "为什么每次都要提醒"）。
-  const overlayComponent = 'apps/desktop/renderer/src/app/components/Overlay.tsx';
-  const overlayStyles = 'apps/desktop/renderer/src/styles/overlay.css';
-  if (!existsSync(path.join(repoRoot, overlayComponent))) {
-    fail(`Overlay modal base is missing: ${overlayComponent}`);
-    return;
-  }
-  if (!existsSync(path.join(repoRoot, overlayStyles))) {
-    fail(`Overlay base styles are missing: ${overlayStyles}`);
-  } else {
-    const css = readText(overlayStyles);
-    // 锚点校验真实动画基元（motion.css 语义基元），而非旧的散写 keyframe 名。
-    // 历史教训：曾锚定 za-panel-in，实际动画早已迁到 motion-enter-rise，
-    // 断言靠注释里的残留字符串蒙混通过 —— 锚点必须指向真实生效的基元。
-    for (const token of ['.pa-overlay-backdrop', '.pa-overlay-panel', 'motion-enter-rise']) {
-      if (!css.includes(token)) {
-        fail(`${overlayStyles} must define ${token} so overlays inherit unified motion.`);
-      }
-    }
-  }
-
-  // overlay.css 必须经由 styles.css 注册，否则基座动效不会生效。
-  const stylesEntry = readText('apps/desktop/renderer/src/styles.css');
-  if (!stylesEntry.includes('styles/overlay.css')) {
-    fail('apps/desktop/renderer/src/styles.css must @import "./styles/overlay.css" to register the overlay base.');
-  }
-
-  // 文档准入锚点校验。设计语言文档（14-product-design-language.md）已按 .gitignore
-  // docs/architecture/* 规则设为 local-only，并迁移到 peer-knowledge 知识库统一维护，
-  // 因此在全新 clone / CI 环境中代码仓内可能不存在该文件。此处用 existsSync 保护：
-  // 存在时校验锚点内容；缺失时跳过（降级），避免整个治理脚本因 ENOENT 崩溃。
-  const designDocPath = 'docs/architecture/14-product-design-language.md';
-  if (existsSync(path.join(repoRoot, designDocPath))) {
-    const designDoc = readText(designDocPath);
-    if (!designDoc.includes('弹出层动效准入')) {
-      fail(`${designDocPath} §11.3 must document the 弹出层动效准入 rule.`);
-    }
-  }
-
-  // 防漏核心：renderer 中任何声明 aria-modal="true" 的模态，都必须经由 Overlay 基座。
-  const overlayAbsolute = path.join(repoRoot, overlayComponent);
-  const componentFiles = collectFiles('apps/desktop/renderer/src', ['.tsx']);
-  for (const filePath of componentFiles) {
-    if (filePath === overlayAbsolute) continue;
-    const content = readFileSync(filePath, 'utf8');
-    const declaresModal = content.includes('aria-modal="true"') || content.includes("aria-modal='true'");
-    if (!declaresModal) continue;
-    const usesOverlay = /from ['"]\.+\/(?:.*\/)?Overlay['"]/.test(content) || content.includes('<Overlay');
-    if (!usesOverlay) {
-      fail(`${relative(filePath)} declares a modal (aria-modal) but does not mount via the Overlay base. Route it through components/Overlay.tsx so it inherits §11.3 弹出层动效准入.`);
-    }
-  }
-}
-
-function assertMotionPrimitivesAreCentralized() {
-  // 全局动效体系（design：全局动效体系治理）。动画的「单一真相」是 motion.css 的
-  // 语义基元层（motion-* keyframes + utility class）。组件 CSS 一律引用基元，
-  // 禁止各处散写 @keyframes —— 否则又回到 48 个重复 keyframe 散落 6 个文件的旧态。
-  //
-  // 允许定义 @keyframes 的文件（白名单）：
-  //   - styles/motion.css：语义基元层，唯一的通用动画定义源。
-  //   - styles/tokens.css：3 个受控例外（loading-skeleton / message-shimmer /
-  //     content-shimmer），表达基元无法覆盖的机制（双背景层 / 一次性 opacity 淡出）。
-  //   - styles/llm-settings.css：2 个受控例外（card-sheen / badge-sheen），
-  //     品牌默认卡/徽章艺术高光，机制不可通用化。
-  // 新增受控例外必须同时更新本白名单，确保「例外」是被治理登记的、而非随手散写。
-  const motionCss = 'apps/desktop/renderer/src/styles/motion.css';
-  if (!existsSync(path.join(repoRoot, motionCss))) {
-    fail(`Motion primitive layer is missing: ${motionCss}`);
-    return;
-  }
-
-  // motion.css 必须经由 styles.css 注册，否则基元不会生效。
-  const stylesEntry = readText('apps/desktop/renderer/src/styles.css');
-  if (!stylesEntry.includes('styles/motion.css')) {
-    fail('apps/desktop/renderer/src/styles.css must @import "./styles/motion.css" to register the motion primitive layer.');
-  }
-
-  // motion.css 必须真正定义语义基元（防止空壳文件蒙混）。
-  const motionContent = readText(motionCss);
-  for (const primitive of ['@keyframes motion-enter-rise', '@keyframes motion-exit-sink']) {
-    if (!motionContent.includes(primitive)) {
-      fail(`${motionCss} must define ${primitive} as part of the semantic motion primitive layer.`);
-    }
-  }
-
-  // 白名单：允许出现 @keyframes 的文件（相对 repoRoot）。
-  const keyframeAllowlist = new Set([
-    'apps/desktop/renderer/src/styles/motion.css',
-    'apps/desktop/renderer/src/styles/tokens.css',
-    'apps/desktop/renderer/src/styles/llm-settings.css',
-    'apps/desktop/renderer/src/chat/styles/chat-surface.css',
-  ]);
-
-  const cssFiles = collectFiles('apps/desktop/renderer/src', ['.css']);
-  for (const filePath of cssFiles) {
-    const rel = relative(filePath);
-    if (keyframeAllowlist.has(rel)) continue;
-    const content = readFileSync(filePath, 'utf8');
-    if (/@keyframes\s/.test(content)) {
-      fail(
-        `${rel} defines a local @keyframes. Animations must reuse motion.css semantic primitives (motion-*). ` +
-          `If a genuinely new mechanism is needed, add the keyframe to styles/motion.css, or register a controlled ` +
-          `exception in the keyframeAllowlist of assertMotionPrimitivesAreCentralized.`,
-      );
-    }
-  }
-}
-
-function assertDesktopMainCompositionRootIsGoverned() {
-  const mainPath = 'apps/desktop/electron/main/main.mjs';
-  const rootPath = 'apps/desktop/electron/main/desktop-composition-root.mjs';
-  const ipcCatalogPath = 'apps/desktop/electron/ipc/channels.mjs';
-  const preloadSourcePath = 'apps/desktop/electron/preload/preload.source.cjs';
-
-  for (const requiredPath of [rootPath, ipcCatalogPath, preloadSourcePath]) {
-    if (!existsSync(path.join(repoRoot, requiredPath))) {
-      fail(`Desktop governance module is missing: ${requiredPath}`);
-    }
-  }
-  if (!existsSync(path.join(repoRoot, mainPath))) return;
-
-  const main = readText(mainPath);
-  for (const required of [
-    'createDesktopCompositionRoot({',
-    'bindDesktopAppLifecycle({',
-    "name: 'peer-core-bridge'",
-    "name: 'desktop-ipc'",
-    "name: 'first-main-window'",
-    "nativeTheme.removeListener('updated'",
-    'cancelMcpOAuth',
-  ]) {
-    if (!main.includes(required)) {
-      fail(`${mainPath} must keep governed Desktop Composition Root ownership: ${required}`);
-    }
-  }
-
-  const ownsReadyLifecycle = /app\.whenReady\s*\(/.test(main);
-  const ownsExitLifecycle = /app\.(?:on|once)\s*\(\s*['"](?:activate|window-all-closed|before-quit|will-quit)['"]/.test(main);
-  if (ownsReadyLifecycle || ownsExitLifecycle) {
-    fail(`${mainPath} must delegate Electron lifecycle listeners to bindDesktopAppLifecycle.`);
-  }
-  if (/ipcMain\.(?:handle|on)\s*\(/.test(main)) {
-    fail(`${mainPath} must not register IPC directly; use catalog-backed domain registrars.`);
-  }
-  if (main.includes('desktopIpcRegistrationHost')) {
-    fail(`${mainPath} must not restore the legacy eager Desktop IPC host.`);
-  }
-
-  const peerCoreIndex = main.indexOf("name: 'peer-core-bridge'");
-  const desktopIpcIndex = main.indexOf("name: 'desktop-ipc'");
-  const firstWindowIndex = main.indexOf("name: 'first-main-window'");
-  if (!(peerCoreIndex < desktopIpcIndex && desktopIpcIndex < firstWindowIndex)) {
-    fail(`${mainPath} startup order must remain peer-core-bridge -> desktop-ipc -> first-main-window.`);
-  }
-
-  const tuiFiles = [...collectFiles('crates/peer-tui/src', ['.rs']), ...collectFiles('crates/peer-cli/src', ['.rs'])];
-  for (const filePath of tuiFiles) {
-    const content = readFileSync(filePath, 'utf8');
-    if (/apps\/desktop|desktop\/electron\/main|@peer-agent\/desktop/.test(content)) {
-      fail(`${relative(filePath)} must not import or reference Desktop production source.`);
-    }
-  }
-
-  if (existsSync(path.join(repoRoot, 'packages/runtime-node'))) {
-    fail('packages/runtime-node is retired per ADR 133 and must not be recreated.');
-  }
-  const hostRuntimeFiles = collectFiles('apps/desktop/electron/main/host-runtime', ['.ts', '.js', '.mjs']);
-  for (const filePath of hostRuntimeFiles) {
-    const content = readFileSync(filePath, 'utf8');
-    if (/from\s+['"]electron['"]|require\(\s*['"]electron['"]\s*\)/.test(content)) {
-      fail(`${relative(filePath)} must stay host-neutral and must not import Electron.`);
-    }
-  }
-}
-
-if (scope === 'desktop-main') {
-  assertDesktopMainCompositionRootIsGoverned();
+if (scope === 'desktop-main' || scope === 'nsh-desktop') {
+  assertElectronPermanentlyRetiredAndNshHardened();
 } else if (scope === 'all') {
   assertAgentRules();
   assertArchitectureDocsStayLocal();
-  assertDesktopMainCompositionRootIsGoverned();
-  assertOverlayMotionAdmission();
-assertMotionPrimitivesAreCentralized();
-assertRendererHasNoHighPrivilegeImports();
-assertNoStreamReplaceChannel();
-assertConversationStreamRouterIsAppSingleton();
-assertSystemContextProtocolContracts();
-assertProviderAdaptersOwnProviderStreaming();
-assertToolSchemasMaterializeFromRuntimeProjection();
-assertToolPromptsAreAssetBacked();
-assertDesktopConvergedOnRustCore();
-assertPromptBaselineIsRecorded();
-assertContextAccountingPolicyIsCentralized();
+  assertElectronPermanentlyRetiredAndNshHardened();
+  assertNoStreamReplaceChannel();
+  assertSystemContextProtocolContracts();
+  assertProviderAdaptersOwnProviderStreaming();
+  assertToolSchemasMaterializeFromRuntimeProjection();
+  assertDesktopConvergedOnRustCore();
+  assertPromptBaselineIsRecorded();
+  assertContextAccountingPolicyIsCentralized();
 } else {
   fail(`Unknown architecture governance scope: ${scope}`);
 }

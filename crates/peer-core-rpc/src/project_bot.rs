@@ -88,14 +88,34 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn retry_transient_windows_image_io<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if cfg!(windows)
+                    && attempt < 20
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn is_valid_image_source(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = retry_transient_windows_image_io(|| fs::metadata(path)) else {
         return false;
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > AVATAR_MAX_BYTES {
         return false;
     }
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = retry_transient_windows_image_io(|| fs::read(path)) else {
         return false;
     };
     (bytes.len() >= 8 && bytes[..4] == [0x89, 0x50, 0x4e, 0x47])

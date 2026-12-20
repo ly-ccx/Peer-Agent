@@ -10,7 +10,7 @@ test('release.yml publishes an Android APK beside the desktop artifacts', () => 
   const yml = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
   const android = yml.split('\n  build-android:')[1].split('\n  build-cli:')[0];
   assert.match(android, /needs: meta\n/);
-  assert.doesNotMatch(android, /needs: \[meta, build\]/);
+  assert.doesNotMatch(android, /needs: \[meta, build(?:-desktop)?\]/);
   assert.match(android, /actions\/checkout@v7/);
   assert.match(android, /node-version: 22/);
   assert.match(android, /stamp-version\.mjs/);
@@ -38,7 +38,7 @@ test('release.yml publishes an Android APK beside the desktop artifacts', () => 
   assert.match(android, /apksigner" verify --verbose/);
   assert.match(android, /name: dist-android/);
   assert.match(android, /Peer-Mobile-\$\{PEER_VERSION\}-android\.apk/);
-  assert.match(yml, /release:\n    needs: \[meta, build, build-cli, build-android\]/);
+  assert.match(yml, /release:\n    needs: \[meta, build-desktop, build-cli, build-android\]/);
   assert.match(yml, /test -f "release-assets\/Peer-Mobile-\$\{\{ needs\.meta\.outputs\.version \}\}-android\.apk"/);
 });
 

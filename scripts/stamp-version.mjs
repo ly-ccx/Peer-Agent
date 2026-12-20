@@ -1,17 +1,16 @@
 /**
  * stamp-version.mjs — 将指定版本号写入所有“版本事实源”文件。
  *
- * 用途：CI 中由 git tag 驱动版本（如 v0.0.1-beta.1）。tag 才是发布时的
- * 权威版本，但仓库内 VERSION / package.json / Cargo.toml / Cargo.lock 仍是
- * 基线版本（如 0.0.1）。本脚本把 tag 版本回写到这些文件，使得：
- *   1. electron-builder 打出的产物版本 == tag 版本；
+ * 用途：CI 中由 git tag 驱动版本（如 v0.2.0-rc.1）。tag 才是发布时的
+ * 权威版本，本脚本把 tag 版本回写到所有版本事实源文件，使得：
+ *   1. 纯 Rust NSH 桌面与原生 CLI 产物版本 == tag 版本；
  *   2. scripts/check-version.mjs 仍然“全量一致”从而通过校验。
  *
  * 这是 check-version.mjs 的“写”对偶，覆盖完全相同的文件集合，避免双事实源漂移。
  *
  * 用法：
- *   node scripts/stamp-version.mjs 0.0.1-beta.1
- *   node scripts/stamp-version.mjs v0.0.1        # 允许带前导 v
+ *   node scripts/stamp-version.mjs 0.2.0-rc.1
+ *   node scripts/stamp-version.mjs v0.2.0        # 允许带前导 v
  *
  * 注意：本脚本只改工作区文件，不做 git 操作。提交/打 tag 由调用方负责。
  */
@@ -44,7 +43,6 @@ if (!SEMVER.test(version)) {
 
 const packageJsonFiles = [
   'package.json',
-  'apps/desktop/package.json',
   'apps/gateway/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
@@ -52,10 +50,9 @@ const packageJsonFiles = [
   'packages/protocol/package.json',
   'packages/runtime-manifest/package.json',
   'packages/interactive-content/package.json',
-  'packages/ui/package.json',
 ];
 
-const cargoPackages = [
+const workspaceCargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
   ['peer-browser', 'crates/peer-browser/Cargo.toml'],
   ['peer-computer-use', 'crates/peer-computer-use/Cargo.toml'],
@@ -71,6 +68,12 @@ const cargoPackages = [
   ['peer-relay', 'crates/peer-relay/Cargo.toml'],
   ['peer-cli', 'crates/peer-cli/Cargo.toml'],
 ];
+
+const nshCargoPackages = [
+  ['peer-desktop-nsh', 'apps/desktop-nsh/Cargo.toml'],
+];
+
+const allCargoPackages = [...workspaceCargoPackages, ...nshCargoPackages];
 
 const changed = [];
 
@@ -129,7 +132,7 @@ for (const file of packageJsonFiles) {
 }
 
 // 4) Rust package manifests —— 只改各 [package] 段的首个 version 行
-for (const [, file] of cargoPackages) {
+for (const [, file] of allCargoPackages) {
   const abs = join(root, file);
   const toml = readFileSync(abs, 'utf8');
   const next = toml.replace(/^version = "[^"]*"$/m, `version = "${version}"`);
@@ -139,13 +142,12 @@ for (const [, file] of cargoPackages) {
   }
 }
 
-// 5) Cargo.lock —— 定位受治理的 Rust 包条目并替换其紧邻 version 行
-{
-  const file = 'Cargo.lock';
-  const abs = join(root, file);
+// 5) Cargo.lock & apps/desktop-nsh/Cargo.lock —— 定位受治理的 Rust 包条目并替换其紧邻 version 行
+for (const lockFile of ['Cargo.lock', 'apps/desktop-nsh/Cargo.lock']) {
+  const abs = join(root, lockFile);
   const lock = readFileSync(abs, 'utf8');
   let next = lock;
-  for (const [packageName] of cargoPackages) {
+  for (const [packageName] of allCargoPackages) {
     next = next.replace(
       new RegExp(`(name = "${packageName}"\\nversion = ")[^"]*(")`),
       (_, prefix, suffix) => `${prefix}${version}${suffix}`,
@@ -153,7 +155,7 @@ for (const [, file] of cargoPackages) {
   }
   if (next !== lock) {
     writeFileSync(abs, next);
-    changed.push(file);
+    changed.push(lockFile);
   }
 }
 

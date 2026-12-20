@@ -800,7 +800,8 @@ impl NativeProjectHost {
         if !self.data_home.join(MATTER_DATABASE).exists() {
             return Ok(());
         }
-        let unavailable = |_| ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let unavailable =
+            |error: V10Error| ProjectError::new("MATTER_STORE_UNAVAILABLE", format!("{error:?}"));
         let mut k = MatterKernelV10::open_live(&self.data_home).map_err(unavailable)?;
         for attempt in 0..2 {
             let Some(state) = k.workspace_writer_state(workspace).map_err(unavailable)? else {
@@ -822,7 +823,7 @@ impl NativeProjectHost {
                 Ok(_) => return Ok(()),
                 Err(V10Error::Fenced) if attempt == 0 => continue,
                 Err(V10Error::Fenced) => return Err(ProjectError::code("LEASE_REQUIRED")),
-                Err(_) => return Err(ProjectError::code("MATTER_STORE_UNAVAILABLE")),
+                Err(error) => return Err(unavailable(error)),
             }
         }
         Ok(())

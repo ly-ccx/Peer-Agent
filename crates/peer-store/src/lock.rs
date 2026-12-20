@@ -15,7 +15,7 @@ const OWNER_FILE: &str = "owner.json";
 const OWNER_LIMIT: usize = 1024;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const WINDOWS_LOCK_RETRIES: usize = 20;
-const WINDOWS_MKDIR_RETRIES: usize = 8;
+const WINDOWS_MKDIR_RETRIES: usize = 20;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 #[derive(Deserialize, Serialize)]
@@ -157,8 +157,9 @@ fn lock_matches(lock: &Path, id: &DirectoryIdentity, nonce: Option<&str>) -> boo
 }
 
 pub(crate) fn windows_lock_conflict(error: &io::Error) -> bool {
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION,
+    // ERROR_DELETE_PENDING.
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303))
 }
 
 fn remove_lock_directory(path: &Path, id: &DirectoryIdentity) -> Result<(), StoreError> {
@@ -538,18 +539,24 @@ impl DirectoryLock {
         let checked = self.check_owned();
         self.owned = false;
         checked?;
-        if let LockIdentity::Recoverable {
-            directory,
-            nonce,
-            atomic_release,
-        } = &self.identity
-        {
-            if *atomic_release {
-                return v2::retire(&self.path, directory, nonce);
+        match &self.identity {
+            LockIdentity::Recoverable {
+                directory,
+                nonce,
+                atomic_release,
+            } => {
+                if *atomic_release {
+                    return v2::retire(&self.path, directory, nonce);
+                }
+                remove_owned_lock(&self.path, directory, Some(nonce))
             }
-            return remove_owned_lock(&self.path, directory, Some(nonce));
+            #[cfg(windows)]
+            LockIdentity::Bare(id) => remove_lock_directory(&self.path, id),
+            #[cfg(not(windows))]
+            LockIdentity::Bare(_) => {
+                fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)
+            }
         }
-        fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)
     }
 
     /// Permanently reserve a retired writer pathname. The unknown marker
