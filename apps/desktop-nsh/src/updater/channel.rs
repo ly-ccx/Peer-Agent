@@ -39,8 +39,8 @@ impl UpdateChannelPreference {
 
     pub const fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::Auto, true) => "自动毕业",
-            (Self::Auto, false) => "Auto (ADR 61)",
+            (Self::Auto, true) => "自动（推荐）",
+            (Self::Auto, false) => "Auto (Recommended)",
             (Self::Beta, true) => "Beta 预览",
             (Self::Beta, false) => "Beta",
             (Self::Stable, true) => "正式版",
@@ -187,6 +187,16 @@ impl SemVer {
     pub fn is_prerelease(&self) -> bool {
         !self.prerelease.is_empty()
     }
+
+    /// Returns `true` when the first prerelease identifier belongs to Peer's
+    /// recognized preview lanes (`alpha`, `beta`, or `rc`, case-insensitive).
+    pub fn is_preview_lane(&self) -> bool {
+        matches!(
+            self.prerelease.first(),
+            Some(PrereleaseId::AlphaNumeric(lane))
+                if matches!(lane.to_ascii_lowercase().as_str(), "alpha" | "beta" | "rc")
+        )
+    }
 }
 
 impl Ord for SemVer {
@@ -322,6 +332,12 @@ mod tests {
         assert!(!is_newer_version("0.2.0-rc.1", "0.2.0").unwrap());
         assert!(!is_newer_version("0.2.0", "0.2.0").unwrap());
         assert!(is_newer_version("0.2.0", "0.2.0-rc.1").unwrap());
+        assert!(SemVer::parse("v0.2.0-alpha.1").unwrap().is_preview_lane());
+        assert!(SemVer::parse("v0.2.0-beta.2").unwrap().is_preview_lane());
+        assert!(SemVer::parse("v0.2.0-rc.1").unwrap().is_preview_lane());
+        assert!(SemVer::parse("v0.2.0-RC.3").unwrap().is_preview_lane());
+        assert!(!SemVer::parse("v0.2.0").unwrap().is_preview_lane());
+        assert!(!SemVer::parse("v0.2.0-nightly.1").unwrap().is_preview_lane());
     }
 
     #[test]

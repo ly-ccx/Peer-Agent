@@ -126,28 +126,28 @@ pub fn updates_settings_view(
         }
     } else if updater.used_delta {
         if zh {
-            "zstd 差分补丁"
+            "增量差分补丁"
         } else {
-            "zstd binary delta"
+            "Incremental delta"
         }
     } else if updater.delta_available {
         if zh {
-            "支持 zstd 差分"
+            "支持增量差分"
         } else {
-            "zstd delta ready"
+            "Incremental delta ready"
         }
     } else {
         if zh {
-            "手动触发下载 (auto_download=false)"
+            "手动确认下载"
         } else {
-            "Manual download (auto_download=false)"
+            "Manual download"
         }
     };
 
     let graduation_badge = updater.graduated_to_stable.then_some(if zh {
-        "ADR 61 已单向毕业至正式版"
+        "已自动切换至正式版通道"
     } else {
-        "ADR 61 graduated to Stable"
+        "Automatically graduated to Stable"
     });
 
     let progress_ratio = (pct / 100.0).clamp(0.0, 1.0);
@@ -225,9 +225,9 @@ pub fn updates_settings_view(
         },
         Some(
             if zh {
-                "nsh-updater 纯 Rust Ed25519 强制验签 + zstd 差分优先 + 失败自动回退整包；静默检更绝不私自下载，重启前优雅关闭 peer-native 完成 WAL checkpoint。"
+                "采用 Ed25519 数字签名校验与增量差分更新，差分不可用时自动回退完整安装包；静默检查绝不私自下载，重启安装前会先安全保存本地数据。"
             } else {
-                "nsh-updater pure-Rust Ed25519 verification, zstd delta-first with automatic full fallback, manual download consent, and graceful peer-native shutdown before restart."
+                "Updates are verified with Ed25519 signatures and prefer incremental deltas with automatic full-package fallback. Background checks never auto-download, and local state is saved cleanly before restart."
             }
             .to_owned(),
         ),
@@ -412,9 +412,9 @@ pub fn updates_settings_view(
                         )
                         .child(
                             text(if zh {
-                                "ADR 61 更新通道切换、nsh-updater Ed25519 验签更新与 macOS 权限引导。"
+                                "管理版本更新通道、数字签名校验更新与系统权限引导。"
                             } else {
-                                "ADR 61 update channel switching, nsh-updater Ed25519 updates, and macOS permissions guide."
+                                "Manage update channels, signed updates, and system permissions."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
@@ -438,7 +438,7 @@ pub fn updates_settings_view(
                     theme,
                     if zh { "桌面端版本" } else { "Desktop version" },
                     format!("v{}", updates.current_version),
-                    Some("Pure Rust NSH 0.10.1".to_owned()),
+                    Some(if zh { "桌面端应用" } else { "Desktop app" }.to_owned()),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -457,14 +457,14 @@ pub fn updates_settings_view(
                     Some(
                         if updater.graduated_to_stable {
                             if zh {
-                                "ADR 61 · 已毕业至 Stable"
+                                "正式版通道（已自动切换）"
                             } else {
-                                "ADR 61 · Graduated"
+                                "Stable (Graduated)"
                             }
                         } else if zh {
-                            "ADR 61 通道策略"
+                            "自动通道策略"
                         } else {
-                            "ADR 61 policy"
+                            "Auto channel policy"
                         }
                         .to_owned(),
                     ),

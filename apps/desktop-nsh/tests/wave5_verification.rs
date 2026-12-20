@@ -1441,6 +1441,218 @@ async fn updater_loopback_adr61_full_graduation_matrix() {
     assert!(is_newer_version("0.2.0", "0.2.0-rc.1").unwrap());
 }
 
+#[tokio::test]
+async fn updater_loopback_github_atom_beta_discovery_tag_binding_and_auto_graduation() {
+    assert_eq!(
+        peer_desktop_nsh::updater::DEFAULT_STABLE_MANIFEST_URL,
+        "https://github.com/ly-ccx/Peer-Agent/releases/latest/download/latest.json"
+    );
+    assert_eq!(
+        peer_desktop_nsh::updater::DEFAULT_BETA_MANIFEST_URL,
+        "https://github.com/ly-ccx/Peer-Agent/releases.atom"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let platform = nsh_updater::platform();
+    let dummy_tar = b"ATOM_BETA_PAYLOAD".to_vec();
+    let dummy_sha = nsh_updater::sha256(&dummy_tar);
+
+    let atom_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from Peer-Agent</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.2.0</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.2.0"/>
+    <title>v0.2.0</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.2.0-rc.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.2.0-rc.1"/>
+    <title>v0.2.0-rc.1</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.2.0-rc.2</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.2.0-rc.2"/>
+    <title>v0.2.0-rc.2</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/bad-traversal</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v9.9.9-rc.1/../evil"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/bad-query</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v9.9.9-rc.2?injected=1"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/non-preview</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v9.9.9-nightly.1"/>
+  </entry>
+</feed>"#
+        .as_bytes()
+        .to_vec();
+
+    let stable_only_atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.2.0"/>
+  </entry>
+</feed>"#
+        .as_bytes()
+        .to_vec();
+
+    let (beta_rc2_m, beta_rc2_s) = signed_manifest_routes(
+        "atom-beta-rc2",
+        "0.2.0-rc.2",
+        &platform,
+        "/assets/pkg.tar",
+        &dummy_sha,
+        dummy_tar.len() as u64,
+        None,
+        TEST_ED25519_SECRET_B64,
+    );
+    let (forged_rc9_m, forged_rc9_s) = signed_manifest_routes(
+        "atom-forged-rc9",
+        "0.2.0-rc.9",
+        &platform,
+        "/assets/pkg.tar",
+        &dummy_sha,
+        dummy_tar.len() as u64,
+        None,
+        TEST_ED25519_SECRET_B64,
+    );
+    let (stable_020_m, stable_020_s) = signed_manifest_routes(
+        "stable-0.2.0",
+        "0.2.0",
+        &platform,
+        "/assets/pkg.tar",
+        &dummy_sha,
+        dummy_tar.len() as u64,
+        None,
+        TEST_ED25519_SECRET_B64,
+    );
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/releases.atom".to_owned(),
+        RouteBody::Bytes(atom_xml.clone()),
+    );
+    routes.insert(
+        "/releases/download/v0.2.0-rc.2/beta.json".to_owned(),
+        RouteBody::Bytes(beta_rc2_m),
+    );
+    routes.insert(
+        "/releases/download/v0.2.0-rc.2/beta.json.sig".to_owned(),
+        RouteBody::Bytes(beta_rc2_s),
+    );
+    routes.insert(
+        "/forged/releases.atom".to_owned(),
+        RouteBody::Bytes(atom_xml),
+    );
+    routes.insert(
+        "/forged/releases/download/v0.2.0-rc.2/beta.json".to_owned(),
+        RouteBody::Bytes(forged_rc9_m),
+    );
+    routes.insert(
+        "/forged/releases/download/v0.2.0-rc.2/beta.json.sig".to_owned(),
+        RouteBody::Bytes(forged_rc9_s),
+    );
+    routes.insert(
+        "/stable-only/releases.atom".to_owned(),
+        RouteBody::Bytes(stable_only_atom),
+    );
+    routes.insert(
+        "/releases/latest/download/latest.json".to_owned(),
+        RouteBody::Bytes(stable_020_m),
+    );
+    routes.insert(
+        "/releases/latest/download/latest.json.sig".to_owned(),
+        RouteBody::Bytes(stable_020_s),
+    );
+    routes.insert("/assets/pkg.tar".to_owned(), RouteBody::Bytes(dummy_tar));
+    let srv = LoopbackServer::start(routes).await;
+
+    // Scenario A: Beta channel discovers v0.2.0-rc.2 from /releases.atom, fetches
+    // /releases/download/v0.2.0-rc.2/beta.json + beta.json.sig (never latest.json.sig),
+    // verifies Ed25519, and returns Available("0.2.0-rc.2") without downloading payloads.
+    let mut cfg_a = UpdaterConfig::new("0.2.0-rc.1", TEST_ED25519_PUBLIC_B64);
+    cfg_a.channel_preference = UpdateChannelPreference::Beta;
+    cfg_a.beta_manifest_url = format!("{}/releases.atom", srv.base_url);
+    cfg_a.download_dir = tmp.path().join("atom-a");
+    let mut svc_a = UpdaterService::new(cfg_a).expect("svc_a");
+    let snap_a = svc_a.check_for_updates().await.expect("check atom beta");
+    assert_eq!(snap_a.phase, UpdaterPhase::Available);
+    assert_eq!(snap_a.available_version.as_deref(), Some("0.2.0-rc.2"));
+    assert_eq!(snap_a.resolved_channel, Some(ResolvedFeedChannel::Beta));
+    assert!(snap_a.signature_verified);
+    assert!(!snap_a.graduated_to_stable);
+    assert!(!snap_a.auto_download);
+    assert_eq!(srv.hit_count("/releases.atom"), 1);
+    assert_eq!(srv.hit_count("/releases/download/v0.2.0-rc.2/beta.json"), 1);
+    assert_eq!(
+        srv.hit_count("/releases/download/v0.2.0-rc.2/beta.json.sig"),
+        1
+    );
+    assert_eq!(
+        srv.hit_count("/releases/download/v0.2.0-rc.2/latest.json.sig"),
+        0,
+        "beta.json MUST pair with beta.json.sig and NEVER latest.json.sig"
+    );
+    assert_eq!(
+        srv.hit_count("/assets/pkg.tar"),
+        0,
+        "auto_download=false must not download asset during check"
+    );
+
+    // Scenario B: Fail-closed tag-version binding — Atom selects v0.2.0-rc.2, but signed
+    // beta.json claims version 0.2.0-rc.9 -> MUST reject with UpdaterError::Manifest.
+    let mut cfg_b = UpdaterConfig::new("0.2.0-rc.1", TEST_ED25519_PUBLIC_B64);
+    cfg_b.channel_preference = UpdateChannelPreference::Beta;
+    cfg_b.beta_manifest_url = format!("{}/forged/releases.atom", srv.base_url);
+    cfg_b.download_dir = tmp.path().join("atom-b");
+    let mut svc_b = UpdaterService::new(cfg_b).expect("svc_b");
+    let err_b = svc_b
+        .check_for_updates()
+        .await
+        .expect_err("tag/version mismatch MUST fail closed");
+    assert!(
+        matches!(err_b, UpdaterError::Manifest(_)),
+        "expected UpdaterError::Manifest, got {err_b:?}"
+    );
+    assert_eq!(svc_b.snapshot().phase, UpdaterPhase::Error);
+    assert!(!svc_b.snapshot().signature_verified);
+    assert!(svc_b.snapshot().available_version.is_none());
+
+    // Scenario C: Auto channel on 0.2.0-rc.1 with Stable latest.json (0.2.0) AND Beta
+    // releases.atom (v0.2.0-rc.2) -> probes Stable first and graduates one-way to 0.2.0!
+    let mut cfg_c = UpdaterConfig::new("0.2.0-rc.1", TEST_ED25519_PUBLIC_B64);
+    cfg_c.channel_preference = UpdateChannelPreference::Auto;
+    cfg_c.stable_manifest_url = format!("{}/releases/latest/download/latest.json", srv.base_url);
+    cfg_c.beta_manifest_url = format!("{}/releases.atom", srv.base_url);
+    cfg_c.download_dir = tmp.path().join("atom-c");
+    let mut svc_c = UpdaterService::new(cfg_c).expect("svc_c");
+    let snap_c = svc_c.check_for_updates().await.expect("check auto grad");
+    assert_eq!(snap_c.phase, UpdaterPhase::Available);
+    assert_eq!(snap_c.available_version.as_deref(), Some("0.2.0"));
+    assert_eq!(snap_c.resolved_channel, Some(ResolvedFeedChannel::Stable));
+    assert!(snap_c.graduated_to_stable);
+    assert!(snap_c.signature_verified);
+    // Stable succeeded on step 1, so /releases.atom hit count remains unchanged at 1.
+    assert_eq!(srv.hit_count("/releases.atom"), 1);
+
+    // Scenario D: Atom feed containing only formal releases (no preview tags) returns UpToDate.
+    let mut cfg_d = UpdaterConfig::new("0.2.0-rc.1", TEST_ED25519_PUBLIC_B64);
+    cfg_d.channel_preference = UpdateChannelPreference::Beta;
+    cfg_d.beta_manifest_url = format!("{}/stable-only/releases.atom", srv.base_url);
+    cfg_d.download_dir = tmp.path().join("atom-d");
+    let mut svc_d = UpdaterService::new(cfg_d).expect("svc_d");
+    let snap_d = svc_d
+        .check_for_updates()
+        .await
+        .expect("stable-only atom should not error");
+    assert_eq!(snap_d.phase, UpdaterPhase::UpToDate);
+    assert!(snap_d.available_version.is_none());
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. Real `peer-native --stdio` Isolated E2E: Graceful Shutdown Before Install + Control Estop
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1704,8 +1916,21 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
             app_tray.shows("正在运行"),
             "TrayPopover Working section rendered on {os:?}"
         );
+        for forbidden in [
+            "ADR 61",
+            "nsh-updater",
+            "peer-native",
+            "WAL checkpoint",
+            "Pure Rust NSH 0.10.1",
+            "Carbon",
+        ] {
+            assert!(
+                !app_tray.shows(forbidden),
+                "TrayPopover shell MUST NOT expose internal term {forbidden:?} on {os:?}"
+            );
+        }
 
-        // 2. Settings -> Updates + Ed25519 Verified Ready + ADR 61 Graduated + FDA Drag Guide
+        // 2. Settings -> Updates + Ed25519 Verified Ready + Graduated + FDA Drag Guide
         let root_upd = nsh_testing::windowed_root::<Wave5UpdatesFdaRoot>();
         let mut app_upd = nsh_testing::Headless::start(desktop_config(root_upd, os))
             .expect("start updates headless");
@@ -1714,8 +1939,12 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
             .wait_for("Ed25519 验签通过")
             .unwrap_or_else(|e| panic!("Updates Ed25519 badge must render on {os:?}: {e}"));
         assert!(
-            app_upd.shows("ADR 61 已单向毕业至正式版"),
-            "ADR 61 graduation receipt rendered on {os:?}"
+            app_upd.shows("已自动切换至正式版通道"),
+            "graduation receipt rendered cleanly without internal terms on {os:?}"
+        );
+        assert!(
+            app_upd.shows("正式版通道（已自动切换）"),
+            "channel summary graduation subtitle rendered cleanly on {os:?}"
         );
         assert!(
             app_upd.shows("优雅关闭核心并重启安装"),
@@ -1733,5 +1962,19 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
             app_upd.shows("立即复检"),
             "FDA recheck button rendered on {os:?}"
         );
+        for forbidden in [
+            "ADR 61",
+            "nsh-updater",
+            "peer-native",
+            "WAL checkpoint",
+            "Pure Rust NSH 0.10.1",
+            "Carbon",
+            "auto_download=",
+        ] {
+            assert!(
+                !app_upd.shows(forbidden),
+                "Updates & FDA UI MUST NOT expose internal term {forbidden:?} on {os:?}"
+            );
+        }
     }
 }

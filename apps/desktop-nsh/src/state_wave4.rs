@@ -1761,18 +1761,18 @@ pub fn apply_wave5_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         first.state.needs_you = 1;
         first.state.running = 1;
         first.state.agent_status = Some("running".to_owned());
-        first.preview = "等待确认：合并 Wave 5 原生托盘与更新引擎 PR".to_owned();
+        first.preview = "等待确认：新版发布说明与变更摘要审阅".to_owned();
     }
     if let Some(second) = snapshot.bots.get_mut(1) {
         second.state.running = 1;
         second.state.agent_status = Some("running".to_owned());
-        second.preview = "正在运行 nsh-updater Ed25519 回环验签与差分测试".to_owned();
+        second.preview = "正在校验新版安装包完整性并准备增量更新".to_owned();
     }
     if let Some(third) = snapshot.bots.get_mut(2) {
         third.state.needs_you = 1;
         third.state.running = 0;
         third.state.agent_status = Some("idle".to_owned());
-        third.preview = "需要确认：ADR 61 正式版毕业发布说明审阅".to_owned();
+        third.preview = "需要确认：正式版更新发布说明审阅".to_owned();
     }
 
     snapshot.update_center.channel = UpdateChannelPreference::Auto;
@@ -1780,9 +1780,9 @@ pub fn apply_wave5_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     snapshot.update_center.latest_version = Some("0.2.0".to_owned());
     snapshot.update_center.phase = "ready_to_restart".to_owned();
     snapshot.update_center.last_checked_label =
-        Some("刚刚验签通过 · ADR 61 已毕业至正式版通道".to_owned());
+        Some("刚刚校验通过 · 已自动切换至正式版通道".to_owned());
     snapshot.update_center.release_notes =
-        "Peer Agent v0.2.0 正式版（纯 Rust NSH 0.10.1）：三端倾斜实心猫托盘、60 秒懒回收非激活浮窗、Carbon 零弹窗急停热键与 nsh-updater Ed25519 + zstd 差分更新引擎。".to_owned();
+        "Peer Agent v0.2.0 正式版：新增系统托盘状态浮窗、全局紧急停止快捷键、系统通知直达与数字签名校验的增量更新体验。".to_owned();
 
     snapshot.updater_state = crate::updater::UpdaterSnapshot {
         phase: crate::updater::UpdaterPhase::ReadyToRestart,
