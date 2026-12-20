@@ -52,9 +52,7 @@ use crate::{
         dock::DockIconController,
         hotkeys::EmergencyStopHotkeyController,
         menu::{AppMenuAction, AppMenuSpec, apply_application_menu},
-        notifications::{
-            NotificationCategory, NotificationCenter, NotificationRequest, NotificationTarget,
-        },
+        notifications::{NotificationCenter, NotificationTarget},
         permissions::{PermissionState, open_fda_system_settings, probe_current_os_permissions},
     },
     rpc::{SettingsSection, WorkbenchWorkspaceState},
@@ -113,6 +111,20 @@ pub fn main_window_attributes() -> WindowAttributes {
     attrs.backdrop = Some(crate::ui::surface_effects::backdrop(false));
     attrs.min_size = Some(Some(size(px(960.0), px(640.0))));
     attrs
+}
+
+fn refresh_permissions(bridge: Arc<RuntimeBridge>) {
+    let _task = spawn(async move {
+        use nsh_core::notifications::NotificationPermission;
+        let status = match notification_permission().await {
+            NotificationPermission::Granted => PermissionState::Granted,
+            NotificationPermission::Denied => PermissionState::Blocked,
+            NotificationPermission::Default => PermissionState::Unknown,
+            NotificationPermission::Unavailable => PermissionState::Unsupported,
+        };
+        bridge.update_snapshot(|s| s.os_permissions.notifications_state = status);
+        bridge.send_worker_command(AppCommand::RefreshOsPermissions);
+    });
 }
 
 /// Constructs the root NSH [`Root`] with strict zero-network WebView capability policy
@@ -238,6 +250,7 @@ pub fn multi_window_app_view(
 
     // Passive startup permission probe (read-only fs::read_dir — zero OS modal prompts!).
     if subscribe_bridge && !embedded_capture {
+        refresh_permissions(bridge.clone());
         let initial_zh = zh_sig.get_untracked();
         let initial_perms = probe_current_os_permissions(PermissionState::Unknown, initial_zh);
         os_perms_sig.set(initial_perms.clone());
@@ -415,43 +428,57 @@ pub fn multi_window_app_view(
         //    zero Accessibility prompt; active only while Computer Use or controlled tasks run).
         let hk = hotkey_ctrl.clone();
         let hk_bridge = bridge.clone();
-        let hk_notif = Rc::clone(&notif_center);
+        let desired = Rc::new(RefCell::new(None::<String>));
         effect(move || {
             let snap = snapshot_sig.get();
-            let cu_enabled = snap.security_state.computer_use_enabled;
-            let active_tasks = snap.bots.iter().filter(|b| b.state.running > 0).count();
-            let configured = snap.security_state.emergency_stop_hotkey.clone();
-            let b_trig = hk_bridge.clone();
-            let n_trig = Rc::clone(&hk_notif);
-            let zh = Locale::from_code(&snap.locale).is_zh();
-            let _ = hk.sync_registration(
-                os(),
-                cu_enabled,
-                if cu_enabled { active_tasks } else { 0 },
-                &configured,
-                true,
-                move || {
-                    b_trig.send_worker_command(AppCommand::TriggerComputerUseEmergencyStop);
-                    let _ = n_trig.borrow_mut().notify(
-                        NotificationRequest::new(
-                            "computer-use:emergency-stop",
-                            NotificationCategory::EmergencyStop,
-                            if zh {
-                                "Computer Use 已紧急停止"
-                            } else {
-                                "Computer Use Emergency Stop"
-                            },
-                            if zh {
-                                "已通过高优先级控制车道中止受控操作。"
-                            } else {
-                                "Stopped controlled actions via high-priority control lane."
-                            },
-                            NotificationTarget::Settings(SettingsSection::Rules),
-                        ),
-                        false,
-                    );
-                },
-            );
+            let next = snap
+                .security_state
+                .computer_use_enabled
+                .then(|| snap.security_state.emergency_stop_hotkey.clone());
+            if *desired.borrow() == next {
+                return;
+            }
+            *desired.borrow_mut() = next.clone();
+            let Some(key) = next else {
+                hk.unregister(true);
+                hk_bridge.update_snapshot(|s| s.security_state.active_hotkey = None);
+                return;
+            };
+            let Ok(accel) = crate::platform::hotkeys::normalize_nsh_accelerator(
+                &key,
+                os() == nsh_core::platform::Os::MacOs,
+            ) else {
+                return;
+            };
+            if hk.registered_accelerator().as_ref() == Some(&accel) {
+                return;
+            }
+            let b = hk_bridge.clone();
+            let answer = nsh_core::element::desktop::register_global_shortcut(&accel, move || {
+                b.send_worker_command(AppCommand::TriggerComputerUseEmergencyStop)
+            });
+            let hk = hk.clone();
+            let bridge = hk_bridge.clone();
+            let wanted = desired.clone();
+            let _registration = spawn(async move {
+                let accepted = answer.await;
+                if wanted.borrow().as_ref() != Some(&key) {
+                    if accepted {
+                        nsh_core::element::desktop::unregister_global_shortcut(&accel);
+                    }
+                    return;
+                }
+                if accepted {
+                    hk.unregister(true);
+                    hk.confirm_registration(accel);
+                }
+                bridge.update_snapshot(|s|{
+              if s.security_state.emergency_stop_hotkey==key{
+              s.security_state.active_hotkey=hk.registered_accelerator();
+              if !accepted{s.command_error=Some("急停快捷键不可用，请更换组合 / Shortcut unavailable. Choose another combination.".into());}
+              }
+            });
+            });
         });
 
         // 4. macOS dynamic light/dark Dock icon + cross-platform unread `needs_you` badge.
@@ -502,47 +529,79 @@ pub fn multi_window_app_view(
         // 7. System notification click-through router (focuses main window & target entity).
         let np_bridge = bridge.clone();
         let np_center = Rc::clone(&notif_center);
+        let press_bridge = bridge.clone();
         let _np_task = spawn(async move {
             loop {
-                let notif_id = next_notification_press().await;
-                let _ = main_open.try_set(true);
-                let target = np_center.borrow().resolve_click(&notif_id);
-                if let Some(dest) = target {
-                    match dest {
-                        NotificationTarget::Bot {
-                            workspace_id,
-                            matter_id,
-                        } => {
-                            np_bridge
-                                .send_ui_command(AppCommand::SelectWorkspace(workspace_id.clone()));
-                            if let Some(mid) = matter_id {
-                                np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
-                                    RightPanelRoute::MatterDetail(mid),
+                press_bridge.send_ui_command(AppCommand::HandleNotificationClick(
+                    next_notification_press().await,
+                ));
+            }
+        });
+        let native_click = tray_click_handler.clone();
+        let native_tray = tray_action_handler.clone();
+        let wake = np_bridge.ui_wake();
+        let _native = spawn(async move {
+            loop {
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                for cmd in np_bridge.drain_native_commands() {
+                    let notif_id = match cmd {
+                        AppCommand::SetTrayPopoverOpen(open) => {
+                            if tray_visible.get_untracked() != open {
+                                native_click(None);
+                            }
+                            continue;
+                        }
+                        AppCommand::QuitApplication => {
+                            native_tray(TrayAction::Quit);
+                            return;
+                        }
+                        AppCommand::HandleNotificationClick(id) => id,
+                        _ => continue,
+                    };
+                    let _ = main_open.try_set(true);
+                    let target = np_center.borrow().resolve_click(&notif_id);
+                    if let Some(dest) = target {
+                        match dest {
+                            NotificationTarget::Bot {
+                                workspace_id,
+                                matter_id,
+                            } => {
+                                np_bridge.send_ui_command(AppCommand::SelectWorkspace(
+                                    workspace_id.clone(),
+                                ));
+                                if let Some(mid) = matter_id {
+                                    np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
+                                        RightPanelRoute::MatterDetail(mid),
+                                    ));
+                                }
+                                np_bridge.send_worker_command(AppCommand::RequestProjection(
+                                    workspace_id,
                                 ));
                             }
-                            np_bridge
-                                .send_worker_command(AppCommand::RequestProjection(workspace_id));
-                        }
-                        NotificationTarget::Group { group_id } => {
-                            np_bridge.send_ui_command(AppCommand::SelectGroup(group_id));
-                        }
-                        NotificationTarget::Matter {
-                            matter_id,
-                            workspace_id,
-                        } => {
-                            if let Some(ws) = workspace_id {
-                                np_bridge.send_ui_command(AppCommand::SelectWorkspace(ws));
+                            NotificationTarget::Group { group_id } => {
+                                np_bridge.send_ui_command(AppCommand::SelectGroup(group_id));
                             }
-                            np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
-                                RightPanelRoute::MatterDetail(matter_id),
-                            ));
+                            NotificationTarget::Matter {
+                                matter_id,
+                                workspace_id,
+                            } => {
+                                if let Some(ws) = workspace_id {
+                                    np_bridge.send_ui_command(AppCommand::SelectWorkspace(ws));
+                                }
+                                np_bridge.send_ui_command(AppCommand::SetRightPanelRoute(
+                                    RightPanelRoute::MatterDetail(matter_id),
+                                ));
+                            }
+                            NotificationTarget::Settings(sec) => {
+                                np_bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
+                            }
+                            NotificationTarget::MainWindow => {}
                         }
-                        NotificationTarget::Settings(sec) => {
-                            np_bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
-                        }
-                        NotificationTarget::MainWindow => {}
                     }
                 }
+                notified.await;
             }
         });
 
@@ -766,7 +825,7 @@ pub fn multi_window_app_view(
                 }
             }
             FdaGuideAction::RecheckPermissions => {
-                fda_bridge.send_worker_command(AppCommand::RefreshOsPermissions);
+                refresh_permissions(fda_bridge.clone());
             }
             FdaGuideAction::TogglePopup => {
                 fda_popup_open.update(|v| *v = !*v);

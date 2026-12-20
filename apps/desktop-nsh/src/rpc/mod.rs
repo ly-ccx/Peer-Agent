@@ -6,6 +6,7 @@
 pub mod automations;
 pub mod capabilities;
 pub mod conversation;
+pub(crate) mod editor;
 pub mod group;
 pub mod matter;
 pub mod runtime;
@@ -108,13 +109,16 @@ pub const NSH_HOST_SURFACE: &str = "peer-desktop-nsh";
 #[derive(Clone, Debug)]
 pub struct PeerRpcClient {
     inner: LocalCoreClient,
+    daemon_home: Option<PathBuf>,
 }
 
 impl PeerRpcClient {
     /// Connects directly to `peer-native` using [`LocalCoreClient::connect`].
     pub async fn connect(config: LocalCoreClientConfig) -> Result<Self, LocalCoreError> {
+        let daemon_home =
+            matches!(config.transport, TransportMode::Daemon).then(|| config.data_home.clone());
         let inner = LocalCoreClient::connect(config).await?;
-        Ok(Self { inner })
+        Ok(Self { inner, daemon_home })
     }
 
     /// Connects over an arbitrary bidirectional byte stream (used by tests).
@@ -128,12 +132,18 @@ impl PeerRpcClient {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let inner = LocalCoreClient::connect_io(reader, writer, config).await?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            daemon_home: None,
+        })
     }
 
     /// Wraps an already-connected [`LocalCoreClient`].
     pub fn from_client(inner: LocalCoreClient) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            daemon_home: None,
+        }
     }
 
     /// Exposes the underlying [`LocalCoreClient`].
@@ -1162,6 +1172,7 @@ impl PeerRpcClient {
                 "kind": "file",
             }),
         );
+        params.insert("senderId".into(), json!("nsh-workbench"));
         params.insert("conversationId".to_owned(), json!(conversation_id));
         if let Some(ch) = challenge {
             params.insert("challenge".to_owned(), json!(ch));
@@ -1262,66 +1273,9 @@ impl PeerRpcClient {
             .await
     }
 
-    /// Lists persisted ResourceEdit drafts for a workspace (`resource_edit.list`).
     pub async fn resource_edit_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "resource_edit.list",
-                json!({
-                    "request": {
-                        "recipient": {
-                            "workspaceId": workspace_id,
-                            "conversationId": format!("bot:{workspace_id}"),
-                        }
-                    }
-                }),
-            )
-            .await
+        self.inner.request("resource_edit.list",json!({"senderId":"nsh-workbench","senderRole":"main","request":{"workspaceId":workspace_id}})).await
     }
-
-    /// Saves a ResourceEdit text draft (`resource_edit.save`).
-    pub async fn resource_edit_save(
-        &self,
-        draft_id: &str,
-        expected_revision: u64,
-        text: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "resource_edit.save",
-                json!({
-                    "request": {
-                        "draftId": draft_id,
-                        "expectedRevision": expected_revision,
-                        "text": text,
-                    }
-                }),
-            )
-            .await
-    }
-
-    /// Submits a ResourceEdit draft with baseline version verification (`resource_edit.submit`).
-    pub async fn resource_edit_submit(
-        &self,
-        draft_id: &str,
-        expected_revision: u64,
-        operation_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "resource_edit.submit",
-                json!({
-                    "request": {
-                        "draftId": draft_id,
-                        "expectedRevision": expected_revision,
-                        "requestId": operation_id,
-                    }
-                }),
-            )
-            .await
-    }
-
-    /// Reads OpenUI interactive result state (`interactive_results.read_state`).
     pub async fn interactive_read_state(
         &self,
         workspace_id: &str,
@@ -1812,6 +1766,50 @@ impl PeerRpcClient {
             .await
     }
 
+    pub async fn proposal_metadata(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.conversations.list",
+                json!({"includeMessageCount":false}),
+            )
+            .await
+    }
+    pub async fn act_on_proposal(
+        &self,
+        proposal: &AutomationProposalItem,
+        approve: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner.request("routine.proposal.act",json!({"conversationId":proposal.conversation_id,"proposalId":proposal.proposal_id,"fingerprint":proposal.fingerprint,"action":if approve{"confirm"}else{"cancel"}})).await
+    }
+    pub async fn toggle_routine(
+        &self,
+        id: &str,
+        revision: u64,
+        enabled: bool,
+        operation: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner.request("routine.toggle",json!({"operationId":operation,"routineId":id,"expectedRevision":revision,"enabled":enabled})).await
+    }
+    pub async fn register_server(&self, record: &McpServerRecord) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.mcp.connectAndRegister",
+                json!({"serverUrl":record.endpoint_or_command,"serverName":record.name}),
+            )
+            .await
+    }
+    pub async fn finish_mcp_login(
+        &self,
+        server: &str,
+        code: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.mcp.oauthFinish",
+                json!({"serverId":server,"authorizationCode":code}),
+            )
+            .await
+    }
     /// Lists routines & read-only watches (`routine.list`).
     pub async fn routines_list(&self) -> Result<Value, LocalCoreError> {
         self.inner.request("routine.list", json!({})).await
@@ -2012,6 +2010,28 @@ impl PeerRpcClient {
             None => json!({}),
         };
         self.inner.request("classic.mcp.oauthCancel", params).await
+    }
+
+    /// Installation requires shutdown of the shared daemon even if more clients are attached.
+    /// LocalCoreClient also returns Ok after a best-effort wait, so reject a surviving descriptor.
+    pub async fn shutdown_daemon(&self) -> Result<(), LocalCoreError> {
+        if self.inner.daemon_descriptor().is_some() && self.daemon_home.is_none() {
+            return Err(LocalCoreError::Protocol {
+                message: "No verified daemon home for shutdown".into(),
+            });
+        }
+        self.inner.shutdown_daemon().await?;
+        if let Some(home) = &self.daemon_home
+            && !matches!(
+                peer_core_rpc::daemon::read_daemon_descriptor(home),
+                Ok(None)
+            )
+        {
+            return Err(LocalCoreError::Protocol {
+                message: "Could not confirm daemon shutdown".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Gracefully shuts down the client (and isolated daemon if `shutdown_if_last`).
@@ -2234,6 +2254,30 @@ mod tests {
                             }
                         ]
                     }),
+                    "classic.mcp.connectAndRegister" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"serverName":"Demo","serverUrl":"https://example.invalid/mcp"})
+                        );
+                        json!({"ok":true})
+                    }
+                    "classic.mcp.listInstalled" => json!({"servers":[{"id":"demo","name":"Demo"}]}),
+                    "classic.mcp.oauthFinish" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"serverId":"demo","authorizationCode":"sample-code"})
+                        );
+                        json!({"ok":true})
+                    }
+                    "routine.proposal.act" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"conversationId":"c1","proposalId":"p1","fingerprint":"fp","action":"confirm"})
+                        );
+                        json!({"ok":false,"code":"DAEMON_REQUIRED"})
+                    }
+                    "classic.conversations.list" => json!([]),
+                    "routine.list" => json!({"items":[]}),
                     "project.bot.stopResponse" => json!({ "ok": true, "stopped": true }),
                     "core.shutdown" => {
                         send_frame(
@@ -2314,6 +2358,55 @@ mod tests {
         );
         assert_eq!(proj.archived_count(), 2);
 
+        use crate::{
+            state::{AppCommand, RuntimeBridge},
+            state_wave4::handle_wave4_worker_command,
+        };
+        let bridge = RuntimeBridge::new_isolated();
+        handle_wave4_worker_command(
+            &rpc,
+            &bridge,
+            AppCommand::RegisterMcpServer(McpServerRecord {
+                transport: "streamable_http".into(),
+                endpoint_or_command: "https://example.invalid/mcp".into(),
+                name: "Demo".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            bridge.snapshot().capabilities.mcp_servers[0].server_id,
+            "demo"
+        );
+        bridge.update_snapshot(|s|{
+          s.oauth_session=Some(OAuthSessionState{domain:"mcp".into(),session_id:"s1".into(),provider_or_server_id:"demo".into(),flow:"manual".into(),authorization_url:String::new(),user_code:None,expires_at:None,status:OAuthSessionPhase::AwaitingAuthorization,message:None});
+          s.automations.proposals=automations::active_proposals(&json!([{"id":"c1","automationCreateContext":{"activeProposal":{"proposalId":"p1","conversationId":"c1","fingerprint":"fp","status":"proposed","definition":{"name":"Daily","prompt":"test","workspacePath":"/tmp","schedule":{"timezone":"UTC"}}}}}]));
+        });
+        handle_wave4_worker_command(
+            &rpc,
+            &bridge,
+            AppCommand::SubmitOAuthCode {
+                session_id: "s1".into(),
+                code: "sample-code".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            bridge.snapshot().oauth_session.unwrap().status,
+            OAuthSessionPhase::Completed
+        );
+        assert_eq!(bridge.snapshot().automations.proposals.len(), 1);
+        handle_wave4_worker_command(
+            &rpc,
+            &bridge,
+            AppCommand::DecideAutomationProposal {
+                proposal_id: "p1".into(),
+                approve: true,
+            },
+        )
+        .await;
+        assert!(bridge.snapshot().command_error.is_some());
+        assert!(bridge.snapshot().automations.routines.is_empty());
         let stop = rpc.stop_response("ws-alpha").await.expect("stop");
         assert_eq!(stop["stopped"], true);
 

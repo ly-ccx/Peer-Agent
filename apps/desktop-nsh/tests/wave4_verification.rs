@@ -41,8 +41,8 @@ use peer_desktop_nsh::{
         build_nsh_reverse_host_handler, build_redacted_diagnostics_json, sort_quota_channels,
     },
     state::{
-        AppCommand, RuntimeSnapshot, ShellViewMode, apply_local_wave4_mutation,
-        apply_wave4_verification_fixture, derive_pairing_fingerprint,
+        AppCommand, RuntimeSnapshot, ShellViewMode, apply_wave4_verification_fixture,
+        derive_pairing_fingerprint,
     },
     ui::{
         airspace::{
@@ -300,6 +300,7 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             on_create_pairing: Rc::new(|| {}),
             on_revoke_remote_device: Rc::new(|_| {}),
             on_set_update_channel: Rc::new(|_| {}),
+            on_auto_check: Rc::new(|_| {}),
             on_check_updates: Rc::new(|| {}),
             on_download_update: Rc::new(|_| {}),
             on_install_and_restart: Rc::new(|| {}),
@@ -622,6 +623,33 @@ fn adr155_mobile_qr_pairing_default_off_vector_qr_fingerprint_and_device_revocat
     );
 
     app.press("吊销设备").expect("revoke paired mobile device");
+    assert!(
+        app.shows("主人的 iPhone 16 Pro (iOS 19)"),
+        "A click without a Core receipt cannot revoke a device"
+    );
+    #[component]
+    fn ConfirmedRemoteRoot() -> impl IntoElement {
+        let mut confirmed = wave4_snapshot();
+        confirmed.remote_access = peer_desktop_nsh::rpc::decode_remote_access_state(
+            Some(&serde_json::json!({"enabled":true})),
+            Some(&serde_json::json!({"devices":[]})),
+        );
+        peer_shell(ShellProps {
+            initial_theme: FrostTheme::Obsidian,
+            initial_snapshot: Some(confirmed),
+            initial_view_mode: ShellViewMode::SettingsCenter,
+            initial_settings_section: SettingsSection::Remote,
+            subscribe_bridge: false,
+            ..ShellProps::default()
+        })
+    }
+    let mut app = nsh_testing::Headless::start(desktop_config(
+        nsh_testing::windowed_root::<ConfirmedRemoteRoot>(),
+        Os::MacOs,
+    ))
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("移动端远程访问").unwrap();
     assert!(
         !app.shows("主人的 iPhone 16 Pro (iOS 19)"),
         "revoked mobile device must disappear immediately"
@@ -1166,4 +1194,140 @@ async fn real_peer_native_stdio_wave4_settings_providers_usage_skills_mcp_automa
 
     let _ = client.shutdown(true).await;
     let _ = std::fs::remove_dir_all(&isolated_home);
+}
+
+// Isolated UI fixtures only. Production state comes from Core notifications.
+fn apply_local_wave4_mutation(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
+    use peer_desktop_nsh::{rpc::*, state::derive_pairing_fingerprint};
+    match cmd {
+        AppCommand::StartOAuthFlow {
+            domain,
+            target_id,
+            flow,
+        } => {
+            let is_device = flow.contains("device") || target_id.contains("grok");
+            let session_id = format!("oauth-{domain}-{target_id}");
+            let user_code = is_device.then(|| "PEER-7K4Q".to_owned());
+            let authorization_url = if is_device {
+                "https://auth.x.ai/device".to_owned()
+            } else if domain == "mcp" {
+                format!("https://mcp.peer.local/oauth/authorize?server={target_id}")
+            } else {
+                "https://auth.openai.com/oauth/authorize?response_type=code&code_challenge_method=S256"
+                    .to_owned()
+            };
+            s.oauth_session = Some(OAuthSessionState {
+                domain: domain.clone(),
+                session_id,
+                flow: flow.clone(),
+                provider_or_server_id: target_id.clone(),
+                authorization_url,
+                user_code,
+                expires_at: Some("10 分钟内有效".to_owned()),
+                status: OAuthSessionPhase::AwaitingAuthorization,
+                message: Some("请在浏览器完成登录，或粘贴回调验证码确认。".to_owned()),
+            });
+        }
+        AppCommand::SubmitOAuthCode { session_id, code } => {
+            if let Some(sess) = s.oauth_session.as_mut()
+                && sess.session_id == *session_id
+            {
+                if code.trim().is_empty() {
+                    sess.status = OAuthSessionPhase::Failed;
+                    sess.message = Some("请输入有效的授权码或回调链接。".to_owned());
+                } else {
+                    sess.status = OAuthSessionPhase::Completed;
+                    sess.message = Some("授权已完成并安全写入本机凭据库。".to_owned());
+                    let target = sess.provider_or_server_id.clone();
+                    if sess.domain == "mcp" {
+                        if let Some(srv) = s
+                            .capabilities
+                            .mcp_servers
+                            .iter_mut()
+                            .find(|m| m.server_id == target)
+                        {
+                            srv.oauth_authorized = true;
+                            srv.connected = true;
+                            srv.last_status = "OAuth 已授权".to_owned();
+                        }
+                    } else if let Some(prov) = s.providers.iter_mut().find(|p| p.id == target) {
+                        prov.connected = true;
+                        prov.last_test_summary = Some("OAuth 登录成功".to_owned());
+                    }
+                }
+            }
+        }
+        AppCommand::CancelOAuthFlow { session_id } => {
+            if let Some(sess) = s.oauth_session.as_mut()
+                && (session_id.is_none() || session_id.as_deref() == Some(sess.session_id.as_str()))
+            {
+                sess.status = OAuthSessionPhase::Cancelled;
+                sess.message = Some("已取消授权会话。".to_owned());
+            }
+        }
+        AppCommand::SetRemoteAccessConfig {
+            enabled,
+            lan_discovery_enabled,
+            relay_enabled,
+            relay_url,
+        } => {
+            s.remote_access.enabled = *enabled;
+            s.remote_access.listening = *enabled && (*lan_discovery_enabled || *relay_enabled);
+            s.remote_access.lan_discovery_enabled = *lan_discovery_enabled;
+            s.remote_access.relay_enabled = *relay_enabled;
+            s.remote_access.relay_url = relay_url.clone();
+            s.remote_access.revision = s.remote_access.revision.saturating_add(1);
+            if !*enabled {
+                s.remote_access.active_pairing = None;
+                s.remote_access.status_message = Some("远程访问已关闭 · 零端口监听".to_owned());
+            } else if s.remote_access.active_pairing.is_none() {
+                let host = if s.remote_access.host_id.is_empty() {
+                    "host-local-peer".to_owned()
+                } else {
+                    s.remote_access.host_id.clone()
+                };
+                let seed = format!("{host}:rev:{}", s.remote_access.revision);
+                let fp = derive_pairing_fingerprint(&seed);
+                let uri = format!(
+                    "peer://pair?v=1&host={host}&rev={}&fp={fp}&lan={}&relay={}",
+                    s.remote_access.revision,
+                    if *lan_discovery_enabled { "1" } else { "0" },
+                    if *relay_enabled { "1" } else { "0" }
+                );
+                s.remote_access.active_pairing = Some(RemotePairingSession {
+                    pairing_id: format!("pair-{}", s.remote_access.revision),
+                    uri,
+                    fingerprint_6digit: fp,
+                    expires_in_secs: 300,
+                    confirmed: false,
+                });
+                s.remote_access.status_message =
+                    Some("已开启零信任配对 · 请使用 Peer 手机端扫码并核对 6 位安全指纹".to_owned());
+            }
+        }
+        AppCommand::CreateRemotePairing => {
+            if s.remote_access.enabled {
+                s.remote_access.revision = s.remote_access.revision.saturating_add(1);
+                let host = if s.remote_access.host_id.is_empty() {
+                    "host-local-peer".to_owned()
+                } else {
+                    s.remote_access.host_id.clone()
+                };
+                let seed = format!("{host}:pair:{}", s.remote_access.revision);
+                let fp = derive_pairing_fingerprint(&seed);
+                let uri = format!(
+                    "peer://pair?v=1&host={host}&rev={}&fp={fp}",
+                    s.remote_access.revision
+                );
+                s.remote_access.active_pairing = Some(RemotePairingSession {
+                    pairing_id: format!("pair-{}", s.remote_access.revision),
+                    uri,
+                    fingerprint_6digit: fp,
+                    expires_in_secs: 300,
+                    confirmed: false,
+                });
+            }
+        }
+        _ => unreachable!(),
+    }
 }

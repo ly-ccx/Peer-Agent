@@ -4,12 +4,13 @@
 //! - `zstd` binary delta-first downloads with automatic full-archive fallback;
 //! - `auto_download = false` safety guardrail & hourly background check scheduler;
 //! - Download stall watchdog & HTTP `Range` resume (`stall.rs`);
-//! - Graceful `PeerRpcClient::shutdown(true)` before in-place install & restart;
+//! - Graceful `PeerRpcClient::shutdown_daemon()` before in-place install & restart;
 //! - Pure-Rust Linux `AppImageInstaller` (`appimage.rs`).
 
 #![forbid(unsafe_code)]
 
 pub mod appimage;
+pub(crate) mod bridge;
 pub mod channel;
 pub mod stall;
 
@@ -377,7 +378,7 @@ pub async fn shutdown_peer_daemon_gracefully(
     client: &PeerRpcClient,
     timeout: Duration,
 ) -> Result<(), String> {
-    match tokio::time::timeout(timeout, client.shutdown(true)).await {
+    match tokio::time::timeout(timeout, client.shutdown_daemon()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(format!("core.shutdown rpc failed: {err}")),
         Err(_) => Err(format!(
@@ -405,6 +406,7 @@ impl UpdaterService {
         let http = reqwest::Client::builder()
             .user_agent(format!("PeerAgent/{}", config.current_version))
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(40))
             .build()
             .map_err(|err| UpdaterError::Config(format!("build reqwest client: {err}")))?;
 
@@ -1067,6 +1069,19 @@ impl UpdaterService {
             ));
         };
 
+        let hash = self
+            .snapshot
+            .verified_sha256
+            .as_deref()
+            .filter(|_| self.snapshot.signature_verified)
+            .ok_or_else(|| UpdaterError::Install("Missing verification".into()))?;
+        let mut verifier = nsh_updater::Download::new(hash, None);
+        let bytes = fs::read(&staged_path).map_err(|e| UpdaterError::Io(e.to_string()))?;
+        verifier
+            .update(&bytes)
+            .and_then(|_| verifier.finish())
+            .map_err(|e| UpdaterError::Install(e.to_string()))?;
+        drop(bytes);
         self.snapshot.phase = UpdaterPhase::Installing;
         self.snapshot.error = None;
 
@@ -1150,7 +1165,7 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), UpdaterError> 
         std::process::id(),
         now_unix_ms()
     ));
-    let mut f = fs::File::create(&tmp).map_err(|err| UpdaterError::Io(err.to_string()))?;
+    let mut f = fs::File::create_new(&tmp).map_err(|err| UpdaterError::Io(err.to_string()))?;
     f.write_all(bytes)
         .map_err(|err| UpdaterError::Io(err.to_string()))?;
     f.flush().map_err(|err| UpdaterError::Io(err.to_string()))?;

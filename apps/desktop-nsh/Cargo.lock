@@ -3669,6 +3669,7 @@ dependencies = [
 name = "peer-desktop-nsh"
 version = "0.2.0-rc.1"
 dependencies = [
+ "chrono",
  "crossbeam-channel",
  "getrandom 0.3.4",
  "nsh-base",
@@ -3679,6 +3680,7 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-testing",
  "nsh-updater",
+ "objc2-core-graphics",
  "peer-core-rpc",
  "reqwest 0.12.24",
  "serde",

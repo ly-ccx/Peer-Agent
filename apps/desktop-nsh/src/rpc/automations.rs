@@ -38,6 +38,8 @@ pub struct AutomationRunRecord {
 /// Bot-proposed automation awaiting human approval or rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AutomationProposalItem {
+    pub conversation_id: String,
+    pub fingerprint: String,
     pub proposal_id: String,
     pub bot_name: String,
     pub title: String,
@@ -159,6 +161,38 @@ pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
                     .or_else(|| r.get("nextRunLabel"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+pub fn active_proposals(raw: &Value) -> Vec<AutomationProposalItem> {
+    raw.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let p = &row["automationCreateContext"]["activeProposal"];
+            let d = &p["definition"];
+            let id = p["conversationId"].as_str()?;
+            let fingerprint = p["fingerprint"].as_str()?;
+            if row["id"] != id
+                || id.is_empty()
+                || fingerprint.is_empty()
+                || p["status"] != "proposed"
+            {
+                return None;
+            }
+            Some(AutomationProposalItem {
+                conversation_id: id.into(),
+                fingerprint: fingerprint.into(),
+                proposal_id: p["proposalId"].as_str()?.into(),
+                bot_name: row["title"].as_str().unwrap_or_default().into(),
+                title: d["name"].as_str()?.into(),
+                schedule_label: d["schedule"].to_string(),
+                timezone: d["schedule"]["timezone"].as_str()?.into(),
+                workspace_id: d["workspacePath"].as_str()?.into(),
+                rationale: d["prompt"].as_str()?.into(),
+                read_only_watch: false,
             })
         })
         .collect()

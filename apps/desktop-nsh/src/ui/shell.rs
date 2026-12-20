@@ -380,6 +380,8 @@ pub fn peer_shell(props: ShellProps) -> View {
                         }
                         AppCommand::ToggleTheme => {
                             theme.update(|t| *t = t.toggle());
+                            sub_bridge
+                                .send_worker_command(AppCommand::SetTheme(theme.get_untracked()));
                         }
                         AppCommand::ToggleCanvas => {
                             show_canvas.update(|v| *v = !*v);
@@ -1892,6 +1894,11 @@ fn center_paper_card(
         .flex_col()
         .child(header)
         .child(degraded_notice)
+        .child(dynamic(move || {
+            view().when_some(snapshot.with(|s| s.command_error.clone()), |v, msg| {
+                v.child(text(msg).text_color(theme.get().palette().graphite_base))
+            })
+        }))
         .child(body)
 }
 

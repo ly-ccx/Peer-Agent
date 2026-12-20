@@ -904,12 +904,74 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     rpc.update_appearance_mode(SettingsAppearanceMode::Dark)
         .await
         .unwrap();
+    use peer_desktop_nsh::{state::AppCommand, state_wave4::handle_wave4_worker_command};
+    for cmd in [
+        AppCommand::SetEmergencyStopHotkey("CmdOrCtrl+Shift+K".into()),
+        AppCommand::SetUsageCurrency("USD".into()),
+        AppCommand::RefreshOsPermissions,
+        AppCommand::ExportRedactedDiagnostics,
+    ] {
+        handle_wave4_worker_command(&rpc, &bridge, cmd).await;
+        assert_eq!(bridge.snapshot().command_error, None);
+    }
+    let center = bridge.snapshot().update_center;
+    let path = center.export_path.unwrap();
+    let data = fs::read_to_string(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(data, center.last_exported_diagnostics.unwrap());
+    assert!(!data.contains(DEEPSEEK_UUID) && !data.contains("/Users/"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&data).unwrap()["schemaVersion"],
+        1
+    );
+    handle_wave4_worker_command(
+        &rpc,
+        &bridge,
+        AppCommand::SubmitOAuthCode {
+            session_id: "expired".into(),
+            code: "never-log".into(),
+        },
+    )
+    .await;
+    assert!(bridge.snapshot().command_error.is_some());
+    handle_wave4_worker_command(
+        &rpc,
+        &bridge,
+        AppCommand::DecideAutomationProposal {
+            proposal_id: "expired".into(),
+            approve: true,
+        },
+    )
+    .await;
+    assert!(bridge.snapshot().command_error.is_some());
+    #[cfg(debug_assertions)]
+    {
+        let b = RuntimeBridge::updater_settings_bridge(rpc.clone());
+        b.send_worker_command(AppCommand::SetUpdateAutoCheck(false));
+        b.send_worker_command(AppCommand::SetUpdateChannel(
+            UpdateChannelPreference::Stable,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while b.snapshot().update_center.channel != UpdateChannelPreference::Stable {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     rpc.shutdown(true)
         .await
         .expect("graceful shutdown of real peer-native");
     let reopened = PeerRpcClient::connect(cfg).await.unwrap();
     let raw = reopened.get_settings_raw().await.unwrap();
     assert_eq!(raw["appearance"]["density"], "compact");
+    assert_eq!(raw["emergencyStopHotkey"], "CmdOrCtrl+Shift+K");
+    assert_eq!(raw["usageCurrency"], "USD");
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(raw["updateChannel"], "stable");
+        assert_eq!(raw["updateAutoCheck"], false);
+    }
     let mut restored = peer_desktop_nsh::rpc::FullSettingsState::default();
     peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&raw), None);
     assert_eq!(restored.glass_opacity, 91);

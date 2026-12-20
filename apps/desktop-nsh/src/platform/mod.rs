@@ -38,3 +38,19 @@ pub fn set_macos_dock_icon_bytes(png_bytes: &[u8]) -> bool {
 pub fn set_macos_dock_icon_bytes(_png_bytes: &[u8]) -> bool {
     false
 }
+
+pub(crate) fn export_diagnostics(json: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "peer-diagnostics-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&path)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}

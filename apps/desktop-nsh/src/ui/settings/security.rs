@@ -212,7 +212,7 @@ pub fn security_settings_view(
                     } else {
                         "Disabled by default"
                     },
-                    Some(format!("急停热键：{}", security.emergency_stop_hotkey)),
+                    Some(if security.computer_use_enabled {security.active_hotkey.clone().unwrap_or_else(||if zh{"急停快捷键未注册".into()}else{"Shortcut inactive".into()})}else{security.emergency_stop_hotkey.clone()}),
                 ))
                 .child(stat_summary_cell(
                     theme,
